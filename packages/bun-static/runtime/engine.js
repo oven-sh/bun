@@ -1348,7 +1348,7 @@ function bridge(roots, units, open) {
       ? args
       : args.map(x => dataOf(x, Copy.PRINTED));
   const withData = (args, how) => (args.length && (args[0] = dataOf(args[0], how)), args);
-  const firstAsTree = args => (args[1] == null && !markAsUncloneable ? withData(args, Copy.TREE) : args);
+  const firstAsTree = (args, how = Copy.TREE) => (args[1] == null && !markAsUncloneable ? withData(args, how) : args);
   for (const key of ["log", "info", "debug", "warn", "error"]) addReader(console[key], allPrinted);
   for (const f of __readers) addReader(f, firstAsTree);
   addReader(Bun.inspect, args => withData(args, Copy.PRINTED));
@@ -2238,7 +2238,8 @@ function bridge(roots, units, open) {
     if (READERS.has(f)) return Reflect.apply(f, self, READERS.get(f)(args));
     if (f === tableOf || f === printTable) {
       const rows = args[0];
-      if (firstAsTree(args)[0] !== rows) return Reflect.apply(f, self, args);
+      // Unlike a serializer, it looks at prototypes, and leaves out what is deep.
+      if (firstAsTree(args, Copy.WIDE_TREE)[0] !== rows) return Reflect.apply(f, self, args);
     }
     // The copy of an iterator would be empty.
     if (f === tableOf && !(args[0] instanceof Map)) return Reflect.apply(f, self, args);

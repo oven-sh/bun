@@ -27,6 +27,18 @@ class Secret {
   #hidden = 1;
   shown = this.#hidden;
 }
+class Password {
+  text = "not to be shown";
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    return "***";
+  }
+}
+class Stack {
+  items = [1, 2];
+  [Symbol.iterator]() {
+    return this.items.toReversed().values();
+  }
+}
 const tree = (depth, make) => (depth ? make(tree(depth - 1, make), tree(depth - 1, make)) : process.argv.length);
 function showAll() {
   show(tree(10, (left, right) => ({ left, right: [right] })));
@@ -52,6 +64,9 @@ function showAll() {
     Node.prototype,
   ];
   for (const x of unusual) show(new Node(x, 0));
+  // A table is no serializer.
+  const rows = [{ node: new Node(1, 2), password: new Password(), bare: { __proto__: null, a: 1 } }];
+  for (const x of [rows, new Stack()]) console.log(Bun.inspect.table(x));
 }
 showAll();
 console.log(vm.runInNewContext("node.left++", { node: new Node(1, 2) }));

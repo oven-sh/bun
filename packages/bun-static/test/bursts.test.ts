@@ -118,3 +118,70 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     expect(+(await server.ask("/peak"))).toBeLessThan(1700);
   }, 60_000);
 });
+
+describe.skipIf(!hasTier || isASAN)("the headers of requests", () => {
+  let directory: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    directory = tempDir("bun-static-headers", {});
+    const here = (path: string) => join(import.meta.dir, path);
+    const cmd = [bunExe(), here("../cli.ts"), here("scarcity/headers.mjs"), "-o", "server", "--without", "inference"];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  type Fields = [string, string][];
+  const USUAL = Object.entries({ host: "a", connection: "close" });
+  async function start() {
+    const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: "50" };
+    const proc = Bun.spawn(["./server"], { cwd: String(directory), env });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    async function ask(path: string, fields: Fields = []) {
+      const socket = net.connect(port, "127.0.0.1");
+      const lines = [...USUAL, ...fields].map(field => field.join(": ") + "\r\n").join("");
+      socket.write("GET " + path + " HTTP/1.1\r\n" + lines + "\r\n", "latin1");
+      return JSON.parse(String(Buffer.concat(await Array.fromAsync(socket))).split("\r\n\r\n")[1]);
+    }
+    /** Returns the size of the heap while all wait, and their answers. */
+    async function hold(requests: [string, Fields][], between?: () => Promise<void>) {
+      const answers = [];
+      for (const request of requests) {
+        await between?.();
+        if (answers.push(ask(...request)) % 100 === 0) while ((await ask("/count")) < answers.length);
+      }
+      return { size: await ask("/size"), answers: await Promise.all(answers) };
+    }
+    return { ask, hold, [Symbol.dispose]: () => proc.kill(9) };
+  }
+  const many = (n: number): Fields =>
+    Array.from({ length: 190 }, (_, k) => [
+      "x-" + n + "-" + k,
+      ["", "a", "\xe9\t\xff"][k] ?? ("v" + k).padEnd(n % 7 || k % 90 ? 0 : 511 + (n % 2), "l"),
+    ]);
+
+  test.each([false, true])(
+    "are small in node:http until they are read (others are: %p)",
+    async readsOthers => {
+      using server = await start();
+      const all = Array.from({ length: 1500 }, (_, n) => many(n).slice(0, n));
+      const read = async () => expect(await server.ask("/host", many(0))).toBe("a");
+      const requests = all.map((fields): [string, Fields] => ["/read", fields]);
+      const { size, answers } = await server.hold(requests, readsOthers ? read : undefined);
+      const sent = all.map(fields => [...USUAL, ...fields]);
+      expect(answers).toEqual(sent.map(fields => [Object.fromEntries(fields), fields.flat()]));
+      expect(size).toBeLessThan(18);
+    },
+    120_000,
+  );
+
+  test("are not kept by one of their values", async () => {
+    using server = await start();
+    const fields = [...many(0).slice(0, 30), ...Object.entries({ short: "a".repeat(100), long: "b".repeat(15000) })];
+    const { answers } = await server.hold(Array(1000).fill(["/keep", fields]));
+    expect(answers).toEqual(Array(1000).fill(100));
+    // The server may have yet to see that the connections are closed.
+    let size = Infinity;
+    for (const end = Date.now() + 10_000; size >= 3 && Date.now() < end;) size = await server.ask("/size");
+    expect(size).toBeLessThan(3);
+  }, 120_000);
+});

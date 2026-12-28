@@ -4,6 +4,8 @@ const { copiesOf, withOrigin } = require("./copies");
 
 const [CLOSED, COMPLETED, ENDED, IN_LISTENER, CURRENT, PENDING, HOLDS, THREW] = [1, 2, 4, 8, 16, 32, 64, 256];
 const DONE = CLOSED | COMPLETED | ENDED;
+/** The program has asked for the headers of the request. */
+const FIELDS_READ = 512;
 const [NO_BODY, BODY_PENDING, BODY_DONE, BODY_ABORTED] = [0, 2, 4, 8];
 const [PLAIN, READ_PARSED] = [0, 3];
 /** The AUTO_HEADER bits of the module, and the framing above them. */
@@ -99,11 +101,37 @@ function dataOf(chunk, encoding, borrows) {
     : Buffer.prototype.toString.call(bytes, "latin1");
 }
 
+/** Whether the program has ever read the headers of a request with many. From then on, joining is slower than leaving them alone. */
+let hasReadManyFields = false;
+
+const LONG_VALUE = 512;
+/**
+ * A text with a line for each name and value. Long values stay apart, where the collector can merge equal ones: their names
+ * then end in a colon, and they follow the text in a list.
+ */
+function joinedFields(list) {
+  const out = [""];
+  for (let n = 0; n < list.length; n += 2)
+    if (list[n + 1].length >= LONG_VALUE) (out.push(list[n + 1]), (list[n] += ":"), (list[n + 1] = ""));
+  out[0] = (list.push(""), list.join("\n"));
+  return out.length > 1 ? out : out[0];
+}
+const areJoined = fields => typeof fields === "string" || (fields?.length > 0 && fields[0].endsWith("\n"));
+function splitFields(fields) {
+  hasReadManyFields = true;
+  if (typeof fields === "string") return $sys.fieldsOfLines(fields);
+  const list = $sys.fieldsOfLines(fields[0]);
+  for (let n = 0, next = 1; n < list.length && next < fields.length; n += 2)
+    if (list[n].endsWith(":")) [list[n], list[n + 1]] = [list[n].slice(0, -1), fields[next++]];
+  return list;
+}
+
 class NodeHTTPResponse {
   #connection;
   #flags;
   #isAncient;
   #isLast;
+  /** The names and values of the request. If there are many, they are joined until the program asks. */
   #fields;
   #requestTrailers;
   #body;
@@ -151,6 +179,13 @@ class NodeHTTPResponse {
     $prelude.runJobs();
     if (this.#isAwaited) $prelude.reportRejections($sys.engineHasRejections());
     this.#isInFirstJobs = false;
+  }
+  /** Returns false if that is not worth it. */
+  joinFields() {
+    if (this.#flags & FIELDS_READ) return ((hasReadManyFields = true), false);
+    if (hasReadManyFields && !$sys.usesFifthOfMemory()) return false;
+    if (!areJoined(this.#fields)) this.#fields = joinedFields(this.#fields);
+    return true;
   }
   #afterThrow() {
     if (!(this.#flags & CURRENT)) return void (this.#flags |= THREW);
@@ -271,13 +306,18 @@ class NodeHTTPResponse {
   notifyWhenReadParsed() {
     return !!this.#connection?.notifyWhenReadParsed();
   }
+  #listOfFields() {
+    this.#flags |= FIELDS_READ;
+    if (areJoined(this.#fields)) this.#fields = splitFields(this.#fields);
+    return this.#fields;
+  }
   takeRawHeaders() {
-    const fields = this.#fields;
+    const fields = this.#listOfFields();
     return ((this.#fields = undefined), fields);
   }
   /** The module joins fields of the same name itself. */
   headersObject() {
-    return this.#fields?.length ? $sys.objectOfFields(this.#fields) : undefined;
+    return this.#listOfFields()?.length ? $sys.objectOfFields(this.#fields) : undefined;
   }
   takeRequestTrailers() {
     const fields = this.#requestTrailers;
@@ -443,4 +483,4 @@ class NodeHTTPResponse {
 // Bun's class has none, and the constructors of the program's requests are given the handle.
 delete NodeHTTPResponse.prototype.constructor;
 
-module.exports = { NodeHTTPResponse, guarded };
+module.exports = { areJoined, NodeHTTPResponse, guarded };

@@ -134,7 +134,7 @@ await attempt(() => [
 await Bun.sleep(50);
 // The engine opens some of its own.
 log(!!process.env.ENGINE_AT || process.execPath === process.env.PLAIN_BUN || descriptors() <= before);
-spawn("sleep", ["2"], { stdio: "ignore" })
+spawn("sleep", ["30"], { stdio: "ignore" })
   .on("exit", () => log("waited"))
   .unref();
 

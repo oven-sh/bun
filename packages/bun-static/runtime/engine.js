@@ -3483,6 +3483,8 @@ function bridge(roots, units, open) {
       refusalOfClient,
       hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),
       forgetHooks,
+      isHook,
+      isProxy,
       checkSocket,
       checkAgent,
       checkRequest,

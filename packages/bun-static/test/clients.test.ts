@@ -2208,6 +2208,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     for (const args of [[], ["http2"]]) expect(await program.compare(args)).toBe("called\n");
   });
 
+  test("a server does not miss a replacement of Bun.listen or Bun.serve in silence", async () => {
+    const replace = `const [key, form] = process.argv.slice(3), old = Bun[key];
+      if (form === "sentry") globalThis.__SENTRY__ = {};
+      Bun[key] = form !== "function" ? new Proxy(old, {}) : options => old({ ...options, hostname: "127.0.0.2" });
+      if (form === "restored") Bun[key] = old;`;
+    const source = `if (process.argv[2]) ${required}; else { ${replace} }
+      for (const module of [require("node:net"), require("node:http")])
+        for (const _ of "ab") await new Promise(done => module.createServer().listen(0, "127.0.0.1", done));
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": replace });
+    for (const [key, module] of Object.entries({ listen: "net", serve: "http" }))
+      for (const file of ["", "/loaded.cjs"])
+        for (const form of ["function", "proxy", "sentry", "restored"]) {
+          const isQuiet = form === "restored" || (form === "sentry" && key === "serve");
+          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system" to make it apply\n`;
+          expect(await withWarnings(program, [file, key, form]), `${file} ${key} ${form}`).toBe(isQuiet ? "" : warning);
+        }
+  });
+
   test("the engine's ws calls what has replaced https.request", async () => {
     const source = `import https from "node:https"; import WebSocket from "ws";
       https.request = () => (console.log("replaced"), process.exit());

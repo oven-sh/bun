@@ -431,6 +431,7 @@ describe("SQL adapter environment variable precedence", () => {
       ],
       ["", "require", { checkServerIdentity }, 4, { checkServerIdentity }],
       ["", { servername: "a" }, { serverName: "b" }, 4, { servername: "a", serverName: "a" }],
+      ["", { serverName: "a", ca: "x" }, { servername: "b" }, 4, { serverName: "a", ca: "x" }],
       ["", "verify-full", { rejectUnauthorized: true, ca: undefined }, 4, { rejectUnauthorized: true }],
       ["", "disable", { rejectUnauthorized: false }, 0, undefined],
       ["?sslmode=verify-full", true, { rejectUnauthorized: false }, 4, {}],

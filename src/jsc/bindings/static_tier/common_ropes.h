@@ -136,6 +136,7 @@ struct CrossedSums final : JSC::WeakHandleOwner {
   RefPtr<CrossedSum> latest;
   // Of its main piece, or null.
   P latest_cell = nullptr;
+  u64 latest_turn = 0;
 
   FinalizeResult finalize(JSC::Handle<JSC::Unknown>, void* sum) final { return ((CrossedSum*)sum)->forget_theirs(), FinalizeResult::KeepImpl; }
   CrossedSum* find(void* rope) {
@@ -144,16 +145,19 @@ struct CrossedSums final : JSC::WeakHandleOwner {
   }
   void add(JSC::JSString* theirs, P ours, P cell) {
     if (auto* earlier = find(ours); earlier && all.get(earlier->theirs) == earlier) all.remove(earlier->theirs);
-    latest = adoptRef(new CrossedSum), latest_cell = cell, until_collection -= 256;
+    latest = adoptRef(new CrossedSum), latest_cell = cell, latest_turn = BRIDGE.turns, until_collection -= 256;
     latest->theirs = theirs, latest->handle = { theirs, this, latest.get() }, latest->ours = ours;
     all.set(theirs, latest), all.set(ours, latest);
   }
   // Sums that are read each time are better off flat, above all in the room of their cell.
-  void look_at_latest(void) {
-    RefPtr sum = std::exchange(latest, nullptr);
-    if (!sum || !latest_cell || !is_common(latest_cell)) return;
+  void look_at_latest(B may_wait) {
+    if (!latest) return;
+    B is_read = latest->is_read() || (latest->ours && !is_rope(latest->ours));
+    // An earlier argument of the same call has had no chance to be read.
+    if (may_wait && !is_read && latest_turn == BRIDGE.turns) return;
+    if (latest = nullptr; !latest_cell || !is_common(latest_cell)) return;
     auto& history = HISTORY(latest_cell);
-    if (sum->is_read() || (sum->ours && !is_rope(sum->ours))) history.sums_above = 0, history.flat_sums = 1 << history.reads, history.reads += history.reads < 7;
+    if (is_read) history.sums_above = 0, history.flat_sums = 1 << history.reads, history.reads += history.reads < 7;
     else history.reads = 0;
   }
 };
@@ -175,7 +179,8 @@ RARE void sweep_crossed_sums(Marker& m) {
 RARE void release_crossed_sums(void) {
   if (is_in_malloc) return;
   InHeap in_heap;
-  crossed_sums().look_at_latest();
+  // It must not outlast its entries, since only those are swept.
+  crossed_sums().look_at_latest(false);
   crossed_sums().all.removeIf([](auto& entry) {
     auto& sum = *entry.value;
     B is_there = entry.key == sum.theirs ? sum.handle && sum.theirs->isRope() : sum.ours && is_rope(sum.ours);
@@ -191,7 +196,7 @@ template<typename Ropes> struct CommonPieces {
   u64 length, covered = 0, effort = 0;
   P main_cell = nullptr;
 
-  CommonPieces(Piece rope) : length(rope.length) { crossed_sums().look_at_latest(), search(rope), std::ranges::sort(found, {}, &RopePiece<P>::at); }
+  CommonPieces(Piece rope) : length(rope.length) { crossed_sums().look_at_latest(true), search(rope), std::ranges::sort(found, {}, &RopePiece<P>::at); }
   B are_most(void) { return 2 * covered >= length; }
   // In order, with what lies between them. That has no string.
   void each(auto take) {

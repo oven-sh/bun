@@ -2,7 +2,7 @@ use core::ffi::c_void;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::{self as jsc, ArrayBuffer, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
+use bun_jsc::{self as jsc, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
 
 use crate::generated_bindgen::{ffi, ffi_object};
 
@@ -494,6 +494,15 @@ pub(crate) fn to_array_buffer<'a>(
     deallocator_context: Option<JsLocal<'a>>,
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
+    unsafe extern "C" {
+        fn Bun__makeArrayBufferWithForeignBytes(
+            global: &JSGlobalObject,
+            ptr: *mut u8,
+            len: usize,
+            deallocator: jsc::JSTypedArrayBytesDeallocator,
+            ctx: *mut c_void,
+        ) -> JSValue;
+    }
     let global_this = cx.global();
     let (ptr, len) = get_ptr_slice(
         global_this,
@@ -531,21 +540,20 @@ pub(crate) fn to_array_buffer<'a>(
         }
     }
 
-    let array_buffer = ArrayBuffer {
-        ptr,
-        len,
-        byte_len: len,
-        typed_array_type: jsc::JSType::ArrayBuffer,
-        ..Default::default()
-    };
     // SAFETY: ptr/len came from get_ptr_slice; FFI-owned memory. The
     // `bun:ffi` user asserts the pointer stays valid for the object's
     // lifetime and that their finalization callback/ctx pair, if
     // provided, is sound to invoke once at GC — `toArrayBuffer(ptr,
     // ...)` is an inherently trusting FFI API.
-    unsafe {
-        array_buffer.to_js_with_context(global_this, ctx.unwrap_or(core::ptr::null_mut()), callback)
-    }
+    jsc::call_zero_is_throw(global_this, || unsafe {
+        Bun__makeArrayBufferWithForeignBytes(
+            global_this,
+            ptr,
+            len,
+            callback,
+            ctx.unwrap_or(core::ptr::null_mut()),
+        )
+    })
 }
 
 pub(crate) fn to_buffer<'a>(

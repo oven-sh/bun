@@ -14,6 +14,7 @@
 #include "JavaScriptCore/JSCJSValue.h"
 
 #include "JSBuffer.h"
+#include "OwnBytes.h"
 
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/ExceptionScope.h"
@@ -414,13 +415,24 @@ bool Bun::rejectBytesNoCopyAboveArrayBufferLimit(JSC::JSGlobalObject* globalObje
     return true;
 }
 
-JSC::ArrayBufferDestructorFunction Bun::destructorForBytesNoCopy(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+static ALWAYS_INLINE Ref<SharedTask<void(void*)>> taskForDeallocator(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
 {
-    if (!deallocator)
-        return nullptr;
+    ASSERT(deallocator);
     return createSharedTask<void(void*)>([=](void* bytes) {
         deallocator(bytes, deallocatorContext);
     });
+}
+
+JSC::ArrayBufferDestructorFunction Bun::destructorForBytesNoCopy(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+{
+    return destructorForOwnBytes(taskForDeallocator(deallocator, deallocatorContext));
+}
+
+JSC::ArrayBufferDestructorFunction Bun::destructorForForeignBytes(JSTypedArrayBytesDeallocator deallocator, void* deallocatorContext)
+{
+    if (!deallocator)
+        return nullptr;
+    return taskForDeallocator(deallocator, deallocatorContext);
 }
 
 WTF::MallocSpan<uint8_t, WTF::StringImplMalloc> Bun::copySharedBytes(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, std::span<const uint8_t> bytes)
@@ -436,7 +448,8 @@ WTF::MallocSpan<uint8_t, WTF::StringImplMalloc> Bun::copySharedBytes(JSC::JSGlob
     return copy;
 }
 
-static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator, decltype(&ArrayBuffer::createFromBytes) createFromBytes)
+template<auto createFromBytes, auto destructorFor>
+static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
     JSC::JSUint8Array* uint8Array = nullptr;
 
@@ -448,7 +461,7 @@ static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalO
         if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(lexicalGlobalObject, scope, ptr, length, bytesDeallocator, ctx)) [[unlikely]]
             return {};
 
-        auto buffer = createFromBytes({ reinterpret_cast<const uint8_t*>(ptr), length }, Bun::destructorForBytesNoCopy(bytesDeallocator, ctx));
+        auto buffer = createFromBytes({ reinterpret_cast<const uint8_t*>(ptr), length }, destructorFor(bytesDeallocator, ctx));
 
         uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), 0, length);
     } else {
@@ -474,13 +487,13 @@ static JSC::EncodedJSValue bufferFromPointer(JSC::JSGlobalObject* lexicalGlobalO
 JSC::EncodedJSValue JSBuffer__bufferFromPointerAndLengthAndDeinit(JSC::JSGlobalObject* globalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
     ASSERT(!length || bytesDeallocator);
-    return bufferFromPointer(globalObject, ptr, length, ctx, bytesDeallocator, &ArrayBuffer::createFromBytes);
+    return bufferFromPointer<ArrayBuffer::createFromBytes, Bun::destructorForBytesNoCopy>(globalObject, ptr, length, ctx, bytesDeallocator);
 }
 
 // For bun:ffi, whose libraries go on using the bytes.
 extern "C" JSC::EncodedJSValue JSBuffer__bufferFromPointerInPlace(JSC::JSGlobalObject* globalObject, char* ptr, size_t length, void* ctx, JSTypedArrayBytesDeallocator bytesDeallocator)
 {
-    return bufferFromPointer(globalObject, ptr, length, ctx, bytesDeallocator, &ArrayBuffer::createFromBytesInPlace);
+    return bufferFromPointer<ArrayBuffer::createFromBytesInPlace, Bun::destructorForForeignBytes>(globalObject, ptr, length, ctx, bytesDeallocator);
 }
 
 namespace WebCore {
@@ -2723,9 +2736,9 @@ extern "C" JSC::EncodedJSValue JSBuffer__fromMmap(Zig::GlobalObject* globalObjec
 
     auto* structure = globalObject->JSBufferSubclassStructure();
 
-    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), length }, createSharedTask<void(void*)>([lengthAsContext](void* p) {
+    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), length }, Bun::destructorForOwnBytes(createSharedTask<void(void*)>([lengthAsContext](void* p) {
         unmapBufferBytes(p, lengthAsContext);
-    }));
+    })));
 
     auto* view = JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), 0, length);
     RETURN_IF_EXCEPTION(scope, {});

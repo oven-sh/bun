@@ -113,10 +113,13 @@ class JSCallback {
 const CString = ffi.CString;
 
 function toCString(v: number) {
+  if (USES_THREADS && typeof v === "string") return v;
   return v ? new CString(v) : null;
 }
 
-function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: string) {
+function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
+  // With `true` as `this` it copies the string itself, before another thread can free it: Bun__FFI__encodeCString().
+  const functionToCall: $Node.FFIFunction = USES_THREADS ? (...args) => symbol.$apply(true, args) : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it
@@ -163,8 +166,8 @@ function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: 
   Object.defineProperty(wrap, "name", {
     value: name,
   });
-  wrap.native = functionToCall;
-  wrap.ptr = functionToCall.ptr;
+  wrap.native = symbol;
+  wrap.ptr = symbol.ptr;
   return wrap;
 }
 

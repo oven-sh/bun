@@ -2026,15 +2026,19 @@ impl Function {
             ABIType::Void => (BStr::new("char"), "", ""),
             _ => (returns, "Bun__in->result = ", "call.result"),
         };
+        let cstring = match self.return_type {
+            ABIType::CString => "&call.result",
+            _ => "0",
+        };
         let function = BStr::new(self.base_name.as_bytes());
         write!(
             writer,
             "struct Bun__Call {{ {result} result;{fields} }};\n\
-             BUN_FFI_IMPORT void Bun__FFI__callWithThreads(void*, void (*)(struct Bun__Call*), struct Bun__Call*);\n\
+             BUN_FFI_IMPORT void Bun__FFI__callWithThreads(void*, void (*)(struct Bun__Call*), struct Bun__Call*, void**);\n\
              static void Bun__invoke(struct Bun__Call* Bun__in) {{ {keep}{function}({loads}); }}\n\
              static {returns} Bun__call(void* callFrame{parameters}) {{\n\
              \x20 struct Bun__Call call;{stores}\n\
-             \x20 Bun__FFI__callWithThreads(callFrame, Bun__invoke, &call);\n\
+             \x20 Bun__FFI__callWithThreads(callFrame, Bun__invoke, &call, {cstring});\n\
              \x20 return {give};\n\
              }}\n"
         )?;
@@ -2082,6 +2086,8 @@ impl Function {
         let with_threads = bun_jsc::js_threads::enabled() && !self.needs_handle_scope();
         if with_threads {
             self.print_call_with_threads(writer)?;
+        } else if bun_jsc::js_threads::enabled() {
+            writer.write_all(b"BUN_FFI_IMPORT void Bun__FFI__encodeCString(void*, void**);\n")?;
         }
         writer.write_all(
             b"\n\
@@ -2195,6 +2201,19 @@ impl Function {
         }
 
         writer.write_all(b"    ")?;
+
+        if bun_jsc::js_threads::enabled() && self.return_type == ABIType::CString {
+            // Otherwise Bun__call() has encoded it.
+            if self.needs_handle_scope() {
+                writer.write_all(
+                    b"  if (NapiEnv__throwPendingException(&Bun__thisFFIModuleNapiEnv)) return_value = 0;\n\
+                      \x20   else Bun__FFI__encodeCString(callFrame, &return_value);\n\
+                      \x20   NapiHandleScope__close(&Bun__thisFFIModuleNapiEnv, handleScope);\n",
+                )?;
+            }
+            writer.write_all(b"return (ZIG_REPR_TYPE)return_value;\n}\n\n")?;
+            return Ok(());
+        }
 
         if self.needs_handle_scope() {
             writer.write_all(
@@ -2510,15 +2529,23 @@ impl CompilerRT {
                 frame: *mut c_void,
                 invoke: *const c_void,
                 call: *mut c_void,
+                cstring_result: *mut JSValue,
             );
+            fn Bun__FFI__encodeCString(frame: *mut c_void, result: *mut JSValue);
         }
         if bun_jsc::js_threads::enabled() {
-            state
-                .add_symbol(
+            for (name, address) in [
+                (
                     zstr!("Bun__FFI__callWithThreads"),
                     Bun__FFI__callWithThreads as *const c_void,
-                )
-                .expect("unreachable");
+                ),
+                (
+                    zstr!("Bun__FFI__encodeCString"),
+                    Bun__FFI__encodeCString as *const c_void,
+                ),
+            ] {
+                state.add_symbol(name, address).expect("unreachable");
+            }
         }
         for (name, address) in [
             (zstr!("memset"), Self::memset as *const c_void),

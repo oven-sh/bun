@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1c5827f2f48c4b88b2baf95f14f7cb987950069584366665271cec97d6ee8f95.
+// Written against that file with the SHA-256 44df5a59fb3b137356c66b3599cdf2ad1b7f971589df3cf559fbb0cbccb836d9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -112,10 +112,13 @@ class JSCallback {
 const CString = ffi.CString;
 
 function toCString(v: number) {
+  if (USES_THREADS && typeof v === "string") return v;
   return v ? new CString(v) : null;
 }
 
-function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: string) {
+function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
+  // With `true` as `this` it copies the string itself, before another thread can free it: Bun__FFI__encodeCString().
+  const functionToCall: $Node.FFIFunction = USES_THREADS ? (...args) => symbol.$apply(true, args) : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it
@@ -162,8 +165,8 @@ function FFIBuilder(params: unknown[], functionToCall: $Node.FFIFunction, name: 
   Object.defineProperty(wrap, "name", {
     value: name,
   });
-  wrap.native = functionToCall;
-  wrap.ptr = functionToCall.ptr;
+  wrap.native = symbol;
+  wrap.ptr = symbol.ptr;
   return wrap;
 }
 

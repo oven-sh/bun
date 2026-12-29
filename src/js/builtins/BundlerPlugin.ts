@@ -125,8 +125,18 @@ export function runOnEndCallbacks(
 
   function addMessages(result: $Node.BundlerPlugin.Messages | undefined) {
     if (!$isObject(result)) return;
-    const errors = $isJSArray(result.errors) ? result.errors : [];
-    const warnings = $isJSArray(result.warnings) ? result.warnings : [];
+    const givenErrors = result.errors;
+    const errors =
+      givenErrors &&
+      ($isJSArray(givenErrors) || (USES_THREADS && !$isProxyObject(givenErrors) && $isArray(givenErrors)))
+        ? result.errors!
+        : [];
+    const givenWarnings = result.warnings;
+    const warnings =
+      givenWarnings &&
+      ($isJSArray(givenWarnings) || (USES_THREADS && !$isProxyObject(givenWarnings) && $isArray(givenWarnings)))
+        ? result.warnings!
+        : [];
     for (const message of $bindgen("bundler_plugin.bind.ts", "toBuildMessages")({ errors, warnings }) as unknown[]) {
       if (USES_THREADS) require("internal/threads").pushAtomically(logs, message);
       else $arrayPush(logs, message);
@@ -299,10 +309,15 @@ export function runSetupFunction(
   const self = this;
   function collectMessages(result: $Node.BundlerPlugin.Messages, messages: Required<$Node.BundlerPlugin.Messages>) {
     const { errors, warnings } = result;
-    if (USES_THREADS && messages === self.startMessages) {
-      const { pushAtomically } = require("internal/threads");
-      if ($isJSArray(errors)) for (const error of errors) pushAtomically(messages.errors, error);
-      if ($isJSArray(warnings)) for (const warning of warnings) pushAtomically(messages.warnings, warning);
+    if (USES_THREADS) {
+      const push =
+        messages === self.startMessages
+          ? require("internal/threads").pushAtomically
+          : (list: unknown[], message: unknown) => void $arrayPush(list, message);
+      // $isJSArray is false for an array that has been given to Thread.restrict.
+      if (!$isProxyObject(errors) && $isArray(errors)) for (const error of errors) push(messages.errors, error);
+      if (!$isProxyObject(warnings) && $isArray(warnings))
+        for (const warning of warnings) push(messages.warnings, warning);
       return;
     }
     if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
@@ -923,8 +938,18 @@ export function runOnLoadPlugins(
         }
 
         var { contents, loader = defaultLoader, resolveDir } = result as any;
-        const errors = $isJSArray(result.errors) ? result.errors : undefined;
-        const warnings = $isJSArray(result.warnings) ? result.warnings : undefined;
+        const givenErrors = result.errors;
+        const errors =
+          givenErrors &&
+          ($isJSArray(givenErrors) || (USES_THREADS && !$isProxyObject(givenErrors) && $isArray(givenErrors)))
+            ? result.errors
+            : undefined;
+        const givenWarnings = result.warnings;
+        const warnings =
+          givenWarnings &&
+          ($isJSArray(givenWarnings) || (USES_THREADS && !$isProxyObject(givenWarnings) && $isArray(givenWarnings)))
+            ? result.warnings
+            : undefined;
         if (errors || warnings) {
           $bindgen("bundler_plugin.bind.ts", "addMessages")(this, internalID, { errors, warnings });
           if (errors?.length) break;

@@ -55,10 +55,11 @@ static void take_from_shelf(P s) {
   }
   point_data(s, characters), ROPE(s)->right = ROPE(s)->kind = 0, note_store(s + 16);
 }
+INLINE B is_heap_crowded(void) { return state.used_pages * PAGE > (HEAP_END - HEAP) / 4; }
 // Only the caller has its address, so it need not wait for the end of the job. The earlier one, if any, may be the same.
 OUTLINE P shelve_new_string(P s, P earlier) {
   if (earlier && LEN(earlier) == LEN(s) && is_rope(earlier) && is_shelved(earlier) && matches_on_shelf(earlier, s, 0)) return earlier;
-  B is_crowded = state.used_pages * PAGE > (HEAP_END - HEAP) / 4 || (STRESSING && stress.seed % 2) || (INSPECTS(THE_REST) && shelf.length);
+  B is_crowded = is_heap_crowded() || (STRESSING && stress.seed % 2) || (INSPECTS(THE_REST) && shelf.length);
   if (!is_crowded || !has_shelf() || PAGE_OF(s)->size || P_R(s) % PAGE || EXTRA(s) & VIEW) return s;
   P rope = new_cell(sizeof(Rope), true);
   return state.cold_key = 0, put_on_shelf(P_R(rope), s, P_R(s)), PAGE_OF(s)->used = EVICTABLE, rope;

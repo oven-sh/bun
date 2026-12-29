@@ -143,6 +143,40 @@ const TEXTS_OF_JSON = `
     const s = JSON.stringify(Array.from({ length: 4 }, () => any().repeat(1 + below(9))));
     for (let k = 0, at = 0; k < 16; k++, at += below(7000) - 1500) console.log(digest(s.substr(at, below(1500))));
   }`;
+const PARSED_JSON = `
+  const pick = list => list[below(list.length)], units = ["a", "7", "-", "é", "€", "😀", "\\ud83d", "\\0", '"', "\\\\", "\\n", '":', "__proto__"];
+  // The lengths spell quotes and backslashes in a draft.
+  const text = () => pick([flat, lazy])(pick(units) + pick(["", pick(units)]), pick([0, 1, 2, 34, 92, 96, 97, 290, 348, 0x2222, 0x5c5c, below(3000)]));
+  const texts = Array.from({ length: 60 }, text), any = () => [s => s, s => s, s => s.slice(below(9)), s => s + pick(texts)][below(4)](pick(texts));
+  function value(depth) {
+    const items = Array.from({ length: depth && below(depth > 1 ? 5 : pick([5, 5, 40])) }, () => value(depth - 1));
+    if (!depth) return pick([any, any, any, () => below(99) / 4, () => null, () => true, () => undefined, () => new Date(below(1e9))])();
+    return pick([() => items, () => [[[[[[[[{ items }]]]]]]]], () => Object.fromEntries(items.map((v, n) => [pick([any(), "k" + n, "k" + n, n]), v]))])();
+  }
+  const show = v => (typeof v === "string" ? digest(v) : v && typeof v === "object" ? digest(Array.isArray(v) + Object.entries(v).flat().map(show).join()) : v);
+  const kept = [];
+  for (let n = 0; n < 150; n++) {
+    let own = any() + ".";
+    for (let k = 0; k < 2; k++) own += "ab", kept.push(JSON.stringify(below(9) ? [value(below(3)), own] : own, null, below(3))); /* pause */
+    if (n % 20 !== 19) continue;
+    for (const s of kept.splice(0)) {
+      const [first, second] = [JSON.parse(s), JSON.parse(s)];
+      for (let k = 0, last = first.at(-1); k < 3; k++) last += "!", state += last.charCodeAt(0);
+      if (Array.isArray(first)) first.fill(0);
+      console.log(show(second), digest(s), show(JSON.parse(s)), JSON.stringify(second) === JSON.stringify(JSON.parse(s)));
+    }
+    for (const wrong of ['"\\0"', '["\\0abcd"]', '{"\\0abcd":1}', '"\\\\\\0abcd"'])
+      try { console.log(JSON.parse(flat(wrong, 1))); } catch (e) { console.log(e.name); }
+  }`;
+const CLONED_JSON = `
+  const list = Array.from({ length: 5000 }, (_, n) => ({ n, text: (n + flat(" a line\\n", 50)).toUpperCase(), sign: "€" }));
+  const before = process.memoryUsage.rss(), all = Array.from({ length: 50 }, () => JSON.parse(JSON.stringify(list)));
+  console.log(process.memoryUsage.rss() - before < 50e6, all.every(copy => copy.every((o, n) => o !== list[n] && o.text === list[n].text)));`;
+// One wide character makes all lines wide, until they are read again. Half of them are equal.
+const CLONED_LINES = `
+  const lines = n => Buffer.from(Array.from({ length: 400 }, (_, k) => (k % 2 && n + " " + k) + flat("x", 500)).join("\\n") + "\\n€").toString().split("\\n");
+  const all = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify(lines(n)))), used = (Bun.gc(true), process.memoryUsage().heapUsed);
+  console.log(used < 33e6 || used, all.every((copy, n) => copy.join() === lines(n).join()));`;
 const UNREAD_JSON = `
   const list = [flat("a line\\n", 1e5), "€"], before = process.memoryUsage.rss();
   const all = Array.from({ length: 200 }, (_, n) => (JSON.stringify([list, n]) + "\\n").toWellFormed());
@@ -442,6 +476,7 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
       reads: IMPORTS + uses(`${USES} ¦ ${DYNAMIC_USES}`, true),
       sums: RANDOM,
       JSON: TEXTS_OF_JSON,
+      "parsed JSON": PARSED_JSON,
       repetitions: RANDOM_REPEATS,
       holders: ACROSS_JOBS,
       blocks: coldBlocks(1000, 40, "pause()"),
@@ -459,6 +494,10 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
     }
     test("random trees", () => agrees(TREES, checked, [{}, { BUN_STATIC_STRESS: "2" }]));
     test("JSON that is only encoded takes no room", () => agrees(UNREAD_JSON, flags, [{}], "1 true 200\n"));
+    test("JSON that has just been written is parsed", () =>
+      agrees(PARSED_JSON, checked, [{}, { BUN_STATIC_STRESS: "2" }, PORTABLE]));
+    test("a clone by way of JSON shares its long strings", () => agrees(CLONED_JSON, flags, [{}], "true true\n"));
+    test("and still has narrow ones, and one of each", () => agrees(CLONED_LINES, flags, [{}], "true true\n"));
     test("small pieces do not keep their texts", () => agrees(SMALL_PIECES, flags, [{}], "true 400\n"));
   }
   test("the states of a string are not copied", () => agrees(STATES, flags, [{}], "true\n"));

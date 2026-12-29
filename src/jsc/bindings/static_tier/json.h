@@ -226,6 +226,26 @@ static struct JSONStep { R from; Key key; R to; } json_steps[512];
 // The latest of those for short keys in ASCII, by their first bytes. With the text up to the colon, neither the end of a key nor its string is needed.
 static struct { u8 text[32]; R from, to; u16 size, place; } json_leaps[256];
 static u8 json_leap_numbers[2048], last_json_leap;
+// While the source is a draft: its strings, and how far they have been taken.
+static struct DraftGaps {
+  V strings;
+  u32 item;
+  // Or null, if it has been lengthened in place.
+  P next() {
+    expect_size(item < LEN(strings));
+    V s = ELEMENT(strings, item);
+    return LEN(s) == V_i64(ELEMENT(strings, item + 1)) ? V_P(s) : nullptr;
+  }
+  // The string itself, unless reading its characters would have given a better one.
+  template<typename Unit> static V as_read(P s) {
+    std::span units((const Unit*)DATA(s), LEN(s));
+    return shared_text(units.data(), units.size(), [&] {
+      P best = sizeof(Unit) == 2 && WTF::charactersAreAllLatin1(std::span((const char16_t*)DATA(s), LEN(s))) ? str_narrowed(DATA(s), LEN(s)) : s;
+      return LEN(s) > 24 || sizeof(Unit) == 1 ? best : interned(best == s ? str_narrowed(DATA(s), LEN(s)) : best);
+    });
+  }
+  static V as_read(P s) { return is_rope(s) ? P_V(s) : IS_WIDE(s) ? as_read<u16>(s) : as_read<u8>(s); }
+} draft_gaps;
 // With "is_utf8", the source is a range of bytes, so nothing may become a view of it.
 // With "is_tight", the result might not fit, so it looks at the heap after each stretch of the text.
 template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader {
@@ -393,6 +413,13 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     const u8* copy = (u8*)portion.bytes;
     return portion.size < 16 ? decode_any<true>((u16*)text + to, copy, copy + portion.size) : portion.convert(text + 2 * to, true);
   }
+  // Behind the zero. The result then shares the string with the value that was written.
+  [[gnu::noinline]] V string_of_gap() {
+    P s = draft_gaps.strings ? draft_gaps.next() : 0;
+    if (!s) return HOLE;
+    if (draft_gaps.item += 2, at += 5; unit() == ':') flatten(s);
+    return DraftGaps::as_read(s);
+  }
   [[gnu::noinline]] V escaped_string() {
     for (u64 start = text_begin(), to = start;;) {
       text_reserve(to, 1, sizeof(Unit) - 1);
@@ -413,7 +440,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
           code = isASCIIHexDigit(digit) ? code << 4 | toASCIIHexValue(digit) : -1;
         }
       }
-      if (code < 0) return text_reset(start), HOLE;
+      if (code < 0) return text_reset(start), sizeof(Unit) == 1 && !is_utf8 && !c ? string_of_gap() : HOLE;
       text_reserve(to, 1, code > 255), text_put(to++, code);
     }
   }
@@ -512,15 +539,21 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   Shape* follow(Shape* shape) {
     u64 end = plain_end(), length = end - at;
     const Unit* units = (Unit*)characters();
-    if (end == LEN(source) || units[end] != '"') return 0;
+    if (end == LEN(source) || units[end] != '"') return sizeof(Unit) == 1 && !is_utf8 && draft_gaps.strings && !units[at] ? follow_gap(shape) : 0;
     JSONStep& step = json_steps[mix((u64)shape + (length << 16 | units[at] << 8 | units[end - 1])) % std::size(json_steps)];
-    if (UNLIKELY(step.from != P_R((P)shape) || LEN(R_P(step.key)) != length || !goes_on_with(R_P(step.key)))) {
-      Key key = key_of(plain_string(at, length));
-      Shape* next = !(key & 1) && shape->count < i64_min(MAX_SHARED_KEYS, 96) && shape_find(shape, key) < 0 ? transition(shape, key, 0) : 0;
-      if (!next) return 0;
-      step = { P_R((P)shape), PROPERTIES(next)[shape->count].key, P_R((P)next) };
-    }
+    if (UNLIKELY(step.from != P_R((P)shape) || LEN(R_P(step.key)) != length || !goes_on_with(R_P(step.key))) && !learn_step(step, shape, key_of(plain_string(at, length)))) return 0;
     return at = end + 1, (Shape*)R_P(step.to);
+  }
+  INLINE B learn_step(JSONStep& step, Shape* shape, Key key) {
+    Shape* next = !(key & 1) && shape->count < i64_min(MAX_SHARED_KEYS, 96) && shape_find(shape, key) < 0 ? transition(shape, key, 0) : 0;
+    if (next) step = { P_R((P)shape), PROPERTIES(next)[shape->count].key, P_R((P)next) };
+    return next;
+  }
+  [[gnu::noinline]] Shape* follow_gap(Shape* shape) {
+    P s = draft_gaps.next();
+    JSONStep& step = json_steps[mix((u64)shape + ((u64)s << 16)) % std::size(json_steps)];
+    if (!s || is_rope(s) || ((step.from != P_R((P)shape) || R_P(step.key) != s) && !learn_step(step, shape, key_of(DraftGaps::as_read(s))))) return 0;
+    return draft_gaps.item += 2, at += 6, (Shape*)R_P(step.to);
   }
   // As "follow", and past the colon.
   [[gnu::noinline]] R learn_leap(R from, u32 place) {
@@ -623,8 +656,26 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   NEED(result != HOLE);
   return keep(a), result;
 }
+// A draft of JSONWriter is read as it is, so its text is never written out.
+OUTLINE V parse_draft(P s) {
+  if (!is_draft(s) || is_compressed(s) || is_repeat(s) || !program.reads_drafts) return HOLE;
+  // Only a new string can be shelved before the job ends.
+  if (is_heap_crowded()) return HOLE;
+  V draft = P_V(R_P(ROPE(s)->left)), strings = P_V(R_P(ROPE(s)->right));
+  // There is little to gain if it is short and has few characters in its gaps.
+  if (LEN(s) < 1 << 19 && LEN(draft) > LEN(s) - LEN(s) / 8 && !CHECKING) return HOLE;
+  // Wide strings may be copied as narrow ones.
+  if ((IS_WIDE(s) && !has_room(LEN(s))) || !str_can_be_flat(V_P(draft))) return HOLE;
+  flatten(draft), draft_gaps = { strings, FIRST_GAP };
+  V result = JSONReader<u8>::read(draft);
+  return draft_gaps = {}, keep(draft), keep(strings), result;
+}
 SHORTCUT(parse) {
-  NEED(is_text(a) && !b && (LIKELY(!is_rope(a)) || str_can_be_flat(V_P(a))));
+  NEED(is_text(a) && !b);
+  if (UNLIKELY(is_rope(a))) {
+    if (V result = parse_draft(V_P(a)); result != HOLE) return result;
+    NEED(str_can_be_flat(V_P(a)));
+  }
   flatten(a);
   if (UNLIKELY(LEN(a) > JSONReader<u8>::LONG_SOURCE)) TAIL parse_long_json(f, self, a, b, c, d);
   V stack = new_list(28), result = IS_WIDE(a) ? JSONReader<u16> { a, stack }.whole() : JSONReader<u8> { a, stack }.whole();

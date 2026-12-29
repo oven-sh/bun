@@ -28,6 +28,7 @@ template<typename Unit> PURE B same_units(const Unit* units, const u8* bytes, u6
 }
 // The records of a document repeat many of their values. So a string is looked for among those that have lately been read.
 static P shelve_new_string(P, P earlier);
+INLINE B is_heap_crowded(void);
 template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto make) {
   if (length < 2) return P_V(length ? str_unit(*units) : EMPTY);
   u32 hash = hash_of_samples((P)units, length * sizeof(Unit));
@@ -35,7 +36,8 @@ template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto
   if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == length && !is_rope(s))
     if (IS_WIDE(s) == sizeof(Unit) - 1 ? same_bytes(DATA(s), (P)units, length * sizeof(Unit)) : !IS_WIDE(s) && same_units(units, (u8*)DATA(s), length)) return P_V(s);
   P s = make();
-  if (UNLIKELY(LEN(s) > MAX_SMALL)) s = shelve_new_string(s, R_P(recent.string));
+  // It is not new if it has those very characters.
+  if (UNLIKELY(LEN(s) > MAX_SMALL) && DATA(s) != (P)units) s = shelve_new_string(s, R_P(recent.string));
   return recent = { P_R(s), hash }, has_recent_texts = true, P_V(s);
 }
 NO_ROOT u64 unshared_texts;

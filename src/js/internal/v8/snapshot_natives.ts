@@ -37,6 +37,18 @@ const createUnbufferedMeasure = $bindgen("Performance.bind.ts", "createUnbuffere
 let observe: Function;
 let restoredTimerIds: Set<number> | undefined;
 const eventFields = ["type", "bubbles", "cancelable", "composed", "defaultPrevented"];
+const durationFields = [
+  "years",
+  "months",
+  "weeks",
+  "days",
+  "hours",
+  "minutes",
+  "seconds",
+  "milliseconds",
+  "microseconds",
+  "nanoseconds",
+];
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const deserializeDetail = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
 
@@ -109,19 +121,26 @@ function prepare() {
     return [kind, create];
   }
   const readHeaders = createReader(Headers.prototype, "entries");
+  function createTextDescriber(namespace: string, name: string, method: string) {
+    const read = createReader(global[namespace][name].prototype, method);
+    return (object: unknown) => [namespace, [name, stringify(read(object)[0])]] as Description;
+  }
+  // toJSON() leaves out the units below seconds, the seconds of an offset, and the reference day or year.
+  function createTemporalDescriber(name: string) {
+    const { prototype } = global.Temporal[name];
+    if (name === "Duration") return createDescriber(name, prototype, ...durationFields);
+    if (name === "ZonedDateTime")
+      return createDescriber(name, prototype, "epochNanoseconds", "timeZoneId", "calendarId");
+    if (name !== "PlainYearMonth" && name !== "PlainMonthDay") return createTextDescriber("Temporal", name, "toJSON");
+    const { toString } = prototype;
+    return (object: unknown) =>
+      ["partialDate", [name, toString.$call(object, { calendarName: "always" })]] as Description;
+  }
   const brandedClasses = [
-    ...classNamesWithMethod(Intl, "resolvedOptions").map(name => [
-      "Intl",
-      name,
-      createReader(Intl[name].prototype, "resolvedOptions"),
-    ]),
-    ["Intl", "Locale", createReader(Intl.Locale.prototype, "toString")],
-    ...classNamesWithMethod(global.Temporal, "toJSON").map(name => [
-      "Temporal",
-      name,
-      createReader(global.Temporal[name].prototype, "toJSON"),
-    ]),
-  ] as [string, string, (object: unknown) => unknown[]][];
+    ...classNamesWithMethod(Intl, "resolvedOptions").map(name => createTextDescriber("Intl", name, "resolvedOptions")),
+    createTextDescriber("Intl", "Locale", "toString"),
+    ...classNamesWithMethod(global.Temporal, "toJSON").map(createTemporalDescriber),
+  ];
 
   describers = {
     __proto__: null!,
@@ -185,9 +204,8 @@ function prepare() {
     Object(object) {
       if (isRawJSON(object)) return ["rawJSON", [object.rawJSON]];
       for (let i = 0; i < brandedClasses.length; i++) {
-        const { 0: namespace, 1: name, 2: read } = brandedClasses[i];
         try {
-          return [namespace, [name, stringify(read(object)[0])]];
+          return brandedClasses[i](object);
         } catch {}
       }
     },
@@ -280,7 +298,18 @@ export default {
     rawJSON,
     Intl(name, options) {
       options = parse(options);
-      return name === "Locale" ? new Intl.Locale(options) : new Intl[name](options.locale, options);
+      if (name === "Locale") return new Intl.Locale(options);
+      // It would override `hourCycle`.
+      delete options.hour12;
+      return new Intl[name](options.locale, options);
+    },
+    Duration: (...fields) => Reflect.construct(global.Temporal.Duration, fields),
+    ZonedDateTime: (time, timeZone, calendar) => new global.Temporal.ZonedDateTime(time, timeZone, calendar),
+    partialDate(name, text) {
+      const { 1: year, 2: month, 3: day, 4: calendar } = /^(.+)-(\d\d)-(\d\d)\[u-ca=(.+)\]$/.exec(text)!;
+      return name === "PlainYearMonth"
+        ? new global.Temporal.PlainYearMonth(year, month, calendar, day)
+        : new global.Temporal.PlainMonthDay(month, day, calendar, year);
     },
     Temporal: (name, text) => global.Temporal[name].from(parse(text)),
   },

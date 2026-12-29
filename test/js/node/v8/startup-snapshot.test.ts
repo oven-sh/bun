@@ -128,6 +128,42 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     4,
   ],
   [
+    "a FileHandle that is closed",
+    `let file; require("fs").promises.open(__filename).then(opened => (file = opened).close());`,
+    `return file.fd`,
+    -1,
+  ],
+  [
+    "Temporal.Duration",
+    `const duration = new Temporal.Duration(1, 2, 3, 4, 5, 6, 7, 1500, 2500, 3500);`,
+    `return [duration, duration.seconds, duration.milliseconds, duration.microseconds, duration.nanoseconds]`,
+    ["P1Y2M3W4DT5H6M8.5025035S", 7, 1500, 2500, 3500],
+  ],
+  [
+    "other Temporal values",
+    `const make = () => [
+      new Temporal.PlainYearMonth(-20000, 1, "iso8601", 15),
+      new Temporal.PlainMonthDay(2, 3, "iso8601", 2001),
+      Temporal.ZonedDateTime.from("1952-10-15T23:59:59-11:20:00[Pacific/Niue]"),
+      new Temporal.PlainDateTime(1, 2, 3, 4, 5, 6, 7, 8, 9),
+    ];
+    const values = make();`,
+    `return make().map((value, i) => value.equals(values[i]))`,
+    [true, true, true, true],
+  ],
+  [
+    "hourCycle of Intl.DateTimeFormat",
+    `const formats = ["h11", "h12", "h23", "h24"].map(hourCycle => new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle }));`,
+    `return formats.map(format => format.resolvedOptions().hourCycle)`,
+    ["h11", "h12", "h23", "h24"],
+  ],
+  [
+    "a FinalizationRegistry that looks like that of FileHandle",
+    `const registry = new FinalizationRegistry(function onFileHandleCollected() {}), target = {}; registry.register(target, { fd: 3 }, target);`,
+    `return registry.unregister(target)`,
+    true,
+  ],
+  [
     "frozen arrays",
     `const arrays = [[], [1], [1.5], [{}], [1, , 3], Array(1000).fill("a")].map(Object.freeze);`,
     `return arrays.map(a => Object.isFrozen(a) && !Reflect.set(a, 0, 0) && !Reflect.set(a, "length", 0) && [a.length, { ...a }])`,
@@ -579,6 +615,21 @@ test.concurrent("a built-in whose load throws", async () => {
   expect(await runWithPermission()).toMatchObject({ stdout: '"ERR_ACCESS_DENIED"', stderr: "", exitCode: 0 });
 });
 
+test.concurrent("keeps an open FileHandle of a file in memory", async () => {
+  using dir = tempDir("snapshot", {
+    "builder.js": withMain(
+      `const vfs = require("node:vfs").create();
+      vfs.writeFileSync("/a", "in memory");
+      let file;
+      require("fs").promises.open(require("path").join(vfs.mount(), "a")).then(opened => (file = opened));`,
+      `return file.readFile("utf8")`,
+    ),
+  });
+  const args = ["--experimental-vfs", "--snapshot-blob", "a.blob"];
+  expect(await run(String(dir), [...args, "--build-snapshot", "builder.js"])).toMatchObject({ exitCode: 0 });
+  expect(await run(String(dir), args)).toMatchObject({ stdout: '"in memory"', exitCode: 0 });
+});
+
 test.concurrent("one call ends the counter or timer of a console label", async () => {
   using dir = tempDir("snapshot", {
     "builder.js": withMain(
@@ -604,6 +655,10 @@ test.concurrent.each([
   [
     `globalThis.kept = require("crypto").createHash("sha1");`,
     "An instance of Hash is not supported. It is reached through globalThis > kept",
+  ],
+  [
+    `require("fs").promises.open(__filename).then(file => (globalThis.kept = file));`,
+    "An open FileHandle is not supported. It is reached through globalThis > kept",
   ],
   [`globalThis.kept = (function* () {})();`, "A generator object that has not finished is not supported"],
   [`globalThis.kept = require("vm").createContext({});`, "An instance of NodeVMGlobalObject is not supported"],

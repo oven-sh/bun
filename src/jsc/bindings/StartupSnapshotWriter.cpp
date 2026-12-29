@@ -1455,6 +1455,16 @@ private:
         put(tokens, promise->flags() & (JSPromise::isHandledFlag | JSPromise::isFirstResolvingFunctionCalledFlag));
     }
 
+    // A FileHandle is a plain object, which is registered until close() is called. A descriptor of node:vfs (VFS_FD_MASK) is not the system's.
+    bool closesFile(JSFinalizationRegistry* registry, JSValue held)
+    {
+        auto* callback = dynamicDowncast<JSFunction>(registry->callback());
+        if (!callback || callback->isHostFunction() || !isInBuiltinCode(callback->jsExecutable()) || callback->name(vm) != "onFileHandleCollected"_s)
+            return false;
+        JSValue fd = held.isObject() ? asObject(held)->getDirect(vm, WebCore::builtinNames(vm).fdPublicName()) : JSValue();
+        return fd && fd.isNumber() && fd.asNumber() < 0x40000000;
+    }
+
     void addRegistrations(JSFinalizationRegistry* registry)
     {
         Vector<JSFinalizationRegistry::LiveRegistration> registrations;
@@ -1463,7 +1473,7 @@ private:
             registrations = registry->liveRegistrations(locker);
         }
         for (auto& registration : registrations)
-            m_weakEntries.append({ m_current, registration.target, Operation::Register, registration.heldValue, registration.unregisterToken ? JSValue(registration.unregisterToken) : jsUndefined() });
+            m_weakEntries.append({ m_current, registration.target, Operation::Register, registration.heldValue, registration.unregisterToken ? JSValue(registration.unregisterToken) : jsUndefined(), none, closesFile(registry, registration.heldValue) });
     }
 
     void putLastOperations(Tokens& tokens, JSCell* cell, const State& baseline, const State& state)
@@ -2408,6 +2418,11 @@ private:
                     m_weakEntries.append(entry);
                     continue;
                 }
+                if (entry.isOpenFile) {
+                    SetForScope current(m_current, itemForCell(entry.key));
+                    refuse("An open FileHandle"_s);
+                    continue;
+                }
                 SetForScope current(m_current, entry.owner);
                 Tokens tokens;
                 put(tokens, entry.operation);
@@ -2547,6 +2562,7 @@ private:
         JSValue value;
         JSValue token;
         unsigned ownerName { none };
+        bool isOpenFile { false };
     };
 
     Recorder& m_recorder;

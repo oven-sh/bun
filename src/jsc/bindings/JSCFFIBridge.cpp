@@ -206,7 +206,7 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 
     // Converting an object to a small integer would call its valueOf().
     if (type <= JSC::FFI::Type::Uint32 && value.isObject()) {
-        JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\''));
+        JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\'').impl());
         *threw = true;
         return 0;
     }

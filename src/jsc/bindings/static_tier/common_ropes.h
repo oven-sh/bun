@@ -16,7 +16,7 @@ template<typename Text> struct RopePiece { Text text; u64 at, length; };
 static B is_first_sum_of(P owner) { return !(EXTRA(owner) & BUFFER) && is_common(owner) && !PAGE_OF(owner)->outgrown && (PAGE_OF(owner)->outgrown = true); }
 
 // Those of the latest message that were left as ropes. See "prepare_for_engine".
-NO_ROOT struct { u64 turns, count, bytes; } waiting_sums;
+NO_ROOT struct { u64 count, bytes; } waiting_sums;
 
 // The ropes of the two sides. "in_common" takes a piece that is no sum, and returns a flat string that starts with it, or null.
 // "flatten_in_common" returns the same for a sum. It only takes a new cell if the old one is outgrown, or if it is told to.
@@ -260,18 +260,29 @@ RARE void make_room_for_flat(i64 coming) {
   begin_pressure(coming, true), (u64)__builtin_frame_address(0) >= HEAP ? (void)collect_both() : collect(AMID_OBJECT);
   least = Natives::Memory::measure(coming).own;
 }
-RARE void make_room_for_sums(void) {
-  i64 coming = 0;
+static i64 size_of_waiting_sums(auto counts) {
+  i64 bytes = 0;
   for (auto& item : BRIDGE.outgoing.subspan(BRIDGE.start))
-    if (P s = item.pointer; (u64)s >= HEAP && TAG(s) == STRING_TAG && LEN(s) > HUGE_TEXT && OwnRopes::has_pieces(s)) coming += size_when_flat(s);
-  make_room_for_flat(coming);
+    if (P s = item.pointer; (u64)s >= HEAP && TAG(s) == STRING_TAG && OwnRopes::has_pieces(s) && counts(s)) bytes += size_when_flat(s);
+  return bytes;
+}
+// Either side may be about to flatten those that have not crossed yet. So this does for all of them what "makes_room_to_read" does for one.
+RARE void make_room_for_sums(void) {
+  BRIDGE.has_waiting_sums = false;
+  i64 coming = size_of_waiting_sums([](P s) { return !crossed_sum_of(s); });
+  // A string that only grows needs no copy, and must not collect each time.
+  if (fresh_bytes + coming > FIRST_CHECK)
+    if (auto level = Natives::Memory::measure(coming); level.reserve && level.left - coming < level.reserve)
+      coming = size_of_waiting_sums([](P s) { return !crossed_sum_of(s) && !flattens_in_place(s); });
+  coming && is_collection_urgent(coming) ? collect(AMID_OBJECT | FULLY) : collect_between_items();
+  if (has_little_memory) make_room_for_flat(size_of_waiting_sums([](P s) { return LEN(s) > HUGE_TEXT; }));
 }
 // As it joins a message. A long sum stays a rope for now. If it then does not cross in its pieces, it is flattened where nothing can collect.
 // So only a few of each message wait, and the room for those is made here.
 RARE void prepare_for_engine(P rope) {
-  auto& [turns, count, bytes] = waiting_sums;
+  auto& [count, bytes] = waiting_sums;
   if (!the_bridge || !may_be_common(LEN(rope), IS_WIDE(rope)) || !OwnRopes::has_pieces(rope)) return flatten_first(rope);
-  if (crossed_sums(); std::exchange(turns, BRIDGE.turns) != BRIDGE.turns) count = bytes = 0;
+  if (crossed_sums(); !std::exchange(BRIDGE.has_waiting_sums, true)) count = bytes = 0;
   if (++count > 8) return (void)gets_flat(rope);
   is_collection_overdue() ? collect(AMID_OBJECT | FULLY) : collect_between_items();
   if (bytes += size_when_flat(rope); lacks_pages_for(bytes) && is_rope(rope) && !flattens_in_place(rope)) finds_room(bytes);

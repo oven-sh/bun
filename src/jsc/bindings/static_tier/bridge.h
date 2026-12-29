@@ -173,7 +173,7 @@ struct Bridge {
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   // See common_ropes.h.
   struct CrossedSums* crossed_sums { nullptr };
-  B must_share { false };
+  B must_share { false }, has_waiting_sums { false };
   HashMap<u64, JSC::Symbol*> symbols;
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
@@ -2444,7 +2444,7 @@ OUTLINE void forget_released_bytes(void) {
 // Its frame must have no variables. The previous string of the engine would show through them while room is made for the next.
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(lean.is_on)) make_room_for_message();
-  if (UNLIKELY(has_little_memory) && has_crossed_sums()) make_room_for_sums();
+  if (UNLIKELY(BRIDGE.has_waiting_sums)) make_room_for_sums();
   if (UNLIKELY(STRESSING || program.inspects)) take_census(false);
   if (STRESSING && stress.drops) drop_wrappers();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++, BRIDGE.is_program_waiting = true;

@@ -91,6 +91,8 @@ JSC::JSObject* createError(JSC::JSGlobalObject* globalObject, ErrorCode code, co
 JSC::JSObject* createError(JSC::JSGlobalObject* globalObject, ErrorCode code, MessageBuilder& message);
 JSC::JSObject* createError(Zig::GlobalObject* globalObject, ErrorCode code, JSC::JSValue message);
 JSC::JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, JSValue message, JSValue options);
+// Whether createError() made it. A program can give its own errors the same `code` property.
+bool isCreatedWithCode(JSC::JSGlobalObject* globalObject, JSC::JSObject* error, ErrorCode code);
 // Given a node:vm context, createError() makes an error of the main realm and this one of the context. A null `message` becomes `RangeError: Out of memory`.
 JSC::JSObject* createErrorInRealm(JSC::JSGlobalObject* realm, ErrorCode code, const WTF::String& message);
 // Throws ERR_INVALID_THIS describing `thisValue` ("…but received an instance of X"); if describing

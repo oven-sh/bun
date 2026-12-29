@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
-import { existsSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 async function run(cwd: string, args: string[], env: Record<string, string | undefined> = {}, argv0?: string) {
@@ -151,6 +151,12 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       run(String(dir), ["build", "index.js", "--permission"]),
       run(String(dir), ["--conditions", "test", "build", "--permission", "index.js"]),
       run(String(dir), ["--permission", "exec", "cat secret.txt"]),
+      run(String(dir), ["exec", "--cwd", ".", "--permission", "cat secret.txt"]),
+      run(String(dir), ["exec", "cat secret.txt", "--permission"]),
+      run(String(dir), ["--permission", "x", "--no-install", "tool"]),
+      ...["install", "add", "remove", "update"].map(command =>
+        run(String(dir), [command, "./none", "--node-options=--permission"]),
+      ),
       ...["BUN_OPTIONS", "NODE_OPTIONS"].flatMap(name =>
         [["build", "index.js"], ["exec", "cat secret.txt"], ["install"]].map(args =>
           run(String(dir), args, { [name]: "--no-deprecation --permission" }),
@@ -158,7 +164,48 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       ),
     ]);
     const refused = { stdout: "", stderr: "error: --permission can't be used with this command", exitCode: 1 };
-    expect(results).toEqual(Array(12).fill(refused));
+    expect(results).toEqual(Array(19).fill(refused));
+  });
+
+  // The tool is a shell script.
+  describe.skipIf(isWindows).each(["bunx", "bun x"])("%s passes the flag on only after the tool's name", command => {
+    const refused = { stdout: "", stderr: "error: --permission can't be used with this command", exitCode: 1 };
+    test.each([
+      ["tool --permission a", {}, { stdout: "--permission a", stderr: "", exitCode: 0 }],
+      ["--cwd . tool --permission=a", {}, { stdout: "--permission=a", stderr: "", exitCode: 0 }],
+      ["--permission tool", {}, refused],
+      ["--cwd . --permission tool", {}, refused],
+      ["--cwd . --node-arg --permission tool", {}, refused],
+      ["--node-arg=--permission tool", {}, refused],
+      ["--node-options=--permission tool", {}, refused],
+      ["'--node-options=--no-warnings --permission' tool", {}, refused],
+      [`'--node-options=--permission "' tool`, {}, refused],
+      [
+        "--node-options=--experimental_permission=true tool",
+        {},
+        { ...refused, stderr: "error: --experimental-permission can't be used with this command" },
+      ],
+      ["--node-arg '--permission --allow-net' tool", {}, refused],
+      ["--config.nodeOptions=--permission tool", {}, refused],
+      ["--config.node-options=--permission tool", {}, refused],
+      ["tool", { BUN_OPTIONS: "--node-options=--permission" }, refused],
+      [
+        "--node-options '--permission --allow-net' tool",
+        {},
+        {
+          ...refused,
+          stderr: "error: bunx has no --permission --allow-net flag. Flags for the package go after its name.",
+        },
+      ],
+      ["--node-options=--no-warnings tool a", {}, { stdout: "a", stderr: "", exitCode: 0 }],
+      ["tool --node-options=--permission", {}, { stdout: "--node-options=--permission", stderr: "", exitCode: 0 }],
+      ["tool", { BUN_OPTIONS: "--permission" }, refused],
+    ])("%s %j", async (args, env, expected) => {
+      using dir = tempDir("permission", { "package.json": "{}", "node_modules/.bin/tool": '#!/bin/sh\necho "$@"' });
+      chmodSync(join(String(dir), "node_modules/.bin/tool"), 0o755);
+      const [argv0, ...rest] = `${command} --no-install ${args}`.match(/'.*?'|\S+/g)!.map(it => it.replaceAll("'", ""));
+      expect(await run(String(dir), rest, env, argv0)).toEqual(expected);
+    });
   });
 
   test.each([`--smol '--permission'`, `--permission "--allow-fs-read=a b"`])("BUN_OPTIONS=%s", async BUN_OPTIONS => {

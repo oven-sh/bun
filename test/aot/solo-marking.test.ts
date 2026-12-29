@@ -98,4 +98,34 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
       });
     });
   }
+
+  // Its 17 million objects take too long in those builds.
+  test.skipIf(isASAN || isDebug)("does not visit many large arrays in one pause", async () => {
+    const length = 50_000;
+    using dir = tempDir("aot-solo-marking-arrays", {
+      "main.js": `
+        globalThis.kept = Array.from({ length: 40 }, () => Array.from({ length: ${length} }, (_, i) => ({ i })));
+        for (let i = 0; i < 3e4; i++) globalThis.last = Array.from({ length: 500 }, (_, k) => ({ k }));
+        console.log(kept.length);`,
+    });
+    const command = [bunExe(), "compile", "main.js", "--outfile", executable("arrays")];
+    expect(await run(command, String(dir), { ...bunEnv, BUN_DEBUG_TEST_AOT_THREADS: undefined })).toMatchObject({
+      exitCode: 0,
+    });
+    const { stdout, stderr, exitCode } = await run([executable("arrays")], String(dir), {
+      ...bunEnv,
+      BUN_JSC_logGC: "1",
+      BUN_JSC_numberOfGCMarkers: "1",
+      BUN_JSC_useGenerationalGC: "0",
+      BUN_JSC_gcIncrementScale: "0",
+      BUN_JSC_useStochasticMutatorScheduler: "1",
+      BUN_JSC_gcPauseScale: "0",
+      BUN_JSC_minimumGCPauseMS: "0.3",
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "40\n", exitCode: 0 });
+    // Each pause logs how many cells wait for a visit. An array that has been visited adds its elements.
+    const waiting = Array.from(stderr.matchAll(/ (\d+)\+\d+ /g), match => Number(match[1]));
+    expect(waiting.length).toBeGreaterThan(1);
+    expect(Math.max(...waiting.map((count, i) => count - (waiting[i - 1] ?? 0)))).toBeLessThan(4 * length);
+  });
 });

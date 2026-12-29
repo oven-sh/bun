@@ -25,9 +25,20 @@ macro_rules! alloc_print {
     };
 }
 
+/// More than S3 takes in a URL. A client of the program can choose the value, and signing copies it many times.
+const MAX_ENCODED_LEN: usize = 16 * 1024;
+/// Room for each encoded value at its limit.
+const MAX_PRINTED_LEN: usize = 8 * MAX_ENCODED_LEN;
+
 /// Format into `buf`, or on the heap if `buf` is too short.
-fn print_in<'b>(buf: &'b mut [u8], args: fmt::Arguments<'_>) -> Cow<'b, [u8]> {
-    buf_print(buf, args).map_or_else(|_| fmt::format(args).into_bytes().into(), Cow::Borrowed)
+fn print_in<'b>(buf: &'b mut [u8], args: fmt::Arguments<'_>) -> Result<Cow<'b, [u8]>, fmt::Error> {
+    if let Ok(printed) = buf_print(buf, args) {
+        return Ok(Cow::Borrowed(printed));
+    }
+    if bun_core::fmt::count(args) > MAX_PRINTED_LEN {
+        return Err(fmt::Error);
+    }
+    Ok(Cow::Owned(fmt::format(args).into_bytes()))
 }
 
 use bun_core::fmt::hex_lower as HexLower;
@@ -393,8 +404,10 @@ impl S3Credentials {
         let mut normalized_path_buffer = [0u8; MAX_KEY_LEN + 63 + 2];
         let mut path_buffer = [0u8; MAX_KEY_LEN];
         let mut bucket_buffer = [0u8; 63];
-        let bucket: &[u8] = &encode_uri_component::<false>(bucket, &mut bucket_buffer);
-        let path: &[u8] = &encode_uri_component::<false>(path, &mut path_buffer);
+        let bucket: &[u8] =
+            &encode_in::<false>(bucket, &mut bucket_buffer).map_err(|_| SignError::InvalidPath)?;
+        let path: &[u8] =
+            &encode_in::<false>(path, &mut path_buffer).map_err(|_| SignError::InvalidPath)?;
         // This one has to fit as it is sent, so that no longer key gets a wrong name.
         if self.path_syntax == PathSyntax::Url && path.len() > MAX_KEY_LEN {
             return Err(SignError::InvalidPath);
@@ -456,7 +469,8 @@ impl S3Credentials {
                 break 'brk print_in(
                     &mut normalized_path_buffer,
                     format_args!("{}/{}", BStr::new(extra_path), BStr::new(path)),
-                );
+                )
+                .map_err(|_| SignError::InvalidPath)?;
             } else {
                 break 'brk print_in(
                     &mut normalized_path_buffer,
@@ -466,7 +480,8 @@ impl S3Credentials {
                         BStr::new(bucket),
                         BStr::new(path)
                     ),
-                );
+                )
+                .map_err(|_| SignError::InvalidPath)?;
             }
         };
         let normalized_path: &[u8] = &normalized_path;
@@ -520,12 +535,13 @@ impl S3Credentials {
                     break 'brk_sign cached;
                 }
                 // not cached yet lets generate a new one
-                let aws4_key = print_in(
+                let aws4_key = buf_print(
                     &mut tmp_buffer,
                     format_args!("AWS4{}", BStr::new(&self.secret_access_key)),
-                );
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
                 let sig_date = bun_sha_hmac::generate(
-                    &aws4_key,
+                    aws4_key,
                     amz_day,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
@@ -561,21 +577,35 @@ impl S3Credentials {
             if sign_query {
                 let mut token_encoded_buffer = [0u8; 2048];
                 let encoded_session_token = &session_token
-                    .map(|token| encode_uri_component::<true>(token, &mut token_encoded_buffer));
+                    .map(|token| encode_in::<true>(token, &mut token_encoded_buffer))
+                    .transpose()
+                    .map_err(|_| SignError::InvalidSessionToken)?;
 
+                // MD5 as base64 (which is required for AWS SigV4) is always 44, when encoded its always 46 (44 + ==)
                 let mut content_md5_encoded_buffer = [0u8; 128];
-                let encoded_content_md5 = &(content_md5.as_deref())
-                    .map(|md5| encode_uri_component::<true>(md5, &mut content_md5_encoded_buffer));
+                let mut encoded_content_md5: Option<&[u8]> = None;
+                if let Some(content_md5_value) = content_md5.as_deref() {
+                    encoded_content_md5 = Some(
+                        encode_uri_component::<true>(
+                            content_md5_value,
+                            &mut content_md5_encoded_buffer,
+                        )
+                        .map_err(|_| SignError::FailedToGenerateSignature)?,
+                    );
+                }
 
                 // Encode response override parameters for presigned URLs
                 let mut content_disposition_encoded_buffer = [0u8; 512];
-                let encoded_content_disposition = &content_disposition.map(|cd| {
-                    encode_uri_component::<true>(cd, &mut content_disposition_encoded_buffer)
-                });
+                let encoded_content_disposition = &content_disposition
+                    .map(|cd| encode_in::<true>(cd, &mut content_disposition_encoded_buffer))
+                    .transpose()
+                    .map_err(|_| SignError::FailedToGenerateSignature)?;
 
                 let mut content_type_encoded_buffer = [0u8; 256];
                 let encoded_content_type = &content_type
-                    .map(|ct| encode_uri_component::<true>(ct, &mut content_type_encoded_buffer));
+                    .map(|ct| encode_in::<true>(ct, &mut content_type_encoded_buffer))
+                    .transpose()
+                    .map_err(|_| SignError::FailedToGenerateSignature)?;
 
                 // Build query parameters in alphabetical order for AWS Signature V4 canonical request
                 let canonical = 'brk_canonical: {
@@ -638,12 +668,13 @@ impl S3Credentials {
                             BStr::new(&host),
                             BStr::new(aws_content_hash)
                         ),
-                    );
+                    )
+                    .map_err(|_| SignError::NoSpaceLeft)?;
                 };
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
                 bun_sha_hmac::SHA256::hash(&canonical, &mut sha_digest);
 
-                let sign_value = print_in(
+                let sign_value = buf_print(
                     &mut tmp_buffer,
                     format_args!(
                         "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
@@ -653,11 +684,12 @@ impl S3Credentials {
                         service_name,
                         HexLower(&sha_digest)
                     ),
-                );
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
 
                 let signature = bun_sha_hmac::generate(
                     &sig_date_region_service_req,
-                    &sign_value,
+                    sign_value,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
                 )
@@ -745,11 +777,12 @@ impl S3Credentials {
                         signed_headers,
                     )
                 });
-                let canonical = print_in(&mut tmp_buffer, format_args!("{canonical}"));
+                let canonical = print_in(&mut tmp_buffer, format_args!("{canonical}"))
+                    .map_err(|_| SignError::NoSpaceLeft)?;
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
                 bun_sha_hmac::SHA256::hash(&canonical, &mut sha_digest);
 
-                let sign_value = print_in(
+                let sign_value = buf_print(
                     &mut tmp_buffer,
                     format_args!(
                         "AWS4-HMAC-SHA256\n{}\n{}/{}/{}/aws4_request\n{}",
@@ -759,11 +792,12 @@ impl S3Credentials {
                         service_name,
                         HexLower(&sha_digest)
                     ),
-                );
+                )
+                .map_err(|_| SignError::NoSpaceLeft)?;
 
                 let signature = bun_sha_hmac::generate(
                     &sig_date_region_service_req,
-                    &sign_value,
+                    sign_value,
                     bun_sha_hmac::Algorithm::Sha256,
                     &mut hmac_sig_service,
                 )
@@ -1033,21 +1067,31 @@ pub fn guess_region(endpoint: &[u8]) -> &[u8] {
 // URI encoding helpers
 // ──────────────────────────────────────────────────────────────────────────
 
+#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
+pub enum EncodeError {
+    #[error("BufferTooSmall")]
+    BufferTooSmall,
+}
+
 /// Encode into `buffer`, or on the heap if `buffer` is too short.
+fn encode_in<'b, const ENCODE_SLASH: bool>(
+    input: &[u8],
+    buffer: &'b mut [u8],
+) -> Result<Cow<'b, [u8]>, EncodeError> {
+    if let Ok(encoded) = encode_uri_component::<ENCODE_SLASH>(input, buffer) {
+        return Ok(Cow::Borrowed(encoded));
+    }
+    let mut heap = vec![0u8; MAX_ENCODED_LEN.min(input.len() * 3)];
+    let len = encode_uri_component::<ENCODE_SLASH>(input, &mut heap)?.len();
+    heap.truncate(len);
+    Ok(Cow::Owned(heap))
+}
+
 pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
     input: &[u8],
     buffer: &'b mut [u8],
-) -> Cow<'b, [u8]> {
-    if let Some(len) = encode_if_fits::<ENCODE_SLASH>(input, buffer) {
-        return Cow::Borrowed(&buffer[..len]);
-    }
-    let mut heap = vec![0u8; input.len() * 3];
-    let len = encode_if_fits::<ENCODE_SLASH>(input, &mut heap);
-    heap.truncate(len.expect("a byte takes at most three"));
-    Cow::Owned(heap)
-}
-
-fn encode_if_fits<const ENCODE_SLASH: bool>(input: &[u8], buffer: &mut [u8]) -> Option<usize> {
+) -> Result<&'b [u8], EncodeError> {
+    // returns a borrow into `buffer`; caller must not reuse buffer while result is live.
     let mut written: usize = 0;
 
     for &c in input {
@@ -1055,7 +1099,7 @@ fn encode_if_fits<const ENCODE_SLASH: bool>(input: &[u8], buffer: &mut [u8]) -> 
             // RFC 3986 Unreserved Characters (do not encode)
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 if written >= buffer.len() {
-                    return None;
+                    return Err(EncodeError::BufferTooSmall);
                 }
                 buffer[written] = c;
                 written += 1;
@@ -1064,14 +1108,14 @@ fn encode_if_fits<const ENCODE_SLASH: bool>(input: &[u8], buffer: &mut [u8]) -> 
             _ => {
                 if !ENCODE_SLASH && (c == b'/' || c == b'\\') {
                     if written >= buffer.len() {
-                        return None;
+                        return Err(EncodeError::BufferTooSmall);
                     }
                     buffer[written] = if c == b'\\' { b'/' } else { c };
                     written += 1;
                     continue;
                 }
                 if written + 3 > buffer.len() {
-                    return None;
+                    return Err(EncodeError::BufferTooSmall);
                 }
                 buffer[written] = b'%';
                 buffer[written + 1] = bun_core::fmt::hex_char_upper(c >> 4);
@@ -1081,7 +1125,8 @@ fn encode_if_fits<const ENCODE_SLASH: bool>(input: &[u8], buffer: &mut [u8]) -> 
         }
     }
 
-    Some(written)
+    // `written <= buffer.len()` by construction; safe sub-slice of the owning buffer.
+    Ok(&buffer[..written])
 }
 
 fn normalize_name(name: &[u8]) -> &[u8] {
@@ -1107,10 +1152,14 @@ pub enum SignError {
     InvalidEndpoint,
     #[error("EndpointHasNoHost")]
     EndpointHasNoHost,
+    #[error("InvalidSessionToken")]
+    InvalidSessionToken,
     #[error("InvalidHeaderValue")]
     InvalidHeaderValue,
     #[error("FailedToGenerateSignature")]
     FailedToGenerateSignature,
+    #[error("NoSpaceLeft")]
+    NoSpaceLeft,
 }
 
 impl<'a> Default for SignOptions<'a> {

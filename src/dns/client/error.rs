@@ -53,4 +53,9 @@ impl Error {
             Error::EAI_AGAIN => "DNS_EAI_AGAIN",
         }
     }
+
+    /// Only `Bun.dns` has the `DNS_`.
+    pub fn code_without_prefix(self) -> &'static str {
+        &self.code()["DNS_".len()..]
+    }
 }

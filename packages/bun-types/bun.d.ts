@@ -1662,7 +1662,7 @@ declare module "bun" {
       /**
        * Configure heading IDs and autolink headings. Pass `true` to enable both
        * heading IDs and autolink headings, or an object to configure individually.
-       * `autolink` needs `ids: true`.
+       * `autolink` needs `ids: true`, and only applies to `html()`.
        *
        * @example
        * ```ts
@@ -1676,13 +1676,9 @@ declare module "bun" {
     }
 
     /**
-     * Options for `render()` and `react()`. `tagFilter` and heading autolinks
-     * change the HTML that `html()` writes, so they only apply there.
+     * Options for `render()` and `react()`. Only `html()` has `tagFilter`.
      */
-    interface ParserOptions extends Omit<Options, "tagFilter" | "headings"> {
-      /** Generate heading IDs. Pass `true` or `{ ids: true }`. Default: `false`. */
-      headings?: boolean | { ids?: boolean };
-    }
+    interface ParserOptions extends Omit<Options, "tagFilter"> {}
 
     /** A component that accepts props `P`: a function, class, or HTML tag name. */
     type Component<P = {}> = string | ((props: P) => any) | (new (props: P) => any);

@@ -524,7 +524,7 @@ impl Outcome {
                 NodeRequest::failed(number(UV_EAI_NONAME))
             }
             (&Self::Client(Err(error)), _) => {
-                let code = bun::String::static_(answer_jsc::code_without_prefix(error));
+                let code = bun::String::static_(error.code_without_prefix());
                 NodeRequest::failed(code.to_js(global)?)
             }
         })

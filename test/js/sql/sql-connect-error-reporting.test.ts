@@ -27,7 +27,6 @@ import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import type net from "node:net";
 import path from "node:path";
-import { getSystemErrorMap } from "node:util";
 import {
   closedPort,
   listeningServer,
@@ -63,8 +62,6 @@ function connectError(url: string, connectionTimeout = long) {
   return errorOfConnect(new SQL({ url, max: 1, connectionTimeout }));
 }
 
-const errnoOf = (code: string) => [...getSystemErrorMap()].find(([, [name]]) => name === code)![0];
-
 function postgresAuthOkAndReady(socket: net.Socket) {
   socket.write(Buffer.concat([pgAuthenticationOk(), pgReadyForQuery()]));
 }
@@ -80,66 +77,50 @@ test("postgres: connection refused is reported distinctly and fails fast", async
 describe.concurrent.each([
   ["postgres", "PostgresError", "ERR_POSTGRES_CONNECTION_REFUSED"],
   ["mysql", "MySQLError", "ERR_MYSQL_CONNECTION_REFUSED"],
-] as const)("%s: a refused connection names its cause", (adapter, name, code) => {
+] as const)("%s: a refused connection says why", (adapter, name, code) => {
   const ErrorClass = SQL[name];
   const client = (options: SQL.Options) =>
     new SQL({ ...options, adapter, max: 1, connectionTimeout: long } as SQL.Options);
 
-  type Cause = { code: string; errno: number; syscall: string; message: string };
-  async function expectFailure(options: SQL.Options, message: string, cause: Cause) {
+  async function expectFailure(options: SQL.Options, message: string) {
     const onclose = mock();
     const err = await errorOfConnect(client({ ...options, onclose }));
     expect(onclose.mock.calls[0][0]).toBe(err);
     expect(err).toBeInstanceOf(ErrorClass);
-    expect(err.cause).toBeInstanceOf(Error);
-    const header = cause.message.startsWith(cause.code) ? cause.message : `error: ${cause.message}`;
-    // Native code makes both with no stack frames, so the print has no source of Bun's own modules.
-    expect(Bun.inspect(err, { colors: false })).toBe(
-      `${name}: ${message}\n code: "${code}"\n\n\n` +
-        `${header}\n syscall: "${cause.syscall}",\n   errno: ${cause.errno},\n    code: "${cause.code}"\n\n`,
-    );
-    const fields = (it: Error) => ({ ...it, message: it.message, stack: it.stack });
-    expect(fields(err)).toStrictEqual({ name, code, message, stack: `${name}: ${message}` });
-    expect(fields(err.cause)).toStrictEqual({ ...cause, stack: `Error: ${cause.message}` });
+    // Native code makes the error with no stack frames, so the print has no source of Bun's own modules.
+    expect(Bun.inspect(err, { colors: false })).toBe(`${name}: ${message}\n code: "${code}"\n\n`);
+    // The `h3` package hands `err.cause || err` to its hooks, and retry loops look for `code` at the end of the chain.
+    expect({ ...err, message: err.message, stack: err.stack, cause: err.cause }).toStrictEqual({
+      name,
+      code,
+      message,
+      stack: `${name}: ${message}`,
+      cause: undefined,
+    });
   }
 
   test("a closed port", async () => {
     const port = await closedPort();
     const url = `${adapter}://user@127.0.0.1:${port}/database`;
-    await expectFailure({ url }, `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`, {
-      code: "ECONNREFUSED",
-      errno: errnoOf("ECONNREFUSED"),
-      syscall: "connect",
-      message: "ECONNREFUSED: connection refused, connect",
-    });
+    await expectFailure({ url }, `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED`);
   });
 
   test.each([false, true])("a name that does not resolve, tls: %p", async tls => {
     // A label over 63 bytes is refused without asking the network.
     const hostname = Buffer.alloc(64, "a").toString() + ".com";
-    await expectFailure({ hostname, port: 1, tls }, `Failed to connect to ${hostname}:1: getaddrinfo ENOTFOUND`, {
-      code: "ENOTFOUND",
-      errno: errnoOf("EAI_NONAME"),
-      syscall: "getaddrinfo",
-      message: "getaddrinfo ENOTFOUND",
-    });
+    await expectFailure({ hostname, port: 1, tls }, `Failed to connect to ${hostname}:1: getaddrinfo ENOTFOUND`);
   });
 
   // Winsock has other codes for these.
   test.skipIf(isWindows).each([
-    ["missing", "ENOENT", "no such file or directory"],
-    ["sök", "ENOENT", "no such file or directory"],
-    ["日本", "ENOENT", "no such file or directory"],
-    ["file/socket", "ENOTDIR", "not a directory"],
-  ])("the unix socket %s", async (name, cause, words) => {
+    ["missing", "ENOENT"],
+    ["sök", "ENOENT"],
+    ["日本", "ENOENT"],
+    ["file/socket", "ENOTDIR"],
+  ])("the unix socket %s", async (name, why) => {
     using dir = tempDir("sql-cause", { file: "" });
     const socket = path.join(String(dir), name);
-    await expectFailure({ path: socket }, `Failed to connect to ${socket}: ${cause}`, {
-      code: cause,
-      errno: errnoOf(cause),
-      syscall: "connect",
-      message: `${cause}: ${words}, connect`,
-    });
+    await expectFailure({ path: socket }, `Failed to connect to ${socket}: ${why}`);
   });
 
   test("an error of the application with this code is passed on as it is", async () => {
@@ -165,7 +146,7 @@ describe.concurrent.each([
       try {
         while (true) held.push(fs.openSync("/dev/null"));
       } catch {}
-      console.log(await connect().catch(err => err.message + " " + JSON.stringify(err.cause)));
+      console.log(await connect().catch(err => err.message));
       for (const fd of held) fs.closeSync(fd);`;
     await using proc = Bun.spawn({
       cmd: ["sh", "-c", 'ulimit -n 200 && exec "$0" "$@"', bunExe(), "-e", program],
@@ -174,9 +155,7 @@ describe.concurrent.each([
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({
-      stdout:
-        `Failed to connect to 127.0.0.1:${port}: ECONNREFUSED\n` +
-        `Failed to connect to 127.0.0.1:${port}: EMFILE {"code":"EMFILE","syscall":"connect","errno":${errnoOf("EMFILE")}}\n`,
+      stdout: ["ECONNREFUSED", "EMFILE"].map(why => `Failed to connect to 127.0.0.1:${port}: ${why}\n`).join(""),
       stderr: "",
       exitCode: 0,
     });

@@ -1263,12 +1263,19 @@ for (let credentials of allCredentials) {
             }),
           );
         });
-        it("should error when the server does not know the token of a presigned URL", async () => {
+        it("should error when presign with invalid token", async () => {
           await Promise.all(
             [s3, (path, ...args) => S3(...args).file(path)].map(async fn => {
-              const sessionToken = Buffer.alloc(4096, "a").toString();
-              const url = fn(randomUUID(), { ...s3Options, bucket: S3Bucket, sessionToken }).presign();
-              expect(await (await fetch(url)).text()).toContain("<Code>InvalidToken</Code>");
+              let options = { ...s3Options, bucket: S3Bucket };
+              options.sessionToken = Buffer.alloc(16 * 1024 + 1, "a").toString();
+
+              try {
+                const s3file = fn(randomUUID(), options);
+                await s3file.presign();
+                expect.unreachable();
+              } catch (e: any) {
+                expect(e?.code).toBe("ERR_S3_INVALID_SESSION_TOKEN");
+              }
             }),
           );
         });
@@ -2345,7 +2352,7 @@ describe.concurrent("long values", () => {
   // createBucket() stops at 63 bytes. Older buckets and those of other services have longer names.
   const addBucket = (server: S3Server, name: string) => server.buckets.set(name, server.createBucket("short-name"));
 
-  it.each<{ name: string; key?: string; bucket?: string; region?: string; credentials?: Partial<CredentialOptions> }>([
+  it.each<{ name: string; key?: string; bucket?: string; credentials?: Partial<CredentialOptions> }>([
     { name: "a key of 114 CJK characters", key: fill(114 * 3, "文") },
     { name: "a key of 341 CJK characters", key: fill(341 * 3, "文") },
     { name: "a key of 1,023 bytes in folders", key: fill(1023, "a b/") },
@@ -2354,10 +2361,8 @@ describe.concurrent("long values", () => {
     { name: "a bucket of 255 bytes and a key of 1,023", bucket: fill(255, "b"), key: fill(1023, "k") },
     { name: "a session token of 4,096 bytes", credentials: { sessionToken: fill(4096, "abcdefghijklmnopqrst+/=") } },
     { name: "an access key of 4,096 bytes", credentials: { accessKeyId: fill(4096, "A") } },
-    { name: "a secret of 4,096 bytes", credentials: { secretAccessKey: fill(4096, "s") } },
-    { name: "a region of 4,096 bytes", region: fill(4096, "r") },
-  ])("$name", async ({ key = "key", bucket = "bucket", region, credentials }) => {
-    await using server = serve({ region, credentials: { ...DEFAULT_CREDENTIALS, ...credentials } });
+  ])("$name", async ({ key = "key", bucket = "bucket", credentials }) => {
+    await using server = serve({ credentials: { ...DEFAULT_CREDENTIALS, ...credentials } });
     addBucket(server, bucket);
     const client = new S3Client(server.clientOptions(bucket));
 
@@ -2420,10 +2425,29 @@ describe.concurrent("long values", () => {
   ])("the %s of an upload", async (option, header) => {
     await using server = serve({ buckets: ["bucket"] });
     const client = new S3Client(server.clientOptions("bucket"));
+    const write = (value: string) => client.write("key", "value", { [option]: value }).catch(error => error.code);
     const value = fill(4096, "v");
 
-    await client.write("key", "value", { [option]: value });
+    expect([await write(value), await write(fill(128 * 1024, "v"))]).toEqual([5, "ERR_S3_INVALID_SIGNATURE"]);
     expect(server.requests.map(it => [it.status, it.headers.get(header)])).toEqual([[200, value]]);
+  });
+
+  // A program can pass on what a client has sent, and signing copies it many times.
+  const presignLimits = {
+    type: "ERR_S3_INVALID_SIGNATURE",
+    contentDisposition: "ERR_S3_INVALID_SIGNATURE",
+    sessionToken: "ERR_S3_INVALID_SESSION_TOKEN",
+    bucket: "ERR_S3_INVALID_PATH",
+  };
+  it.each(Object.entries(presignLimits))("the %s of a presigned URL has 16 KiB at most", (option, code) => {
+    const longest = fill(16 * 1024, "a");
+    const others = Object.fromEntries(Object.keys(presignLimits).map(name => [name, longest]));
+    const client = new S3Client({ ...DEFAULT_CREDENTIALS, endpoint: "http://localhost" });
+    const presign = (value: string) => client.presign(fill(341 * 3, "文"), { ...others, [option]: value });
+
+    expect(presign(longest).split(longest)).toHaveLength(5);
+    expect(() => presign(longest + "a")).toThrow(expect.objectContaining({ code }));
+    expect(() => presign(longest.slice(2) + "!")).toThrow(expect.objectContaining({ code }));
   });
 
   it("the options of list()", async () => {

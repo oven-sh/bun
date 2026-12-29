@@ -1750,7 +1750,6 @@ describe("SQL adapter environment variable precedence", () => {
       await using sql = new SQL({ port });
       const error = await sql.listen("channel", () => {}).catch(error => error);
       expect(error.message).toBe(`Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED`);
-      expect(error.cause.code).toBe("ECONNREFUSED");
     });
 
     test.each(["postgres", "mysql"] as const)("names what %s dialed, from one read of the options", async adapter => {

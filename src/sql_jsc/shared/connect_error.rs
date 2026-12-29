@@ -3,8 +3,7 @@
 use core::fmt;
 
 use bstr::BStr;
-use bun_jsc::system_error::dns_code;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _, SysErrorJsc as _, SystemError};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_sys::SystemErrno;
 use bun_uws as uws;
 
@@ -39,9 +38,6 @@ impl ConnectError {
         class: SQLErrorClass,
         shown_address: &[u8],
     ) -> JsResult<JSValue> {
-        unsafe extern "C" {
-            fn Bun__SQLError__putCause(global: &JSGlobalObject, error: JSValue, cause: JSValue);
-        }
         let message = format!("Failed to connect to {}: {self}", BStr::new(shown_address));
         let error = create_sql_error(global, class, message.as_bytes())?;
         let code = bun_core::String::static_(match class {
@@ -49,14 +45,6 @@ impl ConnectError {
             SQLErrorClass::MySQL => "ERR_MYSQL_CONNECTION_REFUSED",
         });
         error.put(global, b"code", code.to_js(global)?);
-        let cause = match self {
-            Self::Lookup(error) => {
-                SystemError::of_dns(error, b"getaddrinfo", None).to_error_instance(global)
-            }
-            Self::Connect(errno) => bun_sys::Error::new(errno, bun_sys::Tag::connect).to_js(global),
-        };
-        // SAFETY: both are `ErrorInstance`s.
-        unsafe { Bun__SQLError__putCause(global, error, cause) };
         Ok(error)
     }
 }
@@ -64,7 +52,7 @@ impl ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Lookup(error) => write!(f, "getaddrinfo {}", dns_code(error)),
+            Self::Lookup(error) => write!(f, "getaddrinfo {}", error.code_without_prefix()),
             Self::Connect(errno) => errno.fmt(f),
         }
     }

@@ -377,7 +377,7 @@ function Markdown({ text }: { text: string }) {
 
 ### Parser options
 
-Pass any of the [parser options](#options), except `tagFilter` and `headings.autolink`, as the third argument:
+Pass any of the [parser options](#options) as the third argument:
 
 ```tsx
 const el = Bun.markdown.react("## Hello World", undefined, {
@@ -385,3 +385,5 @@ const el = Bun.markdown.react("## Hello World", undefined, {
   autolinks: true,
 });
 ```
+
+`tagFilter` and `headings.autolink` only apply to `Bun.markdown.html()`.

@@ -1,0 +1,43 @@
+Prefer an issuer that is in date, as OpenSSL's X509_STORE_CTX_get1_issuer does.
+
+Without X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS BoringSSL takes the first
+match, so the chain that it completes for a lone leaf can hold an expired
+intermediate although the store has its renewal too. Verification of a peer has
+the flag, and does not change.
+
+--- a/crypto/x509/x509_lu.cc
++++ b/crypto/x509/x509_lu.cc
+@@ -735,8 +735,8 @@
+   return impl->lazy_cert_sets.Push(UpRef(FromOpaque(set))) ? 1 : 0;
+ }
+ 
+-int X509_STORE_CTX_get1_issuer(X509 **out_issuer, X509_STORE_CTX *ctx,
+-                               const X509 *x) {
++static int get1_first_issuer(X509 **out_issuer, X509_STORE_CTX *ctx,
++                             const X509 *x) {
+   X509_OBJECT obj;
+   X509_NAME *xn = X509_get_issuer_name(x);
+   if (!X509_STORE_CTX_get_by_subject(ctx, X509_LU_X509, xn, &obj)) {
+@@ -780,6 +780,22 @@
+   return 0;
+ }
+ 
++int X509_STORE_CTX_get1_issuer(X509 **out_issuer, X509_STORE_CTX *ctx,
++                               const X509 *x) {
++  if (!(ctx->param->flags & X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS)) {
++    // Prefer an issuer that is in date. `param` is not shared with the store.
++    ctx->param->flags |= X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS;
++    int found = get1_first_issuer(out_issuer, ctx, x);
++    X509_VERIFY_PARAM_clear_flags(ctx->param,
++                                  X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS);
++    ctx->ignored_anchor_error = 0;
++    if (found) {
++      return 1;
++    }
++  }
++  return get1_first_issuer(out_issuer, ctx, x);
++}
++
+ int X509_STORE_set_flags(X509_STORE *ctx, unsigned long flags) {
+   auto *impl = FromOpaque(ctx);
+   return X509_VERIFY_PARAM_set_flags(impl->param.get(), flags);

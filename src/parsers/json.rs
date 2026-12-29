@@ -68,6 +68,32 @@ fn empty_object_expr() -> Expr {
     Expr::init(E::Object::default(), bun_ast::Loc { start: 0 })
 }
 
+/// Gives every value `loc` and clears the positions of closing brackets. For JSON that is printed as
+/// part of another file: the printer would take positions in the JSON text for ones in that file.
+pub fn set_locs(expr: &mut Expr, loc: bun_ast::Loc) {
+    expr.loc = loc;
+    match expr.data {
+        bun_ast::ExprData::EObject(mut object) => {
+            object.close_brace_loc = bun_ast::Loc::EMPTY;
+            for property in object.properties.iter_mut() {
+                if let Some(key) = &mut property.key {
+                    set_locs(key, loc);
+                }
+                if let Some(value) = &mut property.value {
+                    set_locs(value, loc);
+                }
+            }
+        }
+        bun_ast::ExprData::EArray(mut array) => {
+            array.close_bracket_loc = bun_ast::Loc::EMPTY;
+            for item in array.items.iter_mut() {
+                set_locs(item, loc);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
 pub struct ParsedJson {
     pub root: Expr,
@@ -983,14 +1009,6 @@ struct Materializer<'a> {
 }
 
 impl Materializer<'_> {
-    /// The text of a macro's value is not in the file that calls the macro.
-    fn loc(&self, loc: bun_ast::Loc) -> bun_ast::Loc {
-        match self.was_originally_macro {
-            true => bun_ast::Loc::EMPTY,
-            false => loc,
-        }
-    }
-
     fn expr(&self, e: &Expr, loc: bun_ast::Loc) -> Expr {
         match &e.data {
             js_ast::expr::Data::EObjectJSON(o) => Expr::init(self.object(o.get()), loc),
@@ -1017,7 +1035,7 @@ impl Materializer<'_> {
                     data: self.rehome(row.key),
                     ..Default::default()
                 },
-                self.loc(row.key_loc),
+                row.key_loc,
             );
             let value_loc = match value_locs {
                 Some(locs) => locs[i],
@@ -1036,7 +1054,7 @@ impl Materializer<'_> {
             properties,
             is_single_line: o.is_single_line,
             was_originally_macro: self.was_originally_macro,
-            close_brace_loc: self.loc(o.close_brace_loc),
+            close_brace_loc: o.close_brace_loc,
             ..Default::default()
         }
     }
@@ -1070,13 +1088,12 @@ impl Materializer<'_> {
             items,
             is_single_line: a.is_single_line,
             was_originally_macro: self.was_originally_macro,
-            close_bracket_loc: self.loc(a.close_bracket_loc),
+            close_bracket_loc: a.close_bracket_loc,
             ..Default::default()
         }
     }
 
     fn json_value(&self, value: &E::JsonValue, loc: bun_ast::Loc) -> Expr {
-        let loc = self.loc(loc);
         match value {
             E::JsonValue::Object(o) => Expr::init(self.object(o.get()), loc),
             E::JsonValue::Array(a) => Expr::init(self.array(a.get(), loc), loc),

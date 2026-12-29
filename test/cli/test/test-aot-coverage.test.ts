@@ -1179,8 +1179,8 @@ const runWorker = `await new Promise((done, fail) => {
   worker.addEventListener("error", fail), worker.addEventListener("close", done);
 });`;
 const evict = `delete require.cache[require.resolve("./lib.cjs")];`;
-// The build and the transpiler read the conditional in two ways, so the compiled file has no counters.
-const twoWays = `export const f = (a, b, c, d) => (a ? (b) : c => (d) : e => 1);`;
+// For the build `b` is part of the type and for the transpiler it is not, so the compiled file has no counters.
+const twoWays = `// @ts-nocheck\nexport const f = () => 1;\nlet b, a: unique\nb = 1;`;
 
 test.each<[string, Record<string, string>, string[] | null, string[], string?]>([
   [
@@ -1306,7 +1306,7 @@ test.each<[string, Record<string, string>, string[] | null, string[], string?]>(
   [
     "from source, and compiled without counters in a Worker",
     { "lib.ts": twoWays, "worker.js": `import "./lib.ts";`, "b.test.js": `await import("./lib.ts?1"); ${runWorker}` },
-    ["FN:1,f", "FNDA:0,f"],
+    ["FN:2,f", "FNDA:0,f"],
     [oneVersion("lib.ts")],
   ],
 ])("a file that is loaded %s", async (_, files, functions, warnings, bunfig = "") => {

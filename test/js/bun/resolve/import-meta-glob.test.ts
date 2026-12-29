@@ -105,6 +105,8 @@ const tsconfigPaths: Case[] = [
   ['import.meta.glob(["@/dir/[ab].ts", "!@/dir/a.ts"])', [["/src/dir/b.ts", "lazy", B]]],
   ['import.meta.glob("exact")', [["/src/dir/a.ts", "lazy", A]]],
   ['import.meta.glob("multi/*.ts")', []],
+  ['import.meta.glob("sub/*")', [["/src/dir/sub/d.ts", "lazy", {"default":"sub/d"}]]],
+  ['import.meta.glob(["@/dir/sub/*.ts", "!sub/*"])', []],
   ['import.meta.glob("src/dir/a.ts")', [["/src/dir/a.ts", "lazy", A]]],
   ['import.meta.glob("~dir/[ab].ts")', []],
   ['import.meta.glob("@/dir/a.ts", { base: "./dir" })', [["./a.ts", "lazy", A]]],
@@ -121,7 +123,12 @@ table('tsconfig.json "paths" and "baseUrl"', tsconfigPaths, async () => {
     "proj/tsconfig.json": JSON.stringify({
       compilerOptions: {
         baseUrl: ".",
-        paths: { "@/*": ["./src/*"], "exact": ["./src/dir/a.ts"], "multi/*": ["./nope/*", "./src/other/*"] },
+        paths: {
+          "@/*": ["./src/*"],
+          "exact": ["./src/dir/a.ts"],
+          "multi/*": ["./nope/*", "./src/other/*"],
+          "sub/*": ["./src/dir/sub/*"],
+        },
       },
     }),
   });

@@ -1468,7 +1468,14 @@ impl<'bump> Parser<'bump> {
                     | Token::Text(txtrng) => {
                         let _ = self.advance();
                         let mut txt = self.text(txtrng);
-                        if peeked.tag() == TokenTag::Text && !txt.is_empty() && txt[0] == b'~' {
+                        let starts_word = matches!(
+                            atoms.last(),
+                            None | Some(ast::SimpleAtom::BraceBegin | ast::SimpleAtom::Comma)
+                        );
+                        if starts_word
+                            && peeked.tag() == TokenTag::Text
+                            && txt.first() == Some(&b'~')
+                        {
                             txt = &txt[1..];
                             atoms.push(ast::SimpleAtom::Tilde);
                             if !txt.is_empty() {

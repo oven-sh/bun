@@ -1,6 +1,5 @@
 //! yarn 2+ ("berry") `yarn.lock` migration. A pin bun cannot keep fails it, with the reason logged.
 
-use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData};
 use bun_collections::{IdVec, MapEntry, StringArrayHashMap, VecExt};
 use bun_core::strings;
@@ -351,24 +350,27 @@ fn read_yarnrc_file(
     };
 
     if in_project {
-        let mut add_group = |group: &[u8], obj: &Expr| -> Result<(), AllocError> {
+        let mut add_group = |group: &[u8], obj: &Expr| {
             if !obj.is_object() {
-                return Ok(());
+                return;
             }
             let map = out.catalogs.entry_ref(group).or_default();
-            obj.try_for_each_property(|name, _, value| -> Result<(), AllocError> {
-                if let Some(range) = scalar_text(&data, &value) {
+            for (name, range) in props(obj) {
+                if let (Some(name), Some(range)) =
+                    (scalar_text(&data, name), scalar_text(&data, range))
+                {
                     // Yarn allows `npm:^1.0.0` here. In a Bun catalog that would be an alias.
                     map.put(name, Box::from(strip_npm_protocol(range)));
                 }
-                Ok(())
-            })
+            }
         };
         if let Some(catalog) = root.get(b"catalog") {
-            add_group(b"", &catalog)?;
+            add_group(b"", &catalog);
         }
-        if let Some(catalogs) = root.get(b"catalogs") {
-            catalogs.try_for_each_property(|group, _, value| add_group(group, &value))?;
+        for (group, value) in props(&root.get(b"catalogs").unwrap_or_default()) {
+            if let Some(group) = scalar_text(&data, group) {
+                add_group(group, value);
+            }
         }
     }
 

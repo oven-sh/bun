@@ -58,9 +58,13 @@ fn parse(
         let mut worker = scopeguard::guard(&mut *worker, |worker| {
             let inlines_main = context.options().inline_entrypoint_import_meta_main;
             set_main_inlining(worker, inlines_main);
+            worker.transpiler.options.unwrap_commonjs_packages =
+                context.options().unwrap_commonjs_packages;
         });
         // Load fails the build on a macro import, so nothing is lost by disabling macros here.
         worker.transpiler.options.no_macros = true;
+        // An unwrapped `require()` is an import that exists only in the parser's tree.
+        worker.transpiler.options.unwrap_commonjs_packages = &[];
         set_main_inlining(&mut worker, false);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;

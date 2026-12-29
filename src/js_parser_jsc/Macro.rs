@@ -709,7 +709,8 @@ fn expr_from_nodes(
             Node::Blob {
                 bytes,
                 content_type,
-            } => expr_from_blob(bytes, bump, content_type, log).map_err(|_| Error::MacroFailed)?,
+            } => expr_from_blob(bytes, bump, content_type, log, loc)
+                .map_err(|_| Error::MacroFailed)?,
         });
     }
 
@@ -753,6 +754,7 @@ fn expr_from_blob(
     bump: &bun_alloc::Arena,
     content_type: &[u8],
     log: &Log,
+    loc: Loc,
 ) -> crate::Result<Expr> {
     use bun_ast::{E, ExprData, StoreStr as Str};
 
@@ -771,7 +773,7 @@ fn expr_from_blob(
             Ok(e) => e,
             Err(_) => return Err(crate::Error::MacroFailed),
         };
-        out_expr.loc = Loc::EMPTY;
+        bun_parsers::json::set_locs(&mut out_expr, loc);
         match &mut out_expr.data {
             ExprData::EObject(obj) => obj.was_originally_macro = true,
             ExprData::EArray(arr) => arr.was_originally_macro = true,
@@ -805,7 +807,7 @@ fn expr_from_blob(
                 data,
                 ..Default::default()
             },
-            Loc::EMPTY,
+            loc,
         ));
     }
 
@@ -829,6 +831,6 @@ fn expr_from_blob(
             data,
             ..Default::default()
         },
-        Loc::EMPTY,
+        loc,
     ))
 }

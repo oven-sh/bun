@@ -256,6 +256,85 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
     expect(await run(`${cwd}`, "./main", `${cwd}/plugin.cjs`)).toEqual({ stdout: "true false\n", stderr, exitCode: 0 });
   }, 600_000);
 
+  test.each([PARTS, `${PARTS},system`, OPEN, "--sealed"])(
+    "what other code freezes of the language, %s",
+    async flags => {
+      using cwd = tempDir("bun-static-changes", {});
+      const entry = join(import.meta.dir, "changes/frozen.cjs");
+      const build = [
+        bunExe(),
+        join(import.meta.dir, "../cli.ts"),
+        entry,
+        "-o",
+        "main",
+        DISK,
+        ...flags.split(" "),
+        "--check",
+      ];
+      expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+      async function compare(args: string[], options = "") {
+        const env = ["env", `BUN_OPTIONS=${options}`];
+        const expected = await run(`${cwd}`, ...env, bunExe(), entry, ...args);
+        expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+        expect(await run(`${cwd}`, ...env, "./main", ...args), args.join(" ")).toEqual(expected);
+      }
+      const classes = "[Object, Function, Array, Error, Map, Object.getPrototypeOf(Uint8Array)]";
+      const all = (name: string) =>
+        `[JSON, ...${classes}.flatMap(C => [C, C.prototype])].forEach(o => Object.${name}(o))`;
+      const method = "void Object.freeze(Object.prototype.toString)";
+      const file = `${cwd}/other/plugin.cjs`;
+      for (const text of ["void Object.freeze(Object.prototype)", all("seal"), `${all("freeze")}; ${method}`]) {
+        for (const how of ["script", "context", "text"]) await compare([how, text]);
+        await Bun.write(file, text);
+        await compare(["file", file]);
+        if (flags !== OPEN) await compare([], `--preload ${file}`);
+      }
+      // Static code runs between the steps.
+      await compare(["script", all("seal"), all("freeze"), method]);
+      await compare(["script", "void Object.preventExtensions(JSON)", "void Object.freeze(JSON)"]);
+      await compare(["script", "Object.seal(Object.prototype), void Object.preventExtensions(Array.prototype)"]);
+      if (flags !== "--sealed")
+        await compare(["script", "Array.prototype.added1 = 2, void Object.freeze(Array.prototype)"]);
+      for (const attribute of ["writable", "configurable"])
+        await compare([
+          "script",
+          `for (const C of [Object, Array]) Object.defineProperty(C.prototype, "toLocaleString", { ${attribute}: false })`,
+        ]);
+
+      for (const text of [
+        "Object.preventExtensions(Object.prototype)",
+        all("preventExtensions"),
+        "Reflect.deleteProperty(Object.prototype, '__proto__')",
+        "try { delete Object.prototype.__proto__ } catch {}",
+        "Reflect.defineProperty(Object.prototype, '__proto__', { set: undefined })",
+        "Object.freeze(Array.prototype), Object.freeze([].keys().__proto__)",
+        "Object.freeze(URL.prototype)",
+      ]) {
+        const result = await run(`${cwd}`, "env", "NODE_NO_WARNINGS=1", "./main", "script", text);
+        const stderr = expect.stringMatching(/^warn: statically compiled code does not see .*\n$/);
+        expect(result, text).toMatchObject({ stderr, exitCode: 0 });
+      }
+    },
+    600_000,
+  );
+
+  test("the errors of the runtime are made while their prototype is frozen", async () => {
+    using cwd = tempDir("bun-static-changes", {
+      "main.mjs": `import { runInThisContext } from "node:vm";
+        runInThisContext(process.argv[2]);
+        await import("./missing.mjs").catch(error => console.log(error.code));
+        await Bun.dns.resolveMx("a..b").catch(error => console.log(error.name, error.code));
+        process.removeAllListeners("warning").on("warning", warning => console.log(warning.name));
+        for (let n = 0; n < 11; n++) process.on("event", () => {});`,
+    });
+    const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...PARTS.split(" ")];
+    expect(await run(`${cwd}`, ...build)).toMatchObject({ exitCode: 0 });
+    const text = "void Object.freeze(Error.prototype)";
+    const expected = await run(`${cwd}`, bunExe(), "main.mjs", text);
+    expect(expected).toMatchObject({ stdout: expect.stringContaining("DNSException"), stderr: "", exitCode: 0 });
+    expect(await run(`${cwd}`, "./main", text)).toEqual(expected);
+  }, 600_000);
+
   test("those of code from the disk that a sealed program does not see", async () => {
     using cwd = tempDir("bun-static-changes", { "main.cjs": "require(process.argv[2]);" });
     const build = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "main", DISK, "--sealed"];
@@ -264,7 +343,7 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
       "Array.prototype.added = 1",
       "(o => (o.parse = () => {}))(JSON)",
       "globalThis.Promise = class extends Promise {}",
-      "Object.freeze(Object.prototype)",
+      "Object.freeze(URL.prototype)",
     ]) {
       await Bun.write(`${cwd}/other/plugin.cjs`, text);
       const stderr = expect.stringMatching(/^warn: statically compiled code does not see .*\n$/);

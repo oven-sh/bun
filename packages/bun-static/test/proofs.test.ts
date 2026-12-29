@@ -121,7 +121,11 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     });
     const ways = +(await run({}, exe)).stdout;
     expect(ways).toBeGreaterThan(0);
-    for (let way = 0; way < ways; way++)
-      expect({ way, ...(await run({}, exe, `${way}`)) }).toEqual({ way, stdout: "", stderr: "", exitCode: 0 });
+    const warning = `warn: statically compiled code does not see what other code has done to "__proto__" of a built-in\n`;
+    for (let way = 0; way < ways; way++) {
+      // In these, the engine is asked to delete or to redefine that accessor.
+      const stderr = way === 26 || way === 28 ? warning : "";
+      expect({ way, ...(await run({}, exe, `${way}`)) }).toEqual({ way, stdout: "", stderr, exitCode: 0 });
+    }
   });
 });

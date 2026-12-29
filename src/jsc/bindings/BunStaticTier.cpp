@@ -38,6 +38,7 @@
 #include <wtf/Deque.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTObject.h>
+#include <JavaScriptCore/AOTRealmStartup.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/AOTWasmInterface.h>
 #include <JavaScriptCore/ChainedWatchpoint.h>

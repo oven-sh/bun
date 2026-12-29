@@ -606,7 +606,7 @@ function serveObject(request, o, values) {
       );
     case Op.FREEZE_BUILTIN:
       if (name === undefined) return !!($state(o) & CLOSED);
-      return void restrict(o, value ? READ_ONLY | PERMANENT : name ? PERMANENT : 0);
+      return takeRestriction(o, (name ? PERMANENT : 0) | (value ? READ_ONLY : 0), values[3]);
     case Op.JSON:
       return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
@@ -979,6 +979,28 @@ function takeChange(o, key, how, old, given) {
   if (!isVariable) return d === given ? Taken.AS_GIVEN : Taken.BACK;
   engineStores[key] = numberOnly(engineStores[key] ?? 0) + 1;
   return numberOnly(engineStores[key]) < BUSY_STORES || !lendGlobal(o, textOnly(key)) ? Taken.AS_GIVEN : Taken.NOT;
+}
+function takeRestriction(o, flags, name) {
+  "use shared";
+  "use rare";
+  if (isExotic(o)) return;
+  if (name === undefined) {
+    $c_dyn_close(o, flags);
+    // Its methods may be frozen with it. The engine does not follow those otherwise.
+    for (const key of $c_dyn_keys(o, WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS)) {
+      const f = $c_dyn_own(o, key);
+      if (typeof f === "function" && isBuiltin(f)) engine("followMethod", f);
+    }
+    return;
+  }
+  const key = propertyKey(keyOnly(name));
+  settleMember(o, key);
+  const old = $c_dyn_flags(o, key);
+  if (old < 0 || !(flags & ~old)) return;
+  $c_dyn_changes_builtin();
+  const held = $c_dyn_own(o, key);
+  if (old & ACCESSOR) $c_dyn_put_accessor(o, key, held[0], held[1], old | flags);
+  else $c_dyn_put(o, key, held, old | flags);
 }
 /** Whether a change leaves a member as either tier had it, apart from its attributes. */
 const isSameMember = (d, held, old) =>

@@ -1638,7 +1638,8 @@ function afterHandOver(began) {
 
 function warnOfLeak(emitter, type, count, most) {
   const warning = new Error(leakMessage(emitter, type, count, most));
-  $any(process).emitWarning(Object.assign(warning, { name: "MaxListenersExceededWarning", emitter, type, count }));
+  defineOwn(warning, "name", plainly("MaxListenersExceededWarning"));
+  $any(process).emitWarning(Object.assign(warning, { emitter, type, count }));
 }
 
 // Native resources

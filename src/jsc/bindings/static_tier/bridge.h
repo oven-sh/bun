@@ -2084,7 +2084,7 @@ static void note_source(const String& text) {
 }
 BINDING(expectElements) { return expect_elements(), JSC::jsUndefined(); }
 // See changes.h. A key is a string or a symbol.
-BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
+BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0)), ARGUMENT(1).isTrue()), JSC::jsUndefined(); }
 BINDING(rememberObject) { return remember_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(takeChangedObject) { return take_changed_object(); }
 BINDING(rememberFinding) { return remembered().finding = ARGUMENT(0).asNumber(), JSC::jsUndefined(); }

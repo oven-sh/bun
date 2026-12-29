@@ -1539,9 +1539,24 @@ function bridge(roots, units, open) {
     followedBuiltins.add(o);
     // The library's classes of streams cross as these. Nothing else would lead to followModule.
     if (root === "node:stream" && staticModules !== undefined) getBuiltinModule(root);
-    if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o);
+    if (o === Object.prototype || LANGUAGE.test(root)) ofLanguage.add(o);
+    // A preload may have got to it first. Some members of modules are frozen from the start.
+    const isLate = isClosed(o) && (ofLanguage.has(o) || Object.hasOwn(globalThis, nameOfHolder(o).split(".")[0]));
+    if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o, isLate);
   }
   const followedBuiltins = new Set();
+  /** Those of them that static code freezes together with the engine. */
+  const ofLanguage = new Set();
+  /** Where their paths start. That to Function.prototype starts at "isNaN". The system library has its own WeakRef and a few others. */
+  const LANGUAGE =
+    /^(\(.*|isNaN|Object|Function|(\w+\d(Clamped)?)?Array|String|Number|Boolean|Symbol|BigInt|RegExp|Date|(Eval|Range|Reference|Syntax|Type|URI|Aggregate|Suppressed)?Error|(Weak)?(Map|Set)|Promise|Iterator|(Shared)?ArrayBuffer|DataView|Math|JSON|Reflect|Proxy|Atomics)$/;
+  /** The engine's Object.prototype is never extensible. */
+  const isClosed = o => (o === Object.prototype ? Object.isSealed(o) : !Object.isExtensible(o));
+  function followMethod(f) {
+    f = adapted.get(f) ?? f;
+    if (followedBuiltins.has(f) || places.has(f) || twins.includes(f) || !isOwnFunction(f)) return;
+    (ofLanguage.add(f), binding.followObject(f, isClosed(f)));
+  }
   const isCapital = letter => letter >= "A" && letter <= "Z";
   const isClassName = key => (isCapital(key[0]) && key !== key.toUpperCase() && !key.includes("_")) || key === "ECDH";
   /** The members of modules, besides classes, that have members which a program may change. */
@@ -1986,10 +2001,6 @@ function bridge(roots, units, open) {
   /** The seal only refuses a change silently if evaluated text has been given the built-in. */
   function expectModuleText(text) {
     ((textChangesBuiltin = true), expectChanges(text));
-    // AOT has locked the engine's already, so only the text tells of this. It has to be a statement at the top of the file.
-    const freezes =
-      text.includes("ze(Object.prototype)") && /^( {2})?Object\.freeze\(Object\.prototype\);$/m.test(text);
-    if (open && freezes) warnOfFreezing(Object.prototype);
   }
   let [hasVM, expectsScripts] = [false, false];
   const expectScripts = () => void (expectsScripts ||= (request(Op.SHARE, process, true), true));
@@ -2004,6 +2015,8 @@ function bridge(roots, units, open) {
     if (!open) return;
     searchMissed(text);
     if (text) network.noteText(text);
+    // That changes nothing in the engine, so only the text tells of it.
+    if (text?.includes("preventExtensions(Object.prototype)")) warnOfFreezing(Object.prototype);
     if (text?.includes("STATUS_CODES") || text?.includes("METHODS")) binding.expectElements();
   }
   /** By path, those that system/process.js calls. The engine's code may replace them with functions that call that file's. */
@@ -2154,16 +2167,15 @@ function bridge(roots, units, open) {
     if (o === env) return typeof key === "string" && request(Op.CHANGED_VARIABLE, key, ownValue(env, key));
     if (overwritten && old === INHERITED && (key === "" || key === "__proto__")) return passState(o, key);
     if (!overwritten || mirrors.get(o)?.(key)) return;
+    if (how & Change.IS_LOCKED) return passRestriction(o, key);
     if (typeof key === "symbol") pollSettings();
     if (o === globalThis && !dropForwarders(o, key, old)) return;
     let d = Reflect.getOwnPropertyDescriptor(o, key);
     const isKept =
       former && d?.configurable === false && Object.is(former === Former.LAZY ? null : old, d.get ?? d.value);
     // Otherwise it would be taken for a replacement, which these do not take.
-    const isFixed = () =>
-      o === globalThis ||
-      needsRealReceiver(o, key) ||
-      (places.get(o)?.[1].endsWith(".prototype") && !twins.includes(o));
+    if (isKept && ofLanguage.has(o) && Object.isSealed(o)) return passRestriction(o, key);
+    const isFixed = () => o === globalThis || (places.get(o)?.[1].endsWith(".prototype") && !twins.includes(o));
     if (isKept && isFixed() && Object.isSealed(o)) return passState(o, "");
     if (old === INHERITED) {
       if (!hasNativeValue(o, key) || nativeValues[key] === o[key]) return;
@@ -2239,19 +2251,42 @@ function bridge(roots, units, open) {
       (timerReplacements.add(d.value), SPECIAL.add(d.value));
     if (holder !== o && first === undefined) unlessThrown(Op.ACCEPT, process, place[0].split("/")[0], key);
   }
+  /** Even if warnings are off, which they mostly are for the sake of deprecations. */
   function warnOfFreezing(o) {
-    if (!isQuiet() && !(o && unlessThrown(Op.FREEZE_BUILTIN, o)))
+    if (!(o && unlessThrown(Op.FREEZE_BUILTIN, o)))
       warnOnce("statically compiled code does not see that other code has frozen or sealed a built-in");
   }
-  /** An object has got another prototype, or without a key, can no longer be extended. */
+  /** A member has kept its value, and has become read-only or permanent. */
+  function passRestriction(o, key) {
+    // The object's own state is told next.
+    const d = ofLanguage.has(o) && !Object.isFrozen(o) && Reflect.getOwnPropertyDescriptor(o, key);
+    if (d) request(Op.FREEZE_BUILTIN, o, !d.configurable, d.writable === false, key);
+  }
+  let followsIterators = false;
+  /** No path leads to their prototypes, which are often frozen along with the others. That calls for a warning. */
+  function followIterators() {
+    const samples = [[], "", new Map(), new Set(), "".matchAll(/a/g), [].keys().take(0)].map(o => o[Symbol.iterator]());
+    samples.push(Reflect.getPrototypeOf(async function* () {}.prototype));
+    for (const o of samples.map(Reflect.getPrototypeOf))
+      (followedBuiltins.add(o), binding.followObject(o, isClosed(o)));
+    followsIterators = true;
+  }
+  function passClosing(o) {
+    if (!isClosed(o)) return;
+    request(Op.FREEZE_BUILTIN, o, Object.isSealed(o), Object.isFrozen(o));
+    // Nothing would tell if the same had been done to Object.prototype.
+    if (Object.hasOwn(o, "constructor") && !Object.isSealed(o) && !isClosed(Object.prototype))
+      warnOfFreezing(Object.prototype);
+    if (!followsIterators) followIterators();
+  }
+  /** An object has got another prototype, or without a key, can no longer be extended or has been sealed or frozen. */
   function passState(o, key) {
+    if (!key && ofLanguage.has(o)) return passClosing(o);
     // Asking for the library's version would make that.
     if (!key && places.has(o) && !twins.includes(o) && !followedBuiltins.has(o)) return warnOfFreezing();
     const own = places.has(o) && !twins.includes(o) && unlessThrown(Op.OWN_VERSION, process, ...places.get(o));
     const holder = own || ((followedBuiltins.has(o) || twins.includes(o)) && o);
     if (!holder) return;
-    if (!key && (o === Math || o === JSON || o === Reflect))
-      return void request(Op.FREEZE_BUILTIN, holder, Object.isSealed(o), Object.isFrozen(o));
     // The system library sets up its modules and their subclasses later than Bun does, and would fail to.
     if (!key) return warnOfFreezing(holder);
     // Bun links the prototypes of `process` and of its streams late.
@@ -3560,6 +3595,7 @@ function bridge(roots, units, open) {
         return [o[key]].includes(value);
       },
       missPrototype: id => warnOfMissed("__proto__", nameOfPair(id)),
+      followMethod,
       warnOfSealed: key => void (textChangesBuiltin && warnOfChange(key)),
       contextSteps: made => contextSteps.get(made.context),
       followContext: (context, f) => void (contextSteps ?? recordContexts(), contextFollowers.set(context, f)),

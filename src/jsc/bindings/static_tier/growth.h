@@ -69,8 +69,12 @@ RARE void vacate_surplus(void) {
   if (surplus > 4 << 20 && (look_unless_recent(10_ms), surplus > (i64)growth.left / 8)) vacate(surplus, false, surplus > (i64)growth.left);
 }
 using Natives::Memory::mi_unmap_free_groups;
+NO_ROOT i64 taken_from_malloc;
 // Those of malloc. It returns whether there were any.
-RARE B unmap_free_groups(void) { return mi_unmap_free_groups(false) && (look_at_limits(), true); }
+RARE B unmap_free_groups(void) {
+  u64 bytes = mi_unmap_free_groups(false);
+  return bytes && (taken_from_malloc += bytes, look_at_limits(), true);
+}
 // See addresses.h.
 RARE B gives_spare_piece(void);
 // For any other mapping. It does not collect.

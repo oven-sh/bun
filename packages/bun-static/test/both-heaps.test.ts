@@ -58,6 +58,7 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("nothing is collected amid a message of the engine", "views", [0, -1], 400);
     check("the first long text in a small heap is only copied once", "sameText", [true]);
     check("short-lived texts need few full collections of a full heap", "youngTexts", [true]);
+    check("a heap that has been filled leaves room for the engine", "engineAfterError", [18]);
     check("a slice crosses although its copy would not fit", "sliceFitsOnce", [96]);
     check("and so does a sum", "sumFitsOnce", [96]);
     check("a sum that does not even fit once throws", "tooManySums", ["RangeError"]);

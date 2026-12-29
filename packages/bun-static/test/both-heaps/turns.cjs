@@ -52,6 +52,16 @@ function overfill(kind) {
   return results;
 }
 
+// Fills the heap, and then drops a few texts.
+function fillHeap(bytes, dropped = 0) {
+  const texts = [];
+  program.keep(texts);
+  try {
+    for (;;) texts.push(bytes.latin1Slice());
+  } catch {}
+  texts.length -= dropped;
+}
+
 const cases = {
   engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
   programAfterEngine: () => [engine.fill(600, 1), engine.drop(), program.fill(1, 600)],
@@ -93,13 +103,12 @@ const cases = {
   youngTexts() {
     for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
     const bytes = Buffer.alloc(2e6, "-");
-    try {
-      for (;;) program.keep(bytes.latin1Slice());
-    } catch {}
+    fillHeap(bytes);
     const full = timeOf(3, () => Bun.gc(true)) / 3;
     const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
     return [texts < 100 * full];
   },
+  engineAfterError: () => (fillHeap(Buffer.alloc(2e6, "-")), [engine.fill(18, 1)]),
   refusedSizes() {
     for (let n = 0; n < 3000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
     let errors = 0;

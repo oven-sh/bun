@@ -67,7 +67,9 @@ RARE B gets_pages_from_malloc(u64 bytes) {
   B may_collect = (u64)__builtin_frame_address(0) < HEAP && suffices_to_collect_both(room_under_limit() + needed_to_collect());
   if (may_collect && unless_in_vain([&] { return with_room_to_collect([] { collect_both(); }), fits(); })) return true;
   // It may go as far as small cells would, look by look. Otherwise it could not get back what it has vacated for malloc.
-  return !is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16) && fits_if_needed(bytes);
+  // But it does not grow by both the spare room and the groups of malloc, or the engine could hardly go on after an error.
+  u64 for_engine = vacant_bytes ? 0 : i64_min(spare_room(), taken_from_malloc);
+  return !is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16 + for_engine) && fits_if_needed(bytes);
 }
 
 static void vacate_for_malloc(size_t bytes, B collects) {

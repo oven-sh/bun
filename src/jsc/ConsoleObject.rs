@@ -137,33 +137,41 @@ impl ConsoleObject {
     }
 
     fn begin_message(&self, destination: Destination) -> Message<'_> {
+        let mut message = self.begin_message_beside_workers(destination);
+        message.lock = (!js_threads::enabled()).then(|| ConsoleStreamLock::acquire(destination));
+        message
+    }
+
+    /// Does not wait for a Worker that is formatting a message.
+    fn begin_message_beside_workers(&self, destination: Destination) -> Message<'_> {
         Message {
             stream: match destination {
                 Destination::Stderr => &self.error_writer,
                 Destination::Stdout => &self.writer,
             },
             destination,
-            lock: (!js_threads::enabled()).then(|| ConsoleStreamLock::acquire(destination)),
+            lock: None,
             collected: Vec::new(),
         }
     }
 }
 
-/// What one call prints. No other thread's message gets in between.
+/// What one call prints. No `Thread`'s message gets in between, and with the `lock` no Worker's.
 struct Message<'a> {
     stream: &'a bun_core::io::Writer,
     destination: Destination,
-    /// `None` with `Thread`s, where formatting can wait for a thread that prints, if only for a collection.
+    /// Never taken with `Thread`s, where formatting can wait for a thread that prints, if only for a collection.
     lock: Option<ConsoleStreamLock>,
-    /// The text so far, if there is no `lock`.
+    /// The text so far, with `Thread`s.
     collected: Vec<u8>,
 }
 
 impl Message<'_> {
     fn writer(&mut self) -> &mut dyn bun_io::Write {
-        match self.lock {
-            Some(_) => &mut self.stream,
-            None => &mut self.collected,
+        if js_threads::enabled() {
+            &mut self.collected
+        } else {
+            &mut self.stream
         }
     }
 }
@@ -5552,7 +5560,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
         return;
     }
 
-    let mut message = this.begin_message(Destination::Stdout);
+    let mut message = this.begin_message_beside_workers(Destination::Stdout);
     let writer = message.writer();
     if Output::enable_ansi_colors_stdout() {
         let _ = writeln!(
@@ -5595,7 +5603,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__time(label: &BunString) {
 /// Starts the line of `console.timeEnd()` or `console.timeLog()`.
 fn begin_time_message<'a>(console: &'a ConsoleObject, ms: f64, label: &[u8]) -> Message<'a> {
     Output::flush();
-    let mut message = console.begin_message(Destination::Stderr);
+    let mut message = console.begin_message_beside_workers(Destination::Stderr);
     let colors = Output::enable_ansi_colors_stderr();
     let _ = write!(message.writer(), "{}", Output::Elapsed { colors, ms });
     if !label.is_empty() {
@@ -5668,7 +5676,6 @@ pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     let console = vm_console(global);
     let mut message = begin_time_message(console, elapsed, slice);
     let writer = message.writer();
-    let _ = writer.flush();
 
     // print the arguments
     // `Formatter` has a `Drop` impl, so struct-update from a
@@ -5678,6 +5685,7 @@ pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     fmt.can_throw_stack_overflow = true;
     for &arg in args {
         let Ok(tag) = formatter::Tag::get(arg, global) else {
+            let _ = writer.flush();
             return;
         };
         let _ = writer.write_all(b" ");

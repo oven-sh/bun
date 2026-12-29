@@ -37,8 +37,8 @@ const SYNTAX = {
     "exec-argv": { type: "string", multiple: true },
     "signatures": { type: "string" },
     "asset": { type: "string", multiple: true },
-    "with": { type: "string" },
-    "without": { type: "string" },
+    "with": { type: "string", multiple: true },
+    "without": { type: "string", multiple: true },
     "keep": { type: "string" },
     "record": { type: "string" },
     "observe": { type: "string" },
@@ -62,8 +62,8 @@ function parse() {
 }
 const { values, positionals } = parse();
 if (values.help) (console.log(USAGE), process.exit(0));
-const without = values.without?.split(",") ?? [];
-const extras = values.with?.split(",") ?? [];
+const without = values.without?.join().split(",") ?? [];
+const extras = values.with?.join().split(",") ?? [];
 if (values.propose) {
   await Bun.write(Bun.stdout, (await import("./src/parts/proposals")).propose(values.propose));
   process.exit(0);

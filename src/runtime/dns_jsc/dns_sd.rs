@@ -421,7 +421,7 @@ impl SharedConnection {
         Self::take().map(Self::put_back_on_drop)
     }
 
-    /// Lazily connect; `None` (caller falls back to getaddrinfo) if mDNSResponder is unreachable.
+    /// Lazily connect; `None` (caller falls back to getaddrinfo) on a Thread, or if mDNSResponder is unreachable.
     pub(crate) fn get(
         ctx: bun_io::EventLoopCtx,
     ) -> Option<impl DerefMut<Target = AliasableBox<Self>>> {
@@ -431,6 +431,10 @@ impl SharedConnection {
     }
 
     fn connect(ctx: bun_io::EventLoopCtx) -> Option<AliasableBox<Self>> {
+        // The poll would stay in the loop of this Thread, which the next one on its VM does not run.
+        if VirtualMachine::get_or_null().is_some_and(VirtualMachine::is_js_thread) {
+            return None;
+        }
         let mut main_ref: DNSServiceRef = ptr::null_mut();
         // SAFETY: FFI; `main_ref` is stack-local.
         let err = unsafe { DNSServiceCreateConnection(&raw mut main_ref) };
@@ -687,11 +691,6 @@ impl SharedConnection {
         );
         q.sd_refs = sd_refs;
         true
-    }
-
-    /// Its poll and its timer belong to one event loop, and each Thread of a VM has its own.
-    pub(crate) fn swap(other: &Cell<Option<AliasableBox<Self>>>) {
-        SHARED.with(|shared| shared.swap(other));
     }
 
     /// VM teardown: fail in-flight requests (like the client's EDESTRUCTION) and release the fd/FilePoll.

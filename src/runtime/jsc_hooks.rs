@@ -5093,8 +5093,6 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     struct OfThread {
         timers: timer::TimersOfThread,
         dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
-        #[cfg(target_os = "macos")]
-        dns_sd: Cell<Option<bun_ptr::AliasableBox<crate::dns_jsc::dns_sd::SharedConnection>>>,
         stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
         h2_cork: crate::api::h2_frame_parser_body::CorkOfThread,
     }
@@ -5109,7 +5107,5 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     state.timer.swap(&other.timers);
     (state.stat_watcher_scheduler).swap(&other.stat_watcher_scheduler);
     swap(&state.dns_resolver, &mut other.dns_resolver);
-    #[cfg(target_os = "macos")]
-    crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
     other.h2_cork.swap();
 }

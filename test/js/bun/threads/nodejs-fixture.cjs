@@ -18,6 +18,17 @@ async function pollUntil(isTrue) {
     assert(Date.now() < deadline, String(isTrue));
 }
 
+// Bun.connect() caches names, and answers localhost itself. Only on macOS does the resolver behind that use an event loop.
+// Its /etc/hosts has one other name, at which nothing can listen.
+const isMacOS = process.platform === "darwin";
+const hostnames = ["host", "Host", "HOst", "HOST"].map(host => (isMacOS ? "broadcast" : "local") + host);
+
+async function tryConnecting(hostname, port) {
+  const connecting = Bun.connect({ hostname, port: isMacOS ? 0 : port, socket: { data() {} } });
+  if (isMacOS) await assert.rejects(connecting);
+  else (await connecting).end();
+}
+
 function collectWarnings() {
   const codes = [];
   process.removeAllListeners("warning").on("warning", ({ code }) => codes.push(code));
@@ -1334,6 +1345,42 @@ const cases = {
       }).asyncJoin();
       await ofMain.expectEntry();
     }
+  },
+
+  async "threads look up names and connect to them one after another"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const { port } = server;
+    for (const step of [
+      async () => assert.strictEqual((await require("node:dns").promises.lookup("localhost", 4)).address, "127.0.0.1"),
+      async () => assert.notStrictEqual((await Bun.dns.lookup("localhost", { backend: "system" })).length, 0),
+      async () => {
+        const socket = require("node:net").connect({ host: "localhost", family: 4, port });
+        await require("node:events").once(socket, "connect");
+        socket.destroy();
+      },
+      name => tryConnecting(name, port),
+    ]) {
+      for (const name of hostnames) await new Thread(step, name).asyncJoin();
+    }
+  },
+
+  async "a thread connects to a name that a blocked thread is looking up"() {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const { port } = server;
+    async function connectOnBoth(name) {
+      const own = tryConnecting(name, port);
+      const state = { isDone: 0 };
+      const other = new Thread(() =>
+        tryConnecting(name, port).finally(() => {
+          Atomics.store(state, "isDone", 1);
+          Atomics.notify(state, "isDone");
+        }),
+      );
+      Atomics.wait(state, "isDone", 0);
+      await Promise.all([own, other.asyncJoin()]);
+    }
+    await connectOnBoth(hostnames[0]);
+    await new Thread(connectOnBoth, hostnames[1]).asyncJoin();
   },
 
   async "a connection emits an error for the SecureContext of another thread"() {

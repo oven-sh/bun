@@ -769,6 +769,23 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=i
   600_000,
 );
 
+// Whether such an address ends up in a hole of a later frame depends on the compiler, and on which allocation happens to need a page.
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=inference"])(
+  "taking pages does not leave the address of the next one on the stack, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-stale", {});
+    const { RUNTIME } = await import("../src/runtime");
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/pages.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", flag);
+    const addresses = ["&state.stack_top", "&state.pages", "HEAP"].map(name => RUNTIME[name]);
+    const sizes = [2 ** RUNTIME.PAGE_BITS, RUNTIME["sizeof(Page)"]];
+    const [found] = await run("./main", ...[...addresses, ...sizes].map(String));
+    expect(JSON.parse(found)).toEqual({ objects: 0, buffers: 0, texts: 0, growth: 0 });
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

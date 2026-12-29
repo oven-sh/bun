@@ -8,4 +8,4 @@ export const setConfig = b.fn({
   capability: "js",
   throws: true,
 });
-export const resetConfig = b.fn({ export: "Bun__ViUtils__resetConfig", capability: "js" });
+export const resetConfig = b.fn({ export: "Bun__ViUtils__resetConfig", capability: "js", throws: true });

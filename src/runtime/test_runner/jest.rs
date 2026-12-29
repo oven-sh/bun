@@ -6,7 +6,7 @@ use crate::cli::test_command::ReportersConfig;
 use bun_collections::ArrayHashMap;
 use bun_core::Output;
 use bun_core::scoped::ScopedCell as _;
-use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_lint::utils::eslint_utils::js_number::{parse_float, parse_int};
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -553,12 +553,18 @@ pub(crate) fn asked_by_compiled_test_file(own_globals: bool) -> u32 {
 }
 
 /// `setDefaultTimeout(milliseconds)` and `jest.setTimeout(milliseconds)`
-pub(crate) fn set_default_timeout(milliseconds: f64) {
+pub(crate) fn set_default_timeout<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::Result<'a, ()> {
+    if VirtualMachine::get().is_js_thread() {
+        return Err(heap.concurrent_access_error(
+            "setDefaultTimeout() and jest.setTimeout() can only be used on the main thread",
+        ));
+    }
     let timeout_ms: u32 = (milliseconds as i32).max(0).unsigned_abs();
 
     if let Some(test_runner) = Jest::runner() {
         test_runner.default_timeout_override.set(timeout_ms);
     }
+    Ok(())
 }
 
 /// Only the type checker looks at `assertType()`. `inject()` returns what Vitest's global setup or config provides, and `bun test` has neither.

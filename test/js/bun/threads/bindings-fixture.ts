@@ -1,7 +1,7 @@
 import { cc } from "bun:ffi";
 import { estimateShallowMemoryUsageOf, profile } from "bun:jsc";
 import { Database } from "bun:sqlite";
-import { mock, vi } from "bun:test";
+import { jest, mock, setDefaultTimeout, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { KeyObject, createCipheriv, createHash, createHmac } from "node:crypto";
@@ -344,6 +344,10 @@ const cases: Record<string, () => unknown> = {
       () => (Bun.WebView.prototype.onNavigated = null),
       () => (Bun.WebView.prototype.onNavigationFailed = null),
       () => vi.stubEnv("A", "a"),
+      () => vi.setConfig({ testTimeout: 1 }),
+      () => vi.resetConfig(),
+      () => jest.setTimeout(1),
+      () => setDefaultTimeout(1),
     );
     assert.deepEqual(new Set(race(() => process.cwd())), new Set([process.cwd()]));
   },

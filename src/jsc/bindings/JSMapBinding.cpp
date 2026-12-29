@@ -86,8 +86,6 @@ static EncodedJSValue tryCopy(JSGlobalObject* globalObject, Collection* source, 
         return {};
     }
     return JSValue::encode(copy);
-#else
-    return {};
 #endif
 }
 

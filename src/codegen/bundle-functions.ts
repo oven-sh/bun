@@ -172,9 +172,6 @@ function parseFile(
         } else {
           columnNumber++;
         }
-        if (i === pos) {
-          break;
-        }
       }
       const lineEndPos = lineStartPos + originalContents.slice(lineStartPos).indexOf("\n");
       throw new SyntaxError(

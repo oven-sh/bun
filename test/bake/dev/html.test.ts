@@ -994,6 +994,35 @@ devTest("error report endpoint blanks stray non-text bytes in reported frames", 
     await dev.fetch("/").expect.toInclude("<h1>Frame Bytes</h1>");
   },
 });
+devTest("error report endpoint maps the frames of every route", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["/index.ts"] }),
+    "other.html": emptyHtmlFile({ scripts: ["/other.ts"] }),
+    "index.ts": `import "./empty"; globalThis.marker = 1;`,
+    "other.ts": `import "./empty"; globalThis.marker = 1;`,
+    "empty.ts": "",
+  },
+  async test(dev) {
+    const i32 = (n: number) => Buffer.from(new Int32Array([n]).buffer);
+    const str32 = (s: string) => Buffer.concat([i32(Buffer.byteLength(s)), Buffer.from(s)]);
+    for (const [route, file] of [
+      ["/index", "index.ts"],
+      ["/other", "other.ts"],
+    ]) {
+      const [script] = (await dev.fetch(route).text()).match(/\/_bun\/client\/[^"]+\.js/)!;
+      const lines = (await dev.fetch(script).text()).split("\n");
+      const line = lines.findIndex(it => it.includes("globalThis.marker"));
+      const frame = [
+        i32(line + 1),
+        i32(lines[line].indexOf("globalThis") + 1),
+        str32("fn"),
+        str32(dev.baseUrl + script),
+      ];
+      const body = Buffer.concat([str32("Error"), str32("message"), str32(dev.baseUrl + route), i32(1), ...frame]);
+      await dev.fetch("/_bun/report_error", { method: "POST", body }).expect.toInclude(file);
+    }
+  },
+});
 devTest("client script route returns 404 when the route bundle index is out of range", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["/script.ts"] }),

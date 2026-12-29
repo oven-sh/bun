@@ -111,11 +111,13 @@ bun_core::declare_scope!(cache, visible);
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
-/// Version 73: Decorator metadata keeps only the imports that it names.
-/// Version 74: Folds keep the order of evaluation, and what a `with` statement can shadow.
-/// Version 75: The imports that the React Compiler adds to a CommonJS file are `require()` calls.
-/// Version 76: Fixes for TypeScript namespaces, enums, `export =` and `import a = b.c`.
-const EXPECTED_VERSION: u32 = 76;
+/// Version 79: Source maps count lines after a malformed byte, and map a macro's JSON to its call.
+/// Version 80: In TypeScript, an arrow function between `?` and `:` is read as tsc reads it.
+/// Version 81: Decorator metadata keeps only the imports that it names.
+/// Version 82: Folds keep the order of evaluation, and what a `with` statement can shadow.
+/// Version 83: The imports that the React Compiler adds to a CommonJS file are `require()` calls.
+/// Version 84: Fixes for TypeScript namespaces, enums, `export =` and `import a = b.c`.
+const EXPECTED_VERSION: u32 = 84;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

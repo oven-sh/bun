@@ -957,6 +957,8 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
     let expectedExportKeyEnd = i + 2 + (deps[i + 1] as number);
     DEBUG.ASSERT(typeof deps[i + 1] === "number");
     const promiseOrModule = enqueueModuleLoad(dep, false, parent);
+    // If a later dependency throws, nothing waits for this one. Its error stays in `failure`.
+    if (promiseOrModule instanceof Promise) promiseOrModule.catch(() => {});
     list.push(promiseOrModule);
 
     const unloadedModule = unloadedModuleRegistry[dep];

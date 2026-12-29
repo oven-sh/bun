@@ -166,6 +166,24 @@ new Worker(worker).onmessage = event => console.log(event.data);`,
       prints: `export default "LOUD!"; echo LOUD! export default "LOUD!";\n`,
       differs: { stdout: `LOUD! echo LOUD! export default "LOUD!";\n` },
     },
+    "onBeforeParse chooses another loader for a file that is read in the background: a plain import": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport app from "./App.vue"; console.log(typeof app);`,
+        "App.vue": `export default 1;`,
+      },
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: forEveryFile("shout_as_typescript"),
+      refused: `with the loader "ts" when the build treats the file as an asset`,
+    },
+    "onBeforeParse chooses another loader for a file that is read in the background: a typed import": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport path from "./code.txt" with { type: "file" }; console.log(typeof path);`,
+        "code.txt": `export default 1;`,
+      },
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: forEveryFile("shout_as_typescript"),
+      refused: `with the loader "ts" when the build treats the file as an asset`,
+    },
     "onBeforeParse gets the text that onLoad yields": {
       files,
       plugins: [

@@ -1022,7 +1022,12 @@ impl<'a> LoadHost<'a> {
             ModuleText::Missing => return self.record_unreadable_asset(path),
             ModuleText::Deferred => return self.refuse_plugin_answer_for_asset(path, None),
         };
-        let plugin_loader = self.plugin_loader_for(path, to_host_loader_of_attribute(Loader::File));
+        // Not `plugin_loader_for`: a plain import can be among those that asked for the file.
+        let plugin_loader =
+            match self.native_answer(path, to_host_loader_of_attribute(Loader::File)) {
+                Some(answer) => Some(answer.loader),
+                None => self.loader_from_on_load(path),
+            };
         if let Some(loader) = plugin_loader.filter(|&loader| loader != Loader::File) {
             return self.refuse_plugin_answer_for_asset(path, Some(loader));
         }

@@ -3583,6 +3583,27 @@ test("Script methods called without a receiver throw the same error as .call(und
   }
 });
 
+test("Script.prototype can be read and printed", async () => {
+  const code = `
+    const { Script } = require("node:vm");
+    for (const name of ["sourceMapURL", "cachedData", "cachedDataProduced", "cachedDataRejected"]) {
+      try { Script.prototype[name]; } catch (e) { console.log(e.code); }
+    }
+    try { Script.prototype.runInThisContext(); } catch (e) { console.log(e.code); }
+    console.log(typeof Bun.inspect(Script.prototype));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", code],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("ERR_INVALID_THIS\n".repeat(4) + "ERR_INVALID_ARG_VALUE\nstring\n");
+  expect(exitCode).toBe(0);
+});
+
 test("nested vm runs each keep their own deadline", async () => {
   const code = `
     const vm = require("node:vm");

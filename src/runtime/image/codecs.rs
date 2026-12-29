@@ -351,6 +351,8 @@ pub(crate) fn probe(bytes: &[u8], max_pixels: u64) -> Result<Probe, Error> {
         }
         Format::Jpeg => (w, h) = jpeg::dimensions(bytes)?,
         Format::Webp => (w, h) = webp::dimensions(bytes)?,
+        #[cfg(any(target_os = "macos", windows))]
+        Format::Bmp if use_system() => (w, h) = bmp::dimensions(bytes)?,
         Format::Bmp => {
             let ih = bmp::parse_header(bytes)?;
             w = ih.width;

@@ -11472,3 +11472,31 @@ it.each([
     expect((await once(session, "error"))[0]).toBe(error);
   },
 );
+
+it("request() on a client session that failed finds its socket until 'close'", async () => {
+  const server = http2.createServer();
+  server.on("stream", stream => stream.on("error", () => {}).respond());
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  try {
+    session.on("error", () => {});
+    const request = session.request();
+    await once(request, "response");
+    request.on("error", () => {});
+    const closed = new Promise(resolve => session.once("close", resolve));
+    const failed = once(session, "error");
+    session.destroy(new Error("failed"));
+    await failed;
+    expect(session.socket).toBeUndefined();
+    session.request().on("error", () => {});
+    expect(session.socket.destroyed).toBe(false);
+    await undefined;
+    expect(session.socket).toBeUndefined();
+    await closed;
+    session.request().on("error", () => {});
+    expect(session.socket).toBeUndefined();
+  } finally {
+    session.destroy();
+    server.close();
+  }
+});

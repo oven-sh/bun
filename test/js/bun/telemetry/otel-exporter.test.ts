@@ -1367,13 +1367,22 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(c.spans().map(s => s.name)).toEqual(["s"]);
   });
 
-  test.each([
-    [{}, "false"],
-    [{ BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" }, "true"],
-  ])("bun test --isolate: start() ends with its file (%j)", async (env, records) => {
+  const start = `Bun.otel.start({ exporters: [], sampler: "always_off" })`;
+  const inWorker = (code: string) =>
+    `new Promise(ended => new Worker("data:text/javascript," + ${JSON.stringify(code)}).addEventListener("close", ended))`;
+  const on = { BUN_OTEL: "1", OTEL_TRACES_EXPORTER: "none" };
+  test.concurrent.each([
+    [start, {}, "false"],
+    [start, on, "true"],
+    [inWorker(start), {}, "false"],
+    [inWorker(start), on, "true"],
+    ["Bun.otel.shutdown()", on, "true"],
+    ["Bun.otel.tracerProvider.shutdown()", on, "true"],
+    [inWorker("Bun.otel.shutdown()"), on, "true"],
+  ])("bun test --isolate: %s ends with its file (%j)", async (change, env, records) => {
     using dir = tempDir("otel-isolate-start", {
-      "a.test.js": `import { test } from "bun:test"; test("a", () => Bun.otel.start({ exporters: [], sampler: "always_off" }));`,
-      "b.test.js": `import { test } from "bun:test"; test("b", () => console.log(Bun.otel.enabled, Bun.otel.span("s", s => s.isRecording())));`,
+      "a.test.js": `import { test } from "bun:test"; test("a", () => ${change});`,
+      "b.test.js": `import { test } from "bun:test"; test("b", () => console.log(Bun.otel.enabled, Symbol.for("opentelemetry.js.api.1") in globalThis, Bun.otel.span("s", s => s.isRecording())));`,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--isolate", "./a.test.js", "./b.test.js"],
@@ -1382,7 +1391,24 @@ describe.concurrent("OTLP/HTTP exporter", () => {
       stderr: "ignore",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toEndWith(`${records} ${records}\n`);
+    expect(stdout).toEndWith(`${records} ${records} ${records}\n`);
+    expect(exitCode).toBe(0);
+  });
+
+  test("bun test --isolate: start() lasts through --rerun-each", async () => {
+    using dir = tempDir("otel-isolate-rerun", {
+      "a.test.js": `import { test } from "bun:test";
+        globalThis.started ??= (Bun.otel.start({ exporters: [] }), true);
+        test("a", () => console.write(Bun.otel.enabled + " "));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--isolate", "--rerun-each=2", "./a.test.js"],
+      cwd: String(dir),
+      env: cleanEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout, stderr).toEndWith("true true ");
     expect(exitCode).toBe(0);
   });
 

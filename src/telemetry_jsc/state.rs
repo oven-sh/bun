@@ -29,7 +29,6 @@ struct Realm {
     root_context: Option<Strong>,
     tracers: Vec<(ScopeId, Strong)>,
     is_registered_with_api: bool,
-    has_called_start: bool,
 }
 
 pub struct VmState {
@@ -145,13 +144,8 @@ impl VmState {
             realm.get_or_insert_with(|| {
                 if self.vm.test_isolation_enabled.get() {
                     self.vm.release_at_retirement(Box::new(|| {
-                        if self
-                            .realm
-                            .take()
-                            .is_some_and(|realm| realm.has_called_start)
-                        {
-                            configure::undo_start(self);
-                        }
+                        self.realm.take();
+                        configure::undo_changes(self.owner_key());
                         JsExporter::detach_all(self);
                         self.flush_waiters.take();
                         self.stop_waiting_for_exports();
@@ -160,6 +154,10 @@ impl VmState {
                 Realm::default()
             })
         })
+    }
+
+    pub(crate) fn has_realm(&self) -> bool {
+        self.realm.borrow().is_some()
     }
 
     fn is_of_realm(&self, global: &JSGlobalObject) -> bool {
@@ -194,11 +192,6 @@ impl VmState {
         let tracer = create()?;
         tracers.push((scope, Strong::create(tracer, global)));
         Ok(tracer)
-    }
-
-    pub(crate) fn did_call_start(&'static self, exporters: Vec<OwnedJsExporter>) {
-        self.realm().has_called_start = true;
-        self.js_exporters.borrow_mut().extend(exporters);
     }
 
     pub(crate) fn register_with_api(&'static self) -> JsResult<()> {

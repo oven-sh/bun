@@ -252,7 +252,7 @@ pub(crate) fn force_flush(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
 
 pub(crate) fn shutdown(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
     if VmState::runs_the_program(cx.global().bun_vm()) {
-        bun_telemetry::shut_down();
+        crate::configure::shut_down();
     }
     force_flush(cx)
 }

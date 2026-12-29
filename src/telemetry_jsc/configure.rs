@@ -10,7 +10,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{HeadersRef, JSArrayIterator, JSGlobalObject, JSObject, JSValue, JsResult};
 use bun_removable_features::{Feature, is_removed, removable_body};
-use bun_telemetry::processor::{self, Exporter};
+use bun_telemetry::processor::{self, Exporter, OwnerKey};
 use bun_telemetry::{Instrument, InstrumentSet, RootSampler, Sampler, Value};
 use bun_telemetry_cold::config::{
     self, Activation, Compression, Config, ExporterConfig, OtlpExporterConfig, ResourceValue,
@@ -31,6 +31,9 @@ bun_core::declare_linked! {
 
 /// Whether the exporters of the environment are in place. Of the threads that start at once, one adds them.
 static IS_SET_UP: bun_threading::Guarded<bool> = bun_threading::Guarded::new(false);
+
+/// Whether script of any thread has called `start()` or `shutdown()`.
+static IS_CHANGED_BY_SCRIPT: AtomicBool = AtomicBool::new(false);
 
 fn lossy(bytes: &[u8]) -> String {
     bstr::ByteSlice::to_str_lossy(bytes).into_owned()
@@ -57,6 +60,11 @@ pub fn before_entry_point() {
 #[optimize(size)]
 fn configure_from_environment(vm: &'static VirtualMachine) {
     let global = vm.global();
+    // By a Worker of a file that had nothing to release itself.
+    let state = VmState::existing(vm);
+    if vm.test_isolation_enabled.get() && !state.is_some_and(VmState::has_realm) {
+        undo_changes(state.map_or_else(|| OwnerKey::of(vm), VmState::owner_key));
+    }
     let mut is_set_up = IS_SET_UP.lock();
     if !*is_set_up {
         let loader = vm.env_loader();
@@ -88,12 +96,20 @@ fn configure_from_environment(vm: &'static VirtualMachine) {
 }
 
 /// `bun test --isolate`: the next file starts from the environment.
-pub(crate) fn undo_start(state: &VmState) {
+pub(crate) fn undo_changes(this_thread: OwnerKey) {
     let mut is_set_up = IS_SET_UP.lock();
+    if !IS_CHANGED_BY_SCRIPT.swap(false, Ordering::Relaxed) {
+        return;
+    }
     bun_telemetry::shut_down();
     processor::global().hand_out_pending();
-    processor::global().install_exporters(Some(state.owner_key()), Vec::new());
+    processor::global().install_exporters(Some(this_thread), Vec::new());
     *is_set_up = false;
+}
+
+pub(crate) fn shut_down() {
+    IS_CHANGED_BY_SCRIPT.store(true, Ordering::Relaxed);
+    bun_telemetry::shut_down();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,7 +232,8 @@ pub(crate) fn start<'a>(cx: &mut JsScope<'a>, options: Option<&StartOptions<'a>>
         JsExporter::retire_all(state);
     }
     exporters.extend((functions.iter()).map(|f| Arc::clone(&f.shared) as Arc<dyn Exporter>));
-    state.did_call_start(functions);
+    state.js_exporters.borrow_mut().extend(functions);
+    IS_CHANGED_BY_SCRIPT.store(true, Ordering::Relaxed);
     apply(state, &config, exporters, how);
     *is_set_up = true;
     drop(is_set_up);

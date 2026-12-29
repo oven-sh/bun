@@ -2880,6 +2880,10 @@ describe.concurrent("bun fmt", () => {
       ["-   *a*_b_*c*\n", "- *a*_b_*c*\n", "- _a__b__c_\n"],
       ["*b   **(a)**b c*\n", "*b **(a)**b c*\n", "*b **(a)*_b c_\n"],
       ["*b _a_*b* c*\n", "_b _a_*b* c_\n", "_b *a**b* c_\n"],
+      ["*b _*a*_ c*\n", "*b _*a*_ c*\n", "_b **a** c_\n"],
+      ["*b *_a_* c*\n", "*b *_a_* c*\n", "_b **a** c_\n"],
+      ["**a****a**\n", "**a****a**\n", "**a\\****a**\n"],
+      ["*b a__b__c c*\n", "*b a__b__c c*\n", "_b a__b_\\_c c_\n"],
       // Prettier is right about this one.
       ["**b __**a**__ c**\n", "**b ****a**** c**\n", null],
     ])("%j", async (before, after, byPrettier) => {
@@ -2887,18 +2891,6 @@ describe.concurrent("bun fmt", () => {
       const result = await format({ "a.md": before, "b.md": after }, [], { reads: ["a.md", "b.md"] });
       expect(result.files).toEqual({ "a.md": after, "b.md": after });
       expect(result.exitCode).toBe(0);
-    });
-
-    // Known issue: for these Bun prints what Prettier 3.10.3 prints, and a CommonMark parser reads that output
-    // differently. All are emphasis nested three deep, or runs of `*` and `_` that are text inside a word.
-    test.each([
-      ["**a****a**\n", "**a\\****a**\n"],
-      ["*b _*a*_ c*\n", "_b **a** c_\n"],
-      ["*b *_a_* c*\n", "_b **a** c_\n"],
-      ["*b a__b__c c*\n", "_b a__b_\\_c c_\n"],
-    ])("known issue: %j", async (before, byPrettier) => {
-      const result = await format({ "a.md": before }, [], { reads: ["a.md"] });
-      expect(result.files).toEqual({ "a.md": byPrettier });
     });
 
     describe("a file that starts with a line of four dashes", () => {

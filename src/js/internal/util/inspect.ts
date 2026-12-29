@@ -174,6 +174,8 @@ const {
 // previewEntries() reads internal fields of whatever these two accept, so a script must not be able to replace them.
 const isMapIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsMapIterator", 1);
 const isSetIterator = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsSetIterator", 1);
+// Not by $cpp: --trim takes what that answers for any object of the host.
+const hasDecimal: boolean = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsDecimalEnabled", 0)();
 const textOfDecimal: (value: unknown) => string | undefined = $newCppFunction(
   "NodeUtilTypesModule.cpp",
   "jsFunctionTextOfDecimal",
@@ -1478,7 +1480,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
     if (typeof value === "function") {
       base = getFunctionBase(ctx, value, constructor, tag);
       if (keys.length === 0 && protoProps === undefined) return ctx.stylize(base, "special");
-    } else if (constructor === "Object" && textOfDecimal(value) === undefined) {
+    } else if (constructor === "Object" && (!hasDecimal || textOfDecimal(value) === undefined)) {
       if (isArgumentsObject(value)) {
         braces[0] = "[Arguments] {";
       } else if (tag !== "") {
@@ -1547,7 +1549,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       if (keys.length === 0 && protoProps === undefined) {
         return base;
       }
-    } else if ((base = getDecimalBase(value, constructor, tag)) !== "") {
+    } else if (hasDecimal && (base = getDecimalBase(value, constructor, tag)) !== "") {
       if ((keys.length === 0 && protoProps === undefined) || (recurseTimes > ctx.depth! && ctx.depth !== null)) {
         return ctx.stylize(base, "number");
       }

@@ -130,6 +130,26 @@ describe.concurrent("an executable", () => {
     expect(await runCompiled({ "main.js": source }, env)).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(!!unsupported)("--aot prints them under any prototype", async () => {
+    const source = `
+      class Money extends Decimal { unit = "EUR"; #brand() {} }
+      class Other {}
+      const values = [new Decimal("1.5"), new Money("2"), ...[Object, Other].map(to => Reflect.construct(Decimal, ["3"], to))];
+      for (const value of values) console.log(require("node:util").inspect(value), Bun.inspect(value, { compact: true }));
+    `;
+    expect(await runCompiled({ "main.js": source }, env)).toEqual({
+      stdout: [
+        "[Decimal: 1.5] [Decimal: 1.5]",
+        `[Decimal (Money): 2] { unit: 'EUR' } [Decimal (Money): 2] { unit: "EUR" }`,
+        "[Decimal (Object): 3] [Decimal: 3]",
+        "[Decimal (Other): 3] [Decimal (Other): 3]",
+        "",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.skipIf(!!unsupported)("--aot lists the methods in the order of bun run", async () => {
     const source = `
       console.log(String(new Decimal(1).subtract(new Decimal("2.5")).abs()));

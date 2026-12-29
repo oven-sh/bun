@@ -1504,9 +1504,17 @@ impl JSValue {
         self.to_number(global)
     }
 
-    #[inline(never)]
+    /// `DecimalObject` has no `JSType` of its own, and a subclass takes that of its base.
+    #[inline]
     pub fn is_decimal(self) -> bool {
-        self.is_cell() && crate::cpp::Bun__JSValue__isDecimal(self)
+        let has_type = self.js_type() == JSType::Object;
+        debug_assert!(has_type || !self.is_cell() || !self.has_class_of_decimal());
+        has_type && self.has_class_of_decimal()
+    }
+
+    #[inline(never)]
+    fn has_class_of_decimal(self) -> bool {
+        crate::cpp::Bun__JSValue__isDecimal(self)
     }
 
     /// `[Decimal: 1.5]`, or `[Decimal (Money): 1.5]` of a subclass. `None` if this is not a `Decimal`.

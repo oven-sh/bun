@@ -1440,6 +1440,17 @@ impl<'a> LinkerContext<'_, 'a> {
                 // Then include the part range
                 hasher.write_ints(&[part_range.part_index_begin, part_range.part_index_end]);
             }
+
+            // An entry point whose file lives in another chunk prints no part, so two of them can print the same text.
+            if js.parts_in_chunk_in_order.is_empty() && chunk.entry_point.is_entry_point() {
+                let source: &Source = &sources[chunk.entry_point.source_index() as usize];
+                hasher.write(source.path.namespace);
+                hasher.write(if source.path.is_file() {
+                    source.path.pretty
+                } else {
+                    source.path.text
+                });
+            }
         }
 
         // Hash the output path template as part of the content hash because we want
@@ -3574,7 +3585,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     if named_import.namespace_ref.is_valid() {
                         self.symbol_mut(tracker.import_ref).import_item_status =
                             ImportItemStatus::Missing;
-                        result.kind = MatchImportKind::NormalAndNamespace;
+                        // Only an earlier hop of the chain gives the import a symbol to bind to.
+                        result.kind = match result.kind {
+                            MatchImportKind::Normal => MatchImportKind::NormalAndNamespace,
+                            _ => MatchImportKind::Namespace,
+                        };
                         result.namespace_ref = tracker.import_ref;
                         result.alias = named_import.alias.expect("infallible: alias present");
                         result.name_loc = named_import.alias_loc;

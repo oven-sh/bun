@@ -464,6 +464,35 @@ const IS_UV_FS_COPYFILE_DISABLED =
       }
     });
 
+    it("a slice that begins far behind the end of a file is empty", async () => {
+      using dir = tempDir("bun-write-far-slice", { empty: "", short: "0123456789" });
+      const target = join(String(dir), "target");
+      for (const name of ["empty", "short"]) {
+        for (const start of [100, 2 ** 33, 2 ** 45, 2 ** 51]) {
+          fs.writeFileSync(target, "before");
+          const written = await Bun.write(target, Bun.file(join(String(dir), name)).slice(start));
+          expect([name, start, written, fs.readFileSync(target, "utf8")]).toEqual([name, start, 0, ""]);
+        }
+      }
+    });
+
+    it.skipIf(!isLinux)("a slice shares its blocks with the file where the file system can do that", async () => {
+      using dir = tempDir("bun-write-slice-shares", {});
+      const [source, target] = ["source", "target"].map(name => join(String(dir), name));
+      const bytes = makeBytes(16 * 1024 * 1024);
+      fs.writeFileSync(source, bytes);
+      try {
+        fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE_FORCE);
+      } catch {
+        return;
+      }
+      const writtenBytes = () => Number(/^write_bytes: (\d+)$/m.exec(fs.readFileSync("/proc/self/io", "utf8"))[1]);
+      const before = writtenBytes();
+      expect(await Bun.write(target, Bun.file(source).slice(65536))).toBe(bytes.length - 65536);
+      expect(writtenBytes() - before).toBeLessThan(bytes.length / 2);
+      expect(bytes.subarray(65536).equals(fs.readFileSync(target))).toBe(true);
+    });
+
     it("a negative index of Bun.file().slice() counts from the end of the file", async () => {
       using dir = tempDir("bun-file-negative-slice", { "digits": "0123456789" });
       const digits = join(String(dir), "digits");

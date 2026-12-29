@@ -2,7 +2,7 @@ use super::support::{TestProgram, check, with_program};
 use crate::Report;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use crate::compile::{CompileRequest, FileWork, Questions};
-use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
+use bun_sema::check::aot::{BuiltinTypeSymbols, GaveUp, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Precedence, Requested};
 use bun_sema::hir::{ExprId, FnId};
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
@@ -871,6 +871,59 @@ fn deep_call_chain_in_arguments_fits_small_stack() {
     ] {
         let checked = check_chain_with_small_stack(step);
         assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
+#[test]
+fn unwinding_a_cycle_in_javascript_stores_no_unresolved_type() {
+    use std::fmt::Write;
+    for returned in ["next(x)", "{ value: next(x) }.value"] {
+        let length = 400;
+        let mut chain = String::new();
+        for index in 0..length {
+            let returned = returned.replace("next", &format!("step{}", index + 1));
+            let previous = usize::saturating_sub(index, 1);
+            writeln!(
+                chain,
+                "export function step{index}(x) {{ if (x) return step{previous}(x); return {returned}; }}"
+            )
+            .unwrap();
+        }
+        writeln!(chain, "export function step{length}(x) {{ return x; }}").unwrap();
+        with_program(&[("chain.js", &chain[..])], &["./chain.js"], 1, |program| {
+            let (all, chain) = (program.files(), program.file("chain.js"));
+            let inputs = QueryInputs {
+                roles: &[],
+                checked_elsewhere: &[],
+                builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+                named_values: &NoNamedValues,
+                alias_mentions: None,
+                max_inference_nodes: 0,
+                limits: Default::default(),
+            };
+            let unresolved = AtomicUsize::new(usize::MAX);
+            let (limit, deepest) = (256 << 10, AtomicUsize::new(0));
+            check(program, &|checker, file| {
+                if file != chain {
+                    return;
+                }
+                checker.set_stack_limit(limit);
+                let count = checker.with_queries(file, &inputs, |queries| {
+                    (0..queries.hir().exprs.len() as u32)
+                        .map(|e| queries.expression_type(ExprId(e)))
+                        .filter(|ty| matches!(ty, Err(GaveUp::Unresolved | GaveUp::OutOfStack)))
+                        .count()
+                });
+                unresolved.store(count, Ordering::Relaxed);
+                deepest.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
+                checker.begin_stack_budget();
+            });
+            assert!(
+                deepest.into_inner() > limit / 4 * 3,
+                "{returned}: nothing was unwound"
+            );
+            assert_eq!(unresolved.into_inner(), 0, "{returned}");
+        });
     }
 }
 

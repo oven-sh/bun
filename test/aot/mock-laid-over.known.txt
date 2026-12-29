@@ -1,1 +1,17 @@
 # What a reader sees otherwise than under `bun test` where a mock is laid over a module that has run. See harness/mock-laid-over.ts.
+bun_sqlite.vi.mock.spread.hoisted.isolate | after required | added: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.isolate | after required | class: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.isolate | after required | kept: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.isolate | require() | class: SILENT | undefined | at 1
+bun_sqlite.vi.mock.spread.hoisted.isolate | require() | kept: SILENT | undefined | at 1
+bun_sqlite.vi.mock.spread.hoisted.isolate | required | added: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.isolate | required | class: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.isolate | required | kept: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.one-realm | after required | added: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.one-realm | after required | class: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.one-realm | after required | kept: SILENT | undefined | at 1 3 4
+bun_sqlite.vi.mock.spread.hoisted.one-realm | require() | class: SILENT | undefined | at 1
+bun_sqlite.vi.mock.spread.hoisted.one-realm | require() | kept: SILENT | undefined | at 1
+bun_sqlite.vi.mock.spread.hoisted.one-realm | required | added: SILENT | undefined | at 1 3 4 5
+bun_sqlite.vi.mock.spread.hoisted.one-realm | required | class: SILENT | undefined | at 1 3 4 5
+bun_sqlite.vi.mock.spread.hoisted.one-realm | required | kept: SILENT | undefined | at 1 3 4 5

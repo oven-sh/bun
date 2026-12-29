@@ -27,7 +27,7 @@ extern "C" JSC::JSPromise* BakeRenderRoutesForProdStatic(
     JSC::CallData callData = JSC::getCallData(cb);
 
     JSC::MarkedArgumentBuffer args;
-    args.append(JSC::jsString(vm, outBase->toWTFString()));
+    args.append(JSC::jsString(vm, outBase->toWTFString().releaseImpl()));
     args.append(allServerFiles);
     args.append(renderStatic);
     args.append(getParams);
@@ -38,6 +38,8 @@ extern "C" JSC::JSPromise* BakeRenderRoutesForProdStatic(
     args.append(sourceRouteFiles);
     args.append(paramInformation);
     args.append(styles);
+    if (args.hasOverflowed()) [[unlikely]]
+        return JSC::JSPromise::rejectedPromise(global, JSC::createOutOfMemoryError(global));
 
     NakedPtr<JSC::Exception> returnedException = nullptr;
     auto result = JSC::profiledCall(global, JSC::ProfilingReason::API, cb, callData, JSC::jsUndefined(), args, returnedException);

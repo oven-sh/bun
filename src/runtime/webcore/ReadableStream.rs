@@ -201,12 +201,24 @@ impl ReadableStream {
         else {
             return;
         };
+        let blob = Blob::init_with_store(store.clone());
         if reader.is_file_slice {
-            reader.max_size.set(reader.max_size_of_pipe);
-        } else if let Some(size) =
-            webcore::blob::size_on_disk(&Blob::init_with_store(store.clone()))
-        {
-            reader.max_size.set(Some(end.max(size as usize)));
+            let size = reader.max_size_of_pipe;
+            blob.offset
+                .set(reader.start_offset.unwrap_or(0) as webcore::blob::SizeType);
+            blob.size.set(size.map_or(webcore::blob::MAX_SIZE, |size| {
+                size as webcore::blob::SizeType
+            }));
+            blob.is_file_slice.set(true);
+        }
+        match webcore::blob::size_on_disk(&blob) {
+            // What is written to the file from now on can be made of this stream, so also a slice without an end of its own has one.
+            Some(size) if size > 0 || !reader.is_file_slice => {
+                reader.max_size.set(Some(end.max(size as usize)));
+            }
+            // Files in /proc always say 0.
+            _ if reader.is_file_slice => reader.max_size.set(reader.max_size_of_pipe),
+            _ => {}
         }
     }
 

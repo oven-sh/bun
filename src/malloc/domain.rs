@@ -101,6 +101,7 @@ pub(crate) fn add_arena(domain: usize, size: usize) -> Option<&'static Arena> {
         is_pinned: false,
         is_zero: true,
         is_exclusive: domain != 0,
+        has_objects: false,
         sparse_in: Some(domain as u8),
     };
     let arena = Arena::add(start, size, traits)?;

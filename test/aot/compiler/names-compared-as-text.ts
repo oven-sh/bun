@@ -265,7 +265,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/sema\/fold\/folder_calls\.rs$/,
     lines: /^b"[\^$]" => \[|\.starts_with\(b"data:"\)/,
     reason:
-      "the text of a regular expression and the scheme of a URL are values. Appendix D, Workers: \"Code in a `data:` URL that the program writes out is an entry point too\"",
+      'the text of a regular expression and the scheme of a URL are values. Appendix D, Workers: "Code in a `data:` URL that the program writes out is an entry point too"',
   },
   {
     paths:
@@ -276,8 +276,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/sema\/fold\/known_constructors\.rs$/,
-    lines:
-      /^(?:\(|\| )?b"(?:Object|Array|Set|Map|WeakSet|WeakMap|Date|Headers|Response|TextEncoder|TextDecoder)"/,
+    lines: /^(?:\(|\| )?b"(?:Object|Array|Set|Map|WeakSet|WeakMap|Date|Headers|Response|TextEncoder|TextDecoder)"/,
     reason:
       "a global by its name, where the binder has said that the identifier is free: find_known_construction() returns in front of the list unless Binding::Free stands. The list is the one of Bun's transpiler (KnownGlobal::minify_global_constructor), which goes by the name of an unbound symbol, and a build says what the transpiler does",
   },
@@ -300,7 +299,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths:
-      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
+      /^src\/aot\/(builtins\/resolve\/module_objects|load\/(loader_aliases|stores_to_exports)|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
     lines: /known::(?:require|exports)\b/,
     reason:
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
@@ -424,7 +423,8 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   {
     paths: /^src\/aot\/test_runs\/texts\.rs$/,
     lines: /tree\.text_of\(name\) == b"length"/,
-    reason: "a member behind a value: whoever follows a text has the text in hand where it reads the name of the member",
+    reason:
+      "a member behind a value: whoever follows a text has the text in hand where it reads the name of the member",
   },
   {
     paths: /^src\/aot\/test_run_loads\/keys_of_cache\.rs$/,
@@ -542,7 +542,8 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/sema\/check\/aot\/inferred_from_use\.rs$/,
-    lines: /atom_bytes\(name\)\.starts_with\(NAME\)|atom_bytes\(holder\) == b"Symbol" && self\.atom_bytes\(name\) == b"iterator"/,
+    lines:
+      /atom_bytes\(name\)\.starts_with\(NAME\)|atom_bytes\(holder\) == b"Symbol" && self\.atom_bytes\(name\) == b"iterator"/,
     reason:
       "a guess at what a parameter holds, of the function that Babel writes for a for-of: what arrives is tested. A function of the program with such a name changes no answer",
   },
@@ -597,7 +598,11 @@ function mask(source: string) {
   });
 }
 
-const partsOf = (word: string) => word.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+const partsOf = (word: string) =>
+  word
+    .replace(/([a-z\d])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split("_");
 
 const isWordOfNameByWord = new Map<string, boolean>();
 function isWordOfName(word: string) {
@@ -764,7 +769,7 @@ function comparisonsIn(source: string, file: string) {
     } else if (word === "match") {
       const open = findAtThisDepth(at + 1, tokens.length, "{");
       if (open < 0) continue;
-      for (let arm = open + 1; arm < partner[open]; ) {
+      for (let arm = open + 1; arm < partner[open];) {
         const arrow = findAtThisDepth(arm, partner[open], "=>");
         if (arrow < 0) break;
         const guard = findAtThisDepth(arm, arrow, "if");

@@ -1338,7 +1338,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// For `dont_resolve_alias`, see `target_of_alias_declaration`.
     #[inline(never)]
     fn resolve_alias_ex(&mut self, alias: Sym, dont_resolve_alias: bool) -> AliasTarget {
-        let files = self.files();
+        let slot = alias.id.idx() % RECENT_ALIASES;
+        if let Some((recent, target)) = self.recent_alias_targets[slot]
+            && recent == alias
+            && !dont_resolve_alias
+        {
+            return AliasTarget::Symbol(target);
+        }
+        let (files, work) = (self.files(), self.work);
         let mut at = alias;
         // The aliases from `alias` to `at`. `resolveIndirectionAlias`: each is being resolved while
         // the next one is. They're only entered where a type is requested.
@@ -1457,10 +1464,15 @@ impl<'p, 's> Checker<'p, 's> {
             // existed at that time.
             if next == at || !files.is_non_local_alias(next) {
                 // `resolveIndirectionAlias`: `getMergedSymbol(resolveAlias(target))`.
-                return AliasTarget::Symbol(match at == alias {
+                let target = match at == alias {
                     true => next,
                     false => files.canonical(next),
-                });
+                };
+                // Every step that does more than read the tables enters a query.
+                if self.work == work {
+                    self.recent_alias_targets[slot] = Some((alias, target));
+                }
+                return AliasTarget::Symbol(target);
             }
             at = next;
         }
@@ -3144,7 +3156,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.type_of_this_parameter(file, func);
         }
-        if self.prepare_query_for_pat(file, pat)
+        if self.repeat_unseen_check_of_pat(file, pat) | self.prepare_query_for_pat(file, pat)
             && let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat))
         {
             return known;
@@ -5478,7 +5490,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Inlined. See `resolve_type_of_symbol_once`.
     #[inline(always)]
     fn resolve_return_type_of_fn_once(&mut self, file: FileId, func: FnId) -> TypeId {
-        if self.prepare_query_for_fn(file, func)
+        if self.repeat_unseen_check_of_fn(file, func) | self.prepare_query_for_fn(file, func)
             && let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
         {
             return known;
@@ -6427,6 +6439,13 @@ impl<'p, 's> Checker<'p, 's> {
             if promised == ty || self.awaiting.contains(&promised) {
                 if let Some((error_node, _)) = error {
                     self.error_at(error_node, 1062, &[]);
+                }
+                return None;
+            }
+            // `Awaited<ty>` ends after as many promises: `tailCount` in `getConditionalType`.
+            if self.awaiting.len() + 1 >= 1000 {
+                if let Some((error_node, _)) = error {
+                    self.error_at(error_node, 2589, &[]);
                 }
                 return None;
             }

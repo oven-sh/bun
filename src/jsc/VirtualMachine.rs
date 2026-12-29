@@ -4536,6 +4536,7 @@ impl VirtualMachine {
                     false => t.resolver.bust_dir_cache(dir),
                 })
         };
+        let bust_count = bun_resolver::Resolver::dir_cache_bust_count();
         let result: bun_resolver::Result = loop {
             let import_kind = match system {
                 ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
@@ -4638,7 +4639,10 @@ impl VirtualMachine {
                         (self.transpiler).with_mut(|t| t.resolver.bust_dir_cache_of_new_target());
 
                     // Only re-query if we previously had something cached.
-                    if busted || busted_target {
+                    let was_busted = busted
+                        || busted_target
+                        || bun_resolver::Resolver::dir_cache_bust_count() != bust_count;
+                    if was_busted {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);

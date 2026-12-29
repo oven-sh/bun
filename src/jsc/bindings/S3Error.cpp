@@ -36,8 +36,8 @@ SYSV_ABI JSC::EncodedJSValue S3Error__toErrorInstance(const S3Error* arg0,
     auto& names = WebCore::builtinNames(vm);
 
     auto prototype = defaultGlobalObject(globalObject)->m_S3ErrorStructure.getInitializedOnMainThread(globalObject);
-    JSC::JSObject* result = JSC::ErrorInstance::create(vm, prototype, message, {});
-    result->putDirect(vm, vm.propertyNames->name, Bun::commonStrings(vm).s3ErrorString(), JSC::PropertyAttribute::DontEnum | 0);
+    JSC::JSObject* result = JSC::ErrorInstance::create(vm, prototype, message.impl(), {});
+    result->putDirect(vm, JSC::Identifiers::nameAtom(), Bun::commonStrings(vm).s3ErrorString(), JSC::PropertyAttribute::DontEnum | 0);
     if (err.code.tag != BunStringTag::Empty) {
         JSC::JSValue code = Bun::toJS(globalObject, err.code);
         if (scope.exception()) {

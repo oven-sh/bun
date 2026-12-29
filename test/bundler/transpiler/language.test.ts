@@ -27,6 +27,23 @@ const programs: Record<
       })();`,
     output: "undefined undefined undefined\nfunction\nfunction function\nfunction",
   },
+  ...Object.fromEntries(
+    [
+      `var module = module || {}; module.require = own`,
+      `var module = module || {}; module["require"] = own`,
+      `var module = module || {}; Object.assign(module, { require: own })`,
+      `var module = typeof module === "object" ? module : {}; module.require = own`,
+      `var module = typeof module !== "undefined" ? module : {}; module.require = own`,
+      `if (typeof module === "undefined") var module = {}; module.require = own`,
+    ].map(declaration => [
+      `module.require() after ${declaration}`,
+      {
+        code: `const own = path => "own " + path; ${declaration}; console.log(module.require("./missing"));`,
+        output: "own ./missing",
+        runs: ["run", "--no-bundle", "--no-bundle --minify"],
+      },
+    ]),
+  ),
   "a function in a block below a catch parameter of its name": {
     code: `
       function test() {

@@ -102,6 +102,24 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
   });
 });
 
+describe("the size of a slice from the end of a file that has changed since somebody asked about it", () => {
+  const asks: Record<string, (file: Bun.BunFile) => unknown> = {
+    "exists()": file => file.exists(),
+    "lastModified": file => file.lastModified,
+    "the size of such a slice": file => file.slice(-100).size,
+  };
+  it.each(Object.entries(asks))("%s", async (_, ask) => {
+    using dir = tempDir("bun-file-tail-size", { log: "0123456789" });
+    const path = join(String(dir), "log");
+    const file = Bun.file(path);
+    await ask(file);
+    appendFileSync(path, "abcdefghijklmnopqrst");
+    expect([file.slice(-100).size, file.slice(-30).size, file.slice(-5).size]).toEqual([30, 30, 5]);
+    writeFileSync(path, "xyz");
+    expect([file.slice(-100).size, file.slice(-2).size]).toEqual([3, 2]);
+  });
+});
+
 describe("a kept slice from the end of a file that was shorter than it gets what is written later", () => {
   const reads: Record<string, (tail: Blob, target: string) => Promise<string>> = {
     "text()": tail => tail.text(),
@@ -122,14 +140,26 @@ describe("a kept slice from the end of a file that was shorter than it gets what
     ["empty", ""],
     ["9 bytes long", "starting\n"],
   ])("a file that was %s", (_, start) => {
-    describe.each(["nothing", "exists()", "lastModified"])("%s asked before", asked => {
+    describe.each([
+      ["nothing", "before"],
+      ["exists()", "before"],
+      ["lastModified", "before"],
+      ["exists()", "after"],
+      ["lastModified", "after"],
+      ["size", "after"],
+    ])("%s asked %s the slice was made", (question, when) => {
+      const ask = async (file: Bun.BunFile) => {
+        if (question === "exists()") expect(await file.exists()).toBe(true);
+        if (question === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        if (question === "size") expect(file.size).toBe(start.length);
+      };
       it.each(Object.entries(reads))("%s", async (_, read) => {
         using dir = tempDir("bun-file-tail", { log: start });
         const path = join(String(dir), "log");
         const file = Bun.file(path);
-        if (asked === "exists()") expect(await file.exists()).toBe(true);
-        if (asked === "lastModified") expect(file.lastModified).toBeGreaterThan(0);
+        if (when === "before") await ask(file);
         const tail = file.slice(-20);
+        if (when === "after") await ask(file);
         let log = start;
         for (const line of ["line 1 of the log\n", "line 2 of the log\n", "line 3 of the log\n"]) {
           appendFileSync(path, line);
@@ -138,6 +168,34 @@ describe("a kept slice from the end of a file that was shorter than it gets what
         }
       });
     });
+  });
+});
+
+describe("the size of a file that has changed since the program did something else with it", () => {
+  const asks: Record<string, (file: Bun.BunFile) => unknown> = {
+    "exists()": file => file.exists(),
+    "lastModified": file => file.lastModified,
+    "a slice from the end that nobody reads": file => file.slice(-100),
+    "the size of a slice from the end": file => file.slice(-100).size,
+    "a Response": file => new Response(file).text(),
+  };
+  const sizes: Record<string, (file: Bun.BunFile) => number> = {
+    "size": file => file.size,
+    "slice().size": file => file.slice().size,
+    "slice(0).size": file => file.slice(0).size,
+  };
+  it.each(Object.entries(asks))("%s", async (_, ask) => {
+    using dir = tempDir("bun-file-size-now", {});
+    const path = join(String(dir), "log");
+    for (const now of ["0123456789abcdefghij", "xyz", ""]) {
+      for (const [name, size] of Object.entries(sizes)) {
+        writeFileSync(path, "0123456789");
+        const file = Bun.file(path);
+        await ask(file);
+        writeFileSync(path, now);
+        expect([name, size(file), await new Response(file.stream()).text()]).toEqual([name, now.length, now]);
+      }
+    }
   });
 });
 
@@ -672,6 +730,30 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(lengths).toEqual(Object.fromEntries(Object.keys(makers).map(name => [name, expected])));
     });
 
+    it.concurrent.each<[string, (part: Blob) => ReadableStream | Response]>([
+      ["Response.body", part => new Response(part).body!],
+      [
+        "a Response whose body was looked at",
+        part => {
+          const response = new Response(part);
+          expect(response.body).toBeInstanceOf(ReadableStream);
+          return response;
+        },
+      ],
+    ])("a slice whose stream was made before, as the stdin of a child: %s", async (_, make) => {
+      using dir = tempDir("bun-file-slice-stdin", {});
+      const path = join(String(dir), "source");
+      const lengths: number[] = [];
+      for (const range of [[10], [10, 4000], [10, 20]]) {
+        writeFileSync(path, Buffer.alloc(3000, "a"));
+        const stdin = make(Bun.file(path).slice(...range));
+        appendFileSync(path, Buffer.alloc(3000, "b"));
+        await using proc = Bun.spawn({ ...options, stdin, stdout: "pipe" });
+        lengths.push(Number(await proc.stdout.text()));
+      }
+      expect(lengths).toEqual([5990, 3990, 10]);
+    });
+
     it.each<[string, (blob: Blob) => Blob]>([
       ["itself", blob => blob],
       ["its slice()", blob => blob.slice()],
@@ -957,6 +1039,36 @@ describe("a size of 0 that is still right is no end", () => {
     } finally {
       closeSync(writer);
     }
+  });
+});
+
+describe("what HTMLRewriter makes of a file is appended to that file", () => {
+  const line = `<p>${Buffer.alloc(56, "x")}</p>\n`;
+  const rewriter = () => new HTMLRewriter().on("p", { element: p => void p.setAttribute("a", "1") });
+
+  it.each<[string, (file: Bun.BunFile) => Blob]>([
+    ["the file", file => file],
+    ["a slice without an end", file => file.slice(line.length)],
+    ["a slice with an end behind that of the file", file => file.slice(line.length, 2 ** 40)],
+    ["a slice from the end", file => file.slice(-(2 ** 20))],
+    ["a slice from the end that is longer than the file", file => file.slice(-(2 ** 40))],
+  ])("%s", async (_, input) => {
+    // More than one read, so that some of it is there before the last one.
+    const lines = 32 * 1024;
+    using dir = tempDir("appended-to-its-file", { "page.html": Buffer.alloc(lines * line.length, line).toString() });
+    const path = join(String(dir), "page.html");
+    const before = readFileSync(path, "utf8");
+    const part = input(Bun.file(path));
+    const expected = (await part.text()).replaceAll("<p>", `<p a="1">`);
+    let written = 0;
+    for await (const chunk of rewriter().transform(new Response(part)).body!) {
+      appendFileSync(path, chunk);
+      written += chunk.length;
+      // Without an end it would fill the disk.
+      if (written > expected.length) break;
+    }
+    expect(written).toBe(expected.length);
+    expect(readFileSync(path, "utf8") === before + expected).toBe(true);
   });
 });
 
@@ -1321,6 +1433,37 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
         ),
       ).toBe("the last one");
       expect(readFileSync(path, "utf8") === page).toBe(true);
+    }
+  });
+
+  it("leaves the file as it was if the handler for the end of the document throws", async () => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    for (const kilobytes of [1, 64, 1024]) {
+      for (const waits of [false, true]) {
+        const page = pageOf(kilobytes);
+        writeFileSync(path, page);
+        const { promise: isAtEnd, resolve: atEnd } = Promise.withResolvers<void>();
+        const { promise: mayFail, resolve: fail } = Promise.withResolvers<void>();
+        const rewriter = longer().onDocument({
+          async end() {
+            atEnd();
+            await mayFail;
+            throw new Error("at the end");
+          },
+        });
+        const response = rewriter.transform(new Response(Bun.file(path)));
+        // A small page is at its end before anybody reads the response.
+        if (waits && kilobytes < 1024) await isAtEnd;
+        const write = Bun.write(path, response).then(
+          () => "written",
+          error => error.message,
+        );
+        await isAtEnd;
+        fail();
+        expect(await write).toBe("at the end");
+        expect(readFileSync(path, "utf8") === page).toBe(true);
+      }
     }
   });
 });

@@ -61,6 +61,7 @@ members = [
   "src/cron",
   "src/protobuf",
   "src/csrf",
+  "src/webcrypto",
   "src/css_jsc",
   "src/dns",
   "src/dns/client",
@@ -452,6 +453,7 @@ bun_crash_handler = { path = "src/crash_handler" }
 bun_cron = { path = "src/cron" }
 bun_protobuf = { path = "src/protobuf" }
 bun_csrf = { path = "src/csrf" }
+bun_webcrypto = { path = "src/webcrypto" }
 bun_css_jsc = { path = "src/css_jsc" }
 bun_dns = { path = "src/dns" }
 bun_dns_client = { path = "src/dns/client" }

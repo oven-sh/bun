@@ -152,6 +152,7 @@ impl<'a> Owners<'a> {
     fn pass_on(&mut self, roles: &[Role]) {
         let known = (self.known.roles.iter()).filter(|it| roles.contains(it.1));
         let mut new: Vec<Def> = known.map(|it| *it.0).collect();
+        let first = self.roots.len();
         while !new.is_empty() {
             let callers = new.iter().flat_map(|&it| self.world.calls().callers(it));
             let mut callers: Vec<Def> = callers.map(|it| it.0).collect();
@@ -163,11 +164,23 @@ impl<'a> Owners<'a> {
                 self.widen(def, RANGE, &mut dirty);
             }
             self.solve(dirty);
-            let found = parallel(&callers, |&it| self.infer(it, roles).unwrap_or_default());
-            let found = (found.into_iter().flatten()).filter(|&it| self.inferred.insert(it));
-            new = found.map(|it| it.0).collect();
+            let round = self.roots.len();
             self.roots.extend(callers);
+            new = self.infer_from(round, roles);
+            if new.is_empty() {
+                // This pass may have widened what an earlier root calls.
+                new = self.infer_from(first, roles);
+            }
         }
+    }
+
+    /// The roots from that one on that get a role they did not have.
+    fn infer_from(&mut self, first: usize, roles: &[Role]) -> Vec<Def> {
+        let found = parallel(&self.roots[first..], |&it| {
+            self.infer(it, roles).unwrap_or_default()
+        });
+        let found = (found.into_iter().flatten()).filter(|&it| self.inferred.insert(it));
+        found.map(|it| it.0).collect()
     }
 
     /// The bodies that someone wrote, and that call a function with a role.

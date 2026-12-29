@@ -1,12 +1,41 @@
 import { spawn } from "bun";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, forEachLine, isASAN, isCI, isLinux, tempDir } from "harness";
-import { mkdirSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // One write. A truncate and a write can be two reloads, and the next edit is lost if it lands while the second one reads the file.
 const saveDep = (dir: string, value: number) =>
   writeFileSync(join(dir, "lib", "dep.js"), `export const value = ${value};`, { flag: "r+" });
+
+test.skipIf(!isLinux)("--hot survives watched directories that are renamed while files change", async () => {
+  await using dir = tempDir("hot-renamed-dirs", {
+    "a/m.js": "export default 1",
+    "b/m.js": "export default 1",
+    "main.js": `
+      import "./a/m.js";
+      import "./b/m.js";
+      process.stdin.on("data", () => process.exit(0));
+      console.log("up");
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--hot", "main.js"], cwd: String(dir), env: bunEnv, stdin: "pipe" });
+  await proc.stdout.getReader().read();
+  const at = (name: string) => join(String(dir), name);
+  for (let round = 0; round < 300; round++) {
+    for (let i = 0; i < 4; i++) for (const d of ["a", "b"]) writeFileSync(at(`${d}/f${i}`), "");
+    for (let i = 0; i < 4; i++) {
+      for (const d of ["a", "b"]) {
+        renameSync(at(d), at(d + "2"));
+        renameSync(at(d + "2"), at(d));
+      }
+    }
+  }
+  proc.stdin.write("x");
+  await proc.stdin.flush();
+  expect(await proc.exited).toBe(0);
+  expect(proc.signalCode).toBe(null);
+});
 
 describe("--hot with many directories", () => {
   // TODO: fix watcher thread exit handling so the main thread waits for the

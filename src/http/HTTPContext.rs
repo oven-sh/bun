@@ -226,12 +226,30 @@ pub struct PooledSocket<const SSL: bool> {
     pub(crate) h2_session: Option<RefPtr<h2::ClientSession>>,
     /// `PoolOptions::id` of the fetch session that opened it.
     pub(crate) pool_id: u64,
-    /// Seconds it can be idle before the timer closes it.
-    pub(crate) idle_timeout_seconds: u32,
-    /// `find_in` closes the socket instead of reusing it once `Timespec::now_coarse()` passes this many nanoseconds. `u64::MAX` is the default timeout, which only the timer enforces.
-    pub(crate) reuse_deadline_ns: u64,
+    pub(crate) idle_timeout_ms: u32,
+    /// `Timespec::now_coarse()` and `Timespec::wall_coarse()` when it was parked.
+    pub(crate) parked_at_ns: u64,
+    pub(crate) parked_at_wall_ns: u64,
     /// If the request that parked it was traced.
     pub(crate) endpoints: Option<Arc<Endpoints>>,
+}
+
+impl<const SSL: bool> PooledSocket<SSL> {
+    /// The socket timer runs every 4 seconds and falls behind while the machine sleeps or the process is stopped,
+    /// so it only closes the socket. [`Self::is_too_old`] bounds reuse.
+    fn arm_idle_timer(&self) {
+        self.http_socket
+            .get()
+            .set_timeout(self.idle_timeout_ms.div_ceil(1000));
+    }
+
+    /// The monotonic clock can miss a sleep, and the wall clock can be set back.
+    fn is_too_old(&self) -> bool {
+        let limit = u64::from(self.idle_timeout_ms) * 1_000_000;
+        let since = |now: Timespec, parked: u64| now.ns().saturating_sub(parked);
+        since(Timespec::now_coarse(), self.parked_at_ns) >= limit
+            || since(Timespec::wall_coarse(), self.parked_at_wall_ns) >= limit
+    }
 }
 
 /// `&mut` access to a pooled / found-slot HTTP/2 session, for the field
@@ -324,7 +342,8 @@ impl<const SSL: bool> HTTPContext<SSL> {
         socket.close(uws::CloseKind::Failure);
     }
 
-    /// macOS `close_and_fail` for a request with a body: FIN, not RST. With
+    /// macOS `close_and_fail` for a request with a body, unless
+    /// `terminate_socket_after_fin` takes it: FIN, not RST. With
     /// body bytes in the kernel send buffer XNU's SO_LINGER RST carries
     /// `snd_nxt`, which the peer can drop as out-of-window and never observe
     /// the close; a FIN is in-order. Linux clamps the RST into window and
@@ -337,6 +356,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     /// A proxy that paused reading on a large body notices a FIN at once, but an RST only at its next write.
+    /// A load balancer that allows half-closed clients notices only the RST.
     pub(crate) fn terminate_socket_after_fin(socket: HTTPSocket<SSL>) {
         Self::mark_socket_as_dead(socket);
         socket.close_fin_then_reset();
@@ -661,13 +681,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 proxy_auth_hash,
                 h2_session,
                 pool_id: pool.id,
-                idle_timeout_seconds: pool.idle_timeout_ms_or_default().div_ceil(1000),
-                reuse_deadline_ns: match pool.idle_timeout_ms {
-                    0 => u64::MAX,
-                    ms => Timespec::now_coarse()
-                        .ns()
-                        .saturating_add(u64::from(ms) * 1_000_000),
-                },
+                idle_timeout_ms: pool.idle_timeout_ms_or_default(),
+                parked_at_ns: Timespec::now_coarse().ns(),
+                parked_at_wall_ns: Timespec::wall_coarse().ns(),
                 endpoints,
             };
             let parked = match transport {
@@ -743,8 +759,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             socket,
             ActiveSocket::<SSL>::init(slot.addr().as_ptr().cast_const()),
         );
-        // The sweep runs every 4 seconds, so this only closes the socket. `reuse_deadline_ns` is the exact bound on reuse.
-        socket.set_timeout(pooled.idle_timeout_seconds);
+        pooled.arm_idle_timer();
         slot.write(pooled);
         true
     }
@@ -885,10 +900,8 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     continue;
                 }
 
-                // The origin is about to close it, and a non-idempotent request that loses that race isn't retried.
-                if socket.reuse_deadline_ns != u64::MAX
-                    && Timespec::now_coarse().ns() >= socket.reuse_deadline_ns
-                {
+                // The origin is about to close it or has forgotten it, and a non-idempotent request that meets that isn't retried.
+                if socket.is_too_old() {
                     Self::close_socket(http_socket);
                     continue;
                 }
@@ -1388,7 +1401,7 @@ impl<const SSL: bool> Handler<SSL> {
         if handshake_success {
             if let Some(pooled) = active.pooled_mut() {
                 // Allow pooled sockets to be reused if the handshake was successful.
-                socket.set_timeout(pooled.idle_timeout_seconds);
+                pooled.arm_idle_timer();
                 return;
             }
         }

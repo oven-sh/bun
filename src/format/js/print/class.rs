@@ -734,7 +734,23 @@ fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
     )
 }
 
+/// True if `member` has one of `names` in quotes that aren't printed.
+fn is_named_once_unquoted<'a>(member: Member<'a>, names: &[&[u8]], f: &Formatter<'a>) -> bool {
+    member.key().is_some_and(|key| {
+        matches!(key.kind(), KeyKind::String(name) if names.contains(&name.bytes()))
+            && key_loses_quotes(key, member.as_ast_nodes(), f)
+            && !f.comments().is_ignored(member.as_ast_nodes())
+    })
+}
+
 impl<'a> FormatClassElementWithSemicolon<'a> {
+    /// Prettier prints `"get"; a() {}` as `get⏎a() {}`, which is a getter.
+    fn name_becomes_modifier(&self, f: &Formatter<'a>) -> bool {
+        self.element.init().is_none()
+            && self.element.ty().is_none()
+            && is_named_once_unquoted(self.element, &[b"static", b"get", b"set"], f)
+    }
+
     /// Prettier prints `a = 1; "in"() {}` as `a = 1⏎in() {}`, and `a = 1⏎as`, which is a cast for flow-parser. To
     /// `a⏎in() {}` it adds the `;` the next time.
     fn next_name_continues_value(&self, f: &Formatter<'a>) -> bool {
@@ -744,19 +760,11 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
         if key.span(f.file()).start != next.span().start {
             return false;
         }
-        match key.kind() {
-            KeyKind::String(name) => {
-                matches!(name.bytes(), b"in" | b"instanceof")
-                    && key_loses_quotes(key, next.as_ast_nodes(), f)
-                    && !f.comments().is_ignored(next.as_ast_nodes())
-            }
-            _ => {
-                self.element.init().is_some()
-                    && f.file().is_flow()
-                    && !f.context().has_babel_tree()
-                    && is_named(next, &[b"as", b"satisfies"])
-            }
-        }
+        is_named_once_unquoted(next, &[b"in", b"instanceof"], f)
+            || (self.element.init().is_some()
+                && f.file().is_flow()
+                && !f.context().has_babel_tree()
+                && is_named(next, &[b"as", b"satisfies"]))
     }
 
     /// Prettier's `shouldPrintSemicolonAfterClassProperty`: true if the property `element` still needs a `;` with
@@ -818,7 +826,11 @@ impl<'a> Format<'a> for FormatClassElementWithSemicolon<'a> {
             && match f.options().semicolons {
                 // An ignored property is written with its `;`.
                 Semicolons::Always => f.is_quiet() || !f.comments().is_ignored(node),
-                Semicolons::AsNeeded => self.needs_semicolon() || self.next_name_continues_value(f),
+                Semicolons::AsNeeded => {
+                    self.needs_semicolon()
+                        || self.name_becomes_modifier(f)
+                        || self.next_name_continues_value(f)
+                }
             };
         let is_added_after_comments =
             f.options().semicolons.is_as_needed() && needed_semicolon_is_after_comments(f);

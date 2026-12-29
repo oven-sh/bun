@@ -372,18 +372,28 @@ impl<'a> Printer<'a> {
 
     // ───────────────────────────── elements ─────────────────────────────
 
-    /// `getAttribute` and `getTextValue`
+    /// `getAttribute` and `getTextValue`. Prettier doesn't see that `TYPE` is `type`.
     fn value_of(&self, attributes: &[NodeId], wanted: &[u8]) -> Value<'a> {
         let value = attributes
             .iter()
             .find_map(|attribute| match self.tree.kind(*attribute) {
-                Kind::Attr { name, value } if self.text(name) == wanted => Some(value),
+                Kind::Attr { name, value } if self.text(name).eq_ignore_ascii_case(wanted) => {
+                    Some(value)
+                }
                 _ => None,
             });
         match value.map(|value| self.tree.kind(value)) {
             None => Value::NoAttribute,
             Some(Kind::Text { chars }) => Value::Text(self.text(chars)),
             Some(_) => Value::Dynamic,
+        }
+    }
+
+    /// True for `{{a}}` and `...attributes`.
+    fn can_be_any_attribute(&self, attribute: NodeId) -> bool {
+        match self.tree.kind(attribute) {
+            Kind::Attr { name, .. } => self.text(name) == b"...attributes",
+            kind => matches!(kind, Kind::ElementModifier { .. }),
         }
     }
 
@@ -493,8 +503,15 @@ impl<'a> Printer<'a> {
         };
         let is_script = tag.eq_ignore_ascii_case(b"script");
         let language = (is_script || tag == b"style").then(|| {
-            let value_of = |name: &[u8]| self.value_of(attributes, name);
-            embed::Language::of(is_script, value_of(b"type"), value_of(b"lang"))
+            let r#type = match self.value_of(attributes, b"type") {
+                Value::NoAttribute
+                    if is_script && attributes.iter().any(|it| self.can_be_any_attribute(*it)) =>
+                {
+                    Value::Dynamic
+                }
+                value => value,
+            };
+            embed::Language::of(is_script, r#type, self.value_of(attributes, b"lang"))
         });
         // Prettier reads `lang="ts"` as JavaScript.
         let embedded = plain_text

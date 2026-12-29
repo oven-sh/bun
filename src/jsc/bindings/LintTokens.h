@@ -118,6 +118,8 @@ struct LintTokenState {
 
     // Built once.
     JSC::WriteBarrier<JSC::JSObject> constructor;
+    // Of the proxy that `TokenStore.prototype` inherits from.
+    JSC::WriteBarrier<JSC::JSObject> parentHandler;
     JSC::WriteBarrier<JSC::Structure> instanceStructure;
     std::array<LintTokenShape, LintTokenShape::kindCount> shapes;
     std::array<LintLocShape, LintLocShape::kindCount> locShapes;
@@ -163,6 +165,7 @@ template<typename Visitor>
 void LintTokenState::visit(Visitor& visitor)
 {
     visitor.append(constructor);
+    visitor.append(parentHandler);
     visitor.append(instanceStructure);
     for (auto& shape : shapes) {
         visitor.append(shape.structure);
@@ -215,7 +218,7 @@ JSC_DECLARE_HOST_FUNCTION(jsLintIsSpaceBetweenTokens);
 JSC_DECLARE_HOST_FUNCTION(jsLintGetTokenOrCommentBefore);
 JSC_DECLARE_HOST_FUNCTION(jsLintGetTokenOrCommentAfter);
 
-// Adds `TokenStore` to `native`.
+// Adds `TokenStore` to `native`, and `parentOfTokenStore`, the handler of the proxy that its prototype inherits from.
 void addLintTokenFunctions(JSC::JSGlobalObject*, JSC::JSObject* native);
 
 } // namespace Bun

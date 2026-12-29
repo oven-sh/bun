@@ -702,6 +702,23 @@ function parsedSourceCode(textOrConfig, astIfNoConfig) {
   Object.defineProperty(SourceCode.prototype, "constructor", { value: constructor });
 }
 
+// The file of the `eslint` that is installed here. `null`: none is.
+const eslintPath = once(() => {
+  try {
+    return createRequire(nodePath.join(cwd, "noop.js")).resolve("eslint");
+  } catch {
+    return null;
+  }
+});
+
+// Makes `sourceCode instanceof SourceCode` true for the `SourceCode` of `eslint`, as it is under ESLint. A rule can load `eslint` as late
+// as in that expression, and `eslint` its class only when it is read, so the class is looked for each time the prototypes are gone
+// through. A class that is not loaded by then is not the one that is asked about.
+native.parentOfTokenStore.getPrototypeOf = target => {
+  const eslint = fileSettings?.freezes ? undefined : require.cache[eslintPath()]?.exports;
+  return (eslint && ifLoaded(eslint, "SourceCode")?.prototype) ?? target;
+};
+
 let filename = "";
 // The file on the disk, if `filename` is that of a block which a processor has found in it.
 let physicalFilename = "";

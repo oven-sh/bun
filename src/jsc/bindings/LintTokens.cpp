@@ -19,6 +19,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/ObjectInitializationScope.h>
 #include <JavaScriptCore/ParseInt.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <wtf/text/MakeString.h>
 
 namespace Bun {
@@ -1556,7 +1557,14 @@ void LintTokenState::finishCreation(VM& vm, JSGlobalObject* globalObject, LintHo
     initializeList(0, "comments"_s, "get comments"_s, jsLintComments, lintProgramComments);
     initializeList(1, "tokens"_s, "get tokens"_s, jsLintTokens, lintProgramTokens);
 
-    JSObject* prototype = constructEmptyObject(globalObject);
+    // The proxy is there from the start: to put one above an object that is a prototype already makes all arrays of the realm slow
+    // (JSGlobalObject::haveABadTime).
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* handler = constructEmptyObject(globalObject);
+    parentHandler.set(vm, host, handler);
+    JSObject* parent = ProxyObject::create(globalObject, globalObject->objectPrototype(), handler);
+    scope.assertNoException();
+    JSObject* prototype = constructEmptyObject(globalObject, parent);
     auto* store = LintTokenStoreConstructor::create(vm, globalObject, prototype);
     prototype->putDirect(vm, vm.propertyNames->constructor, store, static_cast<unsigned>(PropertyAttribute::DontEnum));
     for (auto& method : methods)
@@ -1582,7 +1590,9 @@ void LintTokenState::reset()
 void addLintTokenFunctions(JSGlobalObject* globalObject, JSObject* native)
 {
     VM& vm = globalObject->vm();
-    Bun::putDirectNamed(vm, native, "TokenStore"_s, LintHost::from(globalObject)->tokens.constructor.get());
+    LintTokenState& state = LintHost::from(globalObject)->tokens;
+    Bun::putDirectNamed(vm, native, "TokenStore"_s, state.constructor.get());
+    Bun::putDirectNamed(vm, native, "parentOfTokenStore"_s, state.parentHandler.get());
 }
 
 } // namespace Bun

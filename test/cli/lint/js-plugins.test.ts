@@ -320,6 +320,71 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
     timeout,
   );
 
+  // With an oxlint config, `sourceCode` is oxlint's own.
+  test.each([
+    ["eslint.config.mjs", true],
+    [".oxlintrc.json", false],
+  ])(
+    "sourceCode is an instance of the SourceCode of the installed eslint, whenever a rule loads that, and arrays stay fast: %s",
+    async (config, isInstance) => {
+      const rules = ["imported", "compiled", "required", "arrays"];
+      const { raw } = await lint(
+        {
+          "plugin.mjs": `
+            import { describe } from "bun:jsc";
+            import { createRequire } from "node:module";
+            import { SourceCode } from "eslint";
+            import compiled from "./compiled.cjs";
+            const require = createRequire(import.meta.url);
+            const rule = isInstance => ({
+              create: context => ({ Program: node => context.report({ node, message: String(isInstance(context.sourceCode)) }) }),
+            });
+            export default {
+              meta: { name: "own" },
+              rules: {
+                imported: rule(it => [it instanceof SourceCode, it instanceof Object, it instanceof Map, {} instanceof SourceCode]),
+                compiled,
+                required: rule(it => it instanceof require("eslint").SourceCode),
+                arrays: rule(() => describe([1]).includes("SlowPut") ? "slow arrays" : "fast arrays"),
+              },
+            };`,
+          "compiled.cjs": `
+            const eslint_1 = require("eslint");
+            exports.create = context => ({
+              Program: node => context.report({ node, message: String(context.sourceCode instanceof eslint_1.SourceCode) }),
+            });`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version: "10.16.0", main: "api.js" }),
+          "node_modules/eslint/api.js": `
+            const { SourceCode } = require("./source-code");
+            module.exports = { SourceCode };`,
+          "node_modules/eslint/source-code.js": `exports.SourceCode = class SourceCode {};`,
+          ...(config === ".oxlintrc.json"
+            ? {
+                [config]: oxlintrc({
+                  jsPlugins: ["./plugin.mjs"],
+                  rules: Object.fromEntries(rules.map(it => [`own/${it}`, "error"])),
+                }),
+              }
+            : {
+                [config]: `
+                  import own from "./plugin.mjs";
+                  export default [{ files: ["a.js"], plugins: { own }, rules: { ${rules.map(it => `"own/${it}": "error"`)} } }];`,
+              }),
+          "a.js": "a;\n",
+        },
+        ["-f", "json", "a.js"],
+      );
+      const found: string[] =
+        config === ".oxlintrc.json"
+          ? JSON.parse(raw).diagnostics.map(it => it.message)
+          : JSON.parse(raw)[0].messages.map(it => it.message);
+      expect(found.toSorted()).toEqual(
+        ["fast arrays", `${isInstance}`, `${isInstance}`, `${isInstance},true,false,false`].toSorted(),
+      );
+    },
+    timeout,
+  );
+
   // From ESLint 8.57.1, 9.39.5 and 10.12.0, with their own parser.
   test.each([
     ["8.57.1", { "a.js": [6, 8], "b.cjs": [22, 26], "c.mjs": [0, 18], "d.js": [0, 0] }],

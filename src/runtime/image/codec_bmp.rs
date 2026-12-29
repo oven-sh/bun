@@ -25,14 +25,12 @@ pub(crate) struct Header {
     pub(crate) a_mask: u32,
 }
 
-/// Read enough of BITMAPFILEHEADER + BITMAPINFOHEADER (any version ≥ 40)
-/// to size and locate the pixel array. Everything is little-endian.
-pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
+/// biWidth and biHeight, at any bit depth and compression.
+fn signed_dimensions(b: &[u8]) -> Result<(u32, i32), codecs::Error> {
     // BITMAPFILEHEADER(14) + at least BITMAPINFOHEADER(40).
     if b.len() < 54 || !matches!(b, [b'B', b'M', ..]) {
         return Err(codecs::Error::DecodeFailed);
     }
-    let pix_off = u32::from_le_bytes(bytes_at(b, 10));
     let ih_size = u32::from_le_bytes(bytes_at(b, 14));
     // OS/2 BITMAPCOREHEADER (12) and other oddities — let the system
     // backend (already tried) or caller deal; clipboards don't emit these.
@@ -50,6 +48,21 @@ pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
     if h_raw == 0 || h_raw == i32::MIN {
         return Err(codecs::Error::DecodeFailed);
     }
+    Ok((width, h_raw))
+}
+
+/// For the system backend, which decodes bit depths and compressions that `parse_header` rejects.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn dimensions(b: &[u8]) -> Result<(u32, u32), codecs::Error> {
+    signed_dimensions(b).map(|(width, height)| (width, height.unsigned_abs()))
+}
+
+/// Read enough of BITMAPFILEHEADER + BITMAPINFOHEADER (any version ≥ 40)
+/// to size and locate the pixel array. Everything is little-endian.
+pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
+    let (width, h_raw) = signed_dimensions(b)?;
+    let pix_off = u32::from_le_bytes(bytes_at(b, 10));
+    let ih_size = u32::from_le_bytes(bytes_at(b, 14));
     let bpp = u16::from_le_bytes(bytes_at(b, 28));
     let compression = u32::from_le_bytes(bytes_at(b, 30));
     if bpp != 24 && bpp != 32 {

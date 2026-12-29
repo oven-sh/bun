@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2850345bd5ad7eff57922bf85f511aa3b3d358f22c1c76f96a480d6dcb398fcf.
+// Written against that file with the SHA-256 cda45e92885e948e436fddd3984e16fa8f95f3b8bc037f6de777f31f2b2378cc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -161,6 +161,7 @@ function isContentDispositionField(s: string) {
 
 const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
 const RE_UTF8 = /^utf-?8$/i;
+const RE_BINARY_TO_TEXT = /^(?:hex|base64(?:url)?)$/i;
 // On the entry of outputData that starts with a head that may be beyond Latin-1.
 const kStartsWithHead = Symbol("kStartsWithHead");
 
@@ -2176,6 +2177,10 @@ function write_(
     return false;
   }
 
+  // Buffer.byteLength() only estimates these.
+  if (encoding && typeof chunk === "string" && matches(RE_BINARY_TO_TEXT, encoding))
+    chunk = Buffer.from(chunk, encoding);
+
   let len: number | undefined;
 
   const countsBytes = msg.strictContentLength;
@@ -2272,6 +2277,9 @@ function maybePrepareFinalChunk(
   if (msg.destroyed || msg.strictContentLength || msg[kSocket]?.destroyed) return false;
 
   if (!msg._header) {
+    // Its length is only known once write_() has decoded it.
+    if (encoding && typeof chunk === "string" && matches(RE_BINARY_TO_TEXT, encoding)) return false;
+
     msg._contentLength = typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
     msg._implicitHeader();
   }

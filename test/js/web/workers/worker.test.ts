@@ -918,6 +918,14 @@ describe.concurrent("--experimental-web-worker", () => {
     worker.onerror = ({ message }) => console.log("error:", message);
   `;
 
+  test("a capturing listener gets one event for an uncaught error", async () => {
+    const { stdout, exitCode } = await run({
+      "worker.js": `throw new Error("boom");`,
+      "main.js": `new Worker("./worker.js").addEventListener("error", ({ message }) => console.log(message), true);`,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "boom\n", exitCode: 0 });
+  });
+
   test("a classic script runs in a DedicatedWorkerGlobalScope", async () => {
     const { stdout, stderr, exitCode } = await run({
       "main.js": printsFirstEvent("dir/worker.mjs?query", { name: "a name" }),

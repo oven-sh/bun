@@ -665,6 +665,15 @@ fn format(
         Err(FormatError::TooLong) => Err(Failure::Syntax(Problem::new(TOO_LONG))),
         Err(FormatError::InvalidDocument) => Err(Failure::Bug),
     };
+    // WeiXin Script is JavaScript. A WiX source is XML, which can be valid JSX: Prettier prints `</Wix>;`.
+    if options.parser.is_none()
+        && ends_in(name, b".wxs")
+        && strings::without_utf8_bom(text)
+            .trim_ascii_start()
+            .starts_with(b"<")
+    {
+        return Ok((text.to_vec(), options.cursor_offset));
+    }
     let mut out = Vec::new();
     let kind = Kind::with_options(name, options);
     if let (None, Some(parser)) = (kind, &options.parser) {

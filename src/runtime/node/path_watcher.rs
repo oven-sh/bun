@@ -53,9 +53,7 @@ use bun_wyhash::hash;
 
 use bun_jsc::VirtualMachineRef as VirtualMachine;
 
-#[cfg(not(target_os = "macos"))]
-use crate::node::node_fs_watcher::Event;
-use crate::node::node_fs_watcher::{FSWatcher, WatchEventKind};
+use crate::node::node_fs_watcher::{Event, FSWatcher, WatchEventKind};
 
 #[cfg(target_os = "macos")]
 use crate::node::fs_events as fsevents;
@@ -248,11 +246,11 @@ impl PathWatcher {
         }
     }
 
-    /// The shared inotify queue overflowed and events were lost; every handler
+    /// The shared inotify queue overflowed, or fseventsd restarted, and events were lost; every handler
     /// gets `('change', null)`. No duplicate suppression — a loss signal must
     /// always be delivered.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn emit_overflow(&self) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    pub(super) fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
             FSWatcher::on_pathless_event(ctx, Event::NoFilename(WatchEventKind::Change));
         }

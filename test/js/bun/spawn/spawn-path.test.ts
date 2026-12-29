@@ -200,9 +200,29 @@ describe.concurrent.skipIf(!isWindows)("Windows spawn path resolution", () => {
     ["forward slashes", (dir: string) => `${dir.replaceAll("\\", "/")}/bin`],
     ["missing and invalid entries", (dir: string) => `Q:\\no;<>|;${dir}\\bin`],
     ["an overlong entry", (dir: string) => `${Buffer.alloc(30000, "a")};${dir}\\bin`],
+    ["a quoted entry", (dir: string) => `Q:\\no;"${dir}\\bin";Q:\\no`],
+    ["an entry inside a quoted run", (dir: string) => `"Q:\\a;${dir}\\bin;Q:\\b"`],
+    ["a quote that is not closed", (dir: string) => `"${dir}\\bin`],
+    ["an entry behind a quote that is not closed", (dir: string) => `"Q:\\no;${dir}\\bin;"Q:\\x"`],
   ])("searches a PATH with %s", async (_, buildPathEnv) => {
     using dir = createExecutableDir(["bin/tool.exe"]);
     expect(await run(["tool", ...echoArgs], { env: { PATH: buildPathEnv(String(dir)) } })).toBe("started");
+  });
+
+  test("searches a quoted run before the entries behind it", () => {
+    using dir = createExecutableDir(["first/tool.exe", "second/tool.exe"]);
+    const PATH = `"Q:\\a;${dir}\\first;Q:\\b";${dir}\\second`;
+    expect(Bun.which("tool", { PATH })).toEndWith("\\first\\tool.exe");
+  });
+
+  test("does not search the halves of a quoted PATH entry", () => {
+    using dir = createExecutableDir(["a/tool.exe", "b/tool.exe"]);
+    expect(Bun.which("tool", { PATH: `"${dir}\\a;${dir}\\b"` })).toBeNull();
+  });
+
+  test("searches a quoted PATH entry that contains a semicolon", async () => {
+    using dir = createExecutableDir(["a;b/tool.exe"]);
+    expect(await run(["tool", ...echoArgs], { env: { PATH: `"${dir}\\a;b"` } })).toBe("started");
   });
 
   test.each([";", ";.;"])("fails with ENOENT for a missing executable when PATH=%j", async PATH => {

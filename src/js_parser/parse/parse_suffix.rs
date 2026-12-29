@@ -21,12 +21,20 @@ enum Continuation {
 type CResult = core::result::Result<Continuation, Error>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    fn sfx_handle_typescript_as(p: &mut Self, level: Level, left: &Expr) -> CResult {
+    fn sfx_handle_typescript_as(
+        p: &mut Self,
+        level: Level,
+        left: &Expr,
+        errors: Option<&mut DeferredErrors>,
+    ) -> CResult {
         if Self::IS_TYPESCRIPT_ENABLED
             && level.lt(Level::Compare)
             && !p.lexer.has_newline_before
             && (p.lexer.is_contextual_keyword(b"as") || p.lexer.is_contextual_keyword(b"satisfies"))
         {
+            if let Some(errors) = errors {
+                errors.has_erased_syntax = true;
+            }
             let as_lo = p.lexer.start as u32;
             p.lexer.next()?;
             let is_const_assertion = p.lexer.token == T::TConst;
@@ -505,7 +513,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // condition ? yes : no
         //                   ^
         // Still between the "?" and ":" of an outer conditional when nested in its "yes"
-        let no_flags = if flags == EFlags::AfterQuestionAndBeforeColon {
+        let no_flags = if Self::IS_TYPESCRIPT_ENABLED && flags.is_after_question_and_before_colon()
+        {
             flags
         } else {
             EFlags::None
@@ -523,6 +532,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p: &mut Self,
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
         // Skip over TypeScript non-null assertions
         if p.lexer.has_newline_before {
@@ -534,6 +544,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::SyntaxError);
         }
 
+        if let Some(errors) = errors {
+            errors.has_erased_syntax = true;
+        }
         p.ts_strip_blank_token()?;
         *optional_chain = old_optional_chain;
 
@@ -793,19 +806,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
+    /// TypeScript type arguments inside an expression, as in `a<T>(b)`. Telling them from `<` needs backtracking.
+    fn sfx_skip_type_arguments(
+        p: &mut Self,
+        errors: Option<&mut DeferredErrors>,
+    ) -> Result<bool, Error> {
+        if !Self::IS_TYPESCRIPT_ENABLED
+            || !p.try_skip_type_script_type_arguments_with_backtracking()?
+        {
+            return Ok(false);
+        }
+        if let Some(errors) = errors {
+            errors.has_erased_syntax = true;
+        }
+        Ok(true)
+    }
+
     fn sfx_t_less_than(
         p: &mut Self,
         level: Level,
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
         left: &mut Expr,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
-        // TypeScript allows type arguments to be specified with angle brackets
-        // inside an expression. Unlike in other languages, this unfortunately
-        // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED
-            && p.try_skip_type_script_type_arguments_with_backtracking()?
-        {
+        if Self::sfx_skip_type_arguments(p, errors)? {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
         }
@@ -891,13 +916,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         optional_chain: &mut Option<OptionalChain>,
         old_optional_chain: Option<OptionalChain>,
         left: &mut Expr,
+        errors: Option<&mut DeferredErrors>,
     ) -> CResult {
-        // TypeScript allows type arguments to be specified with angle brackets
-        // inside an expression. Unlike in other languages, this unfortunately
-        // appears to require backtracking to parse.
-        if Self::IS_TYPESCRIPT_ENABLED
-            && p.try_skip_type_script_type_arguments_with_backtracking()?
-        {
+        if Self::sfx_skip_type_arguments(p, errors)? {
             *optional_chain = old_optional_chain;
             return Ok(Continuation::Next);
         }
@@ -1114,7 +1135,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_assign(p: &mut Self, level: Level, left: &mut Expr, op: OpCode) -> CResult {
+    fn sfx_assign(
+        p: &mut Self,
+        level: Level,
+        left: &mut Expr,
+        op: OpCode,
+        flags: EFlags,
+    ) -> CResult {
         if level.gte(Level::Assign) {
             return Ok(Continuation::Done);
         }
@@ -1122,7 +1149,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.note_assignment_to(left);
         let loc = left.loc;
         let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
+        let mut right = Expr::EMPTY;
+        p.parse_expr_with_flags(Level::Assign.sub(1), Self::carried_flags(flags), &mut right)?;
         *left = p.new_expr(
             E::Binary {
                 op,
@@ -1272,24 +1300,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let continuation = match p.lexer.token {
                 T::TAmpersand => Self::sfx_t_ampersand(p, level, left),
                 T::TAmpersandAmpersandEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinLogicalAndAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinLogicalAndAssign, flags)
                 }
                 T::TAmpersandEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseAndAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseAndAssign, flags)
                 }
                 T::TAsterisk => Self::sfx_t_asterisk(p, level, left),
                 T::TAsteriskAsterisk => Self::sfx_t_asterisk_asterisk(p, level, left),
                 T::TAsteriskAsteriskEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinPowAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinPowAssign, flags)
                 }
-                T::TAsteriskEquals => Self::sfx_assign(p, level, left, OpCode::BinMulAssign),
+                T::TAsteriskEquals => Self::sfx_assign(p, level, left, OpCode::BinMulAssign, flags),
                 T::TBar => Self::sfx_t_bar(p, level, left),
-                T::TBarBarEquals => Self::sfx_assign(p, level, left, OpCode::BinLogicalOrAssign),
-                T::TBarEquals => Self::sfx_assign(p, level, left, OpCode::BinBitwiseOrAssign),
+                T::TBarBarEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinLogicalOrAssign, flags)
+                }
+                T::TBarEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseOrAssign, flags)
+                }
                 T::TCaret => Self::sfx_t_caret(p, level, left),
-                T::TCaretEquals => Self::sfx_assign(p, level, left, OpCode::BinBitwiseXorAssign),
+                T::TCaretEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseXorAssign, flags)
+                }
                 T::TComma => Self::sfx_t_comma(p, level, left),
-                T::TEquals => Self::sfx_assign(p, level, left, OpCode::BinAssign),
+                T::TEquals => Self::sfx_assign(p, level, left, OpCode::BinAssign, flags),
                 T::TEqualsEquals => Self::sfx_t_equals_equals(p, level, left),
                 T::TEqualsEqualsEquals => Self::sfx_t_equals_equals_equals(p, level, left),
                 T::TExclamationEquals => Self::sfx_t_exclamation_equals(p, level, left),
@@ -1300,37 +1334,40 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 T::TGreaterThanEquals => Self::sfx_t_greater_than_equals(p, level, left),
                 T::TGreaterThanGreaterThan => Self::sfx_t_greater_than_greater_than(p, level, left),
                 T::TGreaterThanGreaterThanEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinShrAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinShrAssign, flags)
                 }
                 T::TGreaterThanGreaterThanGreaterThan => {
                     Self::sfx_t_greater_than_greater_than_greater_than(p, level, left)
                 }
                 T::TGreaterThanGreaterThanGreaterThanEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinUShrAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinUShrAssign, flags)
                 }
                 T::TIn => Self::sfx_t_in(p, level, left),
                 T::TInstanceof => Self::sfx_t_instanceof(p, level, left),
                 T::TLessThanEquals => Self::sfx_t_less_than_equals(p, level, left),
                 T::TLessThanLessThanEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinShlAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinShlAssign, flags)
                 }
                 T::TMinus => Self::sfx_t_minus(p, level, left),
-                T::TMinusEquals => Self::sfx_assign(p, level, left, OpCode::BinSubAssign),
+                T::TMinusEquals => Self::sfx_assign(p, level, left, OpCode::BinSubAssign, flags),
                 T::TMinusMinus => Self::sfx_t_minus_minus(p, level, left),
                 T::TPercent => Self::sfx_t_percent(p, level, left),
-                T::TPercentEquals => Self::sfx_assign(p, level, left, OpCode::BinRemAssign),
+                T::TPercentEquals => Self::sfx_assign(p, level, left, OpCode::BinRemAssign, flags),
                 T::TPlus => Self::sfx_t_plus(p, level, left),
-                T::TPlusEquals => Self::sfx_assign(p, level, left, OpCode::BinAddAssign),
+                T::TPlusEquals => Self::sfx_assign(p, level, left, OpCode::BinAddAssign, flags),
                 T::TPlusPlus => Self::sfx_t_plus_plus(p, level, left),
                 T::TQuestionQuestion => Self::sfx_t_question_question(p, level, left),
                 T::TQuestionQuestionEquals => {
-                    Self::sfx_assign(p, level, left, OpCode::BinNullishCoalescingAssign)
+                    Self::sfx_assign(p, level, left, OpCode::BinNullishCoalescingAssign, flags)
                 }
                 T::TSlash => Self::sfx_t_slash(p, level, left),
-                T::TSlashEquals => Self::sfx_assign(p, level, left, OpCode::BinDivAssign),
-                T::TExclamation => {
-                    Self::sfx_t_exclamation(p, &mut optional_chain, old_optional_chain)
-                }
+                T::TSlashEquals => Self::sfx_assign(p, level, left, OpCode::BinDivAssign, flags),
+                T::TExclamation => Self::sfx_t_exclamation(
+                    p,
+                    &mut optional_chain,
+                    old_optional_chain,
+                    errors.as_deref_mut(),
+                ),
                 T::TBarBar => Self::sfx_t_bar_bar(p, level, left, flags),
                 T::TAmpersandAmpersand => Self::sfx_t_ampersand_ampersand(p, level, left, flags),
                 T::TQuestion => Self::sfx_t_question(p, level, errors.as_deref_mut(), left, flags),
@@ -1342,9 +1379,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     old_optional_chain,
                     left,
                 ),
-                T::TLessThan => {
-                    Self::sfx_t_less_than(p, level, &mut optional_chain, old_optional_chain, left)
-                }
+                T::TLessThan => Self::sfx_t_less_than(
+                    p,
+                    level,
+                    &mut optional_chain,
+                    old_optional_chain,
+                    left,
+                    errors.as_deref_mut(),
+                ),
                 T::TOpenParen => {
                     Self::sfx_t_open_paren(p, level, &mut optional_chain, old_optional_chain, left)
                 }
@@ -1369,8 +1411,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     &mut optional_chain,
                     old_optional_chain,
                     left,
+                    errors.as_deref_mut(),
                 ),
-                _ => Self::sfx_handle_typescript_as(p, level, left),
+                _ => Self::sfx_handle_typescript_as(p, level, left, errors.as_deref_mut()),
             };
 
             match continuation? {

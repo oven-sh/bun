@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 42c7d1bb63f796c981499537f1b8e8010b5a36f2594af0ab35d997c901d93d30.
+// Written against that file with the SHA-256 cd34288c5c65c9afb2821baf427f26065020a9381ae4a01944fbb504578847bf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -1028,10 +1028,14 @@ loaded.refusesBatch = function (stream: $Node.WriteStream) {
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
-    const end = sink.end(err!);
-    if ($isPromise(end)) {
-      end.then(() => cb(err), cb);
-      return;
+    try {
+      const end = sink.end(err!);
+      if ($isPromise(end)) {
+        end.then(() => cb(err), cb);
+        return;
+      }
+    } catch (writeError) {
+      err ||= writeError as Error;
     }
   }
   // Usually for async IO it is safe to close a file descriptor

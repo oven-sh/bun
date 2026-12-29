@@ -1790,7 +1790,7 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
         }
         added++;
       }
-      /* The reader skips a start line with anything before it, such as a byte order mark. */
+      /* The reader skips a start line with anything before it, except a byte order mark where a read starts. */
       size_t written = 0;
       for (const char *at = options.crl[i]; (at = strstr(at, "BEGIN X509 CRL")); at++) written++;
       if (!added || added != written || !ERR_equals(ERR_peek_last_error(), ERR_LIB_PEM, PEM_R_NO_START_LINE)) {

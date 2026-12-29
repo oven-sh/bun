@@ -4582,6 +4582,7 @@ impl Timespec {
     }
 
     /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    /// It stops while the machine sleeps on Linux, and not on macOS or Windows.
     pub fn now_coarse() -> Timespec {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -4597,6 +4598,24 @@ impl Timespec {
             }
         }
         Self::now_real()
+    }
+
+    /// The wall clock, with the lag and cost of [`Timespec::now_coarse`].
+    pub fn wall_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::from_ns(time::nano_timestamp() as i64)
     }
 
     #[inline]

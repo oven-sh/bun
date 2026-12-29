@@ -99,15 +99,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(comparisons)
     }
 
-    fn is_stored_in(&self, variable: SymbolId, statement: StmtId) -> bool {
-        let hir = self.file.hir;
-        let (start, end) = (hir[statement].start, hir[statement].loc.end);
-        let stores = self.file.bound.stores_to(variable);
-        stores
-            .iter()
-            .any(|store| (start..end).contains(&hir[store.target].pos))
-    }
-
     /// The variable whose cases an innermost loop over elements tells apart, and a comparison with each constant.
     fn find_cases_of_loop(&mut self, statement: StmtId) -> Option<Vec<Comparison>> {
         let (hir, bound) = (self.file.hir, self.file.bound);
@@ -115,6 +106,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         push_children(hir, TreeNode::Stmt(statement), &mut pending);
         let mut comparisons = Vec::new();
         let mut declared = Vec::new();
+        // Not by their places: a loop that the React Compiler has written has no range.
+        let mut stored = Vec::new();
         let mut accesses_element = false;
         while let Some(node) = pending.pop() {
             match node {
@@ -130,6 +123,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     | ExprKind::TaggedTemplate(_)
                     | ExprKind::Regex { .. }
                     | ExprKind::ImportCall { .. } => return None,
+                    ExprKind::Ident(_) if bound.is_store_target(expression) => {
+                        stored.push(expression);
+                    }
                     ExprKind::Index { index, .. } => {
                         accesses_element |=
                             !matches!(hir[index].kind, ExprKind::Number(_) | ExprKind::String(_));
@@ -165,7 +161,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
         }
         for variable in variables {
-            if declared.contains(&variable) || self.is_stored_in(variable, statement) {
+            let stores = bound.stores_to(variable);
+            let find = |it| stores.binary_search_by_key(it, |store| store.target);
+            if declared.contains(&variable) || stored.iter().any(|it| find(it).is_ok()) {
                 continue;
             }
             let mut cases: Vec<Comparison> = Vec::new();

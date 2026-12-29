@@ -1836,7 +1836,7 @@ describe("a malformed HTTP/3 message", () => {
 
 test.each([
   ["is cut", (list: string) => list.slice(0, 200)],
-  ["starts with a byte order mark", (list: string) => "\ufeff" + list],
+  ["starts with an empty line and a byte order mark", (list: string) => "\n\ufeff" + list],
 ])("a crl whose second list %s is refused", async (_, damage) => {
   const [first, second] = ["ca2-crl.pem", "ca2-crl-agent3.pem"].map(name => readFileSync(join(keysDir, name), "utf8"));
   await using endpoint = new QuicEndpoint();

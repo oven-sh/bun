@@ -1829,6 +1829,7 @@ describe("a crl with several lists", () => {
   it.each(
     Object.keys(entryPoints).flatMap(name => [
       [name, "all of them", older, older + newer],
+      [name, "one behind a byte order mark", older, older + "\ufeff" + newer],
       [name, "one behind a null byte", older + "\0", older + "\0" + newer],
     ]),
   )("%s applies %s", async (name, _, first, both) => {
@@ -1858,7 +1859,7 @@ describe("a crl with several lists", () => {
   it.each([
     ["is cut", newer.slice(0, 200)],
     ["does not parse", newer.replace("-----\nMII", "-----\nAAA")],
-    ["starts with a byte order mark", "\ufeff" + newer],
+    ["starts with an empty line and a byte order mark", "\n\ufeff" + newer],
   ])("is refused if the second one %s", (_, second) => {
     expect(() => tls.createSecureContext({ crl: older + second })).toThrow(
       expect.objectContaining({ code: "ERR_CRYPTO_OPERATION_FAILED" }),

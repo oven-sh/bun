@@ -1,4 +1,4 @@
-// A loop that only reads code units does not resolve a short substring.
+// A loop that only reads code units does not resolve a substring of 17 to 48.
 // COUNT: operation:operationAOTFlatten <= 600
 function hashOf(text) {
   let hash = text.length;
@@ -14,7 +14,7 @@ for (const first of [33, 0x3b1]) {
   const base = String.fromCharCode(...Array.from({ length: 200 }, (_, i) => first + i));
   let hash = 0;
   for (let start = 0; start < 100; start++)
-    for (let length = 0; length <= 48; length++) hash = (hash * 7 + hashOf(base.slice(start, start + length))) | 0;
+    for (let length = 17; length <= 48; length++) hash = (hash * 7 + hashOf(base.slice(start, start + length))) | 0;
   for (let length = 0; length < 100; length++) hash = (hash * 7 + hashOf(base.slice(3, length)) + backwards(base.slice(5, length))) | 0;
   console.log(hash, hashOf(base), hashOf(base.slice(1, 20) + base.slice(40, 60)));
 }

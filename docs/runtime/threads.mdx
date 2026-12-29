@@ -278,6 +278,8 @@ Reading, writing, adding or deleting one of an object's own properties is a sing
 
 Reading an inherited property takes several steps: look in the object, get its prototype, look there, and so on. The read always finds a property that stays on one prototype, as long as the chain up to that prototype stays the same. It can miss a property if another thread adds it to the object and then deletes it from the prototype, or replaces the prototype.
 
+On ARM64, plain reads of different elements of an array, or of an element and its `length`, can happen out of order, as with a `SharedArrayBuffer`. While another thread calls a method such as `shift()` or `reverse()`, one read can see the array after the call and the next can see it before. A single element never goes back to an older value. A read that races with the call can return `undefined`, but never memory from outside the array. Hold a `Lock` if several reads have to agree.
+
 `array.at()` with a negative index is two reads, like `array[array.length - 1]`. If another thread shortens the array in between, it can return `undefined`.
 
 `Buffer.from(array)`, `typedArray.set(array)`, `fn.apply(null, array)` and most copies of an `Array` subclass aren't snapshots: if another thread changes the array meanwhile, they can mix old and new elements or end in padding, so hold a `Lock`.

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "events";
-import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs";
+import { chmodSync, constants, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs";
+import { open } from "fs/promises";
+import { mkfifo } from "mkfifo";
 import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
 import { createServer } from "tls";
@@ -797,6 +799,48 @@ describe.concurrent("started as node", () => {
       stdout: "ERR_UNKNOWN_MODULE_FORMAT\n",
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  // These need sh, /dev/null and a FIFO.
+  describe.skipIf(isWindows).each([[[]], [["--check"]]])("a script on stdin, with %j", flags => {
+    async function run(stdin: number) {
+      using dir = tempDir("stdin-script", {});
+      symlinkSync(bunExe(), join(String(dir), "node"));
+      await using proc = Bun.spawn({
+        // spawn() makes the standard streams block.
+        cmd: ["sh", "-c", 'exec "$0" "$@" <&3', join(String(dir), "node"), ...flags],
+        env: bunEnv,
+        stdio: ["ignore", "pipe", "pipe", stdin],
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test("fails if it cannot be read", async () => {
+      await using file = await open("/dev/null", "w");
+      expect(await run(file.fd)).toEqual({ stdout: "", stderr: expect.stringContaining("EBADF"), exitCode: 1 });
+    });
+
+    test("is empty if it is a directory", async () => {
+      await using directory = await open(import.meta.dir);
+      expect(await run(directory.fd)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    test("is read to the end of a pipe that does not block", async () => {
+      using dir = tempDir("stdin-fifo", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo);
+      await using reader = await open(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+      await using writer = await open(fifo, "w");
+      await writer.write("/*");
+      const result = run(reader.fd);
+      await reader.close();
+      // More than the pipe holds, in small writes, so that the child finds it empty.
+      for (let i = 0; i < 256; i++) await writer.write(Buffer.alloc(512, " "));
+      await writer.write('*/ console.log("end")');
+      await writer.close();
+      expect(await result).toEqual({ stdout: flags.length ? "" : "end\n", stderr: "", exitCode: 0 });
     });
   });
 

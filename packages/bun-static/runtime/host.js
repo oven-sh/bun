@@ -3,7 +3,8 @@
 // A message to the engine is an operation's name and values. One from the engine is an operation's number, then a value if it
 // is a reply, or else a count and values. A value is one of the tags of protocol.js and what that tag needs.
 //
-// "use reserve" gives a function more stack than its callers have, so that an overflow leaves no message half written.
+// "use reserve" gives a function more stack than its callers have, so that an overflow rarely cuts a message.
+// A full heap still may. So whatever starts a message drops it if it throws, and each request of the engine gets one reply in any case.
 //
 // Whatever `send` is given is inferred to be readable, writable and callable with anything that `receive` can return.
 
@@ -76,8 +77,12 @@ function ask(what, ...values) {
   beforeQuestion();
   // The engine may get to a built-in that an open program has replaced.
   __open && engineLeads ? ($c_host_text("answer"), sendPrimitive(what)) : $c_host_text(what);
-  for (const value of values) sendAsked(value, names);
-  return answer();
+  try {
+    for (const value of values) sendAsked(value, names);
+    return answer();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 const withCode = (error, code) => ((error.code = code), error);
 /** Most errors of Bun's inherit their code, and have it in their text. */
@@ -201,7 +206,15 @@ function sender(objects, ids, writes) {
     "use reserve";
     if (writes && !$is(o, "typed") && !(o instanceof ArrayBuffer)) exposesObjects = true;
     let id = ids.get(o);
-    if (id === undefined) (ids.set(o, (id = writes ? newId() : ~newId())), objects.set(id, o));
+    if (id === undefined) {
+      objects.set((id = writes ? newId() : ~newId()), o);
+      try {
+        ids.set(o, id);
+      } catch (error) {
+        // It is in both tables, or in neither.
+        throw (objects.delete(id), error);
+      }
+    }
     $c_host_reference(Tag.STATIC, id);
     // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
     if ($is(o, "typed")) sendView(o, o.constructor.name);
@@ -408,7 +421,11 @@ function callWithCopy(f, self, bytes, isBuffer) {
   ($c_host_text("call"), $c_host_reference(Tag.HOST, idOf(f)));
   $c_host_reference(Tag.HOST, idOf(self));
   ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_number(idOf(self)), $c_host_bytes(bytes));
-  return awaitEngine();
+  try {
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 /** For "for await". */
 function stepsOfStream(iterator) {
@@ -573,8 +590,12 @@ function engine(operation, ...values) {
   "use shared";
   if (!engineLeads) handOver();
   $c_host_text(operation);
-  for (const value of values) send(value);
-  return awaitEngine();
+  try {
+    for (const value of values) send(value);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 /** The name of the next reply. */
 let replyName = "return";
@@ -599,58 +620,68 @@ function awaitEngine() {
   "use reserve";
   "use shared";
   if (__mentions.writesInEngine) $c_host_expect_returns();
-  for (;;) {
-    if (__open && changedTexts) sendChangedTexts(changedTexts);
-    beforeSwitch();
-    $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
-    announcedJobs = jobs.length;
-    announcedTicks = ticks.length;
-    const request = takeInteger();
-    if (request <= Op.THROW) {
-      const value = receive();
-      (sweepTables(), $c_host_end_message());
-      if (request === Op.THROW) throw (takeContext(), value);
-      const ours = __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
-      return (takeContext(), ours);
-    }
-    const count = takeInteger();
-    if (__open && isAboutKey(request)) {
-      replyAboutKey(request, count);
-      continue;
-    }
-    const values = [];
-    $reserve(values, count & 0xffff);
-    for (let n = 0; n < count; n++) $push(values, receive());
-    if (request === Op.SWEEP) sweepAt = 0;
-    (sweepTables(), $c_host_end_message());
-    if (__open && hasNewArrivals()) {
-      loadArrivals();
-      for (let n = 0; n < values.length; n++) $put(values, n, ourVersionOf($at(values, n)));
-    }
-    let result;
-    let hasContext = false;
+  let value, isThrown;
+  // Nothing may leave this loop while the engine waits for a reply, or it would take that of another request.
+  for (let owesReply = false; ;)
     try {
-      if (request === Op.INSPECT) {
-        const found = inspect(shown.get(values[0]), values[1], values[2], values[3], values[4]);
-        ($c_host_text("return"), show(found));
+      if (__open && changedTexts) sendChangedTexts(changedTexts);
+      beforeSwitch();
+      $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
+      announcedJobs = jobs.length;
+      announcedTicks = ticks.length;
+      const request = takeInteger();
+      if (request <= Op.THROW) {
+        owesReply = false;
+        ((isThrown = request === Op.THROW), (value = receive()));
+        (sweepTables(), $c_host_end_message());
+        break;
+      }
+      owesReply = true;
+      const count = takeInteger();
+      if (__open && isAboutKey(request)) {
+        replyAboutKey(request, count);
         continue;
       }
-      // Nothing may cross in the middle of a collection.
-      if (request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
-      result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
-      if (hasContext) giveContext();
-      $c_host_text(replyName);
-      replyName = "return";
+      const values = [];
+      $reserve(values, count & 0xffff);
+      for (let n = 0; n < count; n++) $push(values, receive());
+      if (request === Op.SWEEP) sweepAt = 0;
+      (sweepTables(), $c_host_end_message());
+      if (__open && hasNewArrivals()) {
+        loadArrivals();
+        for (let n = 0; n < values.length; n++) $put(values, n, ourVersionOf($at(values, n)));
+      }
+      let result;
+      let hasContext = false;
+      try {
+        if (request === Op.INSPECT) {
+          const found = inspect(shown.get(values[0]), values[1], values[2], values[3], values[4]);
+          ($c_host_text("return"), show(found));
+          continue;
+        }
+        // Nothing may cross in the middle of a collection.
+        if (request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
+        result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
+        if (hasContext) giveContext();
+        $c_host_text(replyName);
+        replyName = "return";
+      } catch (error) {
+        // Any code may throw these two, so exposing one would make every message in the program unknown.
+        if (exposesObjects) result = error;
+        else result = error instanceof TypeError || error instanceof RangeError ? copyOfError(error) : error;
+        if (__open) result = sendableOrAsItIs(result);
+        if (__open && hasContext) giveContextWithError();
+        $c_host_text("throw");
+      }
+      send(result);
     } catch (error) {
-      // Any code may throw these two, so exposing one would make every message in the program unknown.
-      if (exposesObjects) result = error;
-      else result = error instanceof TypeError || error instanceof RangeError ? copyOfError(error) : error;
-      if (__open) result = sendableOrAsItIs(result);
-      if (__open && hasContext) giveContextWithError();
-      $c_host_text("throw");
+      if (!owesReply) throw error;
+      // The error itself could not cross either.
+      ($c_host_drop_message(), $c_host_text("refuse"));
     }
-    send(result);
-  }
+  if (isThrown) throw (takeContext(), value);
+  const ours = __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+  return (takeContext(), ours);
 }
 /** If so, `takeRead` has the value. */
 const readsAtOnce = (handle, key) =>
@@ -823,10 +854,12 @@ function showTo(f, self, ...args) {
   "use reserve";
   if (!engineLeads) handOver();
   (giveContext(), $c_host_text("read"));
-  for (const value of [f, self, ...args]) show(value);
   showing++;
   try {
+    for (const value of [f, self, ...args]) show(value);
     return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
   } finally {
     if (!--showing) (shown.clear(), shownIds.clear());
   }
@@ -1142,8 +1175,12 @@ function listInEngine(keys) {
   "use reserve";
   "use shared";
   $c_host_text("list");
-  for (const key of keys) typeof key === "symbol" ? sendSymbol(key) : sendPrimitive(key);
-  return awaitEngine();
+  try {
+    for (const key of keys) typeof key === "symbol" ? sendSymbol(key) : sendPrimitive(key);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 /** The elements from there on are among the keys. */
 function denseLengthOf(o) {
@@ -1226,12 +1263,16 @@ const literalSender = (narrow, isShown) => (root, how) => {
   }
   if (__open) for (let n = 0; n < items.length; n++) if (sizes[n] === -1) $put(items, n, sendable($at(items, n)));
   $c_host_text("take");
-  for (let n = 0; n < items.length; n++) {
-    const [x, size] = [$at(items, n), $at(sizes, n)];
-    if (size !== -1) ($c_host_number($is(x, "array") ? Tag.LIST : Tag.RECORD), $c_host_number(size));
-    else isShown ? show(x) : send(x);
+  try {
+    for (let n = 0; n < items.length; n++) {
+      const [x, size] = [$at(items, n), $at(sizes, n)];
+      if (size !== -1) ($c_host_number($is(x, "array") ? Tag.LIST : Tag.RECORD), $c_host_number(size));
+      else isShown ? show(x) : send(x);
+    }
+    return (awaitEngine(), true);
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
   }
-  return (awaitEngine(), true);
 };
 const isPlainKind = kind => kind === "Object" || kind === "Array";
 const isBareLiteral = (o, mayBeInstance) =>

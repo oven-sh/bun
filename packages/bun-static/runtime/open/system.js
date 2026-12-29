@@ -745,8 +745,12 @@ function awaitInContext(operation, values) {
   if (posted !== values) return posted;
   for (let i = 0; i < values.length; i++) $put(values, i, sendable($at(values, i)));
   (giveContext(), $c_host_text(operation));
-  for (const value of values) send(value);
-  return awaitEngine();
+  try {
+    for (const value of values) send(value);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function callInEngine(f, self, args) {
   const count = args.length;

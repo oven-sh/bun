@@ -22,9 +22,14 @@ function callInEngine(f, self, args) {
   if (!engineLeads) (handOver(), replayChanges());
   const receiver = sendable(self);
   for (let i = 0; i < args.length; i++) $put(args, i, sendable($at(args, i)));
-  ($c_host_text("call"), send(f), send(receiver));
-  for (const value of args) send(value);
-  return awaitEngine();
+  $c_host_text("call");
+  try {
+    (send(f), send(receiver));
+    for (const value of args) send(value);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function getInEngine(handle, key) {
   "use reserve";
@@ -32,8 +37,12 @@ function getInEngine(handle, key) {
   const word = readWord(handle, key);
   if (word !== undefined) return word;
   (giveContext(), $c_host_text("get"), $c_host_reference(Tag.HOST, handle.$$id));
-  typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
-  return awaitEngine();
+  try {
+    typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function newHandle(id, isFunction) {
   "use reserve";
@@ -96,7 +105,11 @@ function advanceInEngine(next, source) {
   const [method, id] = [next.$$id, source.$$id];
   (giveContext(), $c_host_text("advance"), $c_host_reference(Tag.HOST, id));
   ($c_host_reference(Tag.HOST, method), $c_host_reference(Tag.HOST, id));
-  awaitEngine();
+  try {
+    awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function settleFollower(handle, outcome, value) {
   const waiter = handle.$$waiter;
@@ -113,7 +126,14 @@ function sendObject(o) {
   if (__inParts && $is(o, "typed") && (staysAttached(o), $c_dyn_send_view(o))) return;
   let id = exposedIds.get(o);
   const isNew = id === undefined;
-  if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
+  if (id === undefined) {
+    exposed.set((id = newId()), o);
+    try {
+      exposedIds.set(o, id);
+    } catch (error) {
+      throw (exposed.delete(id), error);
+    }
+  }
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
   if (isDecorated) ($c_host_reference(Tag.STATIC, id), $c_host_text("decorated"));
   $c_host_reference(Tag.STATIC, id);
@@ -207,8 +227,12 @@ function listDecorations(o) {
     else ($push(items, $c_dyn_own(o, key)[0]), $push(items, $c_dyn_own(o, key)[1]));
   }
   $c_host_text("list");
-  for (const item of items) send(item);
-  return awaitEngine();
+  try {
+    for (const item of items) send(item);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 /** How many are inside the outermost one. */
 let sentProxies = 0;
@@ -220,9 +244,12 @@ function sendProxy(o) {
   if (before > 4096) return sendCopy("too deep");
   sentProxies = (before + 1) | 0;
   const handler = o.$$handler;
-  ($c_host_text(handler ? "proxy" : "revoked"), send(o.$$target), send(handler));
-  (sendPrimitive(o === environment), $c_host_number(Tag.END));
-  if (!before) sentProxies = 0;
+  try {
+    ($c_host_text(handler ? "proxy" : "revoked"), send(o.$$target), send(handler));
+    (sendPrimitive(o === environment), $c_host_number(Tag.END));
+  } finally {
+    if (!before) sentProxies = 0;
+  }
 }
 function revokeProxy(proxy) {
   "use shared";
@@ -501,7 +528,7 @@ function sendView(view, name) {
   const buffer = bufferOf(view);
   $c_host_text("view");
   sendPrimitive(name);
-  send(buffer);
+  sendObject(objectOnly(buffer));
   (sendPrimitive($c_bytes_offset(view, buffer.$$bytes)), sendPrimitive(view.length), $c_host_number(Tag.END));
 }
 /** The engine's object, for whatever the static one in front of it does not do. The engine sees only that one. */
@@ -578,8 +605,12 @@ function engine(operation, ...values) {
   if (!engineLeads) (handOver(), replayChanges());
   for (const value of values) sendable(value);
   $c_host_text(operation);
-  for (const value of values) send(sendable(value));
-  return awaitEngine();
+  try {
+    for (const value of values) send(sendable(value));
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 /** The first object from `start` upward that has the key or that the engine answers for. */
 function holderOf(start, key) {
@@ -727,6 +758,7 @@ function replyAboutKey(request, count) {
     (giveContext(), $c_host_text(replyName));
     replyName = "return";
   } catch (error) {
+    replyName = "return";
     result = sendableOrAsItIs(error);
     if (hasContext) giveContextWithError();
     $c_host_text("throw");

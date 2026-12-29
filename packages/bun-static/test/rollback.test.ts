@@ -1,0 +1,73 @@
+// Something throws while a message between the program and the engine is being written or read. What crosses later must not notice.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier, targetsASAN } from "./tier";
+
+async function run(cwd: string, cmd: string[], variables: Record<string, string>) {
+  await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, env: { ...bunEnv, ...variables }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { lines: stdout.split("\n").slice(0, -1), stderr, exitCode };
+}
+const [CLOSED, OPEN, PARTS] = ["--without=parts", "--without=closed,parts", "--without=inference"];
+
+/** The expected lines are by the program's arguments. */
+function check(title: string, name: string, modes: string[], expected: Record<string, unknown[]>) {
+  test.concurrent.each(modes)(
+    `${title}, %s`,
+    async mode => {
+      using cwd = tempDir("bun-static-rollback", {});
+      const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, `rollback/${name}.mjs`)];
+      const built = await run(cwd, [bunExe(), cli, source, "-o", "main", mode], { BUN_STATIC_LOWER_HEAP: "160" });
+      expect(built, built.stderr).toMatchObject({ exitCode: 0 });
+      expect(built.lines[0].includes("dynamic"), built.lines[0]).toBe(mode !== CLOSED);
+      for (const [args, lines] of Object.entries(expected)) {
+        // Without a limit, a table of a program in parts does not ask for room.
+        const cmd = ["sh", "-c", `ulimit -v 16000000 && exec ./main ${args}`];
+        expect<unknown>(await run(cwd, cmd, { BUN_STATIC_BYTES_INSIDE: "1" }), args).toEqual({
+          lines,
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+    },
+    600_000,
+  );
+}
+const [FULL, DEEP] = ["threw Out of memory", "threw Maximum call stack size exceeded."];
+/** For news.mjs, whichever side cuts the message. */
+const eitherWay = (name: string, lines: (threw: string) => string[]) => ({
+  [`program ${name}`]: lines(FULL),
+  [`engine ${name}`]: lines(DEEP),
+});
+
+describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () => {
+  check("is no part of the next call of a built-in", "closed", [CLOSED], {
+    "": [`fill ${FULL}`, "next call 2", `result ${FULL}`, "next call 1", "result object", "kept true"],
+  });
+  check("is no part of the next request or reply", "tables", [OPEN, PARTS], {
+    "": [
+      `fill ${FULL}`,
+      "next call 2",
+      `argument ${FULL}`,
+      "next call 1",
+      `store ${FULL}`,
+      "next call false",
+      "result caught Out of memory",
+      "exception caught Out of memory",
+      `property ${FULL}`,
+      "next property number",
+      "nested ((Out of memory at 1))",
+      "identity true",
+      "result object",
+      "exception caught Error: new",
+      "kept true",
+    ],
+  });
+  check("loses nothing that only crosses once", "news", [OPEN, PARTS], {
+    ...eitherWay("objects", threw => [...Array(4).fill(`object ${threw}`), "true"]),
+    ...eitherWay("buffers", threw => [`buffer ${threw}`, "true"]),
+    ...eitherWay("proxies", threw => [`proxy ${threw}`, "5000"]),
+  });
+});

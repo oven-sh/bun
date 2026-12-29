@@ -19,8 +19,12 @@ function ask(what, ...values) {
   const names = namesOfFunctions(values);
   (replayChanges(), beforeQuestion());
   engineLeads ? ($c_host_text("answer"), sendPrimitive(what)) : $c_host_text(what);
-  for (const value of values) sendAsked(value, names);
-  return answer();
+  try {
+    for (const value of values) sendAsked(value, names);
+    return answer();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 
 // Patterns. static_tier/patterns.h has those that the build could not compile.

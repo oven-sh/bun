@@ -44,7 +44,7 @@ static ALWAYS_INLINE PathModuleObject& moduleObject(JSC::JSGlobalObject* globalO
 }
 
 static const JSC::Identifier& normalizeName(JSC::VM& vm) { return WebCore::builtinNames(vm).normalizePublicName(); }
-static const JSC::Identifier& resolveName(JSC::VM& vm) { return vm.propertyNames->resolve; }
+static const JSC::Identifier& resolveName(JSC::VM& vm) { return JSC::Identifiers::resolveAtom(); }
 
 static ALWAYS_INLINE OwnPropertyCache::NameGetter nameGetter(PathMethod method)
 {
@@ -95,7 +95,7 @@ extern "C" JSC::EncodedJSValue Bun__Path__callMethod(JSC::JSGlobalObject* global
     RETURN_IF_EXCEPTION(scope, {});
     auto callData = JSC::getCallData(function);
     if (callData.type == JSC::CallData::Type::None) {
-        throwTypeError(globalObject, scope, makeString(platform == PathPlatform::Win32 ? "win32."_s : "posix."_s, name.string(), " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(platform == PathPlatform::Win32 ? "win32."_s : "posix."_s, name.string(), " is not a function"_s).impl());
         return {};
     }
     JSC::JSValue result = JSC::call(globalObject, function, callData, object, JSC::ArgList(&argument, 1));

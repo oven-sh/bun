@@ -1364,7 +1364,7 @@ function cppOwnClocks(type: ClassType): string {
   const read = (clock: Method) => `Bun::Bindgen::encodeRealNumber(${methodSymbolName(type, clock)}(globalObject))`;
   const id = (clock: Method) => `js${type.name}InstanceFunction_${clock.name}`;
   // An enumerable symbol, as kPerformanceBrand in Node's lib/internal/perf/performance.js: a proxy and a copy have it too.
-  const brand = `JSC::Identifier::fromUid(vm.symbolRegistry().symbolForKey(${asciiLiteral(low(type.name))}))`;
+  const brand = `JSC::Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*${JSON.stringify(low(type.name))}_si))`;
   return `${type.ownClocks
     .map(
       clock => `
@@ -1686,7 +1686,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const cppSymbol = (key: string) =>
     key === "@@inspectCustom"
       ? "WebCore::builtinNames(vm).inspectCustomPublicName()"
-      : `vm.propertyNames->${wellKnownSymbol(key)}Symbol`;
+      : `JSC::Identifiers::${wellKnownSymbol(key)}Symbol()`;
   const builtinRow = (builtin: Builtin) =>
     row(
       builtin.name,
@@ -1801,7 +1801,7 @@ ${privateFunctions
     )
     .join("")}${
     type.prototypeBase === "Error" && !type.webIDL
-      ? `    prototype->putDirectWithoutTransition(vm, vm.propertyNames->name, JSC::jsString(vm, WTF::String(${asciiLiteral(name)})), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
+      ? `    prototype->putDirectWithoutTransition(vm, JSC::Identifiers::nameAtom(), JSC::jsString(vm, WTF::String(${asciiLiteral(name)}).releaseImpl()), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
       : ""
   }    Bun::putToStringTagWithoutTransition(vm, prototype, ${type.cpp}::info());`;
   return `${cppSourceForCell(type, guards)}

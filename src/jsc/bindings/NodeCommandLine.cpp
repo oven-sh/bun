@@ -209,7 +209,7 @@ public:
         if (!value.isCell())
             return value.isNull() ? "null"_s : "undefined"_s;
         if (value.isString())
-            return quote(asString(value)->tryGetValue());
+            return quote(asString(value)->tryGetValue()->get());
         // A cycle ends here too.
         if (!value.isObject() || level > depth)
             return {};
@@ -220,7 +220,7 @@ public:
         bool isDate = type == JSDateType && object->structure() == m_globalObject->dateStructure();
         if (!isArray && !isPlain && !isDate && (type != ErrorInstanceType || level))
             return {};
-        if (mayHaveProperty(m_globalObject, object, m_vm.propertyNames->toStringTagSymbol) || mayHaveProperty(m_globalObject, object, WebCore::builtinNames(m_vm).inspectCustomPublicName()))
+        if (mayHaveProperty(m_globalObject, object, JSC::Identifiers::toStringTagSymbol()) || mayHaveProperty(m_globalObject, object, WebCore::builtinNames(m_vm).inspectCustomPublicName()))
             return {};
         if (isDate)
             return plainDate(uncheckedDowncast<DateInstance>(object));
@@ -267,7 +267,7 @@ private:
     String plainDate(DateInstance* date)
     {
         JSObject* prototype = asObject(date->getPrototypeDirect());
-        JSValue constructor = prototype->getDirect(m_vm, m_vm.propertyNames->constructor);
+        JSValue constructor = prototype->getDirect(m_vm, JSC::Identifiers::constructorAtom());
         if (!constructor || !constructor.inherits<DateConstructor>())
             return {};
         // util.inspect() takes these when it loads, which can be after a program has replaced them. Empty: not reified yet.
@@ -303,8 +303,8 @@ private:
                 return true;
             bool isErrorObject = object->type() == ErrorInstanceType;
             if (entry.attributes() & PropertyAttribute::DontEnum)
-                return isKnown &= isErrorObject && name != m_vm.propertyNames->constructor;
-            if (name.isSymbol() || entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue || name == m_vm.propertyNames->underscoreProto || (isErrorObject && (name == m_vm.propertyNames->stack || name == m_vm.propertyNames->message)))
+                return isKnown &= isErrorObject && name != JSC::Identifiers::constructorAtom();
+            if (name.isSymbol() || entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue || name == JSC::Identifiers::underscoreProtoAtom() || (isErrorObject && (name == JSC::Identifiers::stackAtom() || name == JSC::Identifiers::messageAtom())))
                 return isKnown = false;
             String key(entry.key());
             if (key.isEmpty() || isASCIIDigit(key[0]) || key.contains([](char16_t c) { return !isASCIIAlphanumeric(c) && c != '_'; }))
@@ -320,7 +320,7 @@ private:
     bool makeStack(ErrorInstance* error)
     {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(m_vm);
-        bool hasStack = error->hasOwnProperty(m_globalObject, m_vm.propertyNames->stack);
+        bool hasStack = error->hasOwnProperty(m_globalObject, JSC::Identifiers::stackAtom());
         if (!scope.exception()) [[likely]]
             return hasStack;
         (void)scope.tryClearException();
@@ -330,24 +330,23 @@ private:
     // The stack of an error of a built-in class, if formatError() would leave it unchanged. Null otherwise.
     String plainErrorStack(ErrorInstance* error)
     {
-        auto& names = *m_vm.propertyNames;
         JSObject* prototype = m_globalObject->errorStructure(error->errorType())->storedPrototypeObject();
         if (error->getPrototypeDirect() != prototype)
             return {};
-        auto stringOrEmpty = [](JSValue value) { return value && value.isString() ? String(asString(value)->tryGetValue()) : String(); };
-        String name = stringOrEmpty(prototype->getDirect(m_vm, names.name));
-        JSValue constructor = prototype->getDirect(m_vm, names.constructor);
-        if (name != errorTypeName(error->errorType()) || !constructor || !constructor.inherits<InternalFunction>() || stringOrEmpty(asObject(constructor)->getDirect(m_vm, names.name)) != name || error->getDirect(m_vm, names.name))
+        auto stringOrEmpty = [](JSValue value) { return value && value.isString() ? String(asString(value)->tryGetValue()->get()) : String(); };
+        String name = stringOrEmpty(prototype->getDirect(m_vm, JSC::Identifiers::nameAtom()));
+        JSValue constructor = prototype->getDirect(m_vm, JSC::Identifiers::constructorAtom());
+        if (name != errorTypeName(error->errorType()) || !constructor || !constructor.inherits<InternalFunction>() || stringOrEmpty(asObject(constructor)->getDirect(m_vm, JSC::Identifiers::nameAtom())) != name || error->getDirect(m_vm, JSC::Identifiers::nameAtom()))
             return {};
-        for (auto* other : { &names.cause, &names.errors, &names.error, &names.suppressed }) {
+        for (auto* other : { &JSC::Identifiers::causeAtom(), &JSC::Identifiers::errorsAtom(), &JSC::Identifiers::errorAtom(), &JSC::Identifiers::suppressedAtom() }) {
             if (mayHaveProperty(m_globalObject, error, *other))
                 return {};
         }
-        String message = stringOrEmpty(error->getDirect(m_vm, names.message));
+        String message = stringOrEmpty(error->getDirect(m_vm, JSC::Identifiers::messageAtom()));
         // Making the stack runs the Error.prepareStackTrace() of the realm in which the error was made.
         if (message.isEmpty() || error->globalObject() != m_globalObject || customPrepareStackTrace(m_vm, m_globalObject) || !makeStack(error))
             return {};
-        String stack = stringOrEmpty(error->getDirect(m_vm, names.stack));
+        String stack = stringOrEmpty(error->getDirect(m_vm, JSC::Identifiers::stackAtom()));
         if (!stack.startsWith(name))
             return {};
         size_t start = stack.find(message);
@@ -436,7 +435,7 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
             return nullptr;
         text.append(next ? " "_s : ""_s, part);
     }
-    return text.hasOverflowed() ? nullptr : jsString(vm, text.toString());
+    return text.hasOverflowed() ? nullptr : jsString(vm, text.toString().impl());
 }
 
 template<size_t index, DiagnosticsHook hook, int fd>
@@ -569,7 +568,7 @@ static bool isNodeNativeError(VM& vm, ErrorInstance* error, StringView code)
     };
     if (code != "ERR_ACCESS_DENIED"_s)
         return isNodeNativeCryptoErrorCode(code) || std::ranges::any_of(codes, [&](auto it) { return code == it; });
-    JSValue message = error->getDirect(vm, vm.propertyNames->message);
+    JSValue message = error->getDirect(vm, JSC::Identifiers::messageAtom());
     auto text = message && message.isString() ? asString(message)->tryGetValueImpl() : nullptr;
     return text && text->startsWith("Access to this API has been restricted. "_s);
 }
@@ -581,7 +580,7 @@ NEVER_INLINE String nodeErrorNameWithCode(VM& vm, ErrorInstance* error, const St
     JSValue code = prototype ? prototype->getDirect(vm, WebCore::builtinNames(vm).codePublicName()) : JSValue();
     if (!code || !code.isString())
         return name;
-    JSValue toString = prototype->getDirect(vm, vm.propertyNames->toString);
+    JSValue toString = prototype->getDirect(vm, JSC::Identifiers::toStringAtom());
     auto* function = toString ? dynamicDowncast<JSFunction>(toString) : nullptr;
     auto text = asString(code)->tryGetValueImpl();
     if (!function || !function->isHostFunction() || !text || !text->startsWith("ERR_"_s) || name.endsWith(']') || isNodeNativeError(vm, error, *text))
@@ -604,23 +603,23 @@ static JSObject* createFrame(JSGlobalObject* globalObject, const String& functio
     auto& vm = getVM(globalObject);
     auto* object = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     object->putDirect(vm, Identifier::fromString(vm, "isInFile"_s), jsBoolean(isInFile));
-    object->putDirect(vm, Identifier::fromString(vm, "functionName"_s), jsString(vm, functionName));
-    object->putDirect(vm, Identifier::fromString(vm, "url"_s), jsString(vm, url));
-    object->putDirect(vm, vm.propertyNames->line, jsNumber(line));
-    object->putDirect(vm, vm.propertyNames->column, jsNumber(column));
+    object->putDirect(vm, Identifier::fromString(vm, "functionName"_s), jsString(vm, functionName.impl()));
+    object->putDirect(vm, Identifier::fromString(vm, "url"_s), jsString(vm, url.impl()));
+    object->putDirect(vm, JSC::Identifiers::lineAtom(), jsNumber(line));
+    object->putDirect(vm, JSC::Identifiers::columnAtom(), jsNumber(column));
     return object;
 }
 
 static bool isLoadedModule(Zig::GlobalObject* globalObject, const String& pathOrURL)
 {
     auto& vm = getVM(globalObject);
-    String path = pathOrURL.startsWith("file:"_s) ? URL(pathOrURL).fileSystemPath() : pathOrURL;
+    String path = pathOrURL.startsWith("file:"_s) ? URL(pathOrURL.impl()).fileSystemPath() : pathOrURL;
     if (path.isEmpty())
         return false;
     if (globalObject->moduleLoader()->getRegisteredMayBeNull(Identifier::fromString(vm, path), ScriptFetchParameters::Type::JavaScript))
         return true;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    bool isRequired = globalObject->requireMap()->has(globalObject, jsString(vm, path));
+    bool isRequired = globalObject->requireMap()->has(globalObject, jsString(vm, path.impl()));
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return false;
@@ -637,14 +636,14 @@ static void appendFrames(Zig::GlobalObject* globalObject, JSC::Exception* thrown
     if ((!stack || stack->isEmpty()) && error)
         stack = error->stackTrace();
     if (!stack || stack->isEmpty()) {
-        JSValue url = error ? error->getDirect(vm, vm.propertyNames->sourceURL) : JSValue();
+        JSValue url = error ? error->getDirect(vm, JSC::Identifiers::sourceURLAtom()) : JSValue();
         auto position = [&](const Identifier& name) -> unsigned {
             JSValue number = error->getDirect(vm, name);
             return number && number.isUInt32() ? number.asUInt32() : 0;
         };
-        if (unsigned line = url && url.isString() ? position(vm.propertyNames->line) : 0) {
-            String path = asString(url)->tryGetValue().data;
-            frames.append(createFrame(globalObject, emptyString(), path, line, position(vm.propertyNames->column), isLoadedModule(globalObject, path)));
+        if (unsigned line = url && url.isString() ? position(JSC::Identifiers::lineAtom()) : 0) {
+            String path = asString(url)->tryGetValue()->get();
+            frames.append(createFrame(globalObject, emptyString(), path, line, position(JSC::Identifiers::columnAtom()), isLoadedModule(globalObject, path)));
         }
         return;
     }
@@ -672,7 +671,7 @@ static void appendFrames(Zig::GlobalObject* globalObject, JSC::Exception* thrown
         if (frames.isEmpty() && !isInFile) {
             auto [text, column] = sourceLineAt(codeBlock, position);
             object->putDirect(vm, Identifier::fromString(vm, "isOriginalSource"_s), jsBoolean(isOriginalSource));
-            object->putDirect(vm, Identifier::fromString(vm, "lineText"_s), jsString(vm, text.toString()));
+            object->putDirect(vm, Identifier::fromString(vm, "lineText"_s), jsString(vm, text.toString().impl()));
             object->putDirect(vm, Identifier::fromString(vm, "columnInLineText"_s), jsNumber(column));
         }
         if (frames.isEmpty() && remapped.uses_own_source_map) {
@@ -712,6 +711,7 @@ extern "C" EncodedJSValue Bun__locateFatalException(JSGlobalObject* lexicalGloba
 
     MarkedArgumentBuffer frames;
     appendFrames(globalObject, thrown, value, frames);
+    frames.overflowCheckNotNeeded();
     JSArray* array = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), frames);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
@@ -732,7 +732,7 @@ NEVER_INLINE String formatUnsettledAwait(Zig::GlobalObject* globalObject, const 
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool isFile = isAbsolutePath(key) && !key.endsWith(']');
     MarkedArgumentBuffer arguments;
-    arguments.append(jsString(vm, isFile ? URL::fileURLWithFileSystemPath(key).string() : key));
+    arguments.append(jsString(vm, (isFile ? URL::fileURLWithFileSystemPath(key).string() : key).impl()));
     arguments.append(jsNumber(line));
     arguments.append(jsNumber(column));
     JSValue text = callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessFatalException, "formatUnsettledAwait"_s, arguments);
@@ -781,7 +781,7 @@ extern "C" bool Bun__printFatalException(JSGlobalObject* lexicalGlobalObject, En
         String inspected = inspector.inspect(error);
         RETURN_IF_EXCEPTION(scope, false);
         if (!inspected.isNull())
-            arguments.append(jsString(vm, inspected));
+            arguments.append(jsString(vm, inspected.impl()));
     }
     JSValue result = callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessFatalException, "formatFatalException"_s, arguments);
     String text = scope.exception() ? String() : result.toWTFString(globalObject);

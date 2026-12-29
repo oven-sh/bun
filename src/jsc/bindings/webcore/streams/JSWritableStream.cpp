@@ -146,8 +146,8 @@ template<> void JSWritableStreamPrototype::finishCreation(VM& vm)
     Bun::reifyStaticPropertyTable(vm, JSWritableStream::info(), JSWritableStreamPrototypeTableValues, *this);
 
     const auto nodeStreamStateAttributes = JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly;
-    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.writable"_s)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeWritable, nullptr), nodeStreamStateAttributes);
-    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.errored"_s)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeErrored, nullptr), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.stream.writable"_si)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeWritable, nullptr), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.stream.errored"_si)), CustomGetterSetter::create(vm, jsWritableStreamPrototypeGetter_nodeErrored, nullptr), nodeStreamStateAttributes);
 
     Bun::WebStreams::installInspectCustom(vm, this, jsWritableStreamPrototype_inspectCustom);
     Bun::putToStringTagWithoutTransition(vm, this, info());

@@ -30,7 +30,7 @@ bool JSErrorWrapper::captureStack(VM& vm, bool isConstructing)
     JSCell* subclassCaller = nullptr;
     if (isConstructing && vm.topCallFrame->newTarget() != vm.topCallFrame->jsCallee())
         subclassCaller = vm.topCallFrame->newTarget().asCell();
-    Base::finishCreation(vm, String(), JSValue(), nullptr, TypeNothing, !isConstructing, subclassCaller);
+    Base::finishCreation(vm, nullptr, JSValue(), nullptr, TypeNothing, !isConstructing, subclassCaller);
     return m_returnAddresses || (m_stackTrace && !m_stackTrace->isEmpty());
 }
 
@@ -39,7 +39,7 @@ void JSErrorWrapper::addStackHeader(const String& header)
     RareData& rareData = ensureRareData();
     String stack = tryMakeString(header, rareData.stackString);
     Locker locker { cellLock() };
-    rareData.stackString = stack.isNull() ? header : stack;
+    rareData.stackString = (stack.isNull() ? header : stack).impl();
     m_stackStringIsFramesOnly = false;
 }
 
@@ -66,7 +66,7 @@ bool isIteratedBy(JSObject* object, NativeFunction expected)
     while (object) {
         if (TypeInfo::overridesGetOwnPropertySlot(object->inlineTypeFlags()) || TypeInfo::hasStaticPropertyTable(object->inlineTypeFlags()) || object->structure()->typeInfo().overridesGetPrototype())
             return false;
-        if (JSValue method = object->getDirect(vm, vm.propertyNames->iteratorSymbol)) {
+        if (JSValue method = object->getDirect(vm, JSC::Identifiers::iteratorSymbol())) {
             auto* function = dynamicDowncast<JSFunction>(method);
             return function && function->isHostFunction() && function->nativeFunction() == toTagged(expected);
         }
@@ -104,7 +104,7 @@ JSClassConstructor* JSClassConstructor::create(VM& vm, JSGlobalObject* globalObj
     // Reifying makes the structure a dictionary, even for no properties.
     if (!tableValues.empty())
         Bun::reifyStaticPropertyTable(vm, info(), tableValues, *constructor);
-    constructor->putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    constructor->putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     return constructor;
 }
 

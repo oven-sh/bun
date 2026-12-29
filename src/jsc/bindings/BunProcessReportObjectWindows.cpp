@@ -62,21 +62,21 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
             WCHAR cwd[MAX_PATH];
             DWORD len = GetCurrentDirectoryW(MAX_PATH, cwd);
             if (len > 0 && len < MAX_PATH) {
-                Bun::putDirectNamed(vm, header, "cwd"_s, jsString(vm, String({ reinterpret_cast<const char16_t*>(cwd), static_cast<size_t>(len) })));
+                Bun::putDirectNamed(vm, header, "cwd"_s, jsString(vm, String({ reinterpret_cast<const char16_t*>(cwd), static_cast<size_t>(len) }).releaseImpl()));
             } else {
-                Bun::putDirectNamed(vm, header, "cwd"_s, jsString(vm, String("."_s)));
+                Bun::putDirectNamed(vm, header, "cwd"_s, jsString(vm, String("."_s).releaseImpl()));
             }
         }
 
         // OS info
-        Bun::putDirectNamed(vm, header, "osName"_s, jsString(vm, String("Windows_NT"_s)));
+        Bun::putDirectNamed(vm, header, "osName"_s, jsString(vm, String("Windows_NT"_s).releaseImpl()));
 
-        Bun::putDirectNamed(vm, header, "osRelease"_s, jsString(vm, OwnedString::adopt(Bun__Os__releaseString()).transferToWTFString()));
-        Bun::putDirectNamed(vm, header, "osVersion"_s, jsString(vm, OwnedString::adopt(Bun__Os__version()).transferToWTFString()));
+        Bun::putDirectNamed(vm, header, "osRelease"_s, jsString(vm, OwnedString::adopt(Bun__Os__releaseString()).transferToWTFString().releaseImpl()));
+        Bun::putDirectNamed(vm, header, "osVersion"_s, jsString(vm, OwnedString::adopt(Bun__Os__version()).transferToWTFString().releaseImpl()));
 #if CPU(X86_64)
-        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("x86_64"_s)));
+        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("x86_64"_s).releaseImpl()));
 #elif CPU(ARM64)
-        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("arm64"_s)));
+        Bun::putDirectNamed(vm, header, "osMachine"_s, jsString(vm, String("arm64"_s).releaseImpl()));
 #endif
 
         JSValue host = JSValue::decode(Bun__Os__hostname(globalObject));
@@ -176,7 +176,7 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
                 WCHAR modName[MAX_PATH];
                 DWORD len = GetModuleFileNameExW(GetCurrentProcess(), modules[i], modName, static_cast<DWORD>(std::size(modName)));
                 if (len > 0) {
-                    sharedObjects->push(globalObject, jsString(vm, String({ reinterpret_cast<const char16_t*>(modName), static_cast<size_t>(len) })));
+                    sharedObjects->push(globalObject, jsString(vm, String({ reinterpret_cast<const char16_t*>(modName), static_cast<size_t>(len) }).releaseImpl()));
                     RETURN_IF_EXCEPTION(scope, {});
                 }
             }

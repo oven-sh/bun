@@ -142,8 +142,9 @@ static JSValue describeWorkers(Zig::GlobalObject* globalObject)
             continue;
         auto& name = worker.name;
         auto thread = worker.context - 1;
-        lines.append(jsString(vm, name.isEmpty() ? makeString("Worker (thread "_s, thread, ')') : makeString("Worker (thread "_s, thread, ", name '"_s, name, "')"_s)));
+        lines.append(jsString(vm, (name.isEmpty() ? makeString("Worker (thread "_s, thread, ')') : makeString("Worker (thread "_s, thread, ", name '"_s, name, "')"_s)).impl()));
     }
+    lines.overflowCheckNotNeeded();
     return constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), lines);
 }
 

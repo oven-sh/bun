@@ -103,7 +103,7 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
         if (auto* function = dynamicDowncast<JSFunction>(object)) {
             auto* source = function->toString(&globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            String text = source->value(&globalObject);
+            String text = source->value(&globalObject)->get();
             RETURN_IF_EXCEPTION(scope, {});
             return makeCloneErrorMessage(text);
         }
@@ -131,7 +131,7 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
         break;
     }
 
-    JSValue tagValue = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->toStringTagSymbol);
+    JSValue tagValue = dataPropertyWithoutSideEffects(globalObject, *object, JSC::Identifiers::toStringTagSymbol());
     RETURN_IF_EXCEPTION(scope, {});
     String tag = tagValue.isString() ? tagValue.toWTFString(&globalObject) : "Object"_s;
     RETURN_IF_EXCEPTION(scope, {});
@@ -141,10 +141,10 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
     if (!isEngineObject)
         return unsupportedTypeMessage;
 
-    JSValue toString = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->toString);
+    JSValue toString = dataPropertyWithoutSideEffects(globalObject, *object, JSC::Identifiers::toStringAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* realm = object->realmMayBeNull(); realm && toString == realm->objectProtoToStringFunction()) {
-        JSValue constructor = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->constructor);
+        JSValue constructor = dataPropertyWithoutSideEffects(globalObject, *object, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (constructor.isCallable() && constructor != realm->objectConstructor()) {
             if (String name = getCalculatedDisplayName(vm, asObject(constructor)); !name.isEmpty())
@@ -160,7 +160,7 @@ extern "C" JSString* JSC__JSValue__describeAsUncloneable(EncodedJSValue value, J
     auto scope = DECLARE_THROW_SCOPE(vm);
     String message = messageForUncloneableValue(*globalObject, JSValue::decode(value));
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return jsString(vm, WTF::move(message));
+    return jsString(vm, message.releaseImpl());
 }
 
 }

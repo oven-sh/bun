@@ -34,7 +34,6 @@
 #include "NodeCommandLine.h"
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
-#include <wtf/Threading.h>
 
 using namespace JSC;
 using namespace WebCore;
@@ -64,7 +63,7 @@ enum class HeaderThrow : bool { Propagate,
 static WTF::String stackTraceHeaderName(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue nameValue = errorObject->get(lexicalGlobalObject, vm.propertyNames->name);
+    JSValue nameValue = errorObject->get(lexicalGlobalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (nameValue.isUndefined())
         return "Error"_s;
@@ -74,7 +73,7 @@ static WTF::String stackTraceHeaderName(JSC::VM& vm, JSC::JSGlobalObject* lexica
 static WTF::String stackTraceHeaderMessage(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue messageValue = errorObject->get(lexicalGlobalObject, vm.propertyNames->message);
+    JSValue messageValue = errorObject->get(lexicalGlobalObject, JSC::Identifiers::messageAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (messageValue.isUndefined())
         return emptyString();
@@ -154,9 +153,9 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     }
 
     if (sb.hasOverflowed()) [[unlikely]]
-        return jsString(vm, stackTraceHeaderOnly(name, message));
+        return jsString(vm, stackTraceHeaderOnly(name, message).releaseImpl());
 
-    return jsString(vm, sb.toString());
+    return jsString(vm, sb.toString().impl());
 }
 
 static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject, JSC::JSArray* callSites, JSValue prepareStackTrace)
@@ -173,7 +172,7 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     if (callsPrepareStackTrace) {
         // In Node, if you console.log(error.stack) inside Error.prepareStackTrace
         // it will display the stack as a formatted string, so we have to do the same.
-        putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
+        putDirectOrThrow(lexicalGlobalObject, errorObject, JSC::Identifiers::stackAtom(), stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
         RETURN_IF_EXCEPTION(scope, {});
 
         JSC::MarkedArgumentBuffer arguments;
@@ -700,7 +699,11 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
 
     // Create the call sites (one per frame)
     Zig::createCallSitesFromFrames(globalObject, lexicalGlobalObject, stackTrace, callSites);
-    RETURN_IF_EXCEPTION(scope, {});
+    RETURN_IF_EXCEPTION(scope, (callSites.overflowCheckNotNeeded(), JSValue()));
+    if (callSites.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
 
     // We need to sourcemap it if it's a GlobalObject.
 
@@ -730,7 +733,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
         auto* callsite = uncheckedDowncast<CallSite>(callSites.at(i));
 
         if (!sourceURLForFrame.isEmpty() && !callsite->hasExplicitSourceURL())
-            callsite->setSourceURL(vm, jsString(vm, sourceURLForFrame));
+            callsite->setSourceURL(vm, jsString(vm, sourceURLForFrame.impl()));
 
         if (frame.remapped) {
             callsite->setLineNumber(frame.position.line());
@@ -796,11 +799,11 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
                     RETURN_IF_EXCEPTION(scope, {});
 
                     SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
-                    auto* copy = ErrorInstance::create(globalObject, WTF::move(message), ErrorType::Error, {}, {}, {});
+                    auto* copy = ErrorInstance::create(globalObject, message.releaseImpl(), ErrorType::Error, {}, {}, {});
                     RETURN_IF_EXCEPTION(scope, {});
-                    copy->putDirect(vm, vm.propertyNames->name, jsString(vm, name), JSC::PropertyAttribute::DontEnum | 0);
+                    copy->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, name.impl()), JSC::PropertyAttribute::DontEnum | 0);
                     // A formatter knows the error of a context by `error.constructor !== Error`.
-                    copy->putDirect(vm, vm.propertyNames->constructor, globalObject->objectConstructor(), JSC::PropertyAttribute::DontEnum | 0);
+                    copy->putDirect(vm, JSC::Identifiers::constructorAtom(), globalObject->objectConstructor(), JSC::PropertyAttribute::DontEnum | 0);
 
                     JSValue result = computeErrorInfoWithPrepareStackTrace(vm, globalObject, globalObject, stackTrace, line, column, sourceURL, copy, fallback.getObject());
                     if (scope.exception()) [[unlikely]] {
@@ -824,7 +827,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
 
     String result = computeErrorInfoWithoutPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance);
     RETURN_IF_EXCEPTION(scope, {});
-    return jsString(vm, result);
+    return jsString(vm, result.impl());
 }
 
 static void protectFrameCells(JSC::MarkedArgumentBuffer& cells, const Vector<StackFrame>& stackTrace)
@@ -857,23 +860,6 @@ static JSValue computeErrorInfoToJSValue(JSC::VM& vm, Vector<StackFrame>& stackT
 
 WTF::String computeErrorInfoWrapperToString(JSC::VM& vm, Vector<StackFrame>& stackTrace, unsigned int& line_in, unsigned int& column_in, String& sourceURL)
 {
-
-    // ErrorInstance::finalizeUnconditionally calls this from Heap::runEndPhase, which nulls
-    // the current thread's atom string table and runs on whichever thread conducts the GC.
-    // Releasing the last ref of an atom string there crashes in AtomStringImpl::remove(),
-    // so install the VM's table for the duration; the mutator is suspended for the whole
-    // end phase, so this is race-free (same as JSLock::didAcquireLock).
-    // https://github.com/oven-sh/bun/issues/17087
-    auto& thread = WTF::Thread::currentSingleton();
-    WTF::AtomStringTable* previousAtomStringTable = thread.atomStringTable();
-    bool needsVMAtomStringTable = previousAtomStringTable != vm.atomStringTable();
-    if (needsVMAtomStringTable) [[unlikely]]
-        thread.setCurrentAtomStringTable(vm.atomStringTable());
-    auto restoreAtomStringTable = WTF::makeScopeExit([&] {
-        if (needsVMAtomStringTable)
-            thread.setCurrentAtomStringTable(previousAtomStringTable);
-    });
-
     OrdinalNumber line = OrdinalNumber::fromOneBasedInt(line_in);
     OrdinalNumber column = OrdinalNumber::fromOneBasedInt(column_in);
 
@@ -1036,7 +1022,7 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
         }
     }
     RETURN_IF_EXCEPTION(scope, {});
-    errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+    errorObject->putDirect(vm, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
     return JSValue::encode(result);
 }
 
@@ -1045,7 +1031,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
     auto& vm = JSC::getVM(globalObject);
     JSValue decodedValue = JSValue::decode(thisValue);
     if (auto* object = decodedValue.getObject()) {
-        object->putDirect(vm, vm.propertyNames->stack, JSValue::decode(value), JSC::PropertyAttribute::DontEnum | 0);
+        object->putDirect(vm, JSC::Identifiers::stackAtom(), JSValue::decode(value), JSC::PropertyAttribute::DontEnum | 0);
     }
 
     return true;
@@ -1080,11 +1066,11 @@ JSC_DEFINE_CUSTOM_GETTER(capturedObjectStackGetter, (JSGlobalObject * globalObje
             return {};
         header = "Error"_s;
     }
-    JSValue stack = jsString(globalObject, jsString(vm, header.isNull() ? emptyString() : header), asString(frames));
+    JSValue stack = jsString(globalObject, jsString(vm, (header.isNull() ? emptyString() : header).impl()), asString(frames));
     RETURN_IF_EXCEPTION(scope, {});
     unsigned attributes = 0;
-    if (isValidOffset(object->getDirectOffset(vm, vm.propertyNames->stack, attributes)) && (attributes & PropertyAttribute::CustomValue))
-        object->putDirect(vm, vm.propertyNames->stack, stack, attributes & ~static_cast<unsigned>(PropertyAttribute::CustomValue));
+    if (isValidOffset(object->getDirectOffset(vm, JSC::Identifiers::stackAtom(), attributes)) && (attributes & PropertyAttribute::CustomValue))
+        object->putDirect(vm, JSC::Identifiers::stackAtom(), stack, attributes & ~static_cast<unsigned>(PropertyAttribute::CustomValue));
     return JSValue::encode(stack);
 }
 
@@ -1108,7 +1094,7 @@ JSC_DEFINE_CUSTOM_GETTER(resolveMessageStackGetter, (JSGlobalObject * globalObje
         String text = captured.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         if (size_t frames = text.find("\n    at "_s); frames != notFound) {
-            stack = jsString(globalObject, asString(stack), jsString(vm, text.substring(frames)));
+            stack = jsString(globalObject, asString(stack), jsString(vm, text.substring(frames).impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
     }
@@ -1126,7 +1112,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__captureResolveMessageF
     if (!object || !vm.entryScope)
         return;
     object->putDirect(vm, WebCore::builtinNames(vm).capturedFramesPrivateName(), createError(globalObject, "-"_s));
-    object->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, resolveMessageStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    object->putDirectCustomAccessor(vm, JSC::Identifiers::stackAtom(), CustomGetterSetter::create(vm, resolveMessageStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
 }
 
 bool throwIfStackCannotBeDefined(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* object)
@@ -1141,12 +1127,12 @@ bool throwIfStackCannotBeDefined(JSC::JSGlobalObject* globalObject, JSC::ThrowSc
         isExtensible = object->methodTable()->isExtensible(object, globalObject);
         RETURN_IF_EXCEPTION(scope, true);
         JSC::PropertySlot slot(object, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
-        hasStack = object->methodTable()->getOwnPropertySlot(object, globalObject, vm.propertyNames->stack, slot);
+        hasStack = object->methodTable()->getOwnPropertySlot(object, globalObject, JSC::Identifiers::stackAtom(), slot);
         RETURN_IF_EXCEPTION(scope, true);
         attributes = hasStack ? slot.attributes() : 0;
     } else {
         isExtensible = object->isStructureExtensible() || type == JSC::GlobalProxyType;
-        hasStack = isValidOffset(object->getDirectOffset(vm, vm.propertyNames->stack, attributes));
+        hasStack = isValidOffset(object->getDirectOffset(vm, JSC::Identifiers::stackAtom(), attributes));
     }
     if (!isExtensible) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot define property stack, object is not extensible"_s);
@@ -1180,7 +1166,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     auto stackTraceLimit = lexicalGlobalObject->stackTraceLimit();
     if (!stackTraceLimit) [[unlikely]] {
         scope.release();
-        errorObject->methodTable()->defineOwnProperty(errorObject, lexicalGlobalObject, vm.propertyNames->stack, PropertyDescriptor(jsUndefined(), JSC::PropertyAttribute::DontEnum | 0), true);
+        errorObject->methodTable()->defineOwnProperty(errorObject, lexicalGlobalObject, JSC::Identifiers::stackAtom(), PropertyDescriptor(jsUndefined(), JSC::PropertyAttribute::DontEnum | 0), true);
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
 
@@ -1214,21 +1200,21 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             String sourceURL;
             JSValue result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
             RETURN_IF_EXCEPTION(scope, {});
-            errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+            errorObject->putDirect(vm, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
         } else {
             // Not yet materialized — safe to install new frames with a lazy getter.
             if (!hasReplacedStackTrace)
                 instance->setStackFrames(vm, WTF::move(stackTrace));
 
             {
-                const auto& propertyName = vm.propertyNames->stack;
+                const auto& propertyName = JSC::Identifiers::stackAtom();
                 VM::DeletePropertyModeScope deleteScope(vm, VM::DeletePropertyMode::IgnoreConfigurable);
                 DeletePropertySlot slot;
                 JSObject::deleteProperty(instance, globalObject, propertyName, slot);
             }
             RETURN_IF_EXCEPTION(scope, {});
 
-            instance->putDirectCustomAccessor(vm, vm.propertyNames->stack, globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
+            instance->putDirectCustomAccessor(vm, JSC::Identifiers::stackAtom(), globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
         }
     } else {
         bool defersHeader = false;
@@ -1242,18 +1228,18 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         SetForScope stackHeaderScope(globalObject->readsStackHeaderWithoutScript, globalObject->readsStackHeaderWithoutScript || errorObject->globalObject() != lexicalGlobalObject);
         JSValue result;
         if (defersHeader)
-            result = jsString(vm, Bun::formatStackTrace(vm, globalObject, globalObject, "Error"_s, String(), line, column, sourceURL, stackTrace, errorObject, BunPositionSpace::Original));
+            result = jsString(vm, Bun::formatStackTrace(vm, globalObject, globalObject, "Error"_s, String(), line, column, sourceURL, stackTrace, errorObject, BunPositionSpace::Original).impl());
         else if (lexicalGlobalObject != globalObject && errorObject->globalObject() != lexicalGlobalObject) [[unlikely]] {
             String text = computeErrorInfoWithoutPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorObject);
             RETURN_IF_EXCEPTION(scope, {});
-            result = jsString(vm, text);
+            result = jsString(vm, text.impl());
         } else
             result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
         RETURN_IF_EXCEPTION(scope, {});
         // Deleting a property that is not enumerable makes a new Structure every time.
-        bool addsOnlyAccessor = defersHeader && !errorObject->structure()->mayHaveImmutableProperties() && !errorObject->getDirect(vm, vm.propertyNames->stack);
+        bool addsOnlyAccessor = defersHeader && !errorObject->structure()->mayHaveImmutableProperties() && !errorObject->getDirect(vm, JSC::Identifiers::stackAtom());
         if (!addsOnlyAccessor) {
-            putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+            putDirectOrThrow(lexicalGlobalObject, errorObject, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
             RETURN_IF_EXCEPTION(scope, {});
         }
         if (defersHeader) [[unlikely]] {
@@ -1261,12 +1247,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             JSString* frames = jsSubstring(globalObject, asString(result), defaultHeaderLength, asString(result)->length() - defaultHeaderLength);
             RETURN_IF_EXCEPTION(scope, {});
             DeletePropertySlot slot;
-            bool isDeleted = JSObject::deleteProperty(errorObject, globalObject, vm.propertyNames->stack, slot);
+            bool isDeleted = JSObject::deleteProperty(errorObject, globalObject, JSC::Identifiers::stackAtom(), slot);
             RETURN_IF_EXCEPTION(scope, {});
             if (!isDeleted)
                 return JSC::JSValue::encode(JSC::jsUndefined());
             errorObject->putDirect(vm, WebCore::builtinNames(vm).capturedFramesPrivateName(), frames);
-            errorObject->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, capturedObjectStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+            errorObject->putDirectCustomAccessor(vm, JSC::Identifiers::stackAtom(), CustomGetterSetter::create(vm, capturedObjectStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
         }
     }
 

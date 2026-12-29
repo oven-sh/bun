@@ -3644,6 +3644,24 @@ describe.concurrent("process.exit()", () => {
   });
 });
 
+it("process.memoryUsage().external counts the growth of an old WebAssembly.Memory once", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `globalThis.memory = new WebAssembly.Memory({ initial: 1 });
+      Bun.gc(true);
+      const initial = process.memoryUsage().external;
+      memory.grow(16);
+      console.log(Math.round((process.memoryUsage().external - initial) / 2 ** 20));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["1\n", 0]);
+});
+
 it("process.memoryUsage.arrayBuffers", async () => {
   // In a process of its own, where no buffer of another test is collected between the readings.
   await using proc = Bun.spawn({

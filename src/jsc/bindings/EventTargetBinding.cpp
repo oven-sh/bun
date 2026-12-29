@@ -24,7 +24,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsAbortSignalGetter_dependentSignals, (JSGlobalObject *
     if (!signal)
         return JSValue::encode(jsUndefined());
     auto* view = constructEmptyObject(globalObject, globalObject->objectPrototype(), 1);
-    view->putDirect(vm, vm.propertyNames->size, jsNumber(signal->countDependents()));
+    view->putDirect(vm, JSC::Identifiers::sizeAtom(), jsNumber(signal->countDependents()));
     return JSValue::encode(view);
 }
 

@@ -389,7 +389,11 @@ static void collectRemainingElements(JSC::JSGlobalObject* globalObject, JSC::Thr
             continue;
         JSValue element = array->getIndex(globalObject, *index);
         RETURN_IF_EXCEPTION(scope, );
-        elements.appendWithCrashOnOverflow(element);
+        elements.append(element);
+        if (elements.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return;
+        }
     }
 }
 
@@ -521,9 +525,13 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             while (actualIter->nextKeyValue(globalObject, actualKey, entryValue)) {
                 if (!actualKey.isObject())
                     continue;
-                entries.appendWithCrashOnOverflow(actualKey);
-                entries.appendWithCrashOnOverflow(entryValue);
+                entries.append(actualKey);
+                entries.append(entryValue);
                 candidates.append();
+            }
+            if (entries.hasOverflowed()) [[unlikely]] {
+                JSC::throwOutOfMemoryError(globalObject, scope);
+                return false;
             }
         }
         if (has) {
@@ -577,7 +585,11 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             continue;
         }
         if (item.isObject()) {
-            expectedObjects.appendWithCrashOnOverflow(item);
+            expectedObjects.append(item);
+            if (expectedObjects.hasOverflowed()) [[unlikely]] {
+                JSC::throwOutOfMemoryError(globalObject, scope);
+                return false;
+            }
             continue;
         }
         bool has = actualSet->has(globalObject, item);
@@ -598,8 +610,12 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             commonLeadingObjectCount--;
             continue;
         }
-        actualObjects.appendWithCrashOnOverflow(item);
+        actualObjects.append(item);
         candidates.append();
+    }
+    if (actualObjects.hasOverflowed()) [[unlikely]] {
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return false;
     }
     for (size_t i = 0; i < expectedObjects.size(); i++) {
         bool matched = candidates.consumeFirstMatch(scope, [&](size_t candidate) {
@@ -622,8 +638,8 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
     JSC::JSObject* expectedObject = expected.getObject();
 
     const JSC::Identifier keys[3] = {
-        vm.propertyNames->message,
-        vm.propertyNames->name,
+        JSC::Identifiers::messageAtom(),
+        JSC::Identifiers::nameAtom(),
         JSC::Identifier::fromString(vm, "errors"_s),
     };
     // objectSubset() compares those.
@@ -642,7 +658,7 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
         RETURN_IF_EXCEPTION(scope, false);
         if (expectedValue.isUndefined())
             continue;
-        if (key == vm.propertyNames->message && expectedValue.isString()) {
+        if (key == JSC::Identifiers::messageAtom() && expectedValue.isString()) {
             auto* str = JSC::asString(expectedValue);
             if (!str->length())
                 continue;
@@ -985,14 +1001,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsError,
         // https://github.com/nodejs/node/blob/cf8c6994e0f764af02da4fa70bc5962142181bf3/doc/api/util.md#L2923
         // util.isError is deprecated and removed in node 23
         PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool has = object->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot);
+        bool has = object->getPropertySlot(globalObject, JSC::Identifiers::toStringTagSymbol(), slot);
         scope.assertNoException();
         slot.disallowVMEntry.reset();
         if (has) {
             if (slot.isValue()) {
-                JSValue value = slot.getValue(globalObject, vm.propertyNames->toStringTagSymbol);
+                JSValue value = slot.getValue(globalObject, JSC::Identifiers::toStringTagSymbol());
                 if (value.isString()) {
-                    String tag = asString(value)->value(globalObject);
+                    String tag { asString(value)->value(globalObject)->get() };
                     RETURN_IF_EXCEPTION(scope, {});
                     if (tag == "Error"_s)
                         return JSValue::encode(jsBoolean(true));

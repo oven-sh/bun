@@ -10,6 +10,7 @@
 #include "ZigGlobalObject.h"
 #include <string_view>
 #include <wtf/FileSystem.h>
+#include <wtf/Scope.h>
 
 extern "C" void* highway_memmem(const uint8_t* haystack, size_t haystack_len, const uint8_t* needle, size_t needle_len);
 
@@ -159,7 +160,7 @@ String scanExports(VM& vm, std::span<const uint8_t> bytes, IdentifierSet& seen, 
             continue;
         if (!name.isEmpty()) {
             auto identifier = Identifier::fromString(vm, name);
-            if (identifier != vm.propertyNames->__esModule && !seen.contains(identifier.impl()) && tokens.isCode(start)) {
+            if (identifier != JSC::Identifiers::__esModuleAtom() && !seen.contains(identifier.impl()) && tokens.isCode(start)) {
                 seen.add(identifier.impl());
                 names.append(identifier);
             }
@@ -194,6 +195,7 @@ void addStaticExportNames(Zig::GlobalObject* globalObject, String path, const So
 
     IdentifierSet seen;
     MarkedArgumentBuffer kept;
+    auto uncheckedOnThrow = makeScopeExit([&] { kept.overflowCheckNotNeeded(); });
     size_t index = 0;
     names.removeAllMatching([&](const Identifier& name) {
         JSValue value = values.at(index++);
@@ -213,12 +215,12 @@ void addStaticExportNames(Zig::GlobalObject* globalObject, String path, const So
             scanExports(vm, text->bytes(), seen, names);
     }
     for (HashSet<String> visited; readsFile && canScanExportsOnDisk(path) && visited.add(path).isNewEntry;) {
-        auto bytes = FileSystem::readEntireFile(path);
+        auto bytes = FileSystem::readEntireFile(path.impl());
         String specifier = bytes ? scanExports(vm, bytes->span(), seen, names) : String();
         // Resolving a package could install it.
         if (!specifier.startsWith("./"_s) && !specifier.startsWith("../"_s))
             break;
-        JSValue resolved = JSValue::decode(Bun__resolveSync(globalObject, JSValue::encode(jsString(vm, specifier)), JSValue::encode(jsString(vm, path)), false, false));
+        JSValue resolved = JSValue::decode(Bun__resolveSync(globalObject, JSValue::encode(jsString(vm, specifier.impl())), JSValue::encode(jsString(vm, path.impl())), false, false));
         if (scope.exception()) {
             if (!scope.tryClearException())
                 return;

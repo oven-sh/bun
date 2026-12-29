@@ -216,7 +216,8 @@ namespace Bun {
 // process.config, ...) don't each inline Identifier creation + putDirect.
 NEVER_INLINE void putDirectNamed(JSC::VM& vm, JSC::JSObject* object, ASCIILiteral name, JSC::JSValue value)
 {
-    object->putDirect(vm, JSC::Identifier::fromString(vm, name), value, 0);
+    // A builder that runs again puts the same names. The atom of a literal that is too long for the cache points at the literal's characters.
+    object->putDirect(vm, name.length() <= maxLengthOfCachedName ? toIdentifier(vm, name.span8(), NameIs::Common) : JSC::Identifier::fromString(vm, name), value, 0);
 }
 
 using namespace JSC;
@@ -256,9 +257,9 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
 static JSValue constructArch(VM& vm, JSObject* processObject)
 {
 #if CPU(X86_64)
-    return JSC::jsString(vm, makeAtomString("x64"_s));
+    return JSC::jsString(vm, makeAtomString("x64"_s).releaseImpl());
 #elif CPU(ARM64)
-    return JSC::jsString(vm, makeAtomString("arm64"_s));
+    return JSC::jsString(vm, makeAtomString("arm64"_s).releaseImpl());
 #else
 #error "Unknown architecture"
 #endif
@@ -267,15 +268,15 @@ static JSValue constructArch(VM& vm, JSObject* processObject)
 static JSValue constructPlatform(VM& vm, JSObject* processObject)
 {
 #if defined(__APPLE__)
-    return JSC::jsString(vm, makeAtomString("darwin"_s));
+    return JSC::jsString(vm, makeAtomString("darwin"_s).releaseImpl());
 #elif defined(__ANDROID__)
-    return JSC::jsString(vm, makeAtomString("android"_s));
+    return JSC::jsString(vm, makeAtomString("android"_s).releaseImpl());
 #elif defined(__linux__)
-    return JSC::jsString(vm, makeAtomString("linux"_s));
+    return JSC::jsString(vm, makeAtomString("linux"_s).releaseImpl());
 #elif defined(__FreeBSD__)
-    return JSC::jsString(vm, makeAtomString("freebsd"_s));
+    return JSC::jsString(vm, makeAtomString("freebsd"_s).releaseImpl());
 #elif OS(WINDOWS)
-    return JSC::jsString(vm, makeAtomString("win32"_s));
+    return JSC::jsString(vm, makeAtomString("win32"_s).releaseImpl());
 #else
 #error "Unknown platform"
 #endif
@@ -323,8 +324,8 @@ __attribute__((minsize)) static JSValue constructVersions(VM& vm, JSObject* proc
     JSC::JSObject* object = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 24);
     RETURN_IF_EXCEPTION(scope, {});
 
-    object->putDirect(vm, JSC::Identifier::fromString(vm, "node"_s), JSC::jsOwnedString(vm, makeAtomString(ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_VERSION))), 0);
-    object->putDirect(vm, JSC::Identifier::fromString(vm, "bun"_s), JSC::jsOwnedString(vm, String(ASCIILiteral::fromLiteralUnsafe(Bun__version)).substring(1)), 0);
+    object->putDirect(vm, JSC::Identifier::fromString(vm, "node"_s), JSC::jsOwnedString(vm, makeAtomString(ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_VERSION)).impl()), 0);
+    object->putDirect(vm, JSC::Identifier::fromString(vm, "bun"_s), JSC::jsOwnedString(vm, String(ASCIILiteral::fromLiteralUnsafe(Bun__version)).substring(1).impl()), 0);
 
     struct VersionEntry {
         const char* name;
@@ -356,7 +357,7 @@ __attribute__((minsize)) static JSValue constructVersions(VM& vm, JSObject* proc
         { "uv", reportedLibuvVersion },
     };
     auto putVersion = [&](const char* name, String&& version) {
-        object->putDirect(vm, JSC::Identifier::fromString(vm, ASCIILiteral::fromLiteralUnsafe(name)), JSC::jsOwnedString(vm, version), 0);
+        object->putDirect(vm, JSC::Identifier::fromString(vm, ASCIILiteral::fromLiteralUnsafe(name)), JSC::jsOwnedString(vm, version.impl()), 0);
     };
     for (auto& entry : versions)
         putVersion(entry.name, String(ASCIILiteral::fromLiteralUnsafe(entry.version)));
@@ -384,9 +385,9 @@ static JSValue constructProcessReleaseObject(VM& vm, JSObject* processObject)
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* release = JSC::constructEmptyObject(globalObject);
 
-    release->putDirect(vm, vm.propertyNames->name, jsOwnedString(vm, String("node"_s)), 0); // maybe this should be 'bun' eventually
-    putDirectNamed(vm, release, "sourceUrl"_s, jsOwnedString(vm, String::fromLatin1(Bun__githubURL)));
-    putDirectNamed(vm, release, "headersUrl"_s, jsOwnedString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/node-v" REPORTED_NODEJS_VERSION "-headers.tar.gz"_s)));
+    release->putDirect(vm, JSC::Identifiers::nameAtom(), jsOwnedString(vm, String("node"_s).impl()), 0); // maybe this should be 'bun' eventually
+    putDirectNamed(vm, release, "sourceUrl"_s, jsOwnedString(vm, String::fromLatin1(Bun__githubURL).impl()));
+    putDirectNamed(vm, release, "headersUrl"_s, jsOwnedString(vm, String("https://nodejs.org/download/release/v" REPORTED_NODEJS_VERSION "/node-v" REPORTED_NODEJS_VERSION "-headers.tar.gz"_s).impl()));
 
     RETURN_IF_EXCEPTION(scope, {});
     if (!Bun::runsCompiledModules())
@@ -635,7 +636,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     }
 
     if (filename.startsWith("file://"_s)) {
-        WTF::URL fileURL = WTF::URL(filename);
+        WTF::URL fileURL = WTF::URL(filename.impl());
         if (!fileURL.isValid() || !fileURL.protocolIsFile()) {
             JSC::throwTypeError(globalObject, scope, "invalid file: URL passed to dlopen"_s);
             return {};
@@ -943,7 +944,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionUmask, (JSGlobalObject * globalObject, 
 
     mode_t newUmask;
     if (value.isString()) {
-        auto str = value.getString(globalObject);
+        String str = value.getString(globalObject);
         RETURN_IF_EXCEPTION(throwScope, {});
         auto policy = WTF::TrailingJunkPolicy::Disallow;
         auto opt = str.is8Bit() ? WTF::parseInteger<mode_t, Latin1Character>(str.span8(), 8, policy) : WTF::parseInteger<mode_t, char16_t>(str.span16(), 8, policy);
@@ -1112,7 +1113,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
             bool isArray = JSC::isArray(globalObject, arg0);
             RETURN_IF_EXCEPTION(throwScope, {});
             if (!isArray) return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
-            JSValue length = arg0.get(globalObject, vm.propertyNames->length);
+            JSValue length = arg0.get(globalObject, JSC::Identifiers::lengthAtom());
             RETURN_IF_EXCEPTION(throwScope, {});
             if (!length.isNumber() || length.asNumber() != 2) return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject_, "time"_s, "2"_s, length);
         }
@@ -1477,7 +1478,7 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
     bool fired = false;
     for (const Identifier& eventName : eventNames) {
         MarkedArgumentBuffer args;
-        args.append(jsString(vm, eventName.string()));
+        args.append(jsString(vm, eventName.string().impl()));
         args.append(jsNumber(signalNumber));
         fired |= process->wrapped().emitForBindings(eventName, args);
     }
@@ -1647,9 +1648,9 @@ extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlob
     MarkedArgumentBuffer args;
     args.append(exception);
     if (origin == UncaughtExceptionOrigin::Exception || origin == UncaughtExceptionOrigin::EntryPointException) {
-        args.append(jsString(vm, String("uncaughtException"_s)));
+        args.append(jsString(vm, String("uncaughtException"_s).releaseImpl()));
     } else {
-        args.append(jsString(vm, String("unhandledRejection"_s)));
+        args.append(jsString(vm, String("unhandledRejection"_s).releaseImpl()));
     }
 
     auto uncaughtExceptionMonitor = Identifier::fromString(JSC::getVM(globalObject), "uncaughtExceptionMonitor"_s);
@@ -1698,7 +1699,7 @@ extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlob
         callbacks.append(capture);
     } else if (auto* auxiliary = process->auxiliaryCaptureCallbacks()) {
         for (unsigned i = auxiliary->length(); i--;)
-            callbacks.append(auxiliary->getIndexQuickly(i));
+            callbacks.appendWithCrashOnOverflow(auxiliary->getIndexQuickly(i));
     }
     for (size_t i = 0; i < callbacks.size(); i++) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -1730,7 +1731,7 @@ extern "C" bool Bun__promises__isErrorLike(JSC::JSGlobalObject* globalObject, JS
     if (!object)
         return false;
 
-    RELEASE_AND_RETURN(scope, JSC::objectPrototypeHasOwnProperty(globalObject, object, vm.propertyNames->stack));
+    RELEASE_AND_RETURN(scope, JSC::objectPrototypeHasOwnProperty(globalObject, object, JSC::Identifiers::stackAtom()));
 }
 
 extern "C" JSC::EncodedJSValue Bun__noSideEffectsToString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue reason)
@@ -1740,7 +1741,7 @@ extern "C" JSC::EncodedJSValue Bun__noSideEffectsToString(JSC::VM& vm, JSC::JSGl
     if (decodedReason.isSymbol()) {
         auto result = asSymbol(decodedReason)->tryGetDescriptiveString();
         if (result.has_value()) {
-            RELEASE_AND_RETURN(scope, JSC::JSValue::encode(jsNontrivialString(globalObject->vm(), result.value())));
+            RELEASE_AND_RETURN(scope, JSC::JSValue::encode(jsNontrivialString(globalObject->vm(), result.value().impl())));
         }
         RELEASE_AND_RETURN(scope, JSC::JSValue::encode(vm.smallStrings.symbolString()));
     }
@@ -1777,8 +1778,9 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
                                                              "rejection, use the CLI flag `--unhandled-rejections=strict` (see "
                                                              "https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). "
                                                              "(rejection id: "_s,
-                                                      defaultGlobalObject(globalObject)->currentRejectionId(), ')'));
-    warning->putDirect(vm, vm.propertyNames->name, jsString(vm, "UnhandledPromiseRejectionWarning"_str), JSC::PropertyAttribute::DontEnum | 0);
+                                                      defaultGlobalObject(globalObject)->currentRejectionId(), ')')
+                                                      .impl());
+    warning->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, "UnhandledPromiseRejectionWarning"_str.impl()), JSC::PropertyAttribute::DontEnum | 0);
 
     JSValue reasonStack {};
     auto is_errorlike = Bun__promises__isErrorLike(globalObject, JSValue::decode(reason));
@@ -1786,12 +1788,12 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return;
     if (is_errorlike) {
-        reasonStack = JSValue::decode(reason).get(globalObject, vm.propertyNames->stack);
+        reasonStack = JSValue::decode(reason).get(globalObject, JSC::Identifiers::stackAtom());
         CLEAR_IF_EXCEPTION(scope);
         if (vm.hasPendingTerminationException()) [[unlikely]]
             return;
         if (reasonStack)
-            warning->putDirect(vm, vm.propertyNames->stack, reasonStack);
+            warning->putDirect(vm, JSC::Identifiers::stackAtom(), reasonStack);
     }
     if (!reasonStack) {
         reasonStack = JSValue::decode(Bun__noSideEffectsToString(vm, globalObject, reason));
@@ -1801,7 +1803,7 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     }
     if (!reasonStack) reasonStack = jsUndefined();
 
-    Process::emitWarning(globalObject, reasonStack, jsString(globalObject->vm(), "UnhandledPromiseRejectionWarning"_str), jsUndefined(), jsUndefined());
+    Process::emitWarning(globalObject, reasonStack, jsString(globalObject->vm(), "UnhandledPromiseRejectionWarning"_str.releaseImpl()), jsUndefined(), jsUndefined());
     CLEAR_IF_EXCEPTION(scope);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return;
@@ -1849,7 +1851,7 @@ extern "C" __attribute__((minsize)) int Bun__handleUnhandledRejection(JSC::JSGlo
     JSValue emit = process->get(globalObject, Identifier::fromString(vm, "emit"_s));
     if (!scope.exception()) [[likely]] {
         MarkedArgumentBuffer args;
-        args.append(jsString(vm, String("unhandledRejection"_s)));
+        args.append(jsString(vm, String("unhandledRejection"_s).releaseImpl()));
         args.append(reason);
         args.append(promise);
         handled = call(globalObject, emit, process, args, "process.emit is not a function"_s);
@@ -1883,7 +1885,7 @@ extern "C" bool Bun__emitHandledPromiseEvent(JSC::JSGlobalObject* lexicalGlobalO
         return true;
     }
     if (Bun__VM__allowRejectionHandledWarning(globalObject->bunVM())) {
-        Process::emitWarning(globalObject, jsString(vm, String("Promise rejection was handled asynchronously"_s)), jsString(vm, String("PromiseRejectionHandledWarning"_s)), jsUndefined(), jsUndefined());
+        Process::emitWarning(globalObject, jsString(vm, String("Promise rejection was handled asynchronously"_s).releaseImpl()), jsString(vm, String("PromiseRejectionHandledWarning"_s).releaseImpl()), jsUndefined(), jsUndefined());
         CLEAR_IF_EXCEPTION(scope);
         if (vm.hasPendingTerminationException()) [[unlikely]]
             return true;
@@ -2067,7 +2069,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
         if (eventName == "message" || eventName == "disconnect") {
             auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
             auto& vm = JSC::getVM(global);
-            auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
+            auto messageListenerCount = eventEmitter.listenerCount(JSC::Identifiers::messageAtom());
             auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
             if (disconnectListenerCount >= 1 && Bun__shouldIgnoreOneDisconnectEventListener(global)) {
                 disconnectListenerCount--;
@@ -2121,7 +2123,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                         auto* global = eventEmitter.scriptExecutionContext()->globalObject();
                         if (JSC::callRemovable<Bun::Feature::Inspector, JSC::RemovedFeatureStub::ReturnDefault, isNodeInspectorListening>(global)) {
                             auto scope = DECLARE_TOP_EXCEPTION_SCOPE(global->vm());
-                            Process::emitWarning(global, jsString(global->vm(), String("process.on(SIGPROF) is reserved while debugging"_s)), jsUndefined(), jsUndefined(), jsUndefined());
+                            Process::emitWarning(global, jsString(global->vm(), String("process.on(SIGPROF) is reserved while debugging"_s).releaseImpl()), jsUndefined(), jsUndefined(), jsUndefined());
                             scope.clearExceptionExceptTermination();
                             return;
                         }
@@ -2262,7 +2264,7 @@ static void readMembersThatMakingStandardErrorReads(Zig::GlobalObject* globalObj
     RETURN_IF_EXCEPTION(scope, void());
     if (!promise.isObject())
         return;
-    JSValue promisePrototype = promise.get(globalObject, vm.propertyNames->prototype);
+    JSValue promisePrototype = promise.get(globalObject, JSC::Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, void());
     scope.release();
     readMembers(globalObject, promisePrototype, membersOfPromisePrototype);
@@ -2291,7 +2293,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionWriteWarning, __attribu
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
     if (JSValue file = callFrame->argument(1); file.isString() && asString(file)->length()) {
-        auto path = makeUTF8CString(asString(file)->value(globalObject).data);
+        auto path = makeUTF8CString(asString(file)->value(globalObject)->get());
         RETURN_IF_EXCEPTION(scope, {});
         auto text = callFrame->argument(0).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -2343,12 +2345,12 @@ JSObject* Process::ensureOnWarning(Zig::GlobalObject* globalObject)
     JSValue redirectPath = jsUndefined();
     auto redirect = Bun::OwnedString::adopt(Bun__Node__getRedirectWarnings());
     if (!redirect.isDead()) {
-        redirectPath = jsString(vm, redirect.transferToWTFString());
+        redirectPath = jsString(vm, redirect.transferToWTFString().releaseImpl());
     } else {
         EncodedSlice name = toEncodedSlice("NODE_REDIRECT_WARNINGS"_s);
         EncodedSlice value = { nullptr, 0 };
         if (Bun__getEnvValue(globalObject, &name, &value) && value.len > 0)
-            redirectPath = jsString(vm, Zig::toStringCopy(value));
+            redirectPath = jsString(vm, Zig::toStringCopy(value).impl());
     }
     args.append(redirectPath);
     // --disable-warning entries as a JS array (write-once at CLI parse), so
@@ -2563,10 +2565,10 @@ static JSObject* createErrnoException(JSGlobalObject* globalObject, const String
 {
     auto& vm = JSC::getVM(globalObject);
     auto& names = WebCore::builtinNames(vm);
-    auto* error = JSC::createError(globalObject, message);
+    auto* error = JSC::createError(globalObject, message.impl());
     error->putDirect(vm, names.errnoPublicName(), jsNumber(err), 0);
-    error->putDirect(vm, names.codePublicName(), jsString(vm, code), 0);
-    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(syscall)), 0);
+    error->putDirect(vm, names.codePublicName(), jsString(vm, code.impl()), 0);
+    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(syscall).releaseImpl()), 0);
     return error;
 }
 
@@ -2614,7 +2616,7 @@ static JSArray* toArrayOfStrings(JSGlobalObject* globalObject, const Vector<UTF8
     JSArray* array = constructEmptyArray(globalObject, nullptr, storage.size());
     RETURN_IF_EXCEPTION(scope, nullptr);
     for (size_t i = 0; i < storage.size(); i++) {
-        array->putDirectIndex(globalObject, i, jsString(vm, WTF::String::fromUTF8(storage[i].span())));
+        array->putDirectIndex(globalObject, i, jsString(vm, WTF::String::fromUTF8(storage[i].span()).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     return array;
@@ -2683,8 +2685,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     static std::once_flag experimentalWarningFlag;
     std::call_once(experimentalWarningFlag, [&] {
         Process::emitWarning(globalObject,
-            jsString(vm, String("process.execve is an experimental feature and might change at any time"_s)),
-            jsString(vm, String("ExperimentalWarning"_s)), jsUndefined(), jsUndefined());
+            jsString(vm, String("process.execve is an experimental feature and might change at any time"_s).releaseImpl()),
+            jsString(vm, String("ExperimentalWarning"_s).releaseImpl()), jsUndefined(), jsUndefined());
     });
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -2923,7 +2925,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     // Match Node's ErrnoException: a plain Error with errno/code/syscall/path.
     auto errName = String::fromLatin1(Bun__errnoName(savedErrno));
     auto* error = createErrnoException(globalObject, makeString(errName, ", "_s, String::fromLatin1(strerror(savedErrno)), " '"_s, execPath, "'"_s), errName, "execve"_s, savedErrno);
-    error->putDirect(vm, WebCore::builtinNames(vm).pathPublicName(), jsString(vm, execPath), 0);
+    error->putDirect(vm, WebCore::builtinNames(vm).pathPublicName(), jsString(vm, execPath.impl()), 0);
     scope.throwException(globalObject, error);
     return {};
 #endif
@@ -2965,7 +2967,7 @@ __attribute__((minsize)) JSValue Process::emitWarningErrorInstance(JSC::JSGlobal
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
 
-    auto warningName = errorInstance.get(lexicalGlobalObject, vm.propertyNames->name);
+    auto warningName = errorInstance.get(lexicalGlobalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
     bool isDeprecationWarning = isJSValueEqualToASCIILiteral(globalObject, warningName, "DeprecationWarning"_s);
     RETURN_IF_EXCEPTION(scope, {});
@@ -3019,24 +3021,24 @@ __attribute__((minsize)) JSValue Process::emitWarning(JSC::JSGlobalObject* lexic
         code = type.get(globalObject, builtinNames(vm).codePublicName());
         RETURN_IF_EXCEPTION(scope, {});
 
-        detail = type.get(globalObject, vm.propertyNames->detail);
+        detail = type.get(globalObject, JSC::Identifiers::detailAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!detail.isString()) detail = jsUndefined();
 
-        type = type.get(globalObject, vm.propertyNames->type);
+        type = type.get(globalObject, JSC::Identifiers::typeAtom());
         RETURN_IF_EXCEPTION(scope, {});
-        if (!type.toBoolean(globalObject)) type = jsString(vm, String("Warning"_s));
+        if (!type.toBoolean(globalObject)) type = jsString(vm, String("Warning"_s).releaseImpl());
     } else if (type.isCallable()) {
         ctor = type;
         code = jsUndefined();
-        type = jsString(vm, String("Warning"_s));
+        type = jsString(vm, String("Warning"_s).releaseImpl());
     }
 
     if (!type.isUndefined()) {
         Bun::V::validateString(scope, globalObject, type, "type"_s);
         RETURN_IF_EXCEPTION(scope, {});
     } else {
-        type = jsString(vm, String("Warning"_s));
+        type = jsString(vm, String("Warning"_s).releaseImpl());
     }
 
     if (code.isCallable()) {
@@ -3050,15 +3052,15 @@ __attribute__((minsize)) JSValue Process::emitWarning(JSC::JSGlobalObject* lexic
     JSObject* errorInstance;
 
     if (warning.isString()) {
-        auto s = warning.getString(globalObject);
+        String s = warning.getString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        errorInstance = createError(globalObject, !s.isEmpty() ? s : "Warning"_s);
-        errorInstance->putDirect(vm, vm.propertyNames->name, type, 0);
+        errorInstance = createError(globalObject, (!s.isEmpty() ? s : "Warning"_s).impl());
+        errorInstance->putDirect(vm, JSC::Identifiers::nameAtom(), type, 0);
         // With no script on the stack the engine gives an error no `stack`.
         if (!vm.topCallFrame) {
             auto name = asString(type)->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            errorInstance->putDirect(vm, vm.propertyNames->stack, jsString(vm, makeString(name.data, ": "_s, s)), JSC::PropertyAttribute::DontEnum | 0);
+            errorInstance->putDirect(vm, JSC::Identifiers::stackAtom(), jsString(vm, makeString(name.data, ": "_s, s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
         }
     } else if (warning.isCell() && warning.asCell()->type() == ErrorInstanceType) {
         errorInstance = warning.getObject();
@@ -3067,7 +3069,7 @@ __attribute__((minsize)) JSValue Process::emitWarning(JSC::JSGlobalObject* lexic
     }
 
     if (!code.isUndefined()) errorInstance->putDirect(vm, builtinNames(vm).codePublicName(), code, 0);
-    if (!detail.isUndefined()) errorInstance->putDirect(vm, vm.propertyNames->detail, detail, 0);
+    if (!detail.isUndefined()) errorInstance->putDirect(vm, JSC::Identifiers::detailAtom(), detail, 0);
 
     RELEASE_AND_RETURN(scope, emitWarningErrorInstance(lexicalGlobalObject, errorInstance));
 }
@@ -3101,7 +3103,7 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
 
     if (!code.isUndefinedOrNull()) {
         if (code.isString()) {
-            auto codeString = code.getString(lexicalGlobalObject);
+            String codeString = code.getString(lexicalGlobalObject);
             RETURN_IF_EXCEPTION(throwScope, false);
             if (!codeString.isEmpty()) {
                 auto num = code.toNumber(lexicalGlobalObject);
@@ -3178,15 +3180,15 @@ __attribute__((minsize)) void putReportHeaderStart(VM& vm, Zig::GlobalObject* gl
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     putDirectNamed(vm, header, "reportVersion"_s, jsNumber(5));
-    putDirectNamed(vm, header, "event"_s, jsString(vm, request.event));
-    putDirectNamed(vm, header, "trigger"_s, jsString(vm, request.trigger));
-    putDirectNamed(vm, header, "filename"_s, request.fileName.isEmpty() ? jsNull() : jsString(vm, request.fileName));
+    putDirectNamed(vm, header, "event"_s, jsString(vm, request.event.impl()));
+    putDirectNamed(vm, header, "trigger"_s, jsString(vm, request.trigger.impl()));
+    putDirectNamed(vm, header, "filename"_s, request.fileName.isEmpty() ? jsNull() : jsString(vm, request.fileName.impl()));
 
     double time = WTF::jsCurrentTime();
     char timeBuf[64] = { 0 };
     Bun::toISOString(vm, time, timeBuf);
     // Whole seconds: yyyy-mm-ddThh:mm:ssZ
-    putDirectNamed(vm, header, "dumpEventTime"_s, jsString(vm, makeString(StringView::fromLatin1(timeBuf).left(19), 'Z')));
+    putDirectNamed(vm, header, "dumpEventTime"_s, jsString(vm, makeString(StringView::fromLatin1(timeBuf).left(19), 'Z').releaseImpl()));
     putDirectNamed(vm, header, "dumpEventTimeStamp"_s, JSC::numberToString(vm, time, 10));
     putDirectNamed(vm, header, "processId"_s, jsNumber(getCurrentProcessID()));
     putDirectNamed(vm, header, "threadId"_s, jsNumber(request.threadId));
@@ -3194,7 +3196,7 @@ __attribute__((minsize)) void putReportHeaderStart(VM& vm, Zig::GlobalObject* gl
     JSValue commandLine = JSValue::decode(Bun__Process__createCommandLine(globalObject));
     RETURN_IF_EXCEPTION(scope, );
     putDirectNamed(vm, header, "commandLine"_s, commandLine);
-    putDirectNamed(vm, header, "nodejsVersion"_s, jsString(vm, String("v" REPORTED_NODEJS_VERSION ""_s)));
+    putDirectNamed(vm, header, "nodejsVersion"_s, jsString(vm, String("v" REPORTED_NODEJS_VERSION ""_s).releaseImpl()));
     putDirectNamed(vm, header, "wordSize"_s, jsNumber(64));
     putDirectNamed(vm, header, "arch"_s, constructArch(vm, header));
     putDirectNamed(vm, header, "platform"_s, constructPlatform(vm, header));
@@ -3213,7 +3215,7 @@ __attribute__((minsize)) static String reportErrorToString(VM& vm, JSGlobalObjec
         return asSymbol(error)->tryGetDescriptiveString().value_or(String());
     if (!error.isObject())
         RELEASE_AND_RETURN(scope, error.toWTFString(globalObject));
-    JSValue stack = error.getObject()->get(globalObject, vm.propertyNames->stack);
+    JSValue stack = error.getObject()->get(globalObject, JSC::Identifiers::stackAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (!stack.isString())
         return {};
@@ -3238,7 +3240,7 @@ __attribute__((minsize)) JSValue constructReportJavaScriptStack(VM& vm, Zig::Glo
         String sourceURL;
         text = Bun::formatStackTrace(vm, globalObject, globalObject, "Error [ERR_SYNTHETIC]"_s, "JavaScript Callstack"_s, line, column, sourceURL, stackFrames, nullptr, BunPositionSpace::Original);
         RETURN_IF_EXCEPTION(scope, {});
-        putDirectNamed(vm, errorProperties, "code"_s, jsString(vm, String("ERR_SYNTHETIC"_s)));
+        putDirectNamed(vm, errorProperties, "code"_s, jsString(vm, String("ERR_SYNTHETIC"_s).releaseImpl()));
     } else {
         text = reportErrorToString(vm, globalObject, error);
         if (scope.exception() && !scope.tryClearException()) [[unlikely]]
@@ -3251,15 +3253,15 @@ __attribute__((minsize)) JSValue constructReportJavaScriptStack(VM& vm, Zig::Glo
     }
 
     size_t firstLine = text.find('\n');
-    javascriptStack->putDirect(vm, vm.propertyNames->message, jsString(vm, text.left(firstLine)), 0);
+    javascriptStack->putDirect(vm, JSC::Identifiers::messageAtom(), jsString(vm, text.left(firstLine).impl()), 0);
     if (firstLine != WTF::notFound) {
         JSArray* stackArray = constructEmptyArray(globalObject, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
         for (auto line : StringView(text).substring(firstLine + 1).split('\n')) {
-            stackArray->push(globalObject, jsString(vm, line.trim(isASCIIWhitespace<char16_t>).toString()));
+            stackArray->push(globalObject, jsString(vm, line.trim(isASCIIWhitespace<char16_t>).toString().impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
-        javascriptStack->putDirect(vm, vm.propertyNames->stack, stackArray, 0);
+        javascriptStack->putDirect(vm, JSC::Identifiers::stackAtom(), stackArray, 0);
     }
 
     if (JSObject* object = error ? error.getObject() : nullptr) {
@@ -3268,7 +3270,7 @@ __attribute__((minsize)) JSValue constructReportJavaScriptStack(VM& vm, Zig::Glo
         if (scope.exception() && !scope.tryClearException()) [[unlikely]]
             return {};
         for (auto& name : names) {
-            if (name == vm.propertyNames->stack || name == vm.propertyNames->message || parseIndex(name))
+            if (name == JSC::Identifiers::stackAtom() || name == JSC::Identifiers::messageAtom() || parseIndex(name))
                 continue;
             JSValue value = object->get(globalObject, name);
             JSString* string = scope.exception() ? nullptr : value.toStringOrNull(globalObject);
@@ -3408,7 +3410,7 @@ __attribute__((minsize)) static JSValue constructReportNetworkInterfaces(VM& vm,
         auto* addresses = uncheckedDowncast<JSArray>(addressesValue);
         for (unsigned i = 0; i < addresses->length(); i++) {
             JSObject* entry = constructEmptyObject(globalObject, globalObject->objectPrototype(), 7);
-            entry->putDirect(vm, vm.propertyNames->name, jsString(vm, name.string()));
+            entry->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, name.string().impl()));
             copyReportFields(vm, addresses->getIndexQuickly(i).getObject(), entry, { "internal"_s, "mac"_s, "address"_s, "netmask"_s, "family"_s, "scopeid"_s });
             result->push(globalObject, entry);
             RETURN_IF_EXCEPTION(scope, {});
@@ -3485,9 +3487,9 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
             JSC::JSObject* limitObject = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
             RETURN_IF_EXCEPTION(scope, {});
 
-            JSValue soft = limit.rlim_cur == RLIM_INFINITY ? JSC::jsString(vm, String("unlimited"_s)) : JSC::jsNumber(limit.rlim_cur);
+            JSValue soft = limit.rlim_cur == RLIM_INFINITY ? JSC::jsString(vm, String("unlimited"_s).releaseImpl()) : JSC::jsNumber(limit.rlim_cur);
 
-            JSValue hard = limit.rlim_max == RLIM_INFINITY ? JSC::jsString(vm, String("unlimited"_s)) : JSC::jsNumber(limit.rlim_max);
+            JSValue hard = limit.rlim_max == RLIM_INFINITY ? JSC::jsString(vm, String("unlimited"_s).releaseImpl()) : JSC::jsNumber(limit.rlim_max);
 
             putDirectNamed(vm, limitObject, "soft"_s, soft);
             putDirectNamed(vm, limitObject, "hard"_s, hard);
@@ -3552,7 +3554,7 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
                 cwd[1] = '\0';
             }
 
-            putDirectNamed(vm, header, "cwd"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(cwd), strlen(cwd) })));
+            putDirectNamed(vm, header, "cwd"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(cwd), strlen(cwd) }).releaseImpl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -3563,10 +3565,10 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
                 memset(&buf, 0, sizeof(buf));
             }
 
-            putDirectNamed(vm, header, "osName"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.sysname), strlen(buf.sysname) })));
-            putDirectNamed(vm, header, "osRelease"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.release), strlen(buf.release) })));
-            putDirectNamed(vm, header, "osVersion"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.version), strlen(buf.version) })));
-            putDirectNamed(vm, header, "osMachine"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.machine), strlen(buf.machine) })));
+            putDirectNamed(vm, header, "osName"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.sysname), strlen(buf.sysname) }).releaseImpl()));
+            putDirectNamed(vm, header, "osRelease"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.release), strlen(buf.release) }).releaseImpl()));
+            putDirectNamed(vm, header, "osVersion"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.version), strlen(buf.version) }).releaseImpl()));
+            putDirectNamed(vm, header, "osMachine"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(buf.machine), strlen(buf.machine) }).releaseImpl()));
         }
 
         // host
@@ -3577,13 +3579,13 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
                 host[0] = '0';
             }
 
-            putDirectNamed(vm, header, "host"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(host), strlen(host) })));
+            putDirectNamed(vm, header, "host"_s, JSC::jsString(vm, String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const Latin1Character*>(host), strlen(host) }).releaseImpl()));
         }
 
 #if OS(LINUX)
 #ifdef __GNU_LIBRARY__
-        putDirectNamed(vm, header, "glibcVersionCompiler"_s, JSC::jsString(vm, makeString(__GLIBC__, '.', __GLIBC_MINOR__)));
-        putDirectNamed(vm, header, "glibcVersionRuntime"_s, JSC::jsString(vm, String::fromUTF8(gnu_get_libc_version())));
+        putDirectNamed(vm, header, "glibcVersionCompiler"_s, JSC::jsString(vm, makeString(__GLIBC__, '.', __GLIBC_MINOR__).releaseImpl()));
+        putDirectNamed(vm, header, "glibcVersionRuntime"_s, JSC::jsString(vm, String::fromUTF8(gnu_get_libc_version()).releaseImpl()));
 #else
 #endif
 #endif
@@ -3621,7 +3623,7 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
         JSC::JSArray* sharedObjects = JSC::constructEmptyArray(globalObject, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
         for (auto& library : loadedLibraries()) {
-            sharedObjects->push(globalObject, jsString(vm, library));
+            sharedObjects->push(globalObject, jsString(vm, library.impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
         return sharedObjects;
@@ -3733,7 +3735,7 @@ static NEVER_INLINE void writeProcessTimeoutReportImpl(Zig::GlobalObject* global
     BUN_REMOVABLE_DEFINITION(ProcessReport, writeProcessTimeoutReportImpl);
     auto& vm = JSC::getVM(globalObject);
     String event = "Process timed out (--process-timeout)"_s;
-    JSValue error = jsString(vm, stack.isEmpty() ? String("No stack.\nUnavailable."_s) : makeString(event, stack));
+    JSValue error = jsString(vm, (stack.isEmpty() ? String("No stack.\nUnavailable."_s) : makeString(event, stack)).impl());
     writeReport(vm, globalObject, { .event = event, .trigger = "ProcessTimeout"_s, .error = error });
 }
 
@@ -3828,7 +3830,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionWriteReport, __attribut
     }
     String written = writeReport(vm, globalObject, { .event = "JavaScript API"_s, .trigger = "API"_s, .fileName = WTF::move(fileName), .error = error.isUndefined() ? JSValue() : error });
     RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(jsString(vm, written));
+    return JSValue::encode(jsString(vm, written.impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionWriteReportOnSignal, (JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -3885,7 +3887,7 @@ static bool setReportFlag(JSGlobalObject* globalObject, EncodedJSValue, EncodedJ
 template<String ProcessReportSettings::* field>
 static EncodedJSValue reportString(JSGlobalObject* globalObject, EncodedJSValue, PropertyName)
 {
-    return JSValue::encode(jsString(JSC::getVM(globalObject), defaultGlobalObject(globalObject)->processObject()->m_reportSettings.*field));
+    return JSValue::encode(jsString(JSC::getVM(globalObject), (defaultGlobalObject(globalObject)->processObject()->m_reportSettings.*field).impl()));
 }
 
 template<String ProcessReportSettings::* field>
@@ -3999,20 +4001,20 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     }
     putDirectNamed(vm, variables, "v8_enable_i18n_support"_s, JSC::jsNumber(1));
 #if OS(DARWIN)
-    putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-system.gyp"_s)));
+    putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-system.gyp"_s).releaseImpl()));
 #else
-    putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-generic.gyp"_s)));
-    putDirectNamed(vm, variables, "icu_ver_major"_s, JSC::jsString(vm, String(U_ICU_VERSION_SHORT ""_s)));
+    putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-generic.gyp"_s).releaseImpl()));
+    putDirectNamed(vm, variables, "icu_ver_major"_s, JSC::jsString(vm, String(U_ICU_VERSION_SHORT ""_s).releaseImpl()));
 #endif
     putDirectNamed(vm, variables, "enable_lto"_s, JSC::jsBoolean(false));
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
     // hard-fails on undefined variables, so node-gyp builds need them present.
     putDirectNamed(vm, variables, "enable_thin_lto"_s, JSC::jsBoolean(false));
-    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s)));
+    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s).releaseImpl()));
     putDirectNamed(vm, variables, "node_module_version"_s, JSC::jsNumber(REPORTED_NODEJS_ABI_VERSION));
     putDirectNamed(vm, variables, "napi_build_version"_s, JSC::jsNumber(Napi::DEFAULT_NAPI_VERSION));
     putDirectNamed(vm, variables, "node_builtin_shareable_builtins"_s, shareableBuiltins);
-    putDirectNamed(vm, variables, "node_byteorder"_s, JSC::jsString(vm, String("little"_s)));
+    putDirectNamed(vm, variables, "node_byteorder"_s, JSC::jsString(vm, String("little"_s).releaseImpl()));
     putDirectNamed(vm, variables, "node_use_amaro"_s, JSC::jsBoolean(true));
 #if defined(BUN_DISABLE_FFI)
     putDirectNamed(vm, variables, "node_use_ffi"_s, JSC::jsBoolean(false));
@@ -4024,7 +4026,7 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
 
     JSC::JSObject* targetDefaults = JSC::constructEmptyObject(globalObject);
     // What node-gyp builds addons as.
-    putDirectNamed(vm, targetDefaults, "default_configuration"_s, JSC::jsString(vm, String("Release"_s)));
+    putDirectNamed(vm, targetDefaults, "default_configuration"_s, JSC::jsString(vm, String("Release"_s).releaseImpl()));
     putDirectNamed(vm, config, "target_defaults"_s, targetDefaults);
     putDirectNamed(vm, config, "variables"_s, variables);
 
@@ -4038,7 +4040,7 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
     // hard-fails on undefined variables, so node-gyp builds need them present.
     putDirectNamed(vm, variables, "enable_thin_lto"_s, JSC::jsBoolean(false));
-    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s)));
+    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s).releaseImpl()));
     putDirectNamed(vm, variables, "enable_pgo_generate"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "enable_pgo_use"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "error_on_warn"_s, JSC::jsBoolean(false));
@@ -4059,13 +4061,13 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
     // hard-fails on undefined variables, so node-gyp builds need them present.
     putDirectNamed(vm, variables, "enable_thin_lto"_s, JSC::jsBoolean(false));
-    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s)));
+    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s).releaseImpl()));
     putDirectNamed(vm, variables, "enable_pgo_generate"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "enable_pgo_use"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "error_on_warn"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "force_dynamic_crt"_s, JSC::jsNumber(0));
 #if CPU(ARM64)
-    putDirectNamed(vm, variables, "arm_fpu"_s, JSC::jsString(vm, String("neon"_s)));
+    putDirectNamed(vm, variables, "arm_fpu"_s, JSC::jsString(vm, String("neon"_s).releaseImpl()));
 #endif
 #elif OS(LINUX) || OS(FREEBSD)
     putDirectNamed(vm, variables, "control_flow_guard"_s, JSC::jsBoolean(false));
@@ -4077,22 +4079,22 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
     // hard-fails on undefined variables, so node-gyp builds need them present.
     putDirectNamed(vm, variables, "enable_thin_lto"_s, JSC::jsBoolean(false));
-    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s)));
+    putDirectNamed(vm, variables, "lto_jobs"_s, JSC::jsString(vm, String(""_s).releaseImpl()));
     putDirectNamed(vm, variables, "enable_pgo_generate"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "enable_pgo_use"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "error_on_warn"_s, JSC::jsBoolean(false));
     putDirectNamed(vm, variables, "force_dynamic_crt"_s, JSC::jsNumber(0));
-    putDirectNamed(vm, variables, "napi_build"_s, JSC::jsString(vm, String("0.0"_s)));
+    putDirectNamed(vm, variables, "napi_build"_s, JSC::jsString(vm, String("0.0"_s).releaseImpl()));
 #else
 #error "Unsupported OS"
 #endif
 
 #if CPU(X86_64)
-    putDirectNamed(vm, variables, "host_arch"_s, JSC::jsString(vm, String("x64"_s)));
-    putDirectNamed(vm, variables, "target_arch"_s, JSC::jsString(vm, String("x64"_s)));
+    putDirectNamed(vm, variables, "host_arch"_s, JSC::jsString(vm, String("x64"_s).releaseImpl()));
+    putDirectNamed(vm, variables, "target_arch"_s, JSC::jsString(vm, String("x64"_s).releaseImpl()));
 #elif CPU(ARM64)
-    putDirectNamed(vm, variables, "host_arch"_s, JSC::jsString(vm, String("arm64"_s)));
-    putDirectNamed(vm, variables, "target_arch"_s, JSC::jsString(vm, String("arm64"_s)));
+    putDirectNamed(vm, variables, "host_arch"_s, JSC::jsString(vm, String("arm64"_s).releaseImpl()));
+    putDirectNamed(vm, variables, "target_arch"_s, JSC::jsString(vm, String("arm64"_s).releaseImpl()));
 #else
 #error "Unsupported architecture"
 #endif
@@ -4192,7 +4194,7 @@ static JSValue callMethod(JSC::JSGlobalObject* globalObject, JSValue object, ASC
     RETURN_IF_EXCEPTION(scope, {});
     JSC::CallData callData = JSC::getCallData(method);
     if (callData.type == JSC::CallData::Type::None) {
-        throwTypeError(globalObject, scope, makeString(name, " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(name, " is not a function"_s).impl());
         return {};
     }
     RELEASE_AND_RETURN(scope, JSC::profiledCall(globalObject, ProfilingReason::API, method, callData, object, arguments));
@@ -4715,7 +4717,7 @@ static EncodedJSValue writeWithoutSink(JSC::JSGlobalObject* globalObject, CallFr
     if (write && !write.isCallable()) {
         String description = JSC::errorDescriptionForValue(globalObject, write);
         RETURN_IF_EXCEPTION(scope, {});
-        return throwVMTypeError(globalObject, scope, makeString("this._write is not a function. (In 'this._write(data, encoding, cb)', 'this._write' is "_s, write.isObject() ? "an instance of "_s : ""_s, description, ')'));
+        return throwVMTypeError(globalObject, scope, makeString("this._write is not a function. (In 'this._write(data, encoding, cb)', 'this._write' is "_s, write.isObject() ? "an instance of "_s : ""_s, description, ')').impl());
     }
     // From here plain Bun needs Writable.prototype.write.
     RELEASE_AND_RETURN(scope, Process_functionNeedsWholeOutputStream(globalObject, callFrame));
@@ -4728,7 +4730,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteOfBareStream, (JSC::JSGlobalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue();
     if (thisValue.isUndefinedOrNull())
-        return throwVMTypeError(globalObject, scope, makeString(thisValue.isNull() ? "null"_s : "undefined"_s, " is not an object (evaluating 'kWriteMonkeyPatchDefense')"_s));
+        return throwVMTypeError(globalObject, scope, makeString(thisValue.isNull() ? "null"_s : "undefined"_s, " is not an object (evaluating 'kWriteMonkeyPatchDefense')"_s).impl());
     // Index 0 of the kept list holds this function and stdin has descriptor 0: only a stream for output has a sink there.
     JSObject* bareStream = findBareStreamBehind(vm, thisValue);
     if (!bareStream || levelOfBareStream(vm, bareStream) != BareStreamLevel::Output)
@@ -4809,7 +4811,7 @@ static JSObject* constructBareStreamPrototype(JSC::JSGlobalObject* globalObject,
     JSObject* prototype = wrapBareStreamObject(globalObject, fd, level, target);
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (constructor)
-        constructor->putDirect(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     return prototype;
 }
 
@@ -5083,7 +5085,7 @@ bool Process::isStdioStreamPristineAndIdle(JSC::VM& vm, int fd)
         return false;
     // The native console tells nobody of a write that fails.
     if (JSValue events = stream->getDirect(vm, WebCore::builtinNames(vm)._eventsPublicName()); events && events.isObject()) {
-        if (JSValue listener = asObject(events)->getDirect(vm, vm.propertyNames->error); listener && !listener.isUndefined())
+        if (JSValue listener = asObject(events)->getDirect(vm, JSC::Identifiers::errorAtom()); listener && !listener.isUndefined())
             return false;
     }
     return Bun__FileSink__isIdle(JSValue::encode(sink));
@@ -5364,7 +5366,7 @@ static JSValue constructBrowser(VM& vm, JSObject* processObject)
 
 static JSValue constructVersion(VM& vm, JSObject* processObject)
 {
-    return JSC::jsString(vm, makeString("v"_s, ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_VERSION)));
+    return JSC::jsString(vm, makeString("v"_s, ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_VERSION)).releaseImpl());
 }
 
 static JSValue constructIsBun(VM& vm, JSObject* processObject)
@@ -5374,7 +5376,7 @@ static JSValue constructIsBun(VM& vm, JSObject* processObject)
 
 static JSValue constructRevision(VM& vm, JSObject* processObject)
 {
-    return JSC::jsString(vm, makeAtomString(ASCIILiteral::fromLiteralUnsafe(Bun__version_sha)));
+    return JSC::jsString(vm, makeAtomString(ASCIILiteral::fromLiteralUnsafe(Bun__version_sha)).releaseImpl());
 }
 
 static JSValue constructEnv(VM& vm, JSObject* processObject)
@@ -5456,7 +5458,7 @@ static JSValue maybe_uid_by_name(JSC::ThrowScope& throwScope, JSGlobalObject* gl
     if (!value.isNumber() && !value.isString()) return JSValue::decode(Bun::ERR::INVALID_ARG_TYPE(throwScope, globalObject, "id"_s, std::span<const ASCIILiteral> { credentialIdTypes }, value));
     if (!value.isString()) return value;
 
-    auto str = value.getString(globalObject);
+    String str = value.getString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     struct passwd pwd;
     struct passwd* pp = nullptr;
@@ -5479,7 +5481,7 @@ static JSValue maybe_gid_by_name(JSC::ThrowScope& throwScope, JSGlobalObject* gl
     if (!value.isNumber() && !value.isString()) return JSValue::decode(Bun::ERR::INVALID_ARG_TYPE(throwScope, globalObject, "id"_s, std::span<const ASCIILiteral> { credentialIdTypes }, value));
     if (!value.isString()) return value;
 
-    auto str = value.getString(globalObject);
+    String str = value.getString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     struct group pwd;
     struct group* pp = nullptr;
@@ -5602,7 +5604,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionsetgroups, (JSGlobalObject * globalObje
         auto name = makeString("groups["_s, i, "]"_s);
 
         if (item.isNumber()) {
-            Bun::V::validateUint32(scope, globalObject, item, jsString(vm, name), jsUndefined());
+            Bun::V::validateUint32(scope, globalObject, item, jsString(vm, name.impl()), jsUndefined());
             RETURN_IF_EXCEPTION(scope, {});
             groupsStack[i] = JSC::toUInt32(item.asNumber());
             continue;
@@ -5717,10 +5719,10 @@ JSC_DEFINE_HOST_FUNCTION(Process_availableMemory, (JSGlobalObject * globalObject
     return JSValue::encode(jsNumber(Bun__Os__getFreeMemory()));
 }
 
-#define PROCESS_BINDING_NOT_IMPLEMENTED(str)                                                                                                                                                                                            \
-    {                                                                                                                                                                                                                                   \
-        throwScope.throwException(globalObject, createError(globalObject, String("process.binding(\"" str "\") is not implemented in Bun. If that breaks something, please file an issue and include a reproducible code sample."_s))); \
-        return JSValue::encode(JSValue {});                                                                                                                                                                                             \
+#define PROCESS_BINDING_NOT_IMPLEMENTED(str)                                                                                                                                                                                    \
+    {                                                                                                                                                                                                                           \
+        throwScope.throwException(globalObject, createError(globalObject, "process.binding(\"" str "\") is not implemented in Bun. If that breaks something, please file an issue and include a reproducible code sample."_s)); \
+        return JSValue::encode(JSValue {});                                                                                                                                                                                     \
     }
 
 inline JSValue processBindingUtil(Zig::GlobalObject* globalObject, JSC::VM& vm)
@@ -5808,7 +5810,7 @@ static bool isBindingForBuiltinModule(JSGlobalObject* globalObject, CallFrame* c
         return false;
     if (Bun__exposesInternals())
         return true;
-    String name = asString(nameValue)->value(globalObject);
+    String name = asString(nameValue)->value(globalObject)->get();
     return name == "uv"_s || name == "constants"_s || name == "http_parser"_s || name == "crypto/x509"_s;
 }
 
@@ -5818,7 +5820,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionLinkedBinding, (JSGlobalObject * global
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto name = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    Bun::Permission::check(globalObject, Bun::Permission::Scope::Addon, name);
+    Bun::Permission::check(globalObject, Bun::Permission::Scope::Addon, name.get());
     RETURN_IF_EXCEPTION(scope, {});
     return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_MODULE, makeString("No such binding was linked: "_s, name));
 }
@@ -5856,9 +5858,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionBinding, __attribute__(
         if (!isCalledByBuiltinModule(vm, callFrame)) {
             process->m_warnedProcessBinding = true;
             Process::emitWarning(globalObject,
-                jsString(vm, String("process.binding() is deprecated. Please use public APIs instead."_s)),
-                jsString(vm, String("DeprecationWarning"_s)),
-                jsString(vm, String("DEP0111"_s)),
+                jsString(vm, String("process.binding() is deprecated. Please use public APIs instead."_s).releaseImpl()),
+                jsString(vm, String("DeprecationWarning"_s).releaseImpl()),
+                jsString(vm, String("DEP0111"_s).releaseImpl()),
                 jsUndefined());
             RETURN_IF_EXCEPTION(throwScope, {});
         }
@@ -5907,7 +5909,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionBinding, __attribute__(
     if (moduleName == "v8"_s) PROCESS_BINDING_NOT_IMPLEMENTED("v8");
     if (moduleName == "zlib"_s) PROCESS_BINDING_NOT_IMPLEMENTED("zlib");
 
-    throwScope.throwException(globalObject, createError(globalObject, makeString("No such module: "_s, moduleName)));
+    throwScope.throwException(globalObject, createError(globalObject, makeString("No such module: "_s, moduleName).impl()));
     return {};
 }
 
@@ -6536,7 +6538,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_ref, (JSGlobalObject * globalObject, CallFrame*
         return JSValue::encode(jsUndefined());
     }
 
-    JSValue ref = maybeRefable.get(globalObject, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.ref"_s)));
+    JSValue ref = maybeRefable.get(globalObject, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.ref"_si)));
     RETURN_IF_EXCEPTION(scope, {});
 
     auto refBoolean = ref.toBoolean(globalObject);
@@ -6566,7 +6568,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_unref, (JSGlobalObject * globalObject, CallFram
         return JSValue::encode(jsUndefined());
     }
 
-    JSValue unref = maybeUnrefable.get(globalObject, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.unref"_s)));
+    JSValue unref = maybeUnrefable.get(globalObject, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.unref"_si)));
     RETURN_IF_EXCEPTION(scope, {});
 
     auto unrefBoolean = unref.toBoolean(globalObject);
@@ -6673,10 +6675,10 @@ static JSObject* createWin32Error(JSGlobalObject* globalObject, const FailedWin3
     DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, call.error, 0, text.data(), text.size(), nullptr);
     while (length && (text[length - 1] == L'\n' || text[length - 1] == L'\r'))
         length--;
-    auto* error = JSC::createError(globalObject, length ? String(std::span { reinterpret_cast<const char16_t*>(text.data()), length }) : String("Unknown error"_s));
+    auto* error = JSC::createError(globalObject, (length ? String(std::span { reinterpret_cast<const char16_t*>(text.data()), length }) : String("Unknown error"_s)).impl());
     auto& names = WebCore::builtinNames(vm);
     error->putDirect(vm, names.errnoPublicName(), jsNumber(static_cast<uint32_t>(call.error)), 0);
-    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(call.name)), 0);
+    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(call.name).releaseImpl()), 0);
     return error;
 }
 #endif
@@ -6759,10 +6761,15 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionGetActiveResourcesInfo, (JSGlobalObject
 // [key, value, key, value, ...]
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetWeakMapEntries, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     MarkedArgumentBuffer entries;
     if (auto* map = dynamicDowncast<JSWeakMap>(callFrame->argument(0)))
         map->takeSnapshot(entries);
-    return JSValue::encode(JSC::constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), entries));
+    if (entries.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), entries)));
 }
 
 // Lazy property builder: exceptions must not propagate into
@@ -6846,7 +6853,7 @@ extern "C" JSC::EncodedJSValue Bun__Process__getDriveCwdFromEnv(JSC::JSGlobalObj
     JSValue env = defaultGlobalObject(globalObject)->processObject()->get(globalObject, WebCore::builtinNames(vm).envPublicName());
     RETURN_IF_EXCEPTION(scope, {});
     if (env.isUndefinedOrNull()) {
-        throwTypeError(globalObject, scope, makeString("Cannot read properties of "_s, env.isNull() ? "null"_s : "undefined"_s, " (reading '"_s, name.string(), "')"_s));
+        throwTypeError(globalObject, scope, makeString("Cannot read properties of "_s, env.isNull() ? "null"_s : "undefined"_s, " (reading '"_s, name.string(), "')"_s).impl());
         return {};
     }
     JSValue cwd = env.get(globalObject, name);
@@ -6985,7 +6992,7 @@ void Process::emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral event
 {
     auto& vm = getVM(globalObject);
     auto* function = m_emitHelperFunction.getInitializedOnMainThread(this);
-    JSValue args[] = { jsString(vm, String(eventName)), event };
+    JSValue args[] = { jsString(vm, String(eventName).releaseImpl()), event };
     queueNextTick(globalObject, function, args);
 }
 
@@ -7163,7 +7170,7 @@ static JSValue constructFeatures(VM& vm, JSObject* processObject)
     putDirectNamed(vm, object, "dtls"_s, jsBoolean(Bun__isBuiltinGateOpen(BuiltinGate::Dtls)));
     putDirectNamed(vm, object, "quic"_s, jsBoolean(true));
     putDirectNamed(vm, object, "require_module"_s, jsBoolean(requireModuleMode() != RequireModule::Disabled));
-    putDirectNamed(vm, object, "typescript"_s, Bun__Node__NoStripTypes ? jsBoolean(false) : JSValue(jsString(vm, String("transform"_s))));
+    putDirectNamed(vm, object, "typescript"_s, Bun__Node__NoStripTypes ? jsBoolean(false) : JSValue(jsString(vm, String("transform"_s).releaseImpl())));
 
     RETURN_IF_EXCEPTION(scope, {});
     return object;
@@ -7215,7 +7222,7 @@ JSC_DEFINE_CUSTOM_GETTER(processTitle, (JSC::JSGlobalObject * globalObject, JSC:
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* result = jsString(globalObject->vm(), Bun__Process__getTitle(globalObject).transferToWTFString());
+    auto* result = jsString(globalObject->vm(), Bun__Process__getTitle(globalObject).transferToWTFString().releaseImpl());
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
@@ -7229,7 +7236,7 @@ JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, J
     if (!thisObject || !jsString) {
         return false;
     }
-    WTF::String wtfStr = jsString->value(globalObject);
+    WTF::String wtfStr { jsString->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, false);
     BunString str = Bun::toString(wtfStr);
     Bun__Process__setTitle(globalObject, &str);
@@ -7537,7 +7544,7 @@ static bool isInternalIpcMessage(VM& vm, JSValue message)
     if (!cmd || !cmd.isString())
         return false;
     auto cmdString = JSC::asString(cmd)->tryGetValue();
-    return cmdString->length() > kInternalIpcPrefix.length() && cmdString->startsWith(kInternalIpcPrefix);
+    return length(cmdString) > kInternalIpcPrefix.length() && startsWith(cmdString, kInternalIpcPrefix);
 }
 
 extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSValue value, EncodedJSValue handle)
@@ -7546,7 +7553,7 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
     auto& vm = JSC::getVM(global);
 
     JSValue message = JSValue::decode(value);
-    auto ident = isInternalIpcMessage(vm, message) ? WebCore::builtinNames(vm).internalMessagePublicName() : vm.propertyNames->message;
+    auto ident = isInternalIpcMessage(vm, message) ? WebCore::builtinNames(vm).internalMessagePublicName() : JSC::Identifiers::messageAtom();
 
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
@@ -7641,7 +7648,7 @@ extern "C" void Process__emitMemoryPressureEvent(Zig::GlobalObject* global, int 
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
         // Level values match NOTE_MEMORYSTATUS_PRESSURE_WARN (2) / _CRITICAL (4).
-        args.append(jsString(vm, level == 2 ? String("warning"_s) : String("critical"_s)));
+        args.append(jsString(vm, (level == 2 ? String("warning"_s) : String("critical"_s)).releaseImpl()));
         process->wrapped().emit(ident, args);
     }
 }
@@ -7652,8 +7659,8 @@ extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValu
     auto& vm = JSC::getVM(global);
     JSC::MarkedArgumentBuffer args;
     args.append(JSValue::decode(value));
-    auto errorMonitor = vm.symbolRegistry().symbolForKey("events.errorMonitor"_s);
-    for (const auto& event : { Identifier::fromUid(vm, errorMonitor.ptr()), vm.propertyNames->error }) {
+    auto errorMonitor = WTF::SymbolRegistry::symbolForKey(*"events.errorMonitor"_si);
+    for (const auto& event : { Identifier::fromUid(vm, errorMonitor.ptr()), JSC::Identifiers::errorAtom() }) {
         if (process->wrapped().hasEventListeners(event))
             process->wrapped().emit(event, args);
     }
@@ -7787,7 +7794,7 @@ void Process::finishCreation(JSC::VM& vm)
         init.set(JSFunction::create(init.vm, init.owner->globalObject(), 2, "emit"_s, Process_functionEmitHelper, ImplementationVisibility::Private));
     });
 
-    putDirect(vm, vm.propertyNames->toStringTagSymbol, jsString(vm, String("process"_s)), 0);
+    putDirect(vm, JSC::Identifiers::toStringTagSymbol(), jsString(vm, String("process"_s).releaseImpl()), 0);
     putDirect(vm, Identifier::fromString(vm, "_exiting"_s), jsBoolean(false), 0);
     if (isBunTest)
         putDirectCustomAccessor(vm, Identifier::fromString(vm, "mainModule"_s), CustomGetterSetter::create(vm, processMainModuleOfTestFile, setProcessMainModuleOfTestFile), PropertyAttribute::CustomAccessor | 0);

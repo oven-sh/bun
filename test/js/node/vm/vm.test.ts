@@ -166,6 +166,217 @@ describe("vm", () => {
       expect(result).toBe(2);
     });
 
+    test("a bare call of a function found on a context extension has the extension as `this`", () => {
+      const extension = {
+        getThis() {
+          return this;
+        },
+      };
+      expect(compileFunction("return getThis();", [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when the same source was compiled without extensions before", () => {
+      const extension = {
+        getThisAfterPlainCompile() {
+          return this;
+        },
+      };
+      const source = "return getThisAfterPlainCompile();";
+      compileFunction(source);
+      expect(compileFunction(source, [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when cachedData was produced without extensions", () => {
+      const extension = {
+        getThisFromCachedData() {
+          return this;
+        },
+      };
+      const source = "return getThisFromCachedData();";
+      const { cachedData } = compileFunction(source, [], { produceCachedData: true });
+      const fn = compileFunction(source, [], { cachedData, contextExtensions: [extension] });
+      expect(fn.cachedDataRejected).toBe(false);
+      expect(fn()).toBe(extension);
+    });
+
+    test("the extension is `this` in a nested function when cachedData is produced for a source that was compiled before", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const context = vm.createContext({});
+          const extension = { getThis() { return this; } };
+          const source = "return (function inner() { return getThis(); })();";
+          const options = { parsingContext: context, contextExtensions: [extension] };
+          vm.compileFunction(source, [], options);
+          const fn = vm.compileFunction(source, [], { ...options, produceCachedData: true });
+          console.log(fn() === extension);`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    // As in Node, except for functionFromPlainCachedData, where Node throws a ReferenceError.
+    test.concurrent("only its own function is compiled for a context extension", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const extension = {
+            getThis() { return this; },
+            getThisStrict() { "use strict"; return this; },
+          };
+          const name = value =>
+            value === extension ? "extension" : value === globalThis ? "globalThis" : String(value);
+          const run = script => name(script.runInThisContext());
+          const call = callee => "typeof " + callee + " === 'function' ? " + callee + "() : 'no extension'";
+          const sources = [
+            call("getThis"),
+            call("getThisStrict"),
+            "(function () { return (() => " + call("getThis") + ")(); })()",
+          ];
+
+          // Before any function has an extension.
+          const early = sources.map(source => new vm.Script(source));
+          const before = {
+            scripts: early.map(run),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+          };
+          const earlyCachedData = early.map(script => script.createCachedData());
+
+          // A function with a context extension for another realm, made from the cachedData of such a function.
+          // The data is produced for the realm of the function, and it is taken in this realm.
+          // Then the same from data that was produced without the extension.
+          const functionOptions = { parsingContext: vm.createContext({}), contextExtensions: [extension] };
+          const fromCachedData = (source, producerOptions) => {
+            const { cachedData } = vm.compileFunction(source, [], { ...producerOptions, produceCachedData: true });
+            const consumer = vm.compileFunction(source, [], { ...functionOptions, cachedData });
+            return [consumer.cachedDataRejected, name(consumer())];
+          };
+          before.functionFromCachedData = fromCachedData("return getThis();", functionOptions);
+          before.functionFromPlainCachedData = fromCachedData("return getThis(); // plain", {
+            parsingContext: functionOptions.parsingContext,
+          });
+
+          vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+
+          const result = {
+            before,
+            // Sources that the realm has not seen.
+            first: ["typeof getThis", "typeof getThisStrict"].map(source => run(new vm.Script(source))),
+            // What ran before: the same Script objects, new ones of their sources, the texts of the eval and of the
+            // Function, and Scripts made with the cachedData of before.
+            sameScripts: early.map(run),
+            sameSources: sources.map(source => run(new vm.Script(source))),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+            fromEarlyCachedData: sources.map((source, i) => {
+              const consumer = new vm.Script(source, { cachedData: earlyCachedData[i] });
+              return [consumer.cachedDataRejected, run(consumer)];
+            }),
+          };
+
+          const late = sources.map(source => new vm.Script(source + " // late"));
+          result.late = late.map(script => [run(script), name(script.runInNewContext()), run(script)]);
+          result.fromLateCachedData = late.map((script, i) => {
+            const consumer = new vm.Script(sources[i] + " // late", { cachedData: script.createCachedData() });
+            return [consumer.cachedDataRejected, name(consumer.runInNewContext()), run(consumer)];
+          });
+          console.log(JSON.stringify(result));`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        before: {
+          scripts: ["no extension", "no extension", "no extension"],
+          eval: "no extension",
+          Function: "no extension",
+          functionFromCachedData: [false, "extension"],
+          functionFromPlainCachedData: [false, "extension"],
+        },
+        first: ["undefined", "undefined"],
+        sameScripts: ["no extension", "no extension", "no extension"],
+        sameSources: ["no extension", "no extension", "no extension"],
+        eval: "no extension",
+        Function: "no extension",
+        fromEarlyCachedData: [
+          [false, "no extension"],
+          [false, "no extension"],
+          [false, "no extension"],
+        ],
+        late: [
+          ["no extension", "no extension", "no extension"],
+          ["no extension", "no extension", "no extension"],
+          ["no extension", "no extension", "no extension"],
+        ],
+        fromLateCachedData: [
+          [false, "no extension", "no extension"],
+          [false, "no extension", "no extension"],
+          [false, "no extension", "no extension"],
+        ],
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("a module built with --bytecode runs its bytecode after compileFunction()", async () => {
+      using dir = tempDir("vm-context-extension-bytecode", {
+        "module.js": `module.exports = function (extension) {
+  const name = value => (value === extension ? "extension" : value === globalThis ? "globalThis" : String(value));
+  return name(getThis()) + " " + name(getThisStrict());
+};
+`,
+        "main.cjs": `const vm = require("node:vm");
+const extension = {
+  getThis() { return this; },
+  getThisStrict() { "use strict"; return this; },
+};
+Object.assign(globalThis, extension);
+if (process.argv[2] === "extension") vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+if (process.argv[2] === "no-extension") vm.compileFunction("return 1");
+console.log(require("./out/module.js")(extension));
+`,
+      });
+      const run = async (args: string[], env: Record<string, string> = {}) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: String(dir),
+          env: { ...bunEnv, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+
+      const built = await run(["build", "--bytecode", "--format=cjs", "--target=bun", "--outdir", "out", "module.js"]);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(await Bun.file(join(String(dir), "out", "module.js.jsc")).exists()).toBe(true);
+
+      const [plain, afterCompileFunction, extended] = await Promise.all([
+        run(["main.cjs"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "no-extension"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "extension"], { BUN_JSC_verboseDiskCache: "1" }),
+      ]);
+      for (const result of [plain, afterCompileFunction, extended]) {
+        expect(result.stderr).toContain("[Disk Cache] Cache hit for sourceCode");
+        expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({
+          stdout: "globalThis undefined\n",
+          exitCode: 0,
+        });
+      }
+    });
+
     // Security tests
     test("Template literal attack should not break out of sandbox", () => {
       const before = globalThis.hacked;

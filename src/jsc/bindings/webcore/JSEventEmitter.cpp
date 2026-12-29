@@ -111,12 +111,12 @@ template<> const ClassInfo JSEventEmitterDOMConstructor::s_info = { "EventEmitte
 
 template<> void JSEventEmitterDOMConstructor::initializeProperties(VM& vm, JSDOMGlobalObject& globalObject)
 {
-    putDirect(vm, vm.propertyNames->length, jsNumber(0), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
+    putDirect(vm, JSC::Identifiers::lengthAtom(), jsNumber(0), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
     JSString* nameString = jsNontrivialString(vm, "process"_s);
     m_originalName.set(vm, this, nameString);
-    putDirect(vm, vm.propertyNames->name, nameString, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
+    putDirect(vm, JSC::Identifiers::nameAtom(), nameString, JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
     putDirect(vm, JSC::Identifier::fromString(vm, "defaultMaxListeners"_s), jsNumber(10), 0);
-    putDirect(vm, vm.propertyNames->prototype, JSEventEmitter::prototype(vm, globalObject), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
+    putDirect(vm, JSC::Identifiers::prototypeAtom(), JSEventEmitter::prototype(vm, globalObject), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
 }
 
 /* Hash table for prototype */
@@ -337,7 +337,7 @@ static NEVER_INLINE void emitErrorMonitor(JSC::JSGlobalObject* globalObject, JSE
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto errorMonitor = vm.symbolRegistry().symbolForKey("events.errorMonitor"_s);
+    auto errorMonitor = WTF::SymbolRegistry::symbolForKey(*"events.errorMonitor"_si);
     if (!process->wrapped().hasEventListeners(JSC::Identifier::fromUid(vm, errorMonitor.ptr())))
         return;
     JSC::JSValue emit = process->get(globalObject, JSC::Identifier::fromString(vm, "emit"_s));
@@ -368,7 +368,11 @@ static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_emitBody(JSC::
     for (size_t i = 1; i < argumentCount; ++i) {
         args.append(callFrame->uncheckedArgument(i));
     }
-    if (eventType == vm.propertyNames->error && castedThis->inherits<Bun::Process>()) [[unlikely]] {
+    if (args.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+        return {};
+    }
+    if (eventType == JSC::Identifiers::errorAtom() && castedThis->inherits<Bun::Process>()) [[unlikely]] {
         emitErrorMonitor(lexicalGlobalObject, castedThis, JSC::ArgList(callFrame, 1));
         RETURN_IF_EXCEPTION(throwScope, {});
     }
@@ -389,6 +393,10 @@ static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_eventNamesBody
     JSC::MarkedArgumentBuffer args;
     for (auto& name : impl.getEventNames()) {
         args.append(JSC::identifierToSafePublicJSValue(vm, name));
+    }
+    if (args.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+        return {};
     }
     auto array = JSC::constructArray(lexicalGlobalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), WTF::move(args));
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -429,6 +437,10 @@ static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_listenersBody(
     JSC::MarkedArgumentBuffer args;
     for (auto* listener : impl.getListeners(eventType)) {
         args.append(listener);
+    }
+    if (args.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+        return {};
     }
     auto array = JSC::constructArray(lexicalGlobalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), WTF::move(args));
     RETURN_IF_EXCEPTION(throwScope, {});

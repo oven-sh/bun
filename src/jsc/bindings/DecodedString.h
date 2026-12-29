@@ -26,7 +26,7 @@ ALWAYS_INLINE JSC::JSString* didDecodeString(JSC::VM& vm, JSC::JSString* string)
 
 ALWAYS_INLINE JSC::JSString* jsDecodedString(JSC::VM& vm, WTF::String&& string)
 {
-    return didDecodeString(vm, JSC::jsString(vm, WTF::move(string)));
+    return didDecodeString(vm, JSC::jsString(vm, string.releaseImpl()));
 }
 
 }

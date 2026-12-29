@@ -146,7 +146,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryObjects, (JSGlobalObject * globalObject, C
 
 JSC_DEFINE_HOST_FUNCTION(functionHeapSnapshotFilename, (JSGlobalObject * globalObject, CallFrame*))
 {
-    return JSValue::encode(jsString(JSC::getVM(globalObject), diagnosticFilename(defaultGlobalObject(globalObject), "Heap"_s, ".heapsnapshot"_s)));
+    return JSValue::encode(jsString(JSC::getVM(globalObject), diagnosticFilename(defaultGlobalObject(globalObject), "Heap"_s, ".heapsnapshot"_s).impl()));
 }
 
 extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM*, bool exposesNumericValues);
@@ -208,7 +208,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGenerateHeapSnapshotWithNumericValues, (JSGlo
     RETURN_IF_EXCEPTION(scope, {});
     if (json.isNull()) [[unlikely]]
         return JSValue::encode(throwOutOfMemoryError(globalObject, scope));
-    return JSValue::encode(jsString(vm, json));
+    return JSValue::encode(jsString(vm, json.impl()));
 }
 
 #pragma clang attribute pop

@@ -201,7 +201,6 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
         JSC::ConstraintVolatility::GreyedByExecution));
 
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
-    clientData->builtinFunctions().exportNames();
 }
 
 void JSVMClientData::didCreateGlobalObject(JSC::JSGlobalObject* globalObject)
@@ -270,7 +269,7 @@ public:
 
 void putToStringTagWithoutTransition(JSC::VM& vm, JSC::JSObject* object, const JSC::ClassInfo* classInfo)
 {
-    object->putDirectWithoutTransition(vm, vm.propertyNames->toStringTagSymbol, JSC::jsNontrivialString(vm, classInfo->className), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly);
+    object->putDirectWithoutTransition(vm, JSC::Identifiers::toStringTagSymbol(), JSC::jsNontrivialString(vm, classInfo->className), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly);
 }
 
 void* allocatePlainObjectCell(JSC::VM& vm, size_t size)

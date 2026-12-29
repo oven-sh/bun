@@ -135,7 +135,7 @@ static bool tryFastEnumeration(VM& vm, JSObject* object, const Invocable<void(Un
         MarkedArgumentBuffer values;
         bool hasUnderscoreProto = false;
         auto walked = AOT::PropertyWalk::forEachOwnPropertyAsCreated(vm, object, [&](const AOT::PropertyWalk::OwnProperty& own) -> IterationStatus {
-            hasUnderscoreProto |= own.name == vm.propertyNames->underscoreProto.impl();
+            hasUnderscoreProto |= own.name == JSC::Identifiers::underscoreProtoAtom().impl();
             keys.append(Identifier::fromUid(vm, own.name));
             values.appendWithCrashOnOverflow(own.value);
             return IterationStatus::Continue;
@@ -313,7 +313,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
             moduleObject,
             ArgList(), 1, Bun::commonStrings(vm).requireString(), requireSourceCode);
         RETURN_IF_EXCEPTION(scope, );
-        requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
+        requireFunction->putDirect(vm, JSC::Identifiers::resolveAtom(), resolveFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         putModuleGraphRequireMain(vm, requireFunction, moduleObject);
         moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
@@ -355,7 +355,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
 
 #if ENABLE(AOT)
     // The original of a mocked file.
-    if (String key = isBunTest && globalObject->aotInstance() && filename.isString() ? asString(filename)->tryGetValue().data : String(); key.contains('?') && JSC::AOT::isCompiledOriginal(globalObject, key)) {
+    if (String key = isBunTest && globalObject->aotInstance() && filename.isString() ? asString(filename)->tryGetValue()->get() : String(); key.contains('?') && JSC::AOT::isCompiledOriginal(globalObject, key)) {
         initializeModuleObject();
         RETURN_IF_EXCEPTION(scope, false);
         MarkedArgumentBuffer args;
@@ -473,7 +473,7 @@ static JSCommonJSModule* findInRequireMap(Zig::GlobalObject* globalObject, JSMod
         return nullptr;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue entry = requireMap->get(globalObject, jsString(vm, key.string()));
+    JSValue entry = requireMap->get(globalObject, jsString(vm, key.string().impl()));
     RETURN_IF_EXCEPTION(scope, nullptr);
     return dynamicDowncast<JSCommonJSModule>(entry);
 }
@@ -497,7 +497,7 @@ bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader
     for (auto* file = innermostRunningFile; file; file = file->requirer) {
         if (file->globalObject != globalObject || file->graph != graph || !file->filename.isString())
             continue;
-        const String filename = asString(file->filename)->value(globalObject);
+        const String filename { asString(file->filename)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, false);
         if (filename == key.string())
             return true;
@@ -615,7 +615,7 @@ JSC_DEFINE_HOST_FUNCTION(requireResolvePathsFunction, (JSGlobalObject * globalOb
         return {};
     }
 
-    auto requestStr = request.toWTFString(globalObject);
+    String requestStr = request.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     // It is never looked up in a folder.
     if (requestStr.startsWith("node:"_s))
@@ -759,7 +759,7 @@ RequireFunctionPrototype* RequireFunctionPrototype::create(
     RequireFunctionPrototype* prototype = new (NotNull, JSC::allocateCell<RequireFunctionPrototype>(vm)) RequireFunctionPrototype(vm, structure);
     prototype->finishCreation(vm);
 
-    prototype->putDirect(vm, vm.propertyNames->resolve, uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireResolveFunctionUnbound(), 0);
+    prototype->putDirect(vm, JSC::Identifiers::resolveAtom(), uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireResolveFunctionUnbound(), 0);
 
     return prototype;
 }
@@ -917,7 +917,7 @@ JSC_DEFINE_CUSTOM_GETTER(getterPaths, (JSC::JSGlobalObject * globalObject, JSC::
     if (!thisObject->m_paths) {
         JSValue filename = thisObject->filename();
         ASSERT(filename);
-        auto filenameWtfStr = filename.toWTFString(globalObject);
+        String filenameWtfStr = filename.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         BunString filenameStr = Bun::toString(filenameWtfStr);
         JSValue paths = JSValue::decode(Resolver__nodeModulePathsJSValue(&filenameStr, globalObject, true));
@@ -1152,8 +1152,8 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         vm,
         uncheckedDowncast<Zig::GlobalObject>(globalObject),
         moduleObject,
-        jsString(vm, dirnameString),
-        jsString(vm, filenameString));
+        jsString(vm, dirnameString.impl()),
+        jsString(vm, filenameString.impl()));
     RETURN_IF_EXCEPTION(throwScope, {});
 
     return JSValue::encode(jsUndefined());
@@ -1305,7 +1305,7 @@ JSCommonJSModule* JSCommonJSModule::create(
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto key = requireMapKey->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    auto index = key->reverseFind(PLATFORM_SEP, key->length());
+    auto index = reverseFind(key, PLATFORM_SEP, length(key));
 
     JSString* dirname;
     if (index != WTF::notFound) {
@@ -1350,7 +1350,7 @@ JSCommonJSModule* JSCommonJSModule::create(
     JSValue parent)
 {
     auto& vm = JSC::getVM(globalObject);
-    auto* requireMapKey = JSC::jsStringWithCache(vm, key);
+    auto* requireMapKey = JSC::jsStringWithCache(vm, key.impl());
     return JSCommonJSModule::create(globalObject, requireMapKey, exportsObject, hasEvaluated, parent);
 }
 
@@ -1373,7 +1373,7 @@ WTF::Vector<WTF::String> JSCommonJSModule::parentFilenames()
         auto* filename = dynamicDowncast<JSString>(parent->filename());
         if (!filename)
             break;
-        filenames.append(filename->tryGetValue().data);
+        filenames.append(filename->tryGetValue()->get());
     }
     return filenames;
 }
@@ -1412,6 +1412,10 @@ void JSCommonJSModule::createChildrenArray(JSC::JSGlobalObject* globalObject)
     children.ensureCapacity(m_children.size());
     for (auto& child : m_children)
         children.append(child.get());
+    if (children.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return;
+    }
     JSArray* list = JSC::constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), children);
     RETURN_IF_EXCEPTION(scope, void());
     m_childrenValue.set(vm, this, list);
@@ -1496,17 +1500,17 @@ JSString* JSCommonJSModule::findRepeatedRequest(Zig::GlobalObject* globalObject,
         return nullptr;
     auto& requests = ensureRepeatedRequests(this).entries;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto requestString = request->value(globalObject);
+    String requestString { request->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, nullptr);
-    auto fromString = from->value(globalObject);
+    String fromString { from->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, nullptr);
-    auto entry = requests.find(requestString.data);
+    auto entry = requests.find(requestString);
     if (entry == requests.end())
         return nullptr;
 
     auto* key = entry->value.key.get();
     auto* module = entry->value.module.get();
-    if (key && module && entry->value.from == fromString.data) {
+    if (key && module && entry->value.from == fromString) {
         JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (cached == module)
@@ -1519,10 +1523,10 @@ JSString* JSCommonJSModule::findRepeatedRequest(Zig::GlobalObject* globalObject,
 void JSCommonJSModule::didResolveRequest(Zig::GlobalObject* globalObject, JSString* request, JSString* from, JSString* key)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto keyString = key->value(globalObject);
+    String keyString { key->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, );
     // A blob: URL can be revoked.
-    if (!isAbsolutePath(keyString.data))
+    if (!isAbsolutePath(keyString))
         return;
     JSValue cached = JSValue::decode(JSC__JSMap__get(requireMapOf(globalObject, moduleGraph()), globalObject, JSValue::encode(key)));
     RETURN_IF_EXCEPTION(scope, );
@@ -1530,18 +1534,18 @@ void JSCommonJSModule::didResolveRequest(Zig::GlobalObject* globalObject, JSStri
     if (!module || !(m_childrenValue || hasChild(module)))
         return;
 
-    auto requestString = request->value(globalObject);
+    String requestString { request->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, );
-    auto fromString = from->value(globalObject);
+    String fromString { from->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, );
     // Otherwise the answer depends on the working directory.
-    if (!isAbsolutePath(fromString.data))
+    if (!isAbsolutePath(fromString))
         return;
     // Unlike `key`, the filename lives as long as the module.
     auto* filename = dynamicDowncast<JSString>(module->filename());
-    if (filename && WTF::equal(filename->tryGetValueImpl(), keyString->impl()))
+    if (filename && WTF::equal(filename->tryGetValueImpl(), keyString.impl()))
         key = filename;
-    ensureRepeatedRequests(this).entries.set(requestString.data, RepeatedRequests::Entry { fromString.data, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
+    ensureRepeatedRequests(this).entries.set(requestString, RepeatedRequests::Entry { fromString, JSC::Weak<JSString>(key), JSC::Weak<JSCommonJSModule>(module) });
 }
 
 JSCommonJSModule::~JSCommonJSModule()
@@ -1563,7 +1567,7 @@ void populateESMExports(
     bool mayBeLazy)
 {
     auto& vm = JSC::getVM(globalObject);
-    const Identifier& esModuleMarker = vm.propertyNames->__esModule;
+    const Identifier& esModuleMarker = JSC::Identifiers::__esModuleAtom();
 
     // Bun's interpretation of the "__esModule" annotation:
     //
@@ -1625,12 +1629,12 @@ void populateESMExports(
         exportNames.reserveCapacity(size + 2);
         exportValues.ensureCapacity(size + 2);
 
-        const Identifier& skippedKey = hasESModuleMarker ? esModuleMarker : vm.propertyNames->defaultKeyword;
+        const Identifier& skippedKey = hasESModuleMarker ? esModuleMarker : JSC::Identifiers::defaultAtom();
         bool didFastEnumeration = tryFastEnumeration(vm, exports, [&](UniquedStringImpl* key, JSValue value) {
             if (key->isSymbol() || key == skippedKey)
                 return;
 
-            needsToAssignDefault = needsToAssignDefault && key != vm.propertyNames->defaultKeyword;
+            needsToAssignDefault = needsToAssignDefault && key != JSC::Identifiers::defaultAtom();
 
             exportNames.append(Identifier::fromUid(vm, key));
             exportValues.append(value);
@@ -1656,13 +1660,13 @@ void populateESMExports(
                         continue;
 
                     // ignore constructor
-                    if (property == vm.propertyNames->constructor)
+                    if (property == JSC::Identifiers::constructorAtom())
                         continue;
 
                     JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
                     auto has = exports->getPropertySlot(globalObject, property, slot);
                     if (exportUndefinedIfTrapThrew(property)) [[unlikely]] {
-                        needsToAssignDefault = needsToAssignDefault && property != vm.propertyNames->defaultKeyword;
+                        needsToAssignDefault = needsToAssignDefault && property != JSC::Identifiers::defaultAtom();
                         continue;
                     }
                     RETURN_IF_EXCEPTION(scope, );
@@ -1689,7 +1693,7 @@ void populateESMExports(
 
                     exportValues.append(getterResult);
 
-                    needsToAssignDefault = needsToAssignDefault && property != vm.propertyNames->defaultKeyword;
+                    needsToAssignDefault = needsToAssignDefault && property != JSC::Identifiers::defaultAtom();
                 }
             }
 
@@ -1699,11 +1703,11 @@ void populateESMExports(
             RETURN_IF_EXCEPTION(scope, );
 
             for (auto property : properties) {
-                if (property.isEmpty() || property.isNull() || property == vm.propertyNames->defaultKeyword || property.isPrivateName() || property.isSymbol()) [[unlikely]]
+                if (property.isEmpty() || property.isNull() || property == JSC::Identifiers::defaultAtom() || property.isPrivateName() || property.isSymbol()) [[unlikely]]
                     continue;
 
                 // ignore constructor
-                if (property == vm.propertyNames->constructor)
+                if (property == JSC::Identifiers::constructorAtom())
                     continue;
 
                 JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
@@ -1738,7 +1742,7 @@ void populateESMExports(
     }
 
     if (needsToAssignDefault) {
-        exportNames.append(vm.propertyNames->defaultKeyword);
+        exportNames.append(JSC::Identifiers::defaultAtom());
         exportValues.append(result);
     }
 }
@@ -1812,7 +1816,7 @@ void JSCommonJSModule::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
     auto& vm = cell->vm();
     auto& builtinNames = Bun::builtinNames(vm);
     if (auto* id = thisObject->m_id.get()) {
-        analyzer.analyzePropertyNameEdge(cell, id, vm.propertyNames->id.impl());
+        analyzer.analyzePropertyNameEdge(cell, id, JSC::Identifiers::idAtom().impl());
     }
 
     if (thisObject->m_filename) {
@@ -1917,7 +1921,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireCommonJS, (JSGlobalObject * lexicalGlo
         if (options.isObject()) {
             JSObject* obj = options.getObject();
             // This getter is expensive and rare.
-            auto typeValue = obj->getIfPropertyExists(globalObject, vm.propertyNames->type);
+            auto typeValue = obj->getIfPropertyExists(globalObject, JSC::Identifiers::typeAtom());
             REQUIRE_CJS_RETURN_IF_EXCEPTION;
             if (typeValue) {
                 if (typeValue.isString()) {
@@ -2011,7 +2015,7 @@ static void leaveQueryOutOfDirname(Zig::GlobalObject* globalObject, JSCommonJSMo
     const WTF::String& url = module->sourceCode.provider()->sourceURL();
     if (!filename || url.isEmpty() || filename->length() <= url.length()) [[likely]]
         return;
-    WTF::String path = filename->value(globalObject);
+    WTF::String path { filename->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, void());
     size_t index = url.reverseFind(PLATFORM_SEP);
     if (index == WTF::notFound || !path.startsWith(url) || path.find(PLATFORM_SEP, url.length()) == WTF::notFound)
@@ -2114,7 +2118,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
 
         // _compile(source, filename)
         MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, sourceStringWithoutWrapper));
+        arguments.append(jsString(vm, sourceStringWithoutWrapper.impl()));
         arguments.append(keyJSString);
         JSC::profiledCall(globalObject, ProfilingReason::API, compileFunction, callData, this, arguments);
         RETURN_IF_EXCEPTION(scope, );
@@ -2132,7 +2136,7 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    WTF::String path = filename->value(globalObject);
+    WTF::String path { filename->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, nullptr);
     // Behind the path, `filename` can have a query with a separator in it.
     if (const WTF::String& url = sourceProvider->sourceURL(); !url.isEmpty() && path.startsWith(url))
@@ -2207,7 +2211,7 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
     if (auto& keys = keysOfFileURLsOf(globalObject, graph); !keys.isEmpty()) [[unlikely]] {
         const WTF::String& key = moduleKey.string();
         if (auto found = keys.find(key); found != keys.end()) {
-            keyValue = JSC::jsString(vm, key.left(found->value.pathLength));
+            keyValue = JSC::jsString(vm, key.left(found->value.pathLength).impl());
             found->value.hasRun = true;
         }
     }
@@ -2362,10 +2366,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     SourceOrigin sourceOrigin = sourceProvider->sourceOrigin();
 
     if (auto& keys = keysOfFileURLsOf(globalObject, graph); !keys.isEmpty()) [[unlikely]] {
-        WTF::String key = requireMapKey->value(globalObject);
+        WTF::String key { requireMapKey->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, {});
         if (auto found = keys.find(key); found != keys.end())
-            requireMapKey = JSC::jsString(vm, key.left(found->value.pathLength));
+            requireMapKey = JSC::jsString(vm, key.left(found->value.pathLength).releaseImpl());
     }
 
     JSMap* requireMap = requireMapOf(globalObject, graph);
@@ -2385,7 +2389,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         BunString key = Bun::toString(sourceURL);
         bool isPreload = !graph && Bun__VM__isPreload(globalObject->bunVM(), &key);
         if (!graph && !isPreload && isProcessEntryPoint(globalObject, requireMap, sourceURL, key)) {
-            requireMapKey = JSC::jsString(vm, WTF::String("."_s));
+            requireMapKey = JSC::jsString(vm, WTF::String("."_s).releaseImpl());
         }
 
         moduleObject = createModuleObjectForImport(globalObject, graph, entry, requireMapKey, filename, sourceProvider.copyRef());
@@ -2406,7 +2410,7 @@ JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* l
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSString* filename = JSC::jsStringWithCache(vm, pathString);
+    JSString* filename = JSC::jsStringWithCache(vm, pathString.impl());
     auto index = pathString.reverseFind(PLATFORM_SEP, pathString.length());
     JSString* dirname;
     if (index != WTF::notFound) {
@@ -2437,7 +2441,7 @@ JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* l
         ArgList(), 1, Bun::commonStrings(vm).resolveString(), resolveSourceCode);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
+    requireFunction->putDirect(vm, JSC::Identifiers::resolveAtom(), resolveFunction, 0);
 
     return requireFunction;
 }

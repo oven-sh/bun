@@ -175,7 +175,7 @@ static JSObject* createNodeSqliteError(JSGlobalObject* globalObject, int errcode
     JSObject* error = createError(zigGlobal, ErrorCode::ERR_SQLITE_ERROR, message);
     Bun::putDirectNamed(vm, error, "errcode"_s, jsNumber(errcode));
     if (withErrstr)
-        Bun::putDirectNamed(vm, error, "errstr"_s, jsString(vm, WTF::String::fromUTF8(sqlite3_errstr(errcode))));
+        Bun::putDirectNamed(vm, error, "errstr"_s, jsString(vm, WTF::String::fromUTF8(sqlite3_errstr(errcode)).releaseImpl()));
     return error;
 }
 
@@ -322,7 +322,7 @@ static std::optional<int32_t> exactInt32(JSValue value)
 
 static std::optional<int32_t> readFunctionLength(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* function, ASCIILiteral name)
 {
-    JSValue length = function->get(globalObject, getVM(globalObject).propertyNames->length);
+    JSValue length = function->get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     auto result = exactInt32(length);
     if (!result)
@@ -750,7 +750,7 @@ void JSDatabaseSync::publishFinishedQueries(JSStatementSync* statement)
         if (!hook)
             break;
         MarkedArgumentBuffer args;
-        args.append(jsString(vm, query.sql));
+        args.append(jsString(vm, query.sql.impl()));
         args.append(this);
         args.append(jsNumber(static_cast<double>(query.nanoseconds)));
         JSC::call(globalObject, hook, JSC::getCallData(hook), jsUndefined(), args);
@@ -1032,7 +1032,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncExec, (JSGlobalObject * globalObject, Cal
     if (!sqlVal.isString()) {
         return throwNodeArgType(globalObject, scope, "sql"_s, "a string"_s);
     }
-    auto sql = sqlVal.toWTFString(globalObject);
+    WTF::String sql = sqlVal.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto utf8 = tryUTF8(globalObject, scope, sql);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1059,7 +1059,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncPrepare, (JSGlobalObject * globalObject, 
     if (!sqlVal.isString()) {
         return throwNodeArgType(globalObject, scope, "sql"_s, "a string"_s);
     }
-    auto sql = sqlVal.toWTFString(globalObject);
+    WTF::String sql = sqlVal.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     // Read options BEFORE prepare so error precedence matches Node
@@ -1136,7 +1136,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLocation, (JSGlobalObject * globalObject,
     if (filename == nullptr || filename[0] == '\0') {
         return JSValue::encode(jsNull());
     }
-    return JSValue::encode(jsString(vm, sqliteText(filename)));
+    return JSValue::encode(jsString(vm, sqliteText(filename).releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncEnableLoadExtension, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -1181,7 +1181,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
     if (!pathVal.isString()) {
         return throwNodeArgType(globalObject, scope, "path"_s, "a string"_s);
     }
-    auto path = pathVal.toWTFString(globalObject);
+    WTF::String path = pathVal.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto pathUtf8 = tryUTF8(globalObject, scope, path);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1195,7 +1195,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
         if (!entryVal.isString()) {
             return throwNodeArgType(globalObject, scope, "entryPoint"_s, "a string"_s);
         }
-        auto entry = entryVal.toWTFString(globalObject);
+        WTF::String entry = entryVal.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         entryUtf8 = tryUTF8(globalObject, scope, entry);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1224,7 +1224,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     if (!nameVal.isString()) {
         return throwNodeArgType(globalObject, scope, "name"_s, "a string"_s);
     }
-    auto name = nameVal.toWTFString(globalObject);
+    WTF::String name = nameVal.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     // function(name, func) or function(name, options, func)
@@ -1290,7 +1290,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncAggregate, __attribute__(
     if (!nameVal.isString()) {
         return throwNodeArgType(globalObject, scope, "name"_s, "a string"_s);
     }
-    auto name = nameVal.toWTFString(globalObject);
+    WTF::String name = nameVal.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     JSValue optsVal = callFrame->argument(1);
@@ -1439,7 +1439,7 @@ private:
             if (scope.exception())
                 return false;
             NodeSqliteCallbacks::CallbackScope inCallback { module().callbacks };
-            JSValue method = iterator->get(globalObject, vm.propertyNames->returnKeyword);
+            JSValue method = iterator->get(globalObject, JSC::Identifiers::returnAtom());
             if (!scope.exception() && method.isCallable())
                 JSC::call(globalObject, method, JSC::getCallData(method), iterator.get(), ArgList());
             return scope.exception();
@@ -1567,16 +1567,16 @@ private:
             if (scope.exception()) [[unlikely]]
                 return SQLITE_ERROR;
             arguments.append(argument);
+            if (arguments.hasOverflowed()) [[unlikely]]
+                return SQLITE_NOMEM;
         }
-        if (arguments.hasOverflowed()) [[unlikely]]
-            return SQLITE_NOMEM;
 
         JSValue result = JSC::call(globalObject, self.rows, JSC::getCallData(self.rows), jsUndefined(), arguments);
         if (scope.exception()) [[unlikely]]
             return SQLITE_ERROR;
         if (!result.isObject())
             return cursor->fail("The \"options.rows\" function must return an iterable object");
-        JSValue method = result.get(globalObject, vm.propertyNames->iteratorSymbol);
+        JSValue method = result.get(globalObject, JSC::Identifiers::iteratorSymbol());
         if (scope.exception()) [[unlikely]]
             return SQLITE_ERROR;
         if (method.isCallable()) {
@@ -1602,7 +1602,7 @@ private:
             return SQLITE_ERROR;
         NodeSqliteCallbacks::CallbackScope inCallback { cursor->module().callbacks };
 
-        JSValue method = cursor->iterator->get(globalObject, vm.propertyNames->next);
+        JSValue method = cursor->iterator->get(globalObject, JSC::Identifiers::nextAtom());
         if (scope.exception()) [[unlikely]]
             return SQLITE_ERROR;
         if (!method.isCallable())
@@ -1612,7 +1612,7 @@ private:
             return SQLITE_ERROR;
         if (!result.isObject())
             return cursor->fail("The \"options.rows\" iterator's next() method must return an object");
-        JSValue done = result.get(globalObject, vm.propertyNames->done);
+        JSValue done = result.get(globalObject, JSC::Identifiers::doneAtom());
         if (scope.exception()) [[unlikely]]
             return SQLITE_ERROR;
         cursor->done = done.toBoolean(globalObject);
@@ -1621,7 +1621,7 @@ private:
             return SQLITE_OK;
         }
         cursor->rowid++;
-        JSValue row = result.get(globalObject, vm.propertyNames->value);
+        JSValue row = result.get(globalObject, JSC::Identifiers::valueAtom());
         if (scope.exception()) [[unlikely]]
             return SQLITE_ERROR;
         cursor->row.set(vm, row);
@@ -1715,11 +1715,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateModule, __attribute
         RETURN_IF_EXCEPTION(scope, {});
         if (!column.isObject())
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Each column in \"options.columns\" must be an object."_s);
-        JSValue columnName = column.get(globalObject, vm.propertyNames->name);
+        JSValue columnName = column.get(globalObject, JSC::Identifiers::nameAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!columnName.isString())
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "The column \"name\" property must be a string."_s);
-        JSValue columnType = column.get(globalObject, vm.propertyNames->type);
+        JSValue columnType = column.get(globalObject, JSC::Identifiers::typeAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!columnType.isString())
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "The column \"type\" property must be a string."_s);
@@ -1734,7 +1734,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateModule, __attribute
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "The column \"type\" property must be one of 'INTEGER', 'TEXT', 'REAL', 'BLOB', or 'ANY'."_s);
         auto nameString = columnName.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        auto nameBytes = tryUTF8(globalObject, scope, nameString);
+        auto nameBytes = tryUTF8(globalObject, scope, nameString.get());
         RETURN_IF_EXCEPTION(scope, {});
 
         module->schema += i ? ", \"" : "\"";
@@ -1757,7 +1757,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateModule, __attribute
 
     // An options getter above may have re-entered close().
     REQUIRE_DB_OPEN(self);
-    auto nameUtf8 = tryUTF8(globalObject, scope, name);
+    auto nameUtf8 = tryUTF8(globalObject, scope, name.get());
     RETURN_IF_EXCEPTION(scope, {});
     int r = NodeSqliteVirtualTableModule::create(self->connection(), nameUtf8.legacyCStringPointer(), WTF::move(module));
     if (r != SQLITE_OK) {
@@ -1886,7 +1886,7 @@ static int applyChangesetXFilter(void* pCtx, const char* zTab)
     if (scope.exception()) [[unlikely]]
         return 0;
     MarkedArgumentBuffer args;
-    args.append(jsString(vm, sqliteText(zTab)));
+    args.append(jsString(vm, sqliteText(zTab).releaseImpl()));
     auto callData = JSC::getCallData(ctx->filter);
     JSValue ret = JSC::call(globalObject, ctx->filter, callData, jsNull(), args);
     if (scope.exception()) [[unlikely]] {
@@ -2045,7 +2045,7 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
         return SQLITE_OK;
 
     auto toJS = [&](const char* s) -> JSValue {
-        return s ? jsString(vm, sqliteText(s)) : jsNull();
+        return s ? jsString(vm, sqliteText(s).releaseImpl()) : jsNull();
     };
 
     MarkedArgumentBuffer args;
@@ -2347,7 +2347,7 @@ void JSDatabaseSyncPrototype::finishCreation(VM& vm, JSGlobalObject* globalObjec
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSDatabaseSync::info(), JSDatabaseSyncPrototypeTableValues, *this);
     // Symbol.dispose — swallow errors if not open, matching Node.js.
-    putDirectNativeFunction(vm, globalObject, vm.propertyNames->disposeSymbol, 0, jsDatabaseSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
+    putDirectNativeFunction(vm, globalObject, JSC::Identifiers::disposeSymbol(), 0, jsDatabaseSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
 }
 
 // ─── DatabaseSync constructor ───────────────────────────────────────────────
@@ -2392,7 +2392,7 @@ static bool validateDatabasePath(JSGlobalObject* globalObject, ThrowScope& scope
             RETURN_IF_EXCEPTION(scope, false);
             if (!rejectNul(out))
                 return false;
-            if (!WTF::URL(out).isValid()) {
+            if (!WTF::URL(out.impl()).isValid()) {
                 Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_URL, "Invalid URL"_s);
                 return false;
             }
@@ -2507,8 +2507,8 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSDatabaseSyncConstructor::construct(JSG
     // Node attaches Symbol.for('sqlite-type') → 'node:sqlite' to every
     // instance via the InstanceTemplate so userland can sniff the
     // flavour of a DatabaseSync without an `instanceof` across realms.
-    auto typeSym = Identifier::fromUid(vm.symbolRegistry().symbolForKey("sqlite-type"_s));
-    db->putDirect(vm, typeSym, jsString(vm, String("node:sqlite"_s)), 0);
+    auto typeSym = Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"sqlite-type"_si));
+    db->putDirect(vm, typeSym, jsString(vm, String("node:sqlite"_s).releaseImpl()), 0);
 
     if (openImmediately) {
         db->open(globalObject, scope);
@@ -2528,7 +2528,7 @@ JSDatabaseSyncConstructor* JSDatabaseSyncConstructor::create(VM& vm, JSGlobalObj
 void JSDatabaseSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "Database"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 
@@ -3064,7 +3064,7 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncColumns, (JSGlobalObject * globalObject,
         JSObject* col = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
         RETURN_IF_EXCEPTION(scope, {});
         auto putStr = [&](ASCIILiteral key, const char* val) {
-            col->putDirect(vm, Identifier::fromString(vm, key), val ? jsString(vm, sqliteText(val)) : jsNull(), 0);
+            col->putDirect(vm, Identifier::fromString(vm, key), val ? jsString(vm, sqliteText(val).releaseImpl()) : jsNull(), 0);
         };
         // On the dlopen path these are stubbed to return nullptr when the
         // loaded library was built without SQLITE_ENABLE_COLUMN_METADATA.
@@ -3155,7 +3155,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncSourceSQL, (JSGlobalObject * globalObjec
         return throwNodeState(globalObject, scope, "statement has been finalized"_s);
     }
     const char* sql = sqlite3_sql(self->statement());
-    return JSValue::encode(jsString(vm, sqliteText(sql ? sql : "")));
+    return JSValue::encode(jsString(vm, sqliteText(sql ? sql : "").releaseImpl()));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
@@ -3172,7 +3172,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObj
         throwSqliteMessage(globalObject, scope, SQLITE_NOMEM, "Expanded SQL text would exceed configured limits"_s);
         return {};
     }
-    return JSValue::encode(jsString(vm, sqliteText(expanded.get())));
+    return JSValue::encode(jsString(vm, sqliteText(expanded.get()).releaseImpl()));
 }
 
 static const HashTableValue JSStatementSyncPrototypeTableValues[] = {
@@ -3194,7 +3194,7 @@ void JSStatementSyncPrototype::finishCreation(VM& vm, JSGlobalObject* globalObje
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSStatementSync::info(), JSStatementSyncPrototypeTableValues, *this);
-    putDirectNativeFunction(vm, globalObject, vm.propertyNames->disposeSymbol, 0, jsStatementSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
+    putDirectNativeFunction(vm, globalObject, JSC::Identifiers::disposeSymbol(), 0, jsStatementSyncDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
 }
 
 JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSStatementSyncConstructor::call(JSGlobalObject* globalObject, CallFrame*)
@@ -3221,7 +3221,7 @@ JSStatementSyncConstructor* JSStatementSyncConstructor::create(VM& vm, JSGlobalO
 void JSStatementSyncConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
     Base::finishCreation(vm, 0, "Statement"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 
@@ -3265,8 +3265,8 @@ GCClient::IsoSubspace* JSStatementSyncIterator::subspaceForImpl(VM& vm)
 static inline JSObject* createIterResult(VM& vm, JSGlobalObject* globalObject, bool done, JSValue value)
 {
     JSObject* result = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-    result->putDirect(vm, vm.propertyNames->done, jsBoolean(done), 0);
-    result->putDirect(vm, vm.propertyNames->value, value, 0);
+    result->putDirect(vm, JSC::Identifiers::doneAtom(), jsBoolean(done), 0);
+    result->putDirect(vm, JSC::Identifiers::valueAtom(), value, 0);
     return result;
 }
 
@@ -3516,7 +3516,7 @@ void JSNodeSqliteSessionPrototype::finishCreation(VM& vm, JSGlobalObject* global
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSNodeSqliteSession::info(), JSNodeSqliteSessionPrototypeTableValues, *this);
-    putDirectNativeFunction(vm, globalObject, vm.propertyNames->disposeSymbol, 0, jsSessionDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
+    putDirectNativeFunction(vm, globalObject, JSC::Identifiers::disposeSymbol(), 0, jsSessionDispose, ImplementationVisibility::Public, NoIntrinsic, 0);
 }
 
 const ClassInfo JSNodeSqliteSessionConstructor::s_info = { "Session"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSNodeSqliteSessionConstructor) };
@@ -3545,7 +3545,7 @@ JSNodeSqliteSessionConstructor* JSNodeSqliteSessionConstructor::create(VM& vm, J
 void JSNodeSqliteSessionConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
     Base::finishCreation(vm, 0, "Session"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 
@@ -4004,7 +4004,7 @@ JSNodeSqliteTagStoreConstructor* JSNodeSqliteTagStoreConstructor::create(VM& vm,
 void JSNodeSqliteTagStoreConstructor::finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
 {
     Base::finishCreation(vm, 0, "SQLTagStore"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 

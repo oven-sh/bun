@@ -1107,6 +1107,7 @@ static ALWAYS_INLINE bool tryAppendDenseElements(MarkedArgumentBuffer& elements,
     auto* butterfly = asArray(list)->butterfly();
     for (auto& element : std::span { butterfly->contiguous().data(), butterfly->publicLength() }) {
         if (!element) [[unlikely]] {
+            elements.overflowCheckNotNeeded();
             elements.clear();
             return false;
         }
@@ -1157,7 +1158,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalO
             args.append(element);
             return true;
         });
-        RETURN_IF_EXCEPTION(throwScope, {});
+        RETURN_IF_EXCEPTION(throwScope, (args.overflowCheckNotNeeded(), encodedJSValue()));
     }
     if (args.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, throwScope);
@@ -1205,7 +1206,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalO
     if (byteLength == 0) {
         RELEASE_AND_RETURN(throwScope, constructBufferEmpty(lexicalGlobalObject));
     } else if (byteLength > MAX_ARRAY_BUFFER_SIZE) [[unlikely]] {
-        throwRangeError(lexicalGlobalObject, throwScope, makeString("JavaScriptCore typed arrays are currently limited to "_s, MAX_ARRAY_BUFFER_SIZE, " bytes. To use an array this large, use an ArrayBuffer instead. If this is causing issues for you, please file an issue in Bun's GitHub repository."_s));
+        throwRangeError(lexicalGlobalObject, throwScope, makeString("JavaScriptCore typed arrays are currently limited to "_s, MAX_ARRAY_BUFFER_SIZE, " bytes. To use an array this large, use an ArrayBuffer instead. If this is causing issues for you, please file an issue in Bun's GitHub repository."_s).impl());
         return {};
     }
 
@@ -1605,7 +1606,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObjec
     size_t limit = castedThis->byteLength();
     bool hasOwnLength = false;
     if (castedThis->structure()->maxOffset() != invalidOffset) [[unlikely]] {
-        if (JSValue length = castedThis->getDirect(vm, vm.propertyNames->length); length && length.isUInt32()) {
+        if (JSValue length = castedThis->getDirect(vm, JSC::Identifiers::lengthAtom()); length && length.isUInt32()) {
             limit = length.asUInt32();
             hasOwnLength = true;
         }
@@ -2202,7 +2203,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_inspectBody(JSC::JSGlobalOb
     }
     if (!any) result.append(' ');
     result.append('>');
-    return JSValue::encode(JSC::jsString(vm, result.toString()));
+    return JSValue::encode(JSC::jsString(vm, result.toString().impl()));
 }
 
 static JSC::EncodedJSValue jsBufferPrototypeFunction_lastIndexOfBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSArrayBufferView>::ClassParameter castedThis)
@@ -3150,7 +3151,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_slice, (JSGlobalObject * lexi
     if (auto* view = dynamicDowncast<JSUint8Array>(callFrame->thisValue()); view && view->getPrototypeDirect() == lexicalGlobalObject->typedArrayPrototype(TypeUint8)) [[unlikely]] {
         auto& vm = JSC::getVM(lexicalGlobalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
-        JSValue subarray = view->get(lexicalGlobalObject, vm.propertyNames->subarray);
+        JSValue subarray = view->get(lexicalGlobalObject, JSC::Identifiers::subarrayAtom());
         RETURN_IF_EXCEPTION(scope, {});
         JSValue result = JSC::call(lexicalGlobalObject, subarray, view, ArgList(callFrame), "this.subarray is not a function"_s);
         RETURN_IF_EXCEPTION(scope, {});
@@ -4051,7 +4052,7 @@ void JSBufferPrototype::finishCreation(VM& vm, JSC::JSGlobalObject* globalThis)
     ALIAS("writeBigUint64BE", "writeBigUInt64BE");
     ALIAS("writeBigUint64LE", "writeBigUInt64LE");
 
-    this->putDirect(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s)), this->getDirect(vm, Identifier::fromString(vm, "inspect"_s)), PropertyAttribute::Builtin | 0);
+    this->putDirect(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.util.inspect.custom"_si)), this->getDirect(vm, Identifier::fromString(vm, "inspect"_s)), PropertyAttribute::Builtin | 0);
 }
 #undef ALIAS
 
@@ -4085,7 +4086,7 @@ const ClassInfo JSBufferConstructor::s_info = { "Buffer"_s, &Base::s_info, &jsBu
 void JSBufferConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSC::JSObject* prototype)
 {
     Base::finishCreation(vm, 3, "Buffer"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     putDirectWithoutTransition(vm, Identifier::fromString(vm, "poolSize"_s), jsNumber(64 * 1024));
 }
 
@@ -4255,7 +4256,7 @@ static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlob
         auto arg_string = distinguishingArg.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(throwScope, {});
         auto message = makeString("The first argument must be of type string or an instance of Buffer, ArrayBuffer, Array or an Array-like object. Received "_s, arg_string);
-        return throwVMTypeError(globalObject, throwScope, message);
+        return throwVMTypeError(globalObject, throwScope, message.impl());
     } else if (distinguishingArg.isCell()) {
         auto type = distinguishingArg.asCell()->type();
         switch (type) {
@@ -4352,8 +4353,8 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
         return;
     globalObject->remainingBufferDeprecationChecks = 0;
     Bun::Process::emitWarning(globalObject,
-        jsString(vm, String("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead."_s)),
-        jsString(vm, String("DeprecationWarning"_s)), jsString(vm, String("DEP0005"_s)), jsUndefined());
+        jsString(vm, String("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead."_s).releaseImpl()),
+        jsString(vm, String("DeprecationWarning"_s).releaseImpl()), jsString(vm, String("DEP0005"_s).releaseImpl()), jsUndefined());
 }
 
 static NEVER_INLINE JSC::EncodedJSValue createBufferAfterDeprecationCheck(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, JSValue newTarget)

@@ -70,7 +70,7 @@ extern "C" void Bun__useLocaleOfEnvironment()
         // In these JSC makes a dotless i of "I".toLocaleLowerCase(). V8 gives "i", so code that calls it on identifiers works in Node.
         bool hasDotlessI = tag == "tr"_s || tag == "az"_s || tag.startsWith("tr-"_s) || tag.startsWith("az-"_s);
         if (!tag.isEmpty() && !hasDotlessI)
-            WTF::overrideUserPreferredLanguages({ tag });
+            WTF::overrideUserPreferredLanguages({ tag.releaseImpl() });
         return;
     }
 }

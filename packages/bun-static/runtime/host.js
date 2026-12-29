@@ -78,7 +78,9 @@ function ask(what, ...values) {
   // The engine may get to a built-in that an open program has replaced.
   __open && engineLeads ? ($c_host_text("answer"), sendPrimitive(what)) : $c_host_text(what);
   try {
-    for (const value of values) sendAsked(value, names);
+    for (const value of values)
+      // As a mere number, the id would not keep a collection from releasing the handle.
+      what === "same" && $is(value, "host") ? $c_host_reference(Tag.HOST, idOf(value)) : sendAsked(value, names);
     return answer();
   } catch (error) {
     throw ($c_host_drop_message(), error);
@@ -553,8 +555,10 @@ function sweepTables() {
   ($c_host_tidy(), $c_weak_note_handles(handles));
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
   forgetContexts();
-  const isYoung = !__inParts && sweepAt > 0 && sweepAt < fullSweepAt;
   const before = handleCount;
+  // Each collection of a closed program lets go of handles too.
+  if (!__open) handleCount -= $c_weak_take_dead_handles();
+  const isYoung = !__inParts && sweepAt > 0 && sweepAt < fullSweepAt;
   for (let n = 0, count = isYoung ? youngIds.length : handles.length; n < count; n++) {
     const id = isYoung ? $at(youngIds, n) | 0 : n;
     const handle = $at(handles, id);
@@ -934,8 +938,8 @@ function strictEquals(a, b) {
   // The dead key of a weak collection has no class, so it passes for the one that is not tested for.
   if (($is(a, "host") && $c_weak_is_dead(a)) || ($is(a, "shared") && $c_weak_is_dead(a))) return false;
   if ($is(a, "shared") && $is(b, "shared")) return a.$$path === b.$$path;
-  if ($is(a, "host") && $is(b, "shared")) return ask("same", a.$$value, b.$$path) === "true";
-  if ($is(a, "shared") && $is(b, "host")) return ask("same", b.$$value, a.$$path) === "true";
+  if ($is(a, "host") && $is(b, "shared")) return ask("same", a, b.$$path) === "true";
+  if ($is(a, "shared") && $is(b, "host")) return ask("same", b, a.$$path) === "true";
   return $operator(a, b, "identical");
 }
 function instanceOf(o, C) {

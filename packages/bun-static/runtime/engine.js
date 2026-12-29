@@ -8,7 +8,7 @@ function bridge(roots, units, open) {
   let isInPreload = binding.isInPreload();
   /** Static code only hears of their last changes with the request behind them. */
   let tellsOfPreloads = isInPreload;
-  const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect } = binding;
+  const { idOf, handlerOf, newWrapper, wrapperAt, setKnownLength, setPosition, collect } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
   const { Function, Promise, fetch, performance, structuredClone } = globalThis;
@@ -2551,7 +2551,7 @@ function bridge(roots, units, open) {
     "an odd delay": delay => void setTimeout(() => {}, delay).close(),
     "this exit code": code => ((process.exitCode = code), process.exitCode),
     "listing the properties of a built-in": path => ["", ...Object.getOwnPropertyNames(builtin(path))].join("\n"),
-    same: (id, path) => hostAt(id) === builtin(path),
+    same: (o, path) => o === builtin(path),
   };
   /** Those that run the static ones with the same ids. */
   const [timers, rejections] = [new Map(), new Map()];

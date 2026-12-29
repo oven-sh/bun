@@ -1129,7 +1129,7 @@ struct Message {
     Tag tag = (Tag)number();
     if (tag == Tag::Number) return JSC::jsNumber(JSC::purifyNaN(number()));
     if (tag == Tag::String) return string();
-    if (tag == Tag::Host) return BRIDGE.hosts.real(number()) ?: JSC::jsUndefined();
+    if (tag == Tag::Host) return BRIDGE.hosts.real(BRIDGE.hosts.checked(number())) ?: JSC::jsUndefined();
     if (tag == Tag::Static) return object();
     return tag == Tag::Undefined ? JSC::jsUndefined() : tag == Tag::Null ? JSC::jsNull() : tag <= Tag::True ? JSC::jsBoolean(tag == Tag::True) : other(tag);
   }
@@ -2127,7 +2127,6 @@ BINDING(idOf) { return ARGUMENT(0).isObject() ? static_id(JSC::asObject(ARGUMENT
 BINDING(handlerOf) { return (ARGUMENT(0).isObject() ? handler_of(JSC::asObject(ARGUMENT(0))) : nullptr) ?: JSC::jsUndefined(); }
 BINDING(newWrapper) { return new_wrapper(JSC::asObject(ARGUMENT(0)), ARGUMENT(1).asNumber()); }
 BINDING(wrapperAt) { return wrapper_at(ARGUMENT(0).asNumber()) ?: JSC::jsUndefined(); }
-BINDING(hostAt) { return BRIDGE.hosts.real(ARGUMENT(0).asNumber()) ?: JSC::jsUndefined(); }
 BINDING(setKnownLength) { return downcast<StaticTierArray>(ARGUMENT(0))->setKnownLength(ARGUMENT(1).asNumber()), ARGUMENT(1); }
 BINDING(setPosition) {
   if (JSObject* o = ARGUMENT(0).getObject(); o && BRIDGE.hosts.id_of(o) >= 0) JSC::gcProtect(o), BRIDGE.hosts.add_builtin(o, ARGUMENT(1).asNumber());
@@ -2513,7 +2512,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   auto& vm = realm->vm();
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
-  X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(collect)
+  X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(collect)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(rememberObject) X(takeChangedObject) X(rememberFinding) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)

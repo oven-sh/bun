@@ -196,7 +196,7 @@ static void consider_parking(auto&& ids, u64 least, auto park) {
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
   if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
   for (u32 id : ids)
-    if (u64 form = hosts[id].has_object() ? hosts.form_of(hosts[id].object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
+    if (u64 form = hosts.slots[id].has_object() ? hosts.form_of(hosts.slots[id].object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
   // The identity of a weak key matters.
   JSC::MarkedArgumentBuffer keys;
   if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;

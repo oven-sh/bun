@@ -179,7 +179,7 @@ static i64 host_method(u64 id, P key) {
   if (member.kind >= Bridge::Member::GETTER && member.key == P_R(key) && member.structure.get() == o->structure()) return -1;
   JSValue x = member.above.size() ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
-  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
+  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts.slots[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
   return BRIDGE.hosts.use(member.id);
 }
 static B host_write_element(u64 id, u64 n, f64 x) {

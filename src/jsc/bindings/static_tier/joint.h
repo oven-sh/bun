@@ -169,8 +169,8 @@ struct Joint final : JSC::HeapAnalyzer {
     for (R p : storage) put_bit(live_bits, p, false);
     return bytes <= 0;
   }
-  void put_back(Marker& m, B keeps_all) {
-    for (u32 kind : { EXPOSED, EXPOSED_IDS, HANDLES }) {
+  void put_back(Marker& m, B keeps_all, std::initializer_list<u32> kinds = { EXPOSED, EXPOSED_IDS, HANDLES }) {
+    for (u32 kind : kinds) {
       auto [list, taken] = tables[kind];
       if (taken.empty()) continue;
       for (Elements all(list); auto [o, at] : taken)
@@ -243,9 +243,30 @@ struct Joint final : JSC::HeapAnalyzer {
     least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
     if (tables[HANDLES].list) patience.whole_at = collections;
   }
+  // An entry of a weak table, or a WeakRef, would notice that its handle has been replaced. Returns whether it has marked any.
+  B mark_weak_handles(Marker& m) {
+    if (waiting->isEmpty()) return false;
+    WTF::Vector<u32, 4> tags;
+    for (auto [o, at] : tables[HANDLES].taken) tags.appendIfNotContains((u32)TAG(R_P(o)));
+    B has_marked = false;
+    for (Waiting w : *waiting) if (m.is_dead(w.key) && tags.contains((u32)TAG(R_P(w.key)))) has_marked = true, m.mark(w.key);
+    return has_marked;
+  }
+  // A handle of a closed program has nothing but its id, so a new one can take its place. It goes once static code has dropped it, whatever becomes of its object.
+  void release_handles(Marker& m) {
+    List<u64> ids = ids_under_way();
+    for (auto [o, at] : tables[HANDLES].taken) if (ids.size() && m.is_dead(o) && std::ranges::binary_search(ids, tagged(Tag::Host, at))) m.mark(o);
+    (*go_on)(false);
+    // A long chain of entries would take a round for each.
+    for (u32 round = 0; mark_weak_handles(m); (*go_on)(false)) if (++round == 4) return put_back(m, true, { HANDLES });
+    for (auto [o, at] : tables[HANDLES].taken) if (auto slot = BRIDGE.hosts.slots[at]; m.is_dead(o) && slot.has_object()) measure_again(slot.object, at);
+    put_back(m, false, { HANDLES });
+    BRIDGE.swept_at = collections;
+  }
   void keep_all(Marker& m) {
-    put_back(m, true), mark_heirs(m), is_joint = false;
+    put_back(m, true, { EXPOSED, EXPOSED_IDS }), mark_heirs(m), is_joint = false;
     for (P owner : BRIDGE.shared.values()) m.mark(P_V(owner));
+    program.realm || !tables[HANDLES].list ? put_back(m, true, { HANDLES }) : release_handles(m);
   }
 
   // On the engine's stack
@@ -496,7 +517,9 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   i64 survived = marked_bytes + marked_bulk;
   least_marked = i64_min(least_marked, survived), survived -= joint.is_asked_for * least_marked;
   if (!joint.extent && !m.is_young() && survived > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
-  if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
+  // Or "release_handles" would hardly ever be tested.
+  B is_left_out = is_tested && !program.realm && collections % 2;
+  if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || (!is_left_out && joint.leads_to(m, young_cost))) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
     i64 large = large_since_joint;

@@ -223,9 +223,9 @@ public:
   void check_hosts(void) {
     Hosts& hosts = BRIDGE.hosts;
     u64 parked = 0;
-    for (u32 id = 1; id < hosts.size(); parked += hosts[id++].is_parked(), work += 20)
-      if (i32 found = hosts[id].has_object() ? hosts.id_of(hosts[id].object) : -1; found >= 0) need(found == (i32)id, "an object of the engine does not lead to its id");
-    for (u32 id : BRIDGE.free_ids) need(!hosts[id], "an id in use is free");
+    for (u32 id = 1; id < hosts.size(); parked += hosts.slots[id++].is_parked(), work += 20)
+      if (i32 found = hosts.slots[id].has_object() ? hosts.id_of(hosts.slots[id].object) : -1; found >= 0) need(found == (i32)id, "an object of the engine does not lead to its id");
+    for (u32 id : BRIDGE.free_ids) need(!hosts.slots[id], "an id in use is free");
     count(PARKED, parked);
   }
   void check_pages(void) {

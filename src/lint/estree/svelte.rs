@@ -19,7 +19,7 @@ use crate::ast::svelte::{
     SvelteTag, decode_character_references, html_comment_value,
 };
 use crate::ast::{File, Node, StmtKind};
-use crate::span::Span;
+use crate::span::{Domain, Span};
 use bun_core::strings;
 
 /// A component node's `type`.
@@ -102,6 +102,15 @@ impl<'a> VNode<'a> {
     #[inline]
     pub(crate) fn is_in_component(self) -> bool {
         matches!(self.part, Part::Svelte(_) | Part::Generic)
+    }
+
+    /// The text that its range is in.
+    #[inline]
+    pub(crate) fn domain(self) -> Domain {
+        match self.is_in_component() {
+            true => Domain::Original,
+            false => Domain::Linted,
+        }
     }
 
     /// ESTree's `parent` in the tree of [`VNode::svelte_program`], if the file is a component's program. Otherwise

@@ -1,9 +1,44 @@
 //! The order in which ESLint visits the nodes that selectors match.
 
+use super::matcher::Children;
 use super::{EsNode, Phase};
-use crate::estree::VNode;
+use crate::ast::File;
+use crate::estree::{Dialect, VNode};
 use smallvec::SmallVec;
 use std::cmp::{Ordering, Reverse};
+
+impl<'a> EsNode<'a> {
+    /// Calls `visit` with each node of the tree that svelte-eslint-parser has for the component that `file` is the
+    /// program of, whenever ESLint calls listeners for the node: on entering it, and on leaving it after its children.
+    ///
+    /// [`EsNode::for_each_at`] only knows the program, which has neither the markup nor the component's `Program`, and
+    /// has nodes for a component's name and a spread attribute that aren't in the tree.
+    pub fn for_each_in_component(file: &'a File<'a>, mut visit: impl FnMut(EsNode<'a>, Phase)) {
+        let dialect = Dialect::of(file);
+        let mut open: SmallVec<[(EsNode<'a>, Children<'a>); 16]> = SmallVec::new();
+        let mut entered = Some(VNode::svelte_program(file));
+        loop {
+            if let Some(node) = entered {
+                let node_type = node.node_type();
+                let found = EsNode {
+                    node,
+                    node_type,
+                    dialect,
+                };
+                visit(found, Phase::Enter);
+                open.push((found, Children::new(node, node_type, dialect)));
+            }
+            let Some((innermost, children)) = open.last_mut() else {
+                return;
+            };
+            entered = children.next();
+            if entered.is_none() {
+                visit(*innermost, Phase::Exit);
+                open.pop();
+            }
+        }
+    }
+}
 
 /// Where `a` is in the tree relative to `b`.
 enum Relation {

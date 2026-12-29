@@ -228,6 +228,7 @@ export default [...svelte.configs.recommended];
 Rules see a component as `svelte-eslint-parser` 1.9 presents it: the same nodes, tokens, scopes and positions. On a component:
 
 - The [`eslint-plugin-svelte` rules](/lint/rules#svelte) that Bun has run natively instead of the package's, under whatever name the config gives the plugin, and so does its processor, `processor: "svelte/svelte"`. So do ESLint's core rules and the other built-in rules.
+- The selectors of [`no-restricted-syntax`](/lint/rules/eslint/no-restricted-syntax) match the markup too: `SvelteHTMLComment` matches every HTML comment, and `SvelteElement[name.name="button"]` every `<button>`.
 - Other plugins' rules run in JavaScript, on the same tree, if the installed `eslint` runs no rule on the component. Their `getStyleContext`, `getStyleSelectorAST`, `styleNodeLoc`, `styleNodeRange` and `styleSelectorNodeLoc` services come from the `svelte-eslint-parser` 1.x that the config's parser resolves, if the parser's `meta.version` is that package's version.
 - `svelte/no-unused-props`, `svelte/require-store-reactive-access` and `svelte/no-navigation-without-resolve` read types if `parserOptions` has `project` or `projectService` and `@typescript-eslint/parser` reads the scripts. Bun generates the same TypeScript for the component that `svelte-eslint-parser` generates for them.
 - `svelte/no-unused-svelte-ignore` compiles the component with the project's `svelte/compiler` and preprocessors, which is JavaScript. It only does so if the config file loads `eslint-plugin-svelte`.

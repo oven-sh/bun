@@ -6451,6 +6451,32 @@ describe.concurrent("eslint-plugin-svelte's native rules", () => {
         ];
       },
     ),
+    ...[
+      ["SvelteElement", "Program", 0, false],
+      ["SvelteStartTag", "SvelteElement", 1, false],
+      ["SvelteElement", "SvelteStartTag", 2, true],
+      ["SvelteElement:exit", "SvelteStartTag:exit", 2, false],
+      ["SvelteStartTag:exit", "SvelteElement:exit", 1, true],
+      ["SvelteElement:exit", "Program:exit", 0, true],
+    ].flatMap(([selector, key, on, isNativeFirst]) =>
+      [true, false].map(isLocalFirst => [
+        `on a node of the markup by a selector of the options, \`${selector}\` and \`${key}\`: ${isLocalFirst ? "ESLint's first" : "ESLint's last"}`,
+        "<br>a",
+        [
+          "Program",
+          0,
+          5,
+          [
+            ["SvelteElement", 0, 4, [["SvelteStartTag", 0, 4, [["SvelteName", 1, 3]]]]],
+            ["SvelteText", 4, 5],
+          ],
+        ],
+        { "no-restricted-syntax": ["error", selector] },
+        [key, on, 0],
+        isNativeFirst ? ["no-restricted-syntax", "local/local"] : ["local/local", "no-restricted-syntax"],
+        isLocalFirst,
+      ]),
+    ),
   ] as [
     string,
     string,
@@ -6555,6 +6581,66 @@ describe.concurrent("eslint-plugin-svelte's native rules", () => {
           ],
         ]
       `);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  // What ESLint 10.16.0 reports with svelte-eslint-parser 1.13.0. The program that Bun lints has a `MemberExpression`
+  // for the component's name and a `SpreadElement` for the attribute, which aren't in that tree.
+  test(
+    "no-restricted-syntax matches its selectors with the component's tree",
+    async () => {
+      const text = [
+        "<script>",
+        "  let { items, id, ...rest } = $props();",
+        "</script>",
+        "",
+        "<!-- note -->",
+        "{#each items as item}",
+        '  <Menu.Item {id} {...rest} class="a {item}">text</Menu.Item>',
+        "{/each}",
+        "",
+      ].join("\n");
+      const selectors = [
+        "Program",
+        "Program:exit",
+        "SvelteHTMLComment:not([value=/^\\s*eslint-/])",
+        "SvelteEachBlock > SvelteElement",
+        "SvelteElement:exit",
+        "SvelteStartTag",
+        'SvelteAttribute[key.name="class"]',
+        "SvelteText",
+        "SvelteShorthandAttribute > .key",
+        "SvelteElement Identifier",
+        "MemberExpression",
+        "SpreadElement",
+        "CallExpression",
+      ];
+      const options = selectors.map(selector => ({ selector, message: selector }));
+      const files = component(text, { "no-restricted-syntax": ["error", ...options] });
+      const result = await lint(files, ["-f", "json"], []);
+      const [{ messages }] = JSON.parse(result.raw);
+      expect(messages.map(it => `${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`)).toEqual([
+        "1:1-9:1 Program",
+        "1:1-1:9 SvelteStartTag",
+        "1:1-9:1 Program:exit",
+        "2:32-2:40 CallExpression",
+        "3:10-5:1 SvelteText",
+        "5:1-5:14 SvelteHTMLComment:not([value=/^\\s*eslint-/])",
+        "5:14-6:1 SvelteText",
+        "7:3-7:62 SvelteEachBlock > SvelteElement",
+        "7:3-7:46 SvelteStartTag",
+        "7:3-7:62 SvelteElement:exit",
+        "7:4-7:8 SvelteElement Identifier",
+        "7:15-7:17 SvelteElement Identifier",
+        "7:15-7:17 SvelteShorthandAttribute > .key",
+        "7:15-7:17 SvelteElement Identifier",
+        "7:23-7:27 SvelteElement Identifier",
+        '7:29-7:45 SvelteAttribute[key.name="class"]',
+        "7:39-7:43 SvelteElement Identifier",
+        "7:46-7:50 SvelteText",
+      ]);
       expect(result.exitCode).toBe(1);
     },
     timeout,

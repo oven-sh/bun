@@ -52,7 +52,10 @@ impl Rule for NoRestrictedSyntax {
         Ok(())
     }
 
-    fn narrow<'a>(&self, _: &'a File<'a>) -> On {
+    fn narrow<'a>(&self, file: &'a File<'a>) -> On {
+        if file.svelte().is_some() {
+            return On::new().finish();
+        }
         let tags = self.restrictions.iter().fold(NodeTags::EMPTY, |tags, it| tags | it.selector.listens_to());
         On::new().nodes(tags).finish()
     }
@@ -77,6 +80,9 @@ impl Rule for NoRestrictedSyntax {
     }
 
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
+        if cx.file().svelte().is_some() {
+            return self.finish_component(cx);
+        }
         let mut found = std::mem::take(&mut cx.state);
         if self.restrictions.len() > 1 {
             let phase = |i: usize| self.restrictions.get(i).map_or(Phase::Enter, |it| it.selector.phase());
@@ -84,10 +90,37 @@ impl Rule for NoRestrictedSyntax {
         }
         for (node, i) in found {
             if let Some(restriction) = self.restrictions.get(i) {
-                cx.report(node, RESTRICTED_SYNTAX)
-                    .data("message", restriction.message.to_vec())
-                    .listened_as(node, restriction.selector.source());
+                drop(restriction.report(node, cx));
             }
         }
+    }
+}
+
+impl NoRestrictedSyntax {
+    /// A component's tree is svelte-eslint-parser's, which isn't the one that the program's nodes make.
+    fn finish_component<'a>(&self, cx: &Cx<'a, Self>) {
+        EsNode::for_each_in_component(cx.file(), |it, phase| {
+            if cx.has_thrown_for_selector() {
+                return;
+            }
+            for restriction in self.restrictions.iter().filter(|it| it.selector.phase() == phase) {
+                match restriction.selector.test(it) {
+                    Ok(true) => drop(restriction.report(it, cx).when(match phase {
+                        Phase::Enter => When::Entering,
+                        Phase::Exit => When::Leaving,
+                    })),
+                    Ok(false) => {}
+                    Err(error) => cx.throw_for_selector(&error),
+                }
+            }
+        });
+    }
+}
+
+impl Restriction {
+    fn report<'a>(&self, node: EsNode<'a>, cx: &Cx<'a, NoRestrictedSyntax>) -> Report<'a> {
+        cx.report(node, RESTRICTED_SYNTAX)
+            .data("message", self.message.to_vec())
+            .listened_as(node, self.selector.source())
     }
 }

@@ -357,7 +357,7 @@ impl<'a> VNode<'a> {
         parent.for_each_child(|child| {
             if is_found || child == self {
                 is_found = true;
-            } else if child.span() == span {
+            } else if child.domain() == self.domain() && child.span() == span {
                 twin = twin.saturating_add(1);
             }
         });

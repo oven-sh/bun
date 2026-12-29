@@ -14,7 +14,7 @@ deprecated: false
 
 Sometimes you want to ban one piece of the language in your project and there's no rule for it, like `for..in` loops, TypeScript enums, or a call to one function with one kind of argument. This rule takes a list of selectors and reports every syntax tree node that matches one.
 
-A selector names an ESTree node type, such as `ForInStatement`, and can narrow it down the way a CSS selector does: by attribute (`[name="eval"]`), by parent (`A > B`), by ancestor (`A B`), or with `:not()`, `:is()` and `:has()`. TypeScript syntax uses typescript-eslint's node types, such as `TSEnumDeclaration`.
+A selector names an ESTree node type, such as `ForInStatement`, and can narrow it down the way a CSS selector does: by attribute (`[name="eval"]`), by parent (`A > B`), by ancestor (`A B`), or with `:not()`, `:is()` and `:has()`. TypeScript syntax uses typescript-eslint's node types, such as `TSEnumDeclaration`. The markup of a [Svelte component](/lint/plugins#svelte) uses svelte-eslint-parser's, such as `SvelteElement`.
 
 The rule does nothing until you give it a selector.
 

@@ -1962,8 +1962,8 @@ fn identifier_at<'a>(node: Node<'a>, span: Span, mut twin: u8) -> Option<VNode<'
 fn from_es_node<'a>(file: &'a File<'a>, node: VNode<'a>) -> OfNode {
     let (node_type, span) = node.type_and_span();
     let names = Some((node_type.name(), node_type.exit_name()));
-    match node.base() {
-        Node::File(_) => OfNode {
+    match node_type {
+        crate::estree::NodeType::Program => OfNode {
             span: program_in_file(file),
             nesting: Some(0),
             twin: 0,
@@ -1971,7 +1971,7 @@ fn from_es_node<'a>(file: &'a File<'a>, node: VNode<'a>) -> OfNode {
             is_program: true,
         },
         _ => OfNode {
-            span: in_file(file, Domain::Linted, span),
+            span: in_file(file, node.domain(), span),
             nesting: Some(nesting_of(file, node, span)),
             twin: node.twin(span),
             names,
@@ -1980,11 +1980,14 @@ fn from_es_node<'a>(file: &'a File<'a>, node: VNode<'a>) -> OfNode {
     }
 }
 
-/// How many of the ancestors of `node`, whose program range is `span`, ESLint has with that range: in the program, and
-/// where the program has `node` as a component's code, in the component around that code. Synthesized nodes aren't
-/// ancestors ([`Node::is_hidden`]).
+/// How many of the ancestors of `node`, whose range is `span`, ESLint has with that range: in the program, and where the
+/// program has `node` as a component's code, in the component around that code. Synthesized nodes aren't ancestors
+/// ([`Node::is_hidden`]).
 fn nesting_of<'a>(file: &'a File<'a>, node: VNode<'a>, span: Span) -> u8 {
-    let span = in_file(file, Domain::Linted, span);
+    if let Some(node) = node.svelte() {
+        return node.nesting().unwrap_or(0);
+    }
+    let span = in_file(file, node.domain(), span);
     let mut count = 0;
     let mut at = node;
     while let Some(parent) = at.parent() {

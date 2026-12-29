@@ -47,7 +47,7 @@ pub use listen::sort_as_called;
 use crate::ast::Node;
 use crate::estree::{Dialect, NodeType, VNode};
 use crate::rule::NodeTags;
-use crate::span::{Span, Spanned};
+use crate::span::{Domain, Span, Spanned};
 use matcher::Matcher;
 use program::{Id, Op, Program, TypeSet};
 use std::cell::Cell;
@@ -130,7 +130,7 @@ impl<'a> EsNode<'a> {
         }
     }
 
-    /// ESTree's `range`, in bytes.
+    /// ESTree's `range`, in bytes, in the text that [`Spanned::domain`] says.
     #[inline]
     pub fn span(self) -> Span {
         self.node.span()
@@ -142,7 +142,8 @@ impl<'a> EsNode<'a> {
     }
 
     /// Calls `visit` with each ESTree node that `node` produces, outer nodes before the ones inside them. Over all of a
-    /// file's nodes, that covers every ESTree node exactly once.
+    /// file's nodes, that covers every ESTree node exactly once, unless the file is a component's program: see
+    /// [`EsNode::for_each_in_component`].
     pub fn for_each_at(node: Node<'a>, mut visit: impl FnMut(EsNode<'a>)) {
         let dialect = Dialect::of(node.file());
         VNode::for_each_with_type_at(node, &mut |node, node_type| {
@@ -167,6 +168,15 @@ impl Spanned for EsNode<'_> {
     #[inline]
     fn span(&self) -> Span {
         EsNode::span(*self)
+    }
+
+    #[inline]
+    fn domain(&self) -> Domain {
+        self.node.domain()
+    }
+
+    fn nesting(&self) -> Option<u8> {
+        self.node.svelte()?.nesting()
     }
 }
 

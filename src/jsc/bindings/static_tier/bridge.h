@@ -2229,6 +2229,13 @@ BINDING(textOfData) {
   RELEASE_AND_RETURN(scope, ARGUMENT(4).isNumber() ? text_of_elements(o, ARGUMENT(1), ARGUMENT(2), indent, ARGUMENT(4).asNumber(), ARGUMENT(5).asNumber()) : text_of_data(o, ARGUMENT(1), ARGUMENT(2), indent));
 }
 // Changes whenever static code has run.
+// As JSON.rawJSON, for any text that a serializer has written.
+BINDING(rawJSON) {
+  JSObject* raw = JSC::JSRawJSONObject::tryCreate(realm->vm(), realm->rawJSONObjectStructure(), downcast<JSC::JSString>(ARGUMENT(0)));
+  if (!raw) die("out of memory");
+  return raw;
+}
+// Changes whenever static code has run.
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
 // Asks for a call of `follow` behind the message that is being read.
 BINDING(followLater) { return BRIDGE.has_promises = true, JSC::jsUndefined(); }
@@ -2513,7 +2520,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry) X(isLoopAlive) X(unexportedPrototype)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
-  X(addedKeys) X(release) X(releaseBytes) X(copySecureContext)
+  X(addedKeys) X(release) X(releaseBytes) X(copySecureContext) X(rawJSON)
 #undef X
   return binding;
 }

@@ -1398,10 +1398,10 @@ function bridge(roots, units, open) {
   SPECIAL.add(jsonResponse).add(getBuiltinModule);
   function respondWithJSON(value, options) {
     const text = request(Op.JSON, value);
-    if (text) return new Response(text, jsonResponse(null, options));
     // False means that the program has not looked at the value. Otherwise its toJSON has run already.
-    return jsonResponse(text === false ? value : { toJSON() {} }, options);
+    return text === false ? jsonResponse(value, options) : respondWithText(text, options);
   }
+  const respondWithText = (text, options) => jsonResponse(text ? binding.rawJSON(text) : { toJSON() {} }, options);
   const { __lookupGetter__ } = Object.prototype;
   const isInert = o => !isProxy(o) && !isStatic(o);
   const listedNames = Object.keys;
@@ -2766,6 +2766,7 @@ function bridge(roots, units, open) {
       const first = next();
       return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
     },
+    respondWithText,
     /** The operands have got their wrappers. */
     wrap() {},
     /** As "construct". It follows a plan for the copy of `data`. */

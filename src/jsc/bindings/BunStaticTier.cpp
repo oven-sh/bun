@@ -61,6 +61,7 @@
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSONObject.h>
+#include <JavaScriptCore/JSRawJSONObject.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>

@@ -1781,6 +1781,10 @@ export class Inference {
       )
     );
   }
+  #sendsJSON(c: Class) {
+    const { open, paths, realm } = this.snapshot;
+    return !open && realm.__mentions.sendsJSON && `${paths.get(c.singleton)}` === "Response,value,json";
+  }
   #runsInEngine(c: Class) {
     const { mixed, stubs } = this.snapshot;
     return (
@@ -1820,7 +1824,9 @@ export class Inference {
             ? "new"
             : READERS.test(`${this.snapshot.paths.get(c.singleton)}`.replaceAll(",value,", "."))
               ? "read"
-              : (c.host && !this.current.fn.prelude && shortcutOf(i.node?.callee?.property?.name)) || "call"
+              : this.#sendsJSON(c)
+                ? "json"
+                : (c.host && !this.current.fn.prelude && shortcutOf(i.node?.callee?.property?.name)) || "call"
         ],
       );
       if (i.op !== "call" && i.op !== "new") arm.accessor = callee.only;

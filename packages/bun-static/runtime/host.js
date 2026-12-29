@@ -817,7 +817,7 @@ function lacks(standIn, key) {
   const names = $is(standIn, "host") ? undefined : standIn.$$allNames;
   return !engineLeads && typeof key === "string" && names !== undefined && $c_str_find(names, `\n${key}\n`, 0) < 0;
 }
-/** infer.ts calls these for an operation on an object of the engine. The first four have the callee in their own place. */
+/** infer.ts calls these for an operation on an object of the engine. The first five have the callee in their own place. */
 const ON_HOST = {
   call: function callee(...args) {
     return engine("call", callee, this, ...args);
@@ -831,6 +831,13 @@ const ON_HOST = {
     if (printsTables && callee === console.table && $is(args[0], "object"))
       return showTo(callee, this, rowsOf(args[0]), args[1]);
     return showTo(callee, this, ...args);
+  },
+  /** Response.json only reads its value, so that is not exposed. */
+  json: function callee(...args) {
+    const value = args[0];
+    if ($is(value, "object") && !$is(value, "host") && !$is(value, "shared") && typeof value !== "function")
+      return respondWithText(originalStringify(value), args[1]);
+    return args.length ? engine("call", callee, this, value, args[1]) : engine("call", callee, this);
   },
   new: function callee(...args) {
     const made = newFromCopies(callee, args);
@@ -1418,6 +1425,19 @@ function newFromRecord(F, record, hasBody, body) {
     send(F);
     if (hasBody) send(body);
     if ($is(record, "plain")) $c_host_copy(record);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
+}
+function respondWithText(text, options) {
+  "use reserve";
+  "use shared";
+  if (!isFlatRecord(options, 1)) return engine("respondWithText", text, options);
+  $c_host_text("respondWithText");
+  try {
+    sendPrimitive(text);
+    if ($is(options, "plain")) $c_host_copy(options);
     return awaitEngine();
   } catch (error) {
     throw ($c_host_drop_message(), error);

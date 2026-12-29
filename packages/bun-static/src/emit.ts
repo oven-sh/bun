@@ -247,8 +247,7 @@ function staysSafe(type: Type, x: Node, step: Type) {
 const IS_SMALL_KEY = below(add(INDEX, 2 ** 30), 2 ** 31);
 const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
 const IS_STRAY = not(below(INDEX, 2 ** 32 - 1));
-/** As in object.h. */
-/** As in static_tier/object.h. */
+/** These are as in object.h. */
 const IS_LITERAL = 2;
 const PROTO_SETTER = 32;
 /** The word of that field in a `Description`. */

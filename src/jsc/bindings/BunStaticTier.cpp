@@ -494,6 +494,16 @@ RARE bool moveLoadedImage(Program& header)
     return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
 }
 
+// What runs during the build does not count.
+RARE bool mapCoverage()
+{
+    if (program.prebuilt == PREBUILDS)
+        return provide(COVERAGE, COVERAGE_SIZE);
+    int fd = open((P)(u64)program.coverage, O_RDWR | O_CLOEXEC);
+    bool isMapped = lseek(fd, 0, SEEK_END) == COVERAGE_SIZE && mmap((P)COVERAGE, COVERAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+    return close(fd), isMapped;
+}
+
 // Returns why it cannot be mapped, or null.
 static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
@@ -525,6 +535,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     for (fd = std::max(fd, 0); fd <= STDERR_FILENO; fd++)
         openDevNullIfStdioIsClosed(fd);
     program = header;
+    if (header.coverage && !mapCoverage())
+        return "the file of --record-coverage cannot be written";
     argumentCount = argc;
     arguments = argv;
     protect_relocated();

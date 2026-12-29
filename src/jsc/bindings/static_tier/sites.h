@@ -216,11 +216,11 @@ constexpr u64 NEARBY = 1 << 19, ROOM_NEARBY = RUNTIME_HAS_SITES && Stub::REACH <
 extern "C" char __executable_start[];
 // The other stubs follow the code. The average one takes half of this.
 INLINE u64 room_for_stubs(void) { return MAX_STUB / 2 * (program.site_count + sites_of_runtime().size()) + SEGMENT; }
-constexpr u64 LAST_END_OF_STUBS = CARDS - sizeof(Desk) - SEGMENT;
-static u64 end_of_stubs(void) { return std::min(CODE + program.code_size + room_for_stubs(), LAST_END_OF_STUBS) & -SEGMENT; }
+static u64 last_end_of_stubs(void) { return (program.coverage ? COVERAGE : CARDS) - sizeof(Desk) - SEGMENT; }
+static u64 end_of_stubs(void) { return std::min(CODE + program.code_size + room_for_stubs(), last_end_of_stubs()) & -SEGMENT; }
 // Long code lacks the room there, or the reach. So it has some in front too, and new symbols go to the heap sooner.
 static u64 end_of_symbols(void) {
-  if (program.code_size + room_for_stubs() + SEGMENT < std::min(Stub::REACH, LAST_END_OF_STUBS - CODE)) return WIDE_UNITS;
+  if (program.code_size + room_for_stubs() + SEGMENT < std::min(Stub::REACH, last_end_of_stubs() - CODE)) return WIDE_UNITS;
   return WIDE_UNITS - (std::min(room_for_stubs() + 2 * SEGMENT, (WIDE_UNITS - IMAGE - program.data_size) / 4 * 3) & -SEGMENT);
 }
 

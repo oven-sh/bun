@@ -71,7 +71,7 @@ static void choose_layout(void) {
   }
   if (lean.is_on) map_first_of_heap();
   // Strings point into the desk, so it takes a 32-bit address that the code has left.
-  if (u64 first = end_of_stubs() + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {
+  if (u64 first = end_of_stubs() + SEGMENT, last = last_end_of_stubs(); first < last) {
     state.desk = (Desk*)((first + dice[4] % (last - first)) & -page);
     if (!provide((u64)state.desk, sizeof(Desk))) state.desk = &state.fixed_desk;
   }

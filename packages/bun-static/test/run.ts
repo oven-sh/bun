@@ -26,7 +26,7 @@ const MINUTES: Record<string, number> = {
   scenes: 2, "harden-own": 1.5, lasting: 1.5, unforeseen: 1.5, requests: 1.5, "module-objects": 1.5, building: 1.5,
   peaks: 1.5, stale: 1.5, "found-parts": 1.5, rlimits: 1.5, "upper-suites": 1.5, "harden-types": 1.5, relief: 1.5,
   "found-text": 1.5, stepping: 1.5, pages: 1.5, records: 1.5, "harden-native": 1.5, heat: 1.5, tours: 1.5,
-  stretches: 9, joint: 2.5, cells: 2, clients: 2, ration: 2, floor: 1.5,
+  stretches: 9, joint: 2.5, coverage: 2, cells: 2, clients: 2, ration: 2, floor: 1.5,
 };
 const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
 // The longest that is left goes to the shard that has the least.

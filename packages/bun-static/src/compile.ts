@@ -52,6 +52,7 @@ import { OpenInference } from "./open/infer";
 import { Origins } from "./origins";
 import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
+import { caveatsOfCoverage } from "./parts/coverage";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
 import { prebuild } from "./parts/prebuilt";
@@ -271,6 +272,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     caveats: [
       ...caveatsOfParts(options),
       ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
+      ...caveatsOfCoverage(front.coverage),
       ...caveats,
     ],
     summary: linker.omittedPatterns
@@ -953,13 +955,20 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
   const outfile = resolve(given.outfile);
   // A pipe has no real path.
   const real = (path?: string) => (path && existsSync(path) && statSync(path).isFile() ? [realpathSync(path)] : []);
-  const replaced = [outfile, given.record, given.saveProfile, given.observe].flatMap(real);
-  for (const path of [entry, given.signatures, given.otherEntries, given.assets].flat())
+  const replaced = [outfile, given.record, given.recordCoverage, given.saveProfile, given.observe].flatMap(real);
+  for (const path of [entry, given.signatures, given.coverage, given.otherEntries, given.assets].flat())
     if (replaced.length && replaced.includes(real(path)[0])) throw new Error(`the output would overwrite "${path}"`);
   if (real(given.profile).includes(real(outfile)[0])) throw new Error(`the output would overwrite "${given.profile}"`);
   if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
   if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
   if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");
+  if ((given.coverage || given.recordCoverage) && (!given.profile || given.record))
+    throw new Error("a coverage needs --profile, and no --record");
+  if (given.coverage && given.recordCoverage) throw new Error("a build cannot both use and record a coverage");
+  const placeOf = (path: string) => real(path)[0] ?? resolve(path);
+  for (const path of [given.profile, given.saveProfile, given.observe, given.outfile])
+    if (path && given.recordCoverage && placeOf(path) === placeOf(given.recordCoverage))
+      throw new Error(`the coverage would overwrite "${path}"`);
   if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
     throw new Error(`"${outfile}" is not a regular file`);
   const others = embeddedEntries(entry, given);

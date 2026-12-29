@@ -3,6 +3,7 @@
 //
 // That covers split.ts, leads.ts, island.ts, the notes and the fixups, whether or not the code ever runs. So it shares nothing with them.
 
+import { RUNTIME } from "../runtime";
 import { isSite } from "../words";
 
 export interface Original {
@@ -43,10 +44,14 @@ function stepOf(kind: Step["kind"], start: number, end: number, target = -1, con
 type Effect = number[];
 const MEMORY = 32;
 
+/** Of coverage.ts, after it has pushed x16: movz, movk, strb and a pop. */
+const MARK_OF_ARM64 = /^.0..[ab].52.0..[89].72100[26]0039f00741f8/;
 function readArm64(code: Buffer, at: number): Step {
   const word = code.readUInt32LE(at);
   const field = (from: number, bits: number) => (word << (32 - from - bits)) >> (32 - bits);
   const [top, end] = [word >>> 24, at + 4];
+  if (word === 0xf81f0ff0 && MARK_OF_ARM64.test(code.toString("hex", at + 4, at + 20)))
+    return stepOf("nothing", at, at + 20);
   if ((top & 0x7c) === 0x14) return stepOf(top & 0x80 ? "call" : "jump", at, end, at + 4 * field(0, 26));
   if (top === 0x54) return stepOf((word & 14) === 14 ? "jump" : "branch", at, end, at + 4 * field(5, 19), word & 15);
   if ((top & 0x7c) === 0x34) {
@@ -118,6 +123,10 @@ function readX64(code: Buffer, start: number): Step {
     return stepOf(op === 0xe8 ? "call" : "jump", start, end, end + code.readIntLE(at, size));
   if (whole === 0xff && register >= 2 && register < 6) return stepOf(register === 2 ? "call" : "unknown", start, end);
   if (whole === 0xc3 || whole === 0xcc || whole === 0xd6 || whole === 0x10b) return stepOf("stop", start, end);
+  // A mark of coverage.ts.
+  const stored =
+    whole === 0xc6 && end === start + 8 && code.readUInt16LE(start + 1) === 0x2504 ? code.readUInt32LE(start + 3) : 0;
+  if (stored >= RUNTIME.COVERAGE && stored < RUNTIME.CARDS) return stepOf("nothing", start, end);
   if (whole === 0x11f || (whole === 0x90 && !rex)) return stepOf("nothing", start, end);
   const step = stepOf("plain", start, end);
   const hex = (from: number, to: number) => code.toString("hex", from, to);

@@ -34,9 +34,10 @@ import {
 } from "./assemble";
 import { DOUBTS } from "./doubts";
 import { FIXED_LINKS, type CompiledPart, type Front } from "./front";
-import { BUILT, SPARE, UNUSED } from "./groups";
+import { BUILT, FRINGE, SPARE, UNUSED } from "./groups";
 import { Island, spread } from "./island";
 import { countersFor, LeadTable } from "./leads";
+import { splitAll } from "./leanings";
 import { checkLinked, originalsOf } from "./linked";
 import { markOf, placeMatchers, type CompiledPattern, type LoweredMatchers, type Matchers } from "./matchers";
 import { clearOrders } from "./orders";
@@ -57,7 +58,7 @@ import {
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
-import { FIRST_PIECE } from "./split";
+import { FIRST_PIECE, MACHINE, split } from "./split";
 import { wordsOfStores } from "./stores";
 import { isTailPlace } from "./tails";
 import { findUnsteady, whereaboutsOf, type Declaration } from "./unsteady";
@@ -186,7 +187,7 @@ export class Linker {
   }
   /** See "record_search". */
   #searched = (hash: number) => Math.min(this.#marked(hash), this.#marked(hash + 1));
-  #placeOf = (group: number) => (group === UNUSED ? UNUSED : (this.#grouping?.places[group] ?? 0));
+  #placeOf = (group: number) => (group === UNUSED || group === FRINGE ? group : (this.#grouping?.places[group] ?? 0));
   #isCommon = (group: number) => !!this.#profile && 2 * this.#profile.runs[group] > this.#profile.runs[0];
   /** As in static_tier/zones.h. */
   #zoneOf(group: number) {
@@ -663,19 +664,37 @@ export class Linker {
     return { next, finish };
   }
 
+  /** Splits inferred code by the coverage, which also corrects its groups. */
+  #covered(unlinked: Uint8Array, names: number[], groups: number[]) {
+    const { marks, records } = this.front.coverage!;
+    return splitAll(unlinked, (whole, n) => {
+      // It becomes FRINGE if it has run, and SPARE if it is known not to have.
+      whole.group = groups[n] < BUILT ? groups[n] : BUILT;
+      const pieces = split(whole, () => 0, undefined, MACHINE, undefined, { marks, records, name: names[n] });
+      if (pieces[0].group === FRINGE) groups[n] = FRINGE;
+      else if (pieces[0].group === SPARE) groups[n] |= BUILT;
+      return pieces;
+    });
+  }
   /** What most runs have needed comes last, next to the like of the parts. "common" is where that begins. */
   #arrange(prelude: Stages["code"], matchers: Matchers, noted: (address: number, note: number) => void) {
-    const [names, order] = [[...prelude.names], [...prelude.order]];
-    const groups = prelude.marks.map(hash => this.#grouping?.marks[markOf(hash)] ?? UNUSED);
-    if (this.#grouping) groups.fill(0, 0, prelude.entries.length);
-    for (const n of prelude.spared) (order.push(names.length), names.push(names[n]), groups.push(groups[n] | BUILT));
+    const [names, order, groups, units] = [[] as string[], [] as number[], [] as number[], [] as Uint8Array[]];
+    const add = (code: typeof prelude | (Matchers & { spared: number[] }), own: number[]) => {
+      const hashes = code.names.map((name, n) => code.marks[n] ?? Bun.hash.crc32(name));
+      const { unlinked, spared } = this.front.coverage ? this.#covered(code.unlinked, hashes, own) : code;
+      for (const n of code.order) order.push(names.length + n);
+      own.forEach((group, n) => (names.push(code.names[n]), groups.push(group)));
+      for (const n of spared) (order.push(names.length), names.push(code.names[n]), groups.push(own[n] | BUILT));
+      units.push(unlinked);
+    };
+    const ofPrelude = prelude.marks.map(hash => this.#grouping?.marks[markOf(hash)] ?? UNUSED);
+    const ofMatchers = matchers.marks.map(mark => (mark ? this.#searched(mark) : UNUSED));
+    if (this.#grouping) ofPrelude.fill(0, 0, prelude.entries.length);
+    add(prelude, ofPrelude);
     const first = names.length;
-    matchers.marks.forEach((mark, n) => {
-      (order.push(first + matchers.order[n]), names.push(matchers.names[n]));
-      groups.push(mark ? this.#searched(mark) : UNUSED);
-    });
+    add({ ...matchers, spared: [] }, ofMatchers);
     order.sort((a, b) => this.#placeOf(groups[b]) - this.#placeOf(groups[a]));
-    const { code, live, sites, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
+    const { code, live, sites, starts } = linkProcedures(units, order, noted);
     if (prelude.original) {
       const placed = new Set(order);
       const originals = originalsOf(prelude.original, names, starts, RUNTIME.CODE).filter((_, n) => placed.has(n));
@@ -732,6 +751,8 @@ export class Linker {
     this.#reads.push([...placed.used, SOON]);
     this.#codes.values().forEach((at, n) => image.words(at, placed.addresses[n]));
     await new Promise(setImmediate);
+    const { recordCoverage } = options;
+    const coverage = recordCoverage ? image.bytes(Buffer.from(`${resolve(recordCoverage)}\0`)) : 0;
     this.#section("atoms");
     const isPlanned = this.#profile && this.#savesPages && image.reserve(0) - RUNTIME.IMAGE >= MIN_PLANNED;
     const reads = isPlanned ? image.reserve(12 * MAX_READS) : 0;
@@ -752,6 +773,9 @@ export class Linker {
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
     const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, inferred.sites, gathered, traces);
+    if (coverage && code.length > RUNTIME.COVERAGE - RUNTIME.CODE)
+      throw new Error("unsupported: this much machine code");
+    if (recordCoverage) writeFileSync(recordCoverage, this.front.coverage!.marks);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -772,6 +796,7 @@ export class Linker {
         tours: +!!this.front.options.withTours,
         inlines_files: +!!options.inlinesFiles,
         recorded_patterns,
+        coverage,
         reads,
         maps_by_page: +(this.#savesPages && !!options.mapByPage && !reads),
       },
@@ -924,9 +949,9 @@ export class Linker {
       }
     for (const [d, first] of firsts)
       for (let n = first; described[n] === d; n++) {
-        const group = Math.max(reached.get(d) ?? BUILT - 1, column(n, GROUP));
+        const group = Math.max(reached.get(d) ?? FRINGE, column(n, GROUP));
         assembled[partOf[n]].pieces[rows[n] + GROUP] = group;
-        places[n] = group === BUILT - 1 ? group : this.#placeOf(group);
+        places[n] = this.#placeOf(group);
       }
     // What no run has needed is in the order of the source, where a branch tends to be near what only it calls.
     // Where only the system library has run, the rest keeps the turns of heat.ts.

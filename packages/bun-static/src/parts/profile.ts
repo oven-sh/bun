@@ -284,7 +284,7 @@ export abstract class Profile {
     return this.#counts.get(id)?.named ?? UNUSED;
   }
 
-  protected keyOfFunction(id: number) {
+  keyOfFunction(id: number) {
     return keyOf(...this.anchors.at(positionOfId(id)), id % 8);
   }
   protected keyOfFacts({ start, end }: Node, key: number) {

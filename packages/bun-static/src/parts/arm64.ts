@@ -95,6 +95,13 @@ export const ARM64: Machine = {
     const word = code.readInt32LE(start);
     code.writeInt32LE(withDistance(word, distanceIn(word) + by), start);
   },
+  marking(address) {
+    // Push x16, give it an odd address, store its lowest byte, and pop it.
+    const odd = (address - 1) | 1;
+    const [high, low] = [0x52a00010 | ((odd >>> 16) << 5), 0x72800010 | ((odd & 0xffff) << 5)];
+    const store = 0x39000210 | ((address - odd) << 10);
+    return new Uint8Array(Uint32Array.of(0xf81f0ff0, high, low, store, 0xf84107f0).buffer);
+  },
   invert: condition => condition ^ (testsFlags(condition) ? 1 : 1 << 24),
   sizeOfJump: (condition, distance) => (condition === ALWAYS || reaches(condition, distance + 4) ? 4 : 8),
   writeJump(code, end, size, condition, distance) {

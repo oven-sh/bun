@@ -14,6 +14,7 @@ import { progress } from "../tools";
 import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAnnotations } from "./annotations";
 import { CENSUS } from "./census";
 import { chunks, chunksOf, partEnds, shared, useChunks } from "./chunks";
+import { newCoverage, readCoverage, type Coverage } from "./coverage";
 import { DOUBTS } from "./doubts";
 import { UNUSED } from "./groups";
 import { distribute, Helper, PreludeCompiler } from "./helpers";
@@ -40,6 +41,10 @@ export interface PartOptions {
   record?: string;
   /** Such a file. It says what gets fast paths, and what is laid out together. */
   profile?: string;
+  /** With a profile, make an executable that notes in this file which of its machine code runs. */
+  recordCoverage?: string;
+  /** Such a file. What has not run is laid out apart. */
+  coverage?: string;
   /** Write what the build reads of that recording as a small profile, which also serves other versions of the program. */
   saveProfile?: string;
   /** Also compile and save those patterns of the profile that are not known to be the program's own text. */
@@ -102,6 +107,7 @@ export class Front {
   explanation?: (string | number)[][];
   prelude!: PreludeCompiler | StockPrelude;
   profile?: Summary;
+  coverage?: Coverage;
   /** That of the system library, if the program has none. */
   training?: Summary;
   outline!: Outline;
@@ -243,6 +249,8 @@ export class Front {
       members,
       room: options.record ? roomFor(source.length / 18) : undefined,
     };
+    if (options.coverage) this.coverage = readCoverage(options.coverage);
+    else if (options.recordCoverage) this.coverage = newCoverage();
     const profile = (this.profile = await reading);
     const packs =
       options.sealed &&
@@ -256,7 +264,7 @@ export class Front {
     if (profile?.leanings && !options.without?.includes("leanings")) {
       const marked: number[] = [];
       profile.marks.forEach((group, n) => group !== UNUSED && marked.push(n));
-      this.#needs.profile = { leanings: profile.leanings, marked };
+      this.#needs.profile = { leanings: profile.leanings, marked, isCovered: !!this.coverage };
     }
     if (!seeks) this.prelude.tell(this.#needs);
     if (options.saveProfile && !profile?.recording) throw new Error("--save-profile needs a recording as --profile");
@@ -271,6 +279,7 @@ export class Front {
       names: originalNames,
       symbolsOfLibrary: this.system?.symbols,
       records: !!options.record,
+      coverage: this.coverage,
       sealed: !!options.sealed,
       runsScripts: runsScripts(source.slice(this.system?.source.length)),
       infersRecords: !!options.withRecords && !options.without?.includes("records"),

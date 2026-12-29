@@ -66,22 +66,26 @@ export class Leanings {
       this.#bySlot[slot] >> 8 === side ? [["Mark", this.#bySlot[slot] % SIDE]] : undefined;
     return [["Mark", MAX_WEIGHT], ...onEdges(lines, hash, mark)];
   }
-  /** Takes and gives what "--assemble --unlinked" does. The ways that no run has taken follow as more procedures, and "spared" has whose they are. */
   reorder(unlinked: Uint8Array, names: string[], spares: boolean) {
-    const [functions, pieces, spared] = [readUnlinked(unlinked), [] as Piece[], [] as number[]];
-    names.forEach((name, n) => {
-      const whole = { group: 0, ...functions[n] };
-      const own = this.#weighed.has(name) ? split(whole, () => 0, spares ? undefined : new Uint8Array(1)) : [whole];
-      const numbers = own.map((_, piece) => (piece ? names.length + spared.push(n) - 1 : n));
-      own.forEach((p, piece) => (pieces[numbers[piece]] = withJumpsAsCalls(p, numbers)));
-    });
-    const out = pieces.flatMap(({ code, alignment, fixups, live = NO_WORDS }, n) => {
-      const { saves } = functions[n] ?? functions[spared[n - names.length]];
-      const head = Uint32Array.of(code.length, alignment | (live.length << 8), saves.length / 2, fixups.length / FIXUP);
-      return [head, saves, fixups, code, new Uint8Array(-code.length & 3), live];
-    });
-    return { unlinked: new Uint8Array(Bun.concatArrayBuffers(out)), spared };
+    return splitAll(unlinked, (whole, n) =>
+      this.#weighed.has(names[n]) ? split(whole, () => 0, spares ? undefined : new Uint8Array(1)) : [whole],
+    );
   }
+}
+/** Takes and gives what "--assemble --unlinked" does. The ways that no run has taken follow as more procedures, and "spared" has whose they are. */
+export function splitAll(unlinked: Uint8Array, piecesOf: (whole: Piece, n: number) => Piece[]) {
+  const [functions, pieces, spared] = [readUnlinked(unlinked), [] as Piece[], [] as number[]];
+  functions.forEach((f, n) => {
+    const own = piecesOf({ group: 0, ...f }, n);
+    const numbers = own.map((_, piece) => (piece ? functions.length + spared.push(n) - 1 : n));
+    own.forEach((p, piece) => (pieces[numbers[piece]] = withJumpsAsCalls(p, numbers)));
+  });
+  const out = pieces.flatMap(({ code, alignment, fixups, live = NO_WORDS }, n) => {
+    const { saves } = functions[n] ?? functions[spared[n - functions.length]];
+    const head = Uint32Array.of(code.length, alignment | (live.length << 8), saves.length / 2, fixups.length / FIXUP);
+    return [head, saves, fixups, code, new Uint8Array(-code.length & 3), live];
+  });
+  return { unlinked: new Uint8Array(Bun.concatArrayBuffers(out)), spared };
 }
 /** For `linkProcedures`. */
 function withJumpsAsCalls(piece: Piece, numbers: number[]) {

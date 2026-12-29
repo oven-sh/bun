@@ -42,6 +42,8 @@ export interface Machine {
   moveAt(code: Buffer, start: number, end: number): Move | undefined;
   /** The constant of the instruction is now that much further from it. */
   adjust(code: Buffer, start: number, by: number): void;
+  /** Code that makes a byte odd, and keeps the registers and the flags. */
+  marking(address: number): Uint8Array;
   invert(condition: number): number;
   /** Only if jumps have several sizes. */
   implies?(condition: number, other: number): boolean;

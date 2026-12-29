@@ -6,16 +6,18 @@ import * as A from "../../../src/parts/assemble";
 import { BUILT, NOT_TAKEN, SELDOM, UNUSED } from "../../../src/parts/groups";
 import { Island } from "../../../src/parts/island";
 import { Leads, LeadTable } from "../../../src/parts/leads";
-import { Leanings } from "../../../src/parts/leanings";
+import { Leanings, splitAll } from "../../../src/parts/leanings";
 import { checkLinked, originalsOf } from "../../../src/parts/linked";
 import { FIRST_FUNCTION } from "../../../src/parts/outline";
-import { FIRST_PIECE } from "../../../src/parts/split";
+import { FIRST_PIECE, MACHINE, split } from "../../../src/parts/split";
 import { RUNTIME } from "../../../src/runtime";
 import { times, type Dice } from "./dice";
 
 const RUNS = new Uint8Array(UNUSED + 1);
 RUNS.set([40, 35, 20, 9, 4, 1]);
 const GROUPS = [0, 1, 2, 3, 4, 5, BUILT, BUILT + 2, UNUSED];
+const MARKS = Uint8Array.from({ length: 4093 }, (_, n) => [0, 2, 1, 1, 1, 1][Bun.hash.crc32(`${n}`) % 6]);
+const coverageOf = ({ oneIn, below }: Dice) => ({ marks: MARKS, records: oneIn(3), name: below(2 ** 30) });
 
 /** Takes whether each note may throw. */
 export function procedureOf(dice: Dice, name: string, throws: boolean[], hasSpans: boolean): A.Procedure {
@@ -31,6 +33,7 @@ export function procedureOf(dice: Dice, name: string, throws: boolean[], hasSpan
     name: name + pick(["", "", "\xe9", "\u3042", " ".repeat(70)]),
     hasTrap: oneIn(8),
     group: pick([0, 0, 1, pick(GROUPS)]),
+    coverage: oneIn(3) ? coverageOf(dice) : undefined,
     calls,
     spans: hasSpans ? spans : undefined,
     frames: new Uint32Array(throws.length + 1),
@@ -93,7 +96,9 @@ export function linkInferred(dice: Dice, functions: A.Translated) {
   const [original, leanings] = [new Uint8Array(Bun.concatArrayBuffers(chunks)), new Leanings([])];
   const names = functions.map(([p]) => p.name);
   for (const name of names) if (!dice.oneIn(8)) leanings.weigh(name, [], 0);
-  const { unlinked, spared } = leanings.reorder(original, names, !dice.oneIn(4));
+  const { unlinked, spared } = dice.oneIn(3)
+    ? splitAll(original, whole => split(whole, () => 0, undefined, MACHINE, undefined, coverageOf(dice)))
+    : leanings.reorder(original, names, !dice.oneIn(4));
   const order = dice.shuffled(times(names.length + spared.length, n => n));
   const { code, starts } = linkProcedures([unlinked], order, () => {});
   const met = checkLinked(code, originalsOf(original, names, starts, RUNTIME.CODE));

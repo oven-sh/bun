@@ -1,6 +1,6 @@
 // Random input for the back end. It is split and linked, then run by the real loader and unwinder, and compared with meaning.ts.
 
-import { writeFileSync } from "node:fs";
+import { truncateSync, writeFileSync } from "node:fs";
 import { translate } from "../../../src/parts/assemble";
 import { FIRST_FUNCTION } from "../../../src/parts/outline";
 import { FUNCTIONS, RUNTIME } from "../../../src/runtime";
@@ -431,9 +431,10 @@ export function check(seed: string) {
       realm: RUNTIME.IMAGE + REALM,
       prebuilt: 2,
       prebuilt_size: 16,
+      coverage: RUNTIME.IMAGE + data.length,
     },
     {
-      data,
+      data: Buffer.concat([data, Buffer.from("coverage")], data.length + RUNTIME.SEGMENT),
       code: padded,
       notes,
       quotes: Buffer.alloc(0),
@@ -441,6 +442,7 @@ export function check(seed: string) {
       frames: Buffer.alloc(8),
     },
   );
+  (writeFileSync("coverage", ""), truncateSync("coverage", RUNTIME.COVERAGE_SIZE));
   writeFileSync("image", Buffer.concat([...image, Buffer.alloc(16)]));
   const { stdout, stderr, signalCode, success } = Bun.spawnSync([process.execPath, "--static-tier", "image"], {
     timeout: 20e3,

@@ -1,10 +1,12 @@
 // Cuts a function's machine code into pieces, so that the blocks which few runs need are not on the pages of those which all need.
 
+import { RUNTIME } from "../runtime";
 import { moveRows } from "../stale";
 import { isSite } from "../words";
 import { ARM64 } from "./arm64";
 import { CALLEE, END, FIXUP, HANDLER, NOTE, type Piece } from "./assemble";
-import { BUILT, NOT_TAKEN, SELDOM, SPARE, UNUSED } from "./groups";
+import { IS_ENTERED, IS_KNOWN, positionOfMark, type FunctionCoverage } from "./coverage";
+import { BUILT, FRINGE, NOT_TAKEN, SELDOM, SPARE, UNUSED } from "./groups";
 import type { Leads } from "./leads";
 import { ALWAYS, type Instruction, type Machine } from "./machine";
 import { X64 } from "./x64";
@@ -30,6 +32,8 @@ interface Block {
   handlers: Block[];
   weight?: number;
   isCold?: boolean;
+  /** Undefined unless the coverage has seen its function run. */
+  hasRun?: boolean;
   size: number;
   group: number;
   piece: number;
@@ -79,6 +83,7 @@ function blocksOf(code: Buffer, fixups: Uint32Array, machine: Machine) {
       handlers: [],
       weight: undefined,
       isCold: false,
+      hasRun: undefined,
       size: 0,
       group: -1,
       piece: 0,
@@ -112,6 +117,29 @@ function blocksOf(code: Buffer, fixups: Uint32Array, machine: Machine) {
   return { blocks, blockAt, isBoundary, constants: constants & -16, skipped: constants & 15 };
 }
 
+/** Makes the blocks set their marks, or reads those. Returns whether the function is known not to have run. */
+function cover(blocks: Block[], coverage: FunctionCoverage, machine: Machine, group: number) {
+  const numbers = new Map<Block | undefined, number>(blocks.map((b, n) => [b, n + 1]));
+  let hash = 0;
+  for (const { next, branch } of blocks)
+    for (const to of [next, branch?.to]) hash = Math.imul(hash + (numbers.get(to) ?? 0), 0x01000193) ^ (hash >>> 15);
+  const [{ marks, records, tally }, count] = [coverage, group === UNUSED ? 1 : blocks.length];
+  const at = (block: number) => positionOfMark(coverage, hash, block);
+  if (records) {
+    marks[at(IS_KNOWN)] = 2;
+    for (let n = IS_ENTERED; n < count; n++) {
+      const bytes = machine.marking(RUNTIME.COVERAGE + at(n));
+      blocks[Math.max(n, 0)].instructions.unshift({ start: -1, end: -1, bytes });
+    }
+    return false;
+  }
+  if (tally && group < BUILT) Atomics.add(tally, marks[at(IS_KNOWN)] ? 1 : 0, 1);
+  if (!marks[at(IS_KNOWN)]) return false;
+  if (!(marks[at(IS_ENTERED)] & marks[at(0)] & 1)) return true;
+  for (let n = 0; n < count; n++) blocks[n].hasRun = !!(marks[at(n)] & 1);
+  return false;
+}
+
 /** The rest of the function, if that is straight and not much longer than a jump to it. */
 function tailFrom(first: Block) {
   const tail = { instructions: [] as Instruction[], size: 0 };
@@ -128,7 +156,8 @@ function inOrder(blocks: Block[]) {
     !b || depth > 3
       ? Infinity
       : (b.weight ?? Math.max(weightOf(b.next, depth + 1), b.branch ? weightOf(b.branch.to, depth + 1) : 0));
-  const weights = new Map(blocks.map(b => [b, b.branch && [weightOf(b.next), weightOf(b.branch.to)]]));
+  const corrected = (b?: Block) => (b?.hasRun === false ? 0 : Math.max(weightOf(b), +!!b?.hasRun));
+  const weights = new Map(blocks.map(b => [b, b.branch && [corrected(b.next), corrected(b.branch.to)]]));
   const past = (b: Block, depth = 0): Block =>
     b.instructions.length || b.branch || !b.next || depth > 8 ? b : past(b.next, depth + 1);
   const placed = new Set<Block>();
@@ -221,9 +250,11 @@ function piecesOf(blocks: Block[], first: number, groupOf: (call: number) => num
       b.group = -1;
       for (const { call } of b.instructions)
         if (call !== undefined && groupOf(call) >= 0) b.group = Math.min(b.group >>> 0, read(groupOf(call) % SELDOM));
+      if (b.hasRun && b.group >= BUILT) b.group = -1;
     }
     blocks[0].group = first;
     inferGroups(blocks);
+    for (const b of blocks) if (b.hasRun && b.group >= BUILT) b.group = b.before < BUILT ? b.before : first;
   }
   findGroups(group => group % NOT_TAKEN);
 
@@ -240,7 +271,7 @@ function piecesOf(blocks: Block[], first: number, groupOf: (call: number) => num
   }
   assign(blocks, first);
   findGroups(group => Math.min(group, UNUSED));
-  const isSpare = (b?: Block) => !!b && b.group >= BUILT && groups[b.piece] < BUILT;
+  const isSpare = (b?: Block) => !!b && (b.group >= BUILT || b.hasRun === false) && groups[b.piece] < BUILT;
   const spare: Block[] = [];
   let spared = 0;
   for (let from = 0, to; from < blocks.length; from = to + 1) {
@@ -261,7 +292,7 @@ function piecesOf(blocks: Block[], first: number, groupOf: (call: number) => num
 /** Likewise for code that only has weights. */
 function piecesByWeight(blocks: Block[], first: number) {
   // The entry is cold if the back end has found that it leads to a way which the profile has not seen.
-  const spare = blocks.filter((b, n) => n && b.isCold);
+  const spare = blocks.filter((b, n) => n && !(b.hasRun ?? !b.isCold));
   if (spare.reduce((sum, b) => sum + b.size, 0) < MIN_UNUSED) return [first];
   for (const b of spare) b.piece = 1;
   return [first, SPARE];
@@ -272,6 +303,7 @@ export function split(
   runs: Uint8Array | undefined,
   machine = MACHINE,
   leads?: Leads,
+  coverage?: FunctionCoverage,
 ): Piece[] {
   const code = Buffer.from(whole.code.buffer, whole.code.byteOffset, whole.code.length);
   const calls = whole.fixups;
@@ -287,10 +319,12 @@ export function split(
       b.size -= leads!.take(code, found.isBoundary, i, callee);
       if (!runs) b.isCold = true;
     }
-  let groups = [UNUSED];
+  const isIdle = coverage && cover(blocks, coverage, machine, whole.group);
+  const first = blocks[0].hasRun ? Math.min(whole.group, FRINGE) : whole.group;
+  let groups = [first];
   if (whole.group !== UNUSED) {
     blocks = inOrder(blocks);
-    groups = runs ? piecesOf(blocks, whole.group, groupAt, runs) : piecesByWeight(blocks, whole.group);
+    groups = runs ? piecesOf(blocks, first, groupAt, runs) : piecesByWeight(blocks, first);
   }
 
   const plans = groups.map((_, piece) => {
@@ -375,7 +409,7 @@ export function split(
       }
     }
     return {
-      group: groups[piece],
+      group: isIdle && groups[piece] < BUILT ? SPARE : groups[piece],
       code: out,
       leads,
       fixups: new Uint32Array(fixups),

@@ -45,8 +45,8 @@ export interface Needs {
   members: [string, string][];
   /** If it records, the bytes of a lane of the profile. */
   room?: number;
-  /** With the marks that runs have made. */
-  profile?: { leanings: number[]; marked: number[] };
+  /** With the marks that runs have made. With a coverage, it is the linker that splits the procedures. */
+  profile?: { leanings: number[]; marked: number[]; isCovered: boolean };
 }
 export type Stages = Awaited<ReturnType<typeof compilePrelude>>;
 
@@ -71,7 +71,7 @@ export class PreludeEmitter extends OpenEmitter {
   /** By name, the hash that a profile knows a procedure by. It outlasts most changes of the prelude. */
   marks = new Map<string, number>();
   hashOf = (name: string) => this.marks.get(name) ?? Bun.hash.crc32(name);
-  profile?: { leanings: Leanings; marked: Set<number> };
+  profile?: { leanings: Leanings; marked: Set<number>; isCovered: boolean };
   protected override arrangement(patterns: Map<Int32Array, string>): Arrangement {
     this.marks = marksOfMatchers(patterns);
     for (const [f, mark] of marksOfInstances(this.plan.instances)) this.marks.set(nameOf(f), mark);
@@ -161,6 +161,7 @@ async function compilePrelude(source: string, order: Order) {
   emitter.profile = needs.profile && {
     leanings: new Leanings(needs.profile.leanings),
     marked: new Set(needs.profile.marked),
+    isCovered: needs.profile.isCovered,
   };
   const { SEGMENT } = RUNTIME;
   if (needs.room) emitter.lane = (image.reserve(needs.room + SEGMENT) + SEGMENT) & -SEGMENT;
@@ -223,7 +224,8 @@ export async function codeOfPrelude(emitter: PreludeEmitter, writeOut: ReturnTyp
     unlinked: await unlinked,
     original: process.env.BUN_STATIC_VERIFY ? await unlinked : undefined,
     spared: [] as number[],
-    ...emitter.profile?.leanings.reorder(await unlinked, names, !plan.options.without.includes("pages")),
+    ...(!emitter.profile?.isCovered &&
+      emitter.profile?.leanings.reorder(await unlinked, names, !plan.options.without.includes("pages"))),
   };
   progress(`the prelude has ${names.length} procedures`);
   return code;

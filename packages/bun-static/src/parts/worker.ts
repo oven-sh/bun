@@ -38,6 +38,7 @@ import {
 import { audit } from "./audit";
 import { chaotic } from "./chaos";
 import { shared, useChunks } from "./chunks";
+import type { Coverage } from "./coverage";
 import { DeclaredLowering, type Sighting } from "./declared";
 import { doubt, DOUBTS } from "./doubts";
 import { checkDrops, UNDECIDED } from "./drops";
@@ -111,6 +112,7 @@ export interface Setup {
   names: Map<string, string>;
   symbolsOfLibrary?: string[];
   records: boolean;
+  coverage?: Coverage;
   sealed: boolean;
   runsScripts?: boolean;
   infersRecords: boolean;
@@ -607,6 +609,7 @@ function emit(key: number, order: string, isDraft: boolean) {
         name,
         hasTrap: emitter.hasTrap,
         group: facts.group,
+        coverage: setup.coverage && { ...setup.coverage, name: parseInt(profile!.keyOfFunction(id), 36) },
         spans,
         frames: packFrames(frames, numberOf),
         calls: new Uint32Array(calls),

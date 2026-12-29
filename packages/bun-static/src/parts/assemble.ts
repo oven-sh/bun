@@ -4,6 +4,7 @@ import { HOME } from "../home";
 import { bytesOf, NO_WORDS, packLive, readUnlinked, zigzag } from "../stale";
 import { CHECKERS } from "../tools";
 import { isSite } from "../words";
+import type { FunctionCoverage } from "./coverage";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
 import { MACHINE, split } from "./split";
@@ -15,6 +16,7 @@ export interface Procedure {
   hasTrap?: boolean;
   /** See groups.ts. */
   group: number;
+  coverage?: FunctionCoverage;
   /** For each note of a call: where its expression starts and ends, and what it is. See `quoteOf`. */
   spans?: Uint32Array;
   /** For each note, twice the group of its call, plus 1 if that may throw. */
@@ -164,8 +166,10 @@ export function countLeads(functions: Translated, leads: Leads) {
   }
 }
 export function assemble(functions: Translated, runs?: Uint8Array, shared?: Leads): Assembled {
-  const piecesOf = ({ group, calls }: Procedure, whole: Piece) =>
-    (runs && group !== UNUSED) || shared ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared) : [whole];
+  const piecesOf = ({ group, calls, coverage }: Procedure, whole: Piece) =>
+    (runs && group !== UNUSED) || shared || coverage
+      ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared, coverage)
+      : [whole];
   const [rows, calls, leadOfCall, notes, frames, packed, sites]: number[][] = [[], [], [], [], [], [], []];
   const [numbers, distinct] = [new Map<number, Map<string, number>>(), [] as Lead[]];
   function numberOf(bytes: string | undefined, callee: number, group: number) {

@@ -16,6 +16,8 @@ export const SELDOM = 2 * NOT_TAKEN;
 const MAX_GROUPS = 8192;
 /** Added to the group and to the place of what has only run for declarations that a build evaluates. */
 export const BUILT = MAX_GROUPS;
+/** The group and the place behind all that the runs have needed. */
+export const FRINGE = BUILT - 1;
 
 function bitsIn(n: number) {
   n -= (n >>> 1) & 0x55555555;

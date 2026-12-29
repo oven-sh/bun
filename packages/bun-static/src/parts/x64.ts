@@ -135,6 +135,7 @@ export const X64: Machine = {
     const at = decode(code, start)!.distance!;
     code.writeInt32LE(code.readInt32LE(at) + by, at);
   },
+  marking: address => Uint8Array.of(0xc6, 0x04, 0x25, address, address >> 8, address >> 16, address >> 24, 1),
   invert: condition => condition ^ 1,
   // Above and greater are not equal.
   implies: (condition, other) => condition === other || (other === 5 && (condition & 7) === 7),

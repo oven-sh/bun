@@ -23,11 +23,12 @@ struct Twins {
 
   static P map(P at, u64 size, int sharing) { return (P)mmap(at, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0); }
   static B make_blank(P at, u64 size) { return map(at, size, MAP_PRIVATE) == at && (madvise(at, size, MADV_NOHUGEPAGE), true); }
+  // An old kernel leaves one where it has failed to replace a mapping.
+  static B has_gap(P at, u64 size) { return madvise(at, size, MADV_NORMAL) && errno == ENOMEM; }
   // Each step leaves the engine's characters as they are, since another thread may be reading them.
   static B replace(P at, P pages, u64 moved, u64 size) {
     if (mremap(pages, moved, size, MREMAP_MAYMOVE | MREMAP_FIXED, at) == at) return true;
-    // An old kernel leaves a gap if it fails.
-    if (madvise(at, size, MADV_NORMAL) && errno == ENOMEM) make_blank(at, size) ? (void)memcpy(at, pages, size) : die("out of memory");
+    if (has_gap(at, size)) make_blank(at, size) ? (void)memcpy(at, pages, size) : die("out of memory");
     return false;
   }
   // Those that a twin has split do not always join again.
@@ -63,11 +64,13 @@ struct Twins {
     if (++attempts % 2048 == 0) mappings = count_mappings();
     if (mappings >= MOST_MAPPINGS) return 0;
     u64 head = -(u64)theirs % page, size = (bytes - head) & -page;
-    P pages = map(0, size, MAP_SHARED);
-    if (pages == MAP_FAILED) return 0;
     P cell = long_string(length, wide), data = DATA(cell) + ((u64)theirs - (u64)DATA(cell)) % page;
     memset(DATA(cell), 0, page), memset(DATA(cell) + bytes, 0, page);
-    if (!replace(data + head, pages, size, size)) return munmap(pages, size), str_view(cell, (P)memcpy(data, theirs, bytes), text.length());
+    // In place. Under a limit, room was only made for the cell.
+    if (map(data + head, size, MAP_SHARED) == MAP_FAILED) {
+      if (has_gap(data + head, size) && !make_blank(data + head, size)) die("out of memory");
+      return str_view(cell, (P)memcpy(data, theirs, bytes), text.length());
+    }
     memcpy(data, theirs, head), memcpy(data + head + size, theirs + head + size, bytes - head - size);
     // A step that fails has made a copy.
     for (u64 n = head, count; (count = std::min(STEP, head + size - n)); n += count) memcpy(data + n, theirs + n, count), replace(theirs + n, data + n, 0, count);
@@ -79,10 +82,15 @@ struct Twins {
     auto [text, cell, data, head, size, earlier_forks] = std::move(all.extract(address).mapped());
     P theirs = address + head, ours = data + head;
     u64 done = is_last_owner(text) && make_blank(theirs, size) ? size : 0;
-    if (P pages = done ? (P)MAP_FAILED : map(0, size, MAP_PRIVATE); pages != MAP_FAILED) {
-      for (u64 count; (count = std::min(STEP, size - done)) && replace(theirs + done, (P)memcpy(pages + done, ours + done, count), count, count); done += count)
+    // A limit may only leave addresses for a part at a time.
+    u64 most = lean.is_on && !done ? std::max(still_allowed().addresses / 2 & -STEP, STEP) : size;
+    for (u64 from = done; done == from && from < size; from += most) {
+      u64 end = std::min(from + most, size);
+      P pages = map(0, end - from, MAP_PRIVATE);
+      if (pages == MAP_FAILED) break;
+      for (u64 count; (count = std::min(STEP, end - done)) && replace(theirs + done, (P)memcpy(pages, ours + done, count), count, count); done += count, pages += count)
         if (forks == earlier_forks) madvise(ours + done, count, MADV_REMOVE);
-      if (done < size) munmap(pages + done, size - done);
+      if (done < end) munmap(pages, end - done);
     }
     if (!make_blank(ours, size) && (munmap(ours, size), !make_blank(ours, size))) die("out of memory");
     Natives::Memory::sharedBytes -= done;

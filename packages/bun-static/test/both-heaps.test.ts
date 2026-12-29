@@ -1,0 +1,40 @@
+// Under a limit, the program's heap and the engine's take from the same addresses. See addresses.h.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+async function run(cwd: string, cmd: string[], variables = {}) {
+  await using proc = Bun.spawn({ cmd, cwd: String(cwd), stderr: "pipe", env: { ...bunEnv, ...variables } });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+async function build(flag: string) {
+  const cwd = tempDir("bun-static-both-heaps", {});
+  const [cli, entry] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "both-heaps/turns.cjs")];
+  expect(await run(cwd, [bunExe(), cli, entry, "-o", "main", flag])).toMatchObject({ exitCode: 0 });
+  return cwd;
+}
+/** Takes the megabytes for the two heaps. The executable and the stacks need addresses on top of those. */
+function within(cwd: string, limit: string, megabytes: number, name: string, variables = {}) {
+  if (limit === "-v") megabytes += 200 + (Bun.file(`${cwd}/main`).size >> 20);
+  return run(cwd, ["sh", "-c", `ulimit ${limit} ${megabytes << 10}; ulimit -t 200; exec ./main ${name}`], variables);
+}
+const prints = (...results: unknown[]) => ({ stdout: results.join() + "\n", stderr: "", exitCode: 0 });
+
+describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=parts"])("%s", flag => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  describe("a twin", () => {
+    const withTwins = (name: string) => within(cwd, "-v", 1200, name, { BUN_STATIC_MEMORY_MB: "3000" });
+    test("needs no addresses for a third copy", async () => {
+      expect(await withTwins("textFitsTwice")).toEqual(prints(96));
+    });
+    test("nor when it ends", async () => {
+      expect(await withTwins("textOutlivesTwin")).toEqual(prints(1, 96, false, true));
+    });
+  });
+});

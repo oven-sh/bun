@@ -1006,6 +1006,36 @@ describe("bunshell", () => {
       TestBuilder.command`HOME=/h USERPROFILE=/h && echo {~,a} {a,~/b}`
         .stdout("/h a a /h/b\n")
         .runAsTest("expands at the start of a brace item");
+      for (const word of ["{~,a}*", "{~,a}**"]) {
+        TestBuilder.command`echo ${{ raw: word }}`
+          .ensureTempDir()
+          .stderr(`bun: no matches found: ${word}\n`)
+          .exitCode(1)
+          .runAsTest(word);
+      }
+      test.each([
+        ["file{,~}", "file file~"],
+        ["file{~,.bak}", "file~ file.bak"],
+        ["HEAD{~1,~2}", "HEAD~1 HEAD~2"],
+        ["{~a,~b}", "~a ~b"],
+        ["{~,a}b", "~b ab"],
+        ["{a,b{c,~}}", "a bc b~"],
+        ["{a,b}{~,c}", "a~ ac b~ bc"],
+        ["{a,b},~", "a,~ b,~"],
+        ["a,~/b", "a,~/b"],
+        ["{~}", "{~}"],
+        ["{a,~", "{a,~"],
+        ["$UNSET_VAR{a,~}", "a ~"],
+        ['{~,a}""', "/h a"],
+        ["{~,a},b", "~,b a,b"],
+        ["{~,a}/b", "/h/b a/b"],
+        ["{a,{b,~}}", "a b /h"],
+        ["{a{b,c},~/d}", "ab ac /h/d"],
+        ["{~,a}{/b,/c}", "/h/b /h/c a/b a/c"],
+      ])("%s", async (word, expected) => {
+        const env = { ...bunEnv, HOME: "/h", USERPROFILE: "/h" };
+        expect(await $`echo ${{ raw: word }}`.env(env).text()).toBe(expected + "\n");
+      });
     });
   });
 

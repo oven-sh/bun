@@ -326,3 +326,34 @@ test.concurrent(
     expect(exitCode).toBe(3);
   },
 );
+
+describe.concurrent.each(["interpreted", "compiled"])("the error of a node:worker_threads Worker, %s", mode => {
+  const fixture = join(import.meta.dir, "worker-errors-fixture.js");
+  const executable = join(String(dir), "worker-errors.exe");
+  const cmd = mode === "compiled" ? [executable] : [bunExe(), "--useJSThreads", fixture];
+  if (mode === "compiled") {
+    beforeAll(async () => {
+      expect(await spawn(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+  }
+
+  test.each([
+    "a thread that reports success",
+    "a thread that fails too",
+    "a Lock that is never released",
+    "a thread that awaits what never comes",
+  ])('comes first if an "exit" listener waits for %s', async name => {
+    expect(await spawn(...cmd, name)).toEqual(prints("error first"));
+  });
+
+  test('comes before the "exit" listeners, which still run, if its threads have ended', async () => {
+    expect(await spawn(...cmd, "no thread any more")).toEqual(prints("error first", "message from the listener"));
+  });
+
+  test.each(["the main thread", "a Thread"])(
+    'comes after the "exit" listeners if it has started no thread, and its parent is %s',
+    async parent => {
+      expect(await spawn(...cmd, "no thread", parent)).toEqual(prints("message from the listener", "error first"));
+    },
+  );
+});

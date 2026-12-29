@@ -1243,6 +1243,16 @@ describe("Bun.ModuleGraph — error attribution matrix", () => {
       plain: false,
     });
   });
+  test("a query that differs only in the direction of a slash is not main", async () => {
+    using d = tempDir("module-graph-main-query-slash", {
+      "m.mjs": `export const main = import.meta.main;`,
+    });
+    const file = join(String(d), "m.mjs");
+    const g = new ModuleGraphClass();
+    const first = await g.import(file + "?p=a/b");
+    const second = await g.import(file + "?p=a\\b");
+    expect({ first: first.main, second: second.main }).toEqual({ first: true, second: false });
+  });
   test("the first import() is main from the moment it is requested: a second one in the same tick, and evicting main from require.cache, do not change it", async () => {
     using d = tempDir("module-graph-main-first", {
       "a.mjs": `export const main = import.meta.main;`,

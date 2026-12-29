@@ -682,8 +682,9 @@ JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_main, (JSGlobalObject * lexica
         RETURN_IF_EXCEPTION(scope, {});
 #if OS(WINDOWS)
         // The key of a module of an executable has forward slashes.
-        auto key = makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark());
-        return JSValue::encode(jsBoolean(url.protocolIsFile() && WTF::equal(makeStringByReplacingAll(mainKey->get(), '/', '\\'), makeStringByReplacingAll(key, '/', '\\').impl())));
+        auto query = url.queryWithLeadingQuestionMark();
+        auto key = makeString(url.fileSystemPath(), query);
+        return JSValue::encode(jsBoolean(url.protocolIsFile() && StringView(mainKey->get()).endsWith(query) && WTF::equal(makeStringByReplacingAll(mainKey->get(), '/', '\\'), makeStringByReplacingAll(key, '/', '\\').impl())));
 #else
         return JSValue::encode(jsBoolean(url.protocolIsFile() && WTF::equal(mainKey->get(), makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark()).impl())));
 #endif

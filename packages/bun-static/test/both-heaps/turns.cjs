@@ -36,6 +36,14 @@ function side() {
         return error.name;
       }
     },
+    workAfterErrors() {
+      let sum = 0;
+      for (let round = 0; round < 3; round++) {
+        this.catchAndDrop(2e6);
+        for (let n = 0; n < 100_000; n++) sum += JSON.parse(JSON.stringify([String(n).padEnd(100)]))[0].length;
+      }
+      return sum;
+    },
     pair: n => n + text(10, n) + text(10, n + 1),
     keep: text => kept.push(text),
     at: n => kept[n],
@@ -161,6 +169,7 @@ const cases = {
     return [engine.drop(), engine.fill(20, 1)];
   },
   firstCollection: () => [engine.catchAndDrop(200_000)],
+  withinCall: () => (Bun.gc(true), [engine.workAfterErrors()]),
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

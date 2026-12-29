@@ -70,6 +70,17 @@ struct Held final : JSC::HeapObserver {
   void willGarbageCollect(void) final {}
   void didGarbageCollect(JSC::CollectionScope) final;
 };
+// See addresses.h.
+RARE void start_urging(void), halt_urged_engine(void);
+// Counts so many of its bytes towards this cycle that the engine begins a collection, or waits for the one that is under way. The total stays.
+void overdraw(JSC::Heap&, B makes_full);
+template<auto recent, auto oversized, auto most, auto past, auto is_full> struct Overdraft {
+  friend void overdraw(JSC::Heap& heap, B makes_full) {
+    u64 bytes = 3 * (heap.*recent + heap.*oversized + heap.*most);
+    heap.*recent += bytes, heap.*past -= bytes, heap.*is_full |= makes_full;
+  }
+};
+template struct Overdraft<&JSC::Heap::m_nonOversizedBytesAllocatedThisCycle, &JSC::Heap::m_oversizedBytesAllocatedThisCycle, &JSC::Heap::m_maxHeapSize, &JSC::Heap::m_bytesAllocatedInPastCycles, &JSC::Heap::m_shouldDoFullCollection>;
 
 struct Bridge {
   // A number, or a string or buffer.
@@ -185,7 +196,7 @@ struct Bridge {
   u32 lasting_symbols { 0 };
   B may_have_lost_symbols { false };
   // See addresses.h.
-  B keeps_long_strings { false }, is_copying_string { false }, has_borrowed_room { false };
+  B keeps_long_strings { false }, may_borrow_room { false }, has_borrowed_room { false };
 
   Hosts hosts;
   WTF::Vector<u32> free_ids;
@@ -1068,7 +1079,7 @@ struct Message {
       // A rope that has just been flattened is a view of all of its owner.
       B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && (is_much(LEN(s) << IS_WIDE(s)) || fits_only_once((u64)LEN(s) << IS_WIDE(s))));
-      SetForScope is_copying(BRIDGE.is_copying_string, true);
+      SetForScope borrows(BRIDGE.may_borrow_room, true);
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
@@ -1506,7 +1517,7 @@ static void put_value(JSValue x) {
   }
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (x.isString()) {
-    if (UNLIKELY(lean.is_on) && JSC::asString(x)->isRope()) SetForScope(BRIDGE.is_copying_string, true), (void)JSC::asString(x)->tryGetValue();
+    if (UNLIKELY(lean.is_on) && JSC::asString(x)->isRope()) SetForScope(BRIDGE.may_borrow_room, true), (void)JSC::asString(x)->tryGetValue();
     String text = x.toWTFString(BRIDGE.realm);
     if (UNLIKELY(scope.exception())) {
       // Nothing gets to see it after a timeout.

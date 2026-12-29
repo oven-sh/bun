@@ -4,7 +4,7 @@
 //
 // - Before this heap refuses, it has the engine collected, and malloc unmaps what is free.
 // - Before malloc fails, this heap is collected, and vacates what is free.
-// - The engine cannot collect in malloc. So it does before its turn, once much of the room is gone.
+// - The engine cannot collect in malloc. So it does before its turn, once much of the room is gone, and as soon as it can once all is.
 // - A long block that fails may throw, and the program may go on. So it must not take the last room, however much was made for it.
 
 // That room is mapped, in pieces which any thread can give to what cannot fail.
@@ -51,7 +51,7 @@ RARE B lacks_room_for_mark_stack(i64 spare) {
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
 // It has an entry for each cell at most, however large that is.
 static i64 most_for_marking_engine(void) {
-  auto& space = BRIDGE.realm->vm().heap.objectSpace();
+  auto& space = BRIDGE.held.heap->objectSpace();
   return space.blocks().set().size() * JSC::MarkedBlock::blockSize / 4 + 8 * space.preciseAllocations().size();
 }
 static i64 least_to_collect_both(void) { return needed_to_collect() + 64 * BRIDGE.wrappers.size() + 32 * BRIDGE.hosts.size() + (1 << 20); }
@@ -90,6 +90,57 @@ RARE B gets_pages_from_malloc(u64 bytes) {
   return !is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16 + for_engine) && fits_if_needed(bytes);
 }
 
+// The engine paces itself by its own heap, so a single call may take all the room while most of that is garbage.
+// A heap of many cells is left to itself. It may need more for marking than all the spare room, and the engine collects it once no cell fits.
+static B has_few_cells(void) { return most_for_marking_engine() < LEAST_LEFT; }
+// Only the program's thread gets here, or the collector's while that one is stopped.
+struct Urging final : JSC::HeapObserver {
+  JSC::Heap& heap = *BRIDGE.held.heap;
+  enum : u8 { IDLE, ASKED, BEGUN } step = IDLE;
+  // Whether the engine is to wait for the collection that begins. Otherwise it goes on allocating, and leaves the rest to another thread.
+  B halts = false;
+  // The spare pieces that have made way for the collection that is under way.
+  u8 lent = 0;
+
+  // In malloc. A full collection comes with the next cell that could bring one on.
+  void ask(void) {
+    if (step || is_collecting || has_finished || !heap.hasAccess() || heap.mutatorState() == JSC::MutatorState::Collecting) return;
+    step = ASKED, overdraw(heap, true);
+  }
+  void willGarbageCollect(void) final {
+    if (step == ASKED && heap.collectionScope() == JSC::CollectionScope::Full) step = BEGUN, halts = true;
+    if (!pthread_equal(pthread_self(), Natives::Memory::threadOfProgram)) return;
+    i64 room = still_allowed().least();
+    // Any other has malloc fail first, which makes more way.
+    while (step && room < 2 << 20 && gives_spare_piece()) lent++;
+  }
+  // By now it has set how much may be allocated meanwhile.
+  void did_begin_marking(void) { if (std::exchange(halts, false)) overdraw(heap, false); }
+  void didGarbageCollect(JSC::CollectionScope) final { halts = false; }
+  // Where the engine itself sweeps if memory is short.
+  void finish(void) {
+    // Each error takes half of the spare room, and a single call may have many.
+    if (!step && !is_spare_room_in_use()) return;
+    SetForScope keeps(errno, +errno);
+    if (step && !BRIDGE.joint) heap.sweepSynchronously(), mi_unmap_free_groups(false);
+    // The engine maps its cells without asking, so some room stays free. Those pieces that malloc has taken only come back beside megabytes, which bounds the collections.
+    i64 room = still_allowed().least(), bytes = i64_max(i64_min(std::exchange(lent, 0) * spare_piece_size, room - (256 << 10)), room - LEAST_LEFT / 2);
+    if (spare_piece_size && bytes > 0 && (step || room > 2 * LEAST_LEFT)) map_spare_pieces(spare_count() + bytes / spare_piece_size);
+    step == ASKED ? overdraw(heap, true) : void(step = IDLE);
+  }
+};
+NO_ROOT Urging* urging;
+RARE void start_urging(void) {
+  urging = new Urging, urging->heap.addObserver(urging);
+  urging->heap.addGCCompletionCallback({ [](JSContextGroupRef, void*) { urging->finish(); } });
+}
+RARE void halt_urged_engine(void) { urging->did_begin_marking(); }
+// Before the program's thread takes a spare piece for malloc. If the rest may not do for a collection, that waits for the last chance.
+static void urge_engine(void) {
+  if (!urging || !spare_count() || !has_few_cells()) return;
+  if (spare_count() <= std::size(spare_pieces) / 2 || spare_room() > most_for_marking_engine() + (3 << 20)) urging->ask();
+}
+
 static void vacate_for_malloc(size_t bytes, B collects) {
   // The runtime itself may call malloc amid a change of the pages.
   if (bytes >> 40 || !waiting_frame || is_in_malloc || is_collecting || has_finished) return;
@@ -116,8 +167,9 @@ RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {
   auto* thread = is_connected() ? Thread::currentMayBeNull() : nullptr;
   // Malloc is not told which blocks may fail.
   B is_for_collector = is_for_program ? is_collecting || (is_connected() && BRIDGE.realm->vm().heap.mutatorState() == JSC::MutatorState::Collecting) : thread && thread->gcThreadType() != GCThreadType::None;
+  if (bytes <= MAX_SMALL && is_for_program) urge_engine();
   if (bytes <= MAX_SMALL || is_for_collector) return gives_spare_piece();
-  if (is_for_program && the_bridge && BRIDGE.is_copying_string) return lends_spare_piece();
+  if (is_for_program && the_bridge && BRIDGE.may_borrow_room) return lends_spare_piece();
   // Some callers try another way instead of throwing.
   if (is_for_program && is_spare_room_in_use()) BRIDGE.has_borrowed_room = true;
   if (is_for_program && spare_count()) turn_of_error = BRIDGE.turns;
@@ -213,6 +265,7 @@ RARE void review_room_of_engine(u64 coming) {
 }
 static B is_room_to_be_reviewed(u64 coming_pages) { return state.used_pages + coming_pages > pages_of_next_review || BRIDGE.realm->vm().heap.totalBytesAllocated() > bytes_of_next_review; }
 static void provoke_review(void) {
+  if (STRESSING && stress.seed && urging && !stress.below(16 + BRIDGE.turns / 64)) urging->ask();
   if (STRESSING && stress.seed && !stress.below(16 + BRIDGE.turns / 64)) collect_for_room(stress.below(2) * OLD_IN_PROGRAM | stress.below(2) * OLD_IN_ENGINE), unmap_free_groups();
 }
 static B can_engine_collect(void);

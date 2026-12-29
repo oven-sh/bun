@@ -406,6 +406,7 @@ struct Joint final : JSC::HeapAnalyzer {
 template<typename Visitor> void Held::mark(Visitor& visitor) {
   constexpr B is_real = std::same_as<Visitor, JSC::SlotVisitor>;
   u64 from = is_real && heap->collectionScope() == JSC::CollectionScope::Eden ? old : 0, to = all.size();
+  if (is_real && UNLIKELY(lean.is_on)) halt_urged_engine();
   if (BRIDGE.joint && BRIDGE.joint->is_marking) {
     if constexpr (is_real) BRIDGE.joint->converge(&visitor);
     // With some options, the engine makes it full unasked. The old wrappers have not been looked at for that.
@@ -425,6 +426,7 @@ template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
 }
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
+  if (UNLIKELY(lean.is_on)) start_urging();
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
   // This one comes last, when few wrappers are left unmarked.

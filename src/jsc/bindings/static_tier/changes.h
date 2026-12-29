@@ -187,6 +187,7 @@ OUTLINE void find_changes(void) {
   B has_fired = CHANGES.alarm->hasBeenInvalidated();
   if (LIKELY(!has_fired && CHANGES.checks.hold())) return;
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
+  SetForScope borrows(BRIDGE.may_borrow_room, true);
   CHANGES.alarm.emplace(JSC::IsWatched);
   B has_new_guards = false;
   for (auto& f : CHANGES.followed) {

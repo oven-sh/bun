@@ -4930,48 +4930,84 @@ pub mod formatter {
                     if let Some(children) = children_prop {
                         let tag = Tag::get(children, self.global_this)?;
 
-                        'children: {
-                            if self.single_line {
-                                break 'children;
+                        let single_line = self.single_line;
+                        let write_line_break = |indent: u32, writer: &mut WrappedWriter<'_>| {
+                            if !single_line {
+                                writer.write_all(b"\n");
+                                write_indent_n(indent, writer.ctx).expect("unreachable");
                             }
-                            'print_children: {
-                                match tag.tag.tag() {
-                                    Tag::String => {
-                                        let children_string =
-                                            children.to_js_string_view(self.global_this)?;
-                                        if children_string.is_empty() {
-                                            break 'print_children;
-                                        }
-                                        if C {
-                                            writer.write_all(pfmt!("<r>", true).as_bytes());
-                                        }
-                                        writer.write_all(b">");
-                                        if children_string.length() < 128 {
-                                            writer.write_string(&children_string);
-                                        } else {
-                                            self.indent += 1;
-                                            writer.write_all(b"\n");
-                                            write_indent_n(self.indent, writer.ctx)
-                                                .expect("unreachable");
-                                            self.indent = self.indent.saturating_sub(1);
-                                            writer.write_string(&children_string);
-                                            writer.write_all(b"\n");
-                                            write_indent_n(self.indent, writer.ctx)
-                                                .expect("unreachable");
-                                        }
+                        };
+
+                        'children: {
+                            match tag.tag.tag() {
+                                Tag::String => {
+                                    let children_string =
+                                        children.to_js_string_view(self.global_this)?;
+                                    if children_string.is_empty() {
+                                        break 'children;
                                     }
-                                    Tag::JSX => {
-                                        writer.write_all(b">\n");
-                                        {
-                                            write_indent_n(self.indent + 1, writer.ctx)
-                                                .expect("unreachable");
+                                    if C {
+                                        writer.write_all(pfmt!("<r>", true).as_bytes());
+                                    }
+                                    writer.write_all(b">");
+                                    if self.single_line || children_string.length() < 128 {
+                                        writer.write_string(&children_string);
+                                    } else {
+                                        self.indent += 1;
+                                        writer.write_all(b"\n");
+                                        write_indent_n(self.indent, writer.ctx)
+                                            .expect("unreachable");
+                                        self.indent = self.indent.saturating_sub(1);
+                                        writer.write_string(&children_string);
+                                        writer.write_all(b"\n");
+                                        write_indent_n(self.indent, writer.ctx)
+                                            .expect("unreachable");
+                                    }
+                                }
+                                Tag::JSX => {
+                                    writer.write_all(b">");
+                                    {
+                                        write_line_break(self.indent + 1, &mut writer);
+                                        if writer.failed {
+                                            self.failed = true;
+                                        }
+                                        IndentScope::new(self).format::<C>(
+                                            Tag::get(children, global_this)?,
+                                            writer_,
+                                            children,
+                                            global_this,
+                                        )?;
+                                        writer = WrappedWriter {
+                                            ctx: writer_,
+                                            failed: false,
+                                            estimated_line_length: &mut self.estimated_line_length,
+                                        };
+                                    }
+                                    write_line_break(self.indent, &mut writer);
+                                }
+                                Tag::Array => {
+                                    let length = children.get_length(self.global_this)?;
+                                    if length == 0 {
+                                        break 'children;
+                                    }
+                                    writer.write_all(b">");
+                                    {
+                                        write_line_break(self.indent + 1, &mut writer);
+                                        self.quote_strings = false;
+
+                                        let mut j: usize = 0;
+                                        while (j as u64) < length {
+                                            let child = children.get_index(
+                                                self.global_this,
+                                                u32::try_from(j).expect("int cast"),
+                                            )?;
                                             if writer.failed {
                                                 self.failed = true;
                                             }
                                             IndentScope::new(self).format::<C>(
-                                                Tag::get(children, global_this)?,
+                                                Tag::get_advanced(child, global_this, tag_opts)?,
                                                 writer_,
-                                                children,
+                                                child,
                                                 global_this,
                                             )?;
                                             writer = WrappedWriter {
@@ -4980,74 +5016,28 @@ pub mod formatter {
                                                 estimated_line_length: &mut self
                                                     .estimated_line_length,
                                             };
-                                        }
-                                        writer.write_all(b"\n");
-                                        write_indent_n(self.indent, writer.ctx)
-                                            .expect("unreachable");
-                                    }
-                                    Tag::Array => {
-                                        let length = children.get_length(self.global_this)?;
-                                        if length == 0 {
-                                            break 'print_children;
-                                        }
-                                        writer.write_all(b">\n");
-                                        {
-                                            write_indent_n(self.indent + 1, writer.ctx)
-                                                .expect("unreachable");
-                                            self.quote_strings = false;
-
-                                            let mut j: usize = 0;
-                                            while (j as u64) < length {
-                                                let child = children.get_index(
-                                                    self.global_this,
-                                                    u32::try_from(j).expect("int cast"),
-                                                )?;
-                                                if writer.failed {
-                                                    self.failed = true;
-                                                }
-                                                IndentScope::new(self).format::<C>(
-                                                    Tag::get_advanced(
-                                                        child,
-                                                        global_this,
-                                                        tag_opts,
-                                                    )?,
-                                                    writer_,
-                                                    child,
-                                                    global_this,
-                                                )?;
-                                                writer = WrappedWriter {
-                                                    ctx: writer_,
-                                                    failed: false,
-                                                    estimated_line_length: &mut self
-                                                        .estimated_line_length,
-                                                };
-                                                if (j as u64) + 1 < length {
-                                                    writer.write_all(b"\n");
-                                                    write_indent_n(self.indent + 1, writer.ctx)
-                                                        .expect("unreachable");
-                                                }
-                                                j += 1;
+                                            if (j as u64) + 1 < length {
+                                                write_line_break(self.indent + 1, &mut writer);
                                             }
+                                            j += 1;
                                         }
-                                        writer.write_all(b"\n");
-                                        write_indent_n(self.indent, writer.ctx)
-                                            .expect("unreachable");
                                     }
-                                    _ => break 'children,
+                                    write_line_break(self.indent, &mut writer);
                                 }
-
-                                writer.write_all(b"</");
-                                if !is_tag_kind_primitive {
-                                    writer.write_all(pf!("<r><cyan>").as_bytes());
-                                } else {
-                                    writer.write_all(pf!("<r><green>").as_bytes());
-                                }
-                                writer.write_all(tag_name_slice.slice());
-                                if C {
-                                    writer.write_all(pf!("<r>").as_bytes());
-                                }
-                                writer.write_all(b">");
+                                _ => break 'children,
                             }
+
+                            writer.write_all(b"</");
+                            if !is_tag_kind_primitive {
+                                writer.write_all(pf!("<r><cyan>").as_bytes());
+                            } else {
+                                writer.write_all(pf!("<r><green>").as_bytes());
+                            }
+                            writer.write_all(tag_name_slice.slice());
+                            if C {
+                                writer.write_all(pf!("<r>").as_bytes());
+                            }
+                            writer.write_all(b">");
 
                             if writer.failed {
                                 self.failed = true;

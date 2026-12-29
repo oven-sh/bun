@@ -778,8 +778,11 @@ impl Expect {
         let flavor = if this.is_vitest() { Flavor::Vitest } else { Flavor::Jest };
         let format = if flavor == Flavor::Vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
         let mut pretty_value: Vec<u8> = Vec::new();
-        let value = Self::value_to_snapshot(global_this, received, format)?;
-        let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
+        let mut buf = vec![0u8; result.map_or(0, <[u8]>::len)];
+        let saved = result.map(|saved| Self::trim_leading_whitespace_for_inline_snapshot(saved, &mut buf));
+        let saved_by_older_bun = saved.as_ref().filter(|_| !update).map(|saved| saved.trimmed);
+        let is_of_older_bun =
+            Self::match_and_fmt_snapshot(m, received, property_matchers, saved_by_older_bun, &mut pretty_value, format)?;
         if this.bun_test().is_some() {
             match runner.with_snapshots(|snapshots| snapshots.format_of(this).and_then(|format| snapshots.add_count(this, format, b""))) {
                 Ok(_) => {}
@@ -791,11 +794,8 @@ impl Expect {
         }
 
         let mut indent: Option<InlineIndent<Box<[u8]>>> = None;
-        if let Some(saved_value) = result {
-            let mut buf = vec![0u8; saved_value.len()];
-            let trim_res = Self::trim_leading_whitespace_for_inline_snapshot(saved_value, &mut buf);
-
-            if format.matches(trim_res.trimmed, &pretty_value) {
+        if let Some(trim_res) = saved {
+            if is_of_older_bun || format.matches(trim_res.trimmed, &pretty_value) {
                 runner.with_snapshots(|snapshots| snapshots.passed += 1);
                 return m.pass();
             } else if update {
@@ -810,10 +810,8 @@ impl Expect {
                     }
                     (Received::Thrown(_), Flavor::Jest) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
                 },
-                same_as_older_bun,
                 global_this,
                 received,
-                shown,
                 property_matchers,
                 trim_res.trimmed,
             )? {
@@ -866,52 +864,72 @@ impl Expect {
     #[optimize(size)]
     fn was_written_by_another(
         formats: &[SnapshotFormat],
-        same_as_older_bun: bool,
         global_this: &JSGlobalObject,
         received: Received,
-        with_matchers: JSValue,
         property_matchers: Option<JSValue>,
         saved: &[u8],
     ) -> JsResult<bool> {
-        let or_older_bun = !same_as_older_bun || property_matchers.is_some();
-        for format in or_older_bun.then_some(None).into_iter().chain(formats.iter().copied().map(Some)) {
+        for &format in formats {
             let is_it = (|| {
-                let value = Self::value_to_snapshot(global_this, received, format.unwrap_or(SnapshotFormat::Bun))?;
-                let Some(format) = format else {
-                    // Older Bun wrote the matchers into the object in place, which didn't stick for getters or frozen objects.
-                    return Ok((property_matchers.is_some() && JestPrettyFormat::did_older_bun_print(global_this, with_matchers, saved)?)
-                        || JestPrettyFormat::did_older_bun_print(global_this, value, saved)?);
-                };
+                let value = Self::value_to_snapshot(global_this, received, format)?;
                 let mut printed: Vec<u8> = Vec::new();
                 JestPrettyFormat::print_snapshot(global_this, value, property_matchers, &mut printed, format)?;
                 Ok(printed == saved)
             })();
-            match is_it {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(JsError::Thrown) if global_this.clear_exception_except_termination() => {}
-                Err(err) => return Err(err),
+            if Self::false_if_thrown(global_this, is_it)? {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Returns `value` with `property_matchers` substituted in, and `print_snapshot`'s result.
+    fn false_if_thrown(global_this: &JSGlobalObject, result: JsResult<bool>) -> JsResult<bool> {
+        match result {
+            Err(JsError::Thrown) if global_this.clear_exception_except_termination() => Ok(false),
+            result => result,
+        }
+    }
+
+    /// Returns true if `saved` is what an older Bun wrote for `received`. Else prints the snapshot to `pretty_value`.
+    /// The older form comes first because it calls none of the getters that it prints, and they may change the value.
     #[optimize(size)]
     fn match_and_fmt_snapshot(
         m: &Matcher<'_>,
-        value: JSValue,
+        received: Received,
         property_matchers: Option<JSValue>,
+        saved: Option<&[u8]>,
         pretty_value: &mut Vec<u8>,
         format: SnapshotFormat,
-    ) -> JsResult<(JSValue, bool)> {
+    ) -> JsResult<bool> {
         let global_this = m.global;
-        let mut shown = value;
-        if let Some(property_matchers) = property_matchers {
-            if !value.is_object() {
-                return fail!(m, "<b>Matcher error: <red>received<r> values must be an object when the matcher has <green>properties<r>\n");
+        let did_older_bun_write = |value: JsResult<JSValue>| match saved {
+            Some(saved) => Self::false_if_thrown(
+                global_this,
+                value.and_then(|value| JestPrettyFormat::did_older_bun_print(global_this, value, saved, format)),
+            ),
+            None => Ok(false),
+        };
+        let Some(property_matchers) = property_matchers else {
+            // What a test threw is another value to each runner. To Bun it is the message of an error,
+            // which is also what Jest writes for one that has no cause.
+            let format_of_value = match format {
+                SnapshotFormat::Jest => SnapshotFormat::Jest,
+                SnapshotFormat::Bun | SnapshotFormat::Vitest => SnapshotFormat::Bun,
+            };
+            let value_to_bun = || Self::value_to_snapshot(global_this, received, format_of_value);
+            if saved.is_some() && did_older_bun_write(value_to_bun())? {
+                return Ok(true);
             }
-            let (matched, with_matchers) = value.jest_deep_match(property_matchers, global_this, true)?;
+            let value = Self::value_to_snapshot(global_this, received, format)?;
+            JestPrettyFormat::print_snapshot(global_this, value, None, pretty_value, format)?;
+            return Ok(false);
+        };
+
+        let value = Self::value_to_snapshot(global_this, received, format)?;
+        if !value.is_object() {
+            return fail!(m, "<b>Matcher error: <red>received<r> values must be an object when the matcher has <green>properties<r>\n");
+        }
+        let is_of_older_bun = value.jest_deep_match(property_matchers, global_this, true, |matched, with_matchers| {
             if !matched {
                 // TODO: print diff with properties from propertyMatchers
                 return fail!(
@@ -920,12 +938,21 @@ impl Expect {
                     show_unquoted(global_this, value),
                 );
             }
-            shown = with_matchers;
+            // In an older Bun, the matchers didn't stick to what a getter returns or to a frozen object.
+            if did_older_bun_write(Ok(with_matchers))?
+                || JSValue::without_substituted_matchers(global_this, || did_older_bun_write(Ok(value)))?
+            {
+                return Ok(true);
+            }
+            if !format.is_pretty_format() {
+                JestPrettyFormat::print_snapshot(global_this, with_matchers, None, pretty_value, format)?;
+            }
+            Ok(false)
+        })?;
+        if !is_of_older_bun && format.is_pretty_format() {
+            JestPrettyFormat::print_snapshot(global_this, value, Some(property_matchers), pretty_value, format)?;
         }
-
-        let printed = if format.is_pretty_format() { value } else { shown };
-        let same_as_older_bun = JestPrettyFormat::print_snapshot(global_this, printed, property_matchers, pretty_value, format)?;
-        Ok((shown, same_as_older_bun))
+        Ok(is_of_older_bun)
     }
 
     #[optimize(size)]
@@ -937,26 +964,14 @@ impl Expect {
             Ok(format) => format,
             Err(err) => return Err(this.throw_snapshot_error(global_this, &err, &pretty_value)),
         };
-        let value = Self::value_to_snapshot(global_this, received, format)?;
-        let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
+        let saved = runner.with_snapshots(|snapshots| snapshots.next_saved(this, hint));
+        if Self::match_and_fmt_snapshot(m, received, property_matchers, saved.as_deref(), &mut pretty_value, format)? {
+            pretty_value = saved.unwrap_or_default().into_vec();
+        }
 
         match runner.with_snapshots(|snapshots| snapshots.match_or_write(this, &pretty_value, hint)) {
             Ok(SnapshotOutcome::Passed | SnapshotOutcome::Written) => m.pass(),
             Ok(SnapshotOutcome::Mismatch { saved }) => {
-                if runner.with_snapshots(|snapshots| snapshots.may_hold_entries_of_bun())
-                    && Self::was_written_by_another(
-                        &[],
-                        same_as_older_bun,
-                        global_this,
-                        received,
-                        shown,
-                        property_matchers,
-                        &saved,
-                    )?
-                {
-                    runner.with_snapshots(|snapshots| snapshots.passed += 1);
-                    return m.pass();
-                }
                 runner.with_snapshots(|snapshots| snapshots.failed += 1);
                 let diff = DiffFormatter::from_strings(&pretty_value, &saved, false);
                 Err(m.with_params(EXPECTED).fail(format_args!("{diff}\n")))

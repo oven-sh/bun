@@ -1994,10 +1994,10 @@ impl Run<'_> {
             Ok(expanded) => expanded,
             Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
-        let refused = ignored.refused.get_mut();
-        sort_slice_by(&mut refused[..], Ord::cmp);
-        refused.dedup();
-        refused.iter().for_each(|it| self.warn(it));
+        let unlisted = ignored.unlisted.get_mut();
+        sort_slice_by(&mut unlisted[..], |a, b| a.path().cmp(b.path()));
+        unlisted.dedup_by(|a, b| a.path() == b.path());
+        unlisted.iter().for_each(|it| self.warn(&it.message()));
         if let Some(only) = &only {
             expanded.retain(|it| match it {
                 Expanded::File(target) => only.has(&target.path),

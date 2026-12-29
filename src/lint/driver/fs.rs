@@ -254,30 +254,59 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
     list_until_error(path).0
 }
 
-/// [`list`] for a search, which has to tell what it leaves out. `Err` is the message that ends the run.
+/// What Node's `readdir` throws.
+pub(crate) struct ListError(bun_sys::Error);
+
+impl ListError {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let (code, label) = (self.0.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
+        let (code, label) = (code.as_bytes(), label.as_bytes());
+        let shown = paths::escaped(&paths::to_native(self.0.path.to_vec()));
+        [code, b": ", label, b", scandir '", &shown, b"'"].concat()
+    }
+}
+
+/// What a search goes on without.
+pub(crate) enum Skipped {
+    Directory(ListError),
+    RestOfDirectory(ListError),
+}
+
+impl Skipped {
+    pub(crate) fn path(&self) -> &[u8] {
+        let (Skipped::Directory(error) | Skipped::RestOfDirectory(error)) = self;
+        &error.0.path
+    }
+
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let (what, error): (&[u8], _) = match self {
+            Skipped::Directory(error) => (b"Skipped a directory: ", error),
+            Skipped::RestOfDirectory(error) => (b"Skipped the rest of a directory: ", error),
+        };
+        [what, &error.message()].concat()
+    }
+}
+
+/// [`list`] for a search, which has to tell what it leaves out. `Err` ends the search.
 pub(crate) fn list_or_warn(
     path: &[u8],
-    warn: &dyn Fn(Vec<u8>),
-) -> Result<Option<Listing>, Vec<u8>> {
+    warn: &dyn Fn(Skipped),
+) -> Result<Option<Listing>, ListError> {
     use bun_sys::E;
     let (listing, error) = list_until_error(path);
     let Some(error) = error else {
         return Ok(listing);
     };
-    // What Node's `readdir` throws.
-    let (code, label) = (error.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
-    let (code, label) = (code.as_bytes(), label.as_bytes());
-    let shown = paths::escaped(&paths::to_native(path.to_vec()));
-    let message = [code, b": ", label, b", scandir '", &shown, b"'"].concat();
-    match error.get_errno() {
+    let error = ListError(error.with_path(path));
+    match error.0.get_errno() {
         // It was removed after it was found.
         E::ENOENT | E::ENOTDIR => {}
-        E::EMFILE | E::ENFILE | E::ENOMEM => return Err(message),
+        E::EMFILE | E::ENFILE | E::ENOMEM => return Err(error),
         _ if listing.as_ref().is_some_and(|it| !it.entries.is_empty()) => {
-            warn([b"Skipped the rest of a directory: ", &message[..]].concat());
+            warn(Skipped::RestOfDirectory(error));
         }
         // ESLint and Prettier fail, but it's often a volume that belongs to another user.
-        _ => warn([b"Skipped a directory: ", &message[..]].concat()),
+        _ => warn(Skipped::Directory(error)),
     }
     Ok(listing)
 }

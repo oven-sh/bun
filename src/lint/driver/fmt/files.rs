@@ -485,8 +485,7 @@ pub(crate) struct Ignored {
     cwd: Vec<u8>,
     /// Set when a search skips a matching file, or a directory it would enter, because of an ignore file.
     skipped_a_match: AtomicBool,
-    /// The warnings about directories that a search couldn't list.
-    pub(crate) refused: Guarded<Vec<Vec<u8>>>,
+    pub(crate) unlisted: Guarded<Vec<fs::Skipped>>,
 }
 
 impl Ignored {
@@ -577,7 +576,7 @@ impl Ignored {
             git_ignores: follows_git.then(Guarded::default),
             cwd: cwd.to_vec(),
             skipped_a_match: AtomicBool::new(false),
-            refused: Guarded::new(Vec::new()),
+            unlisted: Guarded::new(Vec::new()),
         })
     }
 
@@ -702,13 +701,12 @@ fn search(
         })
     };
     let visit = |directory: &Directory, await_turn: AwaitTurn<'_>| {
-        let warn_later = |warning| {
+        let warn_later = |it| {
             if !directory.is_ignored_by_configuration {
-                ignored.refused.lock().push(warning);
+                ignored.unlisted.lock().push(it);
             }
         };
-        let Some(mut listing) = fs::list_or_warn(&directory.path, &warn_later).map_err(Fatal)?
-        else {
+        let Some(mut listing) = fs::list_or_warn(&directory.path, &warn_later)? else {
             return Ok(Default::default());
         };
         let entries = std::mem::take(&mut listing.entries);

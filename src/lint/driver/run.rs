@@ -167,6 +167,12 @@ fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Vec<u8> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Fatal(pub(crate) Vec<u8>);
 
+impl From<fs::ListError> for Fatal {
+    fn from(error: fs::ListError) -> Fatal {
+        Fatal(error.message())
+    }
+}
+
 pub(crate) struct Pool {
     caches: bun_sema_driver::ThreadCaches,
     threads: usize,
@@ -861,7 +867,7 @@ impl Run<'_> {
             pool,
             patterns,
             self.options.error_on_unmatched_pattern && !is_oxlint,
-            &|it| loader.warn(&[it]),
+            &|it| loader.warn(&[&it.message()]),
         )?;
         if let Some(only) = context.only {
             targets.retain(|it| only.has(&it.path));
@@ -1280,9 +1286,10 @@ impl Run<'_> {
         let modules = UntilExit::new(bun_lint_graph::Graph::new(&store));
         modules.list_files_by(Box::new(|patterns: &[&[u8]], extensions: &[&[u8]]| {
             let run_state = (&*linter, environment, &js_plugins);
-            let warn = |it: &[u8]| loader.warn(&[it]);
+            let warn = |it: &fs::Skipped| loader.warn(&[&it.message()]);
             discover::list_as_eslint_8(run_state, &pool, patterns, extensions, &warn)
-                .inspect_err(|why| loader.warn(&[b"no-unused-modules is off: ", why]))
+                .inspect_err(|why| loader.warn(&[b"no-unused-modules is off: ", &why.message()]))
+                .ok()
         }));
         let format = match self.format(flavor) {
             Ok(format) => format,

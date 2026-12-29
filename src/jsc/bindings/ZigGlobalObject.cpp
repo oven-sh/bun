@@ -2876,15 +2876,34 @@ static String buildIDAsUUID()
     return String(std::span<const Latin1Character> { text });
 }
 
+static EncodedJSValue getDebugIDsWithThreads(JSGlobalObject*, JSObject* holder, PropertyName);
+
 // `_debugIds` and `_sentryDebugIds`: error reporting SDKs read them to find the source map of a file. A key is a stack trace
 // whose first frame names the file, and its value is the debug ID in the map.
 JSC_DEFINE_CUSTOM_GETTER(getDebugIDs, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName property))
 {
+    if (threadsEnabled()) [[unlikely]] {
+        if (JSValue holder = JSValue::decode(thisValue); !holder.isUndefined())
+            return getDebugIDsWithThreads(globalObject, asObject(holder), property);
+    }
     auto& vm = JSC::getVM(globalObject);
     JSObject* debugIDs = constructEmptyObject(globalObject);
     debugIDs->putDirect(vm, Identifier::fromString(vm, makeString("Error\n    at "_s, Zig::externalSourceMapDisplayPath(), ":1:1"_s)), jsString(vm, buildIDAsUUID().releaseImpl()));
     if (JSObject* holder = JSValue::decode(thisValue).getObject())
         holder->putDirect(vm, property, debugIDs, PropertyAttribute::DontEnum | 0);
+    return JSValue::encode(debugIDs);
+}
+
+static NEVER_INLINE EncodedJSValue getDebugIDsWithThreads(JSGlobalObject* globalObject, JSObject* holder, PropertyName property)
+{
+    auto& vm = JSC::getVM(globalObject);
+    // Without a holder, the getter only makes the object.
+    JSValue debugIDs = JSValue::decode(getDebugIDs(globalObject, JSValue::encode(jsUndefined()), property));
+    CellLocker threadLocker { holder };
+    // Another thread may have made its object first, or replaced or deleted the property.
+    if (JSValue current = holder->getDirect(vm, property); !current || !current.isCustomGetterSetter())
+        return JSValue::encode(current && !current.isGetterSetter() ? current : debugIDs);
+    holder->putDirect(vm, property, debugIDs, PropertyAttribute::DontEnum | 0);
     return JSValue::encode(debugIDs);
 }
 #endif

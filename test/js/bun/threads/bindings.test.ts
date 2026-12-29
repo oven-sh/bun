@@ -112,6 +112,44 @@ test.concurrent.each(["0", "1"])("a configuration of bun lint reads the rules of
   expect(exitCode).toBe(1);
 });
 
+// Not concurrent: the two threads have to run at the same moment.
+describe("the debug IDs of a compiled program", () => {
+  const source = `
+      const names = ["_debugIds", "_sentryDebugIds"];
+      const gate = { arrived: 0 };
+      globalThis.warmUp = {};
+      const add = key => [...Array(20).fill("warmUp"), ...names].forEach((name, round) => {
+        for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2 * (round + 1); );
+        globalThis[name][key] = "id";
+      });
+      const other = new Thread(() => add("other"));
+      add("main");
+      other.join();
+      console.log(names.map(name => Object.keys(globalThis[name]).length).join());`;
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-debug-ids", { "main.js": source });
+    executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const compile = [
+      bunExe(),
+      "compile",
+      join(String(dir), "main.js"),
+      "--sourcemap=external",
+      "--outfile",
+      executable,
+    ];
+    expect(await run(compile)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test("keep what two threads add at their first use", async () => {
+    for (let i = 0; i < 3; i++) expect(await run([executable])).toEqual({ stdout: "3,3\n", stderr: "", exitCode: 0 });
+  });
+});
+
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;

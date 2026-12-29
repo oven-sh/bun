@@ -491,19 +491,17 @@ impl<'a> ByteCursor<'a> {
         self.at = end;
     }
 
-    /// `@@@{d}` when set.
+    /// `@@@{d}`
     #[inline(always)]
-    fn put_cache_version(&mut self, v: Option<usize>) {
-        if let Some(v) = v {
-            self.put(b"@@@");
-            self.put_u64_dec(v as u64);
-        }
+    fn put_cache_version(&mut self) {
+        self.put(b"@@@");
+        self.put_u64_dec(CacheVersion::CURRENT as u64);
     }
 
     /// `@@@{d}_{32 hex}`. The key comes last, which keeps these names apart from an older Bun's.
     #[inline(always)]
     fn put_content_key(&mut self, key: ContentKey) {
-        self.put_cache_version(Some(CacheVersion::CURRENT));
+        self.put_cache_version();
         self.put_byte(b'_');
         self.put_hex_bytes(&key.0);
     }
@@ -536,7 +534,7 @@ pub fn cached_git_folder_name_print<'a>(
     if crate::repository::is_object_id(resolved) {
         w.put(resolved);
     }
-    w.put_cache_version(Some(CacheVersion::CURRENT));
+    w.put_cache_version();
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -726,7 +724,7 @@ pub fn cached_tarball_folder_name_print<'a>(
             w.put_hex_bytes(&hasher.finish().0);
         }
     }
-    w.put_cache_version(Some(CacheVersion::CURRENT));
+    w.put_cache_version();
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }

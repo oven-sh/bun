@@ -30,7 +30,6 @@ interface PostgresError extends Omit<PostgresErrorOptions, "code"> {}
 
 // in the order they become own properties
 const postgresErrorFields = [
-  "errno",
   "detail",
   "hint",
   "severity",
@@ -50,6 +49,7 @@ const postgresErrorFields = [
 
 class PostgresError extends SQLError implements Bun.SQL.PostgresError {
   public readonly code: string;
+  declare readonly sqlState?: string;
 
   constructor(message: string, options: PostgresErrorOptions) {
     super(message);
@@ -60,6 +60,11 @@ class PostgresError extends SQLError implements Bun.SQL.PostgresError {
 
     this.name = "PostgresError";
     this.code = options.code;
+    const errno = options.errno;
+    if (errno !== undefined) {
+      this.errno = errno;
+      this.sqlState = errno;
+    }
     for (let i = 0; i < postgresErrorFields.length; i++) {
       const value = options[postgresErrorFields[i]];
       if (value !== undefined) this[postgresErrorFields[i]] = value;

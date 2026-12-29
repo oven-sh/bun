@@ -1438,6 +1438,20 @@ pub enum DevServerWasmFile {
     Base64(Vec<u8>),
 }
 
+/// What is printed for an `import.meta.main` or a `require.main === module` that the parser left.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportMetaMain {
+    AsWritten,
+    /// Whether the process or the Worker started with the output file, also from inside a `__commonJS` wrapper.
+    OfOutputFile,
+    Known(bool),
+}
+
+/// `import.meta.main` alone is false in a Worker. In an executable, `Bun.main` has forward slashes on Windows too.
+const IS_MAIN_ES_MODULE: &[u8] = br#"(import.meta.main || [import.meta.path, import.meta.path.replaceAll("\\", "/")].includes(globalThis?.Bun?.main))"#;
+/// `require.main` is gone once the file is deleted from `require.cache`.
+const IS_MAIN_COMMONJS_MODULE: &[u8] = br#"(require.main ? require.main == module : [module?.filename, module?.filename?.replaceAll("\\", "/")].includes(globalThis?.Bun?.main ?? null))"#;
+
 pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
@@ -1474,6 +1488,7 @@ pub struct Options<'a> {
     pub commonjs_module_exports_assigned_deoptimized: bool,
     pub commonjs_named_exports_ref: Ref,
     pub commonjs_module_ref: Ref,
+    pub import_meta_main: ImportMetaMain,
 
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
@@ -1568,6 +1583,7 @@ impl<'a> Default for Options<'a> {
             commonjs_module_exports_assigned_deoptimized: false,
             commonjs_named_exports_ref: Ref::NONE,
             commonjs_module_ref: Ref::NONE,
+            import_meta_main: ImportMetaMain::AsWritten,
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
@@ -3821,13 +3837,20 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EImportMetaMain(data) => {
+                    if let ImportMetaMain::Known(is_main) = self.options.import_meta_main {
+                        let value = is_main != data.inverted;
+                        let (data, loc) = (ExprData::EBoolean(E::Boolean { value }), expr.loc);
+                        return self.print_expr(Expr { data, loc }, level, in_flags);
+                    }
                     let has_import_meta_main = match self.options.module_type {
                         bundle_opts::Format::Esm => self.options.target != bun_ast::Target::Node,
                         // Bun loads an IIFE that was built for it as an ES module
                         bundle_opts::Format::Iife => self.options.target.is_bun(),
                         _ => false,
                     };
-                    if has_import_meta_main {
+                    if has_import_meta_main
+                        || self.options.import_meta_main == ImportMetaMain::OfOutputFile
+                    {
                         // Node.js doesn't support import.meta.main
                         // Most of the time, leave it in there
                         let wrap = data.inverted && level.gte(Level::Prefix);
@@ -3842,9 +3865,15 @@ pub(crate) mod __gated_printer {
                             self.add_source_mapping(expr.loc);
                         }
                         if let Some(mi) = self.module_info() {
-                            mi.flags.contains_import_meta = true;
+                            mi.flags.contains_import_meta |= has_import_meta_main;
                         }
-                        self.print(b"import.meta.main");
+                        self.print(match self.options.import_meta_main {
+                            ImportMetaMain::OfOutputFile if has_import_meta_main => {
+                                IS_MAIN_ES_MODULE
+                            }
+                            ImportMetaMain::OfOutputFile => IS_MAIN_COMMONJS_MODULE,
+                            _ => b"import.meta.main",
+                        });
                         if wrap {
                             self.print(b")");
                         }

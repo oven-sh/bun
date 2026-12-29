@@ -37,8 +37,7 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
 /// bundle, and the entry points' own export names. A per-chunk renamer only
 /// avoids its own chunk's; a bundle-wide name has to avoid all of them.
 fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
-    let mut reserved =
-        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
+    let mut reserved = c.initial_reserved_names();
     // The chunk of an `import()` target can export these bindings, and `import()` calls an export named `then`.
     reserved.put(b"then", 1);
     let scopes = c.graph.ast.items_module_scope();

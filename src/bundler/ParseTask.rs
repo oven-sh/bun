@@ -104,6 +104,8 @@ pub struct ParseTask<'a> {
     pub(crate) package_version: ast::StoreStr,
     pub(crate) package_name: ast::StoreStr,
     pub(crate) is_entry_point: bool,
+    /// An entry point of an executable that is the main module only in a Worker or a `fork()` that starts with it.
+    pub(crate) is_extra_entry_point: bool,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
 }
@@ -285,6 +287,7 @@ impl<'a> ParseTask<'a> {
             },
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
+            is_extra_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: resolve_result.plugin_data,
@@ -330,6 +333,7 @@ impl Default for ParseTask<'_> {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            is_extra_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -629,6 +633,7 @@ pub mod parse_worker {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            is_extra_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -2314,8 +2319,9 @@ pub mod parse_worker {
 
         // For files that are not user-specified entrypoints, set `import.meta.main` to `false`.
         // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
-        // in which we inline `true`.
-        if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
+        // in which we inline `true` for the one that the executable starts with.
+        let is_inlined = topts.inline_entrypoint_import_meta_main && !task.is_extra_entry_point;
+        if is_inlined || !task.is_entry_point {
             opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
         } else if target == options::Target::Node
             || (output_format == options::Format::Iife && !target.is_bun())

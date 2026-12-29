@@ -404,6 +404,27 @@ console.log(new Bun.CryptoHasher("sha256").update(await Bun.file(path).bytes()).
     },
     run: { stdout: new Array(7).fill("true").join("\n") },
   });
+  // https://github.com/oven-sh/bun/issues/51788
+  for (const bytecode of [false, true])
+    itBundled("compile/ImportMetaMainInEntryPointLoadedByPath" + (bytecode ? "Bytecode" : ""), {
+      compile: true,
+      bytecode,
+      format: "esm",
+      files: {
+        "/main.js": /* js */ `
+          import { createRequire } from "node:module";
+          const require = createRequire(import.meta.url);
+          console.log("main.js:", import.meta.main);
+          console.log("required:", require("./data.js").isMain);
+          console.log("imported:", (await import(\`./\${"other"}.js\`)).isMain);
+        `,
+        "/data.js": `export const isMain = import.meta.main;`,
+        "/other.js": `export const isMain = import.meta.main;`,
+      },
+      entryPointsRaw: ["./main.js", "./data.js", "./other.js"],
+      outfile: "dist/out",
+      run: { file: "dist/out", stdout: "main.js: true\nrequired: false\nimported: false" },
+    });
   itBundled("compile/SourceMap", {
     target: "bun",
     compile: true,

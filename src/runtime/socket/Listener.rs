@@ -1079,7 +1079,6 @@ fn listen_on_named_pipe(
     listener: &Listener,
 ) -> bun_sys::Result<bun_io::PipeServer> {
     use crate::socket::windows_named_pipe::OwnedSocket;
-    bun_core::js_threads::did_open_input();
     let listener = bun_ptr::BackRef::new(listener);
     let global_this = GlobalRef::from(global_this);
     let vm = global_this.bun_vm();

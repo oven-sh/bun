@@ -4,6 +4,7 @@
 // onData also gets whether the event loop has called it, so that jobs may run.
 // write(bytes) returns true, false if onDrain will follow, or an errno. The bytes must not change until then.
 // An owner may also have onLoss(size), which hears of output that has waited and is dropped, even by closing.
+// And it may have onProgress(), which hears when the socket has room for more of such output, before that is sent.
 // One that has "closesAtFailure" may get the input that waits before it hears that the peer has refused its output.
 
 const { Backlog, discard, isCrowded } = require("./backlogs");
@@ -212,6 +213,7 @@ class Channel {
       if (this.fd < 0 || events & (FAILED | HUNG_UP)) return;
     }
     if (this.unsent && events !== READABLE) {
+      if (has(this.owner, "onProgress")) this.owner.onProgress();
       const status = this.#flush();
       if (status) return (this.#update(), this.owner.onDrain(status === true ? 0 : status));
     }
@@ -510,6 +512,9 @@ class SecureChannel {
   }
   onLoss(size) {
     if (has(this.owner, "onLoss")) this.owner.onLoss(size);
+  }
+  onProgress() {
+    if (has(this.owner, "onProgress")) this.owner.onProgress();
   }
   // These two come from the TLS below this, to a proxy.
   onEvent() {}

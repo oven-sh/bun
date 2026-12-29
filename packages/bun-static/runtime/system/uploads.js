@@ -206,6 +206,7 @@ class Sink {
     if (!left) return ((this.#file = undefined), this.end());
     const { unsent, isReady, fd } = socket.channel;
     if (unsent) return;
+    socket.onProgress();
     const count = isReady ? $sys.socketSendFile(fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE)) : 0;
     if (count > 0) this.#written += count;
     // The socket only waits for room while it has something to send.
@@ -240,6 +241,7 @@ class Sink {
     if (!count || this.#reason) return 0;
     const { size, framing } = this.#load;
     if (framing && (this.#written += count) > size) return (this.#mismatch(), 0);
+    if (!this.#socket.unsent) this.#socket.onProgress();
     const hasRoom = this.#socket.write(
       joinBytes(framing && size === undefined ? [`${count.toString(16)}\r\n`, chunk, "\r\n"] : [chunk]),
     );

@@ -170,7 +170,14 @@ class Link {
       $prelude.soon(() => this.#hear(...this.#deferred.shift()));
     };
     const delaysEnd = size => !this.#deferred.length && (this.user ?? this.dozer?.exchange)?.delaysEnd?.(size);
-    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close"), delaysEnd };
+    const handlers = {
+      open: pass("open"),
+      data: pass("data"),
+      drain: pass("drain"),
+      close: pass("close"),
+      delaysEnd,
+      progress: () => (this.user ?? this.dozer?.exchange)?.noteProgress(),
+    };
     if (links.size >= CROWD && --untilCount <= 0) countNeglected();
     this.socket = connect(options, handlers, true);
     links.add(this);
@@ -271,7 +278,7 @@ function preconnect(plan) {
     clearTimeout(timer);
     event === "open" ? link.rest(pool, pool.lifetime) : link.close();
   }
-  link.user = { hear: event => event === "drain" || hear(event), doze() {} };
+  link.user = { hear: event => event === "drain" || hear(event), doze() {}, noteProgress() {} };
   link.socket.expect(false);
 }
 
@@ -1493,6 +1500,10 @@ class Exchange {
   }
   watchTime() {
     if (this.link?.user === this && !this.isPaused) this.link.allow(this.plan.timeout);
+  }
+  /** A request is not idle while it is leaving, even if it dozes. */
+  noteProgress() {
+    if (!this.isSent && !this.isPaused) this.link?.allow(this.plan.timeout);
   }
   expire() {
     $sys.setContext(this.context);

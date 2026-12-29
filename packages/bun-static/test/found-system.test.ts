@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { expectSameAsBun } from "./comparing";
 
 const FILLABLE = ["env", "BUN_STATIC_BYTES_INSIDE=1"];
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -60,6 +61,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       expect({ name, ...(await run(...setting, output, name)) }).toEqual({ name, ...expected });
     }
   });
+
+  test("a slow upload does not time out", () => expectSameAsBun("found/system/slow-uploads.js"), 600_000);
 
   async function printed(text: string, flags: string[], ...variables: string[]) {
     using directory = tempDir("bun-static-found", { "main.js": text });

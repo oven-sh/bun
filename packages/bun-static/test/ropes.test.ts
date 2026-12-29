@@ -368,6 +368,16 @@ const READ_REPEATS = `
   const dropped = process.memoryUsage.rss() - before;
   for (let n = 0; n < 2e5; n++) { const s = lazy("ab", 550); if (!s.includes("c") && n % 8 === 0) kept.push(s); }
   console.log(state, dropped < 30e6, process.memoryUsage.rss() - before < 70e6, kept.length);`;
+const PEAK = `
+  import { readFileSync } from "node:fs";
+  const peak = () => +/VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] >> 10;`;
+// The garbage and the text take 200 MB each.
+const searchAfterGarbage = (period: number) => `${PEAK}
+  const garbage = [], add = count => { while (count--) garbage.push(new Uint8Array(4000 + zero).fill(1)); };
+  add(1e4);
+  const text = lazy([flat("a", ${period - 1}), "b"].join(""), 2e8 / ${period});
+  add(4e4), garbage.fill(null);
+  console.log(text.includes("c"), text.indexOf("ba"), peak() < 350);`;
 // Each of these would take 300 MB or more.
 const SHARED_TEXTS = `
   const head = flat("abc", 800), foot = flat("de", 1200), page = [head, foot].join("@"), text = flat("abcdefg", 9000), kept = [];
@@ -419,6 +429,9 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
     agrees(SHARED_TEXTS, flags, [{}], "true\n".repeat(4) + "280000 true\n", 60));
   if (mode === "open" || mode === "parts") test("holes are joined", () => agrees(JOINED_HOLES, checked));
   if (flags.includes("inference")) {
+    test.each([10, 5000])("a search makes room for a repetition of %d characters", period =>
+      agrees(searchAfterGarbage(period), flags, [{ BUN_STATIC_MEMORY_MB: "350" }], `false ${period - 1} true\n`, 60),
+    );
     test("random texts of JSON", () => agrees(TEXTS_OF_JSON, checked, [{}, { BUN_STATIC_STRESS: "2" }, PORTABLE]));
     for (const [name, text] of Object.entries({
       reads: IMPORTS + uses(`${USES} ¦ ${DYNAMIC_USES}`, true),

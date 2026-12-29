@@ -627,6 +627,14 @@ RARE i64 find_in_pieces(P s, P part, i64 from, i64 to, B is_last) {
   }
   return -1;
 }
+OUTLINE i64 str_find_any(P s, P part, i64 from);
+// Only looks into the left piece of a rope, if that is flat. Without a match, "from" moves to where the search has to go on.
+INLINE i64 find_in_left(P s, P part, i64& from) {
+  P left = R_P(ROPE(s)->left);
+  if (is_rope(left) || from >= ROPE(s)->split || !is_seldom_read(s, 1)) return -1;
+  i64 at = str_find_any(left, part, from);
+  return at >= 0 && at + LEN(part) <= ROPE(s)->split ? at : (from = i64_max(from, (i64)ROPE(s)->split - LEN(part)), -1);
+}
 OUTLINE i64 str_find_any(P s, P part, i64 from) {
   from = i64_min(i64_max(from, 0), LEN(s));
   if (!LEN(part)) return from;
@@ -636,10 +644,7 @@ OUTLINE i64 str_find_any(P s, P part, i64 from) {
     i64 at = (copy_draft(DATA(rest), IS_WIDE(s), s, from, LEN(rest)), str_find_any(rest, part, 0));
     return dealloc(rest), at < 0 ? at : from + at;
   }
-  if (P left = UNLIKELY(is_rope(s)) && (is_sum(s) || has_long_unit(s)) ? R_P(ROPE(s)->left) : 0; left && !is_rope(left) && from < ROPE(s)->split && is_seldom_read(s, 1)) {
-    if (i64 at = str_find_any(left, part, from); at >= 0 && at + LEN(part) <= ROPE(s)->split) return at;
-    else from = i64_max(from, (i64)ROPE(s)->split - LEN(part));
-  }
+  if (i64 at = UNLIKELY(is_rope(s)) && (is_sum(s) || has_long_unit(s)) ? find_in_left(s, part, from) : -1; at >= 0) return at;
   if (UNLIKELY(is_rope(s)) && is_searched_in_pieces(s, part)) return find_in_pieces(s, part, from, LEN(s), false);
   flatten(s), flatten(part);
   if (!IS_WIDE(s) && !IS_WIDE(part)) {

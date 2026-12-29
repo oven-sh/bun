@@ -282,6 +282,8 @@ struct InputCopy {
     bytes: Vec<u8>,
     /// The copied view's address and length.
     from: (usize, usize),
+    /// What the last write has left of it.
+    unconsumed: Range<usize>,
 }
 
 impl InputCopy {
@@ -561,7 +563,16 @@ impl PendingBuffers {
         let mut in_buf = pin(in_js)?;
         // The pool thread reads the input later: it gets a copy if the pin can't keep the bytes mapped.
         let input = if in_buf.can_be_freed_while_pinned() {
+            let is_of_addon = in_buf.is_addon_buffer_on_thread();
+            // The caller may have filled it again.
+            if is_of_addon && in_range != input_copy.unconsumed {
+                input_copy.from = (0, 0);
+            }
             input_copy.fill(global, in_buf.byte_slice())?;
+            if is_of_addon {
+                in_buf.narrow(in_range.start, in_range.len());
+                throw_if_overlapping(global, &in_buf, &out)?;
+            }
             PendingInput::Copied(in_range)
         } else {
             in_buf.narrow(in_range.start, in_range.len());
@@ -640,6 +651,9 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
             ..
         } = write;
 
+        if let (PendingInput::Copied(range), Ok([_, left])) = (&buffers.input, &result) {
+            stream.input_copy.unconsumed = range.end.saturating_sub(*left)..range.end;
+        }
         drop(buffers);
         T::pending_input_set_cached(this_value, global, JSValue::ZERO);
         T::pending_output_set_cached(this_value, global, JSValue::ZERO);
@@ -945,8 +959,9 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 )
                 .throw());
         }
-        // The pool thread writes to `out` after this call returns.
-        if out_buf.can_be_freed_while_pinned() {
+        // The pool thread writes to `out` after this call returns. An addon's cleanup only waits for this one.
+        let stays_here = out_buf.can_be_freed_while_pinned();
+        if stays_here && !out_buf.is_addon_buffer_on_thread() {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -1004,7 +1019,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             buffers: unsafe { ThreadIsolated::new(buffers) },
         };
         let handle = StrongWrapper::new(this_value, global_this);
-        if is_short || is_done {
+        if is_short || is_done || stays_here {
             Job::<PendingWrite<Self>>::run_inline(&thread, write, handle);
         } else {
             Job::<PendingWrite<Self>>::schedule(&thread, write, handle);

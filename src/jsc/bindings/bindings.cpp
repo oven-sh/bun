@@ -3818,6 +3818,12 @@ CPP_DECL bool JSC__JSValue__needsScratchForWriting(JSC::EncodedJSValue v)
     return buf && (buf->isWasmMemory() || Bun::AddonBuffers::isForeignToThread(*buf)) && !buf->isShared();
 }
 
+CPP_DECL bool JSC__JSValue__isAddonBufferOnThread(JSC::EncodedJSValue v)
+{
+    auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
+    return buf && Bun::AddonBuffers::isForeignToThread(*buf);
+}
+
 // See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.
 CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 {

@@ -13,9 +13,9 @@
 #include <unistd.h>
 
 enum { HAS_HOOK_BEGUN = 1, HOOK_WAITS = 2 };
-static volatile char bytes[64];
+static _Alignas(4096) volatile char bytes[3 * 4096];
 static char characters[] = "external";
-static atomic_int has_started, in_use, was_called, finalized_strings, loads;
+static atomic_int has_started, in_use, was_called, finalized_strings, loads, real_stderr;
 static napi_threadsafe_function function;
 static pthread_t producer;
 static int ends[2], unread[2];
@@ -41,7 +41,12 @@ static void finalize(napi_env env, void *data, void *what) { say(what); }
 static void finalize_wrap(node_api_basic_env env, void *data, void *what) {
   say(what);
   write(ends[1], "x", 1);
-  close(unread[0]);
+  // A broken stderr would end the process.
+  static char drained[65536];
+  if (real_stderr)
+    read(unread[0], drained, sizeof drained);
+  else
+    close(unread[0]);
 }
 
 static void finalize_buffer(node_api_basic_env env, void *data, void *what) {
@@ -86,6 +91,16 @@ int full_pipe(void) {
 }
 
 void overwrite_characters(void) { characters[0] = '?'; }
+
+void stall_stderr(void) {
+  real_stderr = dup(2);
+  dup2(full_pipe(), 2);
+}
+
+void restore_stderr(void) {
+  if (real_stderr)
+    dup2(real_stderr, 2);
+}
 
 #define NATIVE_CALL(name)             \
   static void do_##name(int port);    \

@@ -125,6 +125,7 @@ unsafe extern "C" {
     // safe: by-value `JSValue`; false for non-buffer values.
     safe fn JSC__JSValue__needsScratchForWriting(v: JSValue) -> bool;
     safe fn JSC__JSValue__canBeFreedWhilePinned(v: JSValue) -> bool;
+    safe fn JSC__JSValue__isAddonBufferOnThread(v: JSValue) -> bool;
     safe fn Bun__JSThreads__isCutOffFromAddons() -> bool;
     // safe: by-value `JSValue`; empty for non-buffer values.
     safe fn JSC__JSValue__findWasmMemory(v: JSValue, out_offset: &mut usize) -> JSValue;
@@ -199,6 +200,11 @@ impl ArrayBuffer {
     /// A call instead of a field, so that `as_array_buffer` callers that never ask don't pay for the answer.
     pub fn can_be_freed_while_pinned(&self) -> bool {
         JSC__JSValue__canBeFreedWhilePinned(self.value)
+    }
+
+    #[inline]
+    pub fn is_addon_buffer_on_thread(&self) -> bool {
+        crate::js_threads::enabled() && JSC__JSValue__isAddonBufferOnThread(self.value)
     }
 
     /// Returns the live non-shared `WebAssembly.Memory` that this is a view of and where the view starts in it.
@@ -455,12 +461,24 @@ pub struct PinnedArrayBuffer {
 /// Native bytes that `buffer.ptr` points to instead of the JS storage.
 struct NativeCopy {
     bytes: Vec<u8>,
+    /// What comes before is padding.
+    start: usize,
     /// The `WebAssembly.Memory`, or the view of an addon's memory, and the offset in it where [`write_back`](PinnedArrayBuffer::write_back) copies `bytes`.
     /// `grow()` detaches the view but keeps the offset valid. `None` for a read-only snapshot.
     write_back_to: Option<(ProtectedJSValue, usize)>,
 }
 
 impl NativeCopy {
+    /// With threads a copy is aligned like its source, which an addon may have allocated for `O_DIRECT`.
+    fn alignment_for(source: *const u8, len: usize) -> usize {
+        const LARGEST_PAGE: usize = 64 * 1024;
+        if !crate::js_threads::enabled() {
+            return 1;
+        }
+        // That needs an aligned length too, so a short copy gets little padding.
+        1 << (source.addr() | len | LARGEST_PAGE).trailing_zeros()
+    }
+
     /// Copies the first `len` bytes to `write_back_to`.
     fn write_back(&self, len: usize) {
         let Some((memory, offset)) = &self.write_back_to else {
@@ -469,8 +487,8 @@ impl NativeCopy {
         if crate::js_threads::enabled() && Bun__JSThreads__isCutOffFromAddons() {
             return;
         }
-        let n = len.min(self.bytes.len());
-        ArrayBuffer::write_to_live(memory.value(), *offset, &self.bytes[..n]);
+        let bytes = &self.bytes[self.start..];
+        ArrayBuffer::write_to_live(memory.value(), *offset, &bytes[..len.min(bytes.len())]);
     }
 }
 
@@ -541,15 +559,19 @@ impl PinnedArrayBuffer {
             return true;
         }
         let bytes = self.buffer.byte_slice();
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(bytes.len()).is_err() {
+        let alignment = NativeCopy::alignment_for(bytes.as_ptr(), bytes.len());
+        let mut copy = Vec::<u8>::new();
+        if copy.try_reserve_exact(bytes.len() + alignment - 1).is_err() {
             return false;
         }
+        let start = copy.as_ptr().align_offset(alignment);
+        copy.resize(start, 0);
         copy.extend_from_slice(bytes);
-        report(copy.len());
-        self.buffer.ptr = copy.as_mut_ptr();
+        report(copy.capacity());
+        self.buffer.ptr = copy.as_mut_ptr().wrapping_add(start);
         self.copy = Some(Box::new(NativeCopy {
             bytes: copy,
+            start,
             write_back_to: None,
         }));
         true
@@ -572,12 +594,16 @@ impl PinnedArrayBuffer {
             Some((memory, view_offset)) => (memory.protected(), view_offset + offset),
             None => (self.buffer.value.protected(), offset),
         };
-        let mut scratch = vec![0u8; len];
-        self.buffer.ptr = scratch.as_mut_ptr();
+        let alignment = NativeCopy::alignment_for(self.buffer.ptr.wrapping_add(offset), len);
+        let mut scratch = vec![0u8; len + alignment - 1];
+        let start = scratch.as_ptr().align_offset(alignment);
+        scratch.truncate(start + len);
+        self.buffer.ptr = scratch.as_mut_ptr().wrapping_add(start);
         self.buffer.len = len;
         self.buffer.byte_len = len;
         self.copy = Some(Box::new(NativeCopy {
             bytes: scratch,
+            start,
             write_back_to: Some(target),
         }));
         true

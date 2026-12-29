@@ -1613,7 +1613,49 @@ describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun
         const main = `${helpers}
           const firstByte = native("first_byte");
           new (require("worker_threads").Worker)("./worker.js").on("exit", () => console.log(firstByte()));`;
-        expect(await run(main, { files, env })).toEqual({ ...cleanedUp, stdout: [...all, "0"] });
+        // Only close() frees what cc() has made.
+        const options = { files, env: { ...env, ...(wait.startsWith("cc(") && withoutLeakCheck) } };
+        expect(await run(main, options)).toEqual({ ...cleanedUp, stdout: [...all, "0"] });
+      });
+    });
+
+    describe("in a compiled program", () => {
+      const waits = [
+        `fs.readSync(end, buffer, 0, 1)`,
+        `fs.writeSync(full, "x")`,
+        `Bun.spawnSync(["head", "-c1"], { stdio: [end, "ignore", "ignore"] })`,
+        `console.error("x")`,
+        `console.clear()`,
+        `untilHook(null, 0)`,
+        `for (;;) briefly(buffer, 0)`,
+      ];
+      let dir: ReturnType<typeof tempDir>;
+      let executable: string;
+
+      beforeAll(async () => {
+        dir = tempDir("threads-exit-compiled", {});
+        executable = join(String(dir), "program");
+        const worker = `${load}
+          const buffer = addon.exports, state = { ready: 0 }, end = native("end_of_pipe")(), full = native("full_pipe")();
+          const untilHook = native("until_hook", "ptr", "int"), briefly = native("briefly", "ptr", "int");
+          if (process.env.FORCE_COLOR) native("stall_stderr")();
+          const waits = [${waits.map(wait => `() => { Atomics.store(state, "ready", 1); try { ${wait}; } finally { buffer[0] = 1; } }`)}];
+          new Thread(waits[Number(process.env.WAIT)]);
+          do Bun.sleepSync(10); while (!Atomics.load(state, "ready"));
+          process.exit();`;
+        const main = `${helpers}
+          const firstByte = native("first_byte"), restore = native("restore_stderr");
+          new Worker("./worker.js").addEventListener("close", () => (restore(), console.log(String(firstByte()))));`;
+        const args = ["compile", "main.js", "worker.js", "--outfile", executable];
+        expect(await run(main, { files: { "worker.js": worker }, args })).toMatchObject({ exitCode: 0 });
+      }, 120_000);
+
+      afterAll(() => dir[Symbol.dispose]());
+
+      test.each(waits)("is the end of a Thread in %s", async wait => {
+        // Without colors, clear() writes nothing.
+        const env = { WAIT: String(waits.indexOf(wait)), ...(wait.startsWith("console") && { FORCE_COLOR: "1" }) };
+        expect(await run("", { executable, args: [], env })).toEqual({ ...cleanedUp, stdout: [...all, "0"] });
       });
     });
 
@@ -1655,6 +1697,60 @@ describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun
           return String(view);
         }).asyncJoin());`;
       expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["ahcgefab", ...all] });
+    });
+
+    test.skipIf(!isLinux)("a Thread uses its aligned buffer with O_DIRECT", async () => {
+      const main = `${load}
+        console.log(await new Thread(async () => {
+          const { O_CREAT, O_DIRECT, O_RDWR } = fs.constants;
+          // Not every file system has it.
+          await using file = await fs.promises.open("file", O_CREAT | O_RDWR | O_DIRECT)
+            .catch(error => (error.code === "EINVAL" ? fs.promises.open("file", "w+") : Promise.reject(error)));
+          const odd = addon.exports.subarray(96, -1), from = odd.subarray(4000, 8096), to = addon.exports.subarray(8192);
+          const results = [];
+          for (const copy of [
+            () => (fs.writeSync(file.fd, odd, 4000, 4096, 0), fs.readSync(file.fd, addon.exports, 8192, 4096, 0)),
+            () => (fs.writevSync(file.fd, [from], 0), fs.readvSync(file.fd, [to], 0)),
+            async () => (await file.write(odd, 4000, 4096, 0), file.read(addon.exports, 8192, 4096, 0)),
+            async () => (await file.writev([from], 0), file.readv([to], 0)),
+          ]) {
+            crypto.getRandomValues(from);
+            await copy();
+            results.push(to.equals(from));
+          }
+          return String(results);
+        }).asyncJoin());`;
+      expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["true,true,true,true", ...all] });
+    });
+
+    test("a zlib handle on a Thread reads and writes its buffer", async () => {
+      const main = `${load}
+        await new Thread(async () => {
+          const zlib = require("zlib"), view = addon.exports.subarray(8), state = new Uint32Array(2);
+          let done;
+          function open(mode) {
+            const handle = new (zlib.createGzip()._handle.constructor)(mode);
+            handle.init(15, 9, 8, 0, state, () => done(), undefined);
+            return (...args) => new Promise(resolve => ((done = resolve), handle.write(...args)));
+          }
+          const { DEFLATERAW, INFLATERAW, Z_FINISH, Z_NO_FLUSH } = zlib.constants;
+
+          const long = Buffer.alloc(1 << 20, "a"), written = open(DEFLATERAW)(Z_FINISH, long, 0, long.length, view, 2, 8192);
+          console.log(zlib.inflateRawSync(view.subarray(2)).equals(long));
+          await written;
+
+          const text = crypto.getRandomValues(Buffer.alloc(200)), stored = zlib.deflateRawSync(text, { level: 0 });
+          const write = open(INFLATERAW), out = Buffer.alloc(200);
+          stored.copy(view, 0, 0, 100);
+          await write(Z_NO_FLUSH, view, 0, 100, out, 0, 50);
+          const consumed = 100 - state[1];
+          stored.copy(view);
+          await write(Z_NO_FLUSH, view, consumed, stored.length - consumed, out, 50, 150);
+          console.log(out.equals(text));
+
+          console.log(await open(DEFLATERAW)(Z_FINISH, view, 0, 64, view, 63, 128).catch(error => error.code));
+        }).asyncJoin();`;
+      expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["true", "true", "ERR_INVALID_ARG_VALUE", ...all] });
     });
 
     test("keeps a listener that an ended Thread has left from its buffer", async () => {

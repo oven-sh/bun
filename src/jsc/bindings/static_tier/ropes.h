@@ -76,6 +76,8 @@ static u64 digest_of_other_runs(u32 bin) {
 // This may come between any look at a run and "take_from_run": a run that had a cell still has one. Generated code only knows those of objects, which stay as they are.
 static P take_unnoticed(u32 bin) {
   u64 others = CHECKING ? digest_of_other_runs(bin) : 0;
+  // Under stress, a run has a single cell, which is hardly ever left.
+  if (STRESSING && collections % 2 && !has_cell(bin)) next_run(bin, NEVER);
   B had_cell = has_cell(bin);
   if (!had_cell) next_run(bin, NEVER);
   P cell = take_from_run(bin);

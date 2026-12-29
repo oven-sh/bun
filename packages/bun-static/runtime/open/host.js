@@ -87,8 +87,14 @@ function followerOf(handle) {
   "use shared";
   const follower = newPromise();
   if ($c_host_read_result(handle.$$id | 0)) return (fulfill(follower, takeRead()), follower);
-  $push(listOnly((handle.$$followers ??= $any([]))), follower);
-  return (giveContext(), $c_host_watch(handle.$$id | 0) || engine("watch", handle), follower);
+  const followers = listOnly((handle.$$followers ??= $any([])));
+  $push(followers, follower);
+  try {
+    return (giveContext(), $c_host_watch(handle.$$id | 0) || engine("watch", handle), follower);
+  } catch (error) {
+    // It would take the turn of the next one.
+    throw (followers.length && $pop(followers), error);
+  }
 }
 function stepInStream(next, source) {
   "use shared";
@@ -113,7 +119,11 @@ function advanceInEngine(next, source) {
 }
 function settleFollower(handle, outcome, value) {
   const waiter = handle.$$waiter;
-  if (!waiter) return settleNow($shift(listOnly(handle.$$followers)), !!outcome, value);
+  if (!waiter) {
+    const followers = handle.$$followers;
+    // The request for this may have thrown once the engine had served it.
+    return void (followers?.length && settleNow($shift(listOnly(followers)), !!outcome, value));
+  }
   handle.$$waiter = undefined;
   settleNow(waiter, !!outcome, outcome === 1 ? { value, done: false } : value);
 }

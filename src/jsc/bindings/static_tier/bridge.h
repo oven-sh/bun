@@ -1187,8 +1187,8 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
   if (UNLIKELY(BRIDGE.may_have_lost_symbols) && !(flags & IS_QUESTION) && !BRIDGE.start) unpair_lost_symbols();
   if (UNLIKELY(BRIDGE.held.has_collected)) find_collected();
-  if (std::exchange(BRIDGE.has_promises, false)) {
-    call_part(PART(Follow), {});
+  if (BRIDGE.has_promises && !(flags & IS_QUESTION)) {
+    BRIDGE.has_promises = false, call_part(PART(Follow), {});
     RETURN_IF_EXCEPTION(scope, );
   }
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);

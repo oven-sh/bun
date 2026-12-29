@@ -82,5 +82,9 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
     ...eitherWay("proxies", threw => [`proxy ${threw}`, "5000"]),
     ...eitherWay("timers", threw => [`timeout ${threw}`, `immediate ${threw}`, `cleared ${threw}`, "fired"]),
     ...eitherWay("instances", threw => [`message ${threw}`, "true true"]),
+    ...eitherWay("promises", threw => [`promises ${threw}`, "settled"]),
+  });
+  check("leaves no follower of a promise behind", "waiting", [PARTS], {
+    "": [`fill ${FULL}`, "Out of memory settled"],
   });
 });

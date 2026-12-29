@@ -456,7 +456,8 @@ function bridge(roots, units, open) {
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell. The value of a promise may lead back to it.
-    if (kind === "promise" && o && !subscriptions) unsubscribed.push({ promise: o, id: undefined, isEarly: true });
+    if (kind === "promise" && o && !subscriptions)
+      unsubscribed.push({ promise: o, id: undefined, isEarly: true, isPending: false });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -472,7 +473,7 @@ function bridge(roots, units, open) {
     if (kind === "twin") return addTwin(memberAt(a, b));
     if (kind === "promise") {
       const { promise } = newResolvers();
-      return (unsubscribed.push({ promise, id, isEarly: false }), promise);
+      return (unsubscribed.push({ promise, id, isEarly: false, isPending: !a }), promise);
     }
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
@@ -659,6 +660,10 @@ function bridge(roots, units, open) {
       try {
         const state = request(Op.THEN, deferred.promise, deferred, deferred.id);
         if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
+      } catch (error) {
+        // Only a settled one is looked at again when it next crosses.
+        if (deferred.isPending) unsubscribed.push(deferred);
+        throw (binding.followLater(), error);
       } finally {
         subscriptions--;
       }

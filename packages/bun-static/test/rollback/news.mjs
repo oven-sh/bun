@@ -6,6 +6,7 @@ import { attempt } from "./room.mjs";
 const engine = vm.runInThisContext(`/* bun:jsc */ ({
   count: (...all) => all.length,
   objects: Array.from({ length: 50000 }, () => ({})),
+  wait: async promise => await promise,
   hasBuffer(buffer) { return this.kept.buffer === buffer; },
   isMessage: x => x instanceof process.getBuiltinModule("http").OutgoingMessage,
 })`);
@@ -40,6 +41,13 @@ const cases = {
     }
     for (let n = 0; n < 3; n++) (await Bun.sleep(1), Bun.gc(true));
     console.log(references.filter(reference => reference.deref()).length < 3);
+  },
+  async promises() {
+    const { promise, resolve } = Promise.withResolvers();
+    attempt("promises", () => engine.count(Promise.resolve(obstacle), promise));
+    const waiting = engine.wait(promise);
+    resolve("settled");
+    console.log(await waiting);
   },
   buffers() {
     const view = new Uint8Array([1, 2]);

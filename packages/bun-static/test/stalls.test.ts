@@ -59,6 +59,19 @@ test.concurrent.skipIf(!canHold).each(["", "--strict", "--sealed"])(
   },
 );
 
+describe.skipIf(!hasTier)("in a long queue of other jobs", () => {
+  let built: Promise<string> | undefined;
+  test.each([
+    ["a write to a pipe does not start over", "write", "300000"],
+    ["nor does a read", "read", "first second"],
+    ["a call keeps its place", "place", "true"],
+    ["and does not see what Object.prototype has", "inherited", "undefined"],
+  ])("%s", async (_, name, expected) => {
+    const output = await (built ??= build("mixed.mjs", "--without inference"));
+    expect(await run([...WITH_PIPE, output, name])).toEqual(printed(expected));
+  });
+});
+
 describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"])("without %s", without => {
   const flags = "--without " + without;
   let built: Promise<string> | undefined;

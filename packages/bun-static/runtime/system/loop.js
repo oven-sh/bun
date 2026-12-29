@@ -360,13 +360,13 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
   return serve(event, round);
 });
 
-/** One that is for a call on a file is that of files.js, which has no list of its arguments and needs no closure. */
+/** One with a "call" is that of files.js, which has neither "args" nor "peek" and needs no closure. */
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number)[1]);
 /** Only a thread can find a pipe in the place of a Blob's file. */
 const nameOnThread = ({ name }) => (name === "readPart" ? "awaitPart" : name);
-const argumentsOf = job => job.args ?? [nameOnThread(job), job.call.file, job.call.other];
+const argumentsOf = job => (job.call ? [nameOnThread(job), job.call.file, job.call.other] : job.args);
 let endFileJob;
 const endWithFile = job => ((job.reply = $sys.takeFile(job.reply)[1]), endFileJob(job));
 /** Returns whether any had finished. A task leaves the signal to the next poll. */
@@ -377,13 +377,13 @@ function takeJobs(isOfPoll, isOfTask = false) {
     for (let done = $sys.takeJob(!isOfTask); done; done = jobs.size && $sys.takeJob(false)) {
       const job = jobs.get(done[0]);
       let [task, value] = [job.callback, done[1]];
-      if (!job.args) [job.reply, task, value] = [value, done.length > 2 ? endFileJob : endWithFile, job];
+      if (job.call) [job.reply, task, value] = [value, done.length > 2 ? endFileJob : endWithFile, job];
       else if (done.length <= 2) task = withFile(task);
       $sys.setContext(job.context);
       if (isOfTask) $prelude.post(task, value);
       else isOfPoll ? $prelude.afterPoll(task, value) : $prelude.soon(task, value);
       (jobs.delete(done[0]), $prelude.hold(-1));
-      job.peek?.(done[1]);
+      if (!job.call) job.peek?.(done[1]);
     }
   } catch (error) {
     // No signal would come for the rest.
@@ -436,7 +436,8 @@ function addJob(job) {
 const EMFILE = -24;
 /** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
 function inThread(callback, native, ...args) {
-  if (!addJob({ callback, args, context: undefined, peek: undefined })) $prelude.soon(callback, EMFILE);
+  if (!addJob({ call: undefined, callback, args, context: undefined, peek: undefined }))
+    $prelude.soon(callback, EMFILE);
   else $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
 /** The same for a call on a file. All of them have one callback, which gets the job. If its reply comes soon, this returns that and does not call back. See awaitOrAdd in StaticLoop.cpp. */

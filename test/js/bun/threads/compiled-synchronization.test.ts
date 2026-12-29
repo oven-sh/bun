@@ -37,6 +37,7 @@ describe.each([
   describe("Lock, Condition and Atomics", () => {
     const executable = compiled("compiled-synchronization-fixture.ts");
     test.each([
+      "loadsComeBehindEarlierStores",
       "holdExcludes",
       "holdEndsWhenItThrows",
       "holdEndsWhenStackOverflows",

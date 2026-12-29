@@ -644,6 +644,46 @@ const cases: Record<string, () => unknown> = {
       for (const writer of writers) same(String(writer.join()).split(":")[0], "TypeError");
     }
   },
+
+  // Each thread stores its own field and then asks for the other's. Stores that miss the cache hold the first back.
+  loadsComeBehindEarlierStores() {
+    class Flag {
+      raised = 0;
+    }
+    const far = new Int32Array(1 << 23).fill(1);
+    const name = hidden("raised");
+    const { load, compareExchange } = hidden({ load: Atomics.load, compareExchange: Atomics.compareExchange });
+    const failures: number[] = [];
+    for (let way = 0; way < 6; way++) {
+      const rounds = Math.ceil(20000 * scale);
+      const flags = [0, 1].map(() => Array.from({ length: 16 }, () => new Flag())[8]);
+      const arrived = new Int32Array(new SharedArrayBuffer(256));
+      const [first, second] = onThreads(2, index => {
+        const own = flags[index];
+        const other: any = flags[1 - index];
+        const seen = new Int32Array(rounds);
+        for (let round = 1; round < rounds; round++) {
+          if (round % 1000 === 1) {
+            Atomics.store(arrived, index * 32, round);
+            waitFor(arrived, (1 - index) * 32, round);
+          }
+          for (let i = 0; i < 8; i++)
+            far[Math.imul(((way * rounds + round) * 2 + index) * 8 + i, 0x9e3779b1) >>> 9] = 1;
+          own.raised = round;
+          if (way === 0) seen[round] = Atomics.load(other, "raised");
+          else if (way === 1) seen[round] = Atomics.compareExchange(other, "raised", -1, 0);
+          else if (way === 2) seen[round] = Atomics.load(other, name);
+          else if (way === 3) seen[round] = Atomics.compareExchange(other, name, -1, 0);
+          else if (way === 4) seen[round] = load(other, name);
+          else seen[round] = compareExchange(other, name, -1, 0);
+        }
+        return seen;
+      });
+      // In the round whose store the first thread has missed, the second has seen the first's.
+      failures.push(first.filter((value, round) => value + 1 < rounds && second[value + 1] < round).length);
+    }
+    same(failures.join(), "0,0,0,0,0,0");
+  },
 };
 
 for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[2]] : Object.keys(cases)) {

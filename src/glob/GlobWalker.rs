@@ -549,9 +549,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                     Ok(stat) => stat,
                 };
                 let mode = stat_result.st_mode as u32;
-                let matches = (S::ISDIR(mode) && !self.walker.only_files)
-                    || S::ISREG(mode)
-                    || !self.walker.only_files;
+                let matches = if self.walker.pattern_components[idx].trailing_sep {
+                    S::ISDIR(mode) && !self.walker.only_files
+                } else {
+                    S::ISREG(mode) || !self.walker.only_files
+                };
                 if matches {
                     if let Some(path) = self
                         .walker
@@ -911,7 +913,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 continue;
                             }
 
-                            if self.walker.eval_file(&active, entry_name) {
+                            if self.walker.eval_unfollowed_symlink(&active, entry_name) {
                                 match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
@@ -994,7 +996,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                             follow_active,
                                         );
                                     } else if !self.walker.only_files {
-                                        if self.walker.eval_file(&active, entry_name) {
+                                        if self.walker.eval_unfollowed_symlink(&active, entry_name)
+                                        {
                                             match self
                                                 .walker
                                                 .prepare_matched_path(entry_name, dir_path())
@@ -1448,6 +1451,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         component_idx: usize,
         pattern: &Component,
         next_pattern: Option<&Component>,
+        may_be_dir: bool,
     ) -> bool {
         if pattern.trailing_sep {
             return false;
@@ -1458,6 +1462,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             return pattern.syntax_hint == SyntaxHint::Double
                 && component_idx + 1 == self.pattern_components.len().saturating_sub(1)
                 && next_pattern.syntax_hint != SyntaxHint::Double
+                && (may_be_dir || !next_pattern.trailing_sep)
                 && self.match_pattern_impl(next_pattern, entry_name);
         }
 
@@ -1544,12 +1549,21 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     }
 
     fn eval_file(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
+        self.eval_leaf(active, entry_name, false)
+    }
+
+    /// The target is not looked at, so `**/name/` takes it for a directory.
+    fn eval_unfollowed_symlink(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
+        self.eval_leaf(active, entry_name, true)
+    }
+
+    fn eval_leaf(&self, active: &ComponentSet, entry_name: &[u8], may_be_dir: bool) -> bool {
         let comps = &self.pattern_components;
         let mut it = active.iterator::<true, true>();
         while let Some(idx) = it.next() {
             let pattern = &comps[idx];
             let next_pattern = comps.get(idx + 1);
-            if self.match_pattern_file(entry_name, idx, pattern, next_pattern) {
+            if self.match_pattern_file(entry_name, idx, pattern, next_pattern, may_be_dir) {
                 return true;
             }
         }

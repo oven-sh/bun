@@ -2467,11 +2467,16 @@ pub(crate) mod __gated_printer {
                                 value: decls[0].binding,
                                 default_value: None,
                             });
-                            temp_bindings.push(Self::later_property_of_group(
-                                decls[1].binding,
-                                *second_value,
-                                second_e_dot,
-                            ));
+                            temp_bindings.push(B::Property {
+                                flags: Default::default(),
+                                key: Expr::init(
+                                    E::String::init(&second_e_dot.name),
+                                    second_e_dot.name_loc,
+                                )
+                                .with_counters_of(*second_value),
+                                value: decls[1].binding,
+                                default_value: None,
+                            });
 
                             decls = &decls[2..];
                             while !decls.is_empty() && !target_rebound {
@@ -2497,11 +2502,13 @@ pub(crate) mod __gated_printer {
                                 target_rebound =
                                     symbols.follow(binding.get().r#ref).eql(target_ref);
 
-                                temp_bindings.push(Self::later_property_of_group(
-                                    decl.binding,
-                                    *value,
-                                    e_dot,
-                                ));
+                                temp_bindings.push(B::Property {
+                                    flags: Default::default(),
+                                    key: Expr::init(E::String::init(&e_dot.name), e_dot.name_loc)
+                                        .with_counters_of(*value),
+                                    value: decl.binding,
+                                    default_value: None,
+                                });
                                 decls = &decls[1..];
                             }
                             let mut b_object = B::Object {
@@ -2549,20 +2556,6 @@ pub(crate) mod __gated_printer {
                     self.print_expr(*value, Level::Comma, flags);
                 }
                 decls = &decls[1..];
-            }
-        }
-
-        /// Only a computed key runs between two properties, so it has the counters.
-        fn later_property_of_group(binding: Binding, value: Expr, dot: &E::Dot) -> B::Property {
-            let key = Expr::init(E::String::init(&dot.name), dot.name_loc);
-            B::Property {
-                flags: match value.as_counted() {
-                    Some(_) => js_ast::flags::Property::IsComputed.into(),
-                    None => Default::default(),
-                },
-                key: key.with_counters_of(value),
-                value: binding,
-                default_value: None,
             }
         }
 
@@ -2622,10 +2615,22 @@ pub(crate) mod __gated_printer {
             body.without_counters().unwrap_or_else(Stmt::empty)
         }
 
+        /// What is left to print.
+        #[inline]
+        fn print_counters_of(&mut self, mut e: Expr, distance: u32) -> Expr {
+            while let Some(counted) = e.as_counted() {
+                if let Some(counter) = counted.left.as_count() {
+                    self.print_counter(counter, Event::Reached, distance);
+                }
+                e = counted.right;
+            }
+            e
+        }
+
         /// Up to `Level::LogicalAnd`, an AssignmentExpression or the right operand of `&&`, `||` or `??` starts here.
         #[cold]
         #[inline(never)]
-        fn print_counted(&mut self, mut e: Expr, level: Level, flags: ExprFlagSet) {
+        fn print_counted(&mut self, e: Expr, level: Level, flags: ExprFlagSet) {
             let value = e.without_counters();
             let is_inside = level.gt(Level::LogicalAnd);
             let wrap = is_inside
@@ -2637,12 +2642,7 @@ pub(crate) mod __gated_printer {
             if wrap {
                 self.print(b"(0,");
             }
-            while let Some(counted) = e.as_counted() {
-                if let Some(counter) = counted.left.as_count() {
-                    self.print_counter(counter, Event::Reached, (is_inside && !wrap).into());
-                }
-                e = counted.right;
-            }
+            self.print_counters_of(e, (is_inside && !wrap).into());
             if wrap {
                 self.print_expr(value, Level::Comma, ExprFlag::none());
                 self.print(b")");
@@ -5964,10 +5964,11 @@ pub(crate) mod __gated_printer {
                                     continue;
                                 }
 
-                                match &property.key.data {
+                                let key = self.print_counters_of(property.key, 0);
+                                match &key.data {
                                     ExprData::EString(str) => {
                                         let str = str.flattened(self.bump);
-                                        self.add_source_mapping(property.key.loc);
+                                        self.add_source_mapping(key.loc);
 
                                         if let Some(name) =
                                             self.key_as_identifier(&str, property.flags)
@@ -5997,11 +5998,7 @@ pub(crate) mod __gated_printer {
                                         }
                                     }
                                     _ => {
-                                        self.print_expr(
-                                            property.key,
-                                            Level::Lowest,
-                                            ExprFlag::none(),
-                                        );
+                                        self.print_expr(key, Level::Lowest, ExprFlag::none());
                                     }
                                 }
 

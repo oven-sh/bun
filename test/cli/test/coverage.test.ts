@@ -2050,10 +2050,7 @@ describe.concurrent("what is counted", () => {
   test("the counters do not change what is printed", async () => {
     // These are found in what is printed.
     const [counted, plain] = await Promise.all([printed(), printed("coverageIgnoreSourcemaps = true")]);
-    // But for `a = o.a, b = o.b`, which is printed as a pattern.
-    const code = (it: string[]) =>
-      it[1].replace(/(?<=, )\["(\w+)"\]: (\1\b)?/g, (_, key, isSame) => (isSame ? key : `${key}: `));
-    expect(counted.map(code)).toEqual(plain.map(code));
+    expect(counted.map(it => it[1])).toEqual(plain.map(it => it[1]));
   });
 
   test("code that is optimized", () => {
@@ -2364,6 +2361,7 @@ test.concurrent("the code that runs does not change", async () => {
         new (class { c = {}.x ??= () => {}; })().c.name,
       ];
       export const text = String(function (a = 1) { return a ? a?.b : a && 2; });
+      export const merged = String(function (o) { var a = o.a, b = o.b; return [a, b, a, b]; });
       export const countDown = n => (n ? countDown(n - 1) : "no stack overflow");
       export const catchDown = n => { try { if (n) throw n; } catch { return catchDown(n - 1); } };
       export const stacks = [null, { get b() { throw Error(); } }].map(o => {

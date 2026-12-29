@@ -191,6 +191,8 @@ static u64 find_handler(u64* registers, u64 pc) {
     *throwing = false;
     helper(COMPLAIN, i64_V(kind), value);
   }
+  // What throws has no way back, and a loop may catch that for one rope after another.
+  collect_between_items();
   for (; is_in_part(pc); pc = return_address((u64*)fp), sp = fp + 16, fp = *(u64*)fp) {
     auto& known = recent_handlers[key_hash(pc) % std::size(recent_handlers)];
     if (known.pc != pc) if (CallNote found(pc, pc); true) use_note(pc), known = { pc, found.handler, found.saves };

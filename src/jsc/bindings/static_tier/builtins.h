@@ -38,10 +38,13 @@ INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (count <= 
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;
-template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) {
+// For a frame or a function of the prelude.
+template<u32 count> INLINE V call_known(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) {
   if (count != AS_ANNOUNCED) state.call = count;
   return DIRECT(f)(f, self, a, b, c, d);
 }
+// Any other may be a shortcut that reads a rope, and does not return to generated code. It could collect at its start, so its caller is prepared for that.
+template<u32 count> INLINE V call(V f, V self, V a = 0, V b = 0, V c = 0, V d = 0) { return collect_between_items(), call_known<count>(f, self, a, b, c, d); }
 // The same for a shortcut that has a frame in stack traces. An instruction that does nothing has its place in SHORTCUT_FRAMES of src/frames.ts.
 enum { REDUCE_FRAME = 10, PROMISE_FRAME, FROM_FRAME, GROUP_FRAME, REPLACE_FRAME, REPLACE_ALL_FRAME, EMIT_FRAME };
 // These come behind NO_TAIL_CALL.

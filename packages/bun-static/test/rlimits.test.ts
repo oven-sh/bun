@@ -293,6 +293,10 @@ describe.skipIf(!hasTier || isASAN).each([MODES.open, MODES["in parts"]])("so do
     fromEntries: "Object.keys(Object.fromEntries(pairs)).length === texts.length",
     groupBy: "Map.groupBy(texts, s => s).size === texts.length",
     stringify: "JSON.stringify(texts).length > 4e7",
+    map: "texts.map(Number).length === texts.length",
+    from: "Array.from(texts, parseFloat)[0] === 1e8",
+    forEach: "!texts.forEach(Set.prototype.add, new Set())",
+    filter: "texts.values().filter(Number).next().done",
     lastIndexOf: "texts.reduce((a, b) => a + b).lastIndexOf('#') < 0",
   };
   const source = `

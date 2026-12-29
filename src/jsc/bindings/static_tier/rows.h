@@ -83,7 +83,7 @@ static V bind_value(i64 statement, int index, V x) {
     // This leaves out -0, which would lose its sign.
     if (i64 n = V_i64(x); i64_V(n) == x && fabs(V_f64(x)) < 0x1p53) value.emplace<int64_t>(n);
     else value.emplace<double>(V_f64(x));
-  } else if (is_text(x)) value = view_of(V_P(x));
+  } else if (is_text(x)) flatten_in_turn(V_P(x)), value = view_of(V_P(x));
   else if (x == boolean(false) || x == boolean(true)) value.emplace<int64_t>(x == boolean(true));
   else if (is_tagged(x, I8_TAG, BUFFER_TAG)) value.emplace<std::span<const u8>>(bytes_in(x));
   else if (is_tagged(x, BIGINT_TAG, ZERO_TAG)) {

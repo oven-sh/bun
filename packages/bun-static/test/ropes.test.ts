@@ -515,6 +515,73 @@ describe.concurrent.skipIf(!hasTier)("and through its repetitions, which stay un
     );
 });
 
+/** Each T is a new list of ropes, which only the operation has. Each R is one more. */
+const MANY = `T.sort() ¦ T.toSorted() ¦ T.sort((a, b) => a.localeCompare(b)) ¦ T.indexOf(R) ¦ T.lastIndexOf(R) ¦ T.includes(R) ¦ "".concat(...T) ¦
+  T.map(Number) ¦ T.map(parseFloat) ¦ T.map(parseInt) ¦ T.filter(parseFloat) ¦ T.flatMap(parseFloat) ¦ T.findLastIndex(Number) ¦ T.every(isNaN) ¦
+  [...Float64Array.from(T, parseFloat)] ¦ Array.from(T, parseFloat) ¦ Math.max(...T) ¦ [...new Set(T)] ¦ [...new Map(T.map(s => [s, [R]]))] ¦
+  [...Map.groupBy(T, s => s)] ¦ JSON.stringify(T) ¦ JSON.stringify(T.map(s => ({ s })), null, 1) ¦ [T].map(t => R.replace(/-/g, () => t.pop() ?? "")) ¦
+  T.map(s => { try { return decodeURI(s + "%"); } catch (e) { return e.name; } }) ¦ [T].map(t => [1, 2, 3, 4].map(() => t.join())) ¦
+  [T.reduce((a, b) => a + b)].map(s => [1, 2, 3, 4].map(() => Buffer.from(s).toString()))`;
+const DYNAMIC_MANY = `T.sort(parseFloat) ¦ T.toSorted(Object.is) ¦ T.values().map(parseFloat).toArray() ¦ Object.fromEntries(T.map(s => [s, [R]])) ¦
+  Object.groupBy(T, parseFloat) ¦ T.map(Set.prototype.add, new Set()).map(set => [...set].pop()) ¦ new Map(T.entries()).forEach(parseFloat) ¦
+  await Promise.all(T.map(s => Promise.resolve(s).then(parseFloat))) ¦ T.map(s => { try { return JSON.parse(s); } catch (e) { return e.name; } }) ¦
+  Bun.deepEquals(T, T) ¦ Bun.deepEquals(T.map(s => ({ s })), T.map(s => ({ s }))) ¦ Bun.deepEquals(new Map(T.entries()), new Map(T.entries())) ¦
+  structuredClone(T) ¦ deserialize(serialize([T, new Map(T.entries()), T.map(s => ({ s }))])) ¦ await new Blob(T).text() ¦ new Intl.ListFormat().format(T) ¦
+  T.map(s => new Bun.Glob("*1-").match(s)) ¦ new Database(":memory:").prepare("select " + T.fill("?")).values(T) ¦
+  T.reduce(String.prototype.concat.bind("a")) ¦ T.reduce(Array.prototype.concat.bind([R])) ¦ new Blob(T.map((s, n) => lazy(n + "\\ud800", 600))).size ¦
+  new Function("t", "let n = 0; for (let i = 1; i < t.length; i++) if (t[i] < t[i - 1]) n++; return n" + " ".repeat(zero))(T)`;
+const many = (list: string) => `
+  const rope = n => lazy(1e8 + n + "-", 110), ropes = () => Array.from({ length: 20 }, (_, n) => rope((n * 7) % 20));
+  ${list
+    .split(/\s+¦\s+/)
+    .map(use => [JSON.stringify(use), use.replace(/\bT\b/g, "ropes()").replace(/\bR\b/g, "rope(13)")])
+    .map(([name, use]) => `console.log(${name}, digest(JSON.stringify([${use}])));`)
+    .join("\n")}`;
+
+describe.concurrent.skipIf(!hasTier)("an operation that reads many ropes collects between them", () => {
+  const imports = `import { Database } from "bun:sqlite"; import { deserialize, serialize } from "node:v8";`;
+  const settings = ["0", "1", "2"].map(seed => ({ BUN_STATIC_READS: "1", BUN_STATIC_STRESS: seed }));
+  for (const [mode, flags] of Object.entries(MODES)) {
+    const text = mode === "closed" ? many(MANY) : imports + many(MANY + " ¦ " + DYNAMIC_MANY);
+    test(mode, () => agrees(text, [...flags, "--check"], settings));
+  }
+
+  test.each(["open", "parts"] as const)("and so does each built-in function: %s", async mode => {
+    using directory = scratch();
+    const [cli, source] = ["../cli.ts", "ropes/builtins.mjs"].map(name => join(import.meta.dir, name));
+    const command = [process.execPath, cli, source, "-o", directory.file("exe"), ...MODES[mode], "--check"];
+    expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
+    const { errors, code } = await run(["exe", "log"].map(directory.file), settings[0], 600);
+    const cases = (await Bun.file(directory.file("log")).text()).trim().split("\n");
+    expect({ last: cases.pop(), fatal: /^fatal.*/m.exec(errors)?.[0], code }).toEqual({ last: "done", code: 0 });
+    expect(cases.length).toBeGreaterThan(50_000);
+  });
+});
+
+describe.concurrent.skipIf(!hasTier)("the UTF-8 of a sum does not flatten the units of all its repetitions", () => {
+  for (const [mode, flags] of Object.entries(MODES))
+    test(mode, () =>
+      agrees(
+        `import { createHash } from "node:crypto";
+        let kinds = 0;
+        const word = n => Array.from({ length: n }, () => ["a", "b", "é", "€", "😀", "\\ud83d"][below(kinds)]).join("");
+        function text(depth) {
+          if (!depth) return below(4) ? "".padEnd(1100 + below(300), word(2 + below(5))) : flat(word(9), 1000);
+          const unit = below(3) ? text(depth - 1) + word(below(3)) : text(0) + text(depth - 1);
+          return "".padEnd(unit.length * (2 + below(2)) + below(2) * below(unit.length), unit);
+        }
+        const sum = () => Array.from({ length: 20 }, () => text(1 + below(2))).reduce((a, b) => a + b);
+        for (let n = 0; n < 15; n++) {
+          kinds = 2 + (n % 5);
+          console.log(Buffer.byteLength(sum()), sum().isWellFormed());
+          console.log(createHash("sha1").update(sum()).update(Buffer.from(sum())).digest("hex"));
+        }`,
+        [...flags, "--check"],
+        ["0", "1", "2"].map(seed => ({ BUN_STATIC_READS: "1", BUN_STATIC_STRESS: seed })),
+      ),
+    );
+});
+
 test.skipIf(!hasTier)("the engine shares the text of a long repetition, as it does any other", async () => {
   using directory = scratch();
   const [source, exe] = ["main.mjs", "exe"].map(directory.file);

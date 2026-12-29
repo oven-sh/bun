@@ -48,7 +48,7 @@ template<B is_relayed> OUTLINE Resumed pass_on(V g, V sent);
 template<B is_relayed> INLINE Resumed resume_frame(V g, V sent, u32 mode) {
   V frame = FIELD(g, GENERATOR_FRAME);
   FIELD(g, GENERATOR_IS_RUNNING) = 3;
-  V yields = call<2>(frame, 0, f64_V(mode), sent);
+  V yields = call_known<2>(frame, 0, f64_V(mode), sent);
   FIELD(g, GENERATOR_IS_RUNNING) = 2;
   if (UNLIKELY(yields != 3 || *throwing)) return { end_generator<is_relayed>(g), true };
   V value = CAPTURE(frame, FRAME_VALUE);
@@ -690,7 +690,7 @@ SHORTCUT(reject_promise) {
   if (!handling_of(a)) part_push(parts.rejections, a);
   return pass_context_behind(a), conclude(a, IS_REJECTED, b);
 }
-INLINE void resolve_or_reject(V promise, V value, B fails) { call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, promise, value); }
+INLINE void resolve_or_reject(V promise, V value, B fails) { call_known<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, promise, value); }
 
 // Futures. The outcome of an async call goes to a "sink", which is its promise, or the frame that awaits the call at once.
 
@@ -770,7 +770,7 @@ COUNTED(deliver, V sink, V value) {
   B is_usual = is_frame(sink) || has_shape(sink, shapes.promise);
   if (is_usual && has_no_then(value)) return is_frame(sink) ? hand_over(sink, value) : fulfill(sink, value);
   if (is_usual && sink != value && can_follow(value)) return follow(sink, value);
-  return call<2>(parts.resolve_promise, 0, dyn_promise_for(sink), value);
+  return call_known<2>(parts.resolve_promise, 0, dyn_promise_for(sink), value);
 }
 static V part_deliver(V sink, V value) {
   if (LIKELY(has_no_then<glance>(value))) {
@@ -816,7 +816,7 @@ SHORTCUT(promise) {
   NEED(new_target() == f && can_call(a));
   auto [promise, resolve, reject] = new_resolvers();
   call_in_frame<PROMISE_FRAME, 2>(a, 0, resolve, reject);
-  if (*throwing && !is_stopping()) call<1>(reject, 0, part_catch());
+  if (*throwing && !is_stopping()) call_known<1>(reject, 0, part_catch());
   PROPAGATE;
   return promise;
 }
@@ -1129,7 +1129,7 @@ SHORTCUT(async_next) {
   auto* fields = &FIELD(self, 0);
   fields[ASYNC_PROMISE] = promise, fields[ASYNC_MODE] = f64_V(BY_NEXT), fields[ASYNC_PHASE] = f64_V(IS_BUSY);
   if (fields[ASYNC_SENT] != a) fields[ASYNC_SENT] = a;
-  call<0>(FIELD(self, ASYNC_FRAME), 0);
+  call_known<0>(FIELD(self, ASYNC_FRAME), 0);
   PROPAGATE;
   return promise;
 }

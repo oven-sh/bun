@@ -7,11 +7,13 @@
 #define END_UNSANITIZED _Pragma("clang attribute pop")
 
 [[maybe_unused]] static struct {
-  B is_on, has_fences;
+  B is_on, has_fences, counts_reads;
   // The credit is for collections, in cells that they may look at.
   i64 seed, credit, moving_credit, effort;
   // See "drop_wrappers".
   u32 drops;
+  // See "count_read".
+  u32 reads;
   u64 random;
   P holder;
   u16 visits[1 << 16];

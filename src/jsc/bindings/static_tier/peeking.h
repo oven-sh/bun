@@ -11,9 +11,10 @@ static void dyn_show_tables(P objects, P ids) {
   if (HAS_PARTS && P_V(objects) < HEAP && P_V(ids) < HEAP && begins_like(P_V(objects), shapes.tables[MAP_TABLE]) && begins_like(P_V(ids), shapes.tables[MAP_TABLE])) BRIDGE.exposed = P_V(objects), BRIDGE.exposed_ids = P_V(ids);
 }
 
-// Empty unless it is a primitive, or has a wrapper that `sendObject` would only look up.
+// Empty unless it is a primitive, or has a wrapper that `sendObject` would only look up. A rope has to go through "host_text".
 static JSValue known_value(V x) {
-  if (!V_is_ref(x) || is_string(x)) return engine_primitive(x);
+  if (!V_is_ref(x)) return engine_primitive(x);
+  if (is_string(x)) return is_rope(x) ? JSValue() : engine_primitive(x);
   B is_array = is_plain_list(x);
   if (!is_array && !(is_record(x) && (dyn_prototype(x) == R_P(REALM->object) || (shape_of(V_P(x))->count < 32 && !dyn_has_slots(V_P(x)))))) return {};
   V id = dyn_table(TABLE_GET, 0, BRIDGE.exposed_ids, x, 0);

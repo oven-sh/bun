@@ -120,7 +120,14 @@ static B every_piece(P s, u32 length, auto&& take, u32 depth = 0) {
     return take((P)&piece);
   }
   Rope r = *ROPE(s);
-  return is_draft(s) ? take(s) : depth < 64 && every_piece(R_P(r.left), r.split, take, depth + 1) && every_piece(R_P(r.right), length - r.split, take, depth + 1);
+  // To read a repetition flattens its unit, and there may be many. So once memory is short, it gets the pieces of the unit, which is shallow. The last round may end early.
+  if (is_repeat(s) && (length < LEN(s) || (is_collection_owed && is_rope(unit_of(s))))) {
+    for (u32 count; (count = std::min(length, r.split)); length -= count)
+      if (!every_piece(R_P(r.left), count, take)) return false;
+    return true;
+  }
+  if (is_draft(s)) return take(s);
+  return depth < 64 && every_piece(R_P(r.left), std::min(length, r.split), take, depth + 1) && (length <= r.split || every_piece(R_P(r.right), length - r.split, take, depth + 1));
 }
 static B is_whole_piece(P s) { return is_rope(s) ? !is_repeat(s) || has_whole_units(s) : !IS_WIDE(s) || simdutf::validate_utf16((char16_t*)DATA(s), LEN(s)); }
 static B has_whole_pieces(P s) { return every_piece(s, LEN(s), [](P piece) { return is_whole_piece(piece); }); }
@@ -138,7 +145,7 @@ static u64 size_of_rope(P s) {
   return every_piece(s, LEN(s), [&](P piece) { return size += size_of_piece(piece), true; }), size;
 }
 static void write_rope(P s, auto take) {
-  expect_size(every_piece(s, LEN(s), [&](P piece) { return is_rope(piece) && is_seldom_read(piece, LEN(piece)) ? write_draft(piece, 0, LEN(piece), [&](P part) { return take(part), true; }) : (flatten(piece), take(piece)), true; }));
+  expect_size(every_piece(s, LEN(s), [&](P piece) { return is_rope(piece) && stays_draft(piece, LEN(piece)) ? write_draft(piece, 0, LEN(piece), [&](P part) { return take(part), true; }) : (flatten(piece), take(piece)), true; }));
 }
 static void encode_rope(P to, u64 size, P s) {
   P end = to + size;

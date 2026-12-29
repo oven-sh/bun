@@ -7,6 +7,7 @@ struct DataComparison {
   Key tag_key;
   R date_prototype, plain_prototype = 0;
   u32 depth = 0;
+  // The first pair also keeps all the rest alive.
   struct { P a, b; } open[MAX_DEPTH];
 
   ALWAYS_INLINE Result values(V a, V b) {
@@ -14,7 +15,7 @@ struct DataComparison {
     if (a == HOLE || b == HOLE) return UNKNOWN;
     if (V_is_number(a) && V_is_number(b)) return std::isnan(V_f64(a)) && std::isnan(V_f64(b)) ? EQUAL : DIFFERENT;
     if (!V_is_ref(a) || !V_is_ref(b)) return DIFFERENT;
-    if (!is_object(a) || !is_object(b)) return dyn_same_text(V_P(a), V_P(b)) ? EQUAL : DIFFERENT;
+    if (!is_object(a) || !is_object(b)) return collect_between_items(), dyn_same_text(V_P(a), V_P(b)) ? EQUAL : DIFFERENT;
     return objects(V_P(a), V_P(b));
   }
   NEVER_INLINE Result objects(P a, P b) {

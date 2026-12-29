@@ -3,7 +3,7 @@
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
 // - Flattening makes it a view, at least until the job ends. That does not collect, and leaves a cell in each run that has one, so it can happen wherever a string is read.
-//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back. See returns.h.
+//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back, or before its next item. See returns.h.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
 
@@ -28,6 +28,8 @@ static B matches_on_shelf(P, P part, u64 at);
 static i64 find_in_cold(P, P part, u64 from);
 // Counts a read of so many characters. A rope that is read over and over is better off flat.
 INLINE B is_seldom_read(P rope, u64 count) { return is_compressed(rope) ? stays_cold(rope, count) : (ROPE(rope)->uses = std::min(ROPE(rope)->uses + std::clamp<u64>(32 * count / LEN(rope), 1, 8), MAX_USES)) < MAX_USES; }
+// The same for a draft that may be one of many pieces, between which nothing can collect. To read it whole takes no longer than to flatten it.
+INLINE B stays_draft(P s, u64 count) { return is_seldom_read(s, count) || (is_collection_owed && count == LEN(s) && !is_compressed(s)); }
 INLINE B may_share_operands(void);
 // A short one only has as many left as take the time to flatten it, unless memory matters more.
 INLINE u16 first_uses(u64 length) { return may_share_operands() ? 0 : MAX_USES - std::min(8 + 16 * length / MAX_SMALL, MAX_USES); }
@@ -45,7 +47,7 @@ OUTLINE void copy_range(P to, u32 wide, P s, u64 from, u64 count) {
   while (is_rope(s)) {
     P left = R_P(ROPE(s)->left), right = R_P(ROPE(s)->right);
     if (is_repeat(s)) return copy_repeated(to, wide, left, ROPE(s)->split, from, count);
-    if (is_draft(s) && is_seldom_read(s, count)) return copy_draft(to, wide, s, from, count);
+    if (is_draft(s) && stays_draft(s, count)) return copy_draft(to, wide, s, from, count);
     if (is_draft(s)) flatten(s);
     else if (i64 first = ROPE(s)->split - from; first <= 0) s = right, from = -first;
     else if (count <= first) s = left;
@@ -99,7 +101,7 @@ static P string_for_rope(u64 length, u32 wide) {
   P s = !shares_page ? long_string(room, wide) : size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting ? string_in_hole(room, wide) : string_apart(room, wide);
   if (FENCING) LEN(s) = length, fenced(s, 16 + (length << wide), 16);
   // The next read could not collect for its room, as "str_new" would.
-  if (state.used_pages > pages && UNLIKELY(is_short_of(2 * size + ROOM_FOR_ERROR) || lacks_pages_for(size)) && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
+  if (state.used_pages > pages && UNLIKELY(is_short_of(2 * size + ROOM_FOR_ERROR) || lacks_pages_for(size))) owe_collection();
   return s;
 }
 // The longer piece of a sum, of that piece and so on, while they are a good part of it. These are the earlier states of a string that grows.
@@ -127,9 +129,11 @@ static struct { P rope; B fits; } cramped;
 NO_ROOT i64 fully_marked_bytes;
 // A loop may read and drop one rope after another, and allocate nothing else.
 INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * fully_marked_bytes; }
+RARE void count_read(void);
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   InHeap in_heap;
-  if (is_collection_overdue() && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
+  if (is_collection_overdue()) owe_collection();
+  if (STRESSING && stress.counts_reads && !is_collecting) count_read();
   if (is_compressed(s)) return expand(s);
   if (is_repeat(s)) return flatten_repeat(s);
   u64 length = LEN(s), wide = IS_WIDE(s);

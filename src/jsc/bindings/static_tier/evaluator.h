@@ -177,7 +177,7 @@ OUTLINE V sum_of(V a, V b, B grows) {
 }
 template<typename... Values> OUTLINE V enter_with(V f, V self, Values... values) {
   V args[] = { values..., 0 };
-  return enter(V_P(f), self, sizeof...(values), args, 0);
+  return collect_between_items(), enter(V_P(f), self, sizeof...(values), args, 0);
 }
 template<typename... Values> INLINE V call_any(V f, V self, Values... values) {
   return HAS_PARTS ? (release_region(), call<sizeof...(values)>(f, self, values...)) : enter_with(f, self, values...);
@@ -319,6 +319,7 @@ OUTLINE V run(V f, V self, u64 count, const V* args, V target, P saved) {
 #define JUMP_IF(operands, condition) do { \
     if (!(condition)) NEXT((operands) + 2); \
     if (UNLIKELY(is_stopping())) goto stopped; \
+    collect_between_items(); \
     NEXT((operands) + UNTYPED(i32, i + 1 + (operands))); \
   } while (0)
 #define REFUSE_IF(condition, why) do { if (UNLIKELY(condition)) { y = (why); goto refused; } } while (0)

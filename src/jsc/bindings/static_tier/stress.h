@@ -11,6 +11,7 @@ static void start_stress(void) {
   stress.is_on = true, stress.credit = stress.moving_credit = is_given ? 1e8 : 2e7;
   stress.effort = 2000 * (is_given && strchr(seed, 'x') ? atol(strchr(seed, 'x') + 1) : 1);
   if (getenv("BUN_STATIC_FENCES")) start_fences();
+  stress.counts_reads = getenv("BUN_STATIC_READS");
   if (const char* drops = getenv("BUN_STATIC_DROP")) stress.drops = atol(drops);
   start_feigning();
   // Few programs get to the addresses that have a sign.
@@ -38,11 +39,20 @@ OUTLINE UNSANITIZED void scrub_stack(void) {
   for (auto& word : words) word = 0;
 }
 // A place in the program is the likelier to collect the less often it has allocated.
-OUTLINE void provoke_detour(void) {
-  if (!stress.seed || is_collecting) return;
+OUTLINE B is_place_provoked(void) {
+  if (!stress.seed || is_collecting || stress.credit <= 0) return false;
   u64 *fp = (u64*)__builtin_frame_address(0), place = 0;
-  for (u32 n = 0; n < 7 && (u64)fp < HEAP && has_own_caller(fp); n++, fp = (u64*)*fp) place = (place ^ fp[1]) * 0x9e3779b97f4a7c15;
-  if (u16& visits = stress.visits[place >> 48]; stress.credit > 0 && visits < 4096 && !stress.below(1 + ++visits)) collect_on_return(AMID_OBJECT);
+  for (u32 n = 0; n < 8 && (u64)fp < HEAP && has_own_caller(fp); n++, fp = (u64*)*fp) place = (place ^ fp[1]) * 0x9e3779b97f4a7c15;
+  u16& visits = stress.visits[place >> 48];
+  return visits < 4096 && !stress.below(1 + ++visits);
+}
+OUTLINE void provoke_detour(void) {
+  if (is_place_provoked()) collect_on_return(AMID_OBJECT);
+}
+// With BUN_STATIC_READS, it is as if the heap were full of garbage: each rope makes memory short, and a few more find none.
+RARE void count_read(void) {
+  if (++stress.reads > 16) die("many ropes are read with no chance to collect");
+  owe_collection();
 }
 OUTLINE UNSANITIZED void provoke(void) {
   u64* fp = (u64*)__builtin_frame_address(0);

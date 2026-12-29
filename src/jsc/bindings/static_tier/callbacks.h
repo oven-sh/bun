@@ -64,7 +64,6 @@ MAKER(array_from) {
 template<B makes_object> OUTLINE V grouped(V source, V key_for, V) {
   V groups = new_object(shapes.tables[MAP_TABLE], 1, with(0ul), parts.map_prototype);
   visit_items(source, [=](V item, V n) {
-    collect_between_items();
     V key = call<2>(key_for, 0, item, n);
     if (makes_object && !*throwing && !is_text(key)) key = is_simple(key) ? P_V(to_string(key)) : helper(TO_KEY, key);
     if (UNLIKELY(*throwing)) return;

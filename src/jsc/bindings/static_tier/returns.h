@@ -54,8 +54,14 @@ RARE UNSANITIZED B collect_on_return(u32 reason) {
 #endif
   return innermost;
 }
-[[clang::preserve_most]] RARE void collect_before_return(void) {
-  if (collections == collections_at_detour && !(detour_reason & (IF_NEW | BEFORE_CELL))) collect(detour_reason);
+
+// A rope has been flattened although memory is short. The next collection is a full one, wherever it starts. Even a PURE function may set this.
+NO_ROOT volatile B is_collection_owed;
+RARE void owe_collection(void) {
+  if (!is_collecting) is_collection_owed = true, collect_on_return(AMID_OBJECT | FULLY);
 }
-// For an operation that reads many ropes, and may collect between them. The way back would be too late for all that follow. The detour then has nothing left to do.
-INLINE void collect_between_items(void) { if (UNLIKELY(detoured_address)) collect_before_return(); }
+[[clang::preserve_most]] RARE void collect_as_owed(void) { collect(AMID_OBJECT); }
+OUTLINE B is_place_provoked(void);
+// For a loop of the runtime that may read any number of ropes. The way back would be too late for all that follow. Its detour then has nothing left to do.
+// "call" does this for each loop that calls back. BUN_STATIC_READS finds the others. See stress.h.
+INLINE void collect_between_items(void) { if (UNLIKELY(is_collection_owed) || (STRESSING && is_place_provoked())) collect_as_owed(); }

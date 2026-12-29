@@ -63,7 +63,7 @@ struct Planner {
     V parts = call<1>(parts_of, 0, o);
     return !*throwing && parts && items((Step)V_i64(ELEMENT(parts, 0)), parts, 1, depth);
   }
-  ALWAYS_INLINE B value(V x, u32 depth) { return x != HOLE && LEN(plan) < MAX_LENGTH / 16 && (add(x), !V_is_ref(x) || is_string(x) || object(x, depth)); }
+  ALWAYS_INLINE B value(V x, u32 depth) { return x != HOLE && LEN(plan) < MAX_LENGTH / 16 && (add(x), !V_is_ref(x) || (is_string(x) ? flatten_in_turn(V_P(x)), true : object(x, depth))); }
 };
 
 // Then on the engine's.

@@ -7,6 +7,7 @@
 //
 // These are all the places where a collection may start. Each kind has its own test under BUN_STATIC_STRESS.
 // 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
+//    Also before it calls a function of the program or unwinds the stack, and between the items of a loop that reads strings. See "collect_between_items".
 //    Without parts, also where generated code asks for storage of any size. See "give_storage".
 //    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
 //    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
@@ -1775,6 +1776,11 @@ NO_ROOT enum : u8 { NO_COLLECTION, AMID_COLLECTION, AFTER_COLLECTION } collectio
 OUTLINE void collect_from(u32 reason, P frame) {
   // The frames on the engine's stack are not searched.
   if (is_collecting || (u64)frame >= HEAP) return;
+  if (is_collection_owed) {
+    is_collection_owed = false, reason |= FULLY;
+    // Without a seed, "count_read" only needs to know that there was a chance.
+    if (STRESSING && std::exchange(stress.reads, 0) && !stress.seed) return;
+  }
   InHeap in_heap;
   // Or the address of errno would stay in a register. ARM64 saves that where the stack is searched, and half of it may spell the address of a cell.
   auto find_errno = __errno_location;
@@ -1926,8 +1932,7 @@ constexpr auto inferred_zeroed = give_storage<array_zeroed, u64>;
 OUTLINE void catch_up_on_return(void) {
   if (collection_stage != NO_COLLECTION || is_collecting || is_prebuilding) return;
   B is_overdue = is_pressed || -until_collection > (ceiling_bytes ? 0 : marked_bytes / 4) + (1 << 20) || (program.inspects && collections % 2);
-  // It may replace the detour of a rope.
-  if (is_overdue) collect_on_return(AMID_OBJECT | (detoured_address ? detour_reason & FULLY : 0));
+  if (is_overdue) collect_on_return(AMID_OBJECT);
   else if (STRESSING) provoke_detour();
 }
 static void start_tracing(void) {

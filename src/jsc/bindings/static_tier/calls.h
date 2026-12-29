@@ -20,7 +20,7 @@ static V part_copy_as_buffer(V bytes, V start, V end) { return copy_of_range(BUF
 // These two make a Uint8Array, or give undefined.
 static V part_copy_of_bytes(V bytes, V start, V end) { return copy_of_range(U8_TAG, parts.bytes_prototype, bytes, start, end); }
 // Bytes, or the UTF-8 of a short text.
-INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? str_utf8(V_P(v)) : nullptr; }
+INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? (collect_between_items(), str_utf8(V_P(v))) : nullptr; }
 static V part_join_bytes(V list) {
   if (!is_plain_list(list)) return 0;
   u64 size = 0;

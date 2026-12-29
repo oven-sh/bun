@@ -2199,12 +2199,16 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 static void host_reference(u64 tag, f64 id) { BRIDGE.outgoing.appendList({ Bridge::Item { (f64)tag, nullptr }, Bridge::Item { id, (P)tag } }); }
 static void host_number(f64 number) { BRIDGE.outgoing.append(Bridge::Item { number, nullptr }); }
 // A message starts with text.
-static void host_text(P s) {
+static void host_bytes(P bytes) {
   if (UNLIKELY(!the_bridge)) make_bridge();
   state.is_in_message = true;
-  BRIDGE.outgoing.append(Bridge::Item { 0, unowned(s) });
+  BRIDGE.outgoing.append(Bridge::Item { 0, unowned(bytes) });
 }
-static void host_bytes(P bytes) { host_text(bytes); }
+// On the engine's stack, nothing could make room for a rope, or collect on the way back.
+static void host_text(P s) {
+  if (STRESSING && (u64)s >= HEAP) provoke_detour();
+  flatten_first(s), host_bytes(s);
+}
 // About what the engine maps as it starts.
 RARE void make_room_for_engine(u64 bytes = 192 << 20) {
   if (!makes_room_beside_heap(bytes) && state.used_pages * PAGE > 8 << 20) collect(AMID_OBJECT | FULLY), makes_room_beside_heap(bytes);

@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-without-a-type-after-an-import-of-the-file-with-a-type-is-the-javascript-module.test.ts": {
+    "default": 5900,
+    "asan": 17700
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000

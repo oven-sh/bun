@@ -315,7 +315,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_end_of_elements: native("", T.int(0, 2 ** 27)),
   host_keep_result: native("", T.int(0, 2 ** 27)),
   host_length: native("i", T.int(-1, 2 ** 29)),
-  host_method: native("is", T.LENGTH),
+  host_method: native("is", POSITION),
   host_walker: native("i", T.int(0, 8)),
   host_is_walkable: native("i", T.make(T.BOOL)),
   host_access: native("iiddi", DOUBLE),

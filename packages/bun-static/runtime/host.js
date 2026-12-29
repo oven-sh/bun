@@ -708,6 +708,19 @@ function awaitEngine() {
   const ours = __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
   return (takeContext(), ours);
 }
+/** As `engine`, for the most frequent request. */
+function requestMember(handle, key) {
+  "use reserve";
+  "use shared";
+  if (!engineLeads) handOver();
+  $c_host_text("get");
+  try {
+    ($c_host_reference(Tag.HOST, idOf(handle)), $c_host_number(Tag.STRING), $c_host_text(key));
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
+}
 /** If so, `takeRead` has the value. */
 const readsAtOnce = (handle, key) =>
   typeof key === "string"
@@ -837,8 +850,9 @@ const ON_HOST = {
     "use rare";
     if ($is(this, "host")) {
       const method = typeof key === "string" ? $c_host_method(idOf(this) | 0, key) : 0;
-      if (method) return handleFor(method, true);
-      if (readsAtOnce(this, key)) return takeRead();
+      if (method > 0) return handleFor(method, true);
+      if (!method && readsAtOnce(this, key)) return takeRead();
+      if (!__open && typeof key === "string") return requestMember(this, key);
       const word = readWord(this, key);
       if (word !== undefined) return word;
     }

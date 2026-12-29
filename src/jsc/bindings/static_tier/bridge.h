@@ -87,8 +87,24 @@ struct Bridge {
   struct Item { f64 number; P pointer; };
   struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
 
-  // Where objects of one structure have a key, in themselves or in their prototype. For a method, also what the program has in its place.
-  struct Member { JSC::Strong<JSC::Structure> structure, above; Key key; JSC::PropertyOffset offset; JSC::Strong<JSObject> method; V handle; u32 id; };
+  // Where objects of one structure have a key, in themselves or in a prototype. For a method, also what the program has in its place.
+  struct Member {
+    JSC::Strong<JSC::Structure> structure;
+    // Those of the prototypes that have been searched.
+    WTF::Vector<JSC::Strong<JSC::Structure>, 0, WTF::CrashOnOverflow, 2> above;
+    Key key;
+    JSC::PropertyOffset offset;
+    JSC::Strong<JSObject> method;
+    V handle;
+    u32 id;
+    enum Kind : u8 { VALUE, MISSING, GETTER, NATIVE_GETTER } kind;
+    // The object at which the search for the key ends, or null unless this tells.
+    ALWAYS_INLINE JSObject* holder_for(JSObject* o, Key wanted) const {
+      if (key != wanted || structure.get() != o->structure()) return nullptr;
+      for (auto& expected : above) if ((o = o->structure()->storedPrototypeObject())->structure() != expected.get()) return nullptr;
+      return o;
+    }
+  };
   WTF::Vector<Member> members;
 
   JSC::JSGlobalObject* realm { nullptr };
@@ -1061,11 +1077,11 @@ struct Message {
   ~Message() {
     BRIDGE.outgoing.shrink(BRIDGE.start = from);
   }
-  f64 number() { return BRIDGE.outgoing[at++].number; }
-  P pointer() { return BRIDGE.outgoing[at++].pointer; }
-  JSC::JSString* string() { return string(pointer()); }
-  static JSC::JSString* string(P s) {
-    if ((u64)s < HEAP) return constant(s).string.get();
+  ALWAYS_INLINE f64 number() { return BRIDGE.outgoing[at++].number; }
+  ALWAYS_INLINE P pointer() { return BRIDGE.outgoing[at++].pointer; }
+  ALWAYS_INLINE JSC::JSString* string() { return string(pointer()); }
+  INLINE JSC::JSString* string(P s) { return (u64)s < HEAP ? constant(s).string.get() : string_of_heap(s); }
+  OUTLINE JSC::JSString* string_of_heap(P s) {
     if (auto* sum = UNLIKELY(is_rope(s)) && may_be_common(LEN(s), IS_WIDE(s)) ? sum_for_engine(s) : nullptr) return sum;
     if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
     // The engine has the last few lengths only as ropes.
@@ -1097,7 +1113,8 @@ struct Message {
     if (++entry.crossings % 31 == 0 || (entry.uses_as_key && entry.crossings < 31) || STRESSING) entry.latest = JSC::Weak(cell);
     return cell;
   }
-  JSValue value() {
+  JSValue value() { return value_in_line(); }
+  ALWAYS_INLINE JSValue value_in_line() {
     Tag tag = (Tag)number();
     if (tag == Tag::Number) return JSC::jsNumber(JSC::purifyNaN(number()));
     if (tag == Tag::String) return string();
@@ -1139,7 +1156,7 @@ struct Message {
     }
     return made.at(0);
   }
-  JSValue other(Tag tag) {
+  NEVER_INLINE JSValue other(Tag tag) {
     if (tag == Tag::Record || tag == Tag::List) return at--, literal();
     if (tag == Tag::Borrower) {
       i32 id = number();
@@ -1178,7 +1195,7 @@ struct Message {
     RETURN_IF_EXCEPTION(scope, {});
     return constant(path).builtin.set(realm->vm(), builtin), builtin;
   }
-  JSValue object() {
+  NEVER_INLINE JSValue object() {
     auto* realm = BRIDGE.realm;
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
     i32 id = number();
@@ -1268,7 +1285,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
       RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
     }
     for (values.append(message.string()); message.at < message.end;) {
-      JSValue value = message.value();
+      JSValue value = message.value_in_line();
       RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
       values.append(value);
     }
@@ -1399,7 +1416,7 @@ static void put_text(StringImpl& text, B may_recur = is_frugal, JSC::JSString* c
   P s = is_key ? R_P(BRIDGE.atoms.get(&text)) : text.length() > MAX_COPIED ? long_without_copy(text, cell) : nullptr;
   if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
-  BRIDGE.incoming.append(Bridge::Item { 0, s });
+  BRIDGE.incoming.constructAndAppend(0., s);
 }
 INLINE void put_text(const String& text, B may_recur = is_frugal, JSC::JSString* cell = nullptr) { put_text(*(text.impl() ?: StringImpl::empty()), may_recur, cell); }
 // This runs code, so it comes before the message is started.
@@ -1494,9 +1511,7 @@ RARE B puts_pieces(JSC::JSRopeString* rope) {
   if (count > at / 256 && makes_room_beside_heap(bytes)) (void)rope->tryGetValue();
   return true;
 }
-static void put_value(JSValue x) {
-  if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
-  if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
+OUTLINE void put_cell(JSValue x) {
   if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && s->length() > MAX_COPIED) {
     if (P sum = sum_from_engine(s)) return put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, sum });
     if (UNLIKELY(lean.is_on) && s->isNonSubstringRope() && puts_pieces(s->asRope())) return;
@@ -1536,6 +1551,12 @@ static void put_value(JSValue x) {
   put_text(key.isNull() && symbol->uid().isRegistered() ? makeString('@', StringView(&symbol->uid())) : key);
   symbol->uid().isNullSymbol() ? put(Tag::Undefined) : (put(Tag::String), put_text(&symbol->uid()));
 }
+static void put_value(JSValue x) {
+  if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
+  if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
+  if (x.isString() && !JSC::asString(x)->isRope()) return put(Tag::String), put_text(*JSC::asString(x)->tryGetValue(false).data, is_frugal, JSC::asString(x)), JSC::ensureStillAliveHere(x);
+  put_cell(x);
+}
 INLINE void start_message(void) {
   waiting_frame = 0, BRIDGE.incoming.shrink(BRIDGE.taken = 0);
   if (UNLIKELY(BRIDGE.incoming.capacity() > 1 << 18)) BRIDGE.incoming.clear();
@@ -1550,36 +1571,66 @@ INLINE JSObject* replacements_of(JSValue method) {
   return UNLIKELY(all->size()) && method.isObject() ? all->get(method.getObject()).getObject() : nullptr;
 }
 // In line, its slot would take room on the stack during each request.
-OUTLINE JSValue replaced_member(JSObject* o, JSObject* replacements, const JSC::Identifier& name, JSValue original) {
+OUTLINE JSValue replaced_member(JSObject* o, JSObject* replacements, JSC::PropertyName name, JSValue original) {
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::Get);
   B is_found = replacements->getPropertySlot(BRIDGE.realm, name, slot);
   RETURN_IF_EXCEPTION(scope, {});
   RELEASE_AND_RETURN(scope, is_found ? slot.getValue(BRIDGE.realm, name) : original);
 }
-static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
+// Whether its structure tells which keys it has. An entry would keep another realm alive.
+INLINE B has_fixed_keys(JSObject* o) {
+  auto* s = o->structure();
+  return s->realm() == BRIDGE.realm && !s->isDictionary() && s->propertyAccessesAreCacheableForAbsence() && s->propertyAccessesAreCacheable() && !s->needImpurePropertyWatchpoint() && s->hasMonoProto() && !o->isProxy();
+}
+// Takes what a search has found, or null.
+OUTLINE void remember_member(JSObject* o, JSC::PropertyName name, Key key, JSC::PropertySlot* slot) {
   auto& vm = BRIDGE.realm->vm();
-  auto scope = DECLARE_THROW_SCOPE(vm);
+  JSObject* last = o;
+  for (;;) {
+    // Some classes only make a member when it is first looked for.
+    if (!slot && last->structure()->typeInfo().overridesGetOwnPropertySlot()) return;
+    JSObject* above = last->structure()->storedPrototypeObject();
+    if (slot ? last == slot->slotBase() : !above) break;
+    if (!(last = above)) return;
+    // As the engine's own caches do, for a prototype with as many members as that of a Buffer.
+    if (last->structure()->isDictionary() && !last->structure()->hasBeenFlattenedBefore()) return last->flattenDictionaryObject(vm);
+    if (!has_fixed_keys(last)) return;
+  }
+  u32 attributes = 0;
+  auto kind = !slot ? Bridge::Member::MISSING : slot->isCacheableValue() ? Bridge::Member::VALUE : slot->isCacheableGetter() ? Bridge::Member::GETTER : Bridge::Member::NATIVE_GETTER;
+  auto offset = kind == Bridge::Member::VALUE || kind == Bridge::Member::GETTER ? slot->cachedOffset() : last->getDirectOffset(vm, name, attributes);
+  if (JSC::parseIndex(name) || (kind == Bridge::Member::NATIVE_GETTER && !(attributes & JSC::PropertyAttribute::CustomAccessor))) return;
+  auto& member = member_for(o, key);
+  member.structure.set(vm, o->structure()), member.key = key, member.offset = offset, member.kind = kind;
+  for (member.above.shrink(0); o != last;) o = o->structure()->storedPrototypeObject(), member.above.constructAndAppend(vm, o->structure());
+}
+// The key is 0 unless it is a constant.
+OUTLINE JSValue search_member(JSObject* o, JSC::PropertyName name, Key key, JSObject*& holder) {
+  auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::Get);
   B is_found = o->getPropertySlot(BRIDGE.realm, name, slot);
   RETURN_IF_EXCEPTION(scope, {});
+  if (key && (is_found ? slot.isCacheableValue() || slot.isCacheableGetter() || slot.isCacheableCustom() : !slot.isTaintedByOpaqueObject()) && has_fixed_keys(o)) remember_member(o, name, key, is_found ? &slot : nullptr);
   if (!is_found) return JSC::jsUndefined();
-  // As the engine's own caches do, for a prototype with as many members as that of a Buffer.
-  if (JSObject* above = slot.isCacheableValue() ? slot.slotBase() : o; above != o && above->structure()->isDictionary() && !above->structure()->hasBeenFlattenedBefore())
-    above->flattenDictionaryObject(vm), key = 0;
-  auto is_fixed = [](JSObject* o) {
-    // An entry would keep another realm alive.
-    return o->structure()->realm() == BRIDGE.realm && !o->structure()->isDictionary() && o->structure()->propertyAccessesAreCacheableForAbsence() && o->structure()->propertyAccessesAreCacheable() && o->structure()->hasMonoProto() && !o->isProxy();
-  };
-  if (JSObject* holder = key && slot.isCacheableValue() ? slot.slotBase() : nullptr; holder && is_fixed(o) && (holder == o || (o->getPrototypeDirect() == holder && is_fixed(holder)))) {
-    auto& member = member_for(o, key);
-    member.structure.set(vm, o->structure()), member.key = key, member.offset = slot.cachedOffset();
-    holder == o ? member.above.clear() : member.above.set(vm, holder->structure());
-  }
-  JSValue found = slot.getValue(BRIDGE.realm, name);
+  holder = slot.slotBase();
+  RELEASE_AND_RETURN(scope, slot.getValue(BRIDGE.realm, name));
+}
+// Or null if the engine would refuse the receiver.
+INLINE auto native_getter(JSValue accessor, JSObject* receiver) {
+  auto* typed = dynamicDowncast<JSC::DOMAttributeGetterSetter>(accessor);
+  return !typed || receiver->inherits(typed->domAttribute().classInfo) ? downcast<JSC::CustomGetterSetter>(accessor)->getter() : nullptr;
+}
+static JSValue get_member(JSObject* o, JSC::PropertyName name, Key key) {
+  auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
+  auto& member = member_for(o, key);
+  JSObject* holder = member.holder_for(o, key);
+  auto getter = holder && member.kind == Bridge::Member::NATIVE_GETTER ? native_getter(holder->getDirect(member.offset), o) : nullptr;
+  auto* accessor = holder && member.kind == Bridge::Member::GETTER ? downcast<JSC::GetterSetter>(holder->getDirect(member.offset)) : nullptr;
+  JSValue found = getter ? JSValue::decode(getter(BRIDGE.realm, JSValue::encode(o), name)) : accessor ? accessor->callGetter(BRIDGE.realm, o) : search_member(o, name, holder ? Key(0) : key, holder);
   RETURN_IF_EXCEPTION(scope, {});
   JSObject* replacements = replacements_of(found);
-  if (LIKELY(!replacements) || slot.slotBase() == o) return found;
+  if (LIKELY(!replacements) || holder == o) return found;
   RELEASE_AND_RETURN(scope, replaced_member(o, replacements, name, found));
 }
 // One of the two functions given to "then" has to run. So if the value cannot cross, the second gets the error.
@@ -2409,14 +2460,18 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 
 // What the program calls
 
-static void host_reference(u64 tag, f64 id) { BRIDGE.outgoing.appendList({ Bridge::Item { (f64)tag, nullptr }, Bridge::Item { id, (P)tag } }); }
-static void host_number(f64 number) { BRIDGE.outgoing.append(Bridge::Item { number, nullptr }); }
-// A message starts with text.
-static void host_bytes(P bytes) {
-  if (UNLIKELY(!the_bridge)) make_bridge();
-  state.is_in_message = true;
-  BRIDGE.outgoing.append(Bridge::Item { 0, unowned(bytes) });
+// Each of these only calls at its end, so the usual cases save no registers.
+RARE void send_item_slowly(f64 number, P pointer) {
+  if (!the_bridge) make_bridge();
+  BRIDGE.outgoing.constructAndAppend(number, pointer);
 }
+INLINE void send_item(f64 number, P pointer) {
+  UNLIKELY(!the_bridge || BRIDGE.outgoing.size() == BRIDGE.outgoing.capacity()) ? send_item_slowly(number, pointer) : BRIDGE.outgoing.constructAndAppend(number, pointer);
+}
+static void host_reference(u64 tag, f64 id) { send_item((i32)tag, nullptr), send_item(id, (P)tag); }
+static void host_number(f64 number) { send_item(number, nullptr); }
+// A message starts with text.
+static void host_bytes(P bytes) { state.is_in_message = true, send_item(0, unowned(bytes)); }
 // On the engine's stack, nothing could make room for a rope, or collect on the way back.
 static void host_text(P s) {
   if (STRESSING && (u64)s >= HEAP) provoke_detour();
@@ -2645,13 +2700,12 @@ static V host_primitive(JSValue x) {
 static V host_get_member(P handle, Key key) {
   JSObject* o = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))].get();
   auto* member = o ? &member_for(o, key) : nullptr;
-  if (!o || member->key != key || member->structure.get() != o->structure()) return HOLE;
-  if (member->above && (o = JSC::asObject(o->getPrototypeDirect()))->structure() != member->above.get()) return HOLE;
+  if (!o || member->kind != Bridge::Member::VALUE || !(o = member->holder_for(o, key))) return HOLE;
   JSValue x = o->getDirect(member->offset);
   if (!x || !x.isObject()) return x ? host_primitive(x) : HOLE;
   if (replacements_of(x)) return HOLE;
   if (member->method.get() == x.getObject()) return member->handle;
-  if (!member->above || !x.isCallable()) return HOLE;
+  if (member->above.isEmpty() || !x.isCallable()) return HOLE;
   JSC::Strong<JSObject> method(BRIDGE.realm->vm(), x.getObject());
   V found = hook(ON_GET, P_V(handle), key, handle);
   if (!THROWING) member->method = method, replace_at((P)&member->handle, found);

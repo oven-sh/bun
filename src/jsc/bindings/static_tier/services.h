@@ -157,8 +157,9 @@ static B dyn_append_view(P out, P handle) {
   }
 }
 INLINE JSValue known_member(JSObject* o, Bridge::Member& member, P key) {
-  if (member.key != P_R(key) || member.structure.get() != o->structure()) return {};
-  if (member.above && (o = JSC::asObject(o->getPrototypeDirect()))->structure() != member.above.get()) return {};
+  if (member.kind >= Bridge::Member::GETTER || !(o = member.holder_for(o, P_R(key)))) return {};
+  // An open program may have given the key to its own version of a prototype.
+  if (member.kind == Bridge::Member::MISSING) return program.realm ? JSValue() : JSC::jsUndefined();
   JSValue x = o->getDirect(member.offset);
   return x && replacements_of(x) ? JSValue() : x;
 }
@@ -170,12 +171,13 @@ static B host_read_member(u64 id, P key) {
   if (o->structure() == BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false) && view_of(key) == "byteLength"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSUint8Array>(o)->length()));
   return put_quietly(known_member(o, member_for(o, P_R(key)), key));
 }
-// The id of an inherited function that has one already, or 0. For a closed program.
+// The id of an inherited function that has one already, -1 for a getter, or 0. For a closed program.
 static i64 host_method(u64 id, P key) {
   JSObject* o = BRIDGE.hosts[id].get();
   if (!o || (u64)key >= HEAP) return 0;
   auto& member = member_for(o, P_R(key));
-  JSValue x = member.above ? known_member(o, member, key) : JSValue();
+  if (member.kind >= Bridge::Member::GETTER && member.key == P_R(key) && member.structure.get() == o->structure()) return -1;
+  JSValue x = member.above.size() ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
   if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
   return BRIDGE.hosts.use(member.id);

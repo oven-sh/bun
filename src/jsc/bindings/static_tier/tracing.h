@@ -1282,7 +1282,7 @@ static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
-  for (auto& member : BRIDGE.members) m.mark(member.handle);
+  if (program.realm) for (auto& member : BRIDGE.members) m.mark(member.handle);
   for (auto& entry : BRIDGE.long_strings) if (entry.has_returned && entry.is_used_by_engine()) m.mark(P_V(entry.string));
   if (do_keys_stay && !is_pressed) for (auto& key : BRIDGE.long_keys) if (key.is_copied_often()) m.mark(P_V(key.string));
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));

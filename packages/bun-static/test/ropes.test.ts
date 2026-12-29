@@ -371,6 +371,9 @@ const READ_REPEATS = `
 const PEAK = `
   import { readFileSync } from "node:fs";
   const peak = () => +/VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] >> 10;`;
+const FIRST_REPEAT = `${PEAK}
+  const text = lazy("ab", 1e8);
+  console.log(text.slice(-3), peak() < 150);`;
 // The garbage and the text take 200 MB each.
 const searchAfterGarbage = (period: number) => `${PEAK}
   const garbage = [], add = count => { while (count--) garbage.push(new Uint8Array(4000 + zero).fill(1)); };
@@ -423,6 +426,8 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
   test("a unit outlives its owner", () => agrees(SHORT_LIVED_UNITS, checked, [{}, { BUN_STATIC_STRESS: "2" }]));
   test("a repetition that nothing reads is not written", () =>
     agrees(UNREAD_REPEATS, flags, [{}, { BUN_STATIC_MEMORY_MB: "1000" }], "true\n", 60));
+  test("nor is a huge one at the start of a program", () =>
+    agrees(FIRST_REPEAT, flags, [{ BUN_STATIC_MEMORY_MB: "150" }], "bab true\n", 60));
   test("repetitions that are read leave no more garbage than other strings", () =>
     agrees(READ_REPEATS, flags, [{}], "1 true true 25000\n", 60));
   test("templates, excerpts and edits that fill the heap share their texts", () =>

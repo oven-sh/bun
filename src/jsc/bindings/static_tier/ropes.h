@@ -242,7 +242,11 @@ INLINE i64 str_lone_code(P s, u64 n) { return UNLIKELY(is_rope(s)) ? str_rope_co
 
 INLINE B suits_rope(u64 length, u64 most = MAX_SMALL) { return length > (STRESSING && stress.seed > 1 && !stress.below(4) ? MAX_COPIED : most) && program.has_ropes && !is_prebuilding; }
 // Beyond HUGE of the prelude, a built-in throws if the heap has no room for its result, which a later read could not. That is no loss if the memory ends first.
-RARE B may_defer_huge(u64 length) { return (memory_ends_first || fresh_bytes + (i64)length <= FIRST_CHECK ? void() : check_memory(0)), memory_ends_first; }
+RARE B may_defer_huge(u64 length) {
+  // A small process only looks for its limit once it asks about many bytes. These may never come, so they cause no pressure.
+  if (!memory_ends_first && fresh_bytes + (i64)length > FIRST_CHECK) Natives::Memory::measure(length), check_memory(0);
+  return memory_ends_first;
+}
 INLINE B may_defer(u64 length) { return LIKELY(length <= 1 << 20) || may_defer_huge(length); }
 // A part of a text would keep all of it. The rest of a buffer is likely to be in use anyway.
 INLINE B is_most_of_text(P s) { return !(EXTRA(s) & VIEW) || is_rope(s) || LEN(s) >= LEN(R_P(OWNER(s))) / 4 * (EXTRA(R_P(OWNER(s))) & BUFFER ? 1 : 3); }

@@ -88,3 +88,13 @@ for (let round = 0; round < 40; ++round) {
         }
     });
 }
+
+// While one thread stores the length that is already there, the others see no other.
+for (const make of makers) {
+    raceOnEach(1000, () => make(0, 1, 2, 3, 4, 5), (args, thread) => {
+        if (!thread)
+            args.length = 6;
+        for (let i = 0; i < 10; ++i)
+            shouldBe(args.length, 6);
+    });
+}

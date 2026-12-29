@@ -9,8 +9,9 @@ function narrow(text) {
 
 // Latin-1 characters in 16-bit storage.
 function wide(text) {
-    const result = ("あ" + text).split("").join("").slice(1);
+    const result = ("あ" + text).replace(/あ(.)/, "$1");
     new Set([result]);
+    assert(!is8BitString(result));
     return result;
 }
 

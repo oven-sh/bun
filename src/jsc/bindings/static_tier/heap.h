@@ -483,7 +483,7 @@ static void note_room(void) {
 NO_ROOT B has_little_memory;
 // When its large cell got it. A head has IS_BULK there.
 #define WAS_CLEAN(page) (page).free
-static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
+OUTLINE void put_pages_to_use(u64 head, u64 from, u64 to, B zeroed) {
   if (zeroed && UNLIKELY(refilled_pages || has_little_memory) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) purge_range(from, to);
   i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE;
   if (note_refill(fresh / PAGE), UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
@@ -517,6 +517,14 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
 }
+// As deep as the frame of that function goes, and the registers that its callees save. "scrub_stack" would take too long for each page.
+OUTLINE UNSANITIZED void scrub_after_pages(void) {
+  [[maybe_unused]] alignas(16) volatile Chunk chunks[24];
+  for (u32 n = 0; n < std::size(chunks); n++) chunks[n] = Chunk {};
+}
+// The end of these pages is the address of the first cell of the next one. If it stayed on the stack, it would show through a hole in a later frame,
+// and keep whatever is made there for as long as that frame lasts.
+INLINE void claim_pages(u64 head, u64 from, u64 to, B zeroed) { put_pages_to_use(head, from, to, zeroed), scrub_after_pages(); }
 INLINE u64 search_pages(u64 start, u64 count) {
   for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
   return start;

@@ -358,6 +358,9 @@ JSC::JSString* JSCStackFrame::functionName()
 {
     if (!m_functionName) {
         m_functionName = retrieveFunctionName();
+        // An anonymous default export has a private name. With threads, no JSString may hold a SymbolImpl.
+        if (JSC::threadsEnabled() && m_functionName.impl() && m_functionName.impl()->isSymbol()) [[unlikely]]
+            m_functionName = StringView(m_functionName).toString();
     }
 
     return jsString(this->m_vm, m_functionName.impl());

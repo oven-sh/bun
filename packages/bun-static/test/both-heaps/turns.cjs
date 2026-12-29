@@ -31,5 +31,12 @@ const cases = {
     const isShared = / rw-s .*\/dev\/zero/.test(require("node:fs").readFileSync("/proc/self/maps", "latin1"));
     return [...results, isShared, engine.isUniform()];
   },
+  // The strings are shelved between two jobs. The last one has the others evicted, and may not fit all the same.
+  async shelved() {
+    try {
+      for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve, program.fill(1, 300)));
+    } catch {}
+    return [program.drop(), program.fill(1, 10)];
+  },
 };
 Promise.resolve(cases[process.argv[2]]()).then(results => console.log(results.join()));

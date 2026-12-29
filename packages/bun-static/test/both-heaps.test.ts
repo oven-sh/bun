@@ -37,4 +37,11 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
       expect(await withTwins("textOutlivesTwin")).toEqual(prints(1, 96, false, true));
     });
   });
+
+  describe.each(["-v", "-d"])("under ulimit %s", limit => {
+    const check = (title: string, name: string, results: unknown[], megabytes = 1075) =>
+      test(title, async () => expect(await within(cwd, limit, megabytes, name)).toEqual(prints(...results)));
+
+    check("strings stay in the heap if they cannot be evicted", "shelved", [0, 1]);
+  });
 });

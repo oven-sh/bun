@@ -82,6 +82,31 @@ describe.each(["0", "1"])("spies, JIT %s", jit => {
       console.log(reader.join());`;
     await expectToPrint(source, "0\n");
   });
+
+  test.each([
+    ["looks for", `Object.hasOwn(buffer, "INSPECT_MAX_BYTES")`],
+    ["stores to", `(buffer.INSPECT_MAX_BYTES = state.uses) === buffer.INSPECT_MAX_BYTES`],
+  ])("a thread %s a native property while another restores it", async (_, isRight) => {
+    const source = `
+      import { vi } from "bun:test";
+      import buffer from "node:buffer";
+      const state = { isDone: false, uses: 0 };
+      const other = new Thread(() => {
+        let wrong = 0;
+        for (state.uses++; !Atomics.load(state, "isDone"); state.uses++) if (!(${isRight})) wrong++;
+        return wrong;
+      });
+      while (!Atomics.load(state, "uses"));
+      for (let overlaps = 0, end = performance.now() + 1000; overlaps < 5000 && performance.now() < end; ) {
+        const before = Atomics.load(state, "uses");
+        // Unlike one of spyOn(), this spy still calls the original for a thread that found it before it was restored.
+        vi.spyOn(buffer, "INSPECT_MAX_BYTES", "get").mockRestore();
+        if (Atomics.load(state, "uses") !== before) overlaps++;
+      }
+      Atomics.store(state, "isDone", true);
+      console.log(other.join());`;
+    await expectToPrint(source, "0\n");
+  });
 });
 
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.

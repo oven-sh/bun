@@ -327,7 +327,7 @@ private:
     std::optional<JSC::AllowLazyMaterializationOfImmutableProperties> m_allow;
 };
 
-static void putOwnPropertyStorage(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue storage, unsigned attributes, bool isOpaque)
+static ALWAYS_INLINE void putOwnPropertyStorageImpl(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue storage, unsigned attributes, bool isOpaque)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -345,6 +345,7 @@ static void putOwnPropertyStorage(JSGlobalObject* globalObject, JSObject* object
         object->putDirectAccessor(globalObject, key, uncheckedDowncast<GetterSetter>(storage), attributes);
     } else if (attributes & PropertyAttribute::CustomAccessorOrValue) {
         // putDirectCustomAccessor() asserts that the property is new.
+        JSC::CellLocker threadLocker { object };
         {
             VM::DeletePropertyModeScope deleteNonConfigurable(vm, VM::DeletePropertyMode::IgnoreConfigurable);
             JSCell::deleteProperty(object, globalObject, key);
@@ -357,6 +358,11 @@ static void putOwnPropertyStorage(JSGlobalObject* globalObject, JSObject* object
     } else {
         object->putDirect(vm, key, storage, attributes);
     }
+}
+
+static void putOwnPropertyStorage(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue storage, unsigned attributes, bool isOpaque)
+{
+    JSC_CALL_WITH_COPY_FOR_THREADS(putOwnPropertyStorageImpl, globalObject, object, key, storage, attributes, isOpaque);
 }
 
 static constexpr unsigned descriptorAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::Accessor;

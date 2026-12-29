@@ -2653,6 +2653,8 @@ function bridge(roots, units, open) {
   }
   const { group, groupEnd } = console;
   let consoleIndent = 0;
+  /** From then on, bridge.h constructs these itself, unless the arguments need more. See "only_constructs". */
+  const USUAL_CLASSES = new WeakSet();
   const OPERATIONS = {
     call(f, self, ...args) {
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
@@ -2745,6 +2747,7 @@ function bridge(roots, units, open) {
       if (F === Script && typeof args[0] === "string") scriptTexts.set(made, args[0]);
       if (F === SourceTextModule && made.context === undefined) expectChanges(args[0]);
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
+      if (!EVALUATORS.has(F)) USUAL_CLASSES.add(F);
       return made;
     },
     /** See host.js. The copies have no prototypes, so no code can come by them. */
@@ -4224,8 +4227,7 @@ function bridge(roots, units, open) {
   const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
   const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
-  function owe(jobs, ticks, hasRejections) {
-    while (jobs--) enqueue(runJob);
+  function owe(ticks, hasRejections) {
     while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());
     // A tick that a microtask asks for comes after all other microtasks.
     if (hasRejections && !checksRejections && (checksRejections = true)) enqueue(() => nextTick(reportRejections));
@@ -4239,7 +4241,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, OPERATIONS, USUAL_CLASSES, runJob, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

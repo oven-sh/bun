@@ -10,10 +10,10 @@ enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, H
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
-enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
-static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
+enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
+static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "new"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Operations, UsualClasses, RunJob, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -85,7 +85,7 @@ template struct Overdraft<&JSC::Heap::m_nonOversizedBytesAllocatedThisCycle, &JS
 struct Bridge {
   // A number, or a string or buffer.
   struct Item { f64 number; P pointer; };
-  struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
+  struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; JSC::Strong<JSObject> operation; };
 
   // Where objects of one structure have a key, in themselves or in a prototype. For a method, also what the program has in its place.
   struct Member {
@@ -408,6 +408,12 @@ INLINE Bridge::Constant& constant(P s) {
   auto& entry = BRIDGE.recent[P_R(s) / 4 % std::size(BRIDGE.recent)];
   if (UNLIKELY(entry.text != s)) entry = { s, find_constant(s) };
   return *entry.constant;
+}
+// For the string of a constant.
+INLINE JSC::PropertyName atom_of(JSC::JSString* s) {
+  auto* text = const_cast<StringImpl*>(s->tryGetValueImpl());
+  RELEASE_ASSERT(text->isAtom());
+  return static_cast<AtomStringImpl*>(text);
 }
 // A handler has the id and the wrapper in its first two slots. The guard reads the other two.
 static JSObject* handler_of(JSObject* o) {
@@ -1268,6 +1274,11 @@ OUTLINE void take_notes(void) {
     RETURN_IF_EXCEPTION(scope, );
   }
 }
+// As queueMicrotask does.
+OUTLINE void owe_jobs(u64 count) {
+  JSValue context = BRIDGE.realm->m_asyncContextData.get()->getInternalField(0) ?: JSC::jsUndefined();
+  while (count--) BRIDGE.realm->vm().queueMicrotask({ nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, BRIDGE.realm, JSValue(PART(RunJob)), context });
+}
 static void take_message(JSC::MarkedArgumentBuffer& values) {
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
@@ -1280,8 +1291,9 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
       if (BRIDGE.notes.size() && !(flags & IS_QUESTION)) take_notes();
       RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
     }
-    if (jobs | ticks | (flags & HAS_REJECTIONS)) {
-      call_part(PART(Owe), { JSC::jsNumber(jobs), JSC::jsNumber(ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
+    if (jobs) owe_jobs(jobs);
+    if (UNLIKELY(ticks | (flags & HAS_REJECTIONS))) {
+      call_part(PART(Owe), { JSC::jsNumber(ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
       RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
     }
     for (values.append(message.string()); message.at < message.end;) {
@@ -1317,7 +1329,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (has_grown || has_survivors)
     BRIDGE.surviving_bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection(), BRIDGE.relieved_bytes = engine_size(), BRIDGE.page_limit = next_page_limit();
 }
-INLINE Word next_word(void) { return constant(BRIDGE.outgoing[BRIDGE.start].pointer).word; }
+INLINE Bridge::Constant& next_operation(void) { return constant(BRIDGE.outgoing[BRIDGE.start].pointer); }
 
 // To the program
 
@@ -1650,7 +1662,28 @@ OUTLINE JSValue guarded_reaction(JSValue receiver, JSValue on_value, JSValue on_
   return guard->setField(vm, REACTION, on_value), guard->setField(vm, FALLBACK, on_error), guard;
 }
 static JSValue watch_promise(JSValue promise, JSValue follower, B is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
-static JSValue perform(Word word, B is_question) {
+// As "serve" of engine.js. No operation is replaced once the program runs.
+static JSValue call_operation(Bridge::Constant& name, const JSC::ArgList& values) {
+  auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
+  if (UNLIKELY(!name.operation)) {
+    JSValue f = PART(Operations)->get(BRIDGE.realm, atom_of(name.string.get()));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!f.isCallable()) RELEASE_AND_RETURN(scope, call_part(PART(Serve), values));
+    name.operation.set(BRIDGE.realm->vm(), JSC::asObject(f));
+  }
+  JSC::ArgList args;
+  values.getSlice(1, args);
+  RELEASE_AND_RETURN(scope, JSC::call(BRIDGE.realm, name.operation.get(), JSC::getCallData(name.operation.get()), PART(Operations), args));
+}
+// Whether "new" of engine.js would do nothing but call the class. That is the second value.
+INLINE B only_constructs(const JSC::ArgList& values) {
+  JSObject* F = JSC::asObject(values.at(1));
+  if (F->type() != JSC::InternalFunctionType || !uncheckedDowncast<JSC::JSWeakSet>(PART(UsualClasses))->has(F)) return false;
+  for (u64 n = 2; n < values.size(); n++) if (JSObject* o = values.at(n).getObject(); o && (handler_of(o) || is_near_limit())) return false;
+  return true;
+}
+static JSValue perform(Bridge::Constant& operation, B is_question) {
+  Word word = operation.word;
   P last = BRIDGE.outgoing.last().pointer;
   auto* realm = BRIDGE.realm;
   // Static code counts on these for its event loop, and they run nothing else.
@@ -1663,10 +1696,11 @@ static JSValue perform(Word word, B is_question) {
   JSObject* o = BRIDGE.is_tracing ? nullptr : values.at(1).getObject();
   if (o && (word == Word::Get || word == Word::Set)) {
     if (values.at(2).isUInt32() && word == Word::Get) RELEASE_AND_RETURN(scope, o->get(realm, values.at(2).asUInt32()));
+    if (word == Word::Get && values.at(2).isString() && (u64)last < HEAP) RELEASE_AND_RETURN(scope, get_member(o, atom_of(JSC::asString(values.at(2))), P_R(last)));
     auto key = values.at(2).toPropertyKey(realm);
     RETURN_IF_EXCEPTION(scope, {});
     scope.release();
-    if (word == Word::Get) return get_member(o, key, values.at(2).isString() && (u64)last < HEAP ? P_R(last) : 0);
+    if (word == Word::Get) return get_member(o, key, 0);
     JSC::PutPropertySlot slot(o, true);
     return JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined();
   }
@@ -1683,18 +1717,21 @@ static JSValue perform(Word word, B is_question) {
     JSC::ArgList(values).getSlice(3, args);
     return JSC::call(realm, o, JSC::getCallData(o), values.at(2), args);
   }
-  return call_part(is_question ? PART(Answer) : PART(Serve), values);
+  if (JSC::ArgList args; o && word == Word::New && only_constructs(values)) return JSC::ArgList(values).getSlice(2, args), JSC::constructAllowingPrimitiveResult(realm, o, JSC::getConstructData(o), args, o);
+  return is_question || BRIDGE.is_tracing ? call_part(is_question ? PART(Answer) : PART(Serve), values) : call_operation(operation, values);
 }
 #include "changes.h"
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
   void* waiting = engineStack;
-  Word word = BRIDGE.realm ? next_word() : Word::Return;
+  if (!BRIDGE.realm) return waiting;
+  auto& operation = next_operation();
+  Word word = operation.word;
   if (word <= Word::Inherit) return waiting;
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   B is_question = BRIDGE.is_answering = BRIDGE.flags & IS_QUESTION;
   u64 lent = BRIDGE.lent, loans = BRIDGE.loans.size();
-  JSValue result = perform(word, is_question);
+  JSValue result = perform(operation, is_question);
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
   // A script of node:vm has timed out. The static frames above it cannot be skipped, so each request throws until they have returned.
@@ -1749,7 +1786,7 @@ static JSValue await_reply(void* (*start)()) {
       realm->vm().heap.collectNow(JSC::Sync);
     }
   }
-  Word word = next_word();
+  Word word = next_operation().word;
   JSC::MarkedArgumentBuffer values;
   take_message(values);
   RETURN_IF_EXCEPTION(scope, {});

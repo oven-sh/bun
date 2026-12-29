@@ -163,6 +163,21 @@ ObjectDefineProperty(IncomingMessage.prototype, "aborted", {
   },
 });
 
+// Before an empty object is stored, which the owner would then keep. To take it back would lose what the owner has put in it.
+const refuseAnotherThread = USES_THREADS
+  ? function (message: any) {
+      if (
+        $isProxyObject(message) ||
+        message[kRawHeaders] !== null ||
+        !require("internal/threads").isOfAnotherThread(message[kHeaderSource])
+      )
+        return;
+      // A trap or a getter of the program may read the headers.
+      for (let link = message; link !== null; link = $getPrototypeOf(link)) if ($isProxyObject(link)) return;
+      if (ObjectPrototypeLookupGetter.$call(message, "rawHeaders") === getRawHeaders) void message.rawHeaders;
+    }
+  : (undefined as never);
+
 // Materializes on first read from the bytes captured on the native handle
 // (takeRawHeaders). Assignment (the client path, or user code)
 // short-circuits materialization through the setter.
@@ -207,6 +222,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headers", {
         const built = this[kHeaderSource]?.headersObject();
         if (built !== undefined) return (this[kHeaders] = built);
       }
+      if (USES_THREADS) refuseAnotherThread(this);
       dst = this[kHeaders] = {};
 
       const src = this.rawHeaders;
@@ -227,6 +243,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headersDistinct", {
   __proto__: null,
   get: function () {
     if (!this[kHeadersDistinct]) {
+      if (USES_THREADS) refuseAnotherThread(this);
       this[kHeadersDistinct] = { __proto__: null };
 
       const src = this.rawHeaders;

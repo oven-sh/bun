@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2ad024c093cf85a072cd3a26462ac960941c051e1358db30b6b96f853c8eec03.
+// Written against that file with the SHA-256 b7ca85b5aa1438dc227045b2919412fe72bb0d530599a4dc01ab5ff4a0400e00.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -32,6 +32,7 @@ const {
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
+const isOfAnotherThread = USES_THREADS ? require("internal/threads").isOfAnotherThread : (undefined as never);
 const noTickWaits = USES_THREADS ? require("internal/threads").noTickWaits : (undefined as never);
 
 const http = require("internal/http");
@@ -403,6 +404,17 @@ ObjectDefineProperty(IncomingMessage.prototype, "aborted", {
   },
 });
 
+// Before an empty object is stored, which the owner would then keep. To take it back would lose what the owner has put in it.
+const refuseAnotherThread = USES_THREADS
+  ? function (message: any) {
+      if ($isProxyObject(message) || message[kRawHeaders] !== null || !isOfAnotherThread(message[kHeaderSource]))
+        return;
+      // A trap or a getter of the program may read the headers.
+      for (let link = message; link !== null; link = $getPrototypeOf(link)) if ($isProxyObject(link)) return;
+      if (ObjectPrototypeLookupGetter.$call(message, "rawHeaders") === getRawHeaders) void message.rawHeaders;
+    }
+  : (undefined as never);
+
 // Materializes on first read from the bytes captured on the native handle
 // (takeRawHeaders). Assignment (the client path, or user code)
 // short-circuits materialization through the setter.
@@ -479,6 +491,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headers", {
           if (built !== undefined) return (this[kHeaders] = built);
         }
       }
+      if (USES_THREADS) refuseAnotherThread(this);
       dst = this[kHeaders] = {};
 
       const src = this.rawHeaders;
@@ -499,6 +512,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "headersDistinct", {
   __proto__: null,
   get: function (this: $Node.IncomingMessage) {
     if (!this[kHeadersDistinct]) {
+      if (USES_THREADS) refuseAnotherThread(this);
       this[kHeadersDistinct] = { __proto__: null } as $Node.Dictionary<string[]>;
 
       const src = this.rawHeaders;

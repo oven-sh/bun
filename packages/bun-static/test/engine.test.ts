@@ -154,6 +154,30 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     expect(await run(String(cwd), cwd + "/main")).toEqual(expected);
   });
 
+  test.each(["parts", "inference,system"])(
+    "node:url falls back to the engine's own functions, without %s",
+    async mode => {
+      using cwd = tempDir("bun-static-engine", {
+        "main.js": `import url from "node:url";
+        import vm from "node:vm";
+        vm.runInThisContext("1" + process.argv.slice(2));
+        const inputs = { fileURLToPath: "file:///%C3%A9", domainToASCII: "bücher.de", domainToUnicode: "xn--bcher-kva.de" };
+        for (const [key, input] of Object.entries(inputs)) {
+          const original = url[key];
+          url[key] = text => "<" + original(text) + ">";
+          console.log(url[key](input));
+        }
+        console.log(new url.Url().parse("http://bücher.de/").host);`,
+      });
+      const cli = join(import.meta.dir, "../cli.ts");
+      expect(await run(`${cwd}`, bunExe(), cli, "main.js", "-o", "main", "--without", mode)).toMatchObject({
+        exitCode: 0,
+      });
+      const stdout = "</é>\n<xn--bcher-kva.de>\n<bücher.de>\nxn--bcher-kva.de\n";
+      expect(await run(`${cwd}`, `${cwd}/main`)).toMatchObject({ stdout, exitCode: 0 });
+    },
+  );
+
   test("an import of a member that may be replaced, without the system library", async () => {
     using cwd = tempDir("bun-static-engine", {
       "main.js": `import { constants } from "node:fs";

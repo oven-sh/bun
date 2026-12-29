@@ -38,10 +38,10 @@ const validator = (expected, test) => (value, name) => {
 const PLAIN_DOMAIN = /^(?:[\w*-]+\.)*[A-Za-z*][\w*-]*$|^(?:(?:25[0-5]|(?:2[0-4]|1\d|[1-9])?\d)(?:\.(?!$)|$)){4}$/;
 const isPlainDomain = x => typeof x === "string" && x.length < 254 && PLAIN_DOMAIN.test(x) && !/xn--/i.test(x);
 function domainToASCII(name) {
-  return isPlainDomain(name) ? name.toLowerCase() : engineModule("node:url").domainToASCII(...arguments);
+  return isPlainDomain(name) ? name.toLowerCase() : engineCall("node:url", "domainToASCII", ...arguments);
 }
 function domainToUnicode(_name) {
-  return engineModule("node:url").domainToUnicode(...arguments);
+  return engineCall("node:url", "domainToUnicode", ...arguments);
 }
 /** The parser of hosts would cut a name at "/", decode "%" and take numbers for an address. Certificates are checked against the result. */
 function idnaToASCII(name) {
@@ -118,7 +118,7 @@ module.exports = {
     const url = URL.parse(given);
     return url?.href.startsWith("file:///") && !/%(?![2-7][\dA-E])/.test(url.pathname)
       ? decodeURIComponent(url.pathname)
-      : engineModule("node:url").fileURLToPath(given);
+      : engineCall("node:url", "fileURLToPath", given);
   },
   $internal: {
     SafeSet: Set,

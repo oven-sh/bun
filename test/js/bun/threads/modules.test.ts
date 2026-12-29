@@ -28,9 +28,11 @@ const helpers = /* js */ `
   globalThis.caught = fn => { try { fn(); } catch (error) { return error; } };
 `;
 
-async function spawn(cwd: string, ...cmd: string[]) {
+const spawn = (cwd: string, ...cmd: string[]) => spawnWith({}, cwd, ...cmd);
+
+async function spawnWith(options: Record<string, string>, cwd: string, ...cmd: string[]) {
   // With Malloc, LeakSanitizer reports atoms of the VM of `bun build`.
-  const env = { ...bunEnv, BUN_JSC_useJSThreads: "1", ...(cmd[1] === "build" && { Malloc: undefined }) };
+  const env = { ...bunEnv, BUN_JSC_useJSThreads: "1", ...options, ...(cmd[1] === "build" && { Malloc: undefined }) };
   await using proc = Bun.spawn({ cmd, cwd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
@@ -507,9 +509,24 @@ loads++;
       Atomics.store(state, "isDone", true);
       const wrong = threads.map(thread => thread.join());
       console.log(JSON.stringify({ loads, wrong, line: printedLine(changed.fail) }));
+
+      // A collection waits for the threads that read. So a text is only freed under them if no other has taken its place before.
+      Atomics.store(state, "isDone", false);
+      const readers = Array.from({ length: 4 }, () => new Thread(() => {
+        while (!Atomics.load(state, "isDone")) printedLine(fail);
+      }));
+      for (let i = 0; i < 30; i++) {
+        await load().then(() => {});
+        delete require.cache[path];
+        await new Promise(setImmediate);
+        Bun.gc(true);
+      }
+      Atomics.store(state, "isDone", true);
+      for (const reader of readers) reader.join();
     `,
   });
-  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({
+  // So that nothing but the eviction frees code while an error is printed.
+  expect(await spawnWith({ BUN_JSC_useDFGJIT: "0" }, String(dir), bunExe(), "main.mjs")).toEqual({
     stdout: JSON.stringify({ loads: 32, wrong: [0, 0, 0, 0], line: 8002 }),
     stderr: "",
     exitCode: 0,

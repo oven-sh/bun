@@ -1320,6 +1320,7 @@ fn stop_watches_for_vm_teardown() {
         state.cron_os_jobs.release_for_vm_teardown();
         state.memory_pressure_watcher.set(None);
         state.browsers.release_for_vm_teardown();
+        state.uv_loop.unregister_polls();
     }
 }
 

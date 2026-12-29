@@ -1963,6 +1963,231 @@ static napi_value test_now(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// uv_poll_t. These are thin bindings, and the scenarios are in uv.test.ts. A
+// socket is its number, and a handle is its index in `polls`.
+
+#ifdef _WIN32
+#pragma comment(lib, "ws2_32.lib")
+#define SHUT_WR SD_SEND
+#else
+#include <arpa/inet.h>
+#include <sys/select.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
+#include <sys/event.h>
+#endif
+#define closesocket close
+#endif
+
+static struct reporter poll_reporter;
+static uv_loop_t *poll_loop;
+static uv_poll_t *polls[8];
+static int poll_count;
+
+static void poll_cb(uv_poll_t *handle, int status, int events) {
+  report(&poll_reporter, status == 0 ? "ready" : uv_err_name(status),
+         (int32_t)(intptr_t)handle->data, events);
+}
+
+static void poll_close_cb(uv_handle_t *handle) { free(handle); }
+
+static int poll_init(int sock, int as_fd) {
+  uv_poll_t *handle = malloc(sizeof(*handle));
+  memset(handle, 0xff, sizeof(*handle));
+  handle->data = (void *)(intptr_t)poll_count;
+  int rc = as_fd ? uv_poll_init(poll_loop, handle, sock)
+                 : uv_poll_init_socket(poll_loop, handle, sock);
+  if (rc != 0) {
+    free(handle);
+    return rc;
+  }
+  if (handle->type != UV_POLL || handle->loop != poll_loop)
+    abort();
+  polls[poll_count] = handle;
+  return poll_count++;
+}
+
+static int poll_start(int index, int events) {
+  return uv_poll_start(polls[index], events, poll_cb);
+}
+
+static int poll_stop(int index, int unused) {
+  return uv_poll_stop(polls[index]);
+}
+
+static int poll_close(int index, int unused) {
+  uv_close((uv_handle_t *)polls[index], poll_close_cb);
+  return 0;
+}
+
+static void poll_cleanup_hook(void *handle) { uv_close(handle, poll_close_cb); }
+
+static int poll_close_at_cleanup(int index, int unused) {
+  return napi_add_env_cleanup_hook(poll_reporter.env, poll_cleanup_hook,
+                                   polls[index]);
+}
+
+static int poll_unref(int index, int unused) {
+  uv_unref((uv_handle_t *)polls[index]);
+  return 0;
+}
+
+static int poll_is_active(int index, int unused) {
+  return uv_is_active((uv_handle_t *)polls[index]);
+}
+
+static int socket_send(int sock, int is_urgent) {
+  return (int)send(sock, "x", 1, is_urgent ? MSG_OOB : 0);
+}
+
+static int socket_recv(int sock, int unused) {
+  char byte;
+  return (int)recv(sock, &byte, 1, 0);
+}
+
+static int socket_wait_readable(int sock, int unused) {
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(sock, &set);
+  return select(sock + 1, &set, NULL, NULL, NULL);
+}
+
+static int socket_shutdown(int sock, int unused) {
+  return shutdown(sock, SHUT_WR);
+}
+
+static int socket_close(int sock, int reset) {
+  struct linger linger = {1, 0};
+  if (reset)
+    setsockopt(sock, SOL_SOCKET, SO_LINGER, (char *)&linger, sizeof(linger));
+  return closesocket(sock);
+}
+
+#ifndef _WIN32
+// An epoll or kqueue fd that is readable while `sock` is.
+static int create_event_queue(int sock, int unused) {
+#ifdef __linux__
+  int queue = epoll_create1(0);
+  struct epoll_event event = {.events = EPOLLIN};
+  epoll_ctl(queue, EPOLL_CTL_ADD, sock, &event);
+#else
+  int queue = kqueue();
+  struct kevent event;
+  EV_SET(&event, sock, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  kevent(queue, &event, 1, NULL, 0, NULL);
+#endif
+  return queue;
+}
+#endif
+
+static struct poll_binding {
+  const char *name;
+  int (*function)(int, int);
+} poll_bindings[] = {
+    {"init", poll_init},
+    {"start", poll_start},
+    {"stop", poll_stop},
+    {"close", poll_close},
+    {"closeAtCleanup", poll_close_at_cleanup},
+    {"unref", poll_unref},
+    {"isActive", poll_is_active},
+    {"send", socket_send},
+    {"recv", socket_recv},
+    {"waitReadable", socket_wait_readable},
+    {"shutdown", socket_shutdown},
+    {"closeSocket", socket_close},
+#ifndef _WIN32
+    {"createEventQueue", create_event_queue},
+    {"dup2", dup2},
+#endif
+};
+
+struct poll_call {
+  struct poll_binding *binding;
+  int32_t a, b, result;
+};
+
+static void *run_poll_call(void *arg) {
+  struct poll_call *call = arg;
+  call->result = call->binding->function(call->a, call->b);
+  return NULL;
+}
+
+// (a, b = 0, onAnotherThread = false)
+static napi_value call_poll_binding(napi_env env, napi_callback_info info) {
+  struct poll_call call = {0};
+  size_t argc = 3;
+  napi_value args[3], result;
+  napi_get_cb_info(env, info, &argc, args, NULL, (void **)&call.binding);
+  napi_get_value_int32(env, args[0], &call.a);
+  if (argc > 1)
+    napi_get_value_int32(env, args[1], &call.b);
+  if (as_bool(env, args[2])) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, run_poll_call, &call);
+    pthread_join(thread, NULL);
+  } else {
+    run_poll_call(&call);
+  }
+  napi_create_int32(env, call.result, &result);
+  return result;
+}
+
+static napi_value socket_pair(napi_env env, napi_callback_info info) {
+  struct sockaddr_in address = {0};
+  socklen_t length = sizeof(address);
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  uv_os_sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
+  uv_os_sock_t client = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(listener, (struct sockaddr *)&address, length) != 0 ||
+      listen(listener, 1) != 0 ||
+      getsockname(listener, (struct sockaddr *)&address, &length) != 0 ||
+      connect(client, (struct sockaddr *)&address, length) != 0)
+    abort();
+  int32_t pair[2] = {(int32_t)accept(listener, NULL, NULL), (int32_t)client};
+  closesocket(listener);
+  return make_int32_array(env, pair, 2);
+}
+
+#ifndef _WIN32
+static napi_value make_pipe(napi_env env, napi_callback_info info) {
+  int32_t pair[2];
+  if (pipe(pair) != 0)
+    abort();
+  return make_int32_array(env, pair, 2);
+}
+#endif
+
+// (callback), which poll_cb calls with ("ready" or the error, handle, events).
+// Without one, it keeps the last callback and uses uv_default_loop().
+static napi_value get_poll_bindings(napi_env env, napi_callback_info info) {
+  napi_value callback, result, fn;
+  get_args(env, info, &callback, 1);
+  napi_valuetype type;
+  napi_typeof(env, callback, &type);
+  if (type == napi_function)
+    reporter_init(&poll_reporter, env, callback);
+  poll_loop = get_loop(env, type != napi_function);
+  napi_create_object(env, &result);
+  for (size_t i = 0; i < sizeof(poll_bindings) / sizeof(*poll_bindings); i++) {
+    napi_create_function(env, NULL, 0, call_poll_binding, &poll_bindings[i],
+                         &fn);
+    napi_set_named_property(env, result, poll_bindings[i].name, fn);
+  }
+  napi_create_function(env, NULL, 0, socket_pair, NULL, &fn);
+  napi_set_named_property(env, result, "socketPair", fn);
+#ifdef _WIN32
+  WSADATA data;
+  WSAStartup(MAKEWORD(2, 2), &data);
+#else
+  napi_create_function(env, NULL, 0, make_pipe, NULL, &fn);
+  napi_set_named_property(env, result, "pipe", fn);
+#endif
+  return result;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
   // Register all test functions
   napi_value fn;
@@ -2130,6 +2355,9 @@ napi_value Init(napi_env env, napi_value exports) {
 
   napi_create_function(env, NULL, 0, test_close_in_close_cb, NULL, &fn);
   napi_set_named_property(env, exports, "testCloseInCloseCb", fn);
+
+  napi_create_function(env, NULL, 0, get_poll_bindings, NULL, &fn);
+  napi_set_named_property(env, exports, "getPollBindings", fn);
 
   napi_create_function(env, NULL, 0, test_mutex_init_destroy, NULL, &fn);
   napi_set_named_property(env, exports, "testMutexInitDestroy", fn);

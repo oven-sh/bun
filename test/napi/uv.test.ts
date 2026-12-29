@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { existsSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
@@ -961,5 +961,435 @@ describe("uv stubs", () => {
     // The addon spins for 5ms between the two readings.
     expect(result.advancedMs).toBeGreaterThanOrEqual(4);
     expect(exitCode).toBe(0);
+  });
+
+  describe("uv_poll_t", () => {
+    // `await next()` is the next poll_cb. One that nothing awaits is printed.
+    const withPoll = (script: string) => `
+      const [READABLE, WRITABLE, DISCONNECT, PRIORITIZED] = [1, 2, 4, 8];
+      const unexpected = (...args) => console.log("unexpected", ...args);
+      let onPoll = unexpected;
+      const uv = addon.getPollBindings((...args) => onPoll(...args));
+      const next = () => new Promise(resolve => {
+        onPoll = (status, handle, events) => {
+          onPoll = unexpected;
+          resolve(status + " " + events);
+        };
+      });
+      const turn = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+      const errorName = code => require("node:util").getSystemErrorName(code);
+      const [socket, peer] = uv.socketPair();
+      (async () => { ${script} })();
+    `;
+
+    async function expectLines(script: string, ...lines: string[]) {
+      expect(await runInChild(script)).toEqual({ stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 });
+    }
+
+    test.concurrent("calls back for as long as the socket is readable", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          console.log("non-blocking", uv.recv(socket), "active", uv.isActive(poll));
+          console.log("start", uv.start(poll, READABLE), "active", uv.isActive(poll));
+          await turn();
+          uv.send(peer);
+          console.log(await next());
+          console.log(await next());
+          console.log("recv", uv.recv(socket));
+          await turn();
+          uv.close(poll);
+          console.log("active", uv.isActive(poll));
+        `),
+        "non-blocking -1 active 0",
+        "start 0 active 1",
+        "ready 1",
+        "ready 1",
+        "recv 1",
+        "active 0",
+      ),
+    );
+
+    test.concurrent("uv_poll_start replaces the events", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, READABLE | WRITABLE);
+          console.log(await next());
+          uv.start(poll, READABLE);
+          await turn();
+          uv.send(peer);
+          console.log(await next());
+          uv.start(poll, WRITABLE);
+          console.log(await next());
+          uv.start(poll, READABLE | WRITABLE);
+          // kqueue reports one direction at a time.
+          let seen = 0;
+          onPoll = (status, handle, events) => {
+            if ((seen |= events) !== (READABLE | WRITABLE)) return;
+            console.log("both");
+            uv.close(poll);
+          };
+        `),
+        "ready 2",
+        "ready 1",
+        "ready 2",
+        "both",
+      ),
+    );
+
+    test.concurrent.each([
+      ["uv_poll_stop", "uv.stop(poll)"],
+      ["uv_poll_start without events", "uv.start(poll, 0)"],
+      ["uv_poll_stop on an addon thread", "uv.stop(poll, 0, true)"],
+    ])("%s stops the handle until it is started again", (_, stop) =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          for (let i = 0; i < 2; i++) {
+            uv.start(poll, WRITABLE);
+            console.log(await next(), "stop", ${stop}, ${stop}, "active", uv.isActive(poll));
+            await turn();
+          }
+        `),
+        "ready 2 stop 0 0 active 0",
+        "ready 2 stop 0 0 active 0",
+      ),
+    );
+
+    test.concurrent("can be initialized, started and closed on an addon thread", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket, 0, true);
+          console.log("start", uv.start(poll, WRITABLE, true));
+          console.log(await next());
+          uv.close(poll, 0, true);
+          await turn();
+        `),
+        "start 0",
+        "ready 2",
+      ),
+    );
+
+    test.concurrent("keeps the process alive until it is unref'd", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, READABLE);
+          await turn();
+          setTimeout(() => uv.send(peer), 20).unref();
+          console.log(await next(), "recv", uv.recv(socket));
+          uv.unref(poll);
+        `),
+        "ready 1 recv 1",
+      ),
+    );
+
+    test.concurrent.each(["stop", "close"])("poll_cb can %s another handle that is ready", method =>
+      expectLines(
+        withPoll(`
+          const polls = [uv.init(socket), uv.init(peer)];
+          for (const poll of polls) uv.start(poll, WRITABLE);
+          onPoll = status => {
+            console.log(status);
+            for (const poll of polls) uv.${method}(poll);
+          };
+        `),
+        "ready",
+      ),
+    );
+
+    test.concurrent("a new handle doesn't get the event of the socket's last handle", () =>
+      expectLines(
+        withPoll(`
+          const sockets = [socket, peer];
+          for (const each of sockets) uv.send(each);
+          for (const each of sockets) uv.waitReadable(each);
+          for (const each of sockets) uv.start(uv.init(each), READABLE);
+          const first = await new Promise(resolve => (onPoll = (status, handle) => resolve(handle)));
+          onPoll = unexpected;
+          const second = 1 - first;
+          uv.close(second);
+          uv.recv(sockets[second]);
+          const poll = uv.init(sockets[second]);
+          uv.start(poll, READABLE);
+          uv.close(first);
+          await turn();
+          uv.send(sockets[first]);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        "ready 1",
+      ),
+    );
+
+    test.concurrent("only one handle of a socket can be started", () =>
+      expectLines(
+        withPoll(`
+          const [reader, writer] = [uv.init(socket), uv.init(socket)];
+          uv.start(reader, READABLE);
+          console.log(errorName(uv.start(writer, WRITABLE)), "active", uv.isActive(writer));
+          const third = uv.init(socket);
+          console.log(third < 0 ? errorName(third) : "initialized");
+          uv.stop(writer);
+          uv.send(peer);
+          console.log(await next());
+          uv.close(reader);
+          console.log("start", uv.start(writer, WRITABLE), await next());
+          uv.close(writer);
+        `),
+        "EEXIST active 0",
+        isWindows ? "initialized" : "EEXIST",
+        "ready 1",
+        "start 0 ready 2",
+      ),
+    );
+
+    test.concurrent.each([
+      ["READABLE", "ready 1"],
+      ["READABLE | DISCONNECT", "ready 5"],
+      // kqueue reports a disconnect as a part of a read event.
+      ...(isLinux || isWindows ? [["DISCONNECT", "ready 4"]] : []),
+    ])("reports the peer's shutdown to a handle that waits for %s", (events, expected) =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, ${events});
+          await turn();
+          uv.shutdown(peer);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        expected,
+      ),
+    );
+
+    // Only epoll reports UV_PRIORITIZED.
+    test.concurrent.skipIf(!isLinux)("reports urgent data as UV_PRIORITIZED", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, PRIORITIZED);
+          uv.send(peer);
+          await turn();
+          uv.send(peer, 1);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        "ready 8",
+      ),
+    );
+
+    // Only epoll reports UV_PRIORITIZED.
+    test.concurrent.skipIf(!isLinux)("an error alone doesn't stop a handle that waits for UV_PRIORITIZED", () =>
+      expectLines(
+        withPoll(`
+          const [reader, writer] = uv.pipe();
+          uv.closeSocket(reader);
+          const poll = uv.init(writer);
+          for (const events of [READABLE | PRIORITIZED, READABLE]) {
+            uv.start(poll, events);
+            console.log(await next(), "active", uv.isActive(poll));
+          }
+        `),
+        "ready 9 active 1",
+        "EBADF 0 active 0",
+      ),
+    );
+
+    test.concurrent("reports a reset connection", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, READABLE);
+          uv.closeSocket(peer, 1);
+          console.log(await next(), "active", uv.isActive(poll));
+          uv.close(poll);
+        `),
+        isLinux ? "EBADF 0 active 0" : "ready 1 active 1",
+      ),
+    );
+
+    // Windows can only poll sockets.
+    test.concurrent.skipIf(isWindows)("uv_poll_init watches a pipe and reports its hangup", () =>
+      expectLines(
+        withPoll(`
+          const fs = require("node:fs");
+          const [reader, writer] = uv.pipe();
+          const poll = uv.init(reader, 1);
+          uv.start(poll, READABLE);
+          fs.writeSync(writer, "x");
+          console.log(await next(), "read", fs.readSync(reader, Buffer.alloc(1)));
+          fs.closeSync(writer);
+          console.log(await next(), "read", fs.readSync(reader, Buffer.alloc(1)));
+          uv.close(poll);
+        `),
+        "ready 1 read 1",
+        "ready 1 read 0",
+      ),
+    );
+
+    // Windows can only poll sockets.
+    test.concurrent.skipIf(isWindows)("watches an epoll or kqueue fd", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(uv.createEventQueue(socket), 1);
+          uv.start(poll, READABLE);
+          await turn();
+          uv.send(peer);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        "ready 1",
+      ),
+    );
+
+    // Windows has no dup2() for sockets.
+    test.concurrent.skipIf(isWindows)("watches an fd that was closed before its last handle, and restored", () =>
+      expectLines(
+        withPoll(`
+          const [fd] = uv.pipe();
+          uv.dup2(socket, fd);
+          const last = uv.init(fd);
+          uv.start(last, READABLE);
+          await turn();
+          uv.closeSocket(fd);
+          uv.close(last);
+          uv.dup2(socket, fd);
+          const poll = uv.init(fd);
+          console.log("handle", poll);
+          uv.start(poll, WRITABLE);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        "handle 1",
+        "ready 2",
+      ),
+    );
+
+    // epoll and kqueue don't report that an fd was closed.
+    test.concurrent.skipIf(!isWindows)("closing the socket stops the handle", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, READABLE);
+          await turn();
+          uv.closeSocket(socket);
+          process.on("exit", () => console.log("active", uv.isActive(poll)));
+        `),
+        "active 0",
+      ),
+    );
+
+    // A net.Socket has no fd on Windows.
+    test.concurrent.skipIf(isWindows)("watches a paused net.Socket, which still reads afterwards", () =>
+      expectLines(
+        withPoll(`
+          const net = require("node:net");
+          const { once } = require("node:events");
+          const server = net.createServer({ pauseOnConnect: true }).listen(0, "127.0.0.1");
+          await once(server, "listening");
+          const client = net.connect(server.address().port, "127.0.0.1");
+          const [paused] = await once(server, "connection");
+          const poll = uv.init(paused._handle.fd);
+          uv.start(poll, READABLE);
+          client.write("hello");
+          console.log(await next());
+          uv.close(poll);
+          console.log(String(await once(paused.resume(), "data")));
+          client.end();
+          server.close();
+        `),
+        "ready 1",
+        "hello",
+      ),
+    );
+
+    test.concurrent("returns an error for what can't be watched", () =>
+      expectLines(
+        withPoll(`
+          console.log(errorName(uv.init(-1)));
+          console.log(errorName(uv.init(require("node:fs").openSync(process.execPath), 1)));
+          const poll = uv.init(socket);
+          // On Windows a restart doesn't look at the socket.
+          if (process.platform !== "win32") uv.start(poll, READABLE);
+          uv.closeSocket(socket);
+          // libuv aborts on both.
+          console.log(errorName(uv.start(poll, 16)));
+          console.log(uv.start(poll, WRITABLE) < 0, "active", uv.isActive(poll));
+        `),
+        isWindows ? "ENOTSOCK" : "EBADF",
+        isWindows ? "ENOTSOCK" : isLinux ? "EPERM" : "EINVAL",
+        "EINVAL",
+        "true active 0",
+      ),
+    );
+
+    test.concurrent("an exception thrown by JS called from poll_cb is reported as uncaught", () =>
+      expectLines(
+        withPoll(`
+          const poll = uv.init(socket);
+          uv.start(poll, WRITABLE);
+          onPoll = () => {
+            throw new Error("thrown from inside poll_cb");
+          };
+          process.once("uncaughtException", async error => {
+            console.log(error.message, await next());
+            uv.close(poll);
+          });
+        `),
+        "thrown from inside poll_cb ready 2",
+      ),
+    );
+
+    test.concurrent("a Worker's handle on uv_default_loop calls back on the main thread, and outlives it", () => {
+      const script = `
+        const { parentPort, workerData: [socket, events] } = require("node:worker_threads");
+        const uv = require(${JSON.stringify(addonPath)}).getPollBindings();
+        const poll = uv.init(socket);
+        uv.start(poll, events);
+        parentPort.postMessage(poll);
+        setInterval(() => {}, 1e6);
+      `;
+      return expectLines(
+        withPoll(`
+          const { Worker } = require("node:worker_threads");
+          const worker = new Worker(${JSON.stringify(script)}, { eval: true, workerData: [socket, READABLE] });
+          const [poll] = await require("node:events").once(worker, "message");
+          await worker.terminate();
+          uv.send(peer);
+          console.log(await next());
+          uv.close(poll);
+        `),
+        "ready 1",
+      );
+    });
+
+    test.concurrent.each([
+      ["closes the handle", "uv.close(poll)", "exit 0"],
+      ["leaves it to a cleanup hook", "uv.closeAtCleanup(poll); uv.unref(poll)", "exit 0"],
+      ["leaves it started", "uv.unref(poll)", "exit 0"],
+      ["calls process.exit() in poll_cb", "uv.closeAtCleanup(poll); onPoll = () => process.exit(2)", "exit 2"],
+      ["is terminated", `uv.closeAtCleanup(poll); parentPort.postMessage("terminate")`, "exit 1"],
+    ])("calls back in a Worker that then %s", (_, end, expected) => {
+      const script =
+        `const addon = require(${JSON.stringify(addonPath)});` +
+        withPoll(`
+          const { parentPort } = require("node:worker_threads");
+          const poll = uv.init(socket);
+          uv.start(poll, WRITABLE);
+          parentPort.postMessage(await next());
+          onPoll = () => {};
+          ${end};
+        `);
+      return expectLines(
+        `const { Worker } = require("node:worker_threads");
+         const worker = new Worker(${JSON.stringify(script)}, { eval: true });
+         worker.on("message", message => (message === "terminate" ? worker.terminate() : console.log(message)));
+         worker.on("exit", code => console.log("exit", code));`,
+        "ready 2",
+        expected,
+      );
+    });
   });
 });

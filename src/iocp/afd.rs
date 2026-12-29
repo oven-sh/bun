@@ -24,6 +24,8 @@ bitflags::bitflags! {
         /// The peer shut down its send side. Received data may still be unread.
         const DISCONNECT = 0x8;
         const ABORT = 0x10;
+        /// The last handle to the socket was closed. Reported alone, and nothing is reported after it.
+        const LOCAL_CLOSE = AFD_POLL_LOCAL_CLOSE;
         const ACCEPT = 0x80;
         const CONNECT_FAIL = 0x100;
         /// The poll request itself failed. Reported regardless of interest; the poll is retried after one second.
@@ -427,11 +429,13 @@ impl Sockets {
             port.delay(key::POLL_RETRY, token, MAX_BACKOFF_NS);
             Readiness::POLL_FAILED
         } else {
-            if info.events & AFD_POLL_LOCAL_CLOSE != 0 {
-                state.interest.take();
-            }
+            let interest = if info.events & AFD_POLL_LOCAL_CLOSE != 0 {
+                state.interest.take() & Readiness::LOCAL_CLOSE
+            } else {
+                state.interest.get()
+            };
             self.queue_update(token, &state);
-            Readiness::from_bits_truncate(info.events) & state.interest.get()
+            Readiness::from_bits_truncate(info.events) & interest
         };
         if ready.is_empty() {
             return;

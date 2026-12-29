@@ -8,7 +8,7 @@ import { ownFile } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records]] [--with tours,floor]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records]] [--with tours,floor,unmapping]
   [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--keep-recorded-patterns] [--record-coverage <file> | --coverage <file>]] [--map-by-page] [--file-calls threads|inline] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> [--whole-runs] -- <command that starts it>`;
@@ -83,7 +83,9 @@ if (
   values["whole-runs"] ||
   !/^(threads|inline)$/.test(values["file-calls"]) ||
   // Caution is the default, but builds still ask for it.
-  extras.some(name => !/^(tours|floor)$/.test(name) && (!/^(records|caution)$/.test(name) || !values.sealed)) ||
+  extras.some(
+    name => !/^(tours|floor|unmapping)$/.test(name) && (!/^(records|caution)$/.test(name) || !values.sealed),
+  ) ||
   without.some(
     name =>
       !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|predictions|training|precompiled|bootstrap)$/.test(
@@ -116,6 +118,7 @@ try {
     withRecords: extras.includes("records"),
     withFloor: extras.includes("floor"),
     withTours: extras.includes("tours"),
+    withUnmapping: extras.includes("unmapping"),
     verify: values["verify-prebuilt"],
     noFunctionSource: values["no-function-source"] || values["no-function-names"],
     noFunctionNames: values["no-function-names"],

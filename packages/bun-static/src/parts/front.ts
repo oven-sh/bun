@@ -60,6 +60,8 @@ export interface PartOptions {
   withFloor?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
+  /** See static_tier/unmapping.h. */
+  withUnmapping?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

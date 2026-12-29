@@ -145,6 +145,7 @@ KEPT_VARIABLES
 #include "wording.h"
 #include "headroom.h"
 #include "pressure.h"
+#include "unmapping.h"
 #include "rest.h"
 
 #include "symbols.h"

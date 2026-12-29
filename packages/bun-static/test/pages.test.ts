@@ -62,6 +62,76 @@ test.skipIf(!hasTier)("matchers are in the order of their patterns", async () =>
   expect(lowerMatchers(codes, false, [], true, false).chosen).toEqual([0, 1, 2]);
 });
 
+test.skipIf(!hasTier || isASAN).each(["", "always"])(
+  "pages are unmapped, unless they have changed (upper heap: %p)",
+  async upper => {
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `
+      import { readFileSync } from "node:fs";
+      const text = "${Buffer.alloc(16 << 20, "abc")}";
+      const resident = () => /RssFile:(.*)kB.RssShmem:(.*?)kB/s.exec(readFileSync("/proc/self/status", "latin1")).slice(1).reduce((a, b) => +a + +b) >> 10;
+      let uses = 0;
+      function use() {
+        use.results = [...(use.results ?? []), text.includes(process.argv[2] + uses++)];
+        console.log(uses, use.results.join());
+      }
+      use();
+      const before = resident();
+      for (const end = Date.now() + 10_000; resident() > before - 12 && Date.now() < end; ) await Bun.sleep(20);
+      console.log(resident() <= before - 12);
+      Bun.gc(true), use();`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "inference"];
+    expect(await run(cwd, "env", "BUN_STATIC_UPPER_HEAP=" + upper, ...command, "--with", "unmapping")).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run(cwd, "./main", "d")).toEqual({
+      stdout: "1 false\ntrue\n2 false,false\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
+
+test.if(hasTier && !isASAN && !!Bun.which("cc"))("no page is unmapped if /proc does not tell the truth", async () => {
+  using cwd = tempDir("bun-static-pages", {
+    "main.mjs": `
+    let count = 0;
+    function change() {
+      change.text = "changed " + (count += process.argv.length);
+    }
+    change();
+    await Bun.sleep(1200);
+    await Bun.sleep(10);
+    console.log(count, change.text);`,
+    // As an emulator that has the program so many pages higher. Without a number, as a sandbox that shows nothing.
+    "lie.c": `
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    ssize_t pread(int fd, void* to, size_t size, off_t at) {
+      char link[64], path[256] = "", *shift = getenv("SHIFT");
+      sprintf(link, "/proc/self/fd/%d", fd);
+      if (readlink(link, path, 255) > 0 && strstr(path, "/pagemap")) {
+        fputs("lie", stderr);
+        if (!*shift) return memset(to, 0, size), size;
+        at += 8 * atol(shift);
+      }
+      return syscall(SYS_pread64, fd, to, size, at);
+    }
+    ssize_t pread64(int fd, void* to, size_t size, off_t at) { return pread(fd, to, size, at); }`,
+  });
+  const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "inference"];
+  expect(await run(cwd, ...command, "--with", "unmapping")).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, "cc", "-shared", "-fPIC", "lie.c", "-o", "lie.so")).toMatchObject({ exitCode: 0 });
+  const expected = { ...(await run(cwd, bunExe(), "main.mjs")), stderr: expect.stringMatching(/^(lie)+$/) };
+  const shifts = ["", -1, 1, 16, 2 ** 26];
+  const results = shifts.map(shift => run(cwd, "env", "LD_PRELOAD=./lie.so", "SHIFT=" + shift, "./main"));
+  expect(await Promise.all(results)).toEqual(shifts.map(() => expected));
+});
+
 const isOnDisk = statfsSync(tmpdir()).type !== 0x01021994;
 test.if(hasTier && !isASAN && isOnDisk && !!Bun.which("cc"))(
   "pages that keep being evicted are left to the kernel",

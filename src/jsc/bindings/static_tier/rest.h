@@ -84,7 +84,7 @@ KEPT_VARIABLES
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
-  return until_rest(now);
+  return program.unmaps ? std::min(until_unmapping(now), until_rest(now)) : until_rest(now);
 }
 // Whether a WeakRef has shown its target in this turn. See targets.h.
 NO_ROOT B has_shown_targets;
@@ -111,5 +111,6 @@ static void sys_rest(void) {
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0;
+  if (program.unmaps) unmap_executable();
   pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : pages_in_use(), rest_cost = thread_time() - rested_at, rested_at += rest_cost;
 }

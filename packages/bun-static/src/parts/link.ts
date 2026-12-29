@@ -794,6 +794,7 @@ export class Linker {
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         tours: +!!this.front.options.withTours,
+        unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,
         recorded_patterns,
         coverage,

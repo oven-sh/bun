@@ -283,7 +283,7 @@ static JSValue invokeMethod(JSC::VM& vm, JSGlobalObject* globalObject, JSObject*
     RETURN_IF_EXCEPTION(scope, {});
     auto callData = JSC::getCallData(method);
     if (callData.type == CallData::Type::None) [[unlikely]] {
-        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s));
+        throwTypeError(globalObject, scope, makeString(name.string(), " is not a function"_s).impl());
         return {};
     }
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, method, callData, object, args));
@@ -313,7 +313,7 @@ static bool appendChunkBytes(JSC::VM& vm, JSGlobalObject* globalObject, JSValue 
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (chunk.isString()) {
-        WTF::String string = asString(chunk)->value(globalObject);
+        WTF::String string { asString(chunk)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, false);
         if (!appendUTF8WithinStringLimit(string, bytes)) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
@@ -363,12 +363,12 @@ static JSValue concatenateChunks(JSC::VM& vm, JSGlobalObject* globalObject, JSAr
     WTF::CheckedSize total = 0;
     for (unsigned i = 0; i < length; i++) {
         JSValue chunk = chunks->getIndex(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (values.overflowCheckNotNeeded(), JSValue()));
         values.append(chunk);
         if (chunk.isString()) {
             anyString = true;
-            WTF::String string = asString(chunk)->value(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
+            WTF::String string { asString(chunk)->value(globalObject)->get() };
+            RETURN_IF_EXCEPTION(scope, (values.overflowCheckNotNeeded(), JSValue()));
             size_t byteLength = utf8ByteLengthWithReplacement(string);
             total += byteLength;
             stringChunks.append({ WTF::move(string), byteLength });
@@ -381,6 +381,7 @@ static JSValue concatenateChunks(JSC::VM& vm, JSGlobalObject* globalObject, JSAr
             auto* impl = jsBuffer->impl();
             total += (impl && !impl->isDetached()) ? impl->byteLength() : 0;
         } else {
+            values.overflowCheckNotNeeded();
             throwTypeError(globalObject, scope, "Expected an ArrayBuffer, ArrayBufferView, or string chunk"_s);
             return {};
         }
@@ -578,12 +579,12 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
         JSValue chunk = chunks->getIndex(globalObject, 0);
         RETURN_IF_EXCEPTION(scope, {});
         if (chunk.isString()) {
-            WTF::String string = asString(chunk)->value(globalObject);
+            WTF::String string { asString(chunk)->value(globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, {});
             WTF::String stripped = withoutUTF8BOM(string);
             if (stripped.impl() == string.impl())
                 return chunk;
-            RELEASE_AND_RETURN(scope, jsString(vm, stripped));
+            RELEASE_AND_RETURN(scope, jsString(vm, stripped.impl()));
         }
         std::span<const uint8_t> span;
         if (binaryChunkSpan(chunk, span)) {
@@ -596,7 +597,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
             }
-            RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(text)));
+            RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(text).releaseImpl()));
         }
     }
 
@@ -608,7 +609,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
     WTF::CheckedUint32 codeUnits = 0;
     for (unsigned i = 0; i < length; i++) {
         JSValue chunk = chunks->getIndex(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (values.overflowCheckNotNeeded(), JSValue()));
         values.append(chunk);
         if (!chunk.isString())
             allStrings = false;
@@ -633,7 +634,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
-        RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(joined)));
+        RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(joined).releaseImpl()));
     }
 
     // Mixed string/binary chunks: drive the shared accumulator so adjacent-string rope
@@ -652,7 +653,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
     }
     WTF::String text = finishTextAccumulator(vm, globalObject, sink, sink->m_accumulator);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(text)));
+    RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(text).releaseImpl()));
 }
 
 static JSObject* createLockedError(JSGlobalObject* globalObject)
@@ -684,7 +685,7 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (chunk.isString()) {
-        WTF::String string = asString(chunk)->value(globalObject);
+        WTF::String string { asString(chunk)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, {});
         unsigned length = string.length();
         if (length && !accumulator.tryAppendString(string)) [[unlikely]] {
@@ -712,7 +713,7 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
             }
-            flushedRope = jsString(vm, WTF::move(rope));
+            flushedRope = jsString(vm, rope.releaseImpl());
             RETURN_IF_EXCEPTION(scope, {});
         }
         bool appended;
@@ -1038,7 +1039,7 @@ static JSObject* createOneShotBoundMethod(JSC::VM& vm, JSGlobalObject* globalObj
     if (ignoresArguments)
         boundArguments.append(jsUndefined());
     SourceCode source = makeSource(WTF::String(name), SourceOrigin(), SourceTaintedOrigin::Untainted);
-    JSString* boundName = jsString(vm, WTF::String(name));
+    JSString* boundName = jsString(vm, WTF::String(name).releaseImpl());
     RELEASE_AND_RETURN(scope, JSBoundFunction::create(vm, globalObject, target, jsUndefined(), ArgList(boundArguments), length, boundName, source));
 }
 
@@ -1565,7 +1566,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToFormDataFulfilled
     JSValue blob = callFrame->argument(0);
     JSValue contentType = callFrame->argument(1);
     JSValue constructor = Bun::Bindgen::Generated::JSFormData::getConstructor(vm, globalObject);
-    JSValue fromFunction = constructor.get(globalObject, vm.propertyNames->from);
+    JSValue fromFunction = constructor.get(globalObject, JSC::Identifiers::fromAtom());
     RETURN_IF_EXCEPTION(scope, {});
     auto callData = JSC::getCallData(fromFunction);
     if (callData.type == CallData::Type::None) [[unlikely]] {

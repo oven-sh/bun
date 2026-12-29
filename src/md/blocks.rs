@@ -687,7 +687,12 @@ impl Parser<'_> {
             if self.flags.tasklists
                 && n_brothers + n_children > 0
                 && self.n_containers > 0
-                && is_list_item_mark(self.containers[(self.n_containers - 1) as usize].ch)
+                // The containers of the item before a sibling are still open here.
+                && is_list_item_mark(if n_children > 0 {
+                    self.containers[(self.n_containers - 1) as usize].ch
+                } else {
+                    container.ch
+                })
             {
                 let mut tmp = off;
                 while tmp < self.size && tmp < off + 3 && helpers::is_blank(self.text[tmp as usize])

@@ -865,7 +865,7 @@ impl PackageManagerCommand {
 
 fn print_node_modules_folder_structure(
     directory: &NodeModulesFolder,
-    directory_package_id: Option<PackageID>,
+    directory_package: Option<(&[u8], PackageID)>,
     depth: usize,
     directories: &mut Vec<NodeModulesFolder>,
     lockfile: &Lockfile,
@@ -888,24 +888,11 @@ fn print_node_modules_folder_structure(
         }
     }
 
-    if let Some(id) = directory_package_id {
-        let mut path: &[u8] = &directory.relative_path;
-
-        if depth != 0 {
-            bun_core::pretty!(" ");
-            for _ in 0..depth {
-                if let Some(j) = strings::index_of(path, b"node_modules") {
-                    path = &path[j + b"node_modules".len() + 1..];
-                }
-            }
-        }
+    if let Some((name, id)) = directory_package {
         let directory_version =
             bun_fmt::for_terminal(resolutions[id].fmt(string_bytes, PathSep::Auto));
-        if let Some(j) = strings::index_of(path, b"node_modules") {
-            path = &path[0..j - 1];
-        }
-        let path = bun_fmt::escape_control_chars(path);
-        bun_core::prettyln!("{}<d>@{}<r>", path, directory_version);
+        let name = bun_fmt::escape_control_chars(name);
+        bun_core::prettyln!(" {}<d>@{}<r>", name, directory_version);
     } else {
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
         let path = cwd_or_exit(&mut cwd_buf);
@@ -944,19 +931,11 @@ fn print_node_modules_folder_structure(
                 found_node_modules = true;
                 let next = directories.remove(dir_index);
 
-                let mut new_depth: usize = 0;
-                let mut temp_path: &[u8] = &possible_path;
-                while let Some(j) =
-                    strings::index_of(&temp_path[b"node_modules".len()..], b"node_modules")
-                {
-                    new_depth += 1;
-                    temp_path = &temp_path[j + b"node_modules".len()..];
-                }
-
+                let new_depth = depth + 1;
                 more_packages[new_depth] = true;
                 print_node_modules_folder_structure(
                     &next,
-                    Some(package_id),
+                    Some((package_name, package_id)),
                     new_depth,
                     directories,
                     lockfile,

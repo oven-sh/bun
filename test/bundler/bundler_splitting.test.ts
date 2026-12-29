@@ -764,6 +764,23 @@ describe("bundler", () => {
     ],
   });
 
+  itBundled("splitting/CrossChunkNameIsNotThen", {
+    files: {
+      "/entry.js": `import('./page.js').then(() => more()).then(() => console.log('done'))`,
+      "/page.js": /* js */ `
+        import { andThen } from './util.js'
+        andThen(Promise.resolve('page'), console.log)
+        globalThis.more = () => import('./inner.js')
+      `,
+      "/inner.js": `import { andThen } from './util.js'; andThen(Promise.resolve('inner'), console.log)`,
+      "/util.js": `function then(p, f) { return p.then(f) }; export { then as andThen }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "page\ninner\ndone" },
+  });
+
   // Direct eval keeps every name in its scope chain as written — including a
   // CommonJS-wrapped file's top level — so the bundle-wide namer must route
   // around those names, and the shared bindings such a file declares fall
@@ -1799,6 +1816,24 @@ describe("bundler", () => {
     outdir: "/out",
     format: "esm",
     run: { file: "/out/entry.js", stdout: "2 22\n22" },
+  });
+
+  itBundled("splitting/EntryChunksWithoutPartsGetTheirOwnHash", {
+    files: {
+      "/entry.js": /* js */ `
+        import './p1.js'; import './p2.js'; import './p3.js'
+        export const reload = () => [import('./p1.js'), import('./p2.js'), import('./p3.js')]
+        Promise.all(reload()).then(all => console.log(all.length))
+      `,
+      "/p1.js": `console.log('p1'); export {}`,
+      "/p2.js": `console.log('p2'); export {}`,
+      "/p3.js": `console.log('p3'); export {}`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    chunkNaming: "chunk-[hash].[ext]",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "p1\np2\np3\n3" },
   });
 
   // Ported from Rolldown's tree_shaking/unused_dynamic_imported_chunk.

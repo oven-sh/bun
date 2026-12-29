@@ -2609,3 +2609,15 @@ test.concurrent("a stack taken while a CommonJS module loads names the frame of 
   });
   expect(exitCode).toBe(0);
 });
+
+test("a call site has a CallSite constructor that cannot be called", () => {
+  Error.prepareStackTrace = (_, sites) => sites;
+  const [site] = new Error().stack;
+  Error.prepareStackTrace = origPrepareStackTrace;
+
+  const CallSite = site.constructor;
+  expect({ name: CallSite.name, length: CallSite.length }).toEqual({ name: "CallSite", length: 0 });
+  expect(CallSite.prototype).toBe(Object.getPrototypeOf(site));
+  expect(() => CallSite()).toThrow(new Error("Not supported"));
+  expect(() => new CallSite()).toThrow(new Error("Not supported"));
+});

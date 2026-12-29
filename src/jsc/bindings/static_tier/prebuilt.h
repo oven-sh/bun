@@ -871,7 +871,7 @@ static void write_stretch(const void* from, u64 size) {
 // The allocator reserves much more than it uses, at addresses that look like two small numbers. So does the sanitizer.
 static B is_foreign_pointer(u64 word) {
   u8 page = 0;
-  return word >> (ASAN_ENABLED ? 46 : 40) && !(word >> 48) && !mincore((P)(word & -getpagesize()), 1, &page) && (word >> 44 || (page & 1 && !(word & 7)));
+  return word >> (ASAN_ENABLED ? 46 : 40) && !(word >> 48) && !mincore((P)(word & -getpagesize()), 1, &page) && (ASAN_ENABLED ? page & 1 : word >> 44 || (page & 1 && !(word & 7)));
 }
 // A word that has not changed may belong to this process, unless it is 0.
 static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {

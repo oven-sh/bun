@@ -918,6 +918,16 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
   });
 });
 
+// The length of the subject is the upper half of an address that the sanitizer reserves.
+test.concurrent.skipIf(!hasTier)("a number in a variable of the runtime is not taken for a pointer", async () => {
+  using directory = tempDir("bun-static-prebuilt", {
+    "main.js": `import("./match.js").then(match => console.log(match.lengths.join(), RegExp.lastParen));`,
+    "match.js": `export const lengths = /(a+)(b)/.exec("b".padStart(0x7d00, "a")).map(text => text.length);`,
+  });
+  await build(directory, "--sealed", "--without", "inference,linker");
+  await agrees(directory);
+});
+
 test.concurrent.skipIf(!hasTier)("patterns that the profile has seen being made", async () => {
   using directory = tempDir("bun-static-prebuilt", {
     "main.js": String.raw`

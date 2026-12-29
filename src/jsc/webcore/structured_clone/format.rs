@@ -623,6 +623,17 @@ impl Writer {
         }
     }
 
+    /// The first `N` bytes of `header`, and the low byte of each of `units`.
+    #[inline]
+    pub(super) fn narrowed_with_header<const N: usize>(&mut self, header: u64, units: &[u16]) {
+        self.number(header, N);
+        let mut bytes = [0; 256];
+        for chunk in units.chunks(bytes.len()) {
+            bun_core::strings::copy_u16_into_u8(&mut bytes, chunk);
+            self.slice(&bytes[..chunk.len()]);
+        }
+    }
+
     #[inline]
     pub(super) fn slice(&mut self, bytes: &[u8]) {
         let start = self.len();

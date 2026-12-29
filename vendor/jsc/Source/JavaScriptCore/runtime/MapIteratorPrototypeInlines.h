@@ -42,11 +42,11 @@ ALWAYS_INLINE bool mapIteratorProtocolIsFastAndNonObservable(VM& vm, JSMapIterat
         return false;
 
     if (mapIterator->hasCustomProperties()) {
-        if (mapIterator->getDirectOffset(vm, vm.propertyNames->next) != invalidOffset)
+        if (mapIterator->getDirectOffset(vm, Identifiers::nextAtom()) != invalidOffset)
             return false;
-        if (mapIterator->getDirectOffset(vm, vm.propertyNames->returnKeyword) != invalidOffset)
+        if (mapIterator->getDirectOffset(vm, Identifiers::returnAtom()) != invalidOffset)
             return false;
-        if (mapIterator->getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+        if (mapIterator->getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
             return false;
     }
 

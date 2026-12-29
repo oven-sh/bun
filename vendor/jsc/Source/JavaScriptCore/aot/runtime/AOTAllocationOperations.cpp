@@ -317,6 +317,8 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewTemplateObject, JSCell*, (Instance* inst
         rawStrings.append(strings.constant(vm, part.raw));
     }
     if (cookedStrings.hasOverflowed() || rawStrings.hasOverflowed()) [[unlikely]] {
+        // The test above does not ask rawStrings when cookedStrings has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+        rawStrings.overflowCheckNotNeeded();
         throwOutOfMemoryError(globalObject, scope);
         OPERATION_RETURN(scope, nullptr);
     }
@@ -326,7 +328,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewTemplateObject, JSCell*, (Instance* inst
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     objectConstructorFreeze(globalObject, raw);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    cooked->putDirect(vm, vm.propertyNames->raw, raw, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    cooked->putDirect(vm, Identifiers::rawAtom(), raw, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
     objectConstructorFreeze(globalObject, cooked);
     RELEASE_ASSERT(cooked->getDirect(firstOutOfLineOffset) == raw);
     instance->state->modules->didMakeTemplateObject(ModuleID(module), offsetOfCell);

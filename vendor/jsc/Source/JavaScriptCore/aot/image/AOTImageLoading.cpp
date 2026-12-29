@@ -750,8 +750,6 @@ Wire::ImageVerdict useImage(std::span<const uint8_t> bytes, std::optional<ImageF
     if (header.sections[static_cast<size_t>(ImageSection::FaultSites)].size && !tryReserveLowPages())
         return ImageVerdict::LowPagesAccessible;
 
-    if (!relocateLoadedImage(bytes.first(header.size)))
-        return ImageVerdict::CannotMapCode;
     if (!removeWriteAccessFromLoadedSection(bytes.first(header.size)))
         return ImageVerdict::CannotMapCode;
     std::optional<Image::PositionInFile> positionInFile;

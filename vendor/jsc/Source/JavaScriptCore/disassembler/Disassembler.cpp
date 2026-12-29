@@ -45,14 +45,10 @@ namespace Disassembler {
 Lock labelMapLock;
 
 using LabelMap = HashMap<void*, Variant<ASCIICString, const char*>>;
-LazyNeverDestroyed<LabelMap> labelMap;
 
 static LabelMap& ensureLabelMap() WTF_REQUIRES_LOCK(labelMapLock)
 {
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        labelMap.construct();
-    });
+    static NeverDestroyed<LabelMap> labelMap;
     return labelMap.get();
 }
 

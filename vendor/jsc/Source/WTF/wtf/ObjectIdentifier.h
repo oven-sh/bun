@@ -61,9 +61,9 @@ public:
 
     uint64_t toUInt64() const { return m_identifier; }
 
-    String loggingString() const
+    RefPtr<StringImpl> loggingString() const
     {
-        return String::number(m_identifier);
+        return String::number(m_identifier).releaseImpl();
     }
 
     static constexpr bool isValidIdentifier(uint64_t identifier) { return identifier && identifier != hashTableDeletedValue(); }
@@ -103,6 +103,9 @@ public:
     {
         RELEASE_ASSERT(ObjectIdentifierGenericBase::isValidIdentifier(identifier));
     }
+
+    // Declared here, not inherited: Swift does not import this member of ObjectIdentifierGenericBase.
+    uint64_t toUInt64() const { return ObjectIdentifierGenericBase::toUInt64(); }
 
     bool isHashTableEmptyValue() const { return !ObjectIdentifierGenericBase::toUInt64(); }
 

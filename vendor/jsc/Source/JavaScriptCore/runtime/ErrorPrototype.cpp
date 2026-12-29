@@ -54,8 +54,8 @@ void ErrorPrototypeBase::finishCreation(VM& vm, const String& name)
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    putDirectWithoutTransition(vm, vm.propertyNames->name, jsString(vm, name), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->message, jsEmptyString(vm), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::nameAtom(), jsString(vm, name.impl()), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::messageAtom(), jsEmptyString(vm), static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 ErrorPrototype::ErrorPrototype(VM& vm, Structure* structure)
@@ -81,7 +81,7 @@ JSC_DEFINE_HOST_FUNCTION(errorProtoFuncToString, (JSGlobalObject* globalObject, 
     Integrity::auditStructureID(thisObj->structureID());
 
     // 3. Let name be the result of calling the [[Get]] internal method of O with argument "name".
-    JSValue name = thisObj->get(globalObject, vm.propertyNames->name);
+    JSValue name = thisObj->get(globalObject, Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     // 4. If name is undefined, then let name be "Error"; else let name be ToString(name).
@@ -94,7 +94,7 @@ JSC_DEFINE_HOST_FUNCTION(errorProtoFuncToString, (JSGlobalObject* globalObject, 
     }
 
     // 5. Let msg be the result of calling the [[Get]] internal method of O with argument "message".
-    JSValue message = thisObj->get(globalObject, vm.propertyNames->message);
+    JSValue message = thisObj->get(globalObject, Identifiers::messageAtom());
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     // (sic)
@@ -110,11 +110,11 @@ JSC_DEFINE_HOST_FUNCTION(errorProtoFuncToString, (JSGlobalObject* globalObject, 
 
     // 8. If name is the empty String, return msg.
     if (!nameString.length())
-        return JSValue::encode(message.isString() ? message : jsString(vm, WTF::move(messageString)));
+        return JSValue::encode(message.isString() ? message : jsString(vm, messageString.releaseImpl()));
 
     // 9. If msg is the empty String, return name.
     if (!messageString.length())
-        return JSValue::encode(name.isString() ? name : jsString(vm, WTF::move(nameString)));
+        return JSValue::encode(name.isString() ? name : jsString(vm, nameString.releaseImpl()));
 
     // 10. Return the result of concatenating name, ":", a single space character, and msg.
     RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, nameString, ": "_s, messageString)));

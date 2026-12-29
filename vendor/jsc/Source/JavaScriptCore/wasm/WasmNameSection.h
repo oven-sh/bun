@@ -26,15 +26,12 @@
 #pragma once
 
 #include "Options.h"
-#include "WasmName.h"
-#include <wtf/Compiler.h>
+#include <utility>
 #include <wtf/Noncopyable.h>
-#include <wtf/text/CString.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/Vector.h>
-#include <utility>
-
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+#include <wtf/text/CString.h>
+#include <wtf/text/WTFString.h>
 
 namespace JSC::Wasm {
 
@@ -54,26 +51,16 @@ public:
 
     void setHash(const std::optional<ASCIICString>& hash)
     {
-        moduleHash = Name(hash ? hash->length() : 3);
-        if (hash) {
-            for (size_t i = 0; i < hash->length(); ++i)
-                moduleHash[i] = static_cast<uint8_t>(*(hash->data() + i));
-        } else {
-            moduleHash[0] = '<';
-            moduleHash[1] = '?';
-            moduleHash[2] = '>';
-        }
+        moduleHash = hash ? String::fromLatin1(hash->span()) : "<?>"_s;
     }
 
-    std::pair<const Name*, RefPtr<NameSection>> get(size_t functionIndexSpace)
+    std::pair<const String*, RefPtr<NameSection>> get(size_t functionIndexSpace)
     {
         return std::make_pair(functionIndexSpace < functionNames.size() ? &functionNames[functionIndexSpace] : nullptr, RefPtr { this });
     }
-    Name moduleName;
-    Name moduleHash;
-    Vector<Name> functionNames;
+    String moduleName;
+    String moduleHash;
+    Vector<String> functionNames;
 };
 
 } // namespace JSC::Wasm
-
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

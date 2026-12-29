@@ -377,8 +377,9 @@ inline match_constness_t<Source, Target>* downcast(const RefPtr<Source, PtrTrait
 }
 
 template<typename Target, typename Source, typename PtrTraits, typename RefDerefTraits>
-inline RefPtr<match_constness_t<Source, Target>> downcast(RefPtr<Source, PtrTraits, RefDerefTraits>&& source)
+inline RefPtr<match_constness_t<Source, Target>> downcast(RefPtr<Source, PtrTraits, RefDerefTraits>&& sourceMoveIn)
 {
+    RefPtr source = WTF::move(sourceMoveIn);
     static_assert(!std::same_as<Source, Target>, "Unnecessary cast to same type");
     static_assert(std::derived_from<Target, Source>, "Should be a downcast");
     RELEASE_ASSERT(!source || is<Target>(*source));
@@ -414,6 +415,24 @@ NODELETE SUPPRESS_NODELETE ALWAYS_INLINE void lazyInitialize(const RefPtr<T>& pt
     RELEASE_ASSERT(!ptr);
     const_cast<RefPtr<T>&>(ptr) = WTF::move(obj);
 }
+
+namespace Detail {
+
+// For wrappers of a RefPtr to a string class (NeverDestroyed, ValueOrReference) that convert directly to the raw
+// pointer, since converting through const RefPtr& would take two user-defined conversions.
+template<typename> struct RefPtrRawPointer {
+    struct NotARefPtr;
+    using Type = NotARefPtr*;
+    static constexpr bool isRefPtr = false;
+};
+
+template<typename T, typename PtrTraits, typename RefDerefTraits> requires StringImplClass<T>
+struct RefPtrRawPointer<RefPtr<T, PtrTraits, RefDerefTraits>> {
+    using Type = T*;
+    static constexpr bool isRefPtr = true;
+};
+
+} // namespace Detail
 
 } // namespace WTF
 

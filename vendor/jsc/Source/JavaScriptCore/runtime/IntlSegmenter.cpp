@@ -75,7 +75,7 @@ void IntlSegmenter::initializeSegmenter(JSGlobalObject* globalObject, JSValue lo
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
     auto localeData = [](const String&, RelevantExtensionKey) -> Vector<String> {
@@ -91,7 +91,7 @@ void IntlSegmenter::initializeSegmenter(JSGlobalObject* globalObject, JSValue lo
         return;
     }
 
-    m_granularity = intlOption<Granularity>(globalObject, options, vm.propertyNames->granularity, { { "grapheme"_s, Granularity::Grapheme }, { "word"_s, Granularity::Word }, { "sentence"_s, Granularity::Sentence } }, "granularity must be either \"grapheme\", \"word\", or \"sentence\""_s, Granularity::Grapheme);
+    m_granularity = intlOption<Granularity>(globalObject, options, Identifiers::granularityAtom(), { { "grapheme"_s, Granularity::Grapheme }, { "word"_s, Granularity::Word }, { "sentence"_s, Granularity::Sentence } }, "granularity must be either \"grapheme\", \"word\", or \"sentence\""_s, Granularity::Grapheme);
     RETURN_IF_EXCEPTION(scope, void());
 
     UBreakIteratorType type = UBRK_CHARACTER;
@@ -108,7 +108,7 @@ void IntlSegmenter::initializeSegmenter(JSGlobalObject* globalObject, JSValue lo
     }
 
     UErrorCode status = U_ZERO_ERROR;
-    m_segmenter = std::unique_ptr<UBreakIterator, UBreakIteratorDeleter>(ubrk_open(type, makeLossyASCIICString(m_locale).data(), nullptr, 0, &status));
+    m_segmenter = std::unique_ptr<UBreakIterator, UBreakIteratorDeleter>(ubrk_open(type, makeASCIICString(m_locale).data(), nullptr, 0, &status));
     if (U_FAILURE(status)) {
         throwTypeError(globalObject, scope, "failed to initialize Segmenter"_s);
         return;
@@ -125,7 +125,7 @@ JSValue IntlSegmenter::segment(JSGlobalObject* globalObject, JSValue stringValue
     RETURN_IF_EXCEPTION(scope, { });
     auto string = jsString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    auto expectedCharacters = string->charactersWithoutNullTermination();
+    auto expectedCharacters = charactersWithoutNullTermination(string);
     if (!expectedCharacters) {
         throwOutOfMemoryError(globalObject, scope);
         return { };
@@ -153,8 +153,8 @@ JSObject* IntlSegmenter::resolvedOptions(JSGlobalObject* globalObject) const
 {
     VM& vm = globalObject->vm();
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsString(vm, m_locale));
-    options->putDirect(vm, vm.propertyNames->granularity, jsNontrivialString(vm, granularityString(m_granularity)));
+    options->putDirect(vm, Identifiers::localeAtom(), jsString(vm, m_locale.impl()));
+    options->putDirect(vm, Identifiers::granularityAtom(), jsNontrivialString(vm, granularityString(m_granularity)));
     return options;
 }
 

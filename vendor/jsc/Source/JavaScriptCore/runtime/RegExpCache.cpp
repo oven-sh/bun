@@ -52,27 +52,46 @@ RegExp* RegExpCache::lookup(VM&, StringImpl* patternString, OptionSet<Yarr::Flag
     return m_weakCache.get(key);
 }
 
-#if ENABLE(AOT)
-namespace {
-
-struct PatternOfRegExp {
+template<typename CharacterType>
+struct RegExpPatternCharacters {
+    std::span<const CharacterType> characters;
     OptionSet<Yarr::Flags> flags;
-    StringView pattern;
-    unsigned hash { 0 };
+    unsigned hash;
 };
 
-struct PatternOfRegExpTranslator {
-    static unsigned hash(const PatternOfRegExp& key) { return key.hash; }
-    static bool equal(const RegExpKey& key, const PatternOfRegExp& wanted) { return key.flagsValue == wanted.flags && key.pattern && StringView { *key.pattern } == wanted.pattern; }
+struct RegExpPatternCharactersTranslator {
+    template<typename CharacterType>
+    static unsigned hash(const RegExpPatternCharacters<CharacterType>& key) { return key.hash; }
+
+    template<typename CharacterType>
+    static bool equal(const RegExpKey& key, const RegExpPatternCharacters<CharacterType>& characters)
+    {
+        return key.flagsValue == characters.flags && key.pattern && WTF::equal(key.pattern.get(), characters.characters);
+    }
 };
 
-} // anonymous namespace
+template<typename CharacterType>
+RegExp* RegExpCache::lookupCharacters(std::span<const CharacterType> pattern, OptionSet<Yarr::Flags> flags)
+{
+    RegExpPatternCharacters<CharacterType> key { pattern, flags, StringHasher::computeHashAndMaskTop8Bits(pattern) };
+    Locker locker { m_lock };
+    return m_weakCache.get<RegExpPatternCharactersTranslator>(key);
+}
 
+RegExp* RegExpCache::lookup(StringView pattern, OptionSet<Yarr::Flags> flags)
+{
+    if (pattern.is8Bit())
+        return lookupCharacters(pattern.span8(), flags);
+    return lookupCharacters(pattern.span16(), flags);
+}
+
+#if ENABLE(AOT)
 RegExp* RegExpCache::lookup(StringView pattern, unsigned hashOfPattern, OptionSet<Yarr::Flags> flags)
 {
     Locker locker { m_lock };
-    auto found = m_weakCache.find<PatternOfRegExpTranslator>(PatternOfRegExp { flags, pattern, hashOfPattern });
-    return found == m_weakCache.end() ? nullptr : found->value.get();
+    if (pattern.is8Bit())
+        return m_weakCache.get<RegExpPatternCharactersTranslator>(RegExpPatternCharacters<Latin1Character> { pattern.span8(), flags, hashOfPattern });
+    return m_weakCache.get<RegExpPatternCharactersTranslator>(RegExpPatternCharacters<char16_t> { pattern.span16(), flags, hashOfPattern });
 }
 #endif
 

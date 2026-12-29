@@ -38,9 +38,9 @@ namespace JSC::Profiler {
 Ref<JSON::Value> Bytecode::toJSON(Dumper& dumper) const
 {
     auto result = JSON::Object::create();
-    result->setDouble(dumper.keys().m_bytecodeIndex, m_bytecodeIndex);
-    result->setString(dumper.keys().m_opcode, String::fromUTF8(opcodeNames[m_opcodeID]));
-    result->setString(dumper.keys().m_description, String::fromUTF8(m_description.span()));
+    result->setDouble(dumper.keys().m_bytecodeIndex.impl(), m_bytecodeIndex);
+    result->setString(dumper.keys().m_opcode.impl(), String::fromUTF8(opcodeNames[m_opcodeID]).releaseImpl());
+    result->setString(dumper.keys().m_description.impl(), String::fromUTF8(m_description.span()).releaseImpl());
     return result;
 }
 

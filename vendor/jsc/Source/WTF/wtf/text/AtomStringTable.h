@@ -22,50 +22,23 @@
 
 #pragma once
 
-#include <atomic>
-#include <wtf/CompactPtr.h>
-#include <wtf/HashSet.h>
-#include <wtf/Packed.h>
-#include <wtf/Vector.h>
-#include <wtf/text/StringHash.h>
-#include <wtf/text/StringImpl.h>
+#include <wtf/text/UniquedStringTable.h>
 
 namespace WTF {
 
-class AtomStringImpl;
-class StringImpl;
-class StringView;
-
-class AtomStringTable {
-    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(AtomStringTable);
-public:
-    // If CompactPtr is 32bit, it is more efficient than PackedPtr (6 bytes).
-    // We select underlying implementation based on CompactPtr's efficacy.
-    using StringEntry = std::conditional_t<CompactPtrTraits<StringImpl>::is32Bit, CompactPtr<StringImpl>, PackedPtr<StringImpl>>;
-    using StringTableImpl = HashSet<StringEntry>;
-
-    WTF_EXPORT_PRIVATE ~AtomStringTable();
-
-    StringTableImpl& table() LIFETIME_BOUND { return m_table; }
-    void holdAtomOfStaticString(StringImpl& atom) { m_atomsOfStaticStrings.append(atom); }
-
 #if USE(BUN_JSC_ADDITIONS)
-    // Static atoms in read-only memory are in no table, and every thread has the same ones. A table that has no atom with the characters
-    // asks this function for one before it makes its own. Null in a process without such atoms.
-    using ReadOnlyAtomLookup = AtomStringImpl* (*)(StringView, unsigned hash);
-    static ReadOnlyAtomLookup readOnlyAtomLookup() { return s_readOnlyAtomLookup.load(std::memory_order_relaxed); }
-    // What the table of the calling thread made earlier with the characters of a read-only atom stops being an atom, as it does when its table dies.
-    WTF_EXPORT_PRIVATE static void setReadOnlyAtomLookup(ReadOnlyAtomLookup);
-#endif
+// The atoms of the process are in 64 shards. Every VM adds, looks up and removes its atoms here on its own thread, and
+// with one lock around one table the threads of several VMs spend their time waiting for it. With 16 shards, eight
+// threads that add new names take about twice as long as with 64. With 256 they gain little, and a thread that is
+// alone pays for the cache lines of more tables.
+using AtomStringTable = StripedUniquedStringTable<AtomStringImpl, 6>;
 
-private:
-#if USE(BUN_JSC_ADDITIONS)
-    WTF_EXPORT_PRIVATE static std::atomic<ReadOnlyAtomLookup> s_readOnlyAtomLookup;
-#endif
+template<> AtomStringTable::StripedUniquedStringTable();
+#else
+using AtomStringTable = UniquedStringTable<AtomStringImpl>;
 
-    StringTableImpl m_table;
-    Vector<Ref<StringImpl>> m_atomsOfStaticStrings;
-};
+template<> AtomStringTable::UniquedStringTable();
+#endif
 
 }
 using WTF::AtomStringTable;

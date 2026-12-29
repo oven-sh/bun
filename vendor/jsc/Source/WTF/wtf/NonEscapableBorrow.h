@@ -45,7 +45,7 @@ namespace WTF {
 // pointer to the object the lender sets after its Borrow begins and clears before it ends. Using the
 // view, or any copy of it, after that, or on another thread, crashes.
 //
-// The view is SWIFT_NONESCAPABLE, so Swift rejects most attempts to keep it beyond the call, and the lease
+// The view is SWIFT_VIEW, so Swift rejects most attempts to keep it beyond the call, and the lease
 // catches the rest at run time. Swift treats it as safe without SWIFT_SAFE, because all it holds is a Ref.
 // It is copyable because Swift 6.3 leaves Swift functions that take a non-copyable C++ type out of the
 // generated C++ header.
@@ -65,7 +65,7 @@ namespace WTF {
 //             : NonEscapableBorrow(lease)
 //         {
 //         }
-//     } SWIFT_NONESCAPABLE;
+//     } SWIFT_VIEW;
 //
 // and lend an object to a Swift function that takes `inout CounterView`:
 //
@@ -141,7 +141,7 @@ protected:
 
 private:
     const Ref<NonEscapableBorrowLease<T>> m_lease;
-} SWIFT_NONESCAPABLE;
+} SWIFT_VIEW;
 
 } // namespace WTF
 

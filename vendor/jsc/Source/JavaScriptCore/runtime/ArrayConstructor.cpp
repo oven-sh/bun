@@ -45,6 +45,14 @@
 
 #include "VMInlines.h"
 
+namespace JSC {
+
+static JSC_DECLARE_HOST_FUNCTION(callArrayConstructor);
+static JSC_DECLARE_HOST_FUNCTION(constructWithArrayConstructor);
+static JSC_DECLARE_HOST_FUNCTION(arrayConstructorOf);
+
+} // namespace JSC
+
 #include "ArrayConstructor.lut.h"
 
 namespace JSC {
@@ -59,10 +67,6 @@ const ClassInfo ArrayConstructor::s_info = { "Function"_s, &InternalFunction::s_
 @end
 */
 
-static JSC_DECLARE_HOST_FUNCTION(callArrayConstructor);
-static JSC_DECLARE_HOST_FUNCTION(constructWithArrayConstructor);
-static JSC_DECLARE_HOST_FUNCTION(arrayConstructorOf);
-
 ArrayConstructor::ArrayConstructor(VM& vm, Structure* structure)
     : InternalFunction(vm, structure, callArrayConstructor, constructWithArrayConstructor)
 {
@@ -70,14 +74,17 @@ ArrayConstructor::ArrayConstructor(VM& vm, Structure* structure)
 
 void ArrayConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, ArrayPrototype* arrayPrototype)
 {
-    Base::finishCreation(vm, 1, vm.propertyNames->Array.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, arrayPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->speciesSymbol, globalObject->arraySpeciesGetterSetter(), PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->of, arrayConstructorOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, ArrayConstructorOfIntrinsic);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->isArray, arrayConstructorIsArray, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, ArrayIsArrayIntrinsic);
+    Base::finishCreation(vm, 1, Identifiers::ArrayAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), arrayPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::speciesSymbol(), globalObject->arraySpeciesGetterSetter(), PropertyAttribute::Accessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().fromPrivateName(), arrayConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().fromAsyncPublicName(), arrayConstructorFromAsyncCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    // Bun: the members below are made with the object and are no rows of the table above, where upstream has them since
+    // WebKit/WebKit@fe29e6680e. Why: JSTests/BUN-TEST-DIFFERENCES.md, section A17.
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::ofAtom(), arrayConstructorOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, ArrayConstructorOfIntrinsic);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::isArrayAtom(), arrayConstructorIsArray, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, ArrayIsArrayIntrinsic);
+
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::fromPrivateName(), arrayConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::fromAsyncAtom(), arrayConstructorFromAsyncCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 // ------------------------------ Functions ---------------------------
@@ -93,7 +100,7 @@ JSArray* constructArrayWithSizeQuirk(JSGlobalObject* globalObject, ArrayAllocati
     if (n != length.toNumber(globalObject)) {
         if (newTarget && newTarget != globalObject->arrayConstructor()) {
             JSObject* target = asObject(newTarget);
-            JSValue prototype = target->get(globalObject, vm.propertyNames->prototype);
+            JSValue prototype = target->get(globalObject, Identifiers::prototypeAtom());
             RETURN_IF_EXCEPTION(scope, nullptr);
             if (!prototype.isObject()) {
                 getFunctionRealm(globalObject, target);
@@ -154,7 +161,7 @@ static ALWAYS_INLINE bool isArraySlowInline(JSGlobalObject* globalObject, ProxyO
             // Object.prototype.toString of the function's own globalObject.
             if (function && function == function->realm()->objectProtoToStringFunctionConcurrently())
                 calleeName = "Object.prototype.toString"_s;
-            throwTypeError(globalObject, scope, makeString(calleeName, " cannot be called on a Proxy that has been revoked"_s));
+            throwTypeError(globalObject, scope, makeString(calleeName, " cannot be called on a Proxy that has been revoked"_s).impl());
             return false;
         }
         JSObject* argument = proxy->target();

@@ -212,9 +212,7 @@ static void marshallJSResult(CCallHelpers& jit, const RTT& signature, const Call
 
 MacroAssemblerCodeRef<JITThunkPtrTag> createJSToWasmJITShared()
 {
-    static LazyNeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<MacroAssemblerCodeRef<JITThunkPtrTag>> codeRef = [] {
         // JIT version of js_to_wasm_wrapper_entry
         // If you change this, make sure to modify InPlaceInterpreter.asm:op(js_to_wasm_wrapper_entry)
         CCallHelpers jit;
@@ -231,7 +229,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> createJSToWasmJITShared()
         jit.loadPtr(CCallHelpers::addressFor(CallFrameSlot::callee), GPRInfo::regWS0);
         jit.loadPtr(CCallHelpers::Address(GPRInfo::regWS0, WebAssemblyFunction::offsetOfTargetInstance()), GPRInfo::wasmContextInstancePointer);
 
-        // Now, the current frame is fully set up for exceptions.
+        // Callee saves are spilled, so every throw path below can restore them before it unwinds.
         // Allocate stack space
         JIT_COMMENT(jit, "stack overflow check");
         jit.load32(CCallHelpers::Address(GPRInfo::regWS0, WebAssemblyFunction::offsetOfFrameSize()), GPRInfo::regWS1);
@@ -326,7 +324,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> createJSToWasmJITShared()
 
         jit.call(GPRInfo::regWS0, WasmEntryPtrTag);
 
-        // Don't restore SP to original position — stack results are above calleeSP.
+        // Don't restore SP to original position -- stack results are above calleeSP.
         // After a tail call the callee's frame may differ, so derive from actual SP.
         // Just allocate register spill space below the callee's actual SP.
         jit.subPtr(CCallHelpers::TrustedImmPtr(JSToWasmCallee::RegisterStackSpaceAligned),
@@ -383,13 +381,11 @@ MacroAssemblerCodeRef<JITThunkPtrTag> createJSToWasmJITShared()
 
         stackOverflow.link(&jit);
         {
-            JIT_COMMENT(jit, "Re-load WebAssemblyFunction Callee");
-            jit.loadPtr(CCallHelpers::addressFor(CallFrameSlot::callee), GPRInfo::regWS1);
-
-            JIT_COMMENT(jit, "Replace the WebAssemblyFunction Callee with our JSToWasm NativeCallee");
-            jit.transferPtr(CCallHelpers::Address(GPRInfo::regWS1, WebAssemblyFunction::offsetOfBoxedJSToWasmCallee()), CCallHelpers::addressFor(CallFrameSlot::callee));
+            // Throw as if from the JS caller: restore its callee saves (wasmContextInstancePointer is one),
+            // leaving the instance in the CodeBlock slot for the thunk, which zombifies this frame.
             jit.storePtr(GPRInfo::wasmContextInstancePointer, CCallHelpers::addressFor(CallFrameSlot::codeBlock));
-            jit.jumpThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(throwStackOverflowFromWasmThunkGenerator).code()));
+            jit.emitRestoreCalleeSavesFor(calleeSaves);
+            jit.jumpThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(throwStackOverflowFromWasmPrologueThunkGenerator).code()));
         }
 
         buildEntryFrameThrew.link(&jit);
@@ -412,8 +408,8 @@ MacroAssemblerCodeRef<JITThunkPtrTag> createJSToWasmJITShared()
         jit.farJump(GPRInfo::returnValueGPR, ExceptionHandlerPtrTag);
 
         LinkBuffer patchBuffer(jit, GLOBAL_THUNK_ID, LinkBuffer::Profile::WasmThunk);
-        codeRef.construct(FINALIZE_THUNK(patchBuffer, JITThunkPtrTag, "JSToWasm"_s, "JSToWasm"));
-    });
+        return FINALIZE_THUNK(patchBuffer, JITThunkPtrTag, "JSToWasm"_s, "JSToWasm");
+    }();
     return codeRef.get();
 }
 
@@ -620,7 +616,7 @@ bool RTT::emitJSToWasmICEntrypoint(CCallHelpers& jit, const RegisterAtOffsetList
 
                 isWasmFunction.link(&jit);
                 if (Wasm::isRefWithTypeIndex(type)) {
-                    auto targetRTT = TypeInformation::getCanonicalRTT(type.index());
+                    Ref targetRTT = TypeInformation::canonicalRTT(type.index());
                     jit.loadPtr(jsParam, scratchGPR);
                     jit.loadPtr(CCallHelpers::Address(scratchGPR, WebAssemblyFunctionBase::offsetOfRTT()), scratchGPR);
                     slowPath.append(jit.branchPtr(CCallHelpers::NotEqual, scratchGPR, CCallHelpers::TrustedImmPtr(targetRTT.ptr())));

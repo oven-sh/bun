@@ -534,12 +534,12 @@ void MediaTime::dump(PrintStream& out) const
     out.print(toDouble(), "}");
 }
 
-String MediaTime::toString() const
+RefPtr<StringImpl> MediaTime::toString() const
 {
     auto invalid = isInvalid() ? ", invalid"_s : ""_s;
     if (hasDoubleValue())
-        return makeString('{', toDouble(), invalid, '}');
-    return makeString('{', m_timeValue, '/', m_timeScale, " = "_s, toDouble(), invalid, '}');
+        return makeString('{', toDouble(), invalid, '}').releaseImpl();
+    return makeString('{', m_timeValue, '/', m_timeScale, " = "_s, toDouble(), invalid, '}').releaseImpl();
 }
 
 Ref<JSON::Object> MediaTime::toJSONObject() const
@@ -569,9 +569,9 @@ Ref<JSON::Object> MediaTime::toJSONObject() const
     return object;
 }
 
-String MediaTime::toJSONString() const
+RefPtr<StringImpl> MediaTime::toJSONString() const
 {
-    return toJSONObject()->toJSONString();
+    return toJSONObject()->toJSONString().releaseImpl();
 }
 
 MediaTime abs(const MediaTime& rhs)
@@ -588,19 +588,14 @@ MediaTime abs(const MediaTime& rhs)
     return val;
 }
 
-String MediaTimeRange::toJSONString() const
+RefPtr<StringImpl> MediaTimeRange::toJSONString() const
 {
     auto object = JSON::Object::create();
 
     object->setObject("start"_s, start.toJSONObject());
     object->setObject("end"_s, end.toJSONObject());
 
-    return object->toJSONString();
-}
-
-MediaTime MediaTime::isolatedCopy() const
-{
-    return *this;
+    return object->toJSONString().releaseImpl();
 }
 
 }

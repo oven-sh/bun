@@ -165,10 +165,10 @@ bool forEachNamedVariable(std::span<const uint8_t> bytes, const auto& beginModul
 struct DataWord {
     enum class Kind : uint8_t { Immediate, StringConstant, BigIntConstant, Node };
 
-    static constexpr unsigned operandShift = 3;
+    static constexpr unsigned operandShift = 4;
     static constexpr uint64_t tagMask = (1u << operandShift) - 1;
     static constexpr uint64_t stringConstantTag = 0;
-    static constexpr uint64_t bigIntConstantTag = 1;
+    static constexpr uint64_t bigIntConstantTag = 8;
     static constexpr uint64_t nodeTag = 4;
     static constexpr uint64_t hole = 0;
 
@@ -198,7 +198,7 @@ struct DataWord {
     }
     static constexpr uint32_t operandOf(uint64_t word) { return static_cast<uint32_t>(word >> operandShift) - 1; }
 };
-static_assert(!(DataWord::encode(DataWord::nodeTag, UINT32_MAX - 1) & JSValue::NotCellMask));
+static_assert(!((DataWord::encodeStringConstant(UINT32_MAX - 1) | DataWord::encodeBigIntConstant(UINT32_MAX - 1) | DataWord::encodeNode(UINT32_MAX - 1)) & JSValue::NotCellMask));
 
 struct NarrowDataWord {
     static constexpr unsigned operandShift = 2;
@@ -578,7 +578,6 @@ static_assert(static_cast<unsigned>(ThrowKind::NullishUpdate) < 1u << 3 && numbe
     v(namedVariables, uint8_t) \
     v(identifiersByHash, uint32_t) \
     v(identifiersOfEngineSymbols, uint32_t) \
-    v(identifiersOfEngineNames, uint32_t) \
     v(keyCellIdentifiers, uint32_t) \
     v(bigIntConstants, uint32_t) \
     v(data, uint64_t) \

@@ -200,7 +200,8 @@ InByStatus InByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(cons
                 return InByStatus(TakesSlowPath);
             }
 
-            ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid());
+            bool isPrivate = propertyCache->accessType == AccessType::HasPrivateName;
+            ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid(), isPrivate);
             switch (complexGetStatus.kind()) {
             case ComplexGetStatus::ShouldSkip:
                 continue;
@@ -220,6 +221,7 @@ InByStatus InByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(cons
                 if ((access.type() == AccessCase::InMiss) == isValidOffset(complexGetStatus.offset()))
                     return InByStatus(TakesSlowPath);
 
+                ASSERT(!isPrivate || isValidOffset(complexGetStatus.offset()) == (access.type() == AccessCase::InHit));
                 InByVariant variant(
                     access.identifier(), StructureSet(structure), complexGetStatus.offset(),
                     complexGetStatus.conditionSet());

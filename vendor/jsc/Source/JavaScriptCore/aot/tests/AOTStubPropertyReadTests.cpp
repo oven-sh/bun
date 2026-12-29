@@ -14,6 +14,7 @@
 #include "AOTProgramTables.h"
 #include "AOTPropertyCachesWords.h"
 #include "AOTFieldTable.h"
+#include "AOTIdentifierTable.h"
 #include "AOTImageText.h"
 #include "AOTLayoutData.h"
 #include "AOTProgramIdentifiers.h"
@@ -29,6 +30,7 @@
 #include "JSArrayBufferView.h"
 #include "JSCInlines.h"
 #include "MarkedBlockCage.h"
+#include "PropertyTable.h"
 #include "StructureID.h"
 #include "Symbol.h"
 #include <algorithm>
@@ -95,45 +97,29 @@ public:
             instance.propertyCaches.front[static_cast<unsigned>(access)] = { m_rows.data(), m_planes[static_cast<unsigned>(access)].data() };
         instance.propertyCaches.hashedSlots = m_hashedSlots.data();
         instance.propertyCaches.hashedSlotOffsetMask = HashedSlot::offsetMaskFor(m_hashedSlots.size());
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        for (unsigned i = 1; i < numberOfNames; ++i) {
-            if (i == nameMadeAtRunTime)
+        // The hashes only have to differ from one another.
+        for (unsigned number = 1; number < numberOfNames; ++number) {
+            if (number == nameMadeAtRunTime)
                 continue;
-            m_identifiers[i].header.length = 1;
-            m_identifiers[i].number = i;
-            m_identifierOffsets[i] = i * sizeof(LazyStringHeader);
+            m_names[number] = createName(number, 0x123456 + number * 0x1111);
+            m_identifierSlots[number].store(reinterpret_cast<UniquedStringImpl*>(&m_names[number]));
         }
-        instance.image.stringRecords = m_stringRecords.data();
-        instance.image.lazyStringHeaderOffsets = m_identifierOffsets.data();
-        instance.lazyStrings.headers = reinterpret_cast<uint8_t*>(m_identifiers.data());
+        instance.image.identifierSlots = m_identifierSlots.data();
+        fileNamesByHash();
         instance.image.programSymbols = &m_symbols;
         instance.cellCageBase = memoryOfFakeObjects().cageBase();
     }
 
-    UniquedStringImpl* uid() { return reinterpret_cast<UniquedStringImpl*>(&m_identifiers[name]); }
+    UniquedStringImpl* uid(uint16_t number = name) { return m_identifierSlots[number].load(); }
+    IdentifierSlot& identifierSlot(uint16_t number) { return m_identifierSlots[number]; }
+    uint32_t hashOf(uint16_t number) const { return m_names[number].hash(); }
+    IdentifierTable namesByHash() const { return IdentifierTable(m_identifiersByHash.span()); }
 
-    void forgetHeader(uint16_t number, ImageStringRecord record, const uint8_t* text)
+    void setHashOf(uint16_t number, uint32_t hash)
     {
-        m_identifiers[number] = { };
-        m_identifierOffsets[number] = 0;
-        m_stringRecords[number] = record;
-        arena().end = number * sizeof(LazyStringHeader);
-        runner.instance().image.text = text;
+        m_names[number] = createName(number, hash);
+        fileNamesByHash();
     }
-
-    LazyStringHeaderArena& arena() { return reinterpret_cast<LazyStringHeaderArena&>(m_identifiers[0]); }
-    LazyStringHeader& header(uint16_t number) { return m_identifiers[number]; }
-    uint32_t offsetOfHeader(uint16_t number) const { return m_identifierOffsets[number]; }
-#else
-        for (unsigned i = 1; i < numberOfNames; ++i)
-            m_identifiers[i].length = i != nameMadeAtRunTime;
-        instance.image.programIdentifiers = reinterpret_cast<UniquedStringImpl*>(m_identifiers.data());
-        instance.image.programSymbols = &m_symbols;
-        instance.cellCageBase = memoryOfFakeObjects().cageBase();
-    }
-
-    UniquedStringImpl* uid() { return runner.instance().image.programIdentifiers + name; }
-#endif
 
     void setSymbols(std::initializer_list<ProgramSymbol> entries, uint16_t number = nameMadeAtRunTime)
     {
@@ -192,16 +178,39 @@ public:
     StubRunner runner;
 
 private:
+    static ImageStringHeader createName(unsigned number, uint32_t hash)
+    {
+        static constexpr std::array<uint8_t, numberOfNames> text { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+        return ImageStringHeader::create(std::bit_cast<uintptr_t>(&text[number]), 1, hash, false);
+    }
+
+    // The table of names by hash and the words that machine code probes it with, as fillImageWords() makes them of the table of an image.
+    void fileNamesByHash()
+    {
+        Vector<IdentifierTable::Key> keys;
+        for (unsigned number = 1; number < numberOfNames; ++number) {
+            if (number != nameMadeAtRunTime)
+                keys.append(IdentifierTable::Key { m_names[number].hash(), number });
+        }
+        m_identifiersByHash = IdentifierTable::create(keys.span());
+        const IdentifierTable identifiersByHash = namesByHash();
+        const IdentifierTable::Header& header = identifiersByHash.header();
+        runner.instance().image.identifierProbe = {
+            .slots = identifiersByHash.slots().data(),
+            .displacements = identifiersByHash.displacements().data(),
+            .numberOfSlots = header.numberOfSlots,
+            .bucketMask = header.numberOfBuckets - 1,
+            .numberMask = (uint64_t { 1 } << header.numberBits) - 1,
+            .entryPerHashUnit = uint64_t { 1 } << header.numberBits,
+        };
+    }
+
     std::array<uint32_t, (structureID >> StructureRowWords::granuleShift) + 1> m_rows { };
     std::array<std::array<PackedSlot, 2 * numberOfNames>, numberOfSlotAccesses> m_planes { };
     std::array<HashedSlot, 64> m_hashedSlots { };
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    std::array<LazyStringHeader, numberOfNames> m_identifiers { };
-    std::array<uint32_t, numberOfNames> m_identifierOffsets { };
-    std::array<ImageStringRecord, numberOfNames> m_stringRecords { };
-#else
-    std::array<ImageStringHeader, numberOfNames> m_identifiers { };
-#endif
+    std::array<ImageStringHeader, numberOfNames> m_names { };
+    std::array<IdentifierSlot, numberOfNames> m_identifierSlots { };
+    Vector<uint32_t> m_identifiersByHash;
     std::array<ProgramSymbol, ProgramSymbols::numberOfEntriesFor(symbolMask + 1)> m_symbolEntries { };
     ProgramSymbols m_symbols { m_symbolEntries.data(), symbolMask, 0 };
 };
@@ -789,34 +798,36 @@ static void testNamesMadeAtRunTime()
     AOT_TEST_CHECK(isRead());
 }
 
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-static void testNamesFirstUsedByStub()
+static void testNameWithEmptySlotIsLeftToOperation()
 {
     constexpr uint16_t name = 5;
-    constexpr uint32_t offsetInText = 2;
-    constexpr uint32_t length = 4;
-    constexpr uint32_t hash = 0x123456;
-    static constexpr std::array<uint8_t, 8> text { '.', '.', 'l', 'a', 't', 'e', '.', '.' };
-    const ImageStringRecord record = ImageStringRecord::create(offsetInText << ImageString::lengthBits | length, hash, false, true);
+    static_assert(name != PropertyReads::nameMadeAtRunTime && name < PropertyReads::numberOfNames);
     PropertyReads reads;
+    StubRunner& runner = reads.runner;
+    UniquedStringImpl* const uid = reads.uid(name);
     FakeTypedObject object;
     object.field() = bitsOf(jsNumber(7));
-    reads.file(createFieldSlot(SlotRepresentation::JSValue), reinterpret_cast<UniquedStringImpl*>(&reads.header(name)));
+    reads.file(createFieldSlot(SlotRepresentation::JSValue), uid);
+    auto uidsInSlots = [&] {
+        std::array<UniquedStringImpl*, PropertyReads::numberOfNames> uids { };
+        for (uint16_t number = 0; number < PropertyReads::numberOfNames; ++number)
+            uids[number] = reads.uid(number);
+        return uids;
+    };
 
-    reads.forgetHeader(name, record, text.data());
+    reads.identifierSlot(name).store(nullptr);
+    const auto uidsBefore = uidsInSlots();
+    runner.recordCallsOf(Entry::operationAOTGetByIdAndCache);
+    runner.setResultOfRecordedOperation(bitsOf(jsNumber(5)));
     StubRun run = reads.read(object.address(), name);
-    AOT_TEST_CHECK(!run.calledOperation && run.result == bitsOf(jsNumber(7)));
-    ImageStringHeader expected = ImageStringHeader::create(std::bit_cast<uint64_t>(text.data() + offsetInText), length, hash, false, StringImpl::StringAtom);
-    AOT_TEST_CHECK(!memcmp(&reads.header(name).header, &expected, sizeof(expected)) && reads.header(name).number == name);
-    AOT_TEST_CHECK(reads.offsetOfHeader(name) == name * sizeof(LazyStringHeader));
-    AOT_TEST_CHECK(reads.arena().end == (name + 1) * sizeof(LazyStringHeader) && !reads.arena().isLocked.load());
+    runner.countCallsOf(Entry::operationAOTGetByIdAndCache);
+    AOT_TEST_CHECK(run.numberOfRecordedCalls == 1 && run.recordedArguments[0] == object.address() && static_cast<uint32_t>(run.recordedArguments[1]) == name && run.result == bitsOf(jsNumber(5)));
+    AOT_TEST_CHECK(uidsInSlots() == uidsBefore);
 
-    reads.forgetHeader(name, record, text.data());
-    reads.arena().isLocked.store(1);
-    AOT_TEST_CHECK(reads.read(object.address(), name).calledOperation);
-    AOT_TEST_CHECK(!reads.offsetOfHeader(name) && reads.arena().end == name * sizeof(LazyStringHeader) && reads.arena().isLocked.load() == 1);
+    reads.identifierSlot(name).store(uid);
+    run = reads.read(object.address(), name);
+    AOT_TEST_CHECK(!run.calledOperation && run.result == bitsOf(jsNumber(7)));
 }
-#endif
 
 static void testDeferredClosures()
 {
@@ -1059,7 +1070,15 @@ public:
     void setFlagsOfStructure(OptionSet<CompiledStructure::Flag> flags) { inStructure<uint8_t>(CompiledStructure::offsetOfFlags()) = flags.toRaw(); }
     void setRealmOfStructure(uint64_t realm) { inStructure<uint64_t>(Structure::realmOffset()) = realm; }
     void setBitFieldOfStructure(uint32_t bits) { inStructure<uint32_t>(Structure::bitFieldOffset()) = bits; }
+    void setPrototypeOfStructure(JSValue prototype) { inStructure<uint64_t>(Structure::prototypeOffset()) = bitsOf(prototype); }
+    void setExtraPropertiesSlotOfStructure(uint32_t offsetOfHiddenWord) { inStructure<uint32_t>(CompiledStructure::offsetOfExtraPropertiesSlot()) = SlotData::create(offsetOfHiddenWord, SlotRepresentation::Cell32).encoded(); }
     void setBitFieldOfStructureOfHolders(uint32_t bits) { m_structures.at<uint32_t>(Structure::bitFieldOffset()) = bits; }
+    void setPropertyTableOfStructureOfHolders(uint64_t table)
+    {
+        m_structures.at<uint64_t>(Structure::propertyTableUnsafeOffset()) = table;
+        // The filter in front of the table lets every name through.
+        m_structures.at<uint64_t>(Structure::seenPropertiesOffset()) = UINT64_MAX;
+    }
     void setNamesOfObjectPrototypes(uint64_t bits) { m_namesOfObjectPrototypes = bits; }
     FieldData& field() { return *std::bit_cast<FieldData*>(m_layout.data() + sizeof(LayoutData)); }
 
@@ -1361,17 +1380,17 @@ static void testInstructionsOfReadsOfFiledFields()
         uint32_t budget;
     };
     const Read readsByRepresentation[] = {
-        { SlotRepresentation::JSValue, jsNumber(7), 62 },
-        { SlotRepresentation::Cell, cellValue, 62 },
-        { SlotRepresentation::Cell32, cellValue, 64 },
-        { SlotRepresentation::OptionalCell32, cellValue, 64 },
-        { SlotRepresentation::OptionalInt32, jsNumber(7), 67 },
-        { SlotRepresentation::Int32, jsNumber(7), 67 },
-        { SlotRepresentation::Double, jsDoubleNumber(0.5), 80 },
-        { SlotRepresentation::OptionalDouble, jsDoubleNumber(0.5), 77 },
-        { SlotRepresentation::OptionalDouble, jsNumber(7), 77 },
-        { SlotRepresentation::Boolean, jsBoolean(true), 72 },
-        { SlotRepresentation::OptionalBoolean, jsBoolean(true), 72 },
+        { SlotRepresentation::JSValue, jsNumber(7), 61 },
+        { SlotRepresentation::Cell, cellValue, 61 },
+        { SlotRepresentation::Cell32, cellValue, 63 },
+        { SlotRepresentation::OptionalCell32, cellValue, 63 },
+        { SlotRepresentation::OptionalInt32, jsNumber(7), 66 },
+        { SlotRepresentation::Int32, jsNumber(7), 66 },
+        { SlotRepresentation::Double, jsDoubleNumber(0.5), 79 },
+        { SlotRepresentation::OptionalDouble, jsDoubleNumber(0.5), 76 },
+        { SlotRepresentation::OptionalDouble, jsNumber(7), 76 },
+        { SlotRepresentation::Boolean, jsBoolean(true), 71 },
+        { SlotRepresentation::OptionalBoolean, jsBoolean(true), 71 },
     };
     bool isWithinBudget = true;
     for (const Read& read : readsByRepresentation) {
@@ -1868,6 +1887,179 @@ static void testReadsAnsweredByAccessTable()
         words.forgetEverything();
         AOT_TEST_CHECK(!placeOf(nameOutsideLayouts).keyOfOwnValue);
     }
+}
+
+namespace {
+
+// A string whose cell says that its value is the atom of its text: the stub takes the value for the uid of the key.
+struct FakeKeyCell : FakeObject<sizeof(JSString)> {
+    explicit FakeKeyCell(const void* uid)
+    {
+        setHeader(0, StringType);
+        at<uint8_t>(JSCell::typeInfoFlagsOffset()) = TypeInfoPerCellBit;
+        at<uint64_t>(JSString::offsetOfValue()) = std::bit_cast<uintptr_t>(uid);
+    }
+};
+
+// A read by key that no table answers asks the object itself, which has its fields by number: the stub looks for the number of the key's uid.
+// The object has the field `name` in its record, and nothing stands above it.
+struct ReadsByKeyBehindTables : PropertyReads {
+    ReadsByKeyBehindTables()
+    {
+        table.field().name = name;
+        table.field().slot = SlotData::create(FakeTypedObject::offsetOfField, SlotRepresentation::JSValue);
+        table.setPrototypeOfStructure(jsNull());
+        // Every compiled object has this flag, and only with it does a lookup behind the tables ask the field record.
+        object.at<uint8_t>(JSCell::typeInfoFlagsOffset()) = OverridesGetOwnPropertySlot;
+        object.field() = bitsOf(jsNumber(7));
+    }
+
+    StubRun readByKey(const FakeKeyCell& key) { return runner.run(getByValCached(), { object.address(), key.address() }); }
+
+    bool readsField(const FakeKeyCell& key)
+    {
+        StubRun run = readByKey(key);
+        return !run.calledOperation && run.result == bitsOf(jsNumber(7));
+    }
+
+    bool findsNoProperty(const FakeKeyCell& key)
+    {
+        StubRun run = readByKey(key);
+        return !run.calledOperation && run.result == bitsOf(jsUndefined());
+    }
+
+    bool isLeftToOperation(const FakeKeyCell& key)
+    {
+        runner.recordCallsOf(Entry::operationAOTGetByValAndCache);
+        runner.setResultOfRecordedOperation(bitsOf(jsNumber(5)));
+        StubRun run = readByKey(key);
+        runner.countCallsOf(Entry::operationAOTGetByValAndCache);
+        return run.numberOfRecordedCalls == 1 && run.recordedArguments[0] == object.address() && run.recordedArguments[1] == key.address() && run.result == bitsOf(jsNumber(5));
+    }
+
+    FieldTable table { *this };
+    FakeObjectWithShape object { FieldTable::shapeWithValue };
+};
+
+enum class EntryOfHash : bool { IsEmpty, IsOfAnotherHash };
+
+} // anonymous namespace
+
+static void testKeyWhoseUIDIsInSlotOfItsNameReadsField()
+{
+    ReadsByKeyBehindTables reads;
+    FakeKeyCell key(reads.uid());
+    AOT_TEST_CHECK(reads.readsField(key));
+}
+
+static void testKeyWhoseNameHasEmptySlotIsLeftToOperation()
+{
+    ReadsByKeyBehindTables reads;
+    UniquedStringImpl* const uid = reads.uid();
+    FakeKeyCell key(uid);
+    reads.identifierSlot(PropertyReads::name).store(nullptr);
+    AOT_TEST_CHECK(reads.isLeftToOperation(key) && !reads.uid());
+    reads.identifierSlot(PropertyReads::name).store(uid);
+    AOT_TEST_CHECK(reads.readsField(key));
+}
+
+static void testKeyWhoseNameSharesItsHashIsLeftToOperation()
+{
+    constexpr uint16_t nameWithSameHash = PropertyReads::name + 1;
+    static_assert(nameWithSameHash != PropertyReads::nameMadeAtRunTime && nameWithSameHash < PropertyReads::numberOfNames);
+    ReadsByKeyBehindTables reads;
+    reads.setHashOf(nameWithSameHash, reads.hashOf(PropertyReads::name));
+    const std::span<const IdentifierTable::Key> others = reads.namesByHash().others();
+    AOT_TEST_CHECK(others.size() == 1 && others[0].number == nameWithSameHash);
+    FakeKeyCell keyOfNameInTable(reads.uid());
+    FakeKeyCell keyOfOtherName(reads.uid(nameWithSameHash));
+    AOT_TEST_CHECK(reads.isLeftToOperation(keyOfOtherName) && reads.readsField(keyOfNameInTable));
+}
+
+static uint32_t firstHashOfNoName(const IdentifierTable& names, EntryOfHash entryOfHash)
+{
+    const IdentifierTable::Header& header = names.header();
+    for (uint32_t hash = 1; hash <= ImageString::hashMask; ++hash) {
+        const uint32_t entry = names.slots()[IdentifierTable::slotFor(hash, names.displacements()[hash & (header.numberOfBuckets - 1)], header.numberOfSlots)];
+        const bool isOfAnotherHash = entry && entry != IdentifierTable::entryFor(hash, names.numberIn(entry), header.numberBits);
+        if (entryOfHash == EntryOfHash::IsEmpty ? !entry : isOfAnotherHash)
+            return hash;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+template<EntryOfHash entryOfHash>
+static void testKeyThatIsNoNameFindsNoProperty()
+{
+    static constexpr uint8_t character = 'z';
+    ReadsByKeyBehindTables reads;
+    const ImageStringHeader text = ImageStringHeader::create(std::bit_cast<uintptr_t>(&character), 1, firstHashOfNoName(reads.namesByHash(), entryOfHash), false);
+    FakeKeyCell key(&text);
+    AOT_TEST_CHECK(reads.findsNoProperty(key));
+}
+
+template<uint32_t budget>
+static void testInstructionsOfReadUnderNameByUID()
+{
+#if AOT_STUB_RUNNER_COUNTS_INSTRUCTIONS && CPU(X86_64) && !ASSERT_ENABLED
+    ReadsByKeyBehindTables reads;
+    FakeKeyCell key(reads.uid());
+    reads.runner.setCountsInstructions(true);
+    StubRun run = reads.readByKey(key);
+    AOT_TEST_CHECK(!run.calledOperation && run.result == bitsOf(jsNumber(7)));
+    AOT_TEST_CHECK(isWithinBudgetOfRead(run, budget, "a read by key of a field under a name whose slot holds the uid of the key"_s));
+#endif
+}
+
+static void testGetterOfExtraPropertiesThatCannotBeCalledLeavesNameToOperation()
+{
+    constexpr uint16_t name = nameOutsideLayouts;
+    constexpr uint32_t slimClosureStructureID = 0x1080;
+    constexpr uint32_t sizeOfIndex = 16;
+    PropertyReads reads;
+    FieldTable table(reads);
+    StubRunner& runner = reads.runner;
+    Instance& instance = runner.instance();
+    instance.slimClosureHeaders[0] = slimClosureStructureID;
+    FakeObject<offsetOfSlimClosureWord + sizeof(uint64_t)> getter;
+    getter.setHeader(slimClosureStructureID, SlimClosureType);
+    getter.at<uint64_t>(offsetOfSlimClosureWord) = runner.closureWord(0);
+    FakeObject<16> getterThatIsNoFunction;
+    getterThatIsNoFunction.setHeader(PropertyReads::structureIDOfHolder, ProxyObjectType);
+    FakeObject<sizeof(GetterSetter)> accessors;
+    accessors.setHeader(0, GetterSetterType);
+    accessors.at<int64_t>(GetterSetter::offsetOfReturnedCapture()) = ReturnedCaptureData::returnsNoCapture;
+    uint64_t& getterOfAccessors = accessors.at<uint64_t>(GetterSetter::offsetOfGetter());
+
+    FakeObject<sizeOfIndex + sizeof(CompactPropertyTableEntry)> indexAndEntries;
+    indexAndEntries.at<uint8_t>(reads.hashOf(name) & (sizeOfIndex - 1)) = 1;
+    indexAndEntries.at<CompactPropertyTableEntry>(sizeOfIndex) = CompactPropertyTableEntry(reads.uid(name), FakeHolder::inlineOffset, static_cast<unsigned>(PropertyAttribute::Accessor));
+    FakeObject<sizeof(PropertyTable)> propertyTable;
+    propertyTable.at<uint32_t>(PropertyTable::offsetOfIndexSize()) = sizeOfIndex;
+    propertyTable.at<uint64_t>(PropertyTable::offsetOfIndexVector()) = indexAndEntries.address() | PropertyTable::flagOfCompactIndexVector;
+    table.setPropertyTableOfStructureOfHolders(propertyTable.address());
+    FakeHolder extraProperties;
+    extraProperties.property(FakeHolder::inlineOffset) = accessors.address();
+
+    table.setExtraPropertiesSlotOfStructure(offsetOfExtraPropertiesWord);
+    FakeObjectWithShape object(FieldTable::shapeWithValue);
+    object.at<uint8_t>(JSCell::typeInfoFlagsOffset()) = OverridesGetOwnPropertySlot;
+    object.at<uint32_t>(offsetOfOrderWord) = orderWordHasExtraProperties;
+    object.at<uint32_t>(offsetOfExtraPropertiesWord) = MarkedBlockCage::encode(instance.cellCageBase, std::bit_cast<JSCell*>(extraProperties.address()));
+
+    getterOfAccessors = getter.address();
+    StubRun run = reads.read(object.address(), name);
+    AOT_TEST_CHECK(!run.calledOperation && run.landedCall.place == LandedCall::Place::CompiledFunction && run.result == StubRunner::resultOfCompiledFunction);
+    AOT_TEST_CHECK(run.landedCall.values.callee == getter.address() && run.landedCall.values.thisValue == object.address());
+
+    // While the extra properties are asked, the register of the name holds the object. The operation must get the name that came in.
+    getterOfAccessors = getterThatIsNoFunction.address();
+    runner.recordCallsOf(Entry::operationAOTGetByIdAndCache);
+    runner.setResultOfRecordedOperation(bitsOf(jsNumber(5)));
+    run = reads.read(object.address(), name);
+    runner.countCallsOf(Entry::operationAOTGetByIdAndCache);
+    AOT_TEST_CHECK(run.landedCall.place == LandedCall::Place::Nowhere && run.numberOfRecordedCalls == 1 && run.result == bitsOf(jsNumber(5)));
+    AOT_TEST_CHECK(run.recordedArguments[0] == object.address() && static_cast<uint32_t>(run.recordedArguments[1]) == name);
 }
 
 namespace {
@@ -3639,9 +3831,7 @@ std::span<const NativeTest> stubPropertyReadTests()
         { "stubs/get-by-id/fields-or-inherited-fields"_s, ImageTests::whenExecutable<testFieldsOrInheritedFields> },
         { "stubs/get-by-id/fields-in-extension-or-inherited-fields"_s, ImageTests::whenExecutable<testFieldsInExtensionOrInheritedFields> },
         { "stubs/get-by-id/names-made-at-run-time"_s, ImageTests::whenExecutable<testNamesMadeAtRunTime> },
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        { "stubs/get-by-id/names-first-used-by-a-stub"_s, ImageTests::whenExecutable<testNamesFirstUsedByStub> },
-#endif
+        { "stubs/get-by-id/a-name-with-an-empty-slot-is-left-to-the-operation"_s, ImageTests::whenExecutable<testNameWithEmptySlotIsLeftToOperation> },
         { "stubs/get-by-id/deferred-closures"_s, ImageTests::whenExecutable<testDeferredClosures> },
         { "stubs/get-by-id/typed-array-lengths"_s, ImageTests::whenExecutable<testTypedArrayLengths> },
         { "stubs/length-is/every-kind-of-receiver-against-every-written-integer"_s, ImageTests::whenExecutable<testWhetherLengthIsWrittenInteger> },
@@ -3659,6 +3849,12 @@ std::span<const NativeTest> stubPropertyReadTests()
         { "stubs/get-by-id/reads-that-handlers-answer-leap-over-no-answer"_s, ImageTests::whenExecutable<testReadsThatHandlersAnswerLeapOverNoAnswer> },
         { "stubs/get-by-id/instructions-of-reads-behind-field-table"_s, ImageTests::whenExecutable<testInstructionsOfReadsBehindFieldTable> },
         { "stubs/get-by-id/reads-answered-by-access-table"_s, ImageTests::whenExecutable<testReadsAnsweredByAccessTable> },
+        { "stubs/get-by-val/a-key-whose-uid-is-in-the-slot-of-its-name-reads-the-field"_s, ImageTests::whenExecutable<testKeyWhoseUIDIsInSlotOfItsNameReadsField> },
+        { "stubs/get-by-val/a-key-whose-name-has-an-empty-slot-is-left-to-the-operation"_s, ImageTests::whenExecutable<testKeyWhoseNameHasEmptySlotIsLeftToOperation> },
+        { "stubs/get-by-val/a-key-whose-name-shares-its-hash-is-left-to-the-operation"_s, ImageTests::whenExecutable<testKeyWhoseNameSharesItsHashIsLeftToOperation> },
+        { "stubs/get-by-val/a-key-that-is-no-name-finds-no-property-where-the-entry-of-its-hash-is-empty"_s, ImageTests::whenExecutable<testKeyThatIsNoNameFindsNoProperty<EntryOfHash::IsEmpty>> },
+        { "stubs/get-by-val/a-key-that-is-no-name-finds-no-property-where-the-entry-of-its-hash-is-of-another-hash"_s, ImageTests::whenExecutable<testKeyThatIsNoNameFindsNoProperty<EntryOfHash::IsOfAnotherHash>> },
+        { "stubs/get-by-id/a-getter-of-the-extra-properties-that-cannot-be-called-leaves-the-name-to-the-operation"_s, ImageTests::whenExecutable<testGetterOfExtraPropertiesThatCannotBeCalledLeavesNameToOperation> },
         { "stubs/get-by-id/closures-not-created"_s, ImageTests::whenExecutable<testReadsOfClosuresNotCreated> },
 #if CPU(X86_64)
         { "stubs/get-by-id-keeping-registers/typed-fields"_s, ImageTests::whenExecutable<withStubThatKeepsRegisters<testTypedFields>> },
@@ -3791,17 +3987,18 @@ std::span<const NativeTest> stubPropertyReadTests()
         { "stubs/get-by-id/instructions-that-were-enough/the-next-read-of-a-boolean-takes-32-not-30"_s, ImageTests::whenExecutable<testInstructionsOfReadsByKindOfField<4, 30>>, "reads by name: 32 instructions where the compiler before this one took 30"_s },
         { "stubs/get-by-id/instructions-that-were-enough/the-next-read-of-a-double-takes-37-not-26"_s, ImageTests::whenExecutable<testInstructionsOfReadsByKindOfField<5, 26>>, "reads by name: 37 instructions where the compiler before this one took 26"_s },
         { "stubs/get-by-id/instructions-that-were-enough/the-next-read-of-a-double-that-is-missing-takes-91-not-80"_s, ImageTests::whenExecutable<testInstructionsOfReadsByKindOfField<11, 80>>, "reads by name: 91 instructions where the compiler before this one took 80"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-boxed-value-takes-62-not-50"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<0, 50>>, "reads by name: 62 instructions where the compiler before this one took 50"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-reference-takes-62-not-50"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<1, 50>>, "reads by name: 62 instructions where the compiler before this one took 50"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-narrow-reference-takes-64-not-52"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<2, 52>>, "reads by name: 64 instructions where the compiler before this one took 52"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-narrow-reference-takes-64-not-52"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<3, 52>>, "reads by name: 64 instructions where the compiler before this one took 52"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-integer-takes-67-not-55"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<4, 55>>, "reads by name: 67 instructions where the compiler before this one took 55"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-integer-takes-67-not-61"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<5, 61>>, "reads by name: 67 instructions where the compiler before this one took 61"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-double-takes-80-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<6, 69>>, "reads by name: 80 instructions where the compiler before this one took 69"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-double-takes-77-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<7, 69>>, "reads by name: 77 instructions where the compiler before this one took 69"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-double-that-is-whole-takes-77-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<8, 69>>, "reads by name: 77 instructions where the compiler before this one took 69"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-boolean-takes-72-not-61"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<9, 61>>, "reads by name: 72 instructions where the compiler before this one took 61"_s },
-        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-boolean-takes-72-not-62"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<10, 62>>, "reads by name: 72 instructions where the compiler before this one took 62"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-boxed-value-takes-61-not-50"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<0, 50>>, "reads by name: 61 instructions where the compiler before this one took 50"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-reference-takes-61-not-50"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<1, 50>>, "reads by name: 61 instructions where the compiler before this one took 50"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-narrow-reference-takes-63-not-52"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<2, 52>>, "reads by name: 63 instructions where the compiler before this one took 52"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-narrow-reference-takes-63-not-52"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<3, 52>>, "reads by name: 63 instructions where the compiler before this one took 52"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-integer-takes-66-not-55"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<4, 55>>, "reads by name: 66 instructions where the compiler before this one took 55"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-integer-takes-66-not-61"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<5, 61>>, "reads by name: 66 instructions where the compiler before this one took 61"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-double-takes-79-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<6, 69>>, "reads by name: 79 instructions where the compiler before this one took 69"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-double-takes-76-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<7, 69>>, "reads by name: 76 instructions where the compiler before this one took 69"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-double-that-is-whole-takes-76-not-69"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<8, 69>>, "reads by name: 76 instructions where the compiler before this one took 69"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-a-boolean-takes-71-not-61"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<9, 61>>, "reads by name: 71 instructions where the compiler before this one took 61"_s },
+        { "stubs/get-by-id/instructions-that-were-enough/a-read-of-a-filed-field-an-optional-boolean-takes-71-not-62"_s, ImageTests::whenExecutable<testInstructionsOfReadsOfFiledFields<10, 62>>, "reads by name: 71 instructions where the compiler before this one took 62"_s },
+        { "stubs/get-by-val/instructions/a-field-under-a-name-by-uid"_s, ImageTests::whenExecutable<testInstructionsOfReadUnderNameByUID<0>>, "reads by key: no budget is measured yet for a field under a name by uid; the first run on the Linux lane prints the count"_s },
         { "stubs/get-by-id/instructions-that-were-enough/a-site-of-another-structure-where-the-front-table-holds-an-own-value-at-the-place-that-the-site-names-takes-27-not-22"_s, ImageTests::whenExecutable<testSitesOfOtherStructures<0, 22>>, "reads by name: 27 instructions where the compiler before this one took 22"_s },
         { "stubs/get-by-id/instructions-that-were-enough/a-site-of-another-structure-where-the-front-table-holds-an-own-value-in-the-cell-at-another-place-takes-33-not-28"_s, ImageTests::whenExecutable<testSitesOfOtherStructures<1, 28>>, "reads by name: 33 instructions where the compiler before this one took 28"_s },
         { "stubs/get-by-id/instructions-that-were-enough/a-site-of-another-structure-where-the-front-table-holds-an-own-value-in-the-cell-and-the-site-one-out-of-line-takes-33-not-28"_s, ImageTests::whenExecutable<testSitesOfOtherStructures<2, 28>>, "reads by name: 33 instructions where the compiler before this one took 28"_s },

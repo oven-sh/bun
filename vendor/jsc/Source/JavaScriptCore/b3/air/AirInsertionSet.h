@@ -73,9 +73,18 @@ public:
         insertInst(index, Inst(std::forward<Arguments>(arguments)...));
     }
 
-    void execute(BasicBlock*);
+    bool isEmpty() const { return m_insertions.isEmpty(); }
+
+    void execute(BasicBlock* block)
+    {
+        if (isEmpty())
+            return;
+        executeSlow(block);
+    }
 
 private:
+    void executeSlow(BasicBlock*);
+
     Code* m_code; // Pointer so that this can be copied.
     Vector<Insertion, 8> m_insertions;
 };

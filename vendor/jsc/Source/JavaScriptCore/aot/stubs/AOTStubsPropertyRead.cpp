@@ -14,7 +14,7 @@
 #include "AOTClosureWord.h"
 #include "AOTCompiledStructure.h"
 #include "AOTFieldTable.h"
-#include "AOTImageText.h"
+#include "AOTIdentifierTable.h"
 #include "AOTPropertyCachesFront.h"
 #include "AOTStubProgramTables.h"
 #include "AOTStubsField.h"
@@ -23,6 +23,7 @@
 #include "JSObject.h"
 #include "PropertyTable.h"
 #include <bit>
+#include <type_traits>
 #include <wtf/Box.h>
 
 namespace JSC { namespace AOT {
@@ -67,17 +68,6 @@ StubSignature signatureOfInById(StubKey)
     return signatureReturningValue({ firstStubOperandRegister }).fillingKeptRegisterInFront(X86Registers::edx);
 #else
     return signatureReturningValue({ firstStubOperandRegister });
-#endif
-}
-
-static void subtractWordAt(StubAssembler& jit, Address address, GPRReg value, GPRReg scratch)
-{
-#if CPU(X86_64)
-    UNUSED_PARAM(scratch);
-    jit.sub64(address, value);
-#else
-    jit.loadPtr(address, scratch);
-    jit.sub64(scratch, value);
 #endif
 }
 
@@ -145,7 +135,7 @@ void findInPropertyTable(StubAssembler& jit, const ObjectLookupRegisters& r, Jum
     isUnknown.append(jit.branchTestPtr(CCallHelpers::Zero, r.size));
     jit.loadPtr(Address(r.size, PropertyTable::offsetOfIndexVector()), r.vector);
     jit.load32(Address(r.size, PropertyTable::offsetOfIndexSize()), r.size);
-    jit.load32(Address(r.uid, StringImpl::flagsOffset()), r.index);
+    jit.load32(Address(r.uid, StringImpl::hashAndFlagsOffset()), r.index);
     Jump isNoSymbol = jit.branchTest32(CCallHelpers::Zero, r.index, TrustedImm32(StringImpl::flagIsSymbol()));
     jit.load32(Address(r.uid, OBJECT_OFFSETOF(SymbolImpl::StaticSymbolImpl, m_hashForSymbolShiftedWithFlagCount)), r.index);
     isNoSymbol.link(&jit);
@@ -235,28 +225,48 @@ static void answerByPropertyTableAndReturn(StubAssembler& jit, ObjectLookupQuest
     callGetterAndReturn(jit, r.receiver, getterSetter, cannotCallGetter);
 }
 
+// By uid this writes the size, vector and structure registers. The uid must be no symbol: the probe goes by the hash of a text.
 static void loadNumberOfName(StubAssembler& jit, const ObjectLookupRegisters& r, ObjectLookupName name, JumpList& isNoNameOfImage, JumpList& hasNoColumn)
 {
-    static_assert(sizeof(UniquedStringImpl) == 24);
+    static_assert(std::is_same_v<decltype(IdentifierProbeWords::displacements), const uint16_t*> && std::is_same_v<decltype(IdentifierProbeWords::slots), const uint32_t*>);
+    static_assert(sizeof(IdentifierSlot) == 1u << CCallHelpers::TimesEight);
     switch (name) {
     case ObjectLookupName::IsGivenByNumber:
         hasNoColumn.append(jit.branch32(CCallHelpers::Above, r.name, TrustedImm32(jit.options().maxNameInFieldTable)));
         return;
     case ObjectLookupName::IsGivenByUID:
-        jit.move(r.uid, r.name);
-        if (jit.options().isPositionIndependent) {
-            subtractWordAt(jit, Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.headers)), r.name, r.index);
-            isNoNameOfImage.append(jit.branch64(CCallHelpers::AboveOrEqual, r.name, Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.capacity))));
-            jit.load32(Address(r.uid, OBJECT_OFFSETOF(LazyStringHeader, number)), r.name);
-            hasNoColumn.append(jit.branch32(CCallHelpers::Above, r.name, TrustedImm32(jit.options().maxNameInFieldTable)));
-        } else {
-            subtractWordAt(jit, Address(instanceGPR, AOT_INSTANCE_OFFSET(image.programIdentifiers)), r.name, r.index);
-            isNoNameOfImage.append(jit.branch64(CCallHelpers::AboveOrEqual, r.name, Address(instanceGPR, AOT_INSTANCE_OFFSET(image.sizeOfProgramIdentifiers))));
-            hasNoColumn.append(jit.branch64(CCallHelpers::Above, r.name, TrustedImm32(jit.options().maxNameInFieldTable * sizeof(UniquedStringImpl))));
-            jit.urshift32(TrustedImm32(3), r.name);
-            jit.mul32(TrustedImm32(static_cast<int32_t>(0xaaaaaaabu)), r.name, r.name);
-        }
+        RELEASE_ASSERT(noOverlap(r.name, r.uid, r.structure, r.size, r.vector, instanceGPR));
+        // IdentifierTable::inSlotFor() of the uid's hash, in its order, and then the slot of the identifier that the entry names.
+        jit.load32(Address(r.uid, StringImpl::hashAndFlagsOffset()), r.size);
+        jit.urshift32(TrustedImm32(StringImpl::s_flagCount), r.size);
+        jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.bucketMask)), r.vector);
+        jit.and32(r.size, r.vector);
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.displacements)), r.name);
+        jit.load16(BaseIndex(r.name, r.vector, CCallHelpers::TimesTwo), r.vector);
+        jit.mul32(TrustedImm32(static_cast<int32_t>(0x9e3779b1u)), r.vector, r.vector);
+        jit.xor32(r.size, r.vector);
+        jit.mul32(TrustedImm32(static_cast<int32_t>(0x85ebca6bu)), r.vector, r.vector);
+        jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.numberOfSlots)), r.name);
+        jit.mul64(r.name, r.vector);
+        jit.urshift64(TrustedImm32(32), r.vector);
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.slots)), r.name);
+        jit.load32(BaseIndex(r.name, r.vector, CCallHelpers::TimesFour), r.vector);
+        jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.numberMask)), r.name);
+        jit.and32(r.vector, r.name);
+        // An empty entry leaves first. With a hash below 1 << IdentifierTable::firstHashBitInEntry it would pass the compare below, as the name -1.
         isNoNameOfImage.append(jit.branchTest32(CCallHelpers::Zero, r.name));
+        jit.urshift32(TrustedImm32(IdentifierTable::firstHashBitInEntry), r.size);
+        jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierProbe.entryPerHashUnit)), r.structure);
+        jit.mul32(r.structure, r.size);
+        jit.or32(r.name, r.size);
+        isNoNameOfImage.append(jit.branch32(CCallHelpers::NotEqual, r.size, r.vector));
+        jit.sub32(TrustedImm32(1), r.name);
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierSlots)), r.structure);
+        jit.loadPtr(BaseIndex(r.structure, r.name, CCallHelpers::TimesEight), r.structure);
+        // A slot without the uid proves nothing: it can be empty, or hold a name with the same hash or with the same bits of it in the entry.
+        // So this leaves where every caller asks C++, which fills an empty slot.
+        hasNoColumn.append(jit.branchPtr(CCallHelpers::NotEqual, r.structure, r.uid));
+        hasNoColumn.append(jit.branch32(CCallHelpers::Above, r.name, TrustedImm32(jit.options().maxNameInFieldTable)));
         return;
     }
     RELEASE_ASSERT_NOT_REACHED();
@@ -434,18 +444,16 @@ void answerFromObjectsAndReturn(StubAssembler& jit, ObjectLookupQuestion questio
     JumpList isAbsentFromExtraProperties;
     JumpList extraPropertiesDoNotSay;
     const GPRReg objectWithExtraProperties = r.name;
+    // A uid does not tell its number, so a number that came in waits in the Instance while its register holds the object.
+    // The stub calls nothing between the store and the load, so no other run of a stub writes the word in between.
+    const Address nameSetAside(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.nameSetAside));
+    auto setNameAside = [&] {
+        if (name == ObjectLookupName::IsGivenByNumber)
+            jit.store64(r.name, nameSetAside);
+    };
     auto restoreName = [&] {
-        if (name != ObjectLookupName::IsGivenByNumber)
-            return;
-        if (jit.options().isPositionIndependent) {
-            jit.load32(Address(r.uid, OBJECT_OFFSETOF(LazyStringHeader, number)), r.name);
-        } else {
-            static_assert(sizeof(UniquedStringImpl) == 24);
-            jit.move(r.uid, r.name);
-            subtractWordAt(jit, Address(instanceGPR, AOT_INSTANCE_OFFSET(image.programIdentifiers)), r.name, r.index);
-            jit.urshift32(TrustedImm32(3), r.name);
-            jit.mul32(TrustedImm32(static_cast<int32_t>(0xaaaaaaabu)), r.name, r.name);
-        }
+        if (name == ObjectLookupName::IsGivenByNumber)
+            jit.load64(nameSetAside, r.name);
     };
 
     auto branchIfNameBeginsWithDigit = [&] {
@@ -485,11 +493,12 @@ void answerFromObjectsAndReturn(StubAssembler& jit, ObjectLookupQuestion questio
     }
 
     hasOwnLookup.link(&jit);
-    isUnknown.append(jit.branchTest32(CCallHelpers::NonZero, Address(r.uid, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsSymbol())));
+    isUnknown.append(jit.branchTest32(CCallHelpers::NonZero, Address(r.uid, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsSymbol())));
     JumpList isNotCompiledObject = branchIfNotCompiledObjectOfThisImage(jit, r.object);
     answerByFieldRecordAndReturn(jit, question, r, name, isUnknown);
     jit.branchTest32(CCallHelpers::Zero, Address(r.object, offsetOfOrderWord), TrustedImm32(orderWordHasExtraProperties)).linkTo(askObjectAbove, &jit);
     loadStructure(jit, r.object, r.structure);
+    setNameAside();
     jit.move(r.object, objectWithExtraProperties);
     loadExtraPropertiesByStructure(jit, objectWithExtraProperties, r.structure, r.index, r.object, extraPropertiesDoNotSay);
     extraPropertiesDoNotSay.append(jit.branch8(CCallHelpers::NotEqual, Address(r.object, JSCell::typeInfoTypeOffset()), TrustedImm32(FinalObjectType)));
@@ -550,18 +559,21 @@ void answerFromObjectsAndReturn(StubAssembler& jit, ObjectLookupQuestion questio
     jit.jump().linkTo(askPropertyTable, &jit);
 }
 
+// StringImpl::ref(), for the name that a new entry of a property table holds. As there, the count of a static string is not written: the names of the
+// engine are static atoms that every thread uses.
 static void refName(StubAssembler& jit, GPRReg uid, GPRReg scratch, GPRReg otherScratch)
 {
     constexpr int32_t increment = 2;
-    static_assert(StringImpl::lengthMemoryOffset() == sizeof(uint32_t) && StringImpl::refCountOfStaticString() == 1);
+    constexpr int32_t staticFlag = StringImpl::refCountOfStaticString();
+    static_assert(hasOneBitSet(staticFlag) && StringImpl::State(staticFlag, 0).isStatic() && !StringImpl::State(increment, 0).isStatic());
     {
         Ref<StringImpl> sample = StringImpl::create("sample"_s);
         uint32_t count;
-        memcpy(&count, sample.ptr(), sizeof(count));
+        memcpy(&count, reinterpret_cast<const uint8_t*>(sample.ptr()) + StringImpl::refCountOffset(), sizeof(count));
         RELEASE_ASSERT(sample->hasOneRef() && count == increment);
     }
-    const Address count(uid);
-    Jump isStatic = jit.branchTest32(CCallHelpers::NonZero, count, TrustedImm32(StringImpl::refCountOfStaticString()));
+    const Address count(uid, StringImpl::refCountOffset());
+    Jump isStatic = jit.branchTest32(CCallHelpers::NonZero, count, TrustedImm32(staticFlag));
 #if CPU(X86_64)
     UNUSED_PARAM(scratch);
     UNUSED_PARAM(otherScratch);
@@ -610,7 +622,7 @@ static void addToDictionary(StubAssembler& jit, const ObjectLookupRegisters& r, 
     jit.getEffectiveAddress(BaseIndex(r.vector, r.size, CCallHelpers::TimesFour), entries);
     hasAddresses.link(&jit);
 
-    jit.load32(Address(r.uid, StringImpl::flagsOffset()), scratch);
+    jit.load32(Address(r.uid, StringImpl::hashAndFlagsOffset()), scratch);
     jit.urshift32(TrustedImm32(StringImpl::s_flagCount), scratch);
     cannot.append(jit.branch32(CCallHelpers::Equal, scratch, TrustedImm32(static_cast<int32_t>(StringHasher::computeLiteralHashAndMaskTop8Bits("then"_s)))));
     cannot.append(jit.branch32(CCallHelpers::Equal, scratch, TrustedImm32(static_cast<int32_t>(StringHasher::computeLiteralHashAndMaskTop8Bits("__proto__"_s)))));
@@ -693,7 +705,7 @@ static void addToDictionary(StubAssembler& jit, const ObjectLookupRegisters& r, 
     jit.load64(Address(structure, Structure::seenPropertiesOffset()), scratch);
     jit.or64(r.uid, scratch);
     jit.store64(scratch, Address(structure, Structure::seenPropertiesOffset()));
-    jit.load32(Address(r.uid, StringImpl::flagsOffset()), scratch);
+    jit.load32(Address(r.uid, StringImpl::hashAndFlagsOffset()), scratch);
     jit.urshift32(TrustedImm32(StringImpl::s_flagCount), scratch);
     jit.xor32(Address(structure, Structure::propertyHashOffset()), scratch);
     jit.store32(scratch, Address(structure, Structure::propertyHashOffset()));
@@ -710,7 +722,7 @@ void replaceOwnValueAndReturn(StubAssembler& jit, SlotOperation operation, const
     const GPRReg storage = r.vector;
     RELEASE_ASSERT(attributesThatForbid <= UINT8_MAX && noOverlap(value, r.receiver, r.name, r.uid, r.object, r.structure, r.size, r.vector, r.index));
 
-    cannot.append(jit.branchTest32(CCallHelpers::NonZero, Address(r.uid, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsSymbol())));
+    cannot.append(jit.branchTest32(CCallHelpers::NonZero, Address(r.uid, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsSymbol())));
     cannot.append(jit.branchTest32(CCallHelpers::Zero, Address(r.uid, StringImpl::lengthMemoryOffset())));
     jit.move(r.receiver, owner);
     Jump isOrdinary = jit.branch8(CCallHelpers::Equal, Address(owner, JSCell::typeInfoTypeOffset()), TrustedImm32(FinalObjectType));

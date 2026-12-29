@@ -58,8 +58,6 @@ template<bool isSpecialCharacter(char16_t), typename CharacterType, std::size_t 
 
 inline const String& nullString();
 
-enum class TrailingZerosPolicy : bool { Keep, Truncate };
-
 class String final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(String);
 public:
@@ -75,7 +73,7 @@ public:
     ALWAYS_INLINE static String fromLatin1(std::span<const char> characters) { return String { characters }; }
 
     // Construct a string with UTF-8 data, null string if it contains invalid UTF-8 sequences.
-    WTF_EXPORT_PRIVATE String(std::span<const char8_t>);
+    WTF_EXPORT_PRIVATE String(NOESCAPE_FOR_SWIFT std::span<const char8_t>);
     String(const char8_t* characters) : String(unsafeSpan(characters)) { }
 
     // Construct a string from a CString that knows its encoding, decoding it as that encoding.
@@ -134,7 +132,6 @@ public:
 
     unsigned sizeInBytes() const { return m_impl ? m_impl->length() * (is8Bit() ? sizeof(Latin1Character) : sizeof(char16_t)) : 0; }
 
-    WTF_EXPORT_PRIVATE Latin1CString latin1() const;
 
     char16_t codeUnitAt(unsigned index) const;
     char16_t operator[](unsigned index) const { return codeUnitAt(index); }
@@ -256,10 +253,9 @@ public:
     WTF_EXPORT_PRIVATE double toDouble(bool* ok = nullptr) const;
     WTF_EXPORT_PRIVATE float toFloat(bool* ok = nullptr) const;
 
-    [[nodiscard]] WTF_EXPORT_PRIVATE String isolatedCopy() const &;
-    [[nodiscard]] WTF_EXPORT_PRIVATE String isolatedCopy() &&;
-
-    NODELETE WTF_EXPORT_PRIVATE bool isSafeToSendToAnotherThread() const;
+    // Strings can be shared across threads, so there is no need to copy.
+    [[nodiscard]] String isolatedCopy() const & { return *this; }
+    [[nodiscard]] String isolatedCopy() && { return WTF::move(*this); }
 
     // Prevent Strings from being implicitly convertable to bool as it will be ambiguous on any platform that
     // allows implicit conversion to another pointer type (e.g., Mac allows implicit conversion to NSString *).
@@ -360,6 +356,10 @@ static_assert(sizeof(String) == sizeof(void*), "String should effectively be a p
 inline bool operator==(const String& a, const String& b) { return equal(a.impl(), b.impl()); }
 inline bool operator==(const String& a, ASCIILiteral b) { return equal(a.impl(), b); }
 template<size_t inlineCapacity> inline bool operator==(const String& a, const Vector<char, inlineCapacity>& b) { return b == a; }
+
+// Compare string pointers with String through equal() or String { }, so that null and empty stay distinct.
+template<typename T, typename U, typename V, std::same_as<String> S> requires StringImplClass<T> bool operator==(const RefPtr<T, U, V>&, const S&) = delete;
+template<typename T, typename U, typename V, std::same_as<String> S> requires StringImplClass<T> bool operator==(const Ref<T, U, V>&, const S&) = delete;
 
 NODELETE bool equalIgnoringASCIICase(const String&, const String&);
 NODELETE bool equalIgnoringASCIICase(const String&, ASCIILiteral);

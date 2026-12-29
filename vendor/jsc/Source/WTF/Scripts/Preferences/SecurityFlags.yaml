@@ -17,3 +17,6 @@ radar183491061:
 
 radar184485266:
   humanReadableDescription: "No security fix behind this one: it is the radar for the disable switch itself, and exists to validate the mechanism end to end before anything in production depends on it"
+
+radar194000394:
+  humanReadableDescription: "Requires the top origin in the network process's blob registry and download messages to be one the sending web content process may claim, and present for a public blob URL or a blob download"

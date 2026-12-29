@@ -78,7 +78,7 @@ const LayoutData* ClassTable::constructorFunctionWithPrototype(VM& vm, JSObject*
     ClassSide side;
     const LayoutData* held = classHeldBy(prototype, side);
     if (!held && prototype->type() == FinalObjectType) {
-        JSValue constructor = prototype->getDirect(vm, vm.propertyNames->constructor);
+        JSValue constructor = prototype->getDirect(vm, Identifiers::constructorAtom());
         auto* function = constructor && constructor.isObject() ? dynamicDowncast<Closure>(asObject(constructor)) : nullptr;
         if (!function || Instance::owning(function) != &m_state.instance || function->prototypeProperty(vm) != JSValue(prototype))
             return nullptr;
@@ -134,7 +134,7 @@ static JSValue ownPrototypeProperty(VM& vm, JSObject* compiledCallee)
     if (!closure)
         CompiledCallee::reifyProperties(vm, compiledCallee);
     unsigned attributes = 0;
-    JSValue prototype = compiledCallee->getDirect(vm, vm.propertyNames->prototype, attributes);
+    JSValue prototype = compiledCallee->getDirect(vm, Identifiers::prototypeAtom(), attributes);
     if (!prototype)
         return closure ? closure->prototypeProperty(vm) : JSValue();
     if (attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue)
@@ -160,7 +160,7 @@ static std::optional<ThisPrototype> resolveThisPrototype(JSGlobalObject* globalO
             result.prototype = remembered;
             return result;
         }
-        prototype = newTarget->get(globalObject, vm.propertyNames->prototype);
+        prototype = newTarget->get(globalObject, Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, std::nullopt);
     }
     if (prototype.isObject()) {
@@ -310,7 +310,7 @@ void ClassTable::rememberThisBesideCallee(VM& vm, JSObject* callee, Structure* s
         return;
     Structure* structure = callee->structure();
     unsigned attributes = 0;
-    PropertyOffset offset = structure->isDictionary() ? invalidOffset : structure->get(vm, vm.propertyNames->prototype, attributes);
+    PropertyOffset offset = structure->isDictionary() ? invalidOffset : structure->get(vm, Identifiers::prototypeAtom(), attributes);
     if (!isValidOffset(offset) || (attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
         return;
     rememberPlaceOfPrototypeProperty(structure, offset);
@@ -335,7 +335,7 @@ void ClassTable::rememberPlaceOfPrototypeProperty(VM& vm, Closure* function, JSO
     if (!flattenOnce(vm, function))
         return;
     unsigned attributes = 0;
-    PropertyOffset offset = structure->get(vm, vm.propertyNames->prototype, attributes);
+    PropertyOffset offset = structure->get(vm, Identifiers::prototypeAtom(), attributes);
     if (!isValidOffset(offset)) {
         const LayoutData* classLayout = classConstructedBy(functionOfOwnClosure(*function));
         if (classLayout && isDefinedByClass(*classLayout)) {
@@ -355,14 +355,14 @@ void ClassTable::rememberPlaceOfPrototypeProperty(Structure* structure, Property
     uint32_t structureID = structure->id().bits();
     auto set = std::span { m_placesOfPrototypeProperties }.subspan(indexOfPlace(structureID)).first<2>();
     if (set[0].structureID != structureID)
-        set[1] = std::exchange(set[0], { structureID, offset });
+        set[1] = std::exchange(set[0], { structureID, indexRelativeToBase(offset) });
 }
 
 JSObject* ClassTable::prototypeOfClassObject(VM& vm, Closure* classObject)
 {
     Structure* structure = classObject->structure();
     unsigned attributes = 0;
-    PropertyOffset offset = structure->isDictionary() ? invalidOffset : structure->get(vm, vm.propertyNames->prototype, attributes);
+    PropertyOffset offset = structure->isDictionary() ? invalidOffset : structure->get(vm, Identifiers::prototypeAtom(), attributes);
     if (isValidOffset(offset) && !(attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue)) [[likely]] {
         if (JSValue stored = classObject->getDirect(offset); stored.isObject()) [[likely]] {
             rememberPlaceOfPrototypeProperty(structure, offset);

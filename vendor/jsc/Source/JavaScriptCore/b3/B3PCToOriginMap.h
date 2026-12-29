@@ -48,17 +48,31 @@ public:
         Origin origin;
     };
 
-    void appendItem(MacroAssembler::Label label, Origin origin)
+    void appendItem(const MacroAssembler::Label& label, Origin origin)
+    {
+        if (tryAppendItemFast(label, origin))
+            return;
+        appendItemSlow(label, origin);
+    }
+
+    void appendItemSlow(const MacroAssembler::Label& label, Origin origin)
+    {
+        ASSERT(m_ranges.isEmpty() || m_ranges.last().label != label);
+        m_ranges.constructAndAppend(label, origin);
+    }
+
+    ALWAYS_INLINE bool tryAppendItemFast(const MacroAssembler::Label& label, Origin origin)
     {
         if (m_ranges.size()) {
             if (m_ranges.last().label == label) {
-                // Last origin was not adding any code. Let's update with the new origin.
                 m_ranges.last().origin = origin;
-                return;
+                return true;
             }
         }
-
-        m_ranges.append(OriginRange{label, origin});
+        if (m_ranges.size() == m_ranges.capacity()) [[unlikely]]
+            return false;
+        m_ranges.constructAndAppend(label, origin);
+        return true;
     }
 
     const Vector<OriginRange>& ranges() const LIFETIME_BOUND { return m_ranges; }

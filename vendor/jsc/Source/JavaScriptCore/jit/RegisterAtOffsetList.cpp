@@ -80,42 +80,26 @@ unsigned RegisterAtOffsetList::indexOf(Reg reg) const
 
 const RegisterAtOffsetList& RegisterAtOffsetList::llintBaselineCalleeSaveRegisters()
 {
-    static std::once_flag onceKey;
-    static LazyNeverDestroyed<RegisterAtOffsetList> result;
-    std::call_once(onceKey, [] {
-        result.construct(RegisterSet::llintBaselineCalleeSaveRegisters());
-    });
+    static NeverDestroyed<RegisterAtOffsetList> result(RegisterSet::llintBaselineCalleeSaveRegisters());
     return result.get();
 }
 
 const RegisterAtOffsetList& RegisterAtOffsetList::dfgCalleeSaveRegisters()
 {
-    static std::once_flag onceKey;
-    static LazyNeverDestroyed<RegisterAtOffsetList> result;
-    std::call_once(onceKey, [] {
-        result.construct(RegisterSet::dfgCalleeSaveRegisters());
-    });
+    static NeverDestroyed<RegisterAtOffsetList> result(RegisterSet::dfgCalleeSaveRegisters());
     return result.get();
 }
 
 #if ENABLE(WEBASSEMBLY)
 const RegisterAtOffsetList& RegisterAtOffsetList::wasmPinnedRegisters()
 {
-    static std::once_flag onceKey;
-    static LazyNeverDestroyed<RegisterAtOffsetList> result;
-    std::call_once(onceKey, [] {
-        result.construct(RegisterSet::wasmPinnedRegisters());
-    });
+    static NeverDestroyed<RegisterAtOffsetList> result(RegisterSet::wasmPinnedRegisters());
     return result.get();
 }
 
 const RegisterAtOffsetList& RegisterAtOffsetList::ipintCalleeSaveRegisters()
 {
-    static std::once_flag onceKey;
-    static LazyNeverDestroyed<RegisterAtOffsetList> result;
-    std::call_once(onceKey, [] {
-        result.construct(RegisterSet::ipintCalleeSaveRegisters());
-    });
+    static NeverDestroyed<RegisterAtOffsetList> result(RegisterSet::ipintCalleeSaveRegisters());
     return result.get();
 }
 

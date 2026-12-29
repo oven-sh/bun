@@ -35,6 +35,7 @@
 #include "SlotVisitorInlines.h"
 #include "VMInlines.h"
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/Threading.h>
 
 namespace JSC {
 
@@ -293,6 +294,8 @@ void JITWorklist::compileOnSlot(JITWorkerSlot& slot)
         if (slot.m_plan->stage() == JITPlanStage::Canceled)
             return;
 
+        RELEASE_ASSERT(!slot.m_plan->vm()->heap.worldIsStopped());
+        slot.m_plan->vm()->changeNumberOfReadyJITPlans(1);
         slot.m_plan->notifyReady();
 
         if (Options::verboseCompilationQueue()) {
@@ -300,7 +303,6 @@ void JITWorklist::compileOnSlot(JITWorkerSlot& slot)
             dataLog(": Compiled ", slot.m_plan->key(), " asynchronously\n");
         }
 
-        RELEASE_ASSERT(!slot.m_plan->vm()->heap.worldIsStopped());
         m_readyPlans.append(slot.m_plan.releaseNonNull());
         m_planCompiledOrCancelled.notifyAll();
     }
@@ -411,21 +413,45 @@ auto JITWorklist::compilationState(VM& vm, JITCompilationKey key) -> State
     return iter->value->stage() == JITPlanStage::Ready ? Compiled : Compiling;
 }
 
+bool JITWorklist::isCompiled(VM& vm, JITCompilationKey key)
+{
+    // Execution counters poll this while a compile is in flight, from every VM's thread at once,
+    // so answer without m_lock when this VM has nothing compiled yet.
+    if (!vm.numberOfReadyJITPlans())
+        return false;
+    return compilationState(vm, key) == Compiled;
+}
+
 auto JITWorklist::completeAllReadyPlansForVM(VM& vm, JITCompilationKey requestedKey) -> State
 {
     if (!vm.numberOfActiveJITPlans())
         return NotKnown;
 
-    DeferGC deferGC(vm);
+    State resultingState;
+    bool shouldYield = false;
+    {
+        DeferGC deferGC(vm);
 
-    Vector<Ref<JITPlan>, 8> myReadyPlans;
-    State resultingState = removeAllReadyPlansForVM(vm, myReadyPlans, requestedKey);
-    for (auto& plan : myReadyPlans) {
-        dataLogLnIf(Options::verboseCompilationQueue(), *this, ": Completing ", plan->key());
-        RELEASE_ASSERT(plan->stage() == JITPlanStage::Ready);
-        plan->finalize();
-        plan->endSignpost();
+        Vector<Ref<JITPlan>, 8> myReadyPlans;
+        resultingState = removeAllReadyPlansForVM(vm, myReadyPlans, requestedKey, vm.heap.heapType() == HeapType::Medium ? &shouldYield : nullptr);
+        for (auto& plan : myReadyPlans) {
+            dataLogLnIf(Options::verboseCompilationQueue(), *this, ": Completing ", plan->key());
+            RELEASE_ASSERT(plan->stage() == JITPlanStage::Ready);
+            plan->finalize();
+            plan->endSignpost();
+        }
     }
+
+#if OS(DARWIN)
+    // Worker VMs share the compiler thread pool at the same priority, so yielding lets an active
+    // Baseline or DFG compile finish instead of running the lower-tier code it replaces. Limited
+    // to Darwin because non-Darwin POSIX Thread::yield() sleeps via nanosleep().
+    if (shouldYield && !vm.numberOfReadyJITPlans())
+        Thread::yield();
+#else
+    UNUSED_VARIABLE(shouldYield);
+#endif
+
     return resultingState;
 }
 
@@ -588,30 +614,43 @@ void JITWorklist::dump(const AbstractLocker& locker, PrintStream& out) const
         ", Num Active Threads = ", m_numberOfActiveThreads, "/", m_slots.size(), "]");
 }
 
-JITWorklist::State JITWorklist::removeAllReadyPlansForVM(VM& vm, Vector<Ref<JITPlan>, 8>& myReadyPlans, JITCompilationKey requestedKey)
+JITWorklist::State JITWorklist::removeAllReadyPlansForVM(VM& vm, Vector<Ref<JITPlan>, 8>& myReadyPlans, JITCompilationKey requestedKey, bool* shouldYield)
 {
     DeferGC deferGC(vm);
     Locker locker { m_lock };
 
     bool isCompiled = false;
-    m_readyPlans.removeAllMatching([&](Ref<JITPlan> plan) {
-        if (plan->vm() != &vm)
-            return false;
-        if (plan->stage() != JITPlanStage::Ready)
-            return false;
-        if (plan->key() == requestedKey)
-            isCompiled = true;
-        m_plans.remove(plan->key());
-        myReadyPlans.append(WTF::move(plan));
-        return true;
-    });
+    if (vm.numberOfReadyJITPlans()) {
+        m_readyPlans.removeAllMatching([&](Ref<JITPlan> plan) {
+            if (plan->vm() != &vm)
+                return false;
+            if (plan->stage() != JITPlanStage::Ready)
+                return false;
+            if (plan->key() == requestedKey)
+                isCompiled = true;
+            m_plans.remove(plan->key());
+            myReadyPlans.append(WTF::move(plan));
+            return true;
+        });
+        if (!myReadyPlans.isEmpty())
+            vm.changeNumberOfReadyJITPlans(-static_cast<int64_t>(myReadyPlans.size()));
+        ASSERT(!vm.numberOfReadyJITPlans());
+    }
 
     if (requestedKey) {
         if (isCompiled)
             return Compiled;
 
-        if (m_plans.contains(requestedKey))
+        if (auto iter = m_plans.find(requestedKey); iter != m_plans.end()) {
+            if (shouldYield) {
+                auto tier = static_cast<unsigned>(iter->value->tier());
+                bool canCompile = iter->value->stage() == JITPlanStage::Compiling || canDequeueFromTier(tier);
+                // Avoid yielding on every LLInt execution when --jitPolicyScale=0 sets thresholdForJITSoon to 0.
+                bool isBaselineOrDFG = !isFTL(requestedKey.mode()) && (requestedKey.mode() != JITCompilationMode::Baseline || Options::thresholdForJITSoon());
+                *shouldYield = canCompile && isBaselineOrDFG;
+            }
             return Compiling;
+        }
     }
     return NotKnown;
 }
@@ -647,8 +686,15 @@ void JITWorklist::removeMatchingPlansForVM(VM& vm, NOESCAPE const MatchFunction&
     publishDemand(locker);
 
     bool didCancelPlans = !deadPlanKeys.isEmpty();
-    for (JITCompilationKey key : deadPlanKeys)
-        m_plans.take(key)->cancel();
+    int64_t removedReadyPlans = 0;
+    for (JITCompilationKey key : deadPlanKeys) {
+        RefPtr plan = m_plans.take(key);
+        if (plan->stage() == JITPlanStage::Ready)
+            ++removedReadyPlans;
+        plan->cancel();
+    }
+    if (removedReadyPlans)
+        vm.changeNumberOfReadyJITPlans(-removedReadyPlans);
     m_readyPlans.removeAllMatching([](auto& plan) {
         return plan->stage() == JITPlanStage::Canceled;
     });

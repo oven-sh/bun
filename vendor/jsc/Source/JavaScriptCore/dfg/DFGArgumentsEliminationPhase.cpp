@@ -53,6 +53,32 @@ namespace DFGArgumentsEliminationPhaseInternal {
 static constexpr bool verbose = false;
 }
 
+bool isCandidateRootAllocation(Graph& graph, Node* node)
+{
+    switch (node->op()) {
+    case CreateDirectArguments:
+    case CreateClonedArguments:
+        return true;
+
+    case CreateRest:
+        // If we're watching the HavingABadTime watchpoint it means that we will be invalidated
+        // when it fires (it may or may not have actually fired yet). We don't try to eliminate
+        // this allocation when we're not watching the watchpoint because it could entail calling
+        // indexed accessors (and probably more crazy things) on out of bound accesses to the
+        // rest parameter. It's also much easier to reason about this way.
+        return graph.isWatchingHavingABadTimeWatchpoint(node);
+
+    case NewArrayWithSpread:
+        return graph.isWatchingHavingABadTimeWatchpoint(node);
+
+    case NewArrayBuffer:
+        return graph.isWatchingHavingABadTimeWatchpoint(node) && !hasAnyArrayStorage(node->indexingMode());
+
+    default:
+        return false;
+    }
+}
+
 class ArgumentsEliminationPhase : public Phase {
 public:
     ArgumentsEliminationPhase(Graph& graph)
@@ -98,22 +124,6 @@ private:
         for (BasicBlock* block : m_graph.blocksInPreOrder()) {
             for (Node* node : *block) {
                 switch (node->op()) {
-                case CreateDirectArguments:
-                case CreateClonedArguments:
-                    m_candidates.add(node, AvailabilityMap { });
-                    break;
-
-                case CreateRest:
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
-                        // If we're watching the HavingABadTime watchpoint it means that we will be invalidated
-                        // when it fires (it may or may not have actually fired yet). We don't try to eliminate
-                        // this allocation when we're not watching the watchpoint because it could entail calling
-                        // indexed accessors (and probably more crazy things) on out of bound accesses to the
-                        // rest parameter. It's also much easier to reason about this way.
-                        m_candidates.add(node, AvailabilityMap { });
-                    }
-                    break;
-
                 case Spread:
                     if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
                         // In order to eliminate the Spread we have to know the iteration protocol is
@@ -134,7 +144,7 @@ private:
                     break;
 
                 case NewArrayWithSpread: {
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node)) {
+                    if (isCandidateRootAllocation(m_graph, node)) {
                         BitVector* bitVector = node->bitVector();
                         // We only allow for Spreads to be of CreateRest or NewArrayBuffer nodes for now.
                         bool isOK = true;
@@ -155,20 +165,16 @@ private:
                     break;
                 }
 
-                case NewArrayBuffer: {
-                    if (m_graph.isWatchingHavingABadTimeWatchpoint(node) && !hasAnyArrayStorage(node->indexingMode()))
-                        m_candidates.add(node, AvailabilityMap { });
-                    break;
-                }
-                    
                 case CreateScopedArguments:
                     // FIXME: We could handle this if it wasn't for the fact that scoped arguments are
                     // always stored into the activation.
                     // https://bugs.webkit.org/show_bug.cgi?id=143072 and
                     // https://bugs.webkit.org/show_bug.cgi?id=143073
                     break;
-                    
+
                 default:
+                    if (isCandidateRootAllocation(m_graph, node))
+                        m_candidates.add(node, AvailabilityMap { });
                     break;
                 }
                 if (node->isPseudoTerminal())
@@ -1525,6 +1531,19 @@ private:
 };
 
 } // anonymous namespace
+
+bool hasArgumentsEliminationCandidates(Graph& graph)
+{
+    for (BasicBlock* block : graph.blocksInNaturalOrder()) {
+        for (Node* node : *block) {
+            if (isCandidateRootAllocation(graph, node))
+                return true;
+            if (node->isPseudoTerminal())
+                break;
+        }
+    }
+    return false;
+}
 
 bool performArgumentsElimination(Graph& graph)
 {

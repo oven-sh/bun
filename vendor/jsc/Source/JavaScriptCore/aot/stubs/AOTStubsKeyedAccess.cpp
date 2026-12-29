@@ -196,7 +196,7 @@ static void loadIndexOfText(StubAssembler& jit, const KeyedProbeRegisters& regis
     jit.load32(Address(characters, StringImpl::lengthMemoryOffset()), length);
     jit.sub32(length, TrustedImm32(1), index);
     isNoSuchKey.append(jit.branch32(CCallHelpers::AboveOrEqual, index, TrustedImm32(maxDigits)));
-    isNoSuchKey.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isNoSuchKey.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
     jit.load8(Address(characters), index);
     jit.sub32(TrustedImm32('0'), index);
@@ -1017,7 +1017,7 @@ static void loadWordsOfRope(StubAssembler& jit, const KeyedProbeRegisters& regis
     auto copyPiece = [&] {
         jit.loadPtr(Address(source, JSString::offsetOfValue()), source);
         isNotCopied.append(jit.branchIfRopeStringImpl(source));
-        isNotCopied.append(jit.branchTest32(CCallHelpers::Zero, Address(source, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        isNotCopied.append(jit.branchTest32(CCallHelpers::Zero, Address(source, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         jit.load32(Address(source, StringImpl::lengthMemoryOffset()), length);
         jit.loadPtr(Address(source, StringImpl::dataOffset()), source);
         JumpList isCopied;
@@ -1106,9 +1106,9 @@ static void loadNameOfKeyCell(StubAssembler& jit, const KeyedProbeRegisters& reg
     jit.loadPtr(Address(key, JSString::offsetOfValue()), uid);
     Jump isKnownAtom = jit.branchTest8(CCallHelpers::NonZero, Address(key, JSCell::typeInfoFlagsOffset()), TrustedImm32(TypeInfoPerCellBit));
     Jump isRope = jit.branchIfRopeStringImpl(uid);
-    Jump isAtom = jit.branchTest32(CCallHelpers::NonZero, Address(uid, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
+    Jump isAtom = jit.branchTest32(CCallHelpers::NonZero, Address(uid, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
     jit.load32(Address(uid, StringImpl::lengthMemoryOffset()), length);
-    Jump isWide = jit.branchTest32(CCallHelpers::Zero, Address(uid, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump isWide = jit.branchTest32(CCallHelpers::Zero, Address(uid, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.loadPtr(Address(uid, StringImpl::dataOffset()), characters);
     Jump hasCharacters = jit.jump();
 
@@ -1140,7 +1140,7 @@ static void loadNameOfKeyCell(StubAssembler& jit, const KeyedProbeRegisters& reg
     jit.load32(Address(key, JSRopeString::offsetOfLength()), length);
     loadSubstringBaseAndOffset(jit, key, uid, characters);
     jit.loadPtr(Address(uid, JSString::offsetOfValue()), uid);
-    jit.branchTest32(CCallHelpers::Zero, Address(uid, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(isPartOfWideText, &jit);
+    jit.branchTest32(CCallHelpers::Zero, Address(uid, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(isPartOfWideText, &jit);
     jit.addPtr(Address(uid, StringImpl::dataOffset()), characters);
 
     hasCharacters.link(&jit);

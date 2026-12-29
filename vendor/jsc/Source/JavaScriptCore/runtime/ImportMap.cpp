@@ -102,11 +102,11 @@ std::expected<URL, String> ImportMap::resolveImportMatch(const AtomString& norma
             if (matched->isNull())
                 return makeUnexpected("specifier is blocked"_s);
             auto afterPrefix = normalizedSpecifier.string().substring(length);
-            ASSERT(matched->string().endsWith('/'));
-            URL url { matched.value(), afterPrefix };
+            ASSERT(endsWith(matched->string(), '/'));
+            URL url { matched.value(), afterPrefix.impl() };
             if (!url.isValid())
                 return makeUnexpected("specifier is blocked"_s);
-            if (!url.string().startsWith(matched->string()))
+            if (!startsWith(url.string(), matched->string()))
                 return makeUnexpected("specifier is blocked"_s);
             return url;
         }
@@ -120,9 +120,9 @@ static URL parseURLLikeModuleSpecifier(const String& specifier, const URL& baseU
     // https://html.spec.whatwg.org/C#resolving-a-url-like-module-specifier
 
     if (specifier.startsWith('/') || specifier.startsWith("./"_s) || specifier.startsWith("../"_s))
-        return URL(baseURL, specifier);
+        return URL(baseURL, specifier.impl());
 
-    return URL { specifier };
+    return URL { specifier.impl() };
 }
 
 URL ImportMap::resolve(const String& specifier, const URL& baseURL)
@@ -136,7 +136,7 @@ URL ImportMap::resolve(const String& specifier, const URL& baseURL)
     dataLogLnIf(ImportMapInternal::verbose, "Resolve ", specifier, " with ", baseURL);
     for (auto& scope : m_scopesVector) {
         dataLogLnIf(ImportMapInternal::verbose, "    Scope ", scope);
-        if (scope == baseURL || (scope.string().endsWith('/') && baseURL.string().startsWith(scope.string()))) {
+        if (scope == baseURL || (endsWith(scope.string(), '/') && startsWith(baseURL.string(), scope.string()))) {
             dataLogLnIf(ImportMapInternal::verbose, "        Matching");
             auto result = resolveImportMatch(normalizedSpecifier, asURL, m_scopesMap.get(scope));
             if (!result)
@@ -186,18 +186,18 @@ static ImportMap::SpecifierMap sortAndNormalizeSpecifierMap(Ref<JSON::Object> im
     ImportMap::SpecifierMap normalized;
     for (auto& key : importsMap->keys()) {
         auto value = importsMap->getValue(key);
-        AtomString normalizedSpecifierKey = AtomString(normalizeSpecifierKey(key, baseURL, reporter));
+        AtomString normalizedSpecifierKey = AtomString(normalizeSpecifierKey(key.get(), baseURL, reporter));
         if (normalizedSpecifierKey.isNull())
             continue;
-        if (auto valueAsString = value->asString(); !valueAsString.isNull()) [[likely]] {
+        if (String valueAsString = value->asString(); !valueAsString.isNull()) [[likely]] {
             URL addressURL = parseURLLikeModuleSpecifier(valueAsString, baseURL);
             if (!addressURL.isValid()) [[unlikely]] {
                 reporter.reportWarning(makeString("value in specifier map cannot be parsed as URL "_s, valueAsString));
                 normalized.set(normalizedSpecifierKey, URL { });
                 continue;
             }
-            if (key.endsWith('/') && !addressURL.string().endsWith('/')) [[unlikely]] {
-                reporter.reportWarning(makeString("address "_s, addressURL.string(), " does not end with '/' while key "_s, key, " ends with '/'"_s));
+            if (endsWith(key, '/') && !endsWith(addressURL.string(), '/')) [[unlikely]] {
+                reporter.reportWarning(makeString("address "_s, protect(addressURL.string()), " does not end with '/' while key "_s, key, " ends with '/'"_s));
                 normalized.set(normalizedSpecifierKey, URL { });
                 continue;
             }
@@ -247,14 +247,14 @@ std::optional<Ref<ImportMap>> ImportMap::parseImportMapString(const SourceCode& 
         }
 
         // https://html.spec.whatwg.org/C#sorting-and-normalizing-scopes
-        for (auto& key : scopesMapObject->keys()) {
+        for (RefPtr key : scopesMapObject->keys()) {
             auto value = scopesMapObject->getValue(key);
             auto potentialSpecifierMap = value->asObject();
             if (!potentialSpecifierMap) {
                 reporter.reportError("scopes' value is not a map"_s);
                 return std::nullopt;
             }
-            URL scopePrefixURL { baseURL, key }; // Do not use parseURLLikeModuleSpecifier since we should accept non relative path.
+            URL scopePrefixURL { baseURL, key.get() }; // Do not use parseURLLikeModuleSpecifier since we should accept non relative path.
             dataLogLnIf(ImportMapInternal::verbose, "scope key ", key, " and URL ", scopePrefixURL);
             if (!scopePrefixURL.isValid()) [[unlikely]] {
                 reporter.reportWarning(makeString("scope key"_s, key, " was not parsable"_s));
@@ -277,7 +277,7 @@ std::optional<Ref<ImportMap>> ImportMap::parseImportMapString(const SourceCode& 
         // https://html.spec.whatwg.org/C#normalizing-a-module-integrity-map
         for (auto& key : integrityMap->keys()) {
             auto value = integrityMap->getValue(key);
-            URL integrityURL = parseURLLikeModuleSpecifier(key, baseURL);
+            URL integrityURL = parseURLLikeModuleSpecifier(key.get(), baseURL);
             if (integrityURL.isNull()) [[unlikely]] {
                 errorMessage.append("Integrity URL "_s);
                 errorMessage.append(key);
@@ -285,7 +285,7 @@ std::optional<Ref<ImportMap>> ImportMap::parseImportMapString(const SourceCode& 
                 continue;
             }
 
-            auto valueAsString = value->asString();
+            String valueAsString = value->asString();
             if (valueAsString.isNull()) [[unlikely]] {
                 errorMessage.append("Integrity value of "_s);
                 errorMessage.append(key);
@@ -309,8 +309,9 @@ String ImportMap::integrityForURL(const URL& url) const
 }
 
 // https://html.spec.whatwg.org/C/#merge-existing-and-new-import-maps
-void ImportMap::mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMap, const ImportMap::Reporter& reporter)
+void ImportMap::mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMapMoveIn, const ImportMap::Reporter& reporter)
 {
+    const Ref newImportMap = WTF::move(newImportMapMoveIn);
     // 1. Let newImportMapScopes be a deep copy of newImportMap's scopes.
     // 2. Let newImportMapImports be a deep copy of newImportMap's imports.
     //
@@ -381,7 +382,7 @@ void ImportMap::mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMap, con
         if (!iter.isNewEntry) {
             // 4.1.1. The user agent may report the removed rule as a warning to the
             // developer console.
-            reporter.reportWarning(makeString("An import map integrity rule for url '"_s, url.string(), "' was removed, as it conflicted with already defined integrity rules."_s));
+            reporter.reportWarning(makeString("An import map integrity rule for url '"_s, protect(url.string()), "' was removed, as it conflicted with already defined integrity rules."_s));
             // 4.1.2 Continue.
             continue;
         }

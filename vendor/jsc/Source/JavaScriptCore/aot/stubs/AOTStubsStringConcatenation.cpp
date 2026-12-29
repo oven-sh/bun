@@ -51,7 +51,7 @@ struct DeferredRopeLength {
     jit.loadPtr(Address(string, JSString::offsetOfValue()), flags);
     Jump isRope = jit.branchIfRopeStringImpl(flags);
     jit.load32(Address(flags, StringImpl::lengthMemoryOffset()), length);
-    jit.load32(Address(flags, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(flags, StringImpl::hashAndFlagsOffset()), flags);
     isEmpty.append(jit.branchTest32(CCallHelpers::Zero, length));
     return { isRope, jit.label(), string, flags, length };
 }
@@ -230,7 +230,7 @@ static void loadFiberOfRope(StubAssembler& jit, GPRReg string, unsigned fiber, G
             lastPieceIsRope = isRope;
         else
             other.append(isRope);
-        other.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        other.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         jit.load32(Address(impl, StringImpl::lengthMemoryOffset()), lengthOfPiece);
         other.append(jit.branch32(CCallHelpers::Above, lengthOfPiece, TrustedImm32(maxLengthOfPieceWrittenByStub)));
         if (index)
@@ -295,7 +295,7 @@ static void loadFiberOfRope(StubAssembler& jit, GPRReg string, unsigned fiber, G
             isAbsent = jit.branchTestPtr(CCallHelpers::Zero, impl);
         jit.loadPtr(Address(impl, JSString::offsetOfValue()), impl);
         slow.append(jit.branchIfRopeStringImpl(impl));
-        slow.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        slow.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         if (fiber == 2)
             isAbsent.link(&jit);
     }
@@ -577,7 +577,7 @@ static void joinStringBetweenConstantsAndReturn(StubAssembler& jit, GPRReg first
     auto addConstant = [&](GPRReg constant) {
         jit.loadPtr(Address(constant, JSString::offsetOfValue()), registers.scratch);
         jit.load32(Address(registers.scratch, StringImpl::lengthMemoryOffset()), lengthOfNext);
-        jit.load32(Address(registers.scratch, StringImpl::flagsOffset()), registers.scratch);
+        jit.load32(Address(registers.scratch, StringImpl::hashAndFlagsOffset()), registers.scratch);
         jit.and32(registers.scratch, registers.flags);
         slow.append(jit.branchAdd32(CCallHelpers::Overflow, lengthOfNext, registers.length));
     };

@@ -70,7 +70,7 @@ Structure* WebAssemblyArrayConstructor::createStructure(VM& vm, JSGlobalObject* 
 void WebAssemblyArrayConstructor::finishCreation(VM& vm, WebAssemblyArrayPrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Array"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
 }
 
 WebAssemblyArrayConstructor::WebAssemblyArrayConstructor(VM& vm, Structure* structure)

@@ -83,7 +83,6 @@ enum {
 #endif
 
 #if PLATFORM(IOS_FAMILY)
-extern const CFStringRef kSecCodeInfoUnique;
 
 OSStatus SecStaticCodeCreateWithPath(CFURLRef, SecCSFlags, SecStaticCodeRef * CF_RETURNS_RETAINED);
 OSStatus SecCodeCopySigningInformation(SecStaticCodeRef, SecCSFlags, CFDictionaryRef * CF_RETURNS_RETAINED);
@@ -145,12 +144,6 @@ CF_RETURNS_RETAINED CFPropertyListRef SecTrustCopyPropertyListRepresentation(Sec
 CF_RETURNS_RETAINED SecTrustRef SecTrustCreateFromPropertyListRepresentation(CFPropertyListRef trustPlist, CFErrorRef *);
 #endif
 
-CF_RETURNS_RETAINED CFDictionaryRef SecTrustCopyInfo(SecTrustRef);
-
 OSStatus SecTrustSetClientAuditToken(SecTrustRef, CFDataRef);
-
-extern const CFStringRef kSecTrustInfoExtendedValidationKey;
-extern const CFStringRef kSecTrustInfoCompanyNameKey;
-extern const CFStringRef kSecTrustInfoRevocationKey;
 
 WTF_EXTERN_C_END

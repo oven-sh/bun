@@ -71,6 +71,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <wtf/spi/cocoa/MachVMSPI.h>
+#include <wtf/spi/darwin/SandboxSPI.h>
 #endif
 
 #if USE(INLINE_JIT_PERMISSIONS_API)
@@ -145,6 +146,11 @@ NODELETE static bool isJITEnabled()
     return jitEnabled;
 }
 
+bool ExecutableAllocator::isJITAllowedForProcess()
+{
+    return isJITEnabled();
+}
+
 void ExecutableAllocator::disableJIT()
 {
     ASSERT(!g_jscConfig.fixedVMPoolExecutableAllocator);
@@ -184,7 +190,12 @@ void ExecutableAllocator::disableJIT()
         int flags = MAP_PRIVATE | MAP_ANON | (Options::useJITCage() ? MAP_EXECUTABLE_FOR_JIT_WITH_JIT_CAGE : MAP_EXECUTABLE_FOR_JIT);
         void* allocation = mmap(nullptr, size, protection, flags, fd, 0);
         const void* executableMemoryAllocationFailure = reinterpret_cast<void*>(-1);
-        RELEASE_ASSERT_WITH_MESSAGE(allocation && allocation != executableMemoryAllocationFailure, "We should not have allocated executable memory before disabling the JIT.");
+        if (allocation == executableMemoryAllocationFailure) {
+            // An older OS sandbox profile can still deny JIT memory, so there is nothing to consume.
+            RELEASE_ASSERT_WITH_MESSAGE(sandbox_check(getpid(), "dynamic-code-generation", static_cast<enum sandbox_filter_type>(SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT)) == 1, "Allocating executable memory should only fail here when the sandbox denies dynamic-code-generation.");
+            return;
+        }
+        RELEASE_ASSERT_WITH_MESSAGE(allocation, "We should not have allocated executable memory before disabling the JIT.");
         RELEASE_ASSERT_WITH_MESSAGE(!munmap(allocation, size), "Unmapping executable memory should succeed so we do not have any executable memory in the address space");
         RELEASE_ASSERT_WITH_MESSAGE(mmap(nullptr, size, protection, flags, fd, 0) == executableMemoryAllocationFailure, "Allocating executable memory should fail after disableJIT() is called.");
     }
@@ -1590,7 +1601,7 @@ void dumpJITMemory(const void* dst, const void* src, size_t size)
             if (fd == -1) {
                 String path { Options::dumpJITMemoryPath() };
                 path = makeStringByReplacingAll(path, "%pid"_s, String::number(getCurrentProcessID()));
-                fd = posixOpen(FileSystem::fileSystemRepresentation(path), O_CREAT | O_TRUNC | O_APPEND | O_WRONLY | O_EXLOCK | O_NONBLOCK, 0666);
+                fd = posixOpen(FileSystem::fileSystemRepresentation(path.impl()), O_CREAT | O_TRUNC | O_APPEND | O_WRONLY | O_EXLOCK | O_NONBLOCK, 0666);
                 RELEASE_ASSERT(fd != -1);
             }
             auto writeSpan = buffer->mutableSpan().first(offset);

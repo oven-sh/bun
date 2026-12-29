@@ -458,7 +458,7 @@ public:
         String text = isName ? nameWith(characters, hash) : String(StringImpl::tryCreate(characters, hash));
         if (text.isNull()) [[unlikely]]
             return nullptr;
-        JSString* key = jsNontrivialString(vm, WTF::move(text));
+        JSString* key = jsNontrivialString(vm, text.releaseImpl());
         if (!canEncode(key)) [[unlikely]]
             return key;
         addCachedKey(key, hash);

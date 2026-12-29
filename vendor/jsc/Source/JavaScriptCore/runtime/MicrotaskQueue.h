@@ -190,6 +190,18 @@ public:
 
     bool canEnqueueWithoutExpanding() const { return m_queue.canAppendWithoutExpanding(); }
 
+    void prefetchUpcomingTaskArguments() const
+    {
+        static constexpr size_t distance = 16;
+        if (m_queue.size() <= distance)
+            return;
+        auto& task = *(m_queue.begin() + distance);
+        for (JSValue value : task.arguments().first<2>()) {
+            if (value && value.isCell())
+                __builtin_prefetch(value.asCell());
+        }
+    }
+
     void enqueueWithoutExpanding(QueuedTask&& task)
     {
         m_queue.uncheckedAppend(WTF::move(task));
@@ -282,6 +294,10 @@ public:
         ASSERT(!task.isJSMicrotaskDispatcher());
         m_queue.enqueueWithoutExpanding(WTF::move(task));
     }
+
+    // Call from jobs whose cells were last touched a whole pass through the queue earlier, as when many promise
+    // chains interleave. Jobs whose cells are still in cache, such as async function resumption, should not.
+    void prefetchUpcomingJobs() const { m_queue.prefetchUpcomingTaskArguments(); }
 
     bool isEmpty() const
     {

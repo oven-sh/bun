@@ -38,10 +38,13 @@ enum class RepatchingFlag : uint8_t {
     Atomic = 1 << 0,
     Memcpy = 1 << 1, // or JITMemcpy
     Flush = 1 << 2,
+    // The caller holds a JITWriteScope, so JIT memory is already writable from this thread.
+    Writable = 1 << 3,
 };
 
 using RepatchingInfo = WTF::ConstexprOptionSet<RepatchingFlag>;
 constexpr RepatchingInfo jitMemcpyRepatch = RepatchingInfo { };
+constexpr RepatchingInfo jitMemcpyRepatchWritable = RepatchingInfo { RepatchingFlag::Writable };
 constexpr RepatchingInfo jitMemcpyRepatchAtomic = RepatchingInfo { RepatchingFlag::Atomic };
 constexpr RepatchingInfo jitMemcpyRepatchFlush = RepatchingInfo { RepatchingFlag::Flush };
 constexpr RepatchingInfo memcpyRepatchFlush = RepatchingInfo { RepatchingFlag::Memcpy, RepatchingFlag::Flush };

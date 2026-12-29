@@ -77,7 +77,7 @@ Structure* WebAssemblySuspendErrorConstructor::createStructure(VM& vm, JSGlobalO
 void WebAssemblySuspendErrorConstructor::finishCreation(VM& vm, WebAssemblySuspendErrorPrototype* prototype)
 {
     Base::finishCreation(vm, 1, "SuspendError"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
 }
 
 WebAssemblySuspendErrorConstructor::WebAssemblySuspendErrorConstructor(VM& vm, Structure* structure)

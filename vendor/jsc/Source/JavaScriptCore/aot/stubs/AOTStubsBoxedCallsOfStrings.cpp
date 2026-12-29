@@ -73,7 +73,7 @@ void emitStringCodeUnitAt(StubAssembler& jit, GPRReg scratch, JumpList& callsHos
     JumpList isNotSubstring;
     isOutside.append(jit.branch32(CCallHelpers::AboveOrEqual, argumentGPR(0), Address(impl, StringImpl::lengthMemoryOffset())));
     jit.zeroExtend32ToWord(argumentGPR(0), unit);
-    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.loadPtr(Address(impl, StringImpl::dataOffset()), impl);
     jit.load8(BaseIndex(impl, unit, CCallHelpers::TimesOne), unit);
     Label boxesUnit = jit.label();
@@ -84,7 +84,7 @@ void emitStringCodeUnitAt(StubAssembler& jit, GPRReg scratch, JumpList& callsHos
     loadSubstringCharacters(jit, thisGPR, impl, trail, unit, isNotSubstring);
     isOutside.append(jit.branch32(CCallHelpers::AboveOrEqual, argumentGPR(0), unit));
     jit.zeroExtend32ToWord(argumentGPR(0), unit);
-    Jump pieceIs16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump pieceIs16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.load8(BaseIndex(trail, unit, CCallHelpers::TimesOne), unit);
     jit.jump().linkTo(boxesUnit, &jit);
     pieceIs16Bit.link(&jit);

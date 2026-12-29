@@ -255,10 +255,15 @@ void Node::convertToIdentityOn(Node* child)
 
 void Node::convertToLazyJSConstant(Graph& graph, LazyJSValue value)
 {
+    if (value.kind() == LazyJSValue::KnownValue) {
+        graph.convertToConstant(this, value.value());
+        return;
+    }
     m_op = LazyJSConstant;
     m_flags &= ~NodeMustGenerate;
     m_opInfo = graph.m_lazyJSValues.add(value);
     children.reset();
+    m_prediction = value.speculatedType();
 }
 
 void Node::convertToNewArrayBuffer(FrozenValue* immutableButterfly)
@@ -493,7 +498,7 @@ void Node::convertToObjectDefinePropertyFromFields(Graph& graph, Edge target, Ed
 
 void Node::convertToPutByIdDirect(Graph& graph, Edge base, Edge value, CacheableIdentifier identifier, ECMAMode ecmaMode)
 {
-    ASSERT(op() == DefineDataProperty);
+    ASSERT(op() == DefineDataProperty || op() == PutByValDirect);
     for (unsigned i = 0; i < numChildren(); ++i)
         graph.varArgChild(this, i) = Edge();
 
@@ -520,7 +525,7 @@ void Node::convertToRegExpTestInline(FrozenValue* globalObject, FrozenValue* reg
 void Node::convertToGetByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == GetByVal || op() == GetByValMegamorphic);
-    bool isMegamorphic = op() == GetByValMegamorphic && canUseMegamorphicGetById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == GetByValMegamorphic && canUseMegamorphicGetById(identifier.uid());
     Edge base = graph.varArgChild(this, 0);
     ASSERT(base.useKind() == ObjectUse || (op() == GetByValMegamorphic && base.useKind() == CellUse));
     for (unsigned i = 0; i < numChildren(); ++i) {
@@ -538,7 +543,7 @@ void Node::convertToGetByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier id
 void Node::convertToPutByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == PutByVal || op() == PutByValMegamorphic);
-    bool isMegamorphic = op() == PutByValMegamorphic && canUseMegamorphicPutById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == PutByValMegamorphic && canUseMegamorphicPutById(identifier.uid());
     Edge base = graph.child(this, 0);
     Edge value = graph.child(this, 2);
     ASSERT(base.useKind() == CellUse);
@@ -557,7 +562,7 @@ void Node::convertToPutByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier id
 void Node::convertToInByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier identifier)
 {
     ASSERT(op() == InByVal || op() == InByValMegamorphic);
-    bool isMegamorphic = op() == InByValMegamorphic && canUseMegamorphicInById(graph.m_vm, identifier.uid());
+    bool isMegamorphic = op() == InByValMegamorphic && canUseMegamorphicInById(identifier.uid());
     Edge base = graph.child(this, 0);
     ASSERT(base.useKind() == CellUse);
     setOpAndDefaultFlags(isMegamorphic ? InByIdMegamorphic : InById);
@@ -566,12 +571,24 @@ void Node::convertToInByIdMaybeMegamorphic(Graph& graph, CacheableIdentifier ide
     m_opInfo = identifier;
 }
 
-String Node::tryGetString(Graph& graph)
+void Node::convertToDeleteById(CacheableIdentifier identifier)
+{
+    ASSERT(op() == DeleteByVal);
+    ECMAMode mode = ecmaMode();
+    Edge base = child1();
+    setOpAndDefaultFlags(DeleteById);
+    children.setChild1(base);
+    children.setChild2(Edge());
+    m_opInfo = identifier;
+    m_opInfo2 = mode.value();
+}
+
+String Node::tryGetString(unsigned maxLength)
 {
     if (hasConstant())
-        return constant()->tryGetString(graph);
+        return constant()->tryGetString(maxLength);
     if (hasLazyJSValue())
-        return lazyJSValue().tryGetString(graph);
+        return lazyJSValue().tryGetString(maxLength);
     return String();
 }
 

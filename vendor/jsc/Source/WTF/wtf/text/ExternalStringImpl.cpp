@@ -72,42 +72,38 @@ WTF_EXPORT_PRIVATE Ref<ExternalStringImpl> ExternalStringImpl::createStatic(std:
 
 
 ExternalStringImpl::ExternalStringImpl(std::span<const Latin1Character> characters, void* ctx, ExternalStringImplFreeFunction&& free)
-    : StringImpl(characters, ConstructWithoutCopying)
+    : StringImpl(characters, ConstructWithoutCopying, BufferExternal)
     , m_free(WTF::move(free))
 {
     ASSERT(m_free);
     m_freeCtx = ctx;
-    m_hashAndFlags = (m_hashAndFlags & ~s_hashMaskBufferOwnership) | BufferExternal;
 }
 
 
 ExternalStringImpl::ExternalStringImpl(std::span<const char16_t> characters, void* ctx, ExternalStringImplFreeFunction&& free)
-    : StringImpl(characters, ConstructWithoutCopying)
+    : StringImpl(characters, ConstructWithoutCopying, BufferExternal)
     , m_free(WTF::move(free))
 {
     ASSERT(m_free);
     m_freeCtx = ctx;
-    m_hashAndFlags = (m_hashAndFlags & ~s_hashMaskBufferOwnership) | BufferExternal;
 }
 
 ExternalStringImpl::ExternalStringImpl(std::span<const Latin1Character> characters, ExternalStringImplFreeFunction&& free)
-    : StringImpl(characters, ConstructWithoutCopying)
+    : StringImpl(characters, ConstructWithoutCopying, BufferExternal)
     , m_free(WTF::move(free))
 {
     ASSERT(m_free);
     m_freeCtx = nullptr;
-    m_hashAndFlags = (m_hashAndFlags & ~s_hashMaskBufferOwnership) | BufferExternal;
-    m_refCount |= s_refCountFlagIsStaticString;
+    m_state.exchangeOr<MemoryOrder::Relaxed>(State(s_refCountFlagIsStaticString, 0).bits());
 }
 
 ExternalStringImpl::ExternalStringImpl(std::span<const char16_t> characters, ExternalStringImplFreeFunction&& free)
-    : StringImpl(characters, ConstructWithoutCopying)
+    : StringImpl(characters, ConstructWithoutCopying, BufferExternal)
     , m_free(WTF::move(free))
 {
     ASSERT(m_free);
     m_freeCtx = nullptr;
-    m_hashAndFlags = (m_hashAndFlags & ~s_hashMaskBufferOwnership) | BufferExternal;
-    m_refCount |= s_refCountFlagIsStaticString;
+    m_state.exchangeOr<MemoryOrder::Relaxed>(State(s_refCountFlagIsStaticString, 0).bits());
 }
 
 void ExternalStringImpl::releaseBufferEarly()

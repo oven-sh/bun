@@ -199,7 +199,7 @@ class CppBackendDispatcherImplementationGenerator(CppGenerator):
                 'keyedSetMethod': CppGenerator.cpp_setter_method_for_type(_type),
                 'parameterKey': parameter.parameter_name,
                 'parameterName': parameter_name,
-                'parameterValue': parameter_value,
+                'parameterValue': CppGenerator.cpp_setter_argument(CppGenerator.cpp_setter_method_for_type(_type), parameter_value),
             }
 
             callback_parameters.append('%s %s' % (CppGenerator.cpp_type_for_command_return_argument(_type, parameter.is_optional), parameter_name))
@@ -324,7 +324,7 @@ class CppBackendDispatcherImplementationGenerator(CppGenerator):
                 'keyedSetMethod': CppGenerator.cpp_setter_method_for_type(_type),
                 'parameterKey': parameter.parameter_name,
                 'parameterName': parameter_name,
-                'parameterValue': parameter_value,
+                'parameterValue': CppGenerator.cpp_setter_argument(CppGenerator.cpp_setter_method_for_type(_type), parameter_value),
             }
 
             if parameter.is_optional:
@@ -386,10 +386,11 @@ class CppBackendDispatcherImplementationGenerator(CppGenerator):
         if len(command.call_parameters) == 0:
             lines.append('void %(domainName)sBackendDispatcher::%(commandName)s(long protocol_requestId, RefPtr<JSON::Object>&&)' % command_args)
         else:
-            lines.append('void %(domainName)sBackendDispatcher::%(commandName)s(long protocol_requestId, RefPtr<JSON::Object>&& protocol_parameters)' % command_args)
+            lines.append('void %(domainName)sBackendDispatcher::%(commandName)s(long protocol_requestId, RefPtr<JSON::Object>&& protocol_parametersMoveIn)' % command_args)
         lines.append('{')
 
         if len(command.call_parameters) > 0:
+            lines.append('    const auto protocol_parameters = WTF::move(protocol_parametersMoveIn);')
             lines.append(Template(CppTemplates.BackendDispatcherImplementationPrepareCommandArguments).substitute(None, **command_args))
 
         if self.model().framework.setting('alternate_dispatchers', False):

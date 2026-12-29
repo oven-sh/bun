@@ -895,7 +895,7 @@ void Procedure::setIonGraphPasses(Ref<JSON::Array>&& array)
 void Procedure::appendIonGraphPass(ASCIILiteral passName)
 {
     auto pass = JSON::Object::create();
-    pass->setString("name"_s, makeString("B3: "_s, passName));
+    pass->setString("name"_s, makeString("B3: "_s, passName).releaseImpl());
     {
         auto ionGraph = JSON::Object::create();
         auto ionBlocks = JSON::Array::create();
@@ -956,7 +956,7 @@ void Procedure::appendIonGraphPass(ASCIILiteral passName)
                 instruction->setArray("inputs"_s, WTF::move(inputs));
                 instruction->setArray("uses"_s, JSON::Array::create());
                 instruction->setArray("memInputs"_s, JSON::Array::create());
-                instruction->setString("type"_s, WTF::move(type));
+                instruction->setString("type"_s, type.releaseImpl());
 
                 instructions->pushObject(WTF::move(instruction));
             }

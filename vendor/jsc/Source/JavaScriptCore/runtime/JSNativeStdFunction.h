@@ -69,7 +69,7 @@ public:
 
     inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
-    const NativeStdFunction& function() { return m_function; }
+    const NativeStdFunction& function() LIFETIME_BOUND { return m_function; }
 
 private:
     JSNativeStdFunction(VM& vm, NativeExecutable* executable, JSGlobalObject* globalObject, Structure* structure, NativeStdFunction&& function, auto... captures)

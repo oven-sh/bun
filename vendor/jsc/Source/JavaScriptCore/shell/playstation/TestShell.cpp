@@ -65,10 +65,11 @@ extern "C" void preTest()
 extern "C" int runTest(int argc, char* argv[])
 {
     CommandLine options(argc, argv);
+    options.m_destroyVM = true;
     processConfigFile(Options::configFile(), "jsc"_s);
 
     return runJSC(
-        options, true,
+        options, false,
         [&](VM& vm, GlobalObject* globalObject, bool& success) {
             UNUSED_PARAM(vm);
             runWithOptions(globalObject, options, success);

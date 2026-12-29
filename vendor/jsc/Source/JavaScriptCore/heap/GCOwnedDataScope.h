@@ -29,6 +29,7 @@
 #include "JSCell.h"
 #include "VM.h"
 #include <wtf/text/StringView.h>
+#include <wtf/text/WTFString.h>
 
 namespace JSC {
 
@@ -102,13 +103,28 @@ public:
     T operator->() LIFETIME_BOUND requires (std::is_pointer_v<T>) { return data; }
     const T operator->() const LIFETIME_BOUND requires (std::is_pointer_v<T>) { return data; }
 
-    auto operator[](unsigned index) const LIFETIME_BOUND { return data[index]; }
+    const std::remove_reference_t<T>& operator*() const LIFETIME_BOUND requires (!std::is_pointer_v<T>) { return data; }
 
-    // Convenience conversion for String -> StringView
-    operator StringView() const LIFETIME_BOUND requires (std::is_same_v<std::decay_t<T>, String>) { return data; }
+    auto operator[](unsigned index) const LIFETIME_BOUND requires (!WTF::StringImplPointerLike<T>) { return data[index]; }
+    auto operator[](unsigned index) const LIFETIME_BOUND requires (WTF::StringImplPointerLike<T>) { return WTF::codeUnitAt(data, index); }
+
+    // Convenience conversion for RefPtr<StringImpl> -> StringView
+    operator StringView() const LIFETIME_BOUND requires (std::is_same_v<std::remove_cvref_t<T>, RefPtr<StringImpl>>) { return StringView { data }; }
+    explicit operator bool() const requires (std::is_same_v<std::remove_cvref_t<T>, RefPtr<StringImpl>>) { return !!data; }
 
     const JSCell* owner { nullptr };
     SUPPRESS_UNCOUNTED_MEMBER T data { };
 };
 
-}
+} // namespace JSC
+
+namespace WTF {
+
+template<typename T> requires StringImplPointerLike<T>
+struct StringImplPointerLikeTraits<JSC::GCOwnedDataScope<T>> {
+    static constexpr bool value = true;
+    using PointeeType = StringImplPointeeType<T>;
+    static StringImpl* toImpl(const JSC::GCOwnedDataScope<T>& scope) { return toStringImplPointer(scope.data); }
+};
+
+} // namespace WTF

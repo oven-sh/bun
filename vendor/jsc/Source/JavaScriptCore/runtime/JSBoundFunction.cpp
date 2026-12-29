@@ -285,7 +285,7 @@ JSString* JSBoundFunction::nameSlow(VM& vm)
     while (true) {
 #if ENABLE(AOT)
         if (isSlimClosureType(cursor->type())) {
-            terminal = jsString(vm, AOT::CompiledCallee::name(cursor));
+            terminal = jsString(vm, AOT::CompiledCallee::name(cursor).releaseImpl());
             break;
         }
 #endif
@@ -319,7 +319,7 @@ JSString* JSBoundFunction::nameSlow(VM& vm)
             if (builder.hasOverflowed())
                 terminal = jsEmptyString(vm);
             else
-                terminal = jsNontrivialString(vm, WTF::move(builder).toString());
+                terminal = jsNontrivialString(vm, WTF::move(builder).toString().releaseImpl());
         }
     }
 

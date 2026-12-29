@@ -46,11 +46,13 @@ namespace Mya {
 using JSC::Corpse::Address;
 using JSC::Corpse::Snapshot;
 
-// Dispatches `p[/<format>] <expression>`. The only expression understood so
-// far is `&<symbol>`, which resolves the symbol in the snapshot in use.
-// `format` is the text after the '/', empty when none was given.
-static void print(const CommandInvocation& invocation, Lexer& lex)
+// command: print ... | p ... | p/x ...
+static void doPrint(const CommandInvocation& invocation, Lexer& lex)
 {
+    // Dispatches `p[/<format>] <expression>`. The only expression understood so
+    // far is `&<symbol>`, which resolves the symbol in the snapshot in use.
+    // `format` is the text after the '/', empty when none was given.
+
     std::string_view format = invocation.format;
     bool hex = false;
     if (!format.empty()) {
@@ -96,7 +98,7 @@ void registerPrintCommands(CommandRegistry& registry)
         .names = { "p"_s, "print"_s },
         .overview = "p[/x] &<symbol>           Print a symbol's address, /x for hex"_s,
         .takesFormat = true,
-        .run = print,
+        .run = doPrint,
     });
 }
 

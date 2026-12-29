@@ -68,7 +68,7 @@ void loadSubstringCharacters(StubAssembler& jit, GPRReg string, GPRReg impl, GPR
     jit.load32(Address(string, JSRopeString::offsetOfLength()), length);
     loadSubstringBaseAndOffset(jit, string, impl, characters);
     jit.loadPtr(Address(impl, JSString::offsetOfValue()), impl);
-    Jump is8Bit = jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is8Bit = jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.lshift64(TrustedImm32(1), characters);
     is8Bit.link(&jit);
     jit.addPtr(Address(impl, StringImpl::dataOffset()), characters);
@@ -79,7 +79,7 @@ void load8BitCharactersOfSubstring(StubAssembler& jit, GPRReg string, GPRReg fib
     isOther.append(jit.branchTestPtr(CCallHelpers::Zero, fiber, TrustedImm32(JSRopeString::isSubstringInPointer)));
     loadSubstringBaseAndOffset(jit, string, fiber, offset);
     jit.loadPtr(Address(fiber, JSString::offsetOfValue()), fiber);
-    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), fiber);
     jit.addPtr(offset, fiber);
 }
@@ -217,7 +217,7 @@ void searchForAtom(StubAssembler& jit, const AtomSearch& search, JumpList& isFou
     jit.loadPtr(Address(element, JSString::offsetOfValue()), impl);
     isFound.append(jit.branchPtr(CCallHelpers::Equal, impl, search.atom));
     Jump isRope = jit.branchIfRopeStringImpl(impl);
-    jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom())).linkTo(passOver, &jit);
+    jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsAtom())).linkTo(passOver, &jit);
     isRope.link(&jit);
 }
 
@@ -237,7 +237,7 @@ void loadFirstCharactersOfRope(StubAssembler& jit, GPRReg string, GPRReg piece, 
     Label next = jit.label();
     jit.loadPtr(Address(piece, JSString::offsetOfValue()), word);
     Jump isRope = jit.branchIfRopeStringImpl(word);
-    isUnknown.append(jit.branchTest32(CCallHelpers::Zero, Address(word, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isUnknown.append(jit.branchTest32(CCallHelpers::Zero, Address(word, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     isUnknown.append(jit.branchTest32(CCallHelpers::Zero, Address(word, StringImpl::lengthMemoryOffset())));
     jit.loadPtr(Address(word, StringImpl::dataOffset()), characters);
     Jump isLoaded = jit.jump();
@@ -252,7 +252,7 @@ void loadFirstCharactersOfRope(StubAssembler& jit, GPRReg string, GPRReg piece, 
     const GPRReg base = word;
     loadSubstringBaseAndOffset(jit, piece, base, characters);
     jit.loadPtr(Address(base, JSString::offsetOfValue()), base);
-    isUnknown.append(jit.branchTest32(CCallHelpers::Zero, Address(base, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isUnknown.append(jit.branchTest32(CCallHelpers::Zero, Address(base, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.addPtr(Address(base, StringImpl::dataOffset()), characters);
     isLoaded.link(&jit);
 }

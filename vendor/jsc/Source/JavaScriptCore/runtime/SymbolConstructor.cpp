@@ -62,12 +62,12 @@ SymbolConstructor::SymbolConstructor(VM& vm, Structure* structure)
 }
 
 #define INITIALIZE_WELL_KNOWN_SYMBOLS(name) \
-putDirectWithoutTransition(vm, Identifier::fromString(vm, #name ""_s), Symbol::create(vm, static_cast<SymbolImpl&>(*vm.propertyNames->name##Symbol.impl())), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+putDirectWithoutTransition(vm, Identifiers::name##Atom(), Symbol::create(vm, static_cast<SymbolImpl&>(*Identifiers::name##Symbol().impl())), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
 void SymbolConstructor::finishCreation(VM& vm, SymbolPrototype* prototype)
 {
-    Base::finishCreation(vm, 0, vm.propertyNames->Symbol.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    Base::finishCreation(vm, 0, Identifiers::SymbolAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
     JSC_COMMON_PRIVATE_IDENTIFIERS_EACH_WELL_KNOWN_SYMBOL(INITIALIZE_WELL_KNOWN_SYMBOLS)
 }
@@ -89,7 +89,7 @@ JSC_DEFINE_HOST_FUNCTION(callSymbol, (JSGlobalObject* globalObject, CallFrame* c
     auto value = string->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    return JSValue::encode(Symbol::createWithDescription(vm, value, string));
+    return JSValue::encode(Symbol::createWithDescription(vm, value->get(), string));
 }
 
 JSC_DEFINE_HOST_FUNCTION(constructSymbol, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -109,7 +109,7 @@ JSC_DEFINE_HOST_FUNCTION(symbolConstructorFor, (JSGlobalObject* globalObject, Ca
     auto string = stringKey->value(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
-    return JSValue::encode(Symbol::create(vm, protect(vm.symbolRegistry())->symbolForKey(string)));
+    return JSValue::encode(Symbol::create(vm, SymbolRegistry::symbolForKey(*string->get())));
 }
 
 const ASCIILiteral SymbolKeyForTypeError { "Symbol.keyFor requires that the first argument be a symbol"_s };
@@ -125,10 +125,10 @@ JSC_DEFINE_HOST_FUNCTION(symbolConstructorKeyFor, (JSGlobalObject* globalObject,
 
     PrivateName privateName = asSymbol(symbolValue)->privateName();
     SymbolImpl& uid = privateName.uid();
-    if (!uid.symbolRegistry())
+    if (!uid.isRegistered())
         return JSValue::encode(jsUndefined());
 
-    ASSERT(uid.symbolRegistry() == &vm.symbolRegistry());
+    ASSERT(!uid.isPrivate());
     ASSERT(!uid.isNullSymbol());
     return JSValue::encode(asSymbol(symbolValue)->description(vm));
 }

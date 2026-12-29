@@ -219,7 +219,7 @@ static std::optional<ModuleID> moduleFromArgument(JSGlobalObject* globalObject, 
     if (!id.isInt32() || id.asInt32() < 1 || static_cast<size_t>(id.asInt32()) >= recordCount) {
         String text = id.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
-        throwVMRangeError(globalObject, scope, makeString("there is no module "_s, text));
+        throwVMRangeError(globalObject, scope, makeString("there is no module "_s, text).impl());
         return std::nullopt;
     }
     return ModuleID(static_cast<uint32_t>(id.asInt32() - 1));
@@ -273,10 +273,10 @@ JSC_DEFINE_HOST_FUNCTION(functionAOTOperationCount, (JSGlobalObject* globalObjec
         if (name != nameOf(entry))
             continue;
         if (!countsCallsOf(entry))
-            return throwVMError(globalObject, scope, makeString("the calls of "_s, name, " are not counted"_s));
+            return throwVMError(globalObject, scope, makeString("the calls of "_s, name, " are not counted"_s).impl());
         return JSValue::encode(jsNumber(static_cast<double>(counts->numberOfCalls(entry))));
     }
-    return throwVMError(globalObject, scope, makeString("there is no operation "_s, name));
+    return throwVMError(globalObject, scope, makeString("there is no operation "_s, name).impl());
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionAOTRuntimeCounters, (JSGlobalObject* globalObject, CallFrame*))
@@ -335,7 +335,7 @@ JSC_DEFINE_HOST_FUNCTION(functionAOTMarksOfObject, (JSGlobalObject* globalObject
         if (holds)
             words.append(words.isEmpty() ? ""_s : " "_s, word);
     }
-    return JSValue::encode(jsString(vm, words.toString()));
+    return JSValue::encode(jsString(vm, words.toString().impl()));
 }
 
 // A DOOR LEFT OPEN ON PURPOSE, for red controls alone: the value goes into the slot of the field with no look at the type that the slot is held to, as no road of the run time lets it.
@@ -431,7 +431,7 @@ JSC_DEFINE_HOST_FUNCTION(functionAOTSpoilResumeAddresses, (JSGlobalObject* globa
             return IterationStatus::Continue;
         });
     }
-    return JSValue::encode(jsString(vm, places.toString()));
+    return JSValue::encode(jsString(vm, places.toString().impl()));
 }
 
 // For ARM64, where the unit of the offset is an instruction.
@@ -450,7 +450,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFilesInRequireCache, (JSGlobalObject* globalObj
         if (findModule(path))
             files.append(files.isEmpty() ? ""_s : ","_s, path);
     });
-    return JSValue::encode(jsString(globalObject->vm(), files.toString()));
+    return JSValue::encode(jsString(globalObject->vm(), files.toString().impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionDeleteRequireCacheEntry, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -460,7 +460,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDeleteRequireCacheEntry, (JSGlobalObject* globa
     RETURN_IF_EXCEPTION(scope, { });
     std::optional<ModuleID> module = findModule(key);
     if (!module)
-        return throwVMError(globalObject, scope, makeString("there is no module "_s, key));
+        return throwVMError(globalObject, scope, makeString("there is no module "_s, key).impl());
     didDeleteRequireCacheEntry(globalObject, *module);
     RETURN_IF_EXCEPTION(scope, { });
     return JSValue::encode(jsUndefined());
@@ -754,8 +754,8 @@ static void createModuleObject(JSGlobalObject* globalObject, JSString* path, Mod
     module->putDirect(vm, Identifier::fromString(vm, "numberInImage"_s), jsNumber(number.index()), hidden);
     module->putDirect(vm, Identifier::fromString(vm, "listedChildren"_s), children, hidden);
     if (traits.contains(ModuleObjectTrait::HasExportsVariable))
-        module->putDirectCustomAccessor(vm, vm.propertyNames->exports, CustomGetterSetter::create(vm, getExportsOfModuleObject, setExportsOfModuleObject), PropertyAttribute::CustomValue | 0);
-    module->putDirect(vm, vm.propertyNames->id, traits.contains(ModuleObjectTrait::IsMain) ? jsString(vm, String("."_s)) : path);
+        module->putDirectCustomAccessor(vm, Identifiers::exportsAtom(), CustomGetterSetter::create(vm, getExportsOfModuleObject, setExportsOfModuleObject), PropertyAttribute::CustomValue | 0);
+    module->putDirect(vm, Identifiers::idAtom(), traits.contains(ModuleObjectTrait::IsMain) ? jsString(vm, String("."_s).releaseImpl()) : path);
     module->putDirect(vm, Identifier::fromString(vm, "filename"_s), path);
     module->putDirect(vm, Identifier::fromString(vm, "loaded"_s), jsBoolean(true));
     module->putDirectCustomAccessor(vm, Identifier::fromString(vm, "children"_s), CustomGetterSetter::create(vm, getChildrenOfModuleObject, nullptr), PropertyAttribute::CustomValue | PropertyAttribute::ReadOnly);
@@ -784,7 +784,7 @@ static JSValue requireSpecifier(JSGlobalObject* globalObject, JSObject*, JSValue
         if (std::optional<ModuleID> module = findModule(text))
             RELEASE_AND_RETURN(scope, requireModule(globalObject, *module));
     }
-    throwException(globalObject, scope, createError(globalObject, makeString("Cannot find module '"_s, text, '\'')));
+    throwException(globalObject, scope, createError(globalObject, makeString("Cannot find module '"_s, text, '\'').impl()));
     return { };
 }
 
@@ -806,9 +806,9 @@ static JSValue resolveSpecifier(JSGlobalObject* globalObject, JSObject*, JSValue
     switch (form) {
     case ResolvedSpecifierForm::Path:
     case ResolvedSpecifierForm::PathForRequire:
-        return jsString(vm, text);
+        return jsString(vm, text.impl());
     case ResolvedSpecifierForm::URL:
-        return jsString(vm, makeString("file://"_s, text));
+        return jsString(vm, makeString("file://"_s, text).releaseImpl());
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
@@ -817,7 +817,7 @@ static bool hasESModuleMarker(JSGlobalObject* globalObject, JSObject* exports)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const Identifier& markerName = vm.propertyNames->__esModule;
+    const Identifier& markerName = Identifiers::__esModuleAtom();
 
     PropertySlot slot(exports, PropertySlot::InternalMethodType::VMInquiry, &vm);
     bool isFound = exports->getPropertySlot(globalObject, markerName, slot);
@@ -829,7 +829,7 @@ static void captureCommonJSExports(JSGlobalObject* globalObject, SyntheticExport
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const Identifier& defaultName = vm.propertyNames->defaultKeyword;
+    const Identifier& defaultName = Identifiers::defaultAtom();
 
     JSObject* exports = value.getObject();
     if (!exports) {
@@ -845,10 +845,10 @@ static void captureCommonJSExports(JSGlobalObject* globalObject, SyntheticExport
     exports->methodTable()->getOwnPropertyNames(exports, globalObject, properties, hasMarker ? DontEnumPropertiesMode::Exclude : DontEnumPropertiesMode::Include);
     RETURN_IF_EXCEPTION(scope, void());
 
-    const Identifier& omittedName = hasMarker ? vm.propertyNames->__esModule : defaultName;
+    const Identifier& omittedName = hasMarker ? Identifiers::__esModuleAtom() : defaultName;
     bool hasDefault = false;
     for (auto& property : properties) {
-        if (property == vm.propertyNames->constructor || property == omittedName)
+        if (property == Identifiers::constructorAtom() || property == omittedName)
             continue;
 
         PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
@@ -898,7 +898,7 @@ static JSObject* captureSyntheticExports(JSGlobalObject* globalObject, Synthetic
 
 static JSObject* createAsyncModuleRequiredError(JSGlobalObject* globalObject, const String& path)
 {
-    return createTypeError(globalObject, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s));
+    return createTypeError(globalObject, makeString("require() async module \""_s, path, "\" is unsupported. use \"await import()\" instead."_s).impl());
 }
 
 static std::optional<ModuleID> findModuleWithAttributes(JSGlobalObject* globalObject, const String& path, const ScriptFetchParameters& attributes)
@@ -923,6 +923,7 @@ constinit const ModuleHost moduleHost {
     .requireExtensions = nullptr,
     .createAsyncModuleRequiredError = createAsyncModuleRequiredError,
     .createLoadError = nullptr,
+    .findErrorOfLoadByName = nullptr,
     .findModuleWithAttributes = findModuleWithAttributes,
 };
 

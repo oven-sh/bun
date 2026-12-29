@@ -95,6 +95,10 @@ struct BuiltinCode;
             ),
 
             (["WebCore"],
+                ("JavaScriptCore", "builtins/BuiltinNames.h"),
+            ),
+
+            (["WebCore"],
                 ("JavaScriptCore", "builtins/BuiltinUtils.h"),
             ),
 
@@ -110,6 +114,10 @@ struct BuiltinCode;
 
             (["WebCore"],
                 ("JavaScriptCore", "heap/SlotVisitorInlines.h"),
+            ),
+
+            (["WebCore"],
+                ("wtf", "NeverDestroyed.h"),
             ),
         ]
 

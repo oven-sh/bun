@@ -98,10 +98,8 @@ void BytecodeGenerator::writeOpcode(OpcodeID opcodeID, Ops... ops)
 inline RegisterID* BytecodeGenerator::newRegister()
 {
     m_calleeLocals.append(virtualRegisterForLocal(m_calleeLocals.size()));
-    size_t numCalleeLocals = std::max<size_t>(m_codeBlock->numCalleeLocals(), m_calleeLocals.size());
-    numCalleeLocals = WTF::roundUpToMultipleOf(stackAlignmentRegisters(), numCalleeLocals);
-    m_codeBlock->setNumCalleeLocals(static_cast<unsigned>(numCalleeLocals));
-    RELEASE_ASSERT(numCalleeLocals == m_codeBlock->numCalleeLocals());
+    if (m_calleeLocals.size() > m_numCalleeLocals) [[unlikely]]
+        growNumCalleeLocals();
     return &m_calleeLocals.last();
 }
 

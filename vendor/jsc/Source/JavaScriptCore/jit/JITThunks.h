@@ -58,8 +58,8 @@ class NativeExecutable;
 // Thunks whose generated code does not depend on the VM. They are generated once per process and
 // shared by every VM. Their generators deliberately take no VM, so that a generator that starts
 // needing VM state fails to compile here instead of silently baking one VM's state into code that
-// another VM runs.
-#define JSC_FOR_EACH_VM_INDEPENDENT_COMMON_THUNK(macro) \
+// another VM runs. The eager ones are generated when the first VM is created.
+#define JSC_FOR_EACH_VM_INDEPENDENT_EAGER_COMMON_THUNK(macro) \
     macro(PolymorphicThunk, polymorphicThunk) \
     macro(PolymorphicThunkForClosure, polymorphicThunkForClosure) \
     macro(PolymorphicTopTierThunk, polymorphicTopTierThunk) \
@@ -123,6 +123,126 @@ class NativeExecutable;
     macro(PutByValWithNullKeyReplaceHandler, putByValWithNullKeyReplaceHandler) \
     macro(PutByValWithTrueKeyReplaceHandler, putByValWithTrueKeyReplaceHandler) \
     macro(PutByValWithFalseKeyReplaceHandler, putByValWithFalseKeyReplaceHandler) \
+
+// VM-independent thunks generated on first use by any VM. Like the VM-dependent lazy thunks below,
+// they are only ever requested while compiling an inline cache.
+#define JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(macro) \
+    macro(GetByValIndexedInt32LoadHandler, getByValIndexedInt32LoadHandler) \
+    macro(GetByValIndexedDoubleLoadHandler, getByValIndexedDoubleLoadHandler) \
+    macro(GetByValIndexedContiguousLoadHandler, getByValIndexedContiguousLoadHandler) \
+    macro(GetByValIndexedArrayStorageLoadHandler, getByValIndexedArrayStorageLoadHandler) \
+    macro(GetByValIndexedScopedArgumentsLoadHandler, getByValIndexedScopedArgumentsLoadHandler) \
+    macro(GetByValIndexedDirectArgumentsLoadHandler, getByValIndexedDirectArgumentsLoadHandler) \
+    macro(GetByValIndexedTypedArrayInt8LoadHandler, getByValIndexedTypedArrayInt8LoadHandler) \
+    macro(GetByValIndexedTypedArrayUint8LoadHandler, getByValIndexedTypedArrayUint8LoadHandler) \
+    macro(GetByValIndexedTypedArrayUint8ClampedLoadHandler, getByValIndexedTypedArrayUint8ClampedLoadHandler) \
+    macro(GetByValIndexedTypedArrayInt16LoadHandler, getByValIndexedTypedArrayInt16LoadHandler) \
+    macro(GetByValIndexedTypedArrayUint16LoadHandler, getByValIndexedTypedArrayUint16LoadHandler) \
+    macro(GetByValIndexedTypedArrayInt32LoadHandler, getByValIndexedTypedArrayInt32LoadHandler) \
+    macro(GetByValIndexedTypedArrayUint32LoadHandler, getByValIndexedTypedArrayUint32LoadHandler) \
+    macro(GetByValIndexedTypedArrayFloat16LoadHandler, getByValIndexedTypedArrayFloat16LoadHandler) \
+    macro(GetByValIndexedTypedArrayFloat32LoadHandler, getByValIndexedTypedArrayFloat32LoadHandler) \
+    macro(GetByValIndexedTypedArrayFloat64LoadHandler, getByValIndexedTypedArrayFloat64LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayInt8LoadHandler, getByValIndexedResizableTypedArrayInt8LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayUint8LoadHandler, getByValIndexedResizableTypedArrayUint8LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayUint8ClampedLoadHandler, getByValIndexedResizableTypedArrayUint8ClampedLoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayInt16LoadHandler, getByValIndexedResizableTypedArrayInt16LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayUint16LoadHandler, getByValIndexedResizableTypedArrayUint16LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayInt32LoadHandler, getByValIndexedResizableTypedArrayInt32LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayUint32LoadHandler, getByValIndexedResizableTypedArrayUint32LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayFloat16LoadHandler, getByValIndexedResizableTypedArrayFloat16LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayFloat32LoadHandler, getByValIndexedResizableTypedArrayFloat32LoadHandler) \
+    macro(GetByValIndexedResizableTypedArrayFloat64LoadHandler, getByValIndexedResizableTypedArrayFloat64LoadHandler) \
+    macro(InByValIndexedInt32InHitHandler, inByValIndexedInt32InHitHandler) \
+    macro(InByValIndexedDoubleInHitHandler, inByValIndexedDoubleInHitHandler) \
+    macro(InByValIndexedContiguousInHitHandler, inByValIndexedContiguousInHitHandler) \
+    macro(InByValIndexedArrayStorageInHitHandler, inByValIndexedArrayStorageInHitHandler) \
+    macro(InByValIndexedScopedArgumentsInHitHandler, inByValIndexedScopedArgumentsInHitHandler) \
+    macro(InByValIndexedDirectArgumentsInHitHandler, inByValIndexedDirectArgumentsInHitHandler) \
+    macro(InByValIndexedStringInHitHandler, inByValIndexedStringInHitHandler) \
+    macro(InByValIndexedTypedArrayInt8InHandler, inByValIndexedTypedArrayInt8InHandler) \
+    macro(InByValIndexedTypedArrayUint8InHandler, inByValIndexedTypedArrayUint8InHandler) \
+    macro(InByValIndexedTypedArrayUint8ClampedInHandler, inByValIndexedTypedArrayUint8ClampedInHandler) \
+    macro(InByValIndexedTypedArrayInt16InHandler, inByValIndexedTypedArrayInt16InHandler) \
+    macro(InByValIndexedTypedArrayUint16InHandler, inByValIndexedTypedArrayUint16InHandler) \
+    macro(InByValIndexedTypedArrayInt32InHandler, inByValIndexedTypedArrayInt32InHandler) \
+    macro(InByValIndexedTypedArrayUint32InHandler, inByValIndexedTypedArrayUint32InHandler) \
+    macro(InByValIndexedTypedArrayFloat16InHandler, inByValIndexedTypedArrayFloat16InHandler) \
+    macro(InByValIndexedTypedArrayFloat32InHandler, inByValIndexedTypedArrayFloat32InHandler) \
+    macro(InByValIndexedTypedArrayFloat64InHandler, inByValIndexedTypedArrayFloat64InHandler) \
+    macro(InByValIndexedResizableTypedArrayInt8InHandler, inByValIndexedResizableTypedArrayInt8InHandler) \
+    macro(InByValIndexedResizableTypedArrayUint8InHandler, inByValIndexedResizableTypedArrayUint8InHandler) \
+    macro(InByValIndexedResizableTypedArrayUint8ClampedInHandler, inByValIndexedResizableTypedArrayUint8ClampedInHandler) \
+    macro(InByValIndexedResizableTypedArrayInt16InHandler, inByValIndexedResizableTypedArrayInt16InHandler) \
+    macro(InByValIndexedResizableTypedArrayUint16InHandler, inByValIndexedResizableTypedArrayUint16InHandler) \
+    macro(InByValIndexedResizableTypedArrayInt32InHandler, inByValIndexedResizableTypedArrayInt32InHandler) \
+    macro(InByValIndexedResizableTypedArrayUint32InHandler, inByValIndexedResizableTypedArrayUint32InHandler) \
+    macro(InByValIndexedResizableTypedArrayFloat16InHandler, inByValIndexedResizableTypedArrayFloat16InHandler) \
+    macro(InByValIndexedResizableTypedArrayFloat32InHandler, inByValIndexedResizableTypedArrayFloat32InHandler) \
+    macro(InByValIndexedResizableTypedArrayFloat64InHandler, inByValIndexedResizableTypedArrayFloat64InHandler) \
+    macro(PutByValIndexedInt32StoreHandler, putByValIndexedInt32StoreHandler) \
+    macro(PutByValIndexedDoubleStoreHandler, putByValIndexedDoubleStoreHandler) \
+    macro(PutByValIndexedContiguousStoreHandler, putByValIndexedContiguousStoreHandler) \
+    macro(PutByValIndexedArrayStorageStoreHandler, putByValIndexedArrayStorageStoreHandler) \
+    macro(PutByValIndexedTypedArrayInt8StoreHandler, putByValIndexedTypedArrayInt8StoreHandler) \
+    macro(PutByValIndexedTypedArrayUint8StoreHandler, putByValIndexedTypedArrayUint8StoreHandler) \
+    macro(PutByValIndexedTypedArrayUint8ClampedStoreHandler, putByValIndexedTypedArrayUint8ClampedStoreHandler) \
+    macro(PutByValIndexedTypedArrayInt16StoreHandler, putByValIndexedTypedArrayInt16StoreHandler) \
+    macro(PutByValIndexedTypedArrayUint16StoreHandler, putByValIndexedTypedArrayUint16StoreHandler) \
+    macro(PutByValIndexedTypedArrayInt32StoreHandler, putByValIndexedTypedArrayInt32StoreHandler) \
+    macro(PutByValIndexedTypedArrayUint32StoreHandler, putByValIndexedTypedArrayUint32StoreHandler) \
+    macro(PutByValIndexedTypedArrayFloat16StoreHandler, putByValIndexedTypedArrayFloat16StoreHandler) \
+    macro(PutByValIndexedTypedArrayFloat32StoreHandler, putByValIndexedTypedArrayFloat32StoreHandler) \
+    macro(PutByValIndexedTypedArrayFloat64StoreHandler, putByValIndexedTypedArrayFloat64StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayInt8StoreHandler, putByValIndexedResizableTypedArrayInt8StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayUint8StoreHandler, putByValIndexedResizableTypedArrayUint8StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayUint8ClampedStoreHandler, putByValIndexedResizableTypedArrayUint8ClampedStoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayInt16StoreHandler, putByValIndexedResizableTypedArrayInt16StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayUint16StoreHandler, putByValIndexedResizableTypedArrayUint16StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayInt32StoreHandler, putByValIndexedResizableTypedArrayInt32StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayUint32StoreHandler, putByValIndexedResizableTypedArrayUint32StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayFloat16StoreHandler, putByValIndexedResizableTypedArrayFloat16StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayFloat32StoreHandler, putByValIndexedResizableTypedArrayFloat32StoreHandler) \
+    macro(PutByValIndexedResizableTypedArrayFloat64StoreHandler, putByValIndexedResizableTypedArrayFloat64StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayInt8StoreHandler, putByValDirectIndexedTypedArrayInt8StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayUint8StoreHandler, putByValDirectIndexedTypedArrayUint8StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayUint8ClampedStoreHandler, putByValDirectIndexedTypedArrayUint8ClampedStoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayInt16StoreHandler, putByValDirectIndexedTypedArrayInt16StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayUint16StoreHandler, putByValDirectIndexedTypedArrayUint16StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayInt32StoreHandler, putByValDirectIndexedTypedArrayInt32StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayUint32StoreHandler, putByValDirectIndexedTypedArrayUint32StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayFloat16StoreHandler, putByValDirectIndexedTypedArrayFloat16StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayFloat32StoreHandler, putByValDirectIndexedTypedArrayFloat32StoreHandler) \
+    macro(PutByValDirectIndexedTypedArrayFloat64StoreHandler, putByValDirectIndexedTypedArrayFloat64StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayInt8StoreHandler, putByValDirectIndexedResizableTypedArrayInt8StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayUint8StoreHandler, putByValDirectIndexedResizableTypedArrayUint8StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayUint8ClampedStoreHandler, putByValDirectIndexedResizableTypedArrayUint8ClampedStoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayInt16StoreHandler, putByValDirectIndexedResizableTypedArrayInt16StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayUint16StoreHandler, putByValDirectIndexedResizableTypedArrayUint16StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayInt32StoreHandler, putByValDirectIndexedResizableTypedArrayInt32StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayUint32StoreHandler, putByValDirectIndexedResizableTypedArrayUint32StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayFloat16StoreHandler, putByValDirectIndexedResizableTypedArrayFloat16StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayFloat32StoreHandler, putByValDirectIndexedResizableTypedArrayFloat32StoreHandler) \
+    macro(PutByValDirectIndexedResizableTypedArrayFloat64StoreHandler, putByValDirectIndexedResizableTypedArrayFloat64StoreHandler) \
+    macro(DeleteByValIndexedInt32DeleteHandler, deleteByValIndexedInt32DeleteHandler) \
+    macro(DeleteByValIndexedDoubleDeleteHandler, deleteByValIndexedDoubleDeleteHandler) \
+    macro(DeleteByValIndexedContiguousDeleteHandler, deleteByValIndexedContiguousDeleteHandler) \
+    macro(GetByIdArrayLengthHandler, getByIdArrayLengthHandler) \
+    macro(GetByIdStringLengthHandler, getByIdStringLengthHandler) \
+    macro(GetByIdDirectArgumentsLengthHandler, getByIdDirectArgumentsLengthHandler) \
+    macro(GetByIdScopedArgumentsLengthHandler, getByIdScopedArgumentsLengthHandler) \
+    macro(GetByIdRegExpLastIndexLoadHandler, getByIdRegExpLastIndexLoadHandler) \
+    macro(PutByIdArrayLengthStoreHandler, putByIdArrayLengthStoreHandler) \
+    macro(PutByIdRegExpLastIndexStoreHandler, putByIdRegExpLastIndexStoreHandler) \
+    macro(GetByValIndexedProxyObjectLoadHandler, getByValIndexedProxyObjectLoadHandler) \
+    macro(InByValIndexedProxyObjectInHandler, inByValIndexedProxyObjectInHandler) \
+    macro(PutByValIndexedProxyObjectStrictStoreHandler, putByValIndexedProxyObjectStrictStoreHandler) \
+    macro(PutByValIndexedProxyObjectSloppyStoreHandler, putByValIndexedProxyObjectSloppyStoreHandler) \
+    macro(InstanceOfMegamorphicHandler, instanceOfMegamorphicHandler) \
+
+#define JSC_FOR_EACH_VM_INDEPENDENT_COMMON_THUNK(macro) \
+    JSC_FOR_EACH_VM_INDEPENDENT_EAGER_COMMON_THUNK(macro) \
+    JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(macro)
 
 // VM-dependent thunks that must exist before any code runs, because they are requested from
 // contexts that cannot take a lock. In particular CallLinkInfo::reconcileWeakReferencesAtGCEnd
@@ -190,6 +310,15 @@ class NativeExecutable;
     macro(PutByValWithFalseKeyTransitionNewlyAllocatingHandler, putByValWithFalseKeyTransitionNewlyAllocatingHandler) \
     macro(PutByValWithFalseKeyTransitionReallocatingHandler, putByValWithFalseKeyTransitionReallocatingHandler) \
     macro(PutByValWithFalseKeyTransitionReallocatingOutOfLineHandler, putByValWithFalseKeyTransitionReallocatingOutOfLineHandler) \
+    macro(GetByValIndexedStringLoadHandler, getByValIndexedStringLoadHandler) \
+    macro(GetByIdLoadMegamorphicHandler, getByIdLoadMegamorphicHandler) \
+    macro(GetPrivateNameByIdLoadMegamorphicHandler, getPrivateNameByIdLoadMegamorphicHandler) \
+    macro(PutByIdStoreMegamorphicHandler, putByIdStoreMegamorphicHandler) \
+    macro(InByIdMegamorphicHandler, inByIdMegamorphicHandler) \
+    macro(GetByValIndexedMegamorphicLoadHandler, getByValIndexedMegamorphicLoadHandler) \
+    macro(GetPrivateNameIndexedMegamorphicLoadHandler, getPrivateNameIndexedMegamorphicLoadHandler) \
+    macro(InByValIndexedMegamorphicInHandler, inByValIndexedMegamorphicInHandler) \
+    macro(PutByValIndexedMegamorphicStoreHandler, putByValIndexedMegamorphicStoreHandler) \
 
 #define JSC_FOR_EACH_VM_DEPENDENT_COMMON_THUNK(macro) \
     JSC_FOR_EACH_VM_DEPENDENT_EAGER_COMMON_THUNK(macro) \
@@ -200,17 +329,19 @@ class NativeExecutable;
     JSC_FOR_EACH_VM_INDEPENDENT_COMMON_THUNK(macro) \
     JSC_FOR_EACH_VM_DEPENDENT_COMMON_THUNK(macro)
 
-enum class CommonJITThunkID : uint8_t {
+enum class CommonJITThunkID : uint16_t {
 #define JSC_DEFINE_COMMON_JIT_THUNK_ID(name, func) name,
 JSC_FOR_EACH_COMMON_THUNK(JSC_DEFINE_COMMON_JIT_THUNK_ID)
 #undef JSC_DEFINE_COMMON_JIT_THUNK_ID
 };
 
 #define JSC_COUNT_COMMON_JIT_THUNK_ID(name, func) + 1
-// The VM-independent thunks come first, so a CommonJITThunkID below this bound indexes the shared
-// table and one at or above it indexes a VM's own table. Within a VM's own table the eager thunks
-// come first, so an index below numberOfVMDependentEagerCommonThunkIDs is already generated and one
-// at or above it is generated on demand.
+// The VM-independent thunks come first, so a CommonJITThunkID below this bound indexes a shared
+// table and one at or above it indexes a VM's own table. Within each, the eager thunks come first,
+// so an index below the eager count is already generated and one at or above it is generated on
+// demand.
+static constexpr unsigned numberOfVMIndependentEagerCommonThunkIDs = 0 JSC_FOR_EACH_VM_INDEPENDENT_EAGER_COMMON_THUNK(JSC_COUNT_COMMON_JIT_THUNK_ID);
+static constexpr unsigned numberOfVMIndependentLazyCommonThunkIDs = 0 JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(JSC_COUNT_COMMON_JIT_THUNK_ID);
 static constexpr unsigned numberOfVMIndependentCommonThunkIDs = 0 JSC_FOR_EACH_VM_INDEPENDENT_COMMON_THUNK(JSC_COUNT_COMMON_JIT_THUNK_ID);
 static constexpr unsigned numberOfVMDependentEagerCommonThunkIDs = 0 JSC_FOR_EACH_VM_DEPENDENT_EAGER_COMMON_THUNK(JSC_COUNT_COMMON_JIT_THUNK_ID);
 static constexpr unsigned numberOfVMDependentLazyCommonThunkIDs = 0 JSC_FOR_EACH_VM_DEPENDENT_LAZY_COMMON_THUNK(JSC_COUNT_COMMON_JIT_THUNK_ID);
@@ -247,6 +378,7 @@ private:
     MacroAssemblerCodeRef<JITThunkPtrTag> ctiStubImpl(ThunkGenerator key, GenerateThunk);
 
     MacroAssemblerCodeRef<JITThunkPtrTag> lazyCommonThunk(VM&, CommonJITThunkID);
+    static MacroAssemblerCodeRef<JITThunkPtrTag> sharedLazyCommonThunk(CommonJITThunkID);
 
     FinalizeResult finalize(Handle<Unknown>, void* context) final;
 

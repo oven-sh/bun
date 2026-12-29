@@ -80,11 +80,15 @@ if (ENABLE_JAVASCRIPTCORE_TOOLS)
         ../mya/commands/MyaCommandModules.cpp
         ../mya/commands/MyaHistoryCommands.cpp
         ../mya/commands/MyaPrintCommands.cpp
+        ../mya/commands/MyaProcessCommands.cpp
+        ../mya/commands/MyaShellCommands.cpp
+        ../mya/commands/MyaSnapshotCommands.cpp
         ../mya/commands/MyaThreadCommands.cpp
 
         ../mya/shell/MyaCommandRegistry.cpp
         ../mya/shell/MyaHistory.cpp
         ../mya/shell/MyaSession.cpp
+        ../mya/shell/MyaShell.cpp
 
         ${aotProgramSources}
     )

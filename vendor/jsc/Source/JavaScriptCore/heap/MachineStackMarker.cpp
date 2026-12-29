@@ -169,6 +169,8 @@ bool MachineThreads::tryCopyOtherThreadStacks(const AbstractLocker& locker, void
         ThreadSuspendLocker threadSuspendLocker;
         {
             unsigned index = 0;
+            // By reference in all three loops: Thread::ref() and deref() lock the ThreadSafeWeakPtrControlBlock of a Thread
+            // that is in Thread::allThreads(), and a suspended thread may hold that lock. 'locker' keeps the set as it is.
             for (const Ref<Thread>& thread : threads) {
                 if (isOtherThread(thread)) {
                     auto result = thread->suspend(threadSuspendLocker);
@@ -190,7 +192,7 @@ bool MachineThreads::tryCopyOtherThreadStacks(const AbstractLocker& locker, void
 
         {
             unsigned index = 0;
-            for (auto& thread : threads) {
+            for (const Ref<Thread>& thread : threads) {
                 if (isSuspended.get(index))
                     tryCopyOtherThreadStack(threadSuspendLocker, thread.get(), buffer, capacity, size);
                 ++index;
@@ -199,7 +201,7 @@ bool MachineThreads::tryCopyOtherThreadStacks(const AbstractLocker& locker, void
 
         {
             unsigned index = 0;
-            for (auto& thread : threads) {
+            for (const Ref<Thread>& thread : threads) {
                 if (isSuspended.get(index))
                     thread->resume(threadSuspendLocker);
                 ++index;

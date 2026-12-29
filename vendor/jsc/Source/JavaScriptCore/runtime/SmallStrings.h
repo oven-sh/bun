@@ -30,22 +30,46 @@
 #include "TypeofType.h"
 #include <wtf/Compiler.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/RefPtr.h>
+#include <wtf/TZoneMalloc.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #define JSC_COMMON_STRINGS_EACH_NAME(macro) \
-    macro(default) \
-    macro(boolean) \
-    macro(false) \
-    macro(function) \
-    macro(number) \
-    macro(null) \
-    macro(object) \
-    macro(undefined) \
-    macro(string) \
-    macro(symbol) \
-    macro(bigint) \
-    macro(true)
+    macro(default, default) \
+    macro(boolean, boolean) \
+    macro(false, false) \
+    macro(function, function) \
+    macro(number, number) \
+    macro(null, nullKeyword) \
+    macro(object, object) \
+    macro(undefined, undefined) \
+    macro(string, string) \
+    macro(symbol, symbol) \
+    macro(bigint, bigint) \
+    macro(true, true)
+
+#define JSC_OTHER_SMALL_STRINGS_EACH_NAME(macro) \
+    macro(objectStringStart, objectStringStart) \
+    macro(objectNullString, objectNullString) \
+    macro(objectUndefinedString, objectUndefinedString) \
+    macro(objectObjectString, objectObjectString) \
+    macro(objectArrayString, objectArrayString) \
+    macro(objectFunctionString, objectFunctionString) \
+    macro(objectArgumentsString, objectArgumentsString) \
+    macro(objectDateString, objectDateString) \
+    macro(objectRegExpString, objectRegExpString) \
+    macro(objectErrorString, objectErrorString) \
+    macro(objectBooleanString, objectBooleanString) \
+    macro(objectNumberString, objectNumberString) \
+    macro(objectStringString, objectStringString) \
+    macro(boundPrefixString, boundPrefixString) \
+    macro(notEqualString, notEqualString) \
+    macro(timedOutString, timedOutString) \
+    macro(okString, okString) \
+    macro(sentinelString, dollar) \
+    macro(fulfilledString, fulfilledString) \
+    macro(rejectedString, rejectedString)
 
 namespace WTF {
 class StringImpl;
@@ -81,12 +105,12 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
     void setIsInitialized(bool isInitialized) { m_isInitialized = isInitialized; }
 
-    JSString** singleCharacterStrings() { return &m_singleCharacterStrings[0]; }
+    JSString** singleCharacterStrings() LIFETIME_BOUND { return &m_singleCharacterStrings[0]; }
 
     void initializeCommonStrings(VM&);
     template<typename Visitor> void visitStrongReferences(Visitor&);
 
-#define JSC_COMMON_STRINGS_ACCESSOR_DEFINITION(name) \
+#define JSC_COMMON_STRINGS_ACCESSOR_DEFINITION(name, atomName) \
     JSString* name##String() const                   \
     {                                                \
         return m_##name;                             \
@@ -152,10 +176,10 @@ private:
 
     static constexpr unsigned singleCharacterStringCount = maxSingleCharacterString + 1;
 
-    void initialize(VM*, JSString*&, ASCIILiteral value);
+    void initialize(VM*, JSString*&, AtomStringImpl&);
 
     JSString* m_emptyString { nullptr };
-#define JSC_COMMON_STRINGS_ATTRIBUTE_DECLARATION(name) JSString* m_##name { nullptr };
+#define JSC_COMMON_STRINGS_ATTRIBUTE_DECLARATION(name, atomName) JSString* m_##name { nullptr };
     JSC_COMMON_STRINGS_EACH_NAME(JSC_COMMON_STRINGS_ATTRIBUTE_DECLARATION)
 #undef JSC_COMMON_STRINGS_ATTRIBUTE_DECLARATION
     JSString* m_objectStringStart { nullptr };

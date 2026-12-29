@@ -473,7 +473,7 @@ public:
     {
     }
 
-    size_t estimatedSizeInBytes() const { return terms.capacity() * sizeof(ByteTerm); }
+    size_t estimatedSizeInBytes() const { return sizeof(*this) + terms.capacity() * sizeof(ByteTerm); }
 
     Vector<ByteTerm> terms;
     unsigned m_numSubpatterns;
@@ -532,7 +532,14 @@ public:
 
     size_t estimatedSizeInBytes() const
     {
-        size_t size = m_body ? m_body->estimatedSizeInBytes() : 0;
+        size_t size = sizeof(*this) + m_duplicateNamedGroupForSubpatternId.capacity() * sizeof(unsigned) + m_requiredTexts.capacity() * sizeof(RequiredText)
+            + m_allParenthesesInfo.capacity() * sizeof(std::unique_ptr<ByteDisjunction>) + m_userCharacterClasses.capacity() * sizeof(std::unique_ptr<CharacterClass>);
+        if (m_body)
+            size += m_body->estimatedSizeInBytes();
+        for (auto& disjunction : m_allParenthesesInfo)
+            size += disjunction->estimatedSizeInBytes();
+        for (auto& characterClass : m_userCharacterClasses)
+            size += characterClass->estimatedSizeInBytes();
         if (m_flatProgram)
             size += m_flatProgram->estimatedSizeInBytes();
         if (m_bytecodeBehindFlatProgram)
@@ -573,7 +580,7 @@ public:
     NODELETE bool eitherUnicode() const { return unicode() || unicodeSets(); }
     bool dotAll() const { return m_flags.contains(Flags::DotAll); }
 
-    std::unique_ptr<ByteDisjunction> m_body;
+    const std::unique_ptr<ByteDisjunction> m_body;
     OptionSet<Flags> m_flags;
     // Each BytecodePattern is associated with a RegExp, each RegExp is associated
     // with a VM.  Cache a pointer to our VM's m_regExpAllocator.
@@ -606,6 +613,8 @@ public:
     bool m_triedFrameDroppingProgram { false };
     // Where no JIT stands in front of the bytecode: a match is given up where the JIT gives it up, not earlier. See Interpreter::countsTowardMatchLimit().
     bool m_countsWhatJITCounts { false };
+    // What the collector counts for this: its size when it was made, without the forms above that are made later. See RegExp::setBytecode().
+    size_t m_extraMemorySize { 0 };
 
 private:
     Vector<std::unique_ptr<ByteDisjunction>> m_allParenthesesInfo;

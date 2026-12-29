@@ -36,11 +36,7 @@ namespace JSC {
 void AbstractMacroAssemblerBase::initializeRandom()
 {
     // No strong cryptographic characteristics are necessary.
-    static std::once_flag onceKey;
-    static uint32_t globalCounter;
-    std::call_once(onceKey, [&] {
-        globalCounter = cryptographicallyRandomNumber<uint32_t>();
-    });
+    static uint32_t globalCounter = cryptographicallyRandomNumber<uint32_t>();
     ASSERT(!m_randomSource);
     m_randomSource.emplace(globalCounter++);
 }

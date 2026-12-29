@@ -56,7 +56,7 @@ require "risc"
 # x25  =>             csr6 (metadataTable)
 # x26  =>             csr7 (PB)
 # x27  =>             csr8 (numberTag)
-# x28  =>             csr9 (notCellMask)
+# x28  =>             csr9
 # x29  => cfr
 #  sp  => sp
 #  lr  => lr
@@ -738,6 +738,45 @@ def arm64InsertBTI(list)
     newList
 end
 
+# The rules for which immediates are valid for and/or/xor/tst instructions are fairly involved, see https://dinfuehr.github.io/blog/encoding-of-immediate-values-on-aarch64/
+def arm64BuildValidLogicalImmediates
+    valid64 = {}
+    valid32 = {}
+    rotate = lambda { |value, n, size|
+        mask = (1 << size) - 1
+        shiftedValue = value << n
+        (shiftedValue & mask) | ((shiftedValue & ~mask) >> size)
+    }
+    replicate = lambda { |value, size, targetSize|
+        until size == targetSize do
+            value = value | (value << size)
+            size *= 2
+        end
+        value
+    }
+    size = 2
+    until size > 64 do
+        for numberOfOnes in 1..(size - 1) do
+            for rotation in 0..(size - 1) do
+                immediate = (1 << numberOfOnes) - 1
+                immediate = rotate.call(immediate, rotation, size)
+                imm64 = replicate.call(immediate, size, 64)
+                valid64[imm64] = true
+                valid64[imm64 - (1 << 64)] = true if imm64 >= (1 << 63)
+                if size <= 32
+                    imm32 = replicate.call(immediate, size, 32)
+                    valid32[imm32] = true
+                    valid32[imm32 - (1 << 32)] = true if imm32 >= (1 << 31)
+                end
+            end
+        end
+        size *= 2
+    end
+    [valid64, valid32]
+end
+
+ARM64_VALID_LOGICAL_IMMEDIATES_64, ARM64_VALID_LOGICAL_IMMEDIATES_32 = arm64BuildValidLogicalImmediates
+
 class Sequence
     def getModifiedListARM64(result = @list)
         result = arm64InsertBTI(result) if $currentSettings["BRANCH_TARGET_IDENTIFICATION"]
@@ -806,42 +845,7 @@ class Sequence
 
         result = riscLowerMisplacedImmediates(result, ["storeb", "storeh", "storei", "storep", "storeq"])
 
-        # The rules for which immediates are valid for and/or/xor instructions are fairly involved, see https://dinfuehr.github.io/blog/encoding-of-immediate-values-on-aarch64/
-        validLogicalImmediates = []
-        validLogicalImmediates32 = []
-        def rotate(value, n, size)
-            mask = (1 << size) - 1
-            shiftedValue = value << n
-            result = (shiftedValue & mask) | ((shiftedValue & ~mask) >> size)
-            return result
-        end
-        def replicate(value, size, targetSize = 64)
-            until size == targetSize do
-                value = value | (value << size)
-                size *= 2
-            end
-            return value
-        end
-        size = 2
-        until size > 64 do
-            for numberOfOnes in 1..(size-1) do
-                for rotation in 0..(size-1) do
-                    immediate = 0;
-                    for i in 0..(numberOfOnes-1) do
-                        immediate = immediate*2 + 1
-                    end
-                    immediate = rotate(immediate, rotation, size)
-                    imm64 = replicate(immediate, size, 64)
-                    validLogicalImmediates << imm64
-                    if size <= 32
-                        imm32 = replicate(immediate, size, 32)
-                        validLogicalImmediates32 << imm32
-                    end
-                end
-            end
-            size *= 2
-        end
-        result = riscLowerMalformedImmediates(result, 0..4095, validLogicalImmediates, validLogicalImmediates32)
+        result = riscLowerMalformedImmediates(result, 0..4095, ARM64_VALID_LOGICAL_IMMEDIATES_64, ARM64_VALID_LOGICAL_IMMEDIATES_32)
 
         result = riscLowerMisplacedAddresses(result)
         result = riscLowerMalformedAddresses(result) {
@@ -863,7 +867,8 @@ class Sequence
         }
         result = riscLowerTest(result) {
             | node |
-            not arm64TestBitBranchOperands(node.opcode, node.operands).nil?
+            not arm64TestBitBranchOperands(node.opcode, node.operands).nil? or
+                not arm64TestLogicalImmBranchOperands(node.opcode, node.operands).nil?
         }
         result = arm64FixSpecialRegisterArithmeticMode(result)
         result = assignRegistersToTemporaries(result, :gpr, ARM64_EXTRA_GPRS)
@@ -989,6 +994,23 @@ def emitARM64TAC(opcode, operands, kind)
     $asm.puts "#{opcode} #{arm64TACOperands(operands, kind)}"
 end
 
+def emitARM64LogicalTAC(opcode, operands, kind)
+    width = (kind == :quad or (kind == :ptr and $currentSettings["ADDRESS64"])) ? 64 : 32
+    mask = (1 << width) - 1
+    if operands.size == 3 and operands[0].immediate?
+        operands = [operands[1], operands[0], operands[2]]
+    end
+    if operands.size == 3 and operands[1].immediate?
+        $asm.puts "#{opcode} #{operands[2].arm64Operand(kind)}, #{operands[0].arm64Operand(kind)}, \#0x#{(operands[1].value & mask).to_s(16)}"
+        return
+    end
+    if operands.size == 2 and operands[0].immediate?
+        $asm.puts "#{opcode} #{operands[1].arm64Operand(kind)}, #{operands[1].arm64Operand(kind)}, \#0x#{(operands[0].value & mask).to_s(16)}"
+        return
+    end
+    emitARM64TAC(opcode, operands, kind)
+end
+
 def emitARM64Div(opcode, operands, kind)
     if operands.size == 2
         operands = [operands[1], operands[1], operands[0]]
@@ -1107,11 +1129,36 @@ def arm64TestBitBranchOperands(opcode, operands)
     [register, mask.value.bit_length - 1, operands[2]]
 end
 
+def arm64TestLogicalImmBranchOperands(opcode, operands)
+    return nil unless opcode =~ /^bt([ibpq])n?z$/ and operands.size == 3 and operands[2].is_a? LocalLabelReference
+    sizeChar = $1
+    if operands[0].immediate? and operands[1].register?
+        mask = operands[0]
+        register = operands[1]
+    elsif operands[1].immediate? and operands[0].register?
+        register = operands[0]
+        mask = operands[1]
+    else
+        return nil
+    end
+    validSet = (sizeChar == "q" or (sizeChar == "p" and $currentSettings["ADDRESS64"])) \
+        ? ARM64_VALID_LOGICAL_IMMEDIATES_64 \
+        : ARM64_VALID_LOGICAL_IMMEDIATES_32
+    return nil unless validSet.include?(mask.value)
+    [register, mask, operands[2]]
+end
+
 def emitARM64TestBitBranch(opcode, operands, kind)
-    register, bit, label = arm64TestBitBranchOperands(opcode, operands)
     width = (kind == :quad or (kind == :ptr and $currentSettings["ADDRESS64"])) ? 64 : 32
-    raise "Bit #{bit} does not fit in #{width} bits" unless bit < width
-    $asm.puts "#{opcode =~ /nz$/ ? "tbnz" : "tbz"} #{register.arm64Operand(bit < 32 ? :word : :quad)}, ##{bit}, #{label.asmLabel}"
+    if (bitBranch = arm64TestBitBranchOperands(opcode, operands))
+        register, bit, label = bitBranch
+        raise "Bit #{bit} does not fit in #{width} bits" unless bit < width
+        $asm.puts "#{opcode =~ /nz$/ ? "tbnz" : "tbz"} #{register.arm64Operand(bit < 32 ? :word : :quad)}, ##{bit}, #{label.asmLabel}"
+    else
+        register, mask, label = arm64TestLogicalImmBranchOperands(opcode, operands)
+        $asm.puts "tst #{register.arm64Operand(kind)}, \#0x#{(mask.value & ((1 << width) - 1)).to_s(16)}"
+        $asm.puts "#{opcode =~ /nz$/ ? "b.ne" : "b.eq"} #{label.asmLabel}"
+    end
 end
 
 def emitARM64CompareFP(operands, kind, compareCode)
@@ -1262,25 +1309,25 @@ class Instruction
         when "umulhq"
             emitARM64TAC("umulh", operands, :quad)
         when "andi"
-            emitARM64TAC("and", operands, :word)
+            emitARM64LogicalTAC("and", operands, :word)
         when "andp"
-            emitARM64TAC("and", operands, :ptr)
+            emitARM64LogicalTAC("and", operands, :ptr)
         when "andq"
-            emitARM64TAC("and", operands, :quad)
+            emitARM64LogicalTAC("and", operands, :quad)
         when "ori"
-            emitARM64TAC("orr", operands, :word)
+            emitARM64LogicalTAC("orr", operands, :word)
         when "orp"
-            emitARM64TAC("orr", operands, :ptr)
+            emitARM64LogicalTAC("orr", operands, :ptr)
         when "orq"
-            emitARM64TAC("orr", operands, :quad)
+            emitARM64LogicalTAC("orr", operands, :quad)
         when "orh"
-            emitARM64TAC("orr", operands, :word) # not :half because 16-bit registers don't exist on ARM.
+            emitARM64LogicalTAC("orr", operands, :word) # not :half because 16-bit registers don't exist on ARM.
         when "xori"
-            emitARM64TAC("eor", operands, :word)
+            emitARM64LogicalTAC("eor", operands, :word)
         when "xorp"
-            emitARM64TAC("eor", operands, :ptr)
+            emitARM64LogicalTAC("eor", operands, :ptr)
         when "xorq"
-            emitARM64TAC("eor", operands, :quad)
+            emitARM64LogicalTAC("eor", operands, :quad)
         when 'divi'
             emitARM64Div("udiv", operands, :word)
         when 'divis'

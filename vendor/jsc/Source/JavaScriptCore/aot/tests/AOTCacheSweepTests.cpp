@@ -100,12 +100,11 @@ static constexpr unsigned numberOfClosuresDropped = 64;
 
 static DroppedClosure nameAndReadClosure(LoadedProgram& program, FunctionID function, unsigned number, StructureOfClosure structure)
 {
-    VM& vm = program.vm();
     JSString* text = createTextToDrop(program, number);
     JSObject* source = createSourceOfDisplayName(program, text);
     bool hasStructureOfItsOwn = structure == StructureOfClosure::IsItsOwn;
     JSObject* closure = hasStructureOfItsOwn ? createClosureWithStructureOfItsOwn(program, function, source) : createClosureWithSharedStructure(program, function, source);
-    AOT_TEST_CHECK(closure->get(program.realm(), vm.propertyNames->displayName) == JSValue(text));
+    AOT_TEST_CHECK(closure->get(program.realm(), Identifiers::displayNameAtom()) == JSValue(text));
     fileReadOfDisplayName(program, closure);
     return { Weak<JSObject>(closure), Weak<JSString>(text), Weak<Structure>(closure->structure()), ~closure->structureID().bits(), hasStructureOfItsOwn };
 }

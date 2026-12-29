@@ -81,7 +81,7 @@ DEFINE_VISIT_CHILDREN(CyclicModuleRecord);
 
 #if USE(BUN_JSC_ADDITIONS)
 // Options::validatePrelinkedModuleInfo(): does the bundler's resolution agree with what ResolveExport just computed by name?
-static bool validatePrelinkedResolution(JSGlobalObject* globalObject, PrelinkedModuleGraph& graph, PrelinkedModuleGraph::ResolutionKind kind, uint32_t resolvedModule, uint32_t resolvedLocalSid, const AbstractModuleRecord::Resolution& actual)
+static bool validatePrelinkedResolution(PrelinkedModuleGraph& graph, PrelinkedModuleGraph::ResolutionKind kind, uint32_t resolvedModule, uint32_t resolvedLocalSid, const AbstractModuleRecord::Resolution& actual)
 {
     using ResolutionKind = PrelinkedModuleGraph::ResolutionKind;
     using Resolution = AbstractModuleRecord::Resolution;
@@ -96,7 +96,7 @@ static bool validatePrelinkedResolution(JSGlobalObject* globalObject, PrelinkedM
     case ResolutionKind::Binding:
         return actual.type == Resolution::Type::Resolved && sameModule() && actual.localName == graph.identifier(resolvedLocalSid);
     case ResolutionKind::Namespace:
-        return actual.type == Resolution::Type::Resolved && sameModule() && actual.localName == globalObject->vm().propertyNames->starNamespacePrivateName;
+        return actual.type == Resolution::Type::Resolved && sameModule() && actual.localName == Identifiers::starNamespacePrivateName();
     case ResolutionKind::NotFound:
         return actual.type == Resolution::Type::NotFound;
     case ResolutionKind::Ambiguous:
@@ -149,7 +149,7 @@ void CyclicModuleRecord::readLazyExportsOfImports(JSGlobalObject* globalObject, 
             return;
         Resolution resolution = importedModule->resolveExport(globalObject, importName);
         RETURN_IF_EXCEPTION(scope, void());
-        if (resolution.type != Resolution::Type::Resolved || resolution.localName == vm.propertyNames->starNamespacePrivateName)
+        if (resolution.type != Resolution::Type::Resolved || resolution.localName == Identifiers::starNamespacePrivateName())
             return;
         if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(resolution.moduleRecord); synthetic && synthetic->hasLazyExports())
             readLazyExport(synthetic, resolution.localName);
@@ -293,17 +293,17 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
             case Resolution::Type::NotFound:
                 if (m_isTypeScript)
                     break;
-                throwSyntaxError(globalObject, scope, makeString("export '"_s, StringView(exportName.impl()), "' not found in '"_s, StringView(requestedModules()[e.request()].m_specifier.impl()), "'"_s));
+                throwSyntaxError(globalObject, scope, makeString("export '"_s, StringView(exportName.impl()), "' not found in '"_s, StringView(requestedModules()[e.request()].m_specifier.impl()), "'"_s).impl());
                 return;
             case Resolution::Type::Ambiguous:
-                throwSyntaxError(globalObject, scope, makeString("Cannot export '"_s, StringView(exportName.impl()), "' multiple times in '"_s, StringView(requestedModules()[e.request()].m_specifier.impl()), "'"_s));
+                throwSyntaxError(globalObject, scope, makeString("Cannot export '"_s, StringView(exportName.impl()), "' multiple times in '"_s, StringView(requestedModules()[e.request()].m_specifier.impl()), "'"_s).impl());
                 return;
             case Resolution::Type::Error:
                 throwSyntaxError(globalObject, scope, "export default cannot be used with export *"_s);
                 return;
             case Resolution::Type::Resolved:
                 if (Options::validatePrelinkedModuleInfo()) [[unlikely]]
-                    RELEASE_ASSERT(validatePrelinkedResolution(globalObject, graph, resolutionKind, e.resolvedModule, e.resolvedLocalSid, *resolution), e.exportSid, e.resolvedModule);
+                    RELEASE_ASSERT(validatePrelinkedResolution(graph, resolutionKind, e.resolvedModule, e.resolvedLocalSid, *resolution), e.exportSid, e.resolvedModule);
                 break;
             }
         }
@@ -327,17 +327,17 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
             if (globalObject->aotInstance() && AOT::ModuleRecord::throwIfExportWasOmitted(globalObject, this, hostResolveImportedModule(globalObject, e.moduleName, e.moduleRequestType), e.importName))
                 return;
 #endif
-            throwSyntaxError(globalObject, scope, makeString("export '"_s, StringView(e.exportName.impl()), "' not found in '"_s, StringView(e.moduleName.impl()), "'"_s));
+            throwSyntaxError(globalObject, scope, makeString("export '"_s, StringView(e.exportName.impl()), "' not found in '"_s, StringView(e.moduleName.impl()), "'"_s).impl());
 #else
-            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' is not found."_s));
+            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' is not found."_s).impl());
 #endif
             return;
 
         case Resolution::Type::Ambiguous:
 #if USE(BUN_JSC_ADDITIONS)
-            throwSyntaxError(globalObject, scope, makeString("Cannot export '"_s, StringView(e.exportName.impl()), "' multiple times in '"_s, StringView(e.moduleName.impl()), "'"_s));
+            throwSyntaxError(globalObject, scope, makeString("Cannot export '"_s, StringView(e.exportName.impl()), "' multiple times in '"_s, StringView(e.moduleName.impl()), "'"_s).impl());
 #else
-            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
+            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s).impl());
 #endif
             return;
 
@@ -409,7 +409,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
             RETURN_IF_EXCEPTION(scope, void());
             // If moduleSourceObject is EMPTY, throw a SyntaxError exception.
             if (!moduleSourceObject) {
-                throwSyntaxError(globalObject, scope, makeString("Module '"_s, StringView(in.moduleRequest.impl()), "' does not have a source representation."_s));
+                throwSyntaxError(globalObject, scope, makeString("Module '"_s, StringView(in.moduleRequest.impl()), "' does not have a source representation."_s).impl());
                 return;
             }
             importedModule->materializeSourceEnvironment(globalObject);
@@ -442,16 +442,16 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
                     return;
 #endif
                 if (!(in.localName.isNull() || in.localName.isPrivateName() || in.localName.isSymbol())) {
-                    Resolution otherResolution = importedModule->resolveExport(globalObject, vm.propertyNames->defaultKeyword);
+                    Resolution otherResolution = importedModule->resolveExport(globalObject, Identifiers::defaultAtom());
                     RETURN_IF_EXCEPTION(scope, void());
                     if (otherResolution.type == Resolution::Type::Resolved && otherResolution.localName == in.localName) {
-                        throwSyntaxError(globalObject, scope, makeString("Export named '"_s, in.importName.string(), "' not found in module '"_s, importedModule->moduleKey().string(), "'. Did you mean to import default?"_s));
+                        throwSyntaxError(globalObject, scope, makeString("Export named '"_s, in.importName.string(), "' not found in module '"_s, importedModule->moduleKey().string(), "'. Did you mean to import default?"_s).impl());
                         return;
                     }
                 }
                 throwException(globalObject, scope, createExportNotFoundError(globalObject, in.importName.string(), importedModule->moduleKey().string()));
 #else
-                throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' is not found."_s));
+                throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' is not found."_s).impl());
 #endif
                 return;
 
@@ -459,7 +459,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
 #if USE(BUN_JSC_ADDITIONS)
                 throwException(globalObject, scope, createAmbiguousExportError(globalObject, in.importName.string(), importedModule->moduleKey().string()));
 #else
-                throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
+                throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s).impl());
 #endif
                 return;
 
@@ -469,7 +469,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
                     Resolution otherResolution = importedModule->resolveExport(globalObject, in.localName);
                     RETURN_IF_EXCEPTION(scope, void());
                     if (otherResolution.type == Resolution::Type::Resolved) {
-                        throwSyntaxError(globalObject, scope, makeString("module '"_s, importedModule->moduleKey().string(), "' does not have an export named 'default'. Did you mean '"_s, String(in.localName.impl()), "'?"_s));
+                        throwSyntaxError(globalObject, scope, makeString("module '"_s, importedModule->moduleKey().string(), "' does not have an export named 'default'. Did you mean '"_s, String(in.localName.impl()), "'?"_s).impl());
                         return;
                     }
                 }
@@ -481,7 +481,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
 
             case Resolution::Type::Resolved:
                 // 7.c.iii. If resolution.[[BindingName]] is NAMESPACE, then
-                if (vm.propertyNames->starNamespacePrivateName == resolution.localName) {
+                if (Identifiers::starNamespacePrivateName() == resolution.localName) {
                     // 7.c.iii.1. Let namespace be GetModuleNamespace(resolution.[[Module]]).
                     JSObject* ns = resolution.moduleRecord->moduleNamespaceObject(globalObject); // Force module namespace object materialization.
                     RETURN_IF_EXCEPTION(scope, void());
@@ -554,7 +554,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
                 if (Options::validatePrelinkedModuleInfo() && type != ImportEntryType::Namespace) [[unlikely]] {
                     Resolution expected = importedModule->resolveExportByName(globalObject, in.importName);
                     RETURN_IF_EXCEPTION(scope, void());
-                    RELEASE_ASSERT(validatePrelinkedResolution(globalObject, graph, resolutionKind, import.resolvedModule, import.resolvedLocalSid, expected), import.localSid, import.resolvedModule, static_cast<unsigned>(expected.type));
+                    RELEASE_ASSERT(validatePrelinkedResolution(graph, resolutionKind, import.resolvedModule, import.resolvedLocalSid, expected), import.localSid, import.resolvedModule, static_cast<unsigned>(expected.type));
                 }
                 linkImportEntry(in, importedModule);
                 RETURN_IF_EXCEPTION(scope, void());
@@ -571,7 +571,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
                 RELEASE_ASSERT(vm.exceptionForInspection(), vm.traps().maybeNeedHandling(), vm.exceptionForInspection(), importedModule);
                 RELEASE_ASSERT(vm.traps().maybeNeedHandling(), vm.traps().maybeNeedHandling(), vm.exceptionForInspection(), importedModule);
                 if (!vm.exceptionForInspection() || !vm.traps().maybeNeedHandling()) {
-                    throwSyntaxError(globalObject, scope, makeString("Importing module '"_s, String(in.moduleRequest.impl()), "' is not found."_s));
+                    throwSyntaxError(globalObject, scope, makeString("Importing module '"_s, String(in.moduleRequest.impl()), "' is not found."_s).impl());
                     return;
                 }
             }
@@ -635,7 +635,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
         // Module environment contains the heap allocated "var", "function", "let", "const", and "class".
         // When creating the environment, we initialized all the slots with empty, it's ok for lexical values.
         // But for "var" and "function", we should initialize it with undefined. They are contained in the declared variables.
-        SymbolTableEntry::Fast entry = symbolTable->get(variable.key.get());
+        SymbolTableEntry::Fast entry = symbolTable->get(protect(variable.key.get()).get());
         VarOffset offset = entry.varOffset();
         if (!offset.isStack()) {
             bool putResult = false;
@@ -675,7 +675,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
             }
             // 24.a.iii. If d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration, then
             // 24.a.iii.1. Let fo be InstantiateFunctionObject of d with arguments env and privateEnv.
-            FunctionExecutable* executable = moduleProgramExecutable->functionDeclaration(vm, i);
+            FunctionExecutable* executable = moduleProgramExecutable->functionDeclaration(vm, globalObject, i);
             SourceParseMode parseMode = executable->parseMode();
             JSFunction* function = nullptr;
             if (isAsyncGeneratorWrapperParseMode(parseMode))
@@ -698,7 +698,7 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
         JSObject* metaProperties = moduleLoader()->createImportMetaProperties(globalObject, identifierToJSValue(vm, moduleKey()), jsModule, scriptFetcher);
         RETURN_IF_EXCEPTION(scope, void());
         bool putResult = false;
-        symbolTablePutTouchWatchpointSet(env, globalObject, vm.propertyNames->builtinNames().metaPrivateName(), metaProperties, /* shouldThrowReadOnlyError */ false, /* ignoreReadOnlyErrors */ true, putResult);
+        symbolTablePutTouchWatchpointSet(env, globalObject, Identifiers::metaPrivateName(), metaProperties, /* shouldThrowReadOnlyError */ false, /* ignoreReadOnlyErrors */ true, putResult);
         RETURN_IF_EXCEPTION(scope, void());
     }
 

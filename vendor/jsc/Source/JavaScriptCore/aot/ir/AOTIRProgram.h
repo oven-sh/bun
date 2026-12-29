@@ -397,6 +397,7 @@ bool isBodyWrittenInAnotherFile(const Program&, FunctionID);
 bool importMayAnswerWithMock(const Module&);
 bool requireMayAnswerWithMock(const Program&, const Module&);
 bool requireReadsModuleValue(const Program&, const Module&);
+bool requireListsInRequireCache(const Program&, ModuleID target);
 bool requireAddsToRequireCache(const Program&, ModuleID referrer, ModuleID target);
 bool importStatementListsInRequireCache(const Program&, ModuleID target);
 bool loaderFillsVariablesOffValueOf(const Module&);

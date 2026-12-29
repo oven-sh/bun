@@ -89,7 +89,7 @@ public:
 
     inline bool willLog(const WTFLogChannel& channel, WTFLogLevel level) const
     {
-        for (auto& logger : m_loggers) {
+        for (RefPtr logger : m_loggers) {
             if (!logger->willLog(channel, level, { }))
                 return false;
         }

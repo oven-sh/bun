@@ -62,7 +62,6 @@ public:
         , m_invertedStrings(false)
         , m_compileMode(compileMode)
         , m_characterWidths(CharacterClassWidths::Unknown)
-        , m_canonicalMode(compileMode == CompileMode::Legacy ? CanonicalMode::UCS2 : CanonicalMode::Unicode)
     {
     }
     
@@ -252,18 +251,29 @@ public:
             return;
         }
 
-        if (m_canonicalMode == CanonicalMode::UCS2 && isASCII(ch)) {
-            // Handle ASCII cases.
-            if (isASCIIAlpha(ch)) {
-                addSorted(m_matches8, toASCIIUpper(ch));
-                addSorted(m_matches8, toASCIILower(ch));
-            } else
-                addSorted(m_matches8, ch);
+        if (m_compileMode == CompileMode::Legacy) {
+            if (isASCII(ch)) {
+                // Handle ASCII cases.
+                if (isASCIIAlpha(ch)) {
+                    addSorted(m_matches8, toASCIIUpper(ch));
+                    addSorted(m_matches8, toASCIILower(ch));
+                } else
+                    addSorted(m_matches8, ch);
+                return;
+            }
+
+            ASSERT(U_IS_BMP(ch));
+            char16_t ucs2Ch = static_cast<char16_t>(ch);
+            const CanonicalizationRange* info = ucs2CanonicalRangeInfoFor(ucs2Ch);
+            if (info->type == CanonicalizeUnique)
+                addSorted(ucs2Ch);
+            else
+                putUCS2IgnoreCase(ucs2Ch, info);
             return;
         }
 
         // Add multiple matches, if necessary.
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+        const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
         if (info->type == CanonicalizeUnique)
             addSorted(ch);
         else
@@ -272,6 +282,8 @@ public:
 
     void putCharNonUnion(char32_t ch)
     {
+        ASSERT(m_compileMode == CompileMode::UnicodeSets);
+
         Vector<char32_t> matches8;
         Vector<char32_t> matches32;
         Vector<CharacterRange> emptyRanges;
@@ -296,24 +308,13 @@ public:
             return;
         }
 
-        if (m_canonicalMode == CanonicalMode::UCS2 && isASCII(ch)) {
-            // Handle ASCII cases.
-            if (isASCIIAlpha(ch)) {
-                addChar(toASCIIUpper(ch));
-                addChar(toASCIILower(ch));
-            } else
-                addChar(ch);
-            performOp();
-            return;
-        }
-
         // Add multiple matches, if necessary.
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+        const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
         if (info->type == CanonicalizeUnique)
             addChar(ch);
         else {
             if (info->type == CanonicalizeSet) {
-                for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
+                for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); (ch = *set); ++set)
                     addChar(ch);
             } else {
                 char32_t canonicalChar = getCanonicalPair(info, ch);
@@ -325,95 +326,95 @@ public:
         performOp();
     }
 
-    void putUnicodeIgnoreCase(char32_t ch, const CanonicalizationRange* info)
+    void putUCS2IgnoreCase(char16_t ch, const CanonicalizationRange* info)
     {
+        ASSERT(m_compileMode == CompileMode::Legacy);
         ASSERT(ch >= info->begin && ch <= info->end);
         ASSERT(info->type != CanonicalizeUnique);
         if (info->type == CanonicalizeSet) {
-            for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
-                addSorted(ch);
+            for (auto* set = ucs2CanonicalCharacterSetInfo(info->value); *set; ++set)
+                addSorted(*set);
         } else {
             addSorted(ch);
             addSorted(getCanonicalPair(info, ch));
         }
     }
 
-    void putRange(char32_t lo, char32_t hi)
+    void putUnicodeIgnoreCase(char32_t ch, const CanonicalizationRange* info)
     {
+        ASSERT(m_compileMode != CompileMode::Legacy);
+        ASSERT(ch >= info->begin && ch <= info->end);
+        ASSERT(info->type != CanonicalizeUnique);
+        if (info->type == CanonicalizeSet) {
+            for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); *set; ++set)
+                addSorted(*set);
+        } else {
+            addSorted(ch);
+            addSorted(getCanonicalPair(info, ch));
+        }
+    }
+
+    void putUCS2Range(char16_t lo, char16_t hi)
+    {
+        ASSERT(m_compileMode == CompileMode::Legacy);
+        ASSERT(lo <= hi);
+
         // The ASCII case-folding fast path is only valid in UCS2 canonical mode. In Unicode
         // canonical mode, U+212A and U+017F canonicalize into ASCII 'k' and 's', so ASCII
         // ranges must go through the canonicalization table below.
-        if (!m_isCaseInsensitive || m_canonicalMode == CanonicalMode::UCS2) {
-            // This is ASCII-case-folding fast path. So intentionally using isASCII (not isLatin1).
-            if (isASCII(lo)) {
-                char asciiLo = lo;
-                char asciiHi = std::min<char32_t>(hi, 0x7f);
-                addSortedRange(lo, asciiHi);
+        // This is ASCII-case-folding fast path. So intentionally using isASCII (not isLatin1).
+        if (isASCII(lo)) {
+            char asciiLo = lo;
+            char asciiHi = std::min<char16_t>(hi, 0x7f);
+            addSortedRange(lo, asciiHi);
 
-                if (m_isCaseInsensitive) {
-                    if ((asciiLo <= 'Z') && (asciiHi >= 'A'))
-                        addSortedRange(std::max(asciiLo, 'A')+('a'-'A'), std::min(asciiHi, 'Z')+('a'-'A'));
-                    if ((asciiLo <= 'z') && (asciiHi >= 'a'))
-                        addSortedRange(std::max(asciiLo, 'a')+('A'-'a'), std::min(asciiHi, 'z')+('A'-'a'));
-                }
+            if (m_isCaseInsensitive) {
+                if ((asciiLo <= 'Z') && (asciiHi >= 'A'))
+                    addSortedRange(std::max(asciiLo, 'A') + ('a' - 'A'), std::min(asciiHi, 'Z') + ('a' - 'A'));
+                if ((asciiLo <= 'z') && (asciiHi >= 'a'))
+                    addSortedRange(std::max(asciiLo, 'a') + ('A' - 'a'), std::min(asciiHi, 'z') + ('A' - 'a'));
             }
-            if (isASCII(hi))
-                return;
-
-            lo = std::max<char32_t>(lo, 0x80);
         }
+        if (isASCII(hi))
+            return;
+
+        lo = std::max<char16_t>(lo, 0x80);
         addSortedRange(lo, hi);
 
         if (!m_isCaseInsensitive)
             return;
 
-        const CanonicalizationRange* info = canonicalRangeInfoFor(lo, m_canonicalMode);
-        while (true) {
-            // Handle the range [lo .. end]
-            char32_t end = std::min<char32_t>(info->end, hi);
+        addCanonicalizedRange(lo, hi, ucs2CanonicalRangeInfoFor(lo), ucs2CharacterSetInfo);
+    }
 
-            switch (info->type) {
-            case CanonicalizeUnique:
-                // Nothing to do - no canonical equivalents.
-                break;
-            case CanonicalizeSet: {
-                char16_t ch;
-                for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
-                    addSorted(ch);
-                break;
-            }
-            case CanonicalizeRangeLo:
-                addSortedRange(lo + info->value, end + info->value);
-                break;
-            case CanonicalizeRangeHi:
-                addSortedRange(lo - info->value, end - info->value);
-                break;
-            case CanonicalizeAlternatingAligned:
-                // Use addSortedRange since there is likely an abutting range to combine with.
-                if (lo & 1)
-                    addSortedRange(lo - 1, lo - 1);
-                if (!(end & 1))
-                    addSortedRange(end + 1, end + 1);
-                break;
-            case CanonicalizeAlternatingUnaligned:
-                // Use addSortedRange since there is likely an abutting range to combine with.
-                if (!(lo & 1))
-                    addSortedRange(lo - 1, lo - 1);
-                if (end & 1)
-                    addSortedRange(end + 1, end + 1);
-                break;
-            }
+    void putUnicodeRange(char32_t lo, char32_t hi)
+    {
+        ASSERT(m_compileMode != CompileMode::Legacy);
+        ASSERT(lo <= hi);
+        ASSERT(hi <= UCHAR_MAX_VALUE);
 
-            if (hi == end)
-                return;
+        addSortedRange(lo, hi);
 
-            ++info;
-            lo = info->begin;
+        if (!m_isCaseInsensitive)
+            return;
+
+        addCanonicalizedRange(lo, hi, unicodeCanonicalRangeInfoFor(lo), unicodeCharacterSetInfo);
+    }
+
+    void putRange(char32_t lo, char32_t hi)
+    {
+        if (m_compileMode == CompileMode::Legacy) {
+            ASSERT(lo <= hi && U_IS_BMP(hi));
+            putUCS2Range(static_cast<char16_t>(lo), static_cast<char16_t>(hi));
+            return;
         }
+        putUnicodeRange(lo, hi);
     }
 
     void atomClassStringDisjunction(Vector<Vector<char32_t>>& disjunctionStrings)
     {
+        ASSERT(m_compileMode == CompileMode::UnicodeSets);
+
         Vector<Vector<char32_t>> utf32Strings;
         Vector<char32_t> matches8;
         Vector<char32_t> matches32;
@@ -438,12 +439,12 @@ public:
                 }
 
                 // Add multiple matches, if necessary.
-                const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_canonicalMode);
+                const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
                 if (info->type == CanonicalizeUnique)
                     addCh(ch);
                 else {
                     if (info->type == CanonicalizeSet) {
-                        for (auto* set = canonicalCharacterSetInfo(info->value, m_canonicalMode); (ch = *set); ++set)
+                        for (auto* set = unicodeCanonicalCharacterSetInfo(info->value); (ch = *set); ++set)
                             addCh(ch);
                     } else {
                         addCh(ch);
@@ -615,6 +616,52 @@ public:
     }
 
 private:
+    // Should not be used directly - only via putUCS2Range() or putUnicodeRange().
+    void addCanonicalizedRange(char32_t lo, char32_t hi, const CanonicalizationRange* info, const char32_t* const* characterSetInfo)
+    {
+        while (true) {
+            // Handle the range [lo .. end]
+            char32_t end = std::min<char32_t>(info->end, hi);
+
+            switch (info->type) {
+            case CanonicalizeUnique:
+                // Nothing to do - no canonical equivalents.
+                break;
+            case CanonicalizeSet: {
+                for (auto* set = characterSetInfo[info->value]; *set; ++set)
+                    addSorted(*set);
+                break;
+            }
+            case CanonicalizeRangeLo:
+                addSortedRange(lo + info->value, end + info->value);
+                break;
+            case CanonicalizeRangeHi:
+                addSortedRange(lo - info->value, end - info->value);
+                break;
+            case CanonicalizeAlternatingAligned:
+                // Use addSortedRange since there is likely an abutting range to combine with.
+                if (lo & 1)
+                    addSortedRange(lo - 1, lo - 1);
+                if (!(end & 1))
+                    addSortedRange(end + 1, end + 1);
+                break;
+            case CanonicalizeAlternatingUnaligned:
+                // Use addSortedRange since there is likely an abutting range to combine with.
+                if (!(lo & 1))
+                    addSortedRange(lo - 1, lo - 1);
+                if (end & 1)
+                    addSortedRange(end + 1, end + 1);
+                break;
+            }
+
+            if (hi == end)
+                return;
+
+            ++info;
+            lo = info->begin;
+        }
+    }
+
     void addSorted(char32_t ch)
     {
         addSorted(isLatin1(ch) ? m_matches8 : m_matches32, ch);
@@ -1250,8 +1297,6 @@ private:
     CharacterClassSetOp m_setOp { CharacterClassSetOp::Default };
     CompileMode m_compileMode;
     CharacterClassWidths m_characterWidths;
-    
-    CanonicalMode m_canonicalMode;
 
     Vector<Vector<char32_t>> m_strings;
     Vector<char32_t> m_matches8;
@@ -1503,13 +1548,24 @@ public:
             return;
         }
 
-        const CanonicalizationRange* info = canonicalRangeInfoFor(ch, m_pattern.eitherUnicode() ? CanonicalMode::Unicode : CanonicalMode::UCS2);
-        if (info->type == CanonicalizeUnique) {
-            m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
-            return;
+        if (m_pattern.eitherUnicode()) {
+            const CanonicalizationRange* info = unicodeCanonicalRangeInfoFor(ch);
+            if (info->type == CanonicalizeUnique) {
+                m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
+                return;
+            }
+            m_currentCharacterClassConstructor->putUnicodeIgnoreCase(ch, info);
+        } else {
+            ASSERT(U_IS_BMP(ch));
+            char16_t ucs2Ch = static_cast<char16_t>(ch);
+            const CanonicalizationRange* info = ucs2CanonicalRangeInfoFor(ucs2Ch);
+            if (info->type == CanonicalizeUnique) {
+                m_alternative->m_terms.append(PatternTerm(ch, m_flags, parenthesisMatchDirection()));
+                return;
+            }
+            m_currentCharacterClassConstructor->putUCS2IgnoreCase(ucs2Ch, info);
         }
 
-        m_currentCharacterClassConstructor->putUnicodeIgnoreCase(ch, info);
         auto* characterClass = addUserCharacterClass(m_currentCharacterClassConstructor->charClass());
         m_alternative->m_terms.append(PatternTerm(characterClass, false, m_flags, parenthesisMatchDirection()));
     }
@@ -3085,7 +3141,8 @@ public:
                 TermsInOrder behind;
                 if (!collectTermsBehind(alternative.get(), i + 1, outer, behind) || !stopsAtFirstEnd(term, behind))
                     continue;
-                CharacterClassConstructor membersButEnd(false, m_pattern.compileMode());
+                // The sets hold code points up to 0x10ffff, and putRange() in CompileMode::Legacy takes UTF-16 code units only.
+                CharacterClassConstructor membersButEnd(false, CompileMode::UnicodeSets);
                 bool hasMembers = false;
                 forEachRangeOfDifference(sets.set(term.m_matchedSet), sets.set(behind[0]->m_matchedSet), [&](char32_t begin, char32_t end) {
                     membersButEnd.putRange(begin, end);

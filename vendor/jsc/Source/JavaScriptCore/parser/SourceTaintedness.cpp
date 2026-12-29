@@ -124,20 +124,20 @@ SourceTaintedness computeNewSourceTaintednessFromStack(VM& vm, CallFrame* callFr
     return result;
 }
 
-void markSourceAsPrevalentDomainTainted(VM& vm, SourceProvider& provider)
+void markSourceAsThirdPartyTainted(VM& vm, SourceProvider& provider)
 {
-    provider.setSourceTaintedOrigin(SourceTaintKind::PrevalentDomain, SourceTaintedOrigin::KnownTainted);
-    vm.setMightHavePrevalentDomainTaintedCode();
+    provider.setSourceTaintedOrigin(SourceTaintKind::ThirdParty, SourceTaintedOrigin::KnownTainted);
+    vm.setMightHaveThirdPartyTaintedCode();
 }
 
-bool isPrevalentDomainTaintedCodeOnStack(VM& vm, CallFrame* callFrame)
+bool isThirdPartyTaintedCodeOnStack(VM& vm, CallFrame* callFrame)
 {
-    if (!callFrame || !vm.mightHavePrevalentDomainTaintedCode())
+    if (!callFrame || !vm.mightHaveThirdPartyTaintedCode())
         return false;
 
     bool mightBeExecutingTaintedCode = vm.mightBeExecutingTaintedCode();
 
-    bool foundPrevalentDomainTaintedCode = false;
+    bool foundThirdPartyTaintedCode = false;
     bool foundOtherNonBuiltinCodeSinceVMEntry = false;
     bool isBeforeVMEntry = true;
     StackVisitor::visit(callFrame, vm, [&](StackVisitor& visitor) -> IterationStatus {
@@ -150,8 +150,8 @@ bool isPrevalentDomainTaintedCodeOnStack(VM& vm, CallFrame* callFrame)
             sourceProvider = codeBlock->source().provider();
 
         if (sourceProvider) {
-            if (sourceProvider->sourceTaintedOrigin(SourceTaintKind::PrevalentDomain) >= SourceTaintedOrigin::IndirectlyTainted) {
-                foundPrevalentDomainTaintedCode = true;
+            if (sourceProvider->sourceTaintedOrigin(SourceTaintKind::ThirdParty) >= SourceTaintedOrigin::IndirectlyTainted) {
+                foundThirdPartyTaintedCode = true;
                 return IterationStatus::Done;
             }
             if (isBeforeVMEntry)
@@ -167,7 +167,7 @@ bool isPrevalentDomainTaintedCodeOnStack(VM& vm, CallFrame* callFrame)
         return IterationStatus::Continue;
     });
 
-    return foundPrevalentDomainTaintedCode || !foundOtherNonBuiltinCodeSinceVMEntry;
+    return foundThirdPartyTaintedCode || !foundOtherNonBuiltinCodeSinceVMEntry;
 }
 
 } // namespace JSC

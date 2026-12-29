@@ -1682,6 +1682,10 @@ public:
     bool mayBeKnownByFamily(LayoutID layout) const { return layoutsMetInFamilies.get(layout.index()) || lostLayouts.get(layout.index()); }
     void noteSomethingBefell(FamilyID family) const { m_outermostFamiliesWhereSomethingBefell.quickSet(m_outermostFamilies[family.index()].index()); }
     BitVector escapedVariables;
+    // Sorted by variable. An import leaves the list once its member may be replaced.
+    Vector<LinkedImportOfBuiltin> importsOfBuiltins;
+    BitVector importsThatMayBeReplaced;
+    bool holdsImportedBuiltin(VariableID variable) const { return std::ranges::binary_search(importsOfBuiltins, variable, { }, &LinkedImportOfBuiltin::variable); }
     BitVector variablesStoredFirst;
     Vector<LinkedVariableStoredFirst> firstReadersOfVariablesStoredFirst;
     Vector<SummaryClassInVariable> classesInVariables;

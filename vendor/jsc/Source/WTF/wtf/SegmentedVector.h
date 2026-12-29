@@ -96,7 +96,7 @@ namespace WTF {
     // of SegmentSize elements each. Vectors with inline storage are not
     // movable, as moving would invalidate pointers to elements stored inline.
     template <typename T, size_t SegmentSize, size_t InlineCapacity, SegmentedVectorGrowthPolicy GrowthPolicy, typename Malloc>
-    class SegmentedVector final {
+    class WTF_OWNER_TYPE SegmentedVector final {
         friend class SegmentedVectorIterator<T, SegmentSize, InlineCapacity, GrowthPolicy, Malloc>;
         WTF_MAKE_NONCOPYABLE(SegmentedVector);
         WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SegmentedVector);

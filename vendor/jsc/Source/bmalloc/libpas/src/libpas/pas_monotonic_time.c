@@ -25,8 +25,6 @@
 
 #include "pas_config.h"
 
-#if LIBPAS_ENABLED
-
 #include "pas_monotonic_time.h"
 #if PAS_OS(DARWIN)
 #include <mach/mach_time.h>
@@ -110,19 +108,25 @@ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
 
 uint64_t pas_get_current_monotonic_time_nanoseconds(void)
 {
-    LARGE_INTEGER frequency, counter;
-    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter))
-        return -1;
+    static uint64_t ticks_per_second;
+    LARGE_INTEGER counter;
+    uint64_t frequency;
+    uint64_t ticks;
+    BOOL succeeded;
 
-    /* Convert to seconds and nanoseconds */
-    uint64_t freq = (uint64_t)frequency.QuadPart;
-    uint64_t ticks = (uint64_t)counter.QuadPart;
-    uint64_t sec = ticks / freq;
-    uint64_t nsec = ((ticks % freq) * 1000000000ULL) / freq;
+    frequency = __atomic_load_n(&ticks_per_second, __ATOMIC_RELAXED);
+    if (PAS_UNLIKELY(!frequency)) {
+        LARGE_INTEGER queried_frequency;
+        succeeded = QueryPerformanceFrequency(&queried_frequency);
+        PAS_ASSERT(succeeded);
+        frequency = (uint64_t)queried_frequency.QuadPart;
+        __atomic_store_n(&ticks_per_second, frequency, __ATOMIC_RELAXED);
+    }
 
-    return sec * 1000000000ULL + nsec;
+    succeeded = QueryPerformanceCounter(&counter);
+    PAS_ASSERT(succeeded);
+    ticks = (uint64_t)counter.QuadPart;
+    return (ticks / frequency) * 1000000000ULL + ((ticks % frequency) * 1000000000ULL) / frequency;
 }
 
 #endif
-
-#endif /* LIBPAS_ENABLED */

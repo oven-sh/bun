@@ -423,11 +423,11 @@ def riscLowerMalformedImmediates(list, validImmediates, validLogicalImmediates, 
                 else
                     newList << node.riscLowerMalformedImmediatesRecurse(newList, validImmediates)
                 end
-            when "ori", "orh", "oris", "xori", "andi"
+            when "ori", "orh", "oris", "xori", "andi", "btis", "btiz", "btinz", "btbs", "btbz", "btbnz", "tis", "tiz", "tinz", "tbs", "tbz", "tbnz"
                 newList << node.riscLowerMalformedImmediatesRecurse(newList, validLogicalImmediates32)
-            when "orp", "xorp", "andp"
+            when "orp", "xorp", "andp", "btps", "btpz", "btpnz", "tps", "tpz", "tpnz"
                 newList << node.riscLowerMalformedImmediatesRecurse(newList, $currentSettings["ADDRESS64"] ? validLogicalImmediates : validLogicalImmediates32)
-            when "orq", "xorq", "andq"
+            when "orq", "xorq", "andq", "btqs", "btqz", "btqnz", "tqs", "tqz", "tqnz"
                 newList << node.riscLowerMalformedImmediatesRecurse(newList, validLogicalImmediates)
             else
                 newList << node.riscLowerMalformedImmediatesRecurse(newList, validImmediates)

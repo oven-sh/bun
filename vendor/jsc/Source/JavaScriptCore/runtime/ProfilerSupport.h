@@ -45,7 +45,7 @@ namespace JSC {
 class ProfilerSupport {
     WTF_MAKE_TZONE_ALLOCATED(ProfilerSupport);
     WTF_MAKE_NONCOPYABLE(ProfilerSupport);
-    friend class LazyNeverDestroyed<ProfilerSupport>;
+    friend class NeverDestroyed<ProfilerSupport>;
 public:
     enum class Category : uint8_t {
 #define JSC_DEFINE_CATEGORY(name) name,
@@ -62,7 +62,7 @@ public:
     JS_EXPORT_PRIVATE static void mark(const void*, Category, UTF8CString&&);
     JS_EXPORT_PRIVATE static void markInterval(const void*, Category, MonotonicTime, MonotonicTime, UTF8CString&&);
 
-    WorkQueue& queue() { return m_queue.get(); }
+    WorkQueue& queue() LIFETIME_BOUND { return m_queue.get(); }
 
     static uint64_t generateTimestamp();
 

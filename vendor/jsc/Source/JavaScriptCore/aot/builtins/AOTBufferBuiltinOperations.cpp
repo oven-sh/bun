@@ -134,10 +134,10 @@ JSC_DEFINE_JIT_OPERATION(operationAOTTextOfBytes, EncodedJSValue, (Instance* ins
                 if (bytes.size() == 1)
                     OPERATION_RETURN(scope, JSValue::encode(jsSingleCharacterString(vm, bytes[0])));
                 if (String text = tryCopyText(bytes); !text.isNull()) [[likely]]
-                    OPERATION_RETURN(scope, JSValue::encode(jsNontrivialString(vm, WTF::move(text))));
+                    OPERATION_RETURN(scope, JSValue::encode(jsNontrivialString(vm, text.releaseImpl())));
             } else if (*way == BytesAreRead::AsUTF8 && WTF::isValidCapacityForVector<char16_t>(bytes.size())) {
                 if (String text = tryDecodeText(byteCast<char8_t>(bytes)); !text.isNull())
-                    OPERATION_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(text))));
+                    OPERATION_RETURN(scope, JSValue::encode(jsString(vm, text.releaseImpl())));
             }
         }
     }

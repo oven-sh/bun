@@ -215,8 +215,8 @@ using JSInstruction = BaseInstruction<JSOpcodeTraits>;
         VM& deprecatedVM() const;
 
         static CallFrame* create(Register* callFrameBase) { return static_cast<CallFrame*>(callFrameBase); }
-        Register* registers() { return this; }
-        const Register* registers() const { return this; }
+        Register* registers() LIFETIME_BOUND { return this; }
+        const Register* registers() const LIFETIME_BOUND { return this; }
 
         CallFrame& operator=(const Register& r) { *static_cast<Register*>(this) = r; return *this; }
 
@@ -326,6 +326,13 @@ using JSInstruction = BaseInstruction<JSOpcodeTraits>;
             return callerFrameAndPC().callerFrame == noCaller() && callerFrameAndPC().returnPC == nullptr;
         }
 
+        // For a prologue that throws before its frame is fully set up (a failed stack, arity, or trap check),
+        // in JS or wasm. StackVisitor skips the zombie and unwinding starts at its caller, so the zombie
+        // contributes no saved registers. The contract is: when the thrower copies the callee saves into the
+        // entry frame's buffer, each must still hold the caller's value. So a prologue may only throw before
+        // it writes a callee save, or after restoring it. Wasm exempts some pinned registers; see
+        // Wasm::throwWasmToJSExceptionFromPrologue.
+        // FIXME: Check this at runtime, for both JS and wasm. rdar://190244824
         void convertToZombieFrame(VM&, CodeBlock* codeBlockToKeepAliveUntilFrameIsUnwound);
         bool isZombieFrame() const;
         bool isNativeCalleeFrame() const;

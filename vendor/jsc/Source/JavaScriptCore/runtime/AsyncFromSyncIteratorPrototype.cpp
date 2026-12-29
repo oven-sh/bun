@@ -63,9 +63,9 @@ void AsyncFromSyncIteratorPrototype::finishCreation(VM& vm, JSGlobalObject* glob
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    putDirectWithoutTransition(vm, vm.propertyNames->next, globalObject->asyncFromSyncIteratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->returnKeyword, asyncFromSyncIteratorPrototypeFuncReturn, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->throwKeyword, asyncFromSyncIteratorPrototypeFuncThrow, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    putDirectWithoutTransition(vm, Identifiers::nextAtom(), globalObject->asyncFromSyncIteratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::returnAtom(), asyncFromSyncIteratorPrototypeFuncReturn, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::throwAtom(), asyncFromSyncIteratorPrototypeFuncThrow, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
 }
 
 AsyncFromSyncIteratorPrototype* AsyncFromSyncIteratorPrototype::create(VM& vm, JSGlobalObject* globalObject, Structure* structure)
@@ -110,11 +110,11 @@ static bool callSyncIteratorMethodAndExtract(JSGlobalObject* globalObject, JSVal
         return { };
     }
 
-    bool done = result.get(globalObject, vm.propertyNames->done).toBoolean(globalObject);
+    bool done = result.get(globalObject, Identifiers::doneAtom()).toBoolean(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
     scope.release();
-    value = result.get(globalObject, vm.propertyNames->value);
+    value = result.get(globalObject, Identifiers::valueAtom());
     return done;
 }
 
@@ -197,7 +197,7 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncReturn, (JSGlobalObje
     auto* iterator = downcast<JSAsyncFromSyncIterator>(callFrame->thisValue());
     JSObject* syncIterator = iterator->syncIterator();
 
-    JSValue returnMethod = syncIterator->get(globalObject, vm.propertyNames->returnKeyword);
+    JSValue returnMethod = syncIterator->get(globalObject, Identifiers::returnAtom());
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
@@ -230,12 +230,12 @@ JSC_DEFINE_HOST_FUNCTION(asyncFromSyncIteratorPrototypeFuncThrow, (JSGlobalObjec
     auto* iterator = downcast<JSAsyncFromSyncIterator>(callFrame->thisValue());
     JSObject* syncIterator = iterator->syncIterator();
 
-    JSValue throwMethod = syncIterator->get(globalObject, vm.propertyNames->throwKeyword);
+    JSValue throwMethod = syncIterator->get(globalObject, Identifiers::throwAtom());
     if (scope.exception()) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
     if (throwMethod.isUndefinedOrNull()) {
-        JSValue returnMethod = syncIterator->get(globalObject, vm.propertyNames->returnKeyword);
+        JSValue returnMethod = syncIterator->get(globalObject, Identifiers::returnAtom());
         if (scope.exception()) [[unlikely]]
             RELEASE_AND_RETURN(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
         if (!returnMethod.isUndefinedOrNull()) {

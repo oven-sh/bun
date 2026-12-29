@@ -122,10 +122,6 @@ Code::Code(Procedure& proc)
 
 Code::~Code() = default;
 
-void Code::emitDefaultPrologue(CCallHelpers& jit, GenerationContext& context)
-{
-    defaultPrologueGenerator(jit, *this, context);
-}
 
 void Code::emitEpilogue(CCallHelpers& jit)
 {
@@ -271,14 +267,10 @@ RegisterAtOffsetList Code::calleeSaveRegisterAtOffsetList() const
 
 void Code::resetReachability()
 {
-    recomputePredecessorsFromRoots(m_blocks, [&](auto&& visit) {
-        if (m_entrypoints.isEmpty()) {
-            visit(m_blocks[0].get());
-            return;
-        }
-        for (const FrequentedBlock& entrypoint : m_entrypoints)
-            visit(entrypoint.block());
-    });
+    if (m_entrypoints.isEmpty())
+        recomputePredecessors(m_blocks);
+    else
+        recomputePredecessors(m_blocks, SuccessorCollection<BasicBlock, Vector<FrequentedBlock>>(m_entrypoints));
     
     for (auto& block : m_blocks) {
         if (isBlockDead(block.get()) && !isEntrypoint(block.get()))
@@ -393,7 +385,7 @@ void Code::appendIonGraphPass(ASCIILiteral passName)
     // Right now, IonGraph cannot handle LIR visualization well: it is assuming MIR <-> LIR one on one, but B3/Air has ability to optimize and change Air after lowering from B3.
     // For now, we render Air as MIR too.
     auto pass = JSON::Object::create();
-    pass->setString("name"_s, makeString("Air: "_s, passName));
+    pass->setString("name"_s, makeString("Air: "_s, passName).releaseImpl());
     {
         auto ionGraph = JSON::Object::create();
         auto ionBlocks = JSON::Array::create();

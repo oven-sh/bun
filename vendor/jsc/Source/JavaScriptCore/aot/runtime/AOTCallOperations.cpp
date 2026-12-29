@@ -277,7 +277,7 @@ static bool appendArrayLike(JSGlobalObject* globalObject, VM& vm, MarkedArgument
     } else {
         for (uint64_t index = 0; index < length; ++index) {
             arguments.append(object->getIndex(globalObject, index));
-            RETURN_IF_EXCEPTION(scope, false);
+            RETURN_IF_EXCEPTION(scope, (arguments.overflowCheckNotNeeded(), false));
         }
     }
     if (arguments.hasOverflowed()) [[unlikely]] {
@@ -463,6 +463,10 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewListOfArguments, JSCell*, (Instance* ins
     MarkedArgumentBuffer arguments;
     for (uint32_t index = 0; index < count; ++index)
         arguments.append(JSValue::decode(words[index]));
+    if (arguments.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        OPERATION_RETURN(scope, nullptr);
+    }
     JSArray* result = constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), arguments);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     appendElementsOfList(globalObject, result, list);

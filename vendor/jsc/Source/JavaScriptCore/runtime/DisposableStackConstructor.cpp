@@ -52,8 +52,8 @@ DisposableStackConstructor* DisposableStackConstructor::create(VM& vm, JSGlobalO
 
 void DisposableStackConstructor::finishCreation(VM& vm, JSGlobalObject*, DisposableStackPrototype* prototype)
 {
-    Base::finishCreation(vm, 0, vm.propertyNames->DisposableStack.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    Base::finishCreation(vm, 0, Identifiers::DisposableStackAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
 }
 
 template<typename Visitor>

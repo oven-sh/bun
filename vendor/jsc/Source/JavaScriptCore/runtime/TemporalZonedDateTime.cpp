@@ -112,9 +112,9 @@ std::optional<int64_t> TemporalZonedDateTime::getOffsetNanoseconds(JSGlobalObjec
     auto result = TemporalCore::getOffsetNanosecondsFor(m_timeZone, exactTime());
     if (!result) [[unlikely]] {
         if (result.error().kind == TemporalErrorKind::RangeError)
-            throwRangeError(globalObject, scope, result.error().message);
+            throwRangeError(globalObject, scope, result.error().message.impl());
         else
-            throwTypeError(globalObject, scope, result.error().message);
+            throwTypeError(globalObject, scope, result.error().message.impl());
         return std::nullopt;
     }
     return *result;
@@ -129,9 +129,9 @@ ISO8601::PlainDateTime TemporalZonedDateTime::getLocalDateTime(JSGlobalObject* g
     auto result = TemporalCore::getISODateTimeFor(m_timeZone, exactTime());
     if (!result) [[unlikely]] {
         if (result.error().kind == TemporalErrorKind::RangeError)
-            throwRangeError(globalObject, scope, result.error().message);
+            throwRangeError(globalObject, scope, result.error().message.impl());
         else
-            throwTypeError(globalObject, scope, result.error().message);
+            throwTypeError(globalObject, scope, result.error().message.impl());
         return { };
     }
     return *result;
@@ -157,7 +157,7 @@ String TemporalZonedDateTime::toString(JSGlobalObject* globalObject, const Preci
     // Step 7: Let offsetNanoseconds be GetOffsetNanosecondsFor(timeZone, epochNs).
     auto offsetOpt = TemporalCore::getOffsetNanosecondsFor(m_timeZone, roundedExact);
     if (!offsetOpt) [[unlikely]] {
-        throwRangeError(globalObject, scope, offsetOpt.error().message);
+        throwRangeError(globalObject, scope, offsetOpt.error().message.impl());
         return { };
     }
 
@@ -245,7 +245,7 @@ static std::optional<ZDTEpochArgs> toEpochArgsFromString(JSGlobalObject* globalO
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    String string = item->value(globalObject);
+    String string { item->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, std::nullopt);
 
     // Step 5.b: Let result be ? ParseISODateTime(item, « TemporalDateTimeString[+Zoned] »).
@@ -253,7 +253,7 @@ static std::optional<ZDTEpochArgs> toEpochArgsFromString(JSGlobalObject* globalO
     //   discharges Step 5.d's "Assert: annotation is not empty".
     auto parsed = ISO8601::parseISODateTime(string, ISO8601::TemporalProduction::DateTimeZoned);
     if (!parsed) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.ZonedDateTime string"_s));
+        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.ZonedDateTime string"_s).impl());
         return std::nullopt;
     }
     auto [plainDateOpt, plainTimeOptional, tzRecordOptional, calendarOptional, matched, isShortForm] = WTF::move(*parsed);
@@ -265,7 +265,7 @@ static std::optional<ZDTEpochArgs> toEpochArgsFromString(JSGlobalObject* globalO
     //   timeZone = ? ToTemporalTimeZoneIdentifier(annotation).
     auto timeZoneOpt = timeZoneFromRecord(tzRecord);
     if (!timeZoneOpt) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' contains an invalid time zone identifier"_s));
+        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' contains an invalid time zone identifier"_s).impl());
         return std::nullopt;
     }
     TimeZone timeZone = *timeZoneOpt;
@@ -478,7 +478,7 @@ TemporalZonedDateTime* TemporalZonedDateTime::from(JSGlobalObject* globalObject,
         args->offsetBehaviour, args->offsetOpt, args->inlineOffsetNs,
         args->matchBehaviour, args->timeZone, args->disambiguation);
     if (!exactTimeResult) [[unlikely]] {
-        throwRangeError(globalObject, scope, exactTimeResult.error().message);
+        throwRangeError(globalObject, scope, exactTimeResult.error().message.impl());
         return nullptr;
     }
 
@@ -501,7 +501,7 @@ std::optional<ISO8601::ExactTime> TemporalZonedDateTime::getEpochNanosecondsFor(
     // Step 2: Return ? DisambiguatePossibleEpochNanoseconds(possibleEpochNs, ..., disambiguation).
     auto result = TemporalCore::getEpochNanosecondsFor(timeZone, date, time, disambiguation);
     if (!result) [[unlikely]] {
-        throwRangeError(globalObject, scope, result.error().message);
+        throwRangeError(globalObject, scope, result.error().message.impl());
         return std::nullopt;
     }
     return *result;

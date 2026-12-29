@@ -43,6 +43,19 @@ extern "C" int __asan_address_is_poisoned(void const volatile *addr);
 
 namespace WTF {
 
+class PrivateSymbolImpl;
+class RegisteredSymbolImpl;
+class SymbolImpl;
+
+template<typename> inline constexpr bool isStringImplClass = false;
+template<> inline constexpr bool isStringImplClass<StringImpl> = true;
+template<> inline constexpr bool isStringImplClass<AtomStringImpl> = true;
+template<> inline constexpr bool isStringImplClass<UniquedStringImpl> = true;
+template<> inline constexpr bool isStringImplClass<SymbolImpl> = true;
+template<> inline constexpr bool isStringImplClass<RegisteredSymbolImpl> = true;
+template<> inline constexpr bool isStringImplClass<PrivateSymbolImpl> = true;
+template<typename T> concept StringImplClass = isStringImplClass<std::remove_const_t<T>>;
+
 template<typename T> struct DefaultRefDerefTraits {
     static constexpr bool isDefaultImplementation = true;
 

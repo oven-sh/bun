@@ -53,6 +53,7 @@
 #include "B3Procedure.h"
 #include "B3ReduceStrength.h"
 #include "B3SlotBaseValue.h"
+#include "B3SpecializeSelect.h"
 #include "B3StackmapGenerationParams.h"
 #include "B3SwitchValue.h"
 #include "B3UpsilonValue.h"
@@ -688,6 +689,7 @@ void testSelectInt32WithZeroElse();
 void testSelectInt64WithZeroElse();
 void testSelectInt32ImmWithZeroElse();
 void testSelectTestWithZeroElse();
+void testSelectTest64WithLogicalImm();
 void testSelectInvert();
 void testCheckSelect();
 void testCheckSelectCheckSelect();
@@ -695,6 +697,10 @@ void testCheckSelectAndCSE();
 void testCheckSelectAndDeadCheckCSE();
 void testCheckSelectWithPhiBeforeCheck();
 void testCheckSelectWithUpsilonBeforeCheck();
+void testFloatingPointDiamondToSelectDouble();
+void testFloatingPointDiamondToSelectFloat();
+void testFloatingPointDiamondToSelectSameValue();
+void testFloatingPointDiamondToSelectRejected();
 void testPowDoubleByIntegerLoop(double xOperand, int32_t yOperand);
 double b3Pow(double x, int y);
 void testTruncOrHigh();
@@ -746,6 +752,7 @@ void testMoveConstants();
 void testMoveConstantsWithLargeOffsets();
 void testMoveConstantsSIMD();
 void testPCOriginMapDoesntInsertNops();
+void testPCToOriginMapRanges();
 void testBitOrBitOrArgImmImm32(int, int, int c);
 void testBitOrImmBitOrArgImm32(int, int, int c);
 double bitOrDouble(double, double);
@@ -1534,6 +1541,7 @@ void testSShrCompare64(int64_t);
 
 void testInt52RoundTripUnary(int32_t);
 void testInt52RoundTripBinary();
+void testInt52RoundTripTree();
 void testTruncSShrAddUnalignedConstant();
 void testTruncSShrShlSExt32(int32_t);
 

@@ -128,9 +128,9 @@ public:
     id bridgingAutorelease();
 #endif
 
-    constexpr PtrType get() const LIFETIME_BOUND { return static_cast<PtrType>(const_cast<std::remove_const_t<std::remove_pointer_t<StorageType>>*>(m_ptr)); }
-    constexpr PtrType operator->() const LIFETIME_BOUND { return get(); }
-    constexpr operator PtrType() const LIFETIME_BOUND { return get(); }
+    ARC_ABI_TAG constexpr PtrType get() const LIFETIME_BOUND { return static_cast<PtrType>(const_cast<std::remove_const_t<std::remove_pointer_t<StorageType>>*>(m_ptr)); }
+    ARC_ABI_TAG constexpr PtrType operator->() const LIFETIME_BOUND { return get(); }
+    ARC_ABI_TAG constexpr operator PtrType() const LIFETIME_BOUND { return get(); }
     constexpr explicit operator bool() const { return m_ptr; }
 
     constexpr bool operator!() const { return !m_ptr; }

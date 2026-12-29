@@ -49,10 +49,13 @@ template<typename AllocationCharacterType, typename CurrentCharacterType> void S
 
 template<typename CharacterType> void StringBuilder::reallocateBuffer(unsigned requiredCapacity)
 {
-    // If the buffer has only one ref (by this StringBuilder), reallocate it.
+    // If the buffer is only referenced by this StringBuilder, reallocate it. That doesn't hold for an atom, even with a
+    // single reference: toAtomString() can turn the buffer into one, and any thread can then get a new reference to it
+    // through the atom string table. Copy an atom instead.
     if (m_buffer) {
         m_string = { }; // Clear the string to remove the reference to m_buffer if any before checking the reference count of m_buffer.
-        if (m_buffer->hasOneRef()) {
+        auto state = m_buffer->state<MemoryOrder::Acquire>();
+        if (state.hasOneRef() && !state.isAtom()) {
             CharacterType* bufferCharacters;
             auto buffer = StringImpl::tryReallocate(m_buffer.releaseNonNull(), requiredCapacity, bufferCharacters);
             if (!buffer) [[unlikely]] {

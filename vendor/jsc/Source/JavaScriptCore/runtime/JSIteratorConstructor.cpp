@@ -53,16 +53,16 @@ JSIteratorConstructor* JSIteratorConstructor::create(VM& vm, JSGlobalObject* glo
 
 void JSIteratorConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSIteratorPrototype* iteratorPrototype)
 {
-    Base::finishCreation(vm, 0, vm.propertyNames->Iterator.string(), PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, iteratorPrototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->from, jsIteratorConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    Base::finishCreation(vm, 0, Identifiers::IteratorAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), iteratorPrototype, static_cast<unsigned>(PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::fromAtom(), jsIteratorConstructorFromCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     if (Options::useIteratorSequencing())
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().concatPublicName(), jsIteratorConstructorConcatCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::concatAtom(), jsIteratorConstructorConcatCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     if (Options::useJointIteration()) {
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipPublicName(), jsIteratorConstructorZipCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->builtinNames().zipKeyedPublicName(), jsIteratorConstructorZipKeyedCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::zipAtom(), jsIteratorConstructorZipCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::zipKeyedAtom(), jsIteratorConstructorZipKeyedCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     }
 }
 

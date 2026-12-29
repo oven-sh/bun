@@ -44,7 +44,7 @@ public:
     bool tryReserveCapacityForAdd();
 
     TinyBloomFilter<uintptr_t> filter() const;
-    const HashSet<MarkedBlock*>& set() const;
+    const HashSet<MarkedBlock*>& set() const LIFETIME_BOUND;
 
 private:
     void recomputeFilter();

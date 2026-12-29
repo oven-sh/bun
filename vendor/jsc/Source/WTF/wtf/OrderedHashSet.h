@@ -64,7 +64,7 @@ namespace WTF {
  * @endcode
  */
 template<typename ValueArg, typename HashArg, typename TraitsArg, typename Malloc>
-class OrderedHashSet final {
+class WTF_OWNER_TYPE OrderedHashSet final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(OrderedHashSet);
 private:
     using HashFunctions = HashArg;

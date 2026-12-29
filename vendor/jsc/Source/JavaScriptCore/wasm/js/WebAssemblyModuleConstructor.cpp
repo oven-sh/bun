@@ -43,6 +43,7 @@
 #include "WasmModule.h"
 #include "WasmModuleInformation.h"
 #include "WebAssemblyBuiltin.h"
+#include "WebAssemblyCompileOptions.h"
 #include "WebAssemblyModulePrototype.h"
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/MakeString.h>
@@ -90,8 +91,8 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyModuleCustomSections, (JSGlobalObject* globa
 
     const auto& customSections = module->moduleInformation().customSections;
     for (const Wasm::CustomSection& section : customSections) {
-        if (equal(sectionNameString, section.name.span())) {
-            auto buffer = ArrayBuffer::tryCreate(section.payload.span());
+        if (sectionNameString == section.name) {
+            auto buffer = ArrayBuffer::tryCreate(section.payload);
             if (!buffer)
                 return JSValue::encode(throwException(globalObject, throwScope, createOutOfMemoryError(globalObject)));
 
@@ -148,8 +149,8 @@ static JSObject* createTypeReflectionObject(JSGlobalObject* globalObject, JSWebA
             RETURN_IF_EXCEPTION(throwScope, { });
         }
 
-        typeObj->putDirect(vm, Identifier::fromString(vm, "parameters"_s), functionParametersTypes);
-        typeObj->putDirect(vm, Identifier::fromString(vm, "results"_s), functionResultsTypes);
+        typeObj->putDirect(vm, Identifiers::parametersAtom(), functionParametersTypes);
+        typeObj->putDirect(vm, Identifiers::resultsAtom(), functionResultsTypes);
         break;
     }
     case Wasm::ExternalKind::Memory: {
@@ -160,14 +161,14 @@ static JSObject* createTypeReflectionObject(JSGlobalObject* globalObject, JSWebA
             typeObj = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
             JSValue maxValue = addressValueFromUint64(globalObject, maximum.pageCount(), addressType);
             RETURN_IF_EXCEPTION(throwScope, { });
-            typeObj->putDirect(vm, Identifier::fromString(vm, "maximum"_s), maxValue);
+            typeObj->putDirect(vm, Identifiers::maximumAtom(), maxValue);
         } else
             typeObj = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         JSValue minValue = addressValueFromUint64(globalObject, memory.initial().pageCount(), addressType);
         RETURN_IF_EXCEPTION(throwScope, { });
-        typeObj->putDirect(vm, Identifier::fromString(vm, "minimum"_s), minValue);
-        typeObj->putDirect(vm, Identifier::fromString(vm, "shared"_s), jsBoolean(memory.isShared()));
-        typeObj->putDirect(vm, Identifier::fromString(vm, "address"_s), addressTypeString(vm, addressType));
+        typeObj->putDirect(vm, Identifiers::minimumAtom(), minValue);
+        typeObj->putDirect(vm, Identifiers::sharedAtom(), jsBoolean(memory.isShared()));
+        typeObj->putDirect(vm, Identifiers::addressAtom(), addressTypeString(vm, addressType));
         break;
     }
     case Wasm::ExternalKind::Table: {
@@ -183,14 +184,14 @@ static JSObject* createTypeReflectionObject(JSGlobalObject* globalObject, JSWebA
             typeObj = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
             JSValue maxValue = addressValueFromUint64(globalObject, maximum.value(), addressType);
             RETURN_IF_EXCEPTION(throwScope, { });
-            typeObj->putDirect(vm, Identifier::fromString(vm, "maximum"_s), maxValue);
+            typeObj->putDirect(vm, Identifiers::maximumAtom(), maxValue);
         } else
             typeObj = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         JSValue minValue = addressValueFromUint64(globalObject, table.initial(), addressType);
         RETURN_IF_EXCEPTION(throwScope, { });
-        typeObj->putDirect(vm, Identifier::fromString(vm, "minimum"_s), minValue);
-        typeObj->putDirect(vm, Identifier::fromString(vm, "element"_s), typeString);
-        typeObj->putDirect(vm, Identifier::fromString(vm, "address"_s), addressTypeString(vm, addressType));
+        typeObj->putDirect(vm, Identifiers::minimumAtom(), minValue);
+        typeObj->putDirect(vm, Identifiers::elementAtom(), typeString);
+        typeObj->putDirect(vm, Identifiers::addressAtom(), addressTypeString(vm, addressType));
         break;
     }
     case Wasm::ExternalKind::Global: {
@@ -201,8 +202,8 @@ static JSObject* createTypeReflectionObject(JSGlobalObject* globalObject, JSWebA
             throwException(globalObject, throwScope, createTypeError(globalObject, errorMessage));
             return nullptr;
         }
-        typeObj->putDirect(vm, Identifier::fromString(vm, "mutable"_s), jsBoolean(global.mutability == Wasm::Mutability::Mutable));
-        typeObj->putDirect(vm, vm.propertyNames->value, typeString);
+        typeObj->putDirect(vm, Identifiers::mutableAtom(), jsBoolean(global.mutability == Wasm::Mutability::Mutable));
+        typeObj->putDirect(vm, Identifiers::valueAtom(), typeString);
         break;
     }
     default:
@@ -234,20 +235,20 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyModuleImports, (JSGlobalObject* globalObject
     RELEASE_ASSERT(shouldBeHiddenMap.size() >= imports.size());
     if (imports.size()) {
         const bool includeTypeReflection = Options::useWasmJSTypes();
-        Identifier moduleId = Identifier::fromString(vm, "module"_s);
-        Identifier kind = Identifier::fromString(vm, "kind"_s);
+        Identifier moduleId = Identifiers::moduleAtom();
+        Identifier kind = Identifiers::kindAtom();
         for (size_t i = 0; i < imports.size(); i++) {
             if (!shouldBeHiddenMap.test(i)) {
                 const Wasm::Import& imp = imports[i];
                 JSObject* obj = constructEmptyObject(globalObject);
                 RETURN_IF_EXCEPTION(throwScope, { });
-                obj->putDirect(vm, moduleId, jsString(vm, WTF::makeString(imp.module)));
-                obj->putDirect(vm, vm.propertyNames->name, jsString(vm, WTF::makeString(imp.field)));
-                obj->putDirect(vm, kind, jsString(vm, String::fromLatin1(makeString(imp.kind))));
+                obj->putDirect(vm, moduleId, jsString(vm, imp.module.impl()));
+                obj->putDirect(vm, Identifiers::nameAtom(), jsString(vm, imp.field.impl()));
+                obj->putDirect(vm, kind, jsString(vm, String::fromLatin1(makeString(imp.kind)).releaseImpl()));
                 if (includeTypeReflection && (imp.kind == Wasm::ExternalKind::Function || imp.kind == Wasm::ExternalKind::Table || imp.kind == Wasm::ExternalKind::Memory || imp.kind == Wasm::ExternalKind::Global)) {
                     JSObject* typeReflectionObject = createTypeReflectionObject(globalObject, module, imp);
                     RETURN_IF_EXCEPTION(throwScope, { });
-                    obj->putDirect(vm, vm.propertyNames->type, typeReflectionObject);
+                    obj->putDirect(vm, Identifiers::typeAtom(), typeReflectionObject);
                 }
                 result->push(globalObject, obj);
                 RETURN_IF_EXCEPTION(throwScope, { });
@@ -273,16 +274,16 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyModuleExports, (JSGlobalObject* globalObject
     const auto& exports = module->moduleInformation().exports;
     if (exports.size()) {
         const bool includeTypeReflection = Options::useWasmJSTypes();
-        Identifier kind = Identifier::fromString(vm, "kind"_s);
+        Identifier kind = Identifiers::kindAtom();
         for (const Wasm::Export& exp : exports) {
             JSObject* obj = constructEmptyObject(globalObject);
             RETURN_IF_EXCEPTION(throwScope, { });
-            obj->putDirect(vm, vm.propertyNames->name, jsString(vm, WTF::makeString(exp.field)));
-            obj->putDirect(vm, kind, jsString(vm, String::fromLatin1(makeString(exp.kind))));
+            obj->putDirect(vm, Identifiers::nameAtom(), jsString(vm, exp.field.impl()));
+            obj->putDirect(vm, kind, jsString(vm, String::fromLatin1(makeString(exp.kind)).releaseImpl()));
             if (includeTypeReflection && (exp.kind == Wasm::ExternalKind::Function || exp.kind == Wasm::ExternalKind::Table || exp.kind == Wasm::ExternalKind::Memory || exp.kind == Wasm::ExternalKind::Global)) {
                 JSObject* typeReflectionObject = createTypeReflectionObject(globalObject, module, exp);
                 RETURN_IF_EXCEPTION(throwScope, { });
-                obj->putDirect(vm, vm.propertyNames->type, typeReflectionObject);
+                obj->putDirect(vm, Identifiers::typeAtom(), typeReflectionObject);
             }
             result->push(globalObject, obj);
             RETURN_IF_EXCEPTION(throwScope, { });
@@ -312,7 +313,7 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyModule, (JSGlobalObject* globalOb
     RETURN_IF_EXCEPTION(scope, { });
 
     JSObject* compileOptionsObject = nullptr;
-    if (Options::useWasmJSStringBuiltins()) {
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(1);
         compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {
@@ -342,7 +343,8 @@ JSWebAssemblyModule* WebAssemblyModuleConstructor::createModule(JSGlobalObject* 
     Structure* structure = JSC_GET_DERIVED_STRUCTURE(vm, webAssemblyModuleStructure, newTarget, callFrame->jsCallee());
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    auto result = Wasm::Module::validateSync(vm, WTF::move(buffer));
+    auto validationMode = WebAssemblyCompileOptions::validationMode(options);
+    auto result = Wasm::Module::validateSync(vm, WTF::move(buffer), validationMode);
     if (!result.has_value()) [[unlikely]] {
         throwException(globalObject, scope, createJSWebAssemblyCompileError(globalObject, vm, result.error()));
         return nullptr;
@@ -375,7 +377,7 @@ Structure* WebAssemblyModuleConstructor::createStructure(VM& vm, JSGlobalObject*
 void WebAssemblyModuleConstructor::finishCreation(VM& vm, WebAssemblyModulePrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Module"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 WebAssemblyModuleConstructor::WebAssemblyModuleConstructor(VM& vm, Structure* structure)

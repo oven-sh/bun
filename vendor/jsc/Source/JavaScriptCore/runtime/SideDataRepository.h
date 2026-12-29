@@ -64,7 +64,7 @@ protected:
     HashMap<void*, KeyValueStore> m_ownerStore WTF_GUARDED_BY_LOCK(m_lock);
     Lock m_lock;
 
-    friend class LazyNeverDestroyed<SideDataRepository>;
+    friend class NeverDestroyed<SideDataRepository>;
 };
 
 JS_EXPORT_PRIVATE SideDataRepository& sideDataRepository();

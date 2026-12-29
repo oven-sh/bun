@@ -36,7 +36,7 @@ namespace JSC {
 JSObject* createJSWebAssemblyLinkError(JSGlobalObject* globalObject, VM& vm, const String& message)
 {
     ASSERT(!message.isEmpty());
-    return ErrorInstance::create(vm, globalObject->webAssemblyLinkErrorStructure(), message, JSValue(), defaultSourceAppender, TypeNothing, ErrorType::Error, true);
+    return ErrorInstance::create(vm, globalObject->webAssemblyLinkErrorStructure(), message.impl(), JSValue(), defaultSourceAppender, TypeNothing, ErrorType::Error, true);
 }
 
 } // namespace JSC

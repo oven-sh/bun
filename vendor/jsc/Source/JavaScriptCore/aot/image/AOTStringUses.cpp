@@ -326,7 +326,7 @@ void ImageNumbersBuilder::collectNamesAndStringsWithText()
     toNumber->names = collectNumberedNames(program, mentions, tables, keysWithColumn);
     std::span<const NameCandidate> names = toNumber->names.span();
     RELEASE_ASSERT(numbers.m_regExpRequests);
-    numbers.m_bytesBetweenNameHeaders = context.recordedOptions().form() == ImageForm::PositionIndependent ? sizeof(uint32_t) : sizeof(ImageStringHeader);
+    numbers.m_bytesBetweenNameHeaders = sizeof(IdentifierSlot);
     runLanes(context.parallelLoops(), {
         [&] {
             BitVector textsWhoseCellsHoldAtoms = collectTextsWhoseCellsHoldAtoms(program, mentions, tables);

@@ -13,6 +13,7 @@
 #include "AOTPropertyCaches.h"
 #include "AOTRealmTestSupport.h"
 #include "AOTRuntimeTable.h"
+#include "AOTShellProgramTestSupport.h"
 #include "AOTStubTestSupport.h"
 #include "AOTStubsBarriers.h"
 #include "AOTStubsBoxedCalls.h"
@@ -87,7 +88,7 @@ static void testStubsFindTheirWordsBeforeFirstUse(LoadedProgram& program)
 
     AOT_TEST_CHECK(words.hashedSlots && words.front[0].plane && words.front[0].rowsForStructureIDZero);
     AOT_TEST_CHECK(words.namesOfTexts && words.missesOfPairs);
-    AOT_TEST_CHECK(words.hasInstanceUID == vm.propertyNames->hasInstanceSymbol.impl() && words.prototypeUID == vm.propertyNames->prototype.impl());
+    AOT_TEST_CHECK(words.hasInstanceUID == Identifiers::hasInstanceSymbol().impl() && words.prototypeUID == Identifiers::prototypeAtom().impl());
     AOT_TEST_CHECK(words.defaultHasInstanceFunction == program.realm()->functionProtoHasInstanceSymbolFunction() && words.holderOfDefaultHasInstanceFunction == program.realm()->functionPrototype());
 }
 
@@ -331,16 +332,113 @@ static void testBorrowedTextOfStringIsCountedWithoutImage()
     memsetSpan(std::span { text }, 'a');
     Realms realms;
     VM& vm = realms.vm();
-    Strong<JSString> string(vm, jsString(vm, String(StringImpl::createWithoutCopying(std::span<const Latin1Character> { text }))));
+    Strong<JSString> string(vm, jsString(vm, StringImpl::createWithoutCopying(std::span<const Latin1Character> { text })));
     vm.heap.collectNow(Sync, CollectionScope::Full);
     AOT_TEST_CHECK(vm.heap.extraMemorySize() >= sizeof(text));
     string.clear();
+}
+
+// BuiltinNames fills the set of the builtins' private names at the first lookup of a name by its text. The parse of a
+// builtin looks names up, and so does the load of an image that lists a private name. The programs here do neither until
+// they ask. Each runs in a shell: the set is one for the process, and a test before this one may have filled it here.
+static void testPrivateNamesOfBuiltinsAreFilledAtFirstLookup()
+{
+    constexpr ASCIILiteral programThatCallsLookUp = R"IR(module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="lookUp" [isFreeName]
+    v2 = Call v1, -
+    Return
+}
+)IR"_s;
+    constexpr ASCIILiteral lookUp = R"JS(
+        globalThis.lookUp = () => {
+            const found = name => { try { $vm.getPrivateProperty({ }, name); return true; } catch { return false; } };
+            print("filled at the start:", $vm.hasFilledSetsOfBuiltinNames());
+            print("names are found:", found("Array"), found("noNameOfABuiltin"));
+            print("filled after the lookup:", $vm.hasFilledSetsOfBuiltinNames());
+        };
+    )JS"_s;
+    constexpr ASCIILiteral lookUpNothing = R"JS(
+        globalThis.lookUp = () => { print("filled at the start:", $vm.hasFilledSetsOfBuiltinNames()); };
+    )JS"_s;
+    // A build with assertions parses each builtin that a realm makes, to compare the parse with the stored metadata
+    // (BuiltinExecutables::createExecutable()). That parse looks names up before the first statement of a program.
+#if ASSERT_ENABLED
+    constexpr ASCIILiteral printedAtStart = "filled at the start: true\n"_s;
+    constexpr ASCIILiteral printed = "filled at the start: true\nnames are found: true false\nfilled after the lookup: true\n"_s;
+    constexpr ASCIILiteral rowWithoutLookup = "\n1\tmade:TablesOfBuiltinNamesInProcess\n"_s;
+#else
+    constexpr ASCIILiteral printedAtStart = "filled at the start: false\n"_s;
+    constexpr ASCIILiteral printed = "filled at the start: false\nnames are found: true false\nfilled after the lookup: true\n"_s;
+    constexpr ASCIILiteral rowWithoutLookup = "\n0\tmade:TablesOfBuiltinNamesInProcess\n"_s;
+#endif
+    constexpr ASCIILiteral rowAfterLookup = "\n1\tmade:TablesOfBuiltinNamesInProcess\n"_s;
+
+    Vector<String> arguments { "--useDollarVM=1"_s, "-e"_s, makeString(lookUp, "lookUp();"_s) };
+    ChildProcessResult withoutImage = ChildProcessLauncher(shellPath(), { }).run(arguments.span());
+    checkThatChildSucceeded(__FILE__, __LINE__, "without an image"_s, withoutImage, EXIT_SUCCESS);
+    checkPrintedLines(__FILE__, __LINE__, "without an image"_s, makeStringByReplacingAll(withoutImage.output, "\r\n"_s, "\n"_s), printed);
+
+#if OS(UNIX)
+    // The counts of a process with an image have a row for the tables. A compiled program of Bun has no $vm, and its
+    // tests read the row.
+    for (ASCIILiteral way : waysToCompilePrograms) {
+        String asked = outputOfProgramInShell(programThatCallsLookUp, { }, lookUp, { "--useDollarVM=1"_s, "--aotCountsPath=/dev/stdout"_s }, way);
+        AOT_TEST_CHECK(asked.contains(printed));
+        AOT_TEST_CHECK(asked.contains(rowAfterLookup));
+        String notAsked = outputOfProgramInShell(programThatCallsLookUp, { }, lookUpNothing, { "--useDollarVM=1"_s, "--aotCountsPath=/dev/stdout"_s }, way);
+        AOT_TEST_CHECK(notAsked.contains(printedAtStart));
+        AOT_TEST_CHECK(notAsked.contains(rowWithoutLookup));
+    }
+#else
+    UNUSED_VARIABLE(lookUpNothing);
+    UNUSED_VARIABLE(printedAtStart);
+    UNUSED_VARIABLE(rowWithoutLookup);
+    UNUSED_VARIABLE(rowAfterLookup);
+    checkOutputOfProgramInShell(programThatCallsLookUp, printed, { }, lookUp, { "--useDollarVM=1"_s });
+#endif
+}
+
+static SymbolImpl::StaticSymbolImpl nameOfHostInTest { "nameOfAHostInATest", SymbolImpl::s_flagIsPrivate };
+static SymbolImpl::StaticSymbolImpl* const namesOfHostInTest[] { &nameOfHostInTest };
+
+// A host registers its set and its names before the fill, and gets them in the fill. A host that registers after the
+// fill gets them at once: no flow of Bun has that order, and without it such a set would stay empty for good.
+static void testNamesOfHostAreFilledWithNamesOfBuiltins()
+{
+    auto finds = [](const JSC::BuiltinNames::PrivateNameSet& set) {
+        return JSC::BuiltinNames::lookUpPrivateName(set, String("nameOfAHostInATest"_s)) == &static_cast<SymbolImpl&>(nameOfHostInTest);
+    };
+    {
+        JSC::BuiltinNames names;
+        JSC::BuiltinNames::PrivateNameSet set;
+        set.reserveInitialCapacity(2 * std::size(namesOfHostInTest));
+        names.registerExternalNames(set, namesOfHostInTest);
+        AOT_TEST_CHECK(!names.hasFilledSets());
+        AOT_TEST_CHECK(set.isEmpty());
+        AOT_TEST_CHECK(JSC::BuiltinNames::lookUpPrivateName(names.privateNameSet(), String("Array"_s)));
+        AOT_TEST_CHECK(names.hasFilledSets());
+        AOT_TEST_CHECK(finds(set));
+    }
+    {
+        JSC::BuiltinNames names;
+        AOT_TEST_CHECK(names.lookUpWellKnownSymbol(String("iterator"_s)));
+        AOT_TEST_CHECK(names.hasFilledSets());
+        JSC::BuiltinNames::PrivateNameSet set;
+        set.reserveInitialCapacity(2 * std::size(namesOfHostInTest));
+        names.registerExternalNames(set, namesOfHostInTest);
+        AOT_TEST_CHECK(finds(set));
+    }
 }
 
 std::span<const NativeTest> startupTests()
 {
     static constexpr NativeTest tests[] = {
         { "startup/borrowed-text-of-a-string-is-counted-without-an-image"_s, testBorrowedTextOfStringIsCountedWithoutImage },
+        { "startup/private-names-of-the-builtins-are-filled-at-the-first-lookup"_s, testPrivateNamesOfBuiltinsAreFilledAtFirstLookup },
+        { "startup/names-of-a-host-are-filled-with-the-names-of-the-builtins"_s, testNamesOfHostAreFilledWithNamesOfBuiltins },
 #if OS(LINUX)
         { "startup/main-thread-stack-ends-above-its-first-frame"_s, testMainThreadStackEndsAboveItsFirstFrame },
         { "startup/an-object-is-found-wherever-the-process-lists-it"_s, testObjectIsFoundInEveryList },

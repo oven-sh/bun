@@ -39,7 +39,7 @@
 
 namespace JSC {
 
-typedef JSObject* (*ErrorFactory)(JSGlobalObject*, const String&, ErrorInstance::SourceAppender);
+typedef JSObject* (*ErrorFactory)(JSGlobalObject*, StringImpl*, ErrorInstance::SourceAppender);
 
 inline constexpr ASCIILiteral SuperNotCalledError { "'super()' must be called in derived constructor before accessing |this| or returning non-object."_s };
 inline constexpr ASCIILiteral SuperCalledTwiceError { "'super()' can't be called more than once in a constructor."_s };
@@ -69,11 +69,11 @@ inline constexpr ASCIILiteral NamespaceBindingToNonEnumerableError { "Cannot rep
 inline constexpr ASCIILiteral NamespaceBindingToConfigurableError { "Cannot replace module namespace object's binding with configurable attribute"_s };
 inline constexpr ASCIILiteral NamespaceBindingValueError { "Cannot replace module namespace object's binding's value"_s };
 
-String defaultSourceAppender(const String&, StringView, RuntimeType, ErrorInstance::SourceTextWhereErrorOccurred);
-String notAFunctionSourceAppender(const String&, StringView, RuntimeType, ErrorInstance::SourceTextWhereErrorOccurred);
+RefPtr<StringImpl> defaultSourceAppender(StringImpl*, StringView, RuntimeType, ErrorInstance::SourceTextWhereErrorOccurred);
+RefPtr<StringImpl> notAFunctionSourceAppender(StringImpl*, StringView, RuntimeType, ErrorInstance::SourceTextWhereErrorOccurred);
 
-String constructErrorMessage(JSGlobalObject*, JSValue, const String&);
-JS_EXPORT_PRIVATE JSObject* createError(JSGlobalObject*, JSValue, const String&, ErrorInstance::SourceAppender);
+RefPtr<StringImpl> constructErrorMessage(JSGlobalObject*, JSValue, StringView);
+JS_EXPORT_PRIVATE JSObject* createError(JSGlobalObject*, JSValue, StringView, ErrorInstance::SourceAppender);
 JS_EXPORT_PRIVATE JSObject* createStackOverflowError(JSGlobalObject*);
 JS_EXPORT_PRIVATE JSObject* createUndefinedVariableError(JSGlobalObject*, const Identifier&);
 JS_EXPORT_PRIVATE JSObject* createTDZError(JSGlobalObject*, StringView);
@@ -125,10 +125,11 @@ JS_EXPORT_PRIVATE JSObject* createDeferredModuleNotReadyError(JSGlobalObject*);
 JS_EXPORT_PRIVATE JSObject* createExportNotFoundError(JSGlobalObject*, const String& exportName, const String& moduleKey);
 JS_EXPORT_PRIVATE JSObject* createAmbiguousExportError(JSGlobalObject*, const String& exportName, const String& moduleKey);
 JS_EXPORT_PRIVATE JSObject* createMissingDefaultExportError(JSGlobalObject*, const String& moduleKey);
-String errorDescriptionForValue(JSGlobalObject*, JSValue);
+RefPtr<StringImpl> errorDescriptionForValue(JSGlobalObject*, JSValue);
 
 JS_EXPORT_PRIVATE Exception* throwOutOfMemoryError(JSGlobalObject*, ThrowScope&);
-JS_EXPORT_PRIVATE Exception* throwOutOfMemoryError(JSGlobalObject*, ThrowScope&, const String&);
+JS_EXPORT_PRIVATE Exception* throwOutOfMemoryError(JSGlobalObject*, ThrowScope&, StringImpl*);
+inline Exception* throwOutOfMemoryError(JSGlobalObject* globalObject, ThrowScope& scope, ASCIILiteral message) { return throwOutOfMemoryError(globalObject, scope, StringImpl::createOrNull(message).get()); }
 JS_EXPORT_PRIVATE Exception* throwStackOverflowError(JSGlobalObject*, ThrowScope&);
 #if USE(BUN_JSC_ADDITIONS)
 Exception* throwNonStaticCodeError(JSGlobalObject*, ThrowScope&);
@@ -173,7 +174,7 @@ inline uint64_t JSValue::toIndex(JSGlobalObject* globalObject, ASCIILiteral erro
     if (isInt32()) {
         int32_t integer = asInt32();
         if (integer < 0) [[unlikely]] {
-            throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative"_s)));
+            throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative"_s).impl()));
             return 0;
         }
         return integer;
@@ -182,12 +183,12 @@ inline uint64_t JSValue::toIndex(JSGlobalObject* globalObject, ASCIILiteral erro
     double d = toIntegerOrInfinity(globalObject);
     RETURN_IF_EXCEPTION(scope, 0);
     if (d < 0) [[unlikely]] {
-        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative"_s)));
+        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative"_s).impl()));
         return 0;
     }
 
     if (d > maxSafeInteger()) [[unlikely]] {
-        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " larger than (2 ** 53) - 1"_s)));
+        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " larger than (2 ** 53) - 1"_s).impl()));
         return 0;
     }
 

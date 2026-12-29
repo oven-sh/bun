@@ -366,8 +366,8 @@ public:
     const_iterator find(const KeyType& key) const LIFETIME_BOUND { return m_impl.find(key); }
     bool contains(const KeyType& key) const { return m_impl.contains(key); }
 
-    template<bool lifetimeBound = hasLifetimeBoundPeek> MappedPeekType get(const KeyType& key) const LIFETIME_BOUND requires (lifetimeBound) { return peekEntry(m_impl.lookup(key)); }
-    template<bool lifetimeBound = hasLifetimeBoundPeek> MappedPeekType get(const KeyType& key) const requires (!lifetimeBound) { return peekEntry(m_impl.lookup(key)); }
+    template<bool lifetimeBound = hasLifetimeBoundPeek> MappedPeekType get(const KeyType& key) const LIFETIME_BOUND requires (lifetimeBound) { return peekEntry(const_cast<HashTableType&>(m_impl).lookup(key)); }
+    template<bool lifetimeBound = hasLifetimeBoundPeek> MappedPeekType get(const KeyType& key) const requires (!lifetimeBound) { return peekEntry(const_cast<HashTableType&>(m_impl).lookup(key)); }
 
     std::optional<MappedType> getOptional(const KeyType& key) const
     {
@@ -482,9 +482,9 @@ public:
     }
 
     template<typename HashTranslator, typename T, bool lifetimeBound = hasLifetimeBoundPeek>
-    MappedPeekType get(const T& key) const LIFETIME_BOUND requires (lifetimeBound) { return peekEntry(m_impl.template lookup<HashTranslator>(key)); }
+    MappedPeekType get(const T& key) const LIFETIME_BOUND requires (lifetimeBound) { return peekEntry(const_cast<HashTableType&>(m_impl).template lookup<HashTranslator>(key)); }
     template<typename HashTranslator, typename T, bool lifetimeBound = hasLifetimeBoundPeek>
-    MappedPeekType get(const T& key) const requires (!lifetimeBound) { return peekEntry(m_impl.template lookup<HashTranslator>(key)); }
+    MappedPeekType get(const T& key) const requires (!lifetimeBound) { return peekEntry(const_cast<HashTableType&>(m_impl).template lookup<HashTranslator>(key)); }
 
     static bool isValidKey(const KeyType& key)
     {
@@ -501,7 +501,7 @@ public:
     }
 
 private:
-    ALWAYS_INLINE static MappedPeekType peekEntry(const KeyValuePairType* entry)
+    ALWAYS_INLINE static MappedPeekType peekEntry(KeyValuePairType* entry)
     {
         if (!entry)
             return MappedTraits::peek(MappedTraits::emptyValue());

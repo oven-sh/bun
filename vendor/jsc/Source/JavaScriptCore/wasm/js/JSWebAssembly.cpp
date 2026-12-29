@@ -129,14 +129,14 @@ void JSWebAssembly::finishCreation(VM& vm, JSGlobalObject* globalObject)
     ASSERT(inherits(info()));
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
     if (globalObject->globalObjectMethodTable()->compileStreaming)
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("compileStreaming"_s, webAssemblyCompileStreamingFunc, static_cast<unsigned>(PropertyAttribute::None), 1, ImplementationVisibility::Public);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::compileStreamingAtom(), webAssemblyCompileStreamingFunc, static_cast<unsigned>(PropertyAttribute::None), 1, ImplementationVisibility::Public);
     if (globalObject->globalObjectMethodTable()->instantiateStreaming)
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("instantiateStreaming"_s, webAssemblyInstantiateStreamingFunc, static_cast<unsigned>(PropertyAttribute::None), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_GETTER_WITHOUT_TRANSITION("JSTag"_s, webAssemblyGetterJSTag, PropertyAttribute::ReadOnly);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::instantiateStreamingAtom(), webAssemblyInstantiateStreamingFunc, static_cast<unsigned>(PropertyAttribute::None), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(Identifiers::JSTagAtom(), webAssemblyGetterJSTag, PropertyAttribute::ReadOnly);
     if (Options::useJSPI()) {
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("promising"_s, webAssemblyPromisingFunc, static_cast<unsigned>(PropertyAttribute::None), 0, ImplementationVisibility::Public);
-        putDirectWithoutTransition(vm, Identifier::fromString(vm, "Suspending"_s), globalObject->webAssemblySuspendingConstructor(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-        putDirectWithoutTransition(vm, Identifier::fromString(vm, "SuspendError"_s), globalObject->webAssemblySuspendErrorConstructor(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::promisingAtom(), webAssemblyPromisingFunc, static_cast<unsigned>(PropertyAttribute::None), 0, ImplementationVisibility::Public);
+        putDirectWithoutTransition(vm, Identifiers::SuspendingAtom(), globalObject->webAssemblySuspendingConstructor(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+        putDirectWithoutTransition(vm, Identifiers::SuspendErrorAtom(), globalObject->webAssemblySuspendErrorConstructor(), static_cast<unsigned>(PropertyAttribute::DontEnum));
     }
 }
 
@@ -162,7 +162,7 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyCompileFunc, (JSGlobalObject* globalObject, 
     RETURN_IF_EXCEPTION(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
 
     JSObject* compileOptionsObject = nullptr;
-    if (Options::useWasmJSStringBuiltins()) {
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(1);
         compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {
@@ -185,9 +185,10 @@ void JSWebAssembly::webAssemblyModuleValidateAsync(JSGlobalObject* globalObject,
     Vector<JSCell*> dependencies;
     dependencies.append(globalObject);
 
-    auto weakTicket = vm.deferredWorkTimer->addPendingWork(DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, promise, WTF::move(dependencies));
-    Wasm::Module::validateAsync(vm, WTF::move(source), createSharedTask<Wasm::Module::CallbackType>([weakTicket = WTF::move(weakTicket), compileOptions = WTF::move(compileOptions), &vm] (Wasm::Module::ValidationResult&& result) mutable {
-        vm.deferredWorkTimer->scheduleWorkSoonIfActive(weakTicket, [result = WTF::move(result), compileOptions = WTF::move(compileOptions), &vm](DeferredWorkTimer::Ticket& ticket) mutable {
+    auto validationMode = WebAssemblyCompileOptions::validationMode(compileOptions);
+    auto weakTicket = protect(vm.deferredWorkTimer)->addPendingWork(DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, promise, WTF::move(dependencies));
+    Wasm::Module::validateAsync(vm, WTF::move(source), validationMode, createSharedTask<Wasm::Module::CallbackType>([weakTicket = WTF::move(weakTicket), compileOptions = WTF::move(compileOptions), &vm](Wasm::Module::ValidationResult&& result) mutable {
+        protect(vm.deferredWorkTimer)->scheduleWorkSoonIfActive(weakTicket, [result = WTF::move(result), compileOptions = WTF::move(compileOptions), &vm](DeferredWorkTimer::Ticket& ticket) mutable {
             auto* promise = uncheckedDowncast<JSPromise>(ticket.target());
             auto* globalObject = uncheckedDowncast<JSGlobalObject>(ticket.dependencies()[0]);
             auto scope = DECLARE_THROW_SCOPE(vm);
@@ -267,8 +268,8 @@ static void instantiate(VM& vm, JSGlobalObject* globalObject, JSPromise* promise
             }
             case Resolve::WithModuleAndInstance: {
                 JSObject* result = constructEmptyObject(globalObject);
-                result->putDirect(vm, Identifier::fromString(vm, "module"_s), module);
-                result->putDirect(vm, Identifier::fromString(vm, "instance"_s), instance);
+                result->putDirect(vm, Identifiers::moduleAtom(), module);
+                result->putDirect(vm, Identifiers::instanceAtom(), instance);
                 promise->resolve(globalObject, vm, result);
                 break;
             }
@@ -326,23 +327,23 @@ static JSWebAssemblyModule* createModuleFromValidation(JSGlobalObject* globalObj
         if (!globalObject->webAssemblyEnabled())
             return throwCompileError(globalObject->webAssemblyDisabledErrorMessage());
         const Wasm::ModuleInformation& moduleInformation = result.value()->moduleInformation();
-        auto isReserved = [](const Wasm::Name& name) {
-            return startsWith(name.span(), "wasm:"_s) || startsWith(name.span(), "wasm-js:"_s);
+        auto isReserved = [](const AtomString& name) {
+            return name.startsWith("wasm:"_s) || name.startsWith("wasm-js:"_s);
         };
-        auto throwReserved = [&](ASCIILiteral kind, const Wasm::Name& name) -> JSWebAssemblyModule* {
-            throwException(globalObject, scope, createJSWebAssemblyLinkError(globalObject, vm, makeString(kind, " '"_s, makeString(name), "' is reserved"_s)));
+        auto throwReserved = [&](ASCIILiteral kind, const AtomString& name) -> JSWebAssemblyModule* {
+            throwException(globalObject, scope, createJSWebAssemblyLinkError(globalObject, vm, makeString(kind, " '"_s, name, "' is reserved"_s)));
             return nullptr;
         };
         for (const auto& import : moduleInformation.imports) {
             // The compile options answer an import of a string constant or of a builtin, and it requests no module.
             bool isAnswered = moduleInformation.importedStringConstantsEquals(import.module);
             if (!isAnswered && moduleInformation.builtinSetsInclude(import.module)) {
-                if (const auto* builtinSet = WebAssemblyBuiltinRegistry::singleton().findByQualifiedName(makeString(import.module)))
-                    isAnswered = builtinSet->findBuiltin(makeString(import.field));
+                if (const auto* builtinSet = WebAssemblyBuiltinRegistry::singleton().findByQualifiedName(import.module))
+                    isAnswered = builtinSet->findBuiltin(import.field);
             }
             if (isAnswered)
                 continue;
-            if (startsWith(import.module.span(), "wasm-js:"_s))
+            if (import.module.startsWith("wasm-js:"_s))
                 return throwReserved("Import module"_s, import.module);
             if (isReserved(import.field))
                 return throwReserved("Import name"_s, import.field);
@@ -373,12 +374,11 @@ static void compileAndInstantiate(VM& vm, JSGlobalObject* globalObject, JSPromis
     dependencies.append(moduleKeyCell);
     dependencies.append(moduleLoader);
     auto weakTicket = vm.deferredWorkTimer->addPendingWork(DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, promise, WTF::move(dependencies));
-    Wasm::Name sourceURL;
-    if (creationMode == Wasm::CreationMode::FromModuleLoader && sourceProvider) {
-        auto sourceURLString = sourceProvider->sourceOrigin().url().string();
-        sourceURL = Wasm::Name(makeUTF8CString(sourceURLString).span());
-    }
-    Wasm::Module::validateAsync(vm, WTF::move(source), WTF::move(sourceURL), createSharedTask<Wasm::Module::CallbackType>([weakTicket = WTF::move(weakTicket), importObject, sourceProvider = WTF::move(sourceProvider), compileOptions = WTF::move(compileOptions), resolveKind, creationMode, &vm] (Wasm::Module::ValidationResult&& result) mutable {
+    String sourceURL;
+    if (creationMode == Wasm::CreationMode::FromModuleLoader && sourceProvider)
+        sourceURL = sourceProvider->sourceOrigin().url().string();
+    auto validationMode = WebAssemblyCompileOptions::validationMode(compileOptions);
+    Wasm::Module::validateAsync(vm, WTF::move(source), WTF::move(sourceURL), validationMode, createSharedTask<Wasm::Module::CallbackType>([weakTicket = WTF::move(weakTicket), importObject, sourceProvider = WTF::move(sourceProvider), compileOptions = WTF::move(compileOptions), resolveKind, creationMode, &vm](Wasm::Module::ValidationResult&& result) mutable {
         vm.deferredWorkTimer->scheduleWorkSoonIfActive(weakTicket, [importObject, sourceProvider = WTF::move(sourceProvider), compileOptions = WTF::move(compileOptions), result = WTF::move(result), resolveKind, creationMode, &vm](DeferredWorkTimer::Ticket& ticket) mutable {
             auto* promise = uncheckedDowncast<JSPromise>(ticket.target());
             auto& deps = ticket.dependencies();
@@ -427,8 +427,10 @@ JSWebAssemblyModule* JSWebAssembly::createModuleForModuleLoader(JSGlobalObject* 
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    auto result = Options::enableWasmDebugger() ? Wasm::Module::validateSync(vm, WTF::move(copy)) : Wasm::Module::validateSync(vm, bytes);
-    RELEASE_AND_RETURN(scope, createModuleFromValidation(globalObject, WTF::move(result), compileOptionsOfModuleLoader(), Wasm::CreationMode::FromModuleLoader, moduleName));
+    auto compileOptions = compileOptionsOfModuleLoader();
+    auto validationMode = WebAssemblyCompileOptions::validationMode(compileOptions);
+    auto result = Options::enableWasmDebugger() ? Wasm::Module::validateSync(vm, WTF::move(copy), validationMode) : Wasm::Module::validateSync(vm, bytes, validationMode);
+    RELEASE_AND_RETURN(scope, createModuleFromValidation(globalObject, WTF::move(result), compileOptions, Wasm::CreationMode::FromModuleLoader, moduleName));
 }
 
 void JSWebAssembly::instantiateForStreaming(VM& vm, JSGlobalObject* globalObject, JSPromise* promise, JSWebAssemblyModule* module, JSObject* importObject, RefPtr<SourceProvider>&& sourceProvider)
@@ -456,7 +458,7 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyInstantiateFunc, (JSGlobalObject* globalObje
         RELEASE_AND_RETURN(scope, JSValue::encode(JSPromise::rejectedPromise(globalObject, createTypeError(globalObject, "second argument to WebAssembly.instantiate must be undefined or an Object"_s, defaultSourceAppender, runtimeTypeForValue(importArgument)))));
 
     JSObject* compileOptionsObject = nullptr;
-    if (Options::useWasmJSStringBuiltins()) {
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(2);
         compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {
@@ -508,25 +510,23 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyValidateFunc, (JSGlobalObject* globalObject,
     Vector<uint8_t> source = createSourceBufferFromValue(vm, globalObject, callFrame->argument(0));
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
-    JSObject* compileOptionsObject = nullptr;
-    if (Options::useWasmJSStringBuiltins()) {
+    std::optional<WebAssemblyCompileOptions> compileOptions;
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(1);
-        compileOptionsObject = compileOptionsArgument.getObject();
+        JSObject* compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {
             auto error = createTypeError(globalObject, "second argument to WebAssembly.validate must be undefined or an Object"_s, defaultSourceAppender, runtimeTypeForValue(compileOptionsArgument));
             return JSValue::encode(throwException(globalObject, scope, error));
         }
+        compileOptions = WebAssemblyCompileOptions::tryCreate(globalObject, compileOptionsObject);
+        RETURN_IF_EXCEPTION(scope, { });
     }
 
-    auto validationResult = Wasm::Module::validateSync(vm, WTF::move(source));
+    auto validationResult = Wasm::Module::validateSync(vm, WTF::move(source), Wasm::ValidationMode::Eager);
     bool success = validationResult.has_value();
-    if (success) {
-        auto compileOptions = WebAssemblyCompileOptions::tryCreate(globalObject, compileOptionsObject);
-        RETURN_IF_EXCEPTION(scope, { });
-        if (compileOptions) {
-            auto errorMessage = compileOptions->validateBuiltinsAndImportedStrings(validationResult.value());
-            success = !errorMessage.has_value();
-        }
+    if (success && compileOptions) {
+        auto errorMessage = compileOptions->validateBuiltinsAndImportedStrings(validationResult.value());
+        success = !errorMessage.has_value();
     }
 
     return JSValue::encode(jsBoolean(success));
@@ -553,7 +553,7 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyCompileStreamingFunc, (JSGlobalObject* globa
     auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
 
     std::optional<WebAssemblyCompileOptions> compileOptions;
-    if (Options::useWasmJSStringBuiltins()) {
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(1);
         JSObject* compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {
@@ -602,7 +602,7 @@ JSC_DEFINE_HOST_FUNCTION(webAssemblyInstantiateStreamingFunc, (JSGlobalObject* g
     }
 
     std::optional<WebAssemblyCompileOptions> compileOptions;
-    if (Options::useWasmJSStringBuiltins()) {
+    if (WebAssemblyCompileOptions::isAnyOptionEnabled()) {
         JSValue compileOptionsArgument = callFrame->argument(2);
         JSObject* compileOptionsObject = compileOptionsArgument.getObject();
         if (!compileOptionsArgument.isUndefined() && !compileOptionsObject) [[unlikely]] {

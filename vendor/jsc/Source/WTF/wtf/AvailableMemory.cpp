@@ -49,14 +49,6 @@
 
 namespace WTF {
 
-#if PLATFORM(WATCHOS)
-static constexpr size_t availableMemoryGuess = 120 * MB;
-#elif PLATFORM(APPLETV)
-static constexpr size_t availableMemoryGuess = 840 * MB;
-#else
-static constexpr size_t availableMemoryGuess = 1536 * MB;
-#endif
-
 #if PLATFORM(IOS_FAMILY) && !PLATFORM(IOS_FAMILY_SIMULATOR) && !PLATFORM(MACCATALYST)
 static std::optional<size_t> jetsamLimit()
 {

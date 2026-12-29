@@ -156,7 +156,7 @@ JSValue RegExpSubstringGlobalAtomCache::collectMatches(JSGlobalObject* globalObj
         if (!butterfly || butterfly->length() != numberOfMatches || m_lastRegExp.get() != regExp) {
             JSString* patternString = (butterfly && m_lastRegExp.get() == regExp)
                 ? asString(butterfly->get(0))
-                : (oneCharacterMatch ? jsSingleCharacterString(vm, pattern.codeUnitAt(0)) : jsString(vm, pattern));
+                : (oneCharacterMatch ? jsSingleCharacterString(vm, pattern.codeUnitAt(0)) : jsString(vm, pattern.impl()));
             butterfly = JSCellButterfly::tryCreateFilled(vm, CopyOnWriteArrayWithContiguous, static_cast<unsigned>(numberOfMatches), patternString);
             if (!butterfly) [[unlikely]] {
                 throwOutOfMemoryError(globalObject, scope);
@@ -166,7 +166,7 @@ JSValue RegExpSubstringGlobalAtomCache::collectMatches(JSGlobalObject* globalObj
         cachedButterfly = butterfly;
         array = JSArray::createWithButterfly(vm, nullptr, globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous), butterfly->toButterfly());
     } else {
-        array = createPatternFilledArray(globalObject, jsString(vm, pattern), numberOfMatches);
+        array = createPatternFilledArray(globalObject, jsString(vm, pattern.impl()), numberOfMatches);
         RETURN_IF_EXCEPTION(scope, { });
     }
 

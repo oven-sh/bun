@@ -20,7 +20,7 @@ namespace Machine {
 namespace ExecutionFuzzer {
 
 static const uint64_t interestingConstants[] = {
-    0xfffe000000000000ull, 0xfffe000000000002ull, 0xfffe000000000001ull, ~0xaull, 0x3ff0000000000000ull, 0x7ff8000000000000ull, 0x2000000000000ull,
+    0xfffe000000000000ull, 0xfffe000000000003ull, 0xfffe000000000001ull, ~0xaull, 0x3ff0000000000000ull, 0x7ff8000000000000ull, 0x2000000000000ull,
     0xaull, 0x2ull, 0x6ull, 0x7ull, 0x8000000000000000ull, 0x7fffffffffffffffull, 0xffffffffull, 0x100000000ull, 0x80000000ull, 0x7fffffffull, 0xffffffff80000000ull
 };
 
@@ -441,7 +441,7 @@ struct ProgramGenerator {
             case 0:
                 return makeBinary(random.chance(50) ? AboveEqual : Below, value, makeConstant(Int64, 0xfffe000000000000ull));
             case 1:
-                return makeBinary(random.chance(50) ? Equal : NotEqual, makeBinary(BitAnd, value, makeConstant(Int64, 0xfffe000000000002ull)), makeConstant(Int64, 0));
+                return makeBinary(random.chance(50) ? Equal : NotEqual, makeBinary(BitAnd, value, makeConstant(Int64, 0xfffe000000000003ull)), makeConstant(Int64, 0));
             case 2:
                 return makeBinary(random.chance(50) ? Equal : NotEqual, makeBinary(BitAnd, value, makeConstant(Int64, ~8ull)), makeConstant(Int64, 2));
             case 3:

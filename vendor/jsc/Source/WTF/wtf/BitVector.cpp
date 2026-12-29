@@ -77,7 +77,7 @@ NEVER_INLINE void BitVector::setSlow(const BitVector& other)
     else {
         OutOfLineBits* newOutOfLineBits = OutOfLineBits::create(other.size());
         memcpySpan(newOutOfLineBits->byteSpan(), other.byteSpan());
-        newBitsOrPointer = std::bit_cast<uintptr_t>(newOutOfLineBits) >> 1;
+        newBitsOrPointer = std::bit_cast<uintptr_t>(newOutOfLineBits) >> pointerShift;
     }
     if (!isInline() && !isEmptyOrDeletedValue())
         OutOfLineBits::destroy(outOfLineBits());
@@ -148,7 +148,7 @@ NEVER_INLINE void BitVector::resizeOutOfLine(size_t numBits, size_t shiftInWords
             memcpySpan(newWords, oldWords.first(newOutOfLineBits->numWords()));
         OutOfLineBits::destroy(outOfLineBits());
     }
-    m_bitsOrPointer = std::bit_cast<uintptr_t>(newOutOfLineBits) >> 1;
+    m_bitsOrPointer = std::bit_cast<uintptr_t>(newOutOfLineBits) >> pointerShift;
 }
 
 NEVER_INLINE void BitVector::mergeSlow(const BitVector& other)

@@ -410,7 +410,7 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
                 context.blockLabels[successor] = Box<CCallHelpers::Label>::create();
         }
     }
-    IndexMap<BasicBlock*, CCallHelpers::JumpList> blockJumps(code.size());
+    context.blockJumps.resize(code.size());
 
     auto link = [&] (CCallHelpers::Jump jump, BasicBlock* target) {
         if (labels[target].isSet()) {
@@ -418,13 +418,15 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
             return;
         }
 
-        blockJumps[target].append(jump);
+        context.blockJumps[target].append(jump);
     };
 
     PCToOriginMap& pcToOriginMap = code.proc().pcToOriginMap();
-    bool needsPCToOriginMap = code.proc().needsPCToOriginMap();
+    // A label in front of a return keeps the load behind the authentication, so code that emits its frame gets one per instruction
+    // only when the map is asked for, not whenever B3 origins are preserved.
+    bool recordsOrigins = emitsFrame ? code.proc().needsPCToOriginMap() : code.shouldPreserveB3Origins();
     auto addItem = [&] (Inst& inst) {
-        if (!needsPCToOriginMap)
+        if (!recordsOrigins)
             return;
         if (inst.origin)
             pcToOriginMap.appendItem(jit.labelIgnoringWatchpoints(), inst.origin->origin());
@@ -454,98 +456,117 @@ static void generateWithAlreadyAllocatedRegisters(Code& code, CCallHelpers& jit)
         }
     };
 
-    for (BasicBlock* block : code) {
-        context.currentBlock = block;
-        context.indexInBlock = UINT_MAX;
-        blockJumps[block].link(&jit);
-        CCallHelpers::Label label = jit.label();
-        labels[block] = label;
-        if (auto& sharedLabel = context.blockLabels[block])
-            *sharedLabel = label;
-
-        if (emitsFrame)
-            context.setFrameIsSetUp(jit, frameStates->atHead(block) == FrameState::SetUp);
-        if (observer)
-            observer->willGenerate(*block);
-
-        if (disassembler)
-            disassembler->startBlock(block, jit); 
-
-        if (indirectJumpTargets.contains(block))
-            jit.emitIndirectJumpTarget();
-
-        if (std::optional<unsigned> entrypointIndex = code.entrypointIndex(block)) {
-            ASSERT(code.isEntrypoint(block));
-            jit.emitIndirectCallTarget();
-
-            if (disassembler)
-                disassembler->startEntrypoint(jit); 
-
-            code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(jit, code, context);
-            noteNewLatePaths();
-
-            if (disassembler)
-                disassembler->endEntrypoint(jit); 
-        } else
-            ASSERT(!code.isEntrypoint(block));
-        
-        ASSERT(block->size() >= 1);
-        for (unsigned i = 0; i < block->size() - 1; ++i) {
-            context.indexInBlock = i;
-            Inst& inst = block->at(i);
-            addItem(inst);
-            auto start = recordsRanges ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
-            CCallHelpers::Jump jump = inst.generate(jit, context);
-            ASSERT_UNUSED(jump, !jump.isSet());
-            noteNewLatePaths();
-            didGenerate(inst, start);
+#if HAVE(MUST_TAIL_CALL)
+    // generateCode() reports no range of code, does not follow the frame that Air emits and marks no target of an indirect branch.
+    bool usesTailCallCodeGenerator = !recordsRanges && !emitsFrame && Options::useAirTailCallCodeGenerator();
+#if ENABLE(BRANCH_TARGET_IDENTIFICATION)
+    usesTailCallCodeGenerator &= !jit.m_assembler.emitsBTI();
+#endif
+    if (usesTailCallCodeGenerator) {
+        // It keeps the label of every block in context.blockLabels.
+        for (BasicBlock* block : code) {
+            if (!context.blockLabels[block])
+                context.blockLabels[block] = Box<CCallHelpers::Label>::create();
         }
+        generateCode(code, jit, context);
+        for (BasicBlock* block : code)
+            labels[block] = *context.blockLabels[block];
+    } else
+#endif
+    {
+        for (BasicBlock* block : code) {
+            context.currentBlock = block;
+            context.nextBlock = code.findNextBlock(block);
+            context.indexInBlock = UINT_MAX;
+            context.blockJumps[block].link(&jit);
+            CCallHelpers::Label label = jit.label();
+            labels[block] = label;
+            if (auto& sharedLabel = context.blockLabels[block])
+                *sharedLabel = label;
 
-        context.indexInBlock = block->size() - 1;
-        
-        if (block->last().kind.opcode == Jump
-            && block->successorBlock(0) == code.findNextBlock(block))
-            continue;
+            if (emitsFrame)
+                context.setFrameIsSetUp(jit, frameStates->atHead(block) == FrameState::SetUp);
+            if (observer)
+                observer->willGenerate(*block);
 
-        if (isReturn(block->last().kind.opcode)) {
-            // We currently don't represent the full prologue/epilogue in Air, so we need to
-            // have this override.
+            if (disassembler)
+                disassembler->startBlock(block, jit);
+
+            if (indirectJumpTargets.contains(block))
+                jit.emitIndirectJumpTarget();
+
+            if (std::optional<unsigned> entrypointIndex = code.entrypointIndex(block)) {
+                ASSERT(code.isEntrypoint(block));
+                jit.emitIndirectCallTarget();
+
+                if (disassembler)
+                    disassembler->startEntrypoint(jit);
+                code.prologueGeneratorForEntrypoint(*entrypointIndex)->run(jit, code, context);
+                noteNewLatePaths();
+                if (disassembler)
+                    disassembler->endEntrypoint(jit);
+            } else
+                ASSERT(!code.isEntrypoint(block));
+
+            ASSERT(block->size() >= 1);
+            for (unsigned i = 0; i < block->size() - 1; ++i) {
+                context.indexInBlock = i;
+                Inst& inst = block->at(i);
+                addItem(inst);
+                auto start = recordsRanges ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
+                CCallHelpers::Jump jump = inst.generate(jit, context);
+                ASSERT_UNUSED(jump, !jump.isSet());
+                noteNewLatePaths();
+                didGenerate(inst, start);
+            }
+
+            context.indexInBlock = block->size() - 1;
+
+            if (block->last().kind.opcode == Jump
+                && block->successorBlock(0) == context.nextBlock)
+                continue;
+
+            if (isReturn(block->last().kind.opcode)) {
+                // We currently don't represent the full prologue/epilogue in Air, so we need to
+                // have this override.
+                addItem(block->last());
+                auto start = recordsRanges ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
+                if (emitsFrame)
+                    jit.ret();
+                else
+                    code.emitEpilogue(jit);
+                didGenerate(block->last(), start);
+                continue;
+            }
+
             addItem(block->last());
             auto start = recordsRanges ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
-            if (emitsFrame)
-                jit.ret();
-            else
-                code.emitEpilogue(jit);
+            CCallHelpers::Jump jump = block->last().generate(jit, context);
+            noteNewLatePaths();
             didGenerate(block->last(), start);
-            continue;
-        }
 
-        addItem(block->last());
-        auto start = recordsRanges ? jit.labelIgnoringWatchpoints() : CCallHelpers::Label();
-        CCallHelpers::Jump jump = block->last().generate(jit, context);
-        noteNewLatePaths();
-        didGenerate(block->last(), start);
-
-        // The jump won't be set for patchpoints. It won't be set for Oops because then it won't have
-        // any successors.
-        if (jump.isSet()) {
-            switch (block->numSuccessors()) {
-            case 1:
-                link(jump, block->successorBlock(0));
-                break;
-            case 2:
-                link(jump, block->successorBlock(0));
-                if (block->successorBlock(1) != code.findNextBlock(block))
-                    link(jit.jump(), block->successorBlock(1));
-                break;
-            default:
-                RELEASE_ASSERT_NOT_REACHED();
-                break;
+            // The jump won't be set for patchpoints. It won't be set for Oops because then it won't have
+            // any successors.
+            if (jump.isSet()) {
+                switch (block->numSuccessors()) {
+                case 1:
+                    link(jump, block->successorBlock(0));
+                    break;
+                case 2:
+                    link(jump, block->successorBlock(0));
+                    if (block->successorBlock(1) != context.nextBlock)
+                        link(jit.jump(), block->successorBlock(1));
+                    break;
+                default:
+                    RELEASE_ASSERT_NOT_REACHED();
+                    break;
+                }
             }
         }
     }
-    
+
     context.currentBlock = nullptr;
+    context.nextBlock = nullptr;
     context.indexInBlock = UINT_MAX;
     
     if (code.policy().layout.recordsRareCodeStart) [[unlikely]] {

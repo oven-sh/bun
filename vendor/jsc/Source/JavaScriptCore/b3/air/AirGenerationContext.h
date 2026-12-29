@@ -71,7 +71,9 @@ public:
     BitVector latePathsWithoutFrame;
     HashMap<const void*, Vector<SharedLatePath, 1>> sharedLatePathsByGenerator;
     IndexMap<BasicBlock*, Box<MacroAssembler::Label>> blockLabels;
+    IndexMap<BasicBlock*, MacroAssembler::JumpList> blockJumps;
     BasicBlock* currentBlock { nullptr };
+    BasicBlock* nextBlock { nullptr };
     unsigned indexInBlock { UINT_MAX };
     Code* code { nullptr };
     bool frameIsSetUp { true };

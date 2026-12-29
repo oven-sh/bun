@@ -65,6 +65,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include <wtf/Lock.h>
 #include <wtf/MallocPtr.h>
 #include <wtf/ObjectIdentifier.h>
+#include <wtf/RobinHoodHashSet.h>
 #include <wtf/ScopedLambda.h>
 #include <wtf/ThreadSafeRefCountedWithSuppressingSaferCPPChecking.h>
 #include <wtf/WeakRandom.h>
@@ -95,6 +96,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #endif
 
 namespace WTF {
+class PrivateSymbolImpl;
 class RunLoop;
 class SimpleStats;
 class StackTrace;
@@ -102,6 +104,7 @@ class Stopwatch;
 class SymbolImpl;
 class UniquedStringImpl;
 } // namespace WTF
+using WTF::PrivateSymbolImpl;
 using WTF::SimpleStats;
 using WTF::StackTrace;
 
@@ -112,14 +115,13 @@ class BuiltinExecutables;
 class BytecodeIntrinsicRegistry;
 class CallFrame;
 enum class CallMode;
-enum class CommonJITThunkID : uint8_t;
+enum class CommonJITThunkID : uint16_t;
 struct CheckpointOSRExitSideState;
 class CodeBlock;
 class CodeCache;
 class DecoderStringTable;
 class PersistentBytecodePayloads;
 enum class CodeSpecializationKind : uint8_t;
-class CommonIdentifiers;
 class CompactTDZEnvironmentMap;
 class ConservativeRoots;
 class ControlFlowProfiler;
@@ -266,10 +268,6 @@ using VMIdentifier = AtomicObjectIdentifier<VMIdentifierType>;
 class VM : public ThreadSafeRefCountedWithSuppressingSaferCPPChecking<VM> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(VM, VM);
 public:
-    // WebCore has a one-to-one mapping of threads to VMs;
-    // create() should only be called once
-    // on a thread, this is the 'default' VM (it uses the
-    // thread's default string uniquing table from Thread::currentSingleton()).
     enum class VMType { Default, APIContextGroup };
 
     struct ClientData {
@@ -301,16 +299,16 @@ public:
 
     WTF::AdaptiveStringSearcherTables& adaptiveStringSearcherTables() { return m_stringSearcherTables.get(*this); }
 
-    uint64_t& recentLatin1JSONStringifyLengths() { return m_recentLatin1JSONStringifyLengths; }
-    uint64_t& recentUTF16JSONStringifyLengths() { return m_recentUTF16JSONStringifyLengths; }
+    uint64_t& recentLatin1JSONStringifyLengths() LIFETIME_BOUND { return m_recentLatin1JSONStringifyLengths; }
+    uint64_t& recentUTF16JSONStringifyLengths() LIFETIME_BOUND { return m_recentUTF16JSONStringifyLengths; }
 
     bool isAnalyzingHeap() const { return m_activeHeapAnalyzer; }
     HeapAnalyzer* activeHeapAnalyzer() const { return m_activeHeapAnalyzer; }
     void setActiveHeapAnalyzer(HeapAnalyzer* analyzer) { m_activeHeapAnalyzer = analyzer; }
 
 #if ENABLE(SAMPLING_PROFILER)
-    SamplingProfiler* samplingProfiler() { return m_samplingProfiler.get(); }
-    JS_EXPORT_PRIVATE SamplingProfiler& ensureSamplingProfiler(Ref<WTF::Stopwatch>&&);
+    SamplingProfiler* samplingProfiler() LIFETIME_BOUND { return m_samplingProfiler.get(); }
+    JS_EXPORT_PRIVATE SamplingProfiler& ensureSamplingProfiler(Ref<WTF::Stopwatch>&&) LIFETIME_BOUND;
 
     JS_EXPORT_PRIVATE void enableSamplingProfiler();
     JS_EXPORT_PRIVATE void disableSamplingProfiler();
@@ -505,7 +503,7 @@ private:
         concurrentEntryScopeServices().remove(service);
     }
 
-    WriteBarrier<Structure>& rawImmutableButterflyStructure(IndexingType indexingType) { return cellButterflyStructures[arrayIndexFromIndexingType(indexingType) - NumberOfIndexingShapes]; }
+    WriteBarrier<Structure>& rawImmutableButterflyStructure(IndexingType indexingType) LIFETIME_BOUND { return cellButterflyStructures[arrayIndexFromIndexingType(indexingType) - NumberOfIndexingShapes]; }
 
 public:
     Heap heap;
@@ -544,10 +542,10 @@ public:
     void setMayHaveUncacheableTransitions() { m_mayHaveUncacheableTransitions = true; }
     bool m_mayHaveUncacheableTransitions { false };
     
-    ALWAYS_INLINE CompleteSubspace& primitiveGigacageAuxiliarySpace() { return heap.primitiveGigacageAuxiliarySpace; }
-    ALWAYS_INLINE CompleteSubspace& auxiliarySpace() { return heap.auxiliarySpace; }
+    ALWAYS_INLINE CompleteSubspace& primitiveGigacageAuxiliarySpace() LIFETIME_BOUND { return heap.primitiveGigacageAuxiliarySpace; }
+    ALWAYS_INLINE CompleteSubspace& auxiliarySpace() LIFETIME_BOUND { return heap.auxiliarySpace; }
     ALWAYS_INLINE CompleteSubspace& immutableButterflyAuxiliarySpace() { return heap.immutableButterflyAuxiliarySpace; }
-    ALWAYS_INLINE CompleteSubspace& gigacageAuxiliarySpace(Gigacage::Kind kind) { return heap.gigacageAuxiliarySpace(kind); }
+    ALWAYS_INLINE CompleteSubspace& gigacageAuxiliarySpace(Gigacage::Kind kind) LIFETIME_BOUND { return heap.gigacageAuxiliarySpace(kind); }
     ALWAYS_INLINE CompleteSubspace& cellSpace() { return heap.cellSpace; }
     ALWAYS_INLINE CompleteSubspace& destructibleObjectSpace() { return heap.destructibleObjectSpace; }
 #if ENABLE(WEBASSEMBLY)
@@ -584,7 +582,7 @@ public:
 
     VMType vmType;
     bool m_mightBeExecutingTaintedCode { false };
-    bool m_mightHavePrevalentDomainTaintedCode { false };
+    bool m_mightHaveThirdPartyTaintedCode { false };
 #if USE(BUN_JSC_ADDITIONS)
     bool m_asyncContextTrackingEnabled { false };
 #endif
@@ -689,6 +687,8 @@ public:
     // getHostFunction() without the JIT. With it JITThunks remembers them.
     class HostFunctionExecutables;
     std::unique_ptr<HostFunctionExecutables> m_hostFunctionExecutables;
+    class DetachingWatchpointSets;
+    std::unique_ptr<DetachingWatchpointSets> m_detachingWatchpointSets;
     unsigned m_numberOfRealmsInitialized { 0 };
 
     const Ref<DeferredWorkTimer> deferredWorkTimer;
@@ -696,10 +696,15 @@ public:
     JSCell* currentlyDestructingCallbackObject { nullptr };
     const ClassInfo* currentlyDestructingCallbackObjectClassInfo { nullptr };
 
-    AtomStringTable* m_atomStringTable;
-    const UniqueRef<WTF::SymbolRegistry> m_symbolRegistry;
-    const UniqueRef<WTF::SymbolRegistry> m_privateSymbolRegistry;
-    CommonIdentifiers* propertyNames { nullptr };
+    // The set must outlive this VM.
+    void setExternalPrivateNameSet(const MemoryCompactLookupOnlyRobinHoodHashSet<String>& set)
+    {
+        ASSERT(!m_externalPrivateNameSet);
+        m_externalPrivateNameSet = &set;
+    }
+    PrivateSymbolImpl* lookUpPrivateName(const String&) const;
+    PrivateSymbolImpl* lookUpPrivateName(std::span<const Latin1Character>) const;
+    PrivateSymbolImpl* lookUpPrivateName(std::span<const char16_t>) const;
     const ArgList* emptyList;
     SmallStrings smallStrings;
     NumericStrings numericStrings;
@@ -730,12 +735,8 @@ public:
     bool* addressOfMightBeExecutingTaintedCode() LIFETIME_BOUND { return &m_mightBeExecutingTaintedCode; }
     void setMightBeExecutingTaintedCode(bool value = true) { m_mightBeExecutingTaintedCode = value; }
 
-    bool mightHavePrevalentDomainTaintedCode() const { return m_mightHavePrevalentDomainTaintedCode; }
-    void setMightHavePrevalentDomainTaintedCode() { m_mightHavePrevalentDomainTaintedCode = true; }
-
-    AtomStringTable* atomStringTable() const { return m_atomStringTable; }
-    WTF::SymbolRegistry& symbolRegistry() { return m_symbolRegistry.get(); }
-    WTF::SymbolRegistry& privateSymbolRegistry() { return m_privateSymbolRegistry.get(); }
+    bool mightHaveThirdPartyTaintedCode() const { return m_mightHaveThirdPartyTaintedCode; }
+    void setMightHaveThirdPartyTaintedCode() { m_mightHaveThirdPartyTaintedCode = true; }
 
     WriteBarrier<JSBigInt> heapBigIntConstantOne;
     WriteBarrier<JSBigInt> heapBigIntConstantZero;
@@ -940,7 +941,7 @@ public:
 
     void clearLastException() { m_lastException = nullptr; }
 
-    CallFrame** addressOfCallFrameForCatch() { return &callFrameForCatch; }
+    CallFrame** addressOfCallFrameForCatch() LIFETIME_BOUND { return &callFrameForCatch; }
 
     JSCell** addressOfException() { return reinterpret_cast<JSCell**>(&m_exception); }
 
@@ -1067,14 +1068,14 @@ public:
     const std::unique_ptr<JSONCache> m_jsonCache;
     bool m_usesJSONCache { false };
     ALWAYS_INLINE JSONCache* jsonCacheIfUsed() { return m_usesJSONCache ? m_jsonCache.get() : nullptr; }
-    JSONCache& jsonCache()
+    JSONCache& jsonCache() LIFETIME_BOUND
     {
         m_usesJSONCache = true;
         return *m_jsonCache;
     }
 
     const UniqueRef<MicrotaskCallCache> m_syncResumeCallCache;
-    MicrotaskCallCache& syncResumeCallCache() { return m_syncResumeCallCache.get(); }
+    MicrotaskCallCache& syncResumeCallCache() LIFETIME_BOUND { return m_syncResumeCallCache.get(); }
     void clearMicrotaskCallCaches();
 
     enum class StructureChainIntegrityEvent : uint8_t {
@@ -1194,8 +1195,11 @@ public:
     void didEnterFromOutside() { ++m_entryCountFromOutside; }
 
     WatchpointSet* ensureWatchpointSetForImpureProperty(UniquedStringImpl*);
+
+    // For a typed array without an ArrayBuffer. The set fires when an ArrayBuffer that it has got since is detached.
+    WatchpointSet& ensureDetachingWatchpointSet(JSArrayBufferView*);
+    void didDetach(JSArrayBufferView*);
     
-    // FIXME: Use AtomString once it got merged with Identifier.
     JS_EXPORT_PRIVATE void addImpureProperty(UniquedStringImpl*);
     
     InlineWatchpointSet& primitiveGigacageEnabled() LIFETIME_BOUND { return m_primitiveGigacageEnabled; }
@@ -1316,8 +1320,8 @@ public:
     inline std::optional<RefPtr<Thread>> ownerThread() const; // Defined in VMInlines.h
     inline std::optional<uint64_t> ownerThreadUID() const; // Defined in VMInlines.h
 
-    ALWAYS_INLINE VMTraps& traps() { return m_threadContext.traps(); }
-    ALWAYS_INLINE const VMTraps& traps() const { return m_threadContext.traps(); }
+    ALWAYS_INLINE VMTraps& traps() LIFETIME_BOUND { return m_threadContext.traps(); }
+    ALWAYS_INLINE const VMTraps& traps() const LIFETIME_BOUND { return m_threadContext.traps(); }
 
     JS_EXPORT_PRIVATE bool hasExceptionsAfterHandlingTraps();
 
@@ -1361,7 +1365,7 @@ public:
     bool needExceptionCheck() const { return m_needExceptionCheck; }
 #endif
 
-    WTF::RunLoop& runLoop() const { return m_runLoop; }
+    WTF::RunLoop& runLoop() const LIFETIME_BOUND { return m_runLoop; }
 
     NODELETE static void setCrashOnVMCreation(bool);
 
@@ -1403,6 +1407,14 @@ public:
     }
 
     int64_t numberOfActiveJITPlans() const { return m_numberOfActiveJITPlans.load(std::memory_order_relaxed); }
+
+    void changeNumberOfReadyJITPlans(int64_t value)
+    {
+        int64_t previous = m_numberOfReadyJITPlans.fetch_add(value, std::memory_order_relaxed);
+        ASSERT_UNUSED(previous, previous + value >= 0);
+    }
+
+    int64_t numberOfReadyJITPlans() const { return m_numberOfReadyJITPlans.load(std::memory_order_relaxed); }
 
     NODELETE Ref<Waiter> syncWaiter();
 
@@ -1644,6 +1656,7 @@ private:
     const Ref<Waiter> m_syncWaiter;
 
     std::atomic<int64_t> m_numberOfActiveJITPlans { 0 };
+    std::atomic<int64_t> m_numberOfReadyJITPlans { 0 };
 
     Vector<Function<void()>> m_didPopListeners;
 
@@ -1654,6 +1667,7 @@ private:
 #endif
 
     DoublyLinkedList<Debugger> m_debuggers;
+    const MemoryCompactLookupOnlyRobinHoodHashSet<String>* m_externalPrivateNameSet { nullptr };
 
     friend class Heap;
     friend class ExceptionScope; // Friend for exception checking purpose only.

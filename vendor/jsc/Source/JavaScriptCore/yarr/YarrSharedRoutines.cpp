@@ -80,7 +80,7 @@ void add(Hasher& hasher, const SharedRoutine& routine)
             add(hasher, payload.prefixLength);
         },
         [&](const SharedRoutine::CanonicalEquivalence& payload) {
-            add(hasher, payload.mode);
+            add(hasher, payload.isUnicode);
         });
 }
 
@@ -1316,19 +1316,19 @@ static void generateCanonicalEquivalence(CCallHelpers& jit, const SharedRoutine:
 #if ENABLE(YARR_JIT_BACKREFERENCES_FOR_16BIT_EXPRS)
     constexpr auto first = areCanonicallyEquivalentCharArgReg;
     constexpr auto second = areCanonicallyEquivalentPattCharArgReg;
-    constexpr auto scratch = areCanonicallyEquivalentCanonicalModeArgReg;
+    constexpr auto scratch = YarrJITDefaultRegisters::regUnicodeInputAndTrail;
     jit.pushToSave(second);
     MacroAssembler::JumpList areNotEquivalent;
     MacroAssembler::JumpList haveForms;
     MacroAssembler::Jump firstIsAboveBMP = jit.branch32(MacroAssembler::AboveOrEqual, first, MacroAssembler::TrustedImm32(0x10000));
     areNotEquivalent.append(jit.branch32(MacroAssembler::AboveOrEqual, second, MacroAssembler::TrustedImm32(0x10000)));
-    addressing.moveAddress(bmpCanonicalFormsTable(payload.mode), scratch);
+    addressing.moveAddress(bmpCanonicalFormsTable(payload.isUnicode), scratch);
     jit.load16(MacroAssembler::BaseIndex(scratch, first, MacroAssembler::TimesTwo), first);
     jit.load16(MacroAssembler::BaseIndex(scratch, second, MacroAssembler::TimesTwo), second);
     haveForms.append(jit.jump());
     firstIsAboveBMP.link(&jit);
     areNotEquivalent.append(jit.branch32(MacroAssembler::Below, second, MacroAssembler::TrustedImm32(0x10000)));
-    if (payload.mode == CanonicalMode::Unicode) {
+    if (payload.isUnicode) {
         for (auto character : { first, second }) {
             for (auto& range : *rangeHiEntriesAboveBMP()) {
                 jit.move(character, scratch);

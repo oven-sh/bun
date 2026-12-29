@@ -97,10 +97,10 @@ ALWAYS_INLINE JSString* objectPrototypeToStringSlow(JSGlobalObject* globalObject
 
     PropertySlot slot(thisObject, PropertySlot::InternalMethodType::Get);
     VMEntryObserver entryObserver(vm);
-    bool hasProperty = thisObject->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot);
+    bool hasProperty = thisObject->getPropertySlot(globalObject, Identifiers::toStringTagSymbol(), slot);
     EXCEPTION_ASSERT(!scope.exception() || !hasProperty);
     if (hasProperty) {
-        JSValue tagValue = slot.getValue(globalObject, vm.propertyNames->toStringTagSymbol);
+        JSValue tagValue = slot.getValue(globalObject, Identifiers::toStringTagSymbol());
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (tagValue.isString())
             jsTag = asString(tagValue);

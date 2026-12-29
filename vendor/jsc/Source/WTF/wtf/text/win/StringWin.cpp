@@ -24,25 +24,14 @@
  */
 
 #include "config.h"
+#include <wtf/text/StringImplFunctions.h>
 #include <wtf/text/WTFString.h>
 
 namespace WTF {
 
 Vector<wchar_t> String::wideCharacters() const
 {
-    Vector<wchar_t> result;
-    if (!m_impl)
-        return result;
-
-    result.reserveInitialCapacity(length() + 1);
-
-    if (is8Bit())
-        result.append(span8());
-    else
-        result.append(span16());
-
-    result.append(0);
-    return result;
+    return WTF::wideCharacters(m_impl);
 }
 
 }

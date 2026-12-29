@@ -52,6 +52,14 @@ inline void FunctionExecutable::reconcileWeakReferencesAtGCEnd(VM& vm, Collectio
     vm.heap.functionExecutableSpaceAndSet.outputConstraintsSet.remove(this);
 }
 
+inline bool FunctionExecutable::hasDeadWeakReferenceAtGCEnd(VM& vm)
+{
+    auto isDead = [&](CodeBlock* codeBlock) {
+        return codeBlock && !vm.heap.isMarked(codeBlock);
+    };
+    return m_singleton.hasDeadWeakReferenceAtGCEnd(vm) || isDead(m_codeBlockForCall.get()) || isDead(m_codeBlockForConstruct.get());
+}
+
 inline FunctionCodeBlock* FunctionExecutable::replaceCodeBlockWith(VM& vm, CodeSpecializationKind kind, CodeBlock* newCodeBlock)
 {
     if (kind == CodeSpecializationKind::CodeForCall) {

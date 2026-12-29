@@ -31,6 +31,7 @@
 #include <optional>
 #include <type_traits>
 #include <wtf/Assertions.h>
+#include <wtf/BitSet.h>
 #include <wtf/EnumTraits.h>
 #include <wtf/Forward.h>
 #include <wtf/StdLibExtras.h>
@@ -38,51 +39,60 @@
 namespace WTF {
 
 // EnumSet is a class that represents a set of enumerators in a space-efficient manner.
-// Unlike with OptionSet the enumerators don't need be powers of two but the highest value must be less than 64.
-// If the enum has a member called HighestEnumValue it will be used to compute the storage size. Otherwise 64 bits are used.
+// Unlike with OptionSet the enumerators don't need be powers of two. If the enum has a
+// member called HighestEnumValue it will be used to compute the storage size. Otherwise
+// 64 bits are used.
 template<typename E> class EnumSet {
     static_assert(std::is_enum_v<E>, "E is not an enum type");
 
-public:
-    using value_type = E;
-
-    static constexpr size_t storageSize()
+    static constexpr size_t bitCount()
     {
         if constexpr (requires { E::HighestEnumValue; })
-            return std::bit_ceil((static_cast<size_t>(E::HighestEnumValue) >> 3) + 1);
-        return 8;
+            return static_cast<size_t>(E::HighestEnumValue) + 1;
+        return 64;
     }
-    using StorageType = SizedUnsignedTrait<storageSize()>::Type;
+    static constexpr bool isOneWord = bitCount() <= 64;
 
-    template<typename StorageType> class Iterator {
+    template<bool, typename = void> struct Word { using Type = BitSetWordType<bitCount()>; };
+    template<typename Unused> struct Word<true, Unused> { using Type = SizedUnsignedTrait<std::bit_ceil(((bitCount() - 1) >> 3) + 1)>::Type; };
+    using Bits = BitSet<bitCount(), typename Word<isOneWord>::Type>;
+
+public:
+    using value_type = E;
+    using StorageType = std::conditional_t<isOneWord, typename Bits::WordType, Bits>;
+
+    class iterator {
     public:
-        E operator*() const { return static_cast<E>(std::countr_zero(m_value)); }
+        E operator*() const { return static_cast<E>(m_bits.findBit(0, true)); }
 
-        // Iterates from smallest to largest enum value by turning off the rightmost set bit.
-        Iterator& operator++()
+        // Iterates from smallest to largest enum value by turning off the lowest set bit.
+        iterator& operator++()
         {
-            m_value &= m_value - 1;
+            m_bits.clear(m_bits.findBit(0, true));
             return *this;
         }
 
-        Iterator& operator++(int) = delete;
+        iterator& operator++(int) = delete;
 
-        bool operator==(const Iterator&) const = default;
+        bool operator==(const iterator&) const = default;
 
     private:
-        Iterator(StorageType value)
-            : m_value(value)
+        iterator(const Bits& bits)
+            : m_bits(bits)
         { }
         friend EnumSet;
 
-        StorageType m_value;
+        Bits m_bits;
     };
-
-    using iterator = Iterator<StorageType>;
 
     static constexpr EnumSet fromRaw(StorageType rawValue)
     {
-        return EnumSet(rawValue, FromRawValue);
+        EnumSet result;
+        if constexpr (isOneWord)
+            result.m_bits.storage()[0] = rawValue;
+        else
+            result.m_bits = rawValue;
+        return result;
     }
 
     constexpr EnumSet() = default;
@@ -104,13 +114,19 @@ public:
             set(*optional);
     }
 
-    constexpr StorageType toRaw() const { return m_storage; }
+    constexpr StorageType toRaw() const
+    {
+        if constexpr (isOneWord)
+            return m_bits.storage()[0];
+        else
+            return m_bits;
+    }
 
-    constexpr bool isEmpty() const { return !m_storage; }
-    constexpr size_t size() const { return std::popcount(m_storage); }
+    constexpr bool isEmpty() const { return m_bits.isEmpty(); }
+    constexpr size_t size() const { return m_bits.count(); }
 
-    constexpr iterator begin() const { return m_storage; }
-    constexpr iterator end() const { return 0; }
+    constexpr iterator begin() const { return m_bits; }
+    constexpr iterator end() const { return Bits { }; }
 
     constexpr explicit operator bool() const { return !isEmpty(); }
 
@@ -136,12 +152,12 @@ public:
 
     constexpr void add(EnumSet other)
     {
-        m_storage |= other.m_storage;
+        m_bits.merge(other.m_bits);
     }
 
     constexpr void remove(EnumSet optionSet)
     {
-        m_storage &= ~optionSet.m_storage;
+        m_bits.exclude(optionSet.m_bits);
     }
 
     constexpr void set(EnumSet optionSet, bool value)
@@ -154,19 +170,20 @@ public:
 
     constexpr bool hasExactlyOneBitSet() const
     {
-        return std::has_single_bit(m_storage);
+        return m_bits.count() == 1;
     }
 
     constexpr std::optional<E> toSingleValue() const
     {
-        return hasExactlyOneBitSet() ? std::optional<E>(static_cast<E>(std::countr_zero(m_storage))) : std::nullopt;
+        return hasExactlyOneBitSet() ? std::optional<E>(static_cast<E>(m_bits.findBit(0, true))) : std::nullopt;
     }
 
     friend constexpr bool operator==(const EnumSet&, const EnumSet&) = default;
 
     constexpr friend EnumSet operator|(EnumSet lhs, EnumSet rhs)
     {
-        return fromRaw(lhs.m_storage | rhs.m_storage);
+        lhs.add(rhs);
+        return lhs;
     }
 
     constexpr EnumSet& operator|=(const EnumSet& other)
@@ -177,31 +194,38 @@ public:
 
     constexpr friend EnumSet operator&(EnumSet lhs, EnumSet rhs)
     {
-        return fromRaw(lhs.m_storage & rhs.m_storage);
+        lhs.m_bits.filter(rhs.m_bits);
+        return lhs;
     }
 
     constexpr friend EnumSet operator-(EnumSet lhs, EnumSet rhs)
     {
-        return fromRaw(lhs.m_storage & ~rhs.m_storage);
+        lhs.remove(rhs);
+        return lhs;
     }
 
     constexpr friend EnumSet operator^(EnumSet lhs, EnumSet rhs)
     {
-        return fromRaw(lhs.m_storage ^ rhs.m_storage);
+        lhs.m_bits ^= rhs.m_bits;
+        return lhs;
     }
 
-    static constexpr ptrdiff_t storageMemoryOffset() { return OBJECT_OFFSETOF(EnumSet, m_storage); }
+    static constexpr ptrdiff_t storageMemoryOffset() { return OBJECT_OFFSETOF(EnumSet, m_bits); }
 
 private:
-    constexpr bool get(E e) const { return m_storage & (static_cast<StorageType>(1) << std::to_underlying(e)); }
-    constexpr void set(E e) { m_storage |= (static_cast<StorageType>(1) << std::to_underlying(e)); }
-
-    enum InitializationTag { FromRawValue };
-    constexpr EnumSet(StorageType rawValue, InitializationTag)
-        : m_storage(rawValue)
+    constexpr bool get(E e) const
     {
+        ASSERT_UNDER_CONSTEXPR_CONTEXT(static_cast<size_t>(e) < bitCount());
+        return m_bits.get(static_cast<size_t>(e));
     }
-    StorageType m_storage { 0 };
+
+    constexpr void set(E e)
+    {
+        ASSERT_UNDER_CONSTEXPR_CONTEXT(static_cast<size_t>(e) < bitCount());
+        m_bits.set(static_cast<size_t>(e));
+    }
+
+    Bits m_bits;
 };
 
 } // namespace WTF

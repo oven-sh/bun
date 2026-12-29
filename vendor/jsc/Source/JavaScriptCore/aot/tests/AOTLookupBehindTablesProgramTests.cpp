@@ -153,7 +153,17 @@ const withManyNames = (object, howMany) => {
 };
 )JS"
 
-#define STATEMENTS_ASKING_ORDINARY_OBJECTS R"JS(
+#define COUNT_CALLS_OF_ONE_QUESTION R"JS(
+// ask() says whether the answer is right. In a run that counts, the verdict is the number of operations that the one question called.
+const callsOf = ask => {
+    const before = countedCalls();
+    const isRight = ask();
+    const made = countedCalls() - before;
+    return !isRight ? "WRONG" : !countsCalls ? "right" : made + (made == 1 ? " call" : " calls");
+};
+)JS"
+
+#define STATEMENTS_ASKING_ORDINARY_OBJECTS COUNT_CALLS_OF_ONE_QUESTION R"JS(
 globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey) => {
     const own = (object, value) => { object.shared = value; return { object, value, has: true, hasOwn: true }; };
     const inherited = (prototype, value) => { prototype.shared = value; return { object: fresh(prototype), value, has: true, hasOwn: false }; };
@@ -193,6 +203,8 @@ globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey) => {
         "own value beside an element": n => { const made = own(fresh(), n); made.object[0] = 1; return made; },
         "value behind a proxy": n => ({ ...own(fresh(), n), object: new Proxy(own(fresh(), n).object, { }) }),
     };
+    // The first question under a name fills the slot of the name through the run time, so it is asked and counted in front of the others.
+    print("the first read by name: " + callsOf(() => read(own(fresh(), "first").object) === "first"));
     for (const kind in kinds) {
         const make = kinds[kind];
         const answers = {
@@ -209,6 +221,7 @@ globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey) => {
 };
 )JS"
 
+#define LINE_OF_FIRST_READ(answer) "the first read by name: " answer "\n"
 #define LINE_OF_ANSWERS(kind) \
     kind ": read right | in right | hasOwn right | read by key right | in by key right | hasOwn by key right | read by key, twice right\n"
 
@@ -241,8 +254,8 @@ static constexpr OptionWords shellOptions = { "--useDollarVM=1"_s };
 
 static void testOrdinaryObjectsAnswer()
 {
-    CHECK_OUTPUT(STATEMENTS_ASKING_ORDINARY_OBJECTS, OUTPUT_OF_ORDINARY_OBJECTS);
-    CHECK_SERVICES(STATEMENTS_ASKING_ORDINARY_OBJECTS, OUTPUT_OF_ORDINARY_OBJECTS, "ooooooooooooooooooo(nonnfnn)"_s);
+    CHECK_OUTPUT(STATEMENTS_ASKING_ORDINARY_OBJECTS, LINE_OF_FIRST_READ("right") OUTPUT_OF_ORDINARY_OBJECTS);
+    CHECK_SERVICES(STATEMENTS_ASKING_ORDINARY_OBJECTS, LINE_OF_FIRST_READ("1 call") OUTPUT_OF_ORDINARY_OBJECTS, ".ooooooooooooooooooo(nonnfnn)"_s);
 }
 
 #define STATEMENTS_ASKING_BY_TEXTS R"JS(
@@ -727,10 +740,16 @@ static void testStructuresAreMadeForWhatComesAgain()
     CHECK_OUTPUT(STATEMENTS_GIVING_NAMES_AGAIN, OUTPUT_OF_NAMES_GIVEN_AGAIN);
 }
 
-#define STATEMENTS_ASKING_COMPILED_OBJECTS R"JS(
+#define STATEMENTS_ASKING_COMPILED_OBJECTS COUNT_CALLS_OF_ONE_QUESTION R"JS(
 globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey, storeByKey, storeByKeySloppy, makeRecord, construct, classes) => {
     const [WithMethod, WithGetter, WithNeither] = classes;
     const twice = ask => verdict(ask, 2);
+    // The first question under a name fills the slot of the name through the run time, so the first read of each field is counted in front of the others.
+    const first = makeRecord("first", -1);
+    printAnswers("the first read by key of a field", {
+        "kept": callsOf(() => readByKey(first, "kept") === "first"),
+        "count": callsOf(() => readByKey(first, "count") === -1),
+    });
     const values = [7, -1.5, "text", null, true, undefined, { }];
     let wrong = 0;
     const callsBefore = countedCalls();
@@ -739,6 +758,7 @@ globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey, store
         wrong += readByKey(record, "kept") === values[k] && readByKey(record, "count") === k ? 0 : 1;
     }
     print("fields of a record by key: " + (wrong ? "WRONG " + wrong + " times" : !countsCalls ? "right" : countedCalls() == callsBefore ? "objects" : "operations"));
+    // This read is interpreted, and it fills the slot of its name: the questions below ask under a name that is known.
     const method = WithMethod.prototype.shared;
     const kinds = {
         "a record without the name": n => ({ object: makeRecord(n, n), isRight: value => value === undefined, has: false, hasOwn: false }),
@@ -772,6 +792,7 @@ globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey, store
 };
 )JS"
 
+#define LINE_OF_FIRST_READS_BY_KEY(answer) "the first read by key of a field: kept " answer " | count " answer "\n"
 #define LINE_OF_COMPILED_OBJECT(kind) kind ": read right | in right | hasOwn right | read by key right | in by key right | hasOwn by key right\n"
 #define OUTPUT_OF_COMPILED_OBJECTS \
     "fields of a record by key: right\n" \
@@ -788,8 +809,8 @@ globalThis.publish = (read, has, hasOwn, readByKey, hasByKey, hasOwnByKey, store
 
 static void testCompiledObjectsAnswer()
 {
-    CHECK_OUTPUT(STATEMENTS_ASKING_COMPILED_OBJECTS, OUTPUT_OF_COMPILED_OBJECTS);
-    CHECK_SERVICES(STATEMENTS_ASKING_COMPILED_OBJECTS, OUTPUT_OF_COMPILED_OBJECTS, "oo...oooooo"_s);
+    CHECK_OUTPUT(STATEMENTS_ASKING_COMPILED_OBJECTS, LINE_OF_FIRST_READS_BY_KEY("right") OUTPUT_OF_COMPILED_OBJECTS);
+    CHECK_SERVICES(STATEMENTS_ASKING_COMPILED_OBJECTS, LINE_OF_FIRST_READS_BY_KEY("1 call") OUTPUT_OF_COMPILED_OBJECTS, ".oo...oooooo"_s);
 }
 
 #define STATEMENTS_ASKING_A_PROXY_BEHIND_COLLECTIONS R"JS(
@@ -921,6 +942,91 @@ static void testAProxyHandedToAProgramThatMakesNoneIsAnswered()
     checkServicesInShell(__FILE__, __LINE__, textOfProgramThatNamesNoProxy, OUTPUT_OF_PROXIES_HANDED_OVER ""_s, ASK_QUESTIONS STATEMENTS_HANDING_PROXIES_OVER ""_s, wordsOfLookups, "fnnfn"_s, { }, { "--aotCountsPath=/dev/null"_s, "--useDollarVM=1"_s });
 }
 
+// Only this program has the names of its five fields: none is a static atom of the engine or a name of the BuiltinTable, and the statements
+// below spell none. So a name has no atom, and its slot in the image is empty, until a statement asks under a text made of character codes.
+static constexpr ASCIILiteral textOfProgramWithFieldsNothingNames = R"IR(module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 fields=[{key="readFirst" declared={type=anything} flags=[IsRequired]}, {key="askedWithIn" declared={type=anything} flags=[IsRequired]}, {key="readBelow" declared={type=anything} flags=[IsRequired]}, {key="askedForOwn" declared={type=anything} flags=[IsRequired]}, {key="storedFirst" declared={type=anything} flags=[IsRequired]}]
+function f0 name="main" kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="publish" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = NewClosure function=f3
+    v5 = NewClosure function=f4
+    v6 = NewClosure function=f5
+    v7 = Call v1, -, v2, v3, v4, v5, v6
+    Return
+}
+function f1 name="makeRecord" parameters=[{type=anything}, {type=anything}, {type=anything}, {type=anything}, {type=anything}] results=[{type=anything}] {
+    v5 = NewObject -, v0, v1, v2, v3, v4 layout=L0 fields=[0, 1, 2, 3, 4]
+    v6 = FinishObject v5
+    Return v6
+}
+function f2 name="readByKey" parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+    v2 = ElemGet v0, v1
+    Return v2
+}
+function f3 name="hasByKey" parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+    v2 = ElemHas v0, v1
+    Return v2
+}
+function f4 name="hasOwnByKey" parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="Object" [isFreeName]
+    v4 = PropGet v3 key="hasOwn"
+    v5 = Call v4, v3, v0, v1 calleeKey="hasOwn"
+    Return v5
+}
+function f5 name="storeByKey" parameters=[{type=anything}, {type=anything}, {type=anything}] results=[{type=anything}] {
+    ElemSet v0, v1, v2 mode=Strict
+    Return
+}
+)IR"_s;
+
+#define STATEMENTS_ASKING_UNDER_TEXTS_NOTHING_MADE_ATOMS_OF R"JS(
+globalThis.publish = (makeRecord, readByKey, hasByKey, hasOwnByKey) => {
+    const keyOf = codes => String.fromCharCode.apply(null, codes);
+    const record = makeRecord(1, 2, 3, 4, 5);
+    // Each key is asked once, for a field of its own. Its question reaches a leaf operation, where the run time's readByKey() finds no atom
+    // of the key (HasNoAtom) and asks the image. The image makes the atom, and the slow operation behind the leaf goes by uid.
+    print([
+        // A read from a compiled object: operationAOTGetByValGeneric.
+        readByKey(record, keyOf([114, 101, 97, 100, 70, 105, 114, 115, 116])),
+        // A test with in on a compiled object: operationAOTInByValGeneric.
+        hasByKey(record, keyOf([97, 115, 107, 101, 100, 87, 105, 116, 104, 73, 110])),
+        // A read from an ordinary object below the compiled object: operationAOTGetByValGeneric.
+        readByKey(Object.create(record), keyOf([114, 101, 97, 100, 66, 101, 108, 111, 119])),
+        // A test for an own property of a compiled object: operationAOTInByValGeneric, where the call is compiled as the call of a built-in.
+        hasOwnByKey(record, keyOf([97, 115, 107, 101, 100, 70, 111, 114, 79, 119, 110]))
+    ].join(" "));
+};
+)JS"
+
+// Fails if the run time's readByKey() answers a key that has no atom without asking the image: each answer is then that of no property.
+static void testARecordAnswersUnderATextNothingMadeAnAtomOf()
+{
+    checkOutputOfProgramInShell(textOfProgramWithFieldsNothingNames, "1 true 3 true\n"_s, { }, STATEMENTS_ASKING_UNDER_TEXTS_NOTHING_MADE_ATOMS_OF ""_s);
+}
+
+#define STATEMENTS_STORING_UNDER_AN_ATOM_THAT_NO_SLOT_HOLDS R"JS(
+globalThis.publish = (makeRecord, readByKey, hasByKey, hasOwnByKey, storeByKey) => {
+    const record = makeRecord(1, 2, 3, 4, 5);
+    const key = String.fromCharCode.apply(null, [115, 116, 111, 114, 101, 100, 70, 105, 114, 115, 116]);
+    // This store is interpreted. The engine makes the key's own string the atom of its text, and no slot of the image holds that atom.
+    ({ })[key] = 0;
+    storeByKey(record, key, 7);
+    print(Object.keys(record).join());
+    print(readByKey(record, key));
+};
+)JS"
+
+// Fails if an atom that no slot of the image holds yet is taken for no name of the program: the store then lands beside the field.
+static void testAStoreUnderATextFindsTheField()
+{
+    checkOutputOfProgramInShell(textOfProgramWithFieldsNothingNames, "readFirst,askedWithIn,readBelow,askedForOwn,storedFirst\n7\n"_s, { }, STATEMENTS_STORING_UNDER_AN_ATOM_THAT_NO_SLOT_HOLDS ""_s);
+}
+
 std::span<const NativeTest> lookupBehindTablesProgramTests()
 {
     static constexpr NativeTest tests[] = {
@@ -936,6 +1042,8 @@ std::span<const NativeTest> lookupBehindTablesProgramTests()
         { "lookup-behind-tables/programs/compiled-objects-answer"_s, testCompiledObjectsAnswer },
         { "lookup-behind-tables/programs/what-is-filed-for-a-proxy-outlives-collections"_s, testWhatIsFiledForAProxyOutlivesCollections },
         { "lookup-behind-tables/programs/a-proxy-handed-to-a-program-that-makes-none-is-answered"_s, testAProxyHandedToAProgramThatMakesNoneIsAnswered },
+        { "lookup-behind-tables/programs/a-record-answers-under-a-text-nothing-made-an-atom-of"_s, testARecordAnswersUnderATextNothingMadeAnAtomOf },
+        { "lookup-behind-tables/programs/a-store-under-a-text-finds-the-field"_s, testAStoreUnderATextFindsTheField },
     };
     return tests;
 }

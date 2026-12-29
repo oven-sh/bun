@@ -1,0 +1,11 @@
+# if (text === "linnet") in a loop, where the type of the text is written as a union of texts: the word of the cell is held against the slot of the name.
+# The way that a slot read as empty takes is rare, and the call that fills the slot stands on it alone. The call is told to read and to write nothing that the function remembers:
+# what was loaded in front of the comparison is still known behind it, and the way of a filled slot is the code that it was.
+# RUN: emit f3:Body
+# CHECK-LABEL: unit f3:Body
+# CHECK: Int64 @[[slot]] = Load({{*}}AOTImage_identifierSlots
+# CHECK-NOT: AOTImage_identifierSlots
+# CHECK: Int64 @[[atom]] = Patch({{*}}effects = ControlDependent, {{*}}generator =
+# CHECK: = Equal({{*}}@[[atom]]
+# CHECK: = Branch(@[[slot]]{{*}}rare #
+# PROGRAM-OF: ../answers/a-name-that-an-equality-only-compares-gets-its-atom-at-the-first-comparison.ir

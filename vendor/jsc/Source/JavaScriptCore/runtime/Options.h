@@ -29,6 +29,7 @@
 #include "JSCConfig.h"
 #include "JSExportMacros.h"
 #include "OSCheck.h"
+#include <optional>
 #include <stdint.h>
 #include <wtf/ForbidHeapAllocation.h>
 #include <wtf/Noncopyable.h>
@@ -48,6 +49,16 @@ public:
         Unknown,
         Allow,
         Block,
+    };
+
+    // A shipping configuration's bundle of option values. Presets only set options. When
+    // presetDisablesJIT() is true, the embedder should also call ExecutableAllocator::disableJIT(),
+    // which needs entitlements the jsc shell lacks. Default sets nothing, so it does not undo an
+    // earlier preset.
+    enum class Preset : uint8_t {
+        Default,
+        EnhancedSecurity,
+        LockdownMode,
     };
 
     enum class DumpLevel : uint8_t {
@@ -120,6 +131,16 @@ public:
     static void finalize();
 
     JS_EXPORT_PRIVATE static bool setAllJITCodeValidations(const char* arg);
+
+    // Must run before options are finalized, e.g. from the initialize() customization
+    // callback. Options set after this override the preset's values. notifyOptionsChanged()
+    // must run afterward (initialize() runs it after the callback) to recompute the options
+    // that depend on the preset's values.
+    JS_EXPORT_PRIVATE static void applyPreset(Preset);
+    JS_EXPORT_PRIVATE static std::optional<Preset> presetFromName(const char*);
+    // Whether the preset itself turns off the JIT. Embedders may need to disable the JIT for
+    // other reasons too, e.g. when the client disables it or the process may not JIT.
+    static constexpr bool presetDisablesJIT(Preset preset) { return preset == Preset::LockdownMode; }
 
     // Parses a string of options where each option is of the format "--<optionName>=<value>"
     // and are separated by a space. The leading "--" is optional and will be ignored.

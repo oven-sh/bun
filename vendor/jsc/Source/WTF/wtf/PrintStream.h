@@ -309,6 +309,14 @@ void printInternal(PrintStream& out, const Ref<T>& value)
     printInternal(out, value.get());
 }
 
+// A null string prints nothing.
+template<typename T> requires std::is_convertible_v<T*, const StringImpl*>
+void printInternal(PrintStream& out, const RefPtr<T>& value)
+{
+    if (value)
+        printInternal(out, static_cast<const StringImpl*>(value.get()));
+}
+
 template<typename T, typename U>
 class WTF_VIEW_TYPE ValueInContext {
 public:

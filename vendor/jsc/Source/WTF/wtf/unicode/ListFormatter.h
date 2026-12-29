@@ -55,14 +55,14 @@ public:
     explicit operator bool() const { return !!m_formatter; }
 
     // Bun: the error says why no string was made, so that a caller can tell a failed allocation (U_MEMORY_ALLOCATION_ERROR) from the rest.
-    WTF_EXPORT_PRIVATE std::expected<String, UErrorCode> format(std::span<const String>) const;
-    WTF_EXPORT_PRIVATE std::expected<String, UErrorCode> format(std::span<const std::span<const char16_t>>) const;
+    WTF_EXPORT_PRIVATE std::expected<RefPtr<StringImpl>, UErrorCode> format(std::span<const RefPtr<StringImpl>>) const;
+    WTF_EXPORT_PRIVATE std::expected<RefPtr<StringImpl>, UErrorCode> format(std::span<const std::span<const char16_t>>) const;
 
     struct FormattedList {
-        String string;
+        RefPtr<StringImpl> string;
         Vector<Range<unsigned>> elementRanges;
     };
-    WTF_EXPORT_PRIVATE std::optional<FormattedList> formatToParts(std::span<const String>) const;
+    WTF_EXPORT_PRIVATE std::optional<FormattedList> formatToParts(std::span<const RefPtr<StringImpl>>) const;
 
 private:
     struct Deleter {

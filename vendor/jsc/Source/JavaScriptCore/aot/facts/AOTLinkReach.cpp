@@ -223,6 +223,8 @@ private:
     void takeWhatLaneLeft(Left, uint32_t index);
 
     void enterProgram();
+    void findImportsOfBuiltins();
+    bool widenImportsThatMayBeReplaced();
     void fillVariables();
     void findWhatBodiesStoreFirst();
     void arriveInitialValueOf(VariableID);
@@ -395,6 +397,7 @@ StateOfLinkReach::StateOfLinkReach(LinkFlow& flow)
     m_showsWaysBetweenModuleObjects = namesModuleObjects(m_program);
     m_globalObjectMayExposeModules = !m_showsWaysBetweenModuleObjects && reachesModuleObjects(m_program);
     findModulesWhoseValueStaysInSight();
+    findImportsOfBuiltins();
 
     m_moduleWithBody.fill(ModuleID(), numberOfFunctions);
     for (uint32_t index = 0; index < m_program.modules.size(); ++index) {
@@ -1492,6 +1495,50 @@ void StateOfLinkReach::findWhatBodiesStoreFirst()
     std::ranges::stable_sort(m_flow.storesBeforeInstances, { }, &SummaryStoreOnPrototype::function);
 }
 
+void StateOfLinkReach::findImportsOfBuiltins()
+{
+    if (m_program.admitsReplacedBuiltins || !refusedCodeOf(m_program).codeOutsideImage)
+        return;
+    const BuiltinTable& builtins = m_program.builtins();
+    for (uint32_t index = 0; index < m_program.modules.size(); ++index) {
+        const Module& module = m_program.modules[index];
+        if (module.kind != ModuleKind::Runtime || !module.runtimeModule || builtins.at(module.runtimeModule).flags.contains(RuntimeModuleFlag::HasSource))
+            continue;
+        if (module.flags.containsAny({ ModuleFlags::MayBeMocked, ModuleFlags::IsExposedByTestRunner }) || requireListsInRequireCache(m_program, ModuleID(index)))
+            continue;
+        BuiltinID object = builtins.namespaceOf(module.runtimeModule);
+        if (!object)
+            continue;
+        // These are reached without the module: a constructor through its instances, and `process` through the global object.
+        if (const Builtin& entry = builtins.at(builtins.canonicalID(object)); entry.kind != BuiltinKind::Namespace || entry.holder)
+            continue;
+        for (const SyntheticExport& synthetic : module.syntheticExports) {
+            if (!synthetic.variable || synthetic.isReplaceable || m_program.at(synthetic.variable).initialization != VariableInitialization::Uninitialized)
+                continue;
+            std::optional<PropertyKeyID> key = m_program.types.find(PropertyKey { .kind = PropertyKeyKind::Text, .text = synthetic.name });
+            BuiltinID member = key ? findOwnMember(m_program, builtins.canonicalID(object), *key) : BuiltinID();
+            if (!member || builtins.has(BuiltinMark::MayBeAbsent, member) || exportMayBeCopyOfGlobal(builtins, member))
+                continue;
+            const Builtin& entry = builtins.at(member);
+            BuiltinID canonical = builtins.canonicalID(member);
+            if (isObjectKind(entry.kind) && entry.mutability != BuiltinMutability::ChangesOnItsOwn && !compiledModuleWithObject(m_program, canonical) && !m_builtinsInReach.lightFormOf(canonical))
+                m_flow.importsOfBuiltins.append({ synthetic.variable, member });
+        }
+    }
+    std::ranges::sort(m_flow.importsOfBuiltins, { }, &LinkedImportOfBuiltin::variable);
+}
+
+bool StateOfLinkReach::widenImportsThatMayBeReplaced()
+{
+    return m_flow.importsOfBuiltins.removeAllMatching([&](const LinkedImportOfBuiltin& imported) {
+        if (!m_flow.escapedVariables.get(imported.variable.index()) && !m_builtinsInReach.objectOfModuleMayChange(m_program.builtins().at(imported.member).holder))
+            return false;
+        m_flow.importsThatMayBeReplaced.set(imported.variable.index());
+        m_flow.arrive(m_flow.variable(imported.variable), LinkType::anything());
+        return true;
+    });
+}
+
 void StateOfLinkReach::fillVariables()
 {
     LinkType absent = m_flow.fromTypeID(TypeTable::absent);
@@ -1504,9 +1551,14 @@ void StateOfLinkReach::fillVariables()
         bool isTrackedFacade = module.kind == ModuleKind::SourceText && m_modulesWhoseValueStaysInSight.quickGet(index);
         bool isFollowedLibraryFile = loaderFillsVariablesOffValueOf(module) && m_modulesWhoseValueStaysInSight.quickGet(index);
         for (const SyntheticExport& synthetic : module.syntheticExports) {
-            if (synthetic.variable && !isTrackedFacade && !isFollowedLibraryFile)
+            if (synthetic.variable && !isTrackedFacade && !isFollowedLibraryFile && !m_flow.holdsImportedBuiltin(synthetic.variable))
                 escapeVariable(synthetic.variable);
         }
+    }
+    for (const LinkedImportOfBuiltin& imported : m_flow.importsOfBuiltins) {
+        LinkType type;
+        type.builtin = m_program.builtins().canonicalID(imported.member);
+        m_flow.arrive(m_flow.variable(imported.variable), type);
     }
     for (uint32_t index = 0; index < m_program.variables.size(); ++index) {
         const Variable& variable = m_program.variables[index];
@@ -1520,6 +1572,8 @@ void StateOfLinkReach::fillVariables()
             m_flow.arrive(node, typeOfClosuresForLinkReach(variable.function));
         else if (!isStoredFirst.quickGet(index))
             arriveInitialValueOf(VariableID(index));
+        if (m_flow.holdsImportedBuiltin(VariableID(index)))
+            continue;
         const Module& module = m_program.at(variable.module);
         if (!module.body && module.flags.contains(ModuleFlags::IsLibrary)) {
             m_variablesOfLibraryFiles.append({ variable.module, VariableID(index) });
@@ -2371,6 +2425,7 @@ bool StateOfLinkReach::enterLibraryInReach()
         enterWhatUnseenCodeFinds();
     letGoWhatNativeCodeReadsOffModules();
     handOutRecordsOfInternalFiles();
+    somethingHasLeft |= widenImportsThatMayBeReplaced();
     bool somebodyCanBeHandedSomething = m_nativeCodeMayHoldObjects || m_flow.rowPassesWhatNobodyFollows() || m_builtinsInReach.unseenCodeCanRun();
     bool promisesHaveChanged = somebodyCanBeHandedSomething && anyListenerMayReceivePromises() && m_flow.letPromisesBeHandedOut();
     bool hasEntered = holdersThatAreWatchedHaveComeOutOfSight || !m_steps.isEmpty() || !m_stepsThatOneThreadTakes.isEmpty() || !m_functionsToBringAlive.isEmpty() || !m_membersWrittenAfterAll.isEmpty() || promisesHaveChanged || entriesHaveComeToBeAskedForMore;

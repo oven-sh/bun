@@ -26,6 +26,10 @@
 #include <wtf/PtrTag.h>
 #include <wtf/TZoneMalloc.h>
 
+#if ASAN_ENABLED && OS(LINUX)
+#include <sanitizer/lsan_interface.h>
+#endif
+
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC { namespace AOT {
@@ -119,12 +123,19 @@ public:
     explicit MadeInArena(ZeroedTableArena& arena)
         : m_storage(arena.allocate<Storage>(1))
     {
+#if ASAN_ENABLED && OS(LINUX)
+        // A T owns memory from malloc, and LeakSanitizer does not look for pointers in the arena's pages.
+        __lsan_register_root_region(m_storage, sizeof(Storage));
+#endif
     }
 
     ~MadeInArena()
     {
         if (m_value)
             std::destroy_at(m_value);
+#if ASAN_ENABLED && OS(LINUX)
+        __lsan_unregister_root_region(m_storage, sizeof(Storage));
+#endif
     }
 
     explicit operator bool() const { return m_value; }

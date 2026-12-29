@@ -47,7 +47,7 @@ void InsertionSet::insertSlow(const Insertion& insertion)
     m_insertions.insert(0, insertion);
 }
 
-size_t InsertionSet::execute(BasicBlock* block)
+size_t InsertionSet::executeSlow(BasicBlock* block)
 {
     return executeInsertions(*block, m_insertions);
 }

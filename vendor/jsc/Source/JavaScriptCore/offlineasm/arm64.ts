@@ -97,7 +97,7 @@ import {
 // x25  =>             csr6 (metadataTable)
 // x26  =>             csr7 (PB)
 // x27  =>             csr8 (numberTag)
-// x28  =>             csr9 (notCellMask)
+// x28  =>             csr9
 // x29  => cfr
 //  sp  => sp
 //  lr  => lr
@@ -536,11 +536,11 @@ function validAddressesOfLoadOrStore(opcode: string): AddressFilter {
   return address => !(address instanceof Address) || !isMalformed(address);
 }
 
-// The rules for which immediates are valid for and/or/xor instructions are fairly involved, see https://dinfuehr.github.io/blog/encoding-of-immediate-values-on-aarch64/
-// The bits have to repeat an element that is one rotated run of ones.
+// The rules for which immediates are valid for and/or/xor/tst instructions are fairly involved, see https://dinfuehr.github.io/blog/encoding-of-immediate-values-on-aarch64/
+// The bits have to repeat an element that is one rotated run of ones. The value is those bits as an unsigned or as a signed number.
 function isValidLogicalImmediate(value: bigint, width: number): boolean {
-  if (value !== BigInt.asUintN(width, value)) return false;
-  let element = value.toString(2).padStart(width, "0");
+  if (value < -(1n << BigInt(width - 1)) || value >= 1n << BigInt(width)) return false;
+  let element = BigInt.asUintN(width, value).toString(2).padStart(width, "0");
   while (element.length > 2 && element.startsWith(element.slice(element.length / 2))) element = element.slice(element.length / 2);
   return /^(0+1+0*|1+0+1*)$/.test(element);
 }
@@ -574,7 +574,10 @@ export function getModifiedListARM64Common(
     ),
     lowerMisplacedAddresses,
     riscLowerMalformedAddresses(validAddressesOfLoadOrStore),
-    riscLowerTest(node => arm64TestBitBranchOperands(node.opcode, node.operands) !== undefined),
+    riscLowerTest(
+      ({ opcode, operands }) =>
+        arm64TestBitBranchOperands(opcode, operands) !== undefined || arm64TestLogicalImmBranchOperands(opcode, operands) !== undefined,
+    ),
     arm64FixSpecialRegisterArithmeticMode,
   ];
   return runPasses(arm64BranchToOtherSectionsThroughVeneers(list), passes, { gpr: ARM64_EXTRA_GPRS, fpr: ARM64_EXTRA_FPRS });
@@ -656,6 +659,23 @@ function emitARM64TAC(opcode: string, operands: Operands, kind: Kind): void {
   asm.puts(`${opcode} ${arm64TACOperands(operands, kind)}`);
 }
 
+function arm64LogicalImmediate(value: bigint, kind: Kind): string {
+  return `#0x${BigInt.asUintN(arm64BitSizeForKind(kind), value).toString(16)}`;
+}
+
+function emitARM64LogicalTAC(opcode: string, operands: Operands, kind: Kind): void {
+  if (operands.length === 3 && operands[0].isImmediate()) operands = [operands[1], operands[0], operands[2]];
+  if (operands.length === 3 && operands[1].isImmediate()) {
+    const registers = `${arm64Operand(operands[2], kind)}, ${arm64Operand(operands[0], kind)}`;
+    return asm.puts(`${opcode} ${registers}, ${arm64LogicalImmediate(immediateValue(operands[1]), kind)}`);
+  }
+  if (operands.length === 2 && operands[0].isImmediate()) {
+    const register = arm64Operand(operands[1], kind);
+    return asm.puts(`${opcode} ${register}, ${register}, ${arm64LogicalImmediate(immediateValue(operands[0]), kind)}`);
+  }
+  emitARM64TAC(opcode, operands, kind);
+}
+
 function emitARM64Div(opcode: string, operands: Operands, kind: Kind): void {
   if (operands.length !== 2) checkOperandCount(operands, 3);
   emitARM64Unflipped(opcode, [operands[operands.length - 1], operands[1], operands[0]], kind);
@@ -728,13 +748,29 @@ function arm64TestBitBranchOperands(opcode: string, operands: Operands): { regis
   return { register, bit: log2(mask.value) };
 }
 
-// riscLowerTest has lowered the tests that are not of one bit.
+function arm64TestLogicalImmBranchOperands(opcode: string, operands: Operands): { register: Node; mask: bigint } | undefined {
+  if (operands.length !== 3 || !(operands[2] instanceof LocalLabelReference) || !/^bt[ibpq]n?z$/.test(opcode)) return undefined;
+  const maskIndex = operands[0].isImmediate() ? 0 : 1;
+  const mask = operands[maskIndex];
+  const register = operands[1 - maskIndex];
+  const width = opcode[2] === "q" || (opcode[2] === "p" && target.settings.ADDRESS64) ? 64 : 32;
+  if (!(mask instanceof Immediate) || !register.isRegister() || !isValidLogicalImmediate(mask.value, width)) return undefined;
+  return { register, mask: mask.value };
+}
+
+// riscLowerTest has lowered the tests that are neither of one bit nor of a logical immediate.
 function emitARM64TestBitBranch(opcode: string, operands: Operands, kind: Kind): void {
-  const { register, bit } = arm64TestBitBranchOperands(opcode, operands)!;
-  const width = arm64BitSizeForKind(kind);
-  if (bit >= width) throw new Error(`Bit ${bit} does not fit in ${width} bits`);
-  const tested = arm64Operand(register, bit < 32 ? "word" : "quad");
-  asm.puts(`${opcode.endsWith("nz") ? "tbnz" : "tbz"} ${tested}, #${bit}, ${asmLabel(operands[2])}`);
+  const bitBranch = arm64TestBitBranchOperands(opcode, operands);
+  if (bitBranch) {
+    const { register, bit } = bitBranch;
+    const width = arm64BitSizeForKind(kind);
+    if (bit >= width) throw new Error(`Bit ${bit} does not fit in ${width} bits`);
+    const tested = arm64Operand(register, bit < 32 ? "word" : "quad");
+    return asm.puts(`${opcode.endsWith("nz") ? "tbnz" : "tbz"} ${tested}, #${bit}, ${asmLabel(operands[2])}`);
+  }
+  const { register, mask } = arm64TestLogicalImmBranchOperands(opcode, operands)!;
+  asm.puts(`tst ${arm64Operand(register, kind)}, ${arm64LogicalImmediate(mask, kind)}`);
+  asm.puts(`${opcode.endsWith("nz") ? "b.ne" : "b.eq"} ${asmLabel(operands[2])}`);
 }
 
 function emitARM64CompareFP(operands: Operands, kind: Kind, compareCode: string): void {
@@ -913,25 +949,25 @@ export function lowerARM64(node: Instruction): void {
     case "umulhq":
       return emitARM64TAC("umulh", operands, "quad");
     case "andi":
-      return emitARM64TAC("and", operands, "word");
+      return emitARM64LogicalTAC("and", operands, "word");
     case "andp":
-      return emitARM64TAC("and", operands, "ptr");
+      return emitARM64LogicalTAC("and", operands, "ptr");
     case "andq":
-      return emitARM64TAC("and", operands, "quad");
+      return emitARM64LogicalTAC("and", operands, "quad");
     case "ori":
-      return emitARM64TAC("orr", operands, "word");
+      return emitARM64LogicalTAC("orr", operands, "word");
     case "orp":
-      return emitARM64TAC("orr", operands, "ptr");
+      return emitARM64LogicalTAC("orr", operands, "ptr");
     case "orq":
-      return emitARM64TAC("orr", operands, "quad");
+      return emitARM64LogicalTAC("orr", operands, "quad");
     case "orh":
-      return emitARM64TAC("orr", operands, "word"); // not :half because 16-bit registers don't exist on ARM.
+      return emitARM64LogicalTAC("orr", operands, "word"); // not :half because 16-bit registers don't exist on ARM.
     case "xori":
-      return emitARM64TAC("eor", operands, "word");
+      return emitARM64LogicalTAC("eor", operands, "word");
     case "xorp":
-      return emitARM64TAC("eor", operands, "ptr");
+      return emitARM64LogicalTAC("eor", operands, "ptr");
     case "xorq":
-      return emitARM64TAC("eor", operands, "quad");
+      return emitARM64LogicalTAC("eor", operands, "quad");
     case "divi":
       return emitARM64Div("udiv", operands, "word");
     case "divis":

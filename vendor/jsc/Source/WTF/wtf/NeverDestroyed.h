@@ -32,6 +32,7 @@
 #include <wtf/ForbidHeapAllocation.h>
 #include <wtf/MainThread.h>
 #include <wtf/RefCounted.h>
+#include <wtf/RefPtr.h>
 
 // NeverDestroyed is a smart-pointer-like class that ensures that the destructor
 // for the given object is never called, but doesn't use the heap to allocate it.
@@ -92,6 +93,9 @@ public:
 
     const T* operator->() const LIFETIME_BOUND { return objectPointer(); }
 
+    using RawPointerType = typename Detail::RefPtrRawPointer<std::remove_const_t<T>>::Type;
+    operator RawPointerType() const requires Detail::RefPtrRawPointer<std::remove_const_t<T>>::isRefPtr { return objectPointer()->get(); }
+
 private:
     using PointerType = typename std::remove_const<T>::type*;
 
@@ -144,6 +148,9 @@ public:
     const T& get() const LIFETIME_BOUND { return *objectPointer(); }
 
     const T* operator->() const LIFETIME_BOUND { return objectPointer(); }
+
+    using RawPointerType = typename Detail::RefPtrRawPointer<std::remove_const_t<T>>::Type;
+    operator RawPointerType() const requires Detail::RefPtrRawPointer<std::remove_const_t<T>>::isRefPtr { return objectPointer()->get(); }
 
 #if ASSERT_ENABLED
     bool isConstructed() const { return m_isConstructed; }

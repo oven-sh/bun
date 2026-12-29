@@ -100,11 +100,11 @@ public:
         case SyntaxError:
             error = addErrorInfo(
                 globalObject->vm(),
-                createSyntaxError(globalObject, m_message),
+                createSyntaxError(globalObject, m_message.impl()),
                 overrideLineNumber == -1 ? m_line : overrideLineNumber, source);
             break;
         case EvalError:
-            error = createSyntaxError(globalObject, m_message);
+            error = createSyntaxError(globalObject, m_message.impl());
             break;
         case StackOverflow: {
             ErrorHandlingScope errorScope(getVM(globalObject));

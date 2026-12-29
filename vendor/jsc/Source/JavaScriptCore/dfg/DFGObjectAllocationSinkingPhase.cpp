@@ -161,12 +161,12 @@ public:
     }
 
 
-    NODELETE const Fields& fields() const
+    NODELETE const Fields& fields() const LIFETIME_BOUND
     {
         return m_fields;
     }
 
-    NODELETE Fields& fields()
+    NODELETE Fields& fields() LIFETIME_BOUND
     {
         return m_fields;
     }
@@ -259,12 +259,12 @@ public:
         return *this;
     }
 
-    NODELETE const RegisteredStructureSet& structures() const
+    NODELETE const RegisteredStructureSet& structures() const LIFETIME_BOUND
     {
         return m_structures;
     }
 
-    NODELETE const RegisteredStructureSet& structuresForMaterialization() const
+    NODELETE const RegisteredStructureSet& structuresForMaterialization() const LIFETIME_BOUND
     {
         return m_structuresForMaterialization;
     }
@@ -684,7 +684,7 @@ public:
             && m_pointers == other.m_pointers;
     }
 
-    NODELETE const HashMap<Node*, Allocation>& allocations() const
+    NODELETE const HashMap<Node*, Allocation>& allocations() const LIFETIME_BOUND
     {
         return m_allocations;
     }

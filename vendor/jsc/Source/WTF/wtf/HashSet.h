@@ -31,7 +31,7 @@
 namespace WTF {
 
 template<typename ValueArg, typename HashArg, typename TraitsArg, typename TableTraitsArg>
-class HashSet final {
+class WTF_OWNER_TYPE HashSet final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(HashSet);
 private:
     using HashFunctions = HashArg;
@@ -118,7 +118,6 @@ public:
     template<typename HashTranslator, typename T> bool contains(const T&) const;
 
     ALWAYS_INLINE bool isNullStorage() const { return m_impl.isNullStorage(); }
-    ALWAYS_INLINE void prefetchForHash(unsigned hash) const { m_impl.prefetchForHash(hash); }
 
     // The return value includes both an iterator to the added value's location,
     // and an isNewEntry bool that indicates if it is a new or existing entry in the set.
@@ -128,6 +127,9 @@ public:
 
     void addVoid(const ValueType&);
     void addVoid(ValueType&&);
+
+    // The caller guarantees that no equal value is in the set, so no value is compared.
+    void addAssumingAbsent(ValueType&& value) { m_impl.addAssumingAbsent(WTF::move(value)); }
 
     // An alternate version of add() that finds the object by hashing and comparing
     // with some other type, to avoid the cost of type conversion if the object is already
@@ -237,7 +239,7 @@ private:
 };
 
 struct IdentityExtractor {
-    template<typename T> static const T& extract(const T& t) { return t; }
+    template<typename T> static const T& extract(const T& t LIFETIME_BOUND) { return t; }
 };
 
 template<typename ValueTraits, typename HashFunctions>
@@ -376,15 +378,15 @@ inline auto HashSet<Value, HashFunctions, Traits, TableTraits>::ensure(T&& key, 
 }
 
 template<typename T, typename U, typename V, typename W>
-inline auto HashSet<T, U, V, W>::add(const ValueType& value) LIFETIME_BOUND -> AddResult
+ALWAYS_INLINE auto HashSet<T, U, V, W>::add(const ValueType& value) LIFETIME_BOUND -> AddResult
 {
-    return m_impl.add(value);
+    return HashTableType::knownGoodAddResult(m_impl.add(value));
 }
 
 template<typename T, typename U, typename V, typename W>
-inline auto HashSet<T, U, V, W>::add(ValueType&& value) LIFETIME_BOUND -> AddResult
+ALWAYS_INLINE auto HashSet<T, U, V, W>::add(ValueType&& value) LIFETIME_BOUND -> AddResult
 {
-    return m_impl.add(WTF::move(value));
+    return HashTableType::knownGoodAddResult(m_impl.add(WTF::move(value)));
 }
 
 template<typename T, typename U, typename V, typename W>
@@ -401,9 +403,9 @@ inline void HashSet<T, U, V, W>::addVoid(ValueType&& value)
 
 template<typename Value, typename HashFunctions, typename Traits, typename TableTraits>
 template<typename HashTranslator>
-inline auto HashSet<Value, HashFunctions, Traits, TableTraits>::add(const auto& value) LIFETIME_BOUND -> AddResult
+ALWAYS_INLINE auto HashSet<Value, HashFunctions, Traits, TableTraits>::add(const auto& value) LIFETIME_BOUND -> AddResult
 {
-    return m_impl.template addPassingHashCode<HashSetTranslatorAdapter<HashTranslator>>(value, [&] ALWAYS_INLINE_LAMBDA { return value; });
+    return HashTableType::knownGoodAddResult(m_impl.template addPassingHashCode<HashSetTranslatorAdapter<HashTranslator>>(value, [&] ALWAYS_INLINE_LAMBDA { return value; }));
 }
 
 template<typename T, typename U, typename V, typename W>

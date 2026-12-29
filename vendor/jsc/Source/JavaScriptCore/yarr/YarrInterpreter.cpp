@@ -33,13 +33,21 @@
 #include "SuperSampler.h"
 #include "Yarr.h"
 #include "YarrCanonicalize.h"
+#include <array>
 #include <numeric>
 #include <wtf/BitVector.h>
 #include <wtf/BumpPointerAllocator.h>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/DataLog.h>
+#include <wtf/SetForScope.h>
 #include <wtf/StackCheck.h>
 #include <wtf/TZoneMallocInlines.h>
+
+#if HAVE(MUST_TAIL_CALL)
+#define YARR_INTERPRETER_PRESERVE_NONE PRESERVE_NONE
+#else
+#define YARR_INTERPRETER_PRESERVE_NONE
+#endif
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -333,7 +341,7 @@ public:
             return result;
         }
 
-        // readForCharacterDump() is only for use by the DUMP_CURR_CHAR macro.
+        // readForCharacterDump() is only for use by dumpCurrentCharacter().
         // We don't want any side effects like the next() in readChecked() above.
         NODELETE char32_t readForCharacterDump(unsigned negativePositionOffest)
         {
@@ -679,11 +687,17 @@ public:
                     // See ES 6.0, 21.2.2.8.2 for the definition of Canonicalize(). For non-Unicode
                     // patterns, Unicode values are never allowed to match against ASCII ones.
                     // For Unicode, we need to check all canonical equivalents of a character.
-                    if (isLegacyCompilation() && (isASCII(oldCh) || isASCII(ch))) {
+                    if (isEitherUnicodeCompilation()) {
+                        if (areUnicodeCanonicallyEquivalent(oldCh, ch))
+                            continue;
+                    } else if (isASCII(oldCh) || isASCII(ch)) {
                         if (toASCIIUpper(oldCh) == toASCIIUpper(ch))
                             continue;
-                    } else if (areCanonicallyEquivalent(oldCh, ch, isEitherUnicodeCompilation() ? CanonicalMode::Unicode : CanonicalMode::UCS2))
-                        continue;
+                    } else {
+                        ASSERT(U_IS_BMP(oldCh) && U_IS_BMP(ch));
+                        if (areUCS2CanonicallyEquivalent(static_cast<char16_t>(oldCh), static_cast<char16_t>(ch)))
+                            continue;
+                    }
                 }
             }
 
@@ -731,7 +745,7 @@ public:
         return term.invert() ? !wordBoundary : wordBoundary;
     }
 
-    bool LEGACY_NODELETE backtrackPatternCharacter(ByteTerm& term, DisjunctionContext* context)
+    ALWAYS_INLINE bool LEGACY_NODELETE backtrackPatternCharacter(ByteTerm& term, DisjunctionContext* context)
     {
         BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + term.frameLocation);
 
@@ -781,7 +795,7 @@ public:
         return false;
     }
 
-    bool LEGACY_NODELETE backtrackPatternCasedCharacter(ByteTerm& term, DisjunctionContext* context)
+    ALWAYS_INLINE bool LEGACY_NODELETE backtrackPatternCasedCharacter(ByteTerm& term, DisjunctionContext* context)
     {
         BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + term.frameLocation);
 
@@ -830,7 +844,7 @@ public:
         return false;
     }
 
-    bool matchCharacterClass(ByteTerm& term, DisjunctionContext* context)
+    ALWAYS_INLINE bool matchCharacterClass(ByteTerm& term, DisjunctionContext* context)
     {
         ASSERT(term.type == ByteTerm::Type::CharacterClass);
         BackTrackInfoCharacterClass* backTrack = reinterpret_cast<BackTrackInfoCharacterClass*>(context->frame + term.frameLocation);
@@ -939,7 +953,7 @@ public:
         return false;
     }
 
-    bool backtrackCharacterClass(ByteTerm& term, DisjunctionContext* context)
+    ALWAYS_INLINE bool backtrackCharacterClass(ByteTerm& term, DisjunctionContext* context)
     {
         ASSERT(term.type == ByteTerm::Type::CharacterClass);
         BackTrackInfoCharacterClass* backTrack = reinterpret_cast<BackTrackInfoCharacterClass*>(context->frame + term.frameLocation);
@@ -1146,6 +1160,164 @@ public:
 
         input.setPos(backTrack->begin);
         return false;
+    }
+
+    ALWAYS_INLINE bool matchPatternCharacterFixed(ByteTerm& term)
+    {
+        if (term.matchDirection() == Forward) {
+            if (isEitherUnicodeCompilation()) {
+                if (!U_IS_BMP(term.atom.patternCharacter)) {
+                    for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                        if (!checkSurrogatePair(term, term.inputPosition - 2 * matchAmount))
+                            return false;
+                    }
+                    return true;
+                }
+            }
+
+            unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
+
+            for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                if (!checkCharacter(term, term.inputPosition - matchAmount)) {
+                    input.setPos(position);
+                    return false;
+                }
+            }
+        } else {
+            if (isEitherUnicodeCompilation()) {
+                if (!U_IS_BMP(term.atom.patternCharacter)) {
+                    for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                        auto inputPosition = term.inputPosition - 2 * matchAmount;
+                        if (input.getPos() < inputPosition)
+                            return false;
+                        if (!checkSurrogatePair(term, inputPosition))
+                            return false;
+                    }
+                    return true;
+                }
+            }
+
+            if (input.getPos() < term.inputPosition)
+                return false;
+
+            unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
+
+            for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                if (!checkCharacter(term, term.inputPosition + matchAmount + 1 - term.atom.quantityMaxCount)) {
+                    input.setPos(position);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    ALWAYS_INLINE bool matchPatternCharacterGreedy(ByteTerm& term, DisjunctionContext* context)
+    {
+        BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + term.frameLocation);
+        unsigned matchAmount = 0;
+        unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
+        if (term.matchDirection() == Forward) {
+            while ((matchAmount < term.atom.quantityMaxCount) && input.checkInput(1)) {
+                if (!checkCharacter(term, term.inputPosition + 1)) {
+                    input.setPos(position);
+                    break;
+                }
+                ++matchAmount;
+                position = input.getPos();
+            }
+        } else {
+            if (input.getPos() < term.inputPosition)
+                return false;
+
+            while ((matchAmount < term.atom.quantityMaxCount) && input.tryUncheckInput(1)) {
+                if (!checkCharacter(term, term.inputPosition)) {
+                    input.setPos(position);
+                    break;
+                }
+                ++matchAmount;
+                position = input.getPos();
+            }
+        }
+        backTrack->matchAmount = matchAmount;
+
+        return true;
+    }
+
+    ALWAYS_INLINE bool matchPatternCasedCharacterFixed(ByteTerm& term)
+    {
+        if (isEitherUnicodeCompilation()) {
+            // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
+            ASSERT(U_IS_BMP(term.atom.patternCharacter));
+
+            unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
+
+            if (term.matchDirection() == Forward) {
+                for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                    if (!checkCasedCharacter(term, term.inputPosition - matchAmount)) {
+                        input.setPos(position);
+                        return false;
+                    }
+                }
+            } else {
+                if (input.getPos() < term.inputPosition)
+                    return false;
+
+                for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+                    if (!checkCasedCharacter(term, term.inputPosition - term.atom.quantityMaxCount + matchAmount + 1)) {
+                        input.setPos(position);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
+            if (!checkCasedCharacter(term, term.inputPosition - matchAmount))
+                return false;
+        }
+        return true;
+    }
+
+    ALWAYS_INLINE bool matchPatternCasedCharacterGreedy(ByteTerm& term, DisjunctionContext* context)
+    {
+        BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + term.frameLocation);
+
+        // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
+        ASSERT(!isEitherUnicodeCompilation() || U_IS_BMP(term.atom.patternCharacter));
+
+        if (term.matchDirection() == Forward) {
+            unsigned matchAmount = 0;
+            while ((matchAmount < term.atom.quantityMaxCount) && input.checkInput(1)) {
+                if (!checkCasedCharacter(term, term.inputPosition + 1)) {
+                    input.uncheckInput(1);
+                    break;
+                }
+                ++matchAmount;
+            }
+            backTrack->matchAmount = matchAmount;
+
+            return true;
+        } else {
+            if (input.getPos() < term.inputPosition)
+                return false;
+
+            unsigned position = input.getPos();
+            unsigned matchAmount = 0;
+            while ((matchAmount < term.atom.quantityMaxCount) && input.tryUncheckInput(1)) {
+                if (!checkCasedCharacter(term, term.inputPosition)) {
+                    input.setPos(position);
+                    break;
+                }
+
+                ++matchAmount;
+                position = input.getPos();
+            }
+            backTrack->matchAmount = matchAmount;
+
+            return true;
+        }
     }
 
     void recordParenthesesMatch(ByteTerm& term, ParenthesesDisjunctionContext* context)
@@ -1853,18 +2025,6 @@ public:
         return true;
     }
 
-#define MATCH_NEXT() { if (verbose) { dataLog(" - Match\n"); if (btrack) { dataLog("  Matching\n"); btrack = false; } }  ++context->term; goto matchAgain; }
-#define BACKTRACK() { if (verbose) { dataLog(" - Backtrack\n"); if (!btrack) { dataLog("  Backtracking\n"); btrack = true; } } --context->term; goto backtrack; }
-#define currentTerm() (disjunction->terms[context->term])
-
-#define DUMP_TERM() \
-{ \
-    if (verbose) { \
-        termDumper.dumpTerm(context->term, currentTerm()); \
-        dataLog(" pos:", input.getPos()); \
-    } \
-}
-
 #define DUMP_EXTRA(...) \
 { \
     dataLogIf(verbose, " ", __VA_ARGS__); \
@@ -1875,25 +2035,580 @@ public:
     dataLogIf(verbose && predicate, " ", __VA_ARGS__); \
 }
 
-#define DUMP_CURR_CHAR() \
-{ \
-    if (verbose) { \
-        unsigned offset = currentTerm().inputPosition; \
-        if (currentTerm().matchDirection() == Backward && currentTerm().atom.quantityType == QuantifierType::FixedCount) \
-            offset -= currentTerm().atom.quantityMaxCount - 1; \
-        dataLog(" off:", offset, " got:'"); \
-        char32_t ch = errorCodePoint; \
-        if (input.isValidNegativeInputOffset(offset)) \
-            ch = input.readForCharacterDump(offset); \
-        if (ch == errorCodePoint) \
-            dataLog("<illegal>"); \
-        else if (ch < 0x10000 && (ch < 0xd800 || ch > 0xdfff))\
-            dataLog(static_cast<char16_t>(ch)); \
-        else \
-            dataLogF("\\u{%x}", ch); \
-        dataLog("'"); \
-    } \
-}
+    // Every term type has one handler for matching and one for backtracking. A handler moves the
+    // term cursor and then tail-calls the handler of the next term, so there is no single large
+    // dispatch function whose frame and register pressure every term has to pay for. The cursor is
+    // passed in a register; context->term is only written where a helper or a caller reads it.
+    // Without guaranteed tail calls, the handlers are instead inlined into one dispatch loop.
+#if HAVE(MUST_TAIL_CALL)
+    using HandlerResult = JSRegExpResult;
+#else
+    enum class Continuation : uint8_t {
+        Match,
+        Backtrack,
+        Return,
+    };
+    struct HandlerResult {
+        ByteTerm* term;
+        Continuation continuation;
+        JSRegExpResult result;
+    };
+#endif
+    using TermHandler = HandlerResult (YARR_INTERPRETER_PRESERVE_NONE *)(Interpreter*, ByteDisjunction*, DisjunctionContext*, ByteTerm*);
+    static constexpr size_t numberOfTermTypes = static_cast<size_t>(ByteTerm::Type::DotStarEnclosure) + 1;
+
+#if HAVE(MUST_TAIL_CALL)
+    // A power of two so that dispatch masks the type instead of bounds-checking it. The bounds check
+    // would add a call to a trap, which forces every small handler to build a frame.
+    static constexpr size_t termDispatchTableSize = roundUpToPowerOfTwo(numberOfTermTypes);
+    using TermDispatchTable = std::array<TermHandler, termDispatchTableSize>;
+
+#define YARR_CONTINUE_MATCHING() MUST_TAIL_CALL return nextHandler(s_matchHandlers, self, disjunction, term)(self, disjunction, context, term)
+#define YARR_CONTINUE_BACKTRACKING() MUST_TAIL_CALL return nextHandler(s_backtrackHandlers, self, disjunction, term)(self, disjunction, context, term)
+#define YARR_RETURN(result) do { \
+        context->term = termIndex(disjunction, term); \
+        return (result); \
+    } while (false)
+#define YARR_TERM_HANDLER(name) static YARR_INTERPRETER_PRESERVE_NONE HandlerResult name(Interpreter* self, ByteDisjunction* disjunction, DisjunctionContext* context, ByteTerm* term)
+#else
+#define YARR_CONTINUE_MATCHING() do { \
+        UNUSED_PARAM(self); \
+        UNUSED_PARAM(disjunction); \
+        UNUSED_PARAM(context); \
+        return HandlerResult { term, Continuation::Match, JSRegExpResult::NoMatch }; \
+    } while (false)
+#define YARR_CONTINUE_BACKTRACKING() do { \
+        UNUSED_PARAM(self); \
+        UNUSED_PARAM(disjunction); \
+        UNUSED_PARAM(context); \
+        return HandlerResult { term, Continuation::Backtrack, JSRegExpResult::NoMatch }; \
+    } while (false)
+#define YARR_RETURN(result) do { \
+        context->term = termIndex(disjunction, term); \
+        return HandlerResult { term, Continuation::Return, (result) }; \
+    } while (false)
+#define YARR_TERM_HANDLER(name) ALWAYS_INLINE static HandlerResult name(Interpreter* self, ByteDisjunction* disjunction, DisjunctionContext* context, ByteTerm* term)
+#endif
+
+#define YARR_MATCH_NEXT() do { \
+        self->traceMatch(); \
+        ++term; \
+        YARR_CONTINUE_MATCHING(); \
+    } while (false)
+
+#define YARR_BACKTRACK() do { \
+        self->traceBacktrack(); \
+        --term; \
+        YARR_CONTINUE_BACKTRACKING(); \
+    } while (false)
+
+    ALWAYS_INLINE static ByteTerm* termAt(ByteDisjunction* disjunction, int index)
+    {
+        ASSERT(static_cast<unsigned>(index) < disjunction->terms.size());
+        return disjunction->terms.mutableSpan().data() + index;
+    }
+
+    ALWAYS_INLINE static int termIndex(ByteDisjunction* disjunction, const ByteTerm* term)
+    {
+        return static_cast<int>(term - disjunction->terms.span().data());
+    }
+
+#if HAVE(MUST_TAIL_CALL)
+    ALWAYS_INLINE static TermHandler nextHandler(const TermDispatchTable& table, Interpreter* self, ByteDisjunction* disjunction, ByteTerm* term)
+    {
+        ASSERT(static_cast<unsigned>(termIndex(disjunction, term)) < disjunction->terms.size());
+        if constexpr (verbose)
+            self->dumpTerm(termIndex(disjunction, term), *term);
+        return table.data()[static_cast<size_t>(term->type) & (termDispatchTableSize - 1)];
+    }
+#endif
+
+    void dumpTerm(int index, const ByteTerm& term)
+    {
+        ByteTermDumper termDumper(compileMode);
+        termDumper.dumpTerm(index, term);
+        dataLog(" pos:", input.getPos());
+    }
+
+    void dumpCurrentCharacter(ByteTerm& term)
+    {
+        unsigned offset = term.inputPosition;
+        if (term.matchDirection() == Backward && term.atom.quantityType == QuantifierType::FixedCount)
+            offset -= term.atom.quantityMaxCount - 1;
+        dataLog(" off:", offset, " got:'");
+        char32_t ch = errorCodePoint;
+        if (input.isValidNegativeInputOffset(offset))
+            ch = input.readForCharacterDump(offset);
+        if (ch == errorCodePoint)
+            dataLog("<illegal>");
+        else if (ch < 0x10000 && (ch < 0xd800 || ch > 0xdfff))
+            dataLog(static_cast<char16_t>(ch));
+        else
+            SAFE_DATALOGF("\\u{%x}", ch);
+        dataLog("'");
+    }
+
+    ALWAYS_INLINE void traceMatch()
+    {
+        if constexpr (verbose) {
+            dataLog(" - Match\n");
+            if (m_traceBacktracking) {
+                dataLog("  Matching\n");
+                m_traceBacktracking = false;
+            }
+        }
+    }
+
+    ALWAYS_INLINE void traceBacktrack()
+    {
+        if constexpr (verbose) {
+            dataLog(" - Backtrack\n");
+            if (!m_traceBacktracking) {
+                dataLog("  Backtracking\n");
+                m_traceBacktracking = true;
+            }
+        }
+    }
+
+    YARR_TERM_HANDLER(matchNext)
+    {
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(backtrackPrevious)
+    {
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(unreachableTerm)
+    {
+        UNUSED_PARAM(self);
+        UNUSED_PARAM(disjunction);
+        UNUSED_PARAM(context);
+        UNUSED_PARAM(term);
+        RELEASE_ASSERT_NOT_REACHED();
+    }
+
+    template<bool (Interpreter::*matcher)(ByteTerm&), bool dumpsCharacter = false>
+    YARR_TERM_HANDLER(matchNextOrBacktrack)
+    {
+        if constexpr (verbose && dumpsCharacter)
+            self->dumpCurrentCharacter(*term);
+        if ((self->*matcher)(*term))
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    template<bool (Interpreter::*matcher)(ByteTerm&, DisjunctionContext*), bool dumpsCharacter = false>
+    YARR_TERM_HANDLER(matchNextOrBacktrackWithContext)
+    {
+        if constexpr (verbose && dumpsCharacter)
+            self->dumpCurrentCharacter(*term);
+        if ((self->*matcher)(*term, context))
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    // For the parentheses and assertion helpers, which skip over a whole group by moving context->term.
+    template<bool (Interpreter::*matcher)(ByteTerm&, DisjunctionContext*)>
+    YARR_TERM_HANDLER(matchNextOrBacktrackSyncingTerm)
+    {
+        context->term = termIndex(disjunction, term);
+        bool matched = (self->*matcher)(*term, context);
+        term = termAt(disjunction, context->term);
+        if (matched)
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    template<bool isCased>
+    YARR_TERM_HANDLER(matchNonGreedyCharacter)
+    {
+        // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
+        if constexpr (isCased)
+            ASSERT(!self->isEitherUnicodeCompilation() || U_IS_BMP(term->atom.patternCharacter));
+        if constexpr (verbose)
+            self->dumpCurrentCharacter(*term);
+        BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + term->frameLocation);
+        backTrack->begin = self->input.getPos();
+        backTrack->matchAmount = 0;
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(matchSubpatternBegin)
+    {
+        DUMP_EXTRA_IF(term->capture(), "id:", term->subpatternId());
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(matchSubpatternEnd)
+    {
+        DUMP_EXTRA_IF(term->capture(), "id:", term->subpatternId(), " - Return Match\n");
+        context->matchEnd = self->input.getPos();
+        YARR_RETURN(JSRegExpResult::Match);
+    }
+
+    YARR_TERM_HANDLER(matchBodyAlternativeEnd)
+    {
+        context->matchEnd = self->input.getPos();
+        DUMP_EXTRA("- Return Match\n");
+        YARR_RETURN(JSRegExpResult::Match);
+    }
+
+    YARR_TERM_HANDLER(matchAlternativeEnd)
+    {
+        int offset = term->alternative.end;
+        BackTrackInfoAlternative* backTrack = reinterpret_cast<BackTrackInfoAlternative*>(context->frame + term->frameLocation);
+        backTrack->offset = offset;
+        term += offset;
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(matchParenthesesSubpattern)
+    {
+        DUMP_EXTRA("\n");
+        JSRegExpResult result = self->matchParentheses(*term, context);
+        if (result == JSRegExpResult::Match) {
+            DUMP_EXTRA("     ParenthesesSubpattern");
+            YARR_MATCH_NEXT();
+        }
+        if (result != JSRegExpResult::NoMatch)
+            YARR_RETURN(result);
+        DUMP_EXTRA("     ParenthesesSubpattern");
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(matchCheckInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        if (self->input.checkInput(term->checkInputCount))
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(matchUncheckInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        self->input.uncheckInput(term->checkInputCount);
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(matchHaveCheckedInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        if (self->input.isValidNegativeInputOffset(term->checkInputCount))
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(matchDotStarEnclosureTerm)
+    {
+        if (self->matchDotStarEnclosure(*term, context)) {
+            DUMP_EXTRA("- Return Match\n");
+            YARR_RETURN(JSRegExpResult::Match);
+        }
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackSubpatternBegin)
+    {
+        DUMP_EXTRA("id:", term->subpatternId(), " - Return NoMatch\n");
+        UNUSED_PARAM(self);
+        YARR_RETURN(JSRegExpResult::NoMatch);
+    }
+
+    YARR_TERM_HANDLER(backtrackBodyAlternative)
+    {
+        int offset = term->alternative.next;
+        term += offset;
+        if (offset > 0)
+            YARR_MATCH_NEXT();
+
+        if (self->input.atEnd() || self->pattern->sticky()) {
+            DUMP_EXTRA("- Return NoMatch\n");
+            YARR_RETURN(JSRegExpResult::NoMatch);
+        }
+
+        self->input.next();
+        if (!self->moveToStartWithRequiredTexts()) {
+            DUMP_EXTRA("- Return NoMatch\n");
+            YARR_RETURN(JSRegExpResult::NoMatch);
+        }
+
+        context->matchBegin = self->input.getPos();
+        // Nothing backtracks into a lookaround that has matched, so the contexts of the groups in it are still there.
+        self->allocatorPool = self->allocatorPool->dealloc(reinterpret_cast<char*>(context) + DisjunctionContext::allocationSize(disjunction->m_frameSize));
+
+        while (term->alternative.onceThrough) {
+            int next = term->alternative.next;
+            if (next <= 0) {
+                DUMP_EXTRA("- Return NoMatch\n");
+                YARR_RETURN(JSRegExpResult::NoMatch);
+            }
+            term += next;
+        }
+
+        YARR_MATCH_NEXT();
+    }
+
+    YARR_TERM_HANDLER(backtrackAlternative)
+    {
+        int offset = term->alternative.next;
+        term += offset;
+        if (offset > 0)
+            YARR_MATCH_NEXT();
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackAlternativeEnd)
+    {
+        BackTrackInfoAlternative* backTrack = reinterpret_cast<BackTrackInfoAlternative*>(context->frame + term->frameLocation);
+        unsigned offset = backTrack->offset;
+        term -= offset;
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackParenthesesSubpattern)
+    {
+        JSRegExpResult result = self->backtrackParentheses(*term, context);
+        if (result == JSRegExpResult::Match)
+            YARR_MATCH_NEXT();
+        if (result != JSRegExpResult::NoMatch)
+            YARR_RETURN(result);
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackCheckInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        self->input.uncheckInput(term->checkInputCount);
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackUncheckInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        self->input.checkInput(term->checkInputCount);
+        YARR_BACKTRACK();
+    }
+
+    YARR_TERM_HANDLER(backtrackHaveCheckedInput)
+    {
+        DUMP_EXTRA("count:", term->checkInputCount);
+        YARR_BACKTRACK();
+    }
+
+    static constexpr TermHandler matchHandlerFor(ByteTerm::Type type)
+    {
+        switch (type) {
+        case ByteTerm::Type::SubpatternBegin:
+            return &matchSubpatternBegin;
+        case ByteTerm::Type::SubpatternEnd:
+            return &matchSubpatternEnd;
+        case ByteTerm::Type::BodyAlternativeBegin:
+        case ByteTerm::Type::AlternativeBegin:
+            return &matchNext;
+        case ByteTerm::Type::BodyAlternativeDisjunction:
+        case ByteTerm::Type::BodyAlternativeEnd:
+            return &matchBodyAlternativeEnd;
+        case ByteTerm::Type::AlternativeDisjunction:
+        case ByteTerm::Type::AlternativeEnd:
+            return &matchAlternativeEnd;
+        case ByteTerm::Type::AssertionBOL:
+            return &matchNextOrBacktrack<&Interpreter::matchAssertionBOL>;
+        case ByteTerm::Type::AssertionEOL:
+            return &matchNextOrBacktrack<&Interpreter::matchAssertionEOL>;
+        case ByteTerm::Type::AssertionWordBoundary:
+            return &matchNextOrBacktrack<&Interpreter::matchAssertionWordBoundary>;
+        case ByteTerm::Type::PatternCharacterOnce:
+        case ByteTerm::Type::PatternCharacterFixed:
+            return &matchNextOrBacktrack<&Interpreter::matchPatternCharacterFixed, true>;
+        case ByteTerm::Type::PatternCharacterGreedy:
+            return &matchNextOrBacktrackWithContext<&Interpreter::matchPatternCharacterGreedy, true>;
+        case ByteTerm::Type::PatternCharacterNonGreedy:
+            return &matchNonGreedyCharacter<false>;
+        case ByteTerm::Type::PatternCasedCharacterOnce:
+        case ByteTerm::Type::PatternCasedCharacterFixed:
+            return &matchNextOrBacktrack<&Interpreter::matchPatternCasedCharacterFixed, true>;
+        case ByteTerm::Type::PatternCasedCharacterGreedy:
+            return &matchNextOrBacktrackWithContext<&Interpreter::matchPatternCasedCharacterGreedy, true>;
+        case ByteTerm::Type::PatternCasedCharacterNonGreedy:
+            return &matchNonGreedyCharacter<true>;
+        case ByteTerm::Type::CharacterClass:
+            return &matchNextOrBacktrackWithContext<&Interpreter::matchCharacterClass, true>;
+        case ByteTerm::Type::BackReference:
+            return &matchNextOrBacktrackWithContext<&Interpreter::matchBackReference>;
+        case ByteTerm::Type::ParenthesesSubpattern:
+            return &matchParenthesesSubpattern;
+        case ByteTerm::Type::ParenthesesSubpatternOnceBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParenthesesOnceBegin>;
+        case ByteTerm::Type::ParenthesesSubpatternOnceEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParenthesesOnceEnd>;
+        case ByteTerm::Type::ParenthesesSubpatternTerminalBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParenthesesTerminalBegin>;
+        case ByteTerm::Type::ParenthesesSubpatternTerminalEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParenthesesTerminalEnd>;
+        case ByteTerm::Type::ParentheticalAssertionBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParentheticalAssertionBegin>;
+        case ByteTerm::Type::ParentheticalAssertionEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::matchParentheticalAssertionEnd>;
+        case ByteTerm::Type::CheckInput:
+            return &matchCheckInput;
+        case ByteTerm::Type::UncheckInput:
+            return &matchUncheckInput;
+        case ByteTerm::Type::HaveCheckedInput:
+            return &matchHaveCheckedInput;
+        case ByteTerm::Type::DotStarEnclosure:
+            return &matchDotStarEnclosureTerm;
+        }
+        return nullptr;
+    }
+
+    static constexpr TermHandler backtrackHandlerFor(ByteTerm::Type type)
+    {
+        switch (type) {
+        case ByteTerm::Type::SubpatternBegin:
+            return &backtrackSubpatternBegin;
+        case ByteTerm::Type::SubpatternEnd:
+        case ByteTerm::Type::BodyAlternativeEnd:
+        case ByteTerm::Type::DotStarEnclosure:
+            return &unreachableTerm;
+        case ByteTerm::Type::BodyAlternativeBegin:
+        case ByteTerm::Type::BodyAlternativeDisjunction:
+            return &backtrackBodyAlternative;
+        case ByteTerm::Type::AlternativeBegin:
+        case ByteTerm::Type::AlternativeDisjunction:
+            return &backtrackAlternative;
+        case ByteTerm::Type::AlternativeEnd:
+            return &backtrackAlternativeEnd;
+        case ByteTerm::Type::AssertionBOL:
+        case ByteTerm::Type::AssertionEOL:
+        case ByteTerm::Type::AssertionWordBoundary:
+            return &backtrackPrevious;
+        case ByteTerm::Type::PatternCharacterOnce:
+        case ByteTerm::Type::PatternCharacterFixed:
+        case ByteTerm::Type::PatternCharacterGreedy:
+        case ByteTerm::Type::PatternCharacterNonGreedy:
+            return &matchNextOrBacktrackWithContext<&Interpreter::backtrackPatternCharacter>;
+        case ByteTerm::Type::PatternCasedCharacterOnce:
+        case ByteTerm::Type::PatternCasedCharacterFixed:
+        case ByteTerm::Type::PatternCasedCharacterGreedy:
+        case ByteTerm::Type::PatternCasedCharacterNonGreedy:
+            return &matchNextOrBacktrackWithContext<&Interpreter::backtrackPatternCasedCharacter>;
+        case ByteTerm::Type::CharacterClass:
+            return &matchNextOrBacktrackWithContext<&Interpreter::backtrackCharacterClass>;
+        case ByteTerm::Type::BackReference:
+            return &matchNextOrBacktrackWithContext<&Interpreter::backtrackBackReference>;
+        case ByteTerm::Type::ParenthesesSubpattern:
+            return &backtrackParenthesesSubpattern;
+        case ByteTerm::Type::ParenthesesSubpatternOnceBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParenthesesOnceBegin>;
+        case ByteTerm::Type::ParenthesesSubpatternOnceEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParenthesesOnceEnd>;
+        case ByteTerm::Type::ParenthesesSubpatternTerminalBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParenthesesTerminalBegin>;
+        case ByteTerm::Type::ParenthesesSubpatternTerminalEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParenthesesTerminalEnd>;
+        case ByteTerm::Type::ParentheticalAssertionBegin:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParentheticalAssertionBegin>;
+        case ByteTerm::Type::ParentheticalAssertionEnd:
+            return &matchNextOrBacktrackSyncingTerm<&Interpreter::backtrackParentheticalAssertionEnd>;
+        case ByteTerm::Type::CheckInput:
+            return &backtrackCheckInput;
+        case ByteTerm::Type::UncheckInput:
+            return &backtrackUncheckInput;
+        case ByteTerm::Type::HaveCheckedInput:
+            return &backtrackHaveCheckedInput;
+        }
+        return nullptr;
+    }
+
+#if HAVE(MUST_TAIL_CALL)
+    static consteval TermDispatchTable makeTermDispatchTable(bool backtracking)
+    {
+        TermDispatchTable table { };
+        for (size_t i = 0; i < termDispatchTableSize; ++i) {
+            if (i >= numberOfTermTypes) {
+                table[i] = &unreachableTerm;
+                continue;
+            }
+            auto type = static_cast<ByteTerm::Type>(i);
+            table[i] = backtracking ? backtrackHandlerFor(type) : matchHandlerFor(type);
+            if (!table[i])
+                return { };
+        }
+        return table;
+    }
+
+    static constexpr TermDispatchTable s_matchHandlers = makeTermDispatchTable(false);
+    static constexpr TermDispatchTable s_backtrackHandlers = makeTermDispatchTable(true);
+#endif
+
+#undef YARR_TERM_HANDLER
+#undef YARR_BACKTRACK
+#undef YARR_MATCH_NEXT
+#undef YARR_RETURN
+#undef YARR_CONTINUE_BACKTRACKING
+#undef YARR_CONTINUE_MATCHING
+#undef DUMP_EXTRA_IF
+#undef DUMP_EXTRA
+
+#if !HAVE(MUST_TAIL_CALL)
+    template<TermHandler handler>
+    ALWAYS_INLINE HandlerResult invokeHandler(ByteDisjunction* disjunction, DisjunctionContext* context, ByteTerm* term)
+    {
+        return handler(this, disjunction, context, term);
+    }
+
+    template<bool backtracking, size_t type>
+    ALWAYS_INLINE HandlerResult callHandler(ByteDisjunction* disjunction, DisjunctionContext* context, ByteTerm* term)
+    {
+        constexpr TermHandler handler = backtracking ? backtrackHandlerFor(static_cast<ByteTerm::Type>(type)) : matchHandlerFor(static_cast<ByteTerm::Type>(type));
+        return invokeHandler<handler>(disjunction, context, term);
+    }
+
+    // Expands to a switch over the term types with every handler inlined at its case.
+    template<bool backtracking, size_t... types>
+    ALWAYS_INLINE HandlerResult dispatchInlined(std::index_sequence<types...>, ByteDisjunction* disjunction, DisjunctionContext* context, ByteTerm* term)
+    {
+        ASSERT(static_cast<unsigned>(termIndex(disjunction, term)) < disjunction->terms.size());
+        if constexpr (verbose)
+            dumpTerm(termIndex(disjunction, term), *term);
+        HandlerResult result { };
+        size_t type = static_cast<size_t>(term->type);
+        bool dispatched = ((type == types && (result = callHandler<backtracking, types>(disjunction, context, term), true)) || ...);
+        RELEASE_ASSERT(dispatched);
+        return result;
+    }
+#endif
+
+    JSRegExpResult runTerms(ByteDisjunction* disjunction, DisjunctionContext* context, bool btrack)
+    {
+        ByteTerm* term;
+        if (btrack) {
+            traceBacktrack();
+            term = termAt(disjunction, context->term - 1);
+        } else {
+            context->matchBegin = input.getPos();
+            term = termAt(disjunction, 0);
+        }
+
+#if HAVE(MUST_TAIL_CALL)
+        const TermDispatchTable& table = btrack ? s_backtrackHandlers : s_matchHandlers;
+        return nextHandler(table, this, disjunction, term)(this, disjunction, context, term);
+#else
+        bool backtracking = btrack;
+        while (true) {
+            HandlerResult step = backtracking
+                ? dispatchInlined<true>(std::make_index_sequence<numberOfTermTypes>(), disjunction, context, term)
+                : dispatchInlined<false>(std::make_index_sequence<numberOfTermTypes>(), disjunction, context, term);
+            if (step.continuation == Continuation::Return)
+                return step.result;
+            backtracking = step.continuation == Continuation::Backtrack;
+            term = step.term;
+        }
+#endif
+    }
 
     JSRegExpResult matchDisjunction(ByteDisjunction* disjunction, DisjunctionContext* context, bool btrack)
     {
@@ -1905,458 +2620,11 @@ public:
             return JSRegExpResult::ErrorHitLimit;
         }
 
-        ByteTermDumper termDumper(compileMode);
-
-        if (btrack)
-            BACKTRACK();
-
-        context->matchBegin = input.getPos();
-        context->term = 0;
-
-    matchAgain:
-        ASSERT(context->term < static_cast<int>(disjunction->terms.size()));
-
-        DUMP_TERM();
-
-        switch (currentTerm().type) {
-        case ByteTerm::Type::SubpatternBegin:
-            DUMP_EXTRA_IF(currentTerm().capture(), "id:", currentTerm().subpatternId());
-            MATCH_NEXT();
-        case ByteTerm::Type::SubpatternEnd:
-            DUMP_EXTRA_IF(currentTerm().capture(), "id:", currentTerm().subpatternId(), " - Return Match\n");
-            context->matchEnd = input.getPos();
-            return JSRegExpResult::Match;
-
-        case ByteTerm::Type::BodyAlternativeBegin:
-            MATCH_NEXT();
-        case ByteTerm::Type::BodyAlternativeDisjunction:
-        case ByteTerm::Type::BodyAlternativeEnd:
-            context->matchEnd = input.getPos();
-            DUMP_EXTRA("- Return Match\n");
-            return JSRegExpResult::Match;
-
-        case ByteTerm::Type::AlternativeBegin:
-            MATCH_NEXT();
-        case ByteTerm::Type::AlternativeDisjunction:
-        case ByteTerm::Type::AlternativeEnd: {
-            int offset = currentTerm().alternative.end;
-            BackTrackInfoAlternative* backTrack = reinterpret_cast<BackTrackInfoAlternative*>(context->frame + currentTerm().frameLocation);
-            backTrack->offset = offset;
-            context->term += offset;
-            MATCH_NEXT();
+        if constexpr (verbose) {
+            SetForScope traceScope(m_traceBacktracking, btrack);
+            return runTerms(disjunction, context, btrack);
         }
-
-        case ByteTerm::Type::AssertionBOL:
-            if (matchAssertionBOL(currentTerm()))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::AssertionEOL:
-            if (matchAssertionEOL(currentTerm()))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::AssertionWordBoundary:
-            if (matchAssertionWordBoundary(currentTerm()))
-                MATCH_NEXT();
-            BACKTRACK();
-
-        case ByteTerm::Type::PatternCharacterOnce:
-        case ByteTerm::Type::PatternCharacterFixed: {
-            DUMP_CURR_CHAR();
-            if (currentTerm().matchDirection() == Forward) {
-                if (isEitherUnicodeCompilation()) {
-                    if (!U_IS_BMP(currentTerm().atom.patternCharacter)) {
-                        for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                            if (!checkSurrogatePair(currentTerm(), currentTerm().inputPosition - 2 * matchAmount))
-                                BACKTRACK();
-                        }
-                        MATCH_NEXT();
-                    }
-                }
-
-                unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
-
-                for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                    if (!checkCharacter(currentTerm(), currentTerm().inputPosition - matchAmount)) {
-                        input.setPos(position);
-                        BACKTRACK();
-                    }
-                }
-            } else {
-                auto& term = currentTerm();
-
-                if (isEitherUnicodeCompilation()) {
-                    if (!U_IS_BMP(term.atom.patternCharacter)) {
-                        for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                            auto inputPosition = term.inputPosition - 2 * matchAmount;
-                            if (input.getPos() < inputPosition)
-                                BACKTRACK();
-                            if (!checkSurrogatePair(term, inputPosition))
-                                BACKTRACK();
-                        }
-                        MATCH_NEXT();
-                    }
-                }
-
-                if (input.getPos() < term.inputPosition)
-                    BACKTRACK();
-
-                unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
-
-                for (unsigned matchAmount = 0; matchAmount < term.atom.quantityMaxCount; ++matchAmount) {
-                    if (!checkCharacter(term, term.inputPosition + matchAmount + 1 - term.atom.quantityMaxCount)) {
-                        input.setPos(position);
-                        BACKTRACK();
-                    }
-                }
-            }
-            MATCH_NEXT();
-        }
-        case ByteTerm::Type::PatternCharacterGreedy: {
-            DUMP_CURR_CHAR();
-            BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + currentTerm().frameLocation);
-            unsigned matchAmount = 0;
-            unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
-            if (currentTerm().matchDirection() == Forward) {
-                while ((matchAmount < currentTerm().atom.quantityMaxCount) && input.checkInput(1)) {
-                    if (!checkCharacter(currentTerm(), currentTerm().inputPosition + 1)) {
-                        input.setPos(position);
-                        break;
-                    }
-                    ++matchAmount;
-                    position = input.getPos();
-                }
-            } else {
-                auto& term = currentTerm();
-                if (input.getPos() < term.inputPosition)
-                    BACKTRACK();
-
-                while ((matchAmount < term.atom.quantityMaxCount) && input.tryUncheckInput(1)) {
-                    if (!checkCharacter(currentTerm(), term.inputPosition)) {
-                        input.setPos(position);
-                        break;
-                    }
-                    ++matchAmount;
-                    position = input.getPos();
-                }
-            }
-            backTrack->matchAmount = matchAmount;
-
-            MATCH_NEXT();
-        }
-
-        case ByteTerm::Type::PatternCasedCharacterNonGreedy:
-            // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
-            ASSERT(!isEitherUnicodeCompilation() || U_IS_BMP(currentTerm().atom.patternCharacter));
-            [[fallthrough]];
-        case ByteTerm::Type::PatternCharacterNonGreedy: {
-            DUMP_CURR_CHAR();
-            BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + currentTerm().frameLocation);
-            backTrack->begin = input.getPos();
-            backTrack->matchAmount = 0;
-            MATCH_NEXT();
-        }
-
-        case ByteTerm::Type::PatternCasedCharacterOnce:
-        case ByteTerm::Type::PatternCasedCharacterFixed: {
-            DUMP_CURR_CHAR();
-            if (isEitherUnicodeCompilation()) {
-                // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
-                ASSERT(U_IS_BMP(currentTerm().atom.patternCharacter));
-
-                unsigned position = input.getPos(); // May need to back out reading a surrogate pair.
-
-                if (currentTerm().matchDirection() == Forward) {
-                    for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                        if (!checkCasedCharacter(currentTerm(), currentTerm().inputPosition - matchAmount)) {
-                            input.setPos(position);
-                            BACKTRACK();
-                        }
-                    }
-                } else {
-                    auto& term = currentTerm();
-
-                    if (input.getPos() < term.inputPosition)
-                        BACKTRACK();
-
-                    for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                        if (!checkCasedCharacter(term, term.inputPosition - term.atom.quantityMaxCount + matchAmount + 1)) {
-                            input.setPos(position);
-                            BACKTRACK();
-                        }
-                    }
-                }
-                MATCH_NEXT();
-            }
-
-            for (unsigned matchAmount = 0; matchAmount < currentTerm().atom.quantityMaxCount; ++matchAmount) {
-                if (!checkCasedCharacter(currentTerm(), currentTerm().inputPosition - matchAmount))
-                    BACKTRACK();
-            }
-            MATCH_NEXT();
-        }
-        case ByteTerm::Type::PatternCasedCharacterGreedy: {
-            DUMP_CURR_CHAR();
-            BackTrackInfoPatternCharacter* backTrack = reinterpret_cast<BackTrackInfoPatternCharacter*>(context->frame + currentTerm().frameLocation);
-
-            // Case insensitive matching of unicode characters is handled as Type::CharacterClass.
-            ASSERT(!isEitherUnicodeCompilation() || U_IS_BMP(currentTerm().atom.patternCharacter));
-
-            if (currentTerm().matchDirection() == Forward) {
-                unsigned matchAmount = 0;
-                while ((matchAmount < currentTerm().atom.quantityMaxCount) && input.checkInput(1)) {
-                    if (!checkCasedCharacter(currentTerm(), currentTerm().inputPosition + 1)) {
-                        input.uncheckInput(1);
-                        break;
-                    }
-                    ++matchAmount;
-                }
-                backTrack->matchAmount = matchAmount;
-
-                MATCH_NEXT();
-            } else {
-                auto& term = currentTerm();
-
-                if (input.getPos() < term.inputPosition)
-                    BACKTRACK();
-
-                unsigned position = input.getPos();
-                unsigned matchAmount = 0;
-                while ((matchAmount < term.atom.quantityMaxCount) && input.tryUncheckInput(1)) {
-                    if (!checkCasedCharacter(term, term.inputPosition)) {
-                        input.setPos(position);
-                        break;
-                    }
-
-                    ++matchAmount;
-                    position = input.getPos();
-                }
-                backTrack->matchAmount = matchAmount;
-
-                MATCH_NEXT();
-            }
-        }
-
-        case ByteTerm::Type::CharacterClass:
-            DUMP_CURR_CHAR();
-            if (matchCharacterClass(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::BackReference:
-            if (matchBackReference(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpattern: {
-            DUMP_EXTRA("\n");
-            JSRegExpResult result = matchParentheses(currentTerm(), context);
-
-            if (result == JSRegExpResult::Match) {
-                DUMP_EXTRA("     ParenthesesSubpattern");
-                MATCH_NEXT();
-            }  else if (result != JSRegExpResult::NoMatch)
-                return result;
-
-            DUMP_EXTRA("     ParenthesesSubpattern");
-            BACKTRACK();
-        }
-        case ByteTerm::Type::ParenthesesSubpatternOnceBegin:
-            if (matchParenthesesOnceBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternOnceEnd:
-            if (matchParenthesesOnceEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternTerminalBegin:
-            if (matchParenthesesTerminalBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternTerminalEnd:
-            if (matchParenthesesTerminalEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParentheticalAssertionBegin:
-            if (matchParentheticalAssertionBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParentheticalAssertionEnd:
-            if (matchParentheticalAssertionEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-
-        case ByteTerm::Type::CheckInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            if (input.checkInput(currentTerm().checkInputCount))
-                MATCH_NEXT();
-            BACKTRACK();
-
-        case ByteTerm::Type::UncheckInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            input.uncheckInput(currentTerm().checkInputCount);
-            MATCH_NEXT();
-
-        case ByteTerm::Type::HaveCheckedInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            if (input.isValidNegativeInputOffset(currentTerm().checkInputCount))
-                MATCH_NEXT();
-            BACKTRACK();
-
-        case ByteTerm::Type::DotStarEnclosure:
-            if (matchDotStarEnclosure(currentTerm(), context)) {
-                DUMP_EXTRA("- Return Match\n");
-                return JSRegExpResult::Match;
-            }
-            BACKTRACK();
-        }
-
-        // We should never fall-through to here.
-        RELEASE_ASSERT_NOT_REACHED();
-
-    backtrack:
-        ASSERT(context->term < static_cast<int>(disjunction->terms.size()));
-
-        DUMP_TERM();
-
-        switch (currentTerm().type) {
-        case ByteTerm::Type::SubpatternBegin:
-            DUMP_EXTRA("id:", currentTerm().subpatternId(), " - Return NoMatch\n");
-            return JSRegExpResult::NoMatch;
-        case ByteTerm::Type::SubpatternEnd:
-            RELEASE_ASSERT_NOT_REACHED();
-
-        case ByteTerm::Type::BodyAlternativeBegin:
-        case ByteTerm::Type::BodyAlternativeDisjunction: {
-            int offset = currentTerm().alternative.next;
-            context->term += offset;
-            if (offset > 0)
-                MATCH_NEXT();
-
-            if (input.atEnd() || pattern->sticky()) {
-                DUMP_EXTRA("- Return NoMatch\n");
-                return JSRegExpResult::NoMatch;
-            }
-
-            input.next();
-            if (!moveToStartWithRequiredTexts()) {
-                DUMP_EXTRA("- Return NoMatch\n");
-                return JSRegExpResult::NoMatch;
-            }
-
-            context->matchBegin = input.getPos();
-            // Nothing backtracks into a lookaround that has matched, so the contexts of the groups in it are still there.
-            allocatorPool = allocatorPool->dealloc(reinterpret_cast<char*>(context) + DisjunctionContext::allocationSize(disjunction->m_frameSize));
-
-            while (currentTerm().alternative.onceThrough) {
-                int next = currentTerm().alternative.next;
-                if (next <= 0) {
-                    DUMP_EXTRA("- Return NoMatch\n");
-                    return JSRegExpResult::NoMatch;
-                }
-                context->term += next;
-            }
-
-            MATCH_NEXT();
-        }
-        case ByteTerm::Type::BodyAlternativeEnd:
-            RELEASE_ASSERT_NOT_REACHED();
-
-        case ByteTerm::Type::AlternativeBegin:
-        case ByteTerm::Type::AlternativeDisjunction: {
-            int offset = currentTerm().alternative.next;
-            context->term += offset;
-            if (offset > 0)
-                MATCH_NEXT();
-            BACKTRACK();
-        }
-        case ByteTerm::Type::AlternativeEnd: {
-            // We should never backtrack back into an alternative of the main body of the regex.
-            BackTrackInfoAlternative* backTrack = reinterpret_cast<BackTrackInfoAlternative*>(context->frame + currentTerm().frameLocation);
-            unsigned offset = backTrack->offset;
-            context->term -= offset;
-            BACKTRACK();
-        }
-
-        case ByteTerm::Type::AssertionBOL:
-        case ByteTerm::Type::AssertionEOL:
-        case ByteTerm::Type::AssertionWordBoundary:
-            BACKTRACK();
-
-        case ByteTerm::Type::PatternCharacterOnce:
-        case ByteTerm::Type::PatternCharacterFixed:
-        case ByteTerm::Type::PatternCharacterGreedy:
-        case ByteTerm::Type::PatternCharacterNonGreedy:
-            if (backtrackPatternCharacter(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::PatternCasedCharacterOnce:
-        case ByteTerm::Type::PatternCasedCharacterFixed:
-        case ByteTerm::Type::PatternCasedCharacterGreedy:
-        case ByteTerm::Type::PatternCasedCharacterNonGreedy:
-            if (backtrackPatternCasedCharacter(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::CharacterClass:
-            if (backtrackCharacterClass(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::BackReference:
-            if (backtrackBackReference(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpattern: {
-            JSRegExpResult result = backtrackParentheses(currentTerm(), context);
-
-            if (result == JSRegExpResult::Match) {
-                MATCH_NEXT();
-            } else if (result != JSRegExpResult::NoMatch)
-                return result;
-
-            BACKTRACK();
-        }
-        case ByteTerm::Type::ParenthesesSubpatternOnceBegin:
-            if (backtrackParenthesesOnceBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternOnceEnd:
-            if (backtrackParenthesesOnceEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternTerminalBegin:
-            if (backtrackParenthesesTerminalBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParenthesesSubpatternTerminalEnd:
-            if (backtrackParenthesesTerminalEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParentheticalAssertionBegin:
-            if (backtrackParentheticalAssertionBegin(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-        case ByteTerm::Type::ParentheticalAssertionEnd:
-            if (backtrackParentheticalAssertionEnd(currentTerm(), context))
-                MATCH_NEXT();
-            BACKTRACK();
-
-        case ByteTerm::Type::CheckInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            input.uncheckInput(currentTerm().checkInputCount);
-            BACKTRACK();
-
-        case ByteTerm::Type::UncheckInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            input.checkInput(currentTerm().checkInputCount);
-            BACKTRACK();
-
-        case ByteTerm::Type::HaveCheckedInput:
-            DUMP_EXTRA("count:", currentTerm().checkInputCount);
-            BACKTRACK();
-
-        case ByteTerm::Type::DotStarEnclosure:
-            RELEASE_ASSERT_NOT_REACHED();
-        }
-
-        RELEASE_ASSERT_NOT_REACHED();
-        return JSRegExpResult::ErrorNoMatch;
+        return runTerms(disjunction, context, btrack);
     }
 
     JSRegExpResult matchNonZeroDisjunction(ByteDisjunction* disjunction, DisjunctionContext* context, bool btrack)
@@ -2488,6 +2756,7 @@ private:
     JSRegExpResult m_result { JSRegExpResult::NoMatch };
     RequiredTextPlaces m_requiredTextPlaces { };
     bool m_usesRequiredTexts;
+    bool m_traceBacktracking { false };
 };
 
 class ByteCompiler {
@@ -2570,7 +2839,7 @@ public:
     {
         // For case-insesitive compares, non-ascii characters that have different
         // upper & lower case representations are converted to a character class.
-        ASSERT(!flags.contains(Flags::IgnoreCase) || isASCIIAlpha(ch) || isCanonicallyUnique(ch, m_pattern.eitherUnicode() ? CanonicalMode::Unicode : CanonicalMode::UCS2));
+        ASSERT(!flags.contains(Flags::IgnoreCase) || isASCIIAlpha(ch) || (m_pattern.eitherUnicode() ? isUnicodeCanonicallyUnique(ch) : (U_IS_BMP(ch) && isUCS2CanonicallyUnique(static_cast<char16_t>(ch)))));
         if (flags.contains(Flags::IgnoreCase) && isASCIIAlpha(ch)) {
             auto lo = toASCIILower(static_cast<Latin1Character>(ch));
             auto hi = toASCIIUpper(static_cast<Latin1Character>(ch));

@@ -73,8 +73,8 @@ IntlDisplayNamesConstructor::IntlDisplayNamesConstructor(VM& vm, Structure* stru
 void IntlDisplayNamesConstructor::finishCreation(VM& vm, IntlDisplayNamesPrototype* displayNamesPrototype)
 {
     Base::finishCreation(vm, 2, "DisplayNames"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, displayNamesPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    displayNamesPrototype->putDirectWithoutTransition(vm, vm.propertyNames->constructor, this, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), displayNamesPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    displayNamesPrototype->putDirectWithoutTransition(vm, Identifiers::constructorAtom(), this, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 // https://tc39.es/ecma402/#sec-Intl.DisplayNames

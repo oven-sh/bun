@@ -78,7 +78,7 @@ static JSString* stringOfInt32WithRadix(VM& vm, int32_t value, uint32_t radix)
         WTF::copySmallMemory<sizeof(uint16_t), maxDigitsInWord>(byteCast<uint8_t>(characters.data()), reinterpret_cast<const uint8_t*>(&firstDigits), digitsInWord);
     for (characters = characters.subspan(digitsInWord); numberOfWords; characters = characters.subspan(maxDigitsInWord))
         WTF::unalignedStore<uint64_t>(characters.data(), words[--numberOfWords]);
-    return jsNontrivialString(vm, String { WTF::move(impl) });
+    return jsNontrivialString(vm, WTF::move(impl));
 }
 
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTNumberToStringWithRadix, JSCell*, (Instance* instance, double value, int32_t radix))

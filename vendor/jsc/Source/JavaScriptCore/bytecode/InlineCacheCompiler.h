@@ -31,6 +31,7 @@
 #include "CCallHelpers.h"
 #include "InlineCacheHandler.h"
 #include "JITStubRoutine.h"
+#include "JITThunks.h"
 #include "JSFunctionInlines.h"
 #include "MacroAssembler.h"
 #include "PropertyInlineCache.h"
@@ -151,24 +152,24 @@ private:
     ListType m_list;
 };
 
-ALWAYS_INLINE bool canUseMegamorphicGetByIdExcludingIndex(VM& vm, UniquedStringImpl* uid)
+ALWAYS_INLINE bool canUseMegamorphicGetByIdExcludingIndex(UniquedStringImpl* uid)
 {
-    return uid != vm.propertyNames->length && uid != vm.propertyNames->name && uid != vm.propertyNames->prototype && uid != vm.propertyNames->underscoreProto;
+    return uid != Identifiers::lengthAtom() && uid != Identifiers::nameAtom() && uid != Identifiers::prototypeAtom() && uid != Identifiers::underscoreProtoAtom();
 }
 
-inline bool canUseMegamorphicGetById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicGetById(UniquedStringImpl* uid)
 {
-    return !parseIndex(*uid) && canUseMegamorphicGetByIdExcludingIndex(vm, uid);
+    return !parseIndex(*uid) && canUseMegamorphicGetByIdExcludingIndex(uid);
 }
 
-inline bool canUseMegamorphicInById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicInById(UniquedStringImpl* uid)
 {
-    return canUseMegamorphicGetById(vm, uid);
+    return canUseMegamorphicGetById(uid);
 }
 
-inline bool canUseMegamorphicPutById(VM& vm, UniquedStringImpl* uid)
+inline bool canUseMegamorphicPutById(UniquedStringImpl* uid)
 {
-    return !parseIndex(*uid) && uid != vm.propertyNames->underscoreProto;
+    return !parseIndex(*uid) && uid != Identifiers::underscoreProtoAtom();
 }
 
 NODELETE inline bool canUseMegamorphicPutFastPath(Structure* structure)
@@ -434,6 +435,20 @@ MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteNonConfigurable
 MacroAssemblerCodeRef<JITThunkPtrTag> deleteByValWithSymbolDeleteMissHandler();
 MacroAssemblerCodeRef<JITThunkPtrTag> checkPrivateBrandHandler();
 MacroAssemblerCodeRef<JITThunkPtrTag> setPrivateBrandHandler();
+
+#define JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER(name, func) MacroAssemblerCodeRef<JITThunkPtrTag> func();
+JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER)
+#undef JSC_DECLARE_VM_INDEPENDENT_LAZY_HANDLER
+
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValIndexedStringLoadHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> getByIdLoadMegamorphicHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> getPrivateNameByIdLoadMegamorphicHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> putByIdStoreMegamorphicHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> inByIdMegamorphicHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> getByValIndexedMegamorphicLoadHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> getPrivateNameIndexedMegamorphicLoadHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> inByValIndexedMegamorphicInHandler(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> putByValIndexedMegamorphicStoreHandler(VM&);
 
 NODELETE bool doesJSCalls(AccessCase::AccessType);
 

@@ -414,10 +414,10 @@ String BunV8HeapSnapshotBuilder::getDetailedNodeType(JSCell* cell)
         static constexpr unsigned heapSnapshotRopeResolveLimit = 16384;
         if (string->isRope() && string->length() > heapSnapshotRopeResolveLimit)
             return "(concatenated string)"_s;
-        auto value = string->tryGetValue(true);
-        if (!value->isEmpty()) {
-            if (value->length() > heapSnapshotStringLimit)
-                return value->left(heapSnapshotStringLimit);
+        String value { string->tryGetValue(true)->get() };
+        if (!value.isEmpty()) {
+            if (value.length() > heapSnapshotStringLimit)
+                return value.left(heapSnapshotStringLimit);
             return value;
         }
         break;
@@ -488,7 +488,7 @@ String BunV8HeapSnapshotBuilder::getDetailedNodeType(JSCell* cell)
         JSObject* object = asObject(cell);
         if (JSGlobalObject* globalObject = object->realmMayBeNull()) {
             PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &m_profiler.vm());
-            if (!object->ordinaryGetOwnPropertySlot(globalObject, m_profiler.vm().propertyNames->constructor, slot)) {
+            if (!object->ordinaryGetOwnPropertySlot(globalObject, Identifiers::constructorAtom(), slot)) {
                 name = JSObject::calculatedClassName(object);
             }
         }

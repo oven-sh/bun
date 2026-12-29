@@ -700,7 +700,7 @@ static void checkWhichStructuresTellHeirs(LoadedProgram& program)
     AOT_TEST_CHECK(isRefused(hidesMemberOfBase));
 
     JSObject* hidesMemberAboveBase = registeredObject("twelfth"_s);
-    hidesMemberAboveBase->putDirect(vm, vm.propertyNames->toString, jsNumber(1));
+    hidesMemberAboveBase->putDirect(vm, Identifiers::toStringAtom(), jsNumber(1));
     AOT_TEST_CHECK(isRefused(hidesMemberAboveBase));
 
     JSObject* hidesNoMember = registeredObject("thirteenth"_s);

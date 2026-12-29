@@ -57,7 +57,6 @@ void GetByStatus::shrinkToFit()
 
 GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeIndex bytecodeIndex)
 {
-    VM& vm = profiledBlock->vm();
     
     auto instruction = profiledBlock->instructions().at(bytecodeIndex.offset());
 
@@ -84,7 +83,7 @@ GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
             return GetByStatus(NoInformation, false);
         structureID = metadata.m_modeMetadata.defaultMode.structureID;
 
-        identifier = &vm.propertyNames->length;
+        identifier = &Identifiers::lengthAtom();
         break;
     }
 
@@ -110,7 +109,7 @@ GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
         if (metadata.m_modeMetadata.mode != GetByIdMode::Default)
             return GetByStatus(NoInformation, false);
         structureID = metadata.m_modeMetadata.defaultMode.structureID;
-        identifier = &vm.propertyNames->next;
+        identifier = &Identifiers::nextAtom();
         break;
     }
 
@@ -122,7 +121,7 @@ GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
         if (metadata.m_modeMetadata.mode != GetByIdMode::Default)
             return GetByStatus(NoInformation, false);
         structureID = metadata.m_modeMetadata.defaultMode.structureID;
-        identifier = &vm.propertyNames->next;
+        identifier = &Identifiers::nextAtom();
         break;
     }
 
@@ -132,13 +131,13 @@ GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
             if (metadata.m_doneModeMetadata.mode != GetByIdMode::Default)
                 return GetByStatus(NoInformation, false);
             structureID = metadata.m_doneModeMetadata.defaultMode.structureID;
-            identifier = &vm.propertyNames->done;
+            identifier = &Identifiers::doneAtom();
         } else {
             ASSERT(bytecodeIndex.checkpoint() == OpIteratorNext::getValue);
             if (metadata.m_valueModeMetadata.mode != GetByIdMode::Default)
                 return GetByStatus(NoInformation, false);
             structureID = metadata.m_valueModeMetadata.defaultMode.structureID;
-            identifier = &vm.propertyNames->value;
+            identifier = &Identifiers::valueAtom();
         }
         break;
     }
@@ -150,13 +149,13 @@ GetByStatus GetByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
             if (metadata.m_hasInstanceModeMetadata.mode != GetByIdMode::Default)
                 return GetByStatus(NoInformation, false);
             structureID = metadata.m_hasInstanceModeMetadata.defaultMode.structureID;
-            identifier = &vm.propertyNames->hasInstanceSymbol;
+            identifier = &Identifiers::hasInstanceSymbol();
             break;
         case OpInstanceof::getPrototype:
             if (metadata.m_prototypeModeMetadata.mode != GetByIdMode::Default)
                 return GetByStatus(NoInformation, false);
             structureID = metadata.m_prototypeModeMetadata.defaultMode.structureID;
-            identifier = &vm.propertyNames->prototype;
+            identifier = &Identifiers::prototypeAtom();
             break;
         default:
             RELEASE_ASSERT_NOT_REACHED();
@@ -388,7 +387,8 @@ GetByStatus GetByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(co
                 break;
             }
             default: {
-                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid());
+                bool isPrivate = propertyCache->accessType == AccessType::GetPrivateName || propertyCache->accessType == AccessType::GetPrivateNameById;
+                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid(), isPrivate);
                 switch (complexGetStatus.kind()) {
                 case ComplexGetStatus::ShouldSkip:
                     continue;
@@ -431,6 +431,7 @@ GetByStatus GetByStatus::computeForPropertyInlineCacheWithoutExitSiteFeedback(co
                     }
 
                     ASSERT((AccessCase::Miss == access.type() || access.isCustom()) == (access.offset() == invalidOffset));
+                    ASSERT(!isPrivate || isValidOffset(complexGetStatus.offset()));
                     GetByVariant variant(access.identifier(), StructureSet(structure), viaGlobalProxy, complexGetStatus.offset(),
                         complexGetStatus.conditionSet(), WTF::move(callLinkStatus), intrinsicFunction);
 

@@ -35,7 +35,7 @@ namespace WTF {
 // sparse indices and there are a lot of Values.
 
 template<typename Key, typename Value>
-class IndexMap {
+class WTF_OWNER_TYPE IndexMap {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(IndexMap);
 public:
     IndexMap() = default;

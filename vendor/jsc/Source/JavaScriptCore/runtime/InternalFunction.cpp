@@ -52,8 +52,8 @@ bool InternalFunction::put(JSCell* cell, JSGlobalObject* globalObject, PropertyN
     if (vm.mayLockBuiltins() && slot.thisValue() == JSValue(function) && rejectsNewProperty(vm, function, propertyName)) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(vm);
         // Function.prototype[Symbol.hasInstance] is read-only, so the specification already rejects that store, silently in sloppy mode.
-        bool shouldThrow = slot.isStrictMode() || (slot.context() != PutPropertySlot::ReflectSet && propertyName != vm.propertyNames->hasInstanceSymbol);
-        return typeError(globalObject, scope, shouldThrow, AOT::RuntimeHooks::lockedBuiltinPropertyErrorMessage(propertyName));
+        bool shouldThrow = slot.isStrictMode() || (slot.context() != PutPropertySlot::ReflectSet && propertyName != Identifiers::hasInstanceSymbol());
+        return typeError(globalObject, scope, shouldThrow, AOT::RuntimeHooks::lockedBuiltinPropertyErrorMessage(propertyName).impl());
     }
     return Base::put(cell, globalObject, propertyName, value, slot);
 }
@@ -69,7 +69,7 @@ bool InternalFunction::defineOwnProperty(JSObject* object, JSGlobalObject* globa
         }
         if (!AOT::RuntimeHooks::definesInheritedValue(object, propertyName, descriptor) || !AOT::RuntimeHooks::closeNamesOfFunction(vm, object, propertyName)) {
             auto scope = DECLARE_THROW_SCOPE(vm);
-            return typeError(globalObject, scope, shouldThrow, AOT::RuntimeHooks::lockedBuiltinPropertyErrorMessage(propertyName));
+            return typeError(globalObject, scope, shouldThrow, AOT::RuntimeHooks::lockedBuiltinPropertyErrorMessage(propertyName).impl());
         }
     }
     return Base::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow);
@@ -80,7 +80,7 @@ bool InternalFunction::setPrototype(JSObject* object, JSGlobalObject* globalObje
     VM& vm = globalObject->vm();
     if (vm.mayLockBuiltins() && object->getPrototypeDirect() != prototype && AOT::RuntimeHooks::locksNativeConstructorPrototypes(uncheckedDowncast<InternalFunction>(object)->globalObject())) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(vm);
-        return typeError(globalObject, scope, shouldThrowIfCantSet, AOT::RuntimeHooks::lockedBuiltinPrototypeErrorMessage());
+        return typeError(globalObject, scope, shouldThrowIfCantSet, AOT::RuntimeHooks::lockedBuiltinPrototypeErrorMessage().impl());
     }
     return Base::setPrototype(object, globalObject, prototype, shouldThrowIfCantSet);
 }
@@ -112,15 +112,15 @@ void InternalFunction::finishCreation(VM& vm, unsigned length, const String& nam
 {
     Base::finishCreation(vm);
 
-    JSString* nameString = jsString(vm, name);
+    JSString* nameString = jsString(vm, name.impl());
     m_originalName.set(vm, this, nameString);
     // The enumeration order is length followed by name. So, we make sure to add the properties in that order.
     if (nameAdditionMode == PropertyAdditionMode::WithStructureTransition) {
-        putDirect(vm, vm.propertyNames->length, jsNumber(length), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
-        putDirect(vm, vm.propertyNames->name, nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+        putDirect(vm, Identifiers::lengthAtom(), jsNumber(length), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+        putDirect(vm, Identifiers::nameAtom(), nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     } else {
-        putDirectWithoutTransition(vm, vm.propertyNames->length, jsNumber(length), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
-        putDirectWithoutTransition(vm, vm.propertyNames->name, nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+        putDirectWithoutTransition(vm, Identifiers::lengthAtom(), jsNumber(length), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+        putDirectWithoutTransition(vm, Identifiers::nameAtom(), nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     }
 
     vm.forEachDebugger([&] (Debugger& debugger) {
@@ -144,20 +144,19 @@ String InternalFunction::name()
 {
 #if ASSERT_ENABLED
     auto gcOwnedData = m_originalName->tryGetValue();
-    const String& name = gcOwnedData;
-    ASSERT(name); // m_originalName was built from a String, and hence, there is no rope to resolve.
-    return name;
+    ASSERT(gcOwnedData->get()); // m_originalName was built from a String, and hence, there is no rope to resolve.
+    return gcOwnedData->get();
 #else
-    return m_originalName->tryGetValue();
+    return String { m_originalName->tryGetValue()->get() };
 #endif
 }
 
 String InternalFunction::displayName(VM& vm)
 {
-    JSValue displayName = getDirect(vm, vm.propertyNames->displayName);
+    JSValue displayName = getDirect(vm, Identifiers::displayNameAtom());
     
     if (displayName && isJSString(displayName))
-        return asString(displayName)->tryGetValue();
+        return String { asString(displayName)->tryGetValue()->get() };
     
     return String();
 }
@@ -251,7 +250,7 @@ Structure* InternalFunction::createSubclassStructure(JSGlobalObject* globalObjec
     JSFunction* targetFunction = dynamicDowncast<JSFunction>(newTarget);
 
     if (!targetFunction || !retainsInternalFunctionAllocationStructure(targetFunction)) [[unlikely]] {
-        JSValue prototypeValue = newTarget->get(globalObject, vm.propertyNames->prototype);
+        JSValue prototypeValue = newTarget->get(globalObject, Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, nullptr);
         // .prototype getter could have triggered having a bad time so need to recheck array structures.
         if (baseGlobalObject->isHavingABadTime()) [[unlikely]] {
@@ -274,7 +273,7 @@ Structure* InternalFunction::createSubclassStructure(JSGlobalObject* globalObjec
         return addBrandForCompiledSuperCall(vm, targetFunction, structure);
 
     // .prototype can't be a getter if we canUseAllocationProfiles().
-    JSValue prototypeValue = targetFunction->get(globalObject, vm.propertyNames->prototype);
+    JSValue prototypeValue = targetFunction->get(globalObject, Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     if (JSObject* prototype = dynamicDowncast<JSObject>(prototypeValue))

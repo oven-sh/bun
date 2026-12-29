@@ -90,6 +90,21 @@ inline JSArray* JSArray::create(VM& vm, Structure* structure, unsigned initialLe
     return result;
 }
 
+template<typename StoreFunctor>
+inline bool JSArray::tryAppendBeyondVectorLengthWithoutStructureChange(VM& vm, int32_t index, const StoreFunctor& store)
+{
+    ASSERT(hasInt32(indexingType()) || hasDouble(indexingType()) || hasContiguous(indexingType()));
+    if (index < 0)
+        return false;
+    unsigned i = static_cast<unsigned>(index);
+    if (i >= MIN_SPARSE_ARRAY_INDEX || isCopyOnWrite(indexingMode()) || i != butterfly()->publicLength())
+        return false;
+    if (!ensureLength(vm, i + 1))
+        return false;
+    store(butterfly(), i);
+    return true;
+}
+
 inline Structure* JSArray::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype, IndexingType indexingType)
 {
     return Structure::create(vm, globalObject, prototype, TypeInfo(ArrayType, StructureFlags), info(), indexingType);
@@ -160,7 +175,7 @@ inline bool JSArray::canFastCopy(JSArray* otherArray) const
 inline bool JSArray::canFastAppend(JSArray* otherArray) const
 {
     // Append can modify itself, thus, we cannot do fast-append if |this| and otherArray are the same.
-    if (otherArray == this)
+    if (otherArray == this || hasFrozenCopyOnWriteButterfly())
         return false;
     return canFastCopy(otherArray);
 }
@@ -226,7 +241,7 @@ ALWAYS_INLINE uint64_t toLength(JSGlobalObject* globalObject, JSObject* object)
     default:
         break;
     }
-    JSValue lengthValue = object->get(globalObject, vm.propertyNames->length);
+    JSValue lengthValue = object->get(globalObject, Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, { });
     RELEASE_AND_RETURN(scope, lengthValue.toLength(globalObject));
 }
@@ -235,6 +250,11 @@ ALWAYS_INLINE void JSArray::pushInline(JSGlobalObject* globalObject, JSValue val
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (hasFrozenCopyOnWriteButterfly()) [[unlikely]] {
+        throwTypeError(globalObject, scope, ReadonlyPropertyWriteError);
+        return;
+    }
 
     if (isCopyOnWrite(indexingMode())) {
         if (structure()->hasImmutableProperties()) [[unlikely]] {

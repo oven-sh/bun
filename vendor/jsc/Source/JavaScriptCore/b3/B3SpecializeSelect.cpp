@@ -35,6 +35,9 @@
 #include "B3ProcedureInlines.h"
 #include "B3UpsilonValue.h"
 #include "B3ValueInlines.h"
+#include "CPU.h"
+#include "Options.h"
+#include <wtf/Borrow.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -48,64 +51,85 @@ static constexpr bool verbose = false;
 
 class SpecializeSelect {
 public:
-    SpecializeSelect(Procedure& proc)
+    SpecializeSelect(Procedure& proc, bool shouldSpecialize, bool shouldConvertFloatingPointDiamond)
         : m_proc(proc)
         , m_blockInsertionSet(proc)
         , m_insertionSet(proc)
+        , m_shouldSpecialize(shouldSpecialize)
+        , m_shouldConvertFloatingPointDiamond(shouldConvertFloatingPointDiamond)
     {
     }
 
     bool run()
     {
+        ASSERT(m_shouldSpecialize || m_shouldConvertFloatingPointDiamond);
+
         bool mayFindWork = m_proc.hasEverAdded(Select) && m_proc.hasEverAdded(Check);
         if (!mayFindWork && !shouldValidateIR(m_proc))
+            m_shouldSpecialize = false;
+        if (!m_shouldSpecialize && !m_shouldConvertFloatingPointDiamond)
             return false;
         for (BasicBlock* block : m_proc) {
             m_block = block;
             processCurrentBlock();
         }
 
-        // specialize() always inserts blocks, so this is true exactly when one fired.
-        bool changed = m_blockInsertionSet.execute();
-        RELEASE_ASSERT(mayFindWork || !changed);
-        if (changed) {
-            m_proc.resetReachability();
-            m_proc.invalidateCFG();
-        }
+        bool didSpecialize = m_blockInsertionSet.execute();
+        RELEASE_ASSERT(mayFindWork || !didSpecialize);
+        m_changed |= didSpecialize;
+        if (!m_changed)
+            return false;
 
-        return changed;
+        m_proc.resetReachability();
+        m_proc.invalidateCFG();
+        return true;
     }
 
 private:
     void processCurrentBlock()
     {
-        // A Check can only be specialized against a Select that precedes it in the same block, and
-        // Selects are far rarer than values, so keep everything else off the per-value path.
-        bool sawCandidateSelect = false;
+        if (m_shouldSpecialize)
+            specializeSelectsInCurrentBlock();
 
-        for (m_index = 0; m_index < m_block->size(); ++m_index) {
+        if (m_shouldConvertFloatingPointDiamond)
+            convertFloatingPointDiamondToSelect();
+    }
+
+    void specializeSelectsInCurrentBlock()
+    {
+        auto findCandidateSelect = [&](unsigned startIndex) -> std::optional<unsigned> {
+            if (static_cast<size_t>(startIndex) + 2 >= m_block->size())
+                return std::nullopt;
+            auto values = m_block->values().span().subspan(startIndex, m_block->size() - 2 - startIndex);
+            auto iter = std::ranges::find_if(values, [](Value* value) {
+                return value->opcode() == Select && hasConstantArm(value);
+            });
+            if (iter == values.end())
+                return std::nullopt;
+            return startIndex + static_cast<unsigned>(iter - values.begin());
+        };
+
+        // Specialization needs a Select with a constant arm earlier in the same block. Most blocks
+        // have none, so they return after this scan.
+        auto candidateIndex = findCandidateSelect(0);
+        if (!candidateIndex)
+            return;
+
+        for (m_index = *candidateIndex + 1; m_index + 1 < m_block->size(); ++m_index) {
             m_value = m_block->at(m_index);
-            switch (m_value->opcode()) {
-            case Select:
-                if (!sawCandidateSelect)
-                    sawCandidateSelect = hasConstantArm(m_value);
-                break;
+            if (m_value->opcode() != Check)
+                continue;
 
-            case Check: {
-                if (!sawCandidateSelect)
-                    break;
-                Value* select = findSpecializableSelect();
-                if (!select)
-                    break;
-                specialize(select);
-                // Splitting moved everything above the Check, Selects included, into the new predecessor.
-                sawCandidateSelect = false;
-                break;
-            }
+            Value* select = findSpecializableSelect();
+            if (!select)
+                continue;
 
-            default:
+            specialize(select);
+            // Splitting moved everything above the Check, Selects included, into the new predecessor.
+            candidateIndex = findCandidateSelect(m_index + 1);
+            if (!candidateIndex)
                 break;
-            }
+            m_index = *candidateIndex;
         }
 
         m_insertionSet.execute(m_block);
@@ -296,20 +320,146 @@ private:
         predecessor->updatePredecessorsAfter();
     }
 
+    // Branches like `if (x < 0) x = -x` test the sign of a computed value and predict poorly. A
+    // Select never mispredicts but computes both arms, so each arm may hold at most one operation.
+    void convertFloatingPointDiamondToSelect()
+    {
+        Value* branch = m_block->last();
+        if (branch->opcode() != Branch)
+            return;
+        if (m_block->taken().isRare() || m_block->notTaken().isRare())
+            return;
+
+        BasicBlock* thenBlock = m_block->taken().block();
+        BasicBlock* elseBlock = m_block->notTaken().block();
+        if (thenBlock == elseBlock)
+            return;
+
+        static constexpr unsigned maxPhis = 2;
+        // One Upsilon per Phi, one arithmetic operation, and the Jump.
+        static constexpr unsigned maxArmSize = maxPhis + 2;
+
+        auto isCandidateArm = [](BasicBlock* arm) {
+            return arm->size() <= maxArmSize && arm->numPredecessors() == 1 && arm->last()->opcode() == Jump;
+        };
+        if (!isCandidateArm(thenBlock) || !isCandidateArm(elseBlock))
+            return;
+
+        BasicBlock* join = thenBlock->taken().block();
+        if (join == m_block || elseBlock->taken().block() != join)
+            return;
+
+        struct Arm {
+            Vector<UpsilonValue*, maxPhis> upsilons;
+            Value* operation { nullptr };
+        };
+
+        auto analyzeArm = [](BasicBlock* arm, Arm& result) -> bool {
+            for (unsigned i = 0; i + 1 < arm->size(); ++i) {
+                Value* value = arm->at(i);
+                switch (value->opcode()) {
+                case Upsilon: {
+                    UpsilonValue* upsilon = value->as<UpsilonValue>();
+                    if (!upsilon->child(0)->type().isFloat() || result.upsilons.size() == maxPhis)
+                        return false;
+                    if (result.upsilons.containsIf([&](UpsilonValue* existing) { return existing->phi() == upsilon->phi(); }))
+                        return false;
+                    result.upsilons.append(upsilon);
+                    break;
+                }
+                case Neg:
+                case Add:
+                case Sub: {
+                    if (!value->type().isFloat() || result.operation)
+                        return false;
+                    result.operation = value;
+                    break;
+                }
+                default:
+                    return false;
+                }
+            }
+            if (result.upsilons.isEmpty())
+                return false;
+            if (result.operation && !result.upsilons.containsIf([&](UpsilonValue* upsilon) { return upsilon->child(0) == result.operation; }))
+                return false;
+            return true;
+        };
+
+        Arm thenArm;
+        Arm elseArm;
+        if (!analyzeArm(thenBlock, thenArm) || !analyzeArm(elseBlock, elseArm))
+            return;
+        if (thenArm.upsilons.size() != elseArm.upsilons.size())
+            return;
+
+        Vector<std::pair<UpsilonValue*, UpsilonValue*>, maxPhis> pairs;
+        for (UpsilonValue* thenUpsilon : borrow(thenArm.upsilons)) {
+            size_t matchIndex = elseArm.upsilons.findIf([&](UpsilonValue* elseUpsilon) {
+                return elseUpsilon->phi() == thenUpsilon->phi();
+            });
+            if (matchIndex == notFound)
+                return;
+            pairs.append({ thenUpsilon, elseArm.upsilons[matchIndex] });
+        }
+
+        dataLogLnIf(B3SpecializeSelectInternal::verbose, "Converting the diamond at ", pointerDump(m_block), " into Selects.");
+
+        Value* condition = branch->child(0);
+        for (Arm* arm : { &thenArm, &elseArm }) {
+            if (arm->operation)
+                m_block->appendNonTerminal(arm->operation);
+        }
+        for (auto [thenUpsilon, elseUpsilon] : pairs) {
+            Value* thenValue = thenUpsilon->child(0);
+            Value* elseValue = elseUpsilon->child(0);
+            Value* selected = thenValue;
+            if (thenValue != elseValue) {
+                selected = m_proc.add<Value>(Select, branch->origin(), condition, thenValue, elseValue);
+                m_block->appendNonTerminal(selected);
+            }
+            thenUpsilon->child(0) = selected;
+            m_block->appendNonTerminal(thenUpsilon);
+        }
+
+        for (UpsilonValue* elseUpsilon : borrow(elseArm.upsilons))
+            m_proc.deleteValue(elseUpsilon);
+        for (BasicBlock* arm : { thenBlock, elseBlock }) {
+            Value* jump = arm->last();
+            arm->at(0) = jump;
+            arm->values().shrink(1);
+            jump->replaceWithOops(arm);
+            join->removePredecessor(arm);
+        }
+
+        branch->replaceWithJump(m_block, FrequentedBlock(join));
+        join->addPredecessor(m_block);
+        m_changed = true;
+    }
+
     Procedure& m_proc;
     BlockInsertionSet m_blockInsertionSet;
     InsertionSet m_insertionSet;
     BasicBlock* m_block { nullptr };
     unsigned m_index { 0 };
     Value* m_value { nullptr };
+    bool m_shouldSpecialize;
+    const bool m_shouldConvertFloatingPointDiamond;
+    bool m_changed { false };
 };
 
 } // anonymous namespace
 
 bool specializeSelect(Procedure& proc)
 {
+    bool shouldSpecialize = proc.policy().upstream.specializesSelects && proc.usesSelect();
+    // Wasm already has a select instruction so we assume wasm producers intentionally chose to leave a diamond.
+    bool shouldConvertFloatingPointDiamond = isARM64() && !proc.isWasm();
+    if (!shouldSpecialize && !shouldConvertFloatingPointDiamond)
+        return false;
+
     PhaseScope phaseScope(proc, "specializeSelect"_s);
-    SpecializeSelect specializeSelect(proc);
+    SpecializeSelect specializeSelect(proc, shouldSpecialize, shouldConvertFloatingPointDiamond);
     return specializeSelect.run();
 }
 

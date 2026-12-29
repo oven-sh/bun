@@ -2197,6 +2197,8 @@ void BytecodeOptimizerAccess::emit()
         // frame), and all temporaries moved up by the same (even) amount.
         m_codeBlock->setNumVars(m_originalNumVars + m_registerShift);
         m_codeBlock->setNumCalleeLocals(m_originalNumLocals + m_registerShift);
+        // The generator has its own copy of the count, and newRegister() stores a new count once m_calleeLocals outgrows that copy.
+        m_generator.m_numCalleeLocals = m_originalNumLocals + m_registerShift;
         for (unsigned i = 0; i < m_registerShift; ++i)
             m_generator.newRegister();
         RELEASE_ASSERT(m_codeBlock->numCalleeLocals() == m_originalNumLocals + m_registerShift);

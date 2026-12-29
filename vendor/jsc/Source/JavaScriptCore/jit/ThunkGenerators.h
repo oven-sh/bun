@@ -116,6 +116,8 @@ MacroAssemblerCodeRef<JITThunkPtrTag> minThunkGenerator(VM&);
 #endif
 
 MacroAssemblerCodeRef<JITThunkPtrTag> objectIsThunkGenerator(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> arrayPushThunkGenerator(VM&);
+MacroAssemblerCodeRef<JITThunkPtrTag> arrayPopThunkGenerator(VM&);
 
 } // namespace JSC
 #endif // ENABLE(JIT)

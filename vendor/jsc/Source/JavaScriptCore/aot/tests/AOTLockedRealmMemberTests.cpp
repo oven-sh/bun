@@ -691,7 +691,7 @@ void checkSymbols(Realms& realms, JSObject* object, ASCIILiteral source)
 {
     VM& vm = realms.vm();
 #define AOT_CHECK_WELL_KNOWN_SYMBOL(name) \
-    checkKey(isFixedMember(vm, object, vm.propertyNames->name##Symbol), source, vm.propertyNames->name##Symbol, "is a well-known symbol and open"_s);
+    checkKey(isFixedMember(vm, object, Identifiers::name##Symbol()), source, Identifiers::name##Symbol(), "is a well-known symbol and open"_s);
     JSC_COMMON_PRIVATE_IDENTIFIERS_EACH_WELL_KNOWN_SYMBOL(AOT_CHECK_WELL_KNOWN_SYMBOL)
 #undef AOT_CHECK_WELL_KNOWN_SYMBOL
 
@@ -791,7 +791,7 @@ void checkNamesGivenTwice(Realms& realms)
 
     AOT_TEST_CHECK(object->makePropertiesImmutable(vm, immutablePropertyNamesOf(vm, Builtins::Date, first).get()));
     AOT_TEST_CHECK(isFixed("UTC"_s) && isFixed("now"_s) && !isFixed("parse"_s) && isFixed("call"_s) && !isFixed("7"_s) && !isFixed("nameNobodyHas"_s));
-    AOT_TEST_CHECK(object->structure()->isImmutableProperty(vm.propertyNames->hasInstanceSymbol.impl()));
+    AOT_TEST_CHECK(object->structure()->isImmutableProperty(Identifiers::hasInstanceSymbol().impl()));
     AOT_TEST_CHECK(object->makePropertiesImmutable(vm, immutablePropertyNamesOf(vm, Builtins::Date, second).get()));
     AOT_TEST_CHECK(isFixed("UTC"_s) && isFixed("now"_s) && isFixed("parse"_s) && isFixed("call"_s) && !isFixed("7"_s) && !isFixed("nameNobodyHas"_s));
 }
@@ -940,7 +940,7 @@ void checkPristineInstances(Realms& realms)
             checkMembers(vm, prototype, expected.source, replaceableMembersOf(realms, prototype));
             Structure* structure = prototype->structure();
             AOT_TEST_CHECK_FOR_SOURCE(structure->hasImmutablePrototype() && structure->hasImmutableIndexedProperties(), expected.source);
-            for (const Identifier& key : { vm.propertyNames->then, vm.propertyNames->iteratorSymbol, vm.propertyNames->toPrimitiveSymbol })
+            for (const Identifier& key : { Identifiers::thenAtom(), Identifiers::iteratorSymbol(), Identifiers::toPrimitiveSymbol() })
                 checkKey(structure->isImmutableProperty(key.impl()), expected.source, key, "can appear on a prototype"_s);
         }
     }

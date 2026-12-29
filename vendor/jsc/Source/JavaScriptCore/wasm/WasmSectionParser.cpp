@@ -41,6 +41,7 @@
 #include <wtf/HexNumber.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
+#include <wtf/text/AtomStringHash.h>
 #include <wtf/text/MakeString.h>
 
 namespace JSC::Wasm {
@@ -157,8 +158,8 @@ auto SectionParser::parseImport() -> PartialResult
     for (uint32_t importNumber = 0; importNumber < importCount; ++importNumber) {
         uint32_t moduleLen;
         uint32_t fieldLen;
-        Name moduleString;
-        Name fieldString;
+        String moduleString;
+        String fieldString;
         ExternalKind kind;
         unsigned kindIndex { 0 };
 
@@ -225,7 +226,7 @@ auto SectionParser::parseImport() -> PartialResult
         }
         }
 
-        m_info->imports.append({ WTF::move(moduleString), WTF::move(fieldString), kind, kindIndex });
+        m_info->imports.append({ AtomString { WTF::move(moduleString) }, AtomString { WTF::move(fieldString) }, kind, kindIndex });
     }
 
     m_info->firstInternalGlobal = m_info->globals.size();
@@ -254,7 +255,7 @@ auto SectionParser::parseFunction() -> PartialResult
         size_t start = 0;
         size_t end = 0;
         m_info->internalFunctionTypeSignatureIndices.append(index);
-        m_info->functions.append({ start, end, Vector<uint8_t>() });
+        m_info->functions.append({ start, end, { }, { } });
     }
 
     return { };
@@ -502,24 +503,24 @@ auto SectionParser::parseExport() -> PartialResult
     RELEASE_ASSERT(!m_info->exports.capacity());
     WASM_ALLOCATOR_FAIL_IF(!m_info->exports.tryReserveInitialCapacity(exportCount), "can't allocate enough memory for "_s, exportCount, " exports"_s);
 
-    HashSet<String> exportNames;
+    HashSet<AtomString> exportNames;
     for (uint32_t exportNumber = 0; exportNumber < exportCount; ++exportNumber) {
         uint32_t fieldLen;
-        Name fieldString;
+        String fieldString;
         ExternalKind kind;
         unsigned kindIndex;
 
         WASM_PARSER_FAIL_IF(!parseVarUInt32(fieldLen), "can't get "_s, exportNumber, "th Export's field name length"_s);
         WASM_ALLOCATOR_FAIL_IF(!consumeUTF8String(fieldString, fieldLen), "can't get "_s, exportNumber, "th Export's field name of length "_s, fieldLen);
-        String fieldName = WTF::makeString(fieldString);
-        WASM_PARSER_FAIL_IF(exportNames.contains(fieldName), "duplicate export: '"_s, fieldString, "'"_s);
+        AtomString fieldName { WTF::move(fieldString) };
+        WASM_PARSER_FAIL_IF(exportNames.contains(fieldName), "duplicate export: '"_s, fieldName, "'"_s);
         exportNames.add(fieldName);
 
-        WASM_PARSER_FAIL_IF(!parseExternalKind(kind), "can't get "_s, exportNumber, "th Export's kind, named '"_s, fieldString, "'"_s);
-        WASM_PARSER_FAIL_IF(!parseVarUInt32(kindIndex), "can't get "_s, exportNumber, "th Export's kind index, named '"_s, fieldString, "'"_s);
+        WASM_PARSER_FAIL_IF(!parseExternalKind(kind), "can't get "_s, exportNumber, "th Export's kind, named '"_s, fieldName, "'"_s);
+        WASM_PARSER_FAIL_IF(!parseVarUInt32(kindIndex), "can't get "_s, exportNumber, "th Export's kind index, named '"_s, fieldName, "'"_s);
         switch (kind) {
         case ExternalKind::Function: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->functionIndexSpaceSize(), exportNumber, "th Export has invalid function number "_s, kindIndex, " it exceeds the function index space "_s, m_info->functionIndexSpaceSize(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->functionIndexSpaceSize(), exportNumber, "th Export has invalid function number "_s, kindIndex, " it exceeds the function index space "_s, m_info->functionIndexSpaceSize(), ", named '"_s, fieldName, "'"_s);
             m_info->addDeclaredFunction(FunctionSpaceIndex(kindIndex));
             break;
         }
@@ -532,7 +533,7 @@ auto SectionParser::parseExport() -> PartialResult
             break;
         }
         case ExternalKind::Global: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->globals.size(), exportNumber, "th Export has invalid global number "_s, kindIndex, " it exceeds the globals count "_s, m_info->globals.size(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->globals.size(), exportNumber, "th Export has invalid global number "_s, kindIndex, " it exceeds the globals count "_s, m_info->globals.size(), ", named '"_s, fieldName, "'"_s);
             // Only mutable globals need floating bindings.
             GlobalInformation& global = m_info->globals[kindIndex];
             if (global.mutability == Mutability::Mutable)
@@ -540,13 +541,13 @@ auto SectionParser::parseExport() -> PartialResult
             break;
         }
         case ExternalKind::Exception: {
-            WASM_PARSER_FAIL_IF(kindIndex >= m_info->exceptionIndexSpaceSize(), exportNumber, "th Export has invalid exception number "_s, kindIndex, " it exceeds the exception index space "_s, m_info->exceptionIndexSpaceSize(), ", named '"_s, fieldString, "'"_s);
+            WASM_PARSER_FAIL_IF(kindIndex >= m_info->exceptionIndexSpaceSize(), exportNumber, "th Export has invalid exception number "_s, kindIndex, " it exceeds the exception index space "_s, m_info->exceptionIndexSpaceSize(), ", named '"_s, fieldName, "'"_s);
             m_info->addDeclaredException(kindIndex);
             break;
         }
         }
 
-        m_info->exports.append({ WTF::move(fieldString), kind, kindIndex });
+        m_info->exports.append({ WTF::move(fieldName), kind, kindIndex });
     }
 
     return { };
@@ -868,7 +869,9 @@ auto SectionParser::parseInitExpr(uint8_t& opcode, bool& isExtendedConstantExpre
     const size_t offsetOfExprInSource = initialOffset + m_offsetInSource;
     WASM_FAIL_IF_HELPER_FAILS(parseExtendedConstExpr(source().subspan(initialOffset), offsetOfExprInSource, initExprOffset, maxStackHeight, m_info, expectedType));
     m_offset += (initExprOffset - (m_offset - initialOffset));
-    WASM_PARSER_FAIL_IF(!m_info->constantExpressions.tryConstructAndAppend(ModuleInformation::ConstantExpression { source().subspan(initialOffset, initExprOffset), offsetOfExprInSource, maxStackHeight }), "could not allocate memory for init expr"_s);
+    auto exprBytes = BorrowedOrOwnedBytes::tryCreate(source().subspan(initialOffset, initExprOffset), m_payloadLifetime);
+    WASM_ALLOCATOR_FAIL_IF(!exprBytes, "could not allocate memory for init expr"_s);
+    WASM_PARSER_FAIL_IF(!m_info->constantExpressions.tryConstructAndAppend(ModuleInformation::ConstantExpression { WTF::move(*exprBytes), offsetOfExprInSource, maxStackHeight }), "could not allocate memory for init expr"_s);
     bitsOrImportNumber = m_info->constantExpressions.size() - 1;
     isExtendedConstantExpression = true;
     resultType = expectedType;
@@ -1351,7 +1354,7 @@ auto SectionParser::parseData() -> PartialResult
     if (m_info->numberOfDataSegments)
         WASM_PARSER_FAIL_IF(segmentCount != m_info->numberOfDataSegments.value(), "Data section's count "_s, segmentCount, " is different from Data Count section's count "_s, m_info->numberOfDataSegments.value());
     RELEASE_ASSERT(!m_info->data.sizeInBytes());
-    WASM_ALLOCATOR_FAIL_IF(!m_info->data.tryReserve(segmentCount, source().size() - m_offset, m_info->dataSegmentsCount()), "can't allocate enough memory for Data section's "_s, segmentCount, " segments"_s);
+    WASM_ALLOCATOR_FAIL_IF(!m_info->data.tryReserve(segmentCount, source().size() - m_offset, m_info->dataSegmentsCount(), m_payloadLifetime), "can't allocate enough memory for Data section's "_s, segmentCount, " segments"_s);
 
     for (uint32_t segmentNumber = 0; segmentNumber < segmentCount; ++segmentNumber) {
         enum DataFlag : uint32_t { Active, Passive, ActiveWithMemoryIndex };
@@ -1427,23 +1430,22 @@ auto SectionParser::parseCustom() -> PartialResult
     WASM_ALLOCATOR_FAIL_IF(!consumeUTF8String(section.name, nameLen), "nameLen get "_s, customSectionNumber, "th custom section's name of length "_s, nameLen);
 
     uint32_t payloadBytes = source().size() - m_offset;
-    WASM_ALLOCATOR_FAIL_IF(!section.payload.tryReserveInitialCapacity(payloadBytes), "can't allocate enough memory for "_s, customSectionNumber, "th custom section's "_s, payloadBytes, " bytes"_s);
-
-    section.payload.grow(payloadBytes);
-    memcpySpan(section.payload.mutableSpan(), source().subspan(m_offset, payloadBytes));
+    auto payload = BorrowedOrOwnedBytes::tryCreate(source().subspan(m_offset, payloadBytes), m_payloadLifetime);
+    WASM_ALLOCATOR_FAIL_IF(!payload, "can't allocate enough memory for "_s, customSectionNumber, "th custom section's "_s, payloadBytes, " bytes"_s);
+    section.payload = WTF::move(*payload);
     m_offset += payloadBytes;
 
-    if (WTF::Unicode::equal("name"_span8, section.name.span())) {
+    if (section.name == "name"_s) {
         NameSectionParser nameSectionParser(section.payload, m_info);
         auto nameSection = nameSectionParser.parse();
         if (nameSection)
             m_info->setNameSection(WTF::move(*nameSection));
         else
             dataLogLnIf(Options::dumpWasmWarnings(), "Could not parse name section: ", nameSection.error());
-    } else if (WTF::Unicode::equal("metadata.code.branch_hint"_span8, section.name.span())) {
+    } else if (section.name == "metadata.code.branch_hint"_s) {
         BranchHintsSectionParser branchHintsSectionParser(section.payload, m_info);
         std::ignore = branchHintsSectionParser.parse();
-    } else if (WTF::Unicode::equal("sourceMappingURL"_span8, section.name.span())) {
+    } else if (section.name == "sourceMappingURL"_s) {
         SourceMappingURLSectionParser sourceMappingURLSectionParser(section.payload, m_info);
         std::ignore = sourceMappingURLSectionParser.parse();
     }

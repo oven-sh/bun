@@ -112,7 +112,7 @@ void FunctionRareData::initializeObjectAllocationProfile(VM& vm, JSGlobalObject*
             if (!executable || !executable->isClassConstructorFunction())
                 break;
 
-            JSValue initializerValue = currentFunction->getDirect(vm, vm.propertyNames->builtinNames().instanceFieldInitializerPrivateName());
+            JSValue initializerValue = currentFunction->getDirect(vm, Identifiers::instanceFieldInitializerPrivateName());
             if (initializerValue) {
                 if (JSFunction* initializerFunction = dynamicDowncast<JSFunction>(initializerValue)) {
                     if (FunctionExecutable* initializerExec = initializerFunction->jsExecutable()) {

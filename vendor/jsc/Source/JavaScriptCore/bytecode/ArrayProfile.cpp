@@ -131,6 +131,10 @@ void ArrayProfile::computeUpdatedPrediction(CodeBlock* codeBlock)
         Structure* structure = structureID.decode();
         if (hasArrayStorage(structure->indexingType()))
             m_arrayProfileFlags.add(ArrayProfileFlag::SpeculationFailedOnArrayStorage);
+        // Only a frozen array counts. A literal that failed is one of the arrays that the next code is compiled for (ArrayMode::fromObserved());
+        // a frozen array is not, and would fail that code again.
+        if (isCopyOnWrite(structure->indexingMode()) && !structure->isStructureExtensible())
+            m_arrayProfileFlags.add(ArrayProfileFlag::SpeculationFailedOnFrozenCopyOnWrite);
         computeUpdatedPrediction(codeBlock, structure);
     }
 }
@@ -142,10 +146,33 @@ void ArrayProfile::computeUpdatedPrediction(CodeBlock* codeBlock, Structure* las
     if (!m_arrayProfileFlags.contains(ArrayProfileFlag::DidPerformFirstRunPruning) && hasTwoOrMoreBitsSet(m_observedArrayModes)) {
         m_observedArrayModes = arrayModesFromStructure(lastSeenStructure);
         m_arrayProfileFlags.add(ArrayProfileFlag::DidPerformFirstRunPruning);
+        // The flags that say which copy-on-write modes came from arrays that can be made writable are dropped with the modes.
+        // The flag of this structure is set again below.
+        m_arrayProfileFlags.remove({ ArrayProfileFlag::MayBeExtensibleCopyOnWriteInt32, ArrayProfileFlag::MayBeExtensibleCopyOnWriteDouble, ArrayProfileFlag::MayBeExtensibleCopyOnWriteContiguous });
     }
 
     if (lastSeenStructure->typeInfo().interceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero())
         m_arrayProfileFlags.add(ArrayProfileFlag::MayInterceptIndexedAccesses);
+
+    // An array with immutable properties counts too (JSObject::makePropertiesImmutable(), tryFreezeArrayInPlace()): it refuses every conversion as well.
+    if (isCopyOnWrite(lastSeenStructure->indexingMode()) && !lastSeenStructure->isStructureExtensible())
+        m_arrayProfileFlags.add(ArrayProfileFlag::MayBeFrozenCopyOnWrite);
+    else if (isCopyOnWrite(lastSeenStructure->indexingMode())) {
+        // Every other copy-on-write array can be made writable. ArrayMode::fromObserved() asks which shapes such arrays had.
+        switch (lastSeenStructure->indexingMode()) {
+        case CopyOnWriteArrayWithInt32:
+            m_arrayProfileFlags.add(ArrayProfileFlag::MayBeExtensibleCopyOnWriteInt32);
+            break;
+        case CopyOnWriteArrayWithDouble:
+            m_arrayProfileFlags.add(ArrayProfileFlag::MayBeExtensibleCopyOnWriteDouble);
+            break;
+        case CopyOnWriteArrayWithContiguous:
+            m_arrayProfileFlags.add(ArrayProfileFlag::MayBeExtensibleCopyOnWriteContiguous);
+            break;
+        default:
+            break;
+        }
+    }
 
     JSGlobalObject* globalObject = codeBlock->globalObject();
     bool isResizableOrGrowableShared = false;

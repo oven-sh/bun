@@ -173,15 +173,15 @@ JSObject* JSWebAssemblyTable::type(JSGlobalObject* globalObject)
         result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
         auto maxValue = addressValueFromUint64(globalObject, *maximum, addressType);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        result->putDirect(vm, Identifier::fromString(vm, "maximum"_s), maxValue);
+        result->putDirect(vm, Identifiers::maximumAtom(), maxValue);
     } else
         result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
 
     auto minValue = addressValueFromUint64(globalObject, m_table->length(), addressType);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    result->putDirect(vm, Identifier::fromString(vm, "minimum"_s), minValue);
-    result->putDirect(vm, Identifier::fromString(vm, "element"_s), elementString);
-    result->putDirect(vm, Identifier::fromString(vm, "address"_s), addressTypeString(vm, addressType));
+    result->putDirect(vm, Identifiers::minimumAtom(), minValue);
+    result->putDirect(vm, Identifiers::elementAtom(), elementString);
+    result->putDirect(vm, Identifiers::addressAtom(), addressTypeString(vm, addressType));
 
     return result;
 }

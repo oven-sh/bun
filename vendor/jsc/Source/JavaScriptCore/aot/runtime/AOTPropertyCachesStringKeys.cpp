@@ -50,7 +50,7 @@ JSString* StringKeyCache::findOrAdd(VM& vm, std::span<const Latin1Character> cha
     unsigned hash = RapidHash::computeHashAndMaskTop8Bits<Latin1Character>(characters);
     if (characters.size() > maxCachedKeyLength) {
         RefPtr text = StringImpl::tryCreate(characters, hash);
-        return text ? jsNontrivialString(vm, String(WTF::move(text))) : nullptr;
+        return text ? jsNontrivialString(vm, WTF::move(text)) : nullptr;
     }
     if (JSString* key = tryFindCachedKey(characters, hash))
         return key;
@@ -147,7 +147,7 @@ NEVER_INLINE JSString* StringKeyCache::makeTextOfInt32(VM& vm, int32_t integer)
     std::array<Latin1Character, maxJSONIntegerLength> buffer;
     const Latin1Character* end = appendJSONInteger(buffer.data(), integer);
     std::span<const Latin1Character> digits { buffer.data(), static_cast<size_t>(end - buffer.data()) };
-    JSString* text = jsNontrivialString(vm, String(StringImpl::create(digits)));
+    JSString* text = jsNontrivialString(vm, StringImpl::create(digits));
     if (!cacheIntegerKey(static_cast<uint32_t>(integer), text)) [[unlikely]]
         vm.numericStrings.setJSString(integer, text->tryGetValue(), text);
     return text;

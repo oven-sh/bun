@@ -119,6 +119,7 @@ bool hasCapacityToUseLargeGigacage();
     v(Bool, useRegExpJIT, jitEnabledByDefault(), Normal, "allows the RegExp JIT to be used if true"_s) \
     v(Bool, validateRegExpFlatProgram, false, Normal, "runs both the flat program and the bytecode interpreter and crashes if they differ"_s) \
     v(Bool, useDOMJIT, jitEnabledByDefault(), Normal, "allows the DOMJIT to be used if true"_s) \
+    v(Bool, useCSSJIT, jitEnabledByDefault(), Normal, "allows the CSS selector JIT to be used if true"_s) \
     v(Bool, useRegExpLookbehindJIT, true, Normal, "allows patterns containing lookbehind assertions to use the RegExp JIT"_s) \
     v(Bool, useRegExpAlternationFactoring, true, Normal, "factors shared prefixes out of wide alternations and folds wide top-level alternations into a group"_s) \
     v(Bool, useRegExpAlternationDispatch, true, Normal, "lets the RegExp JIT dispatch a group's alternatives on their first character and compare short literal alternatives inline"_s) \
@@ -322,6 +323,7 @@ bool hasCapacityToUseLargeGigacage();
     v(Bool, dumpSizeClasses, false, Normal, nullptr) \
     v(Bool, stealEmptyBlocksFromOtherAllocators, true, Normal, nullptr) \
     v(Unsigned, weakBlockPoolDivisor, 16, Normal, "MarkedBlocks per empty WeakBlock the Heap keeps pooled for reuse. 0 pools nothing.") \
+    v(Unsigned, parallelArrayBufferSweepThreshold, 8192, Normal, "how many ArrayBuffers a collection must sweep before the marking helpers share the sweep"_s) \
     v(Bool, eagerlyUpdateTopCallFrame, false, Normal, nullptr) \
     v(Bool, dumpZappedCellCrashData, false, Normal, nullptr) \
     \
@@ -627,6 +629,7 @@ bool hasCapacityToUseLargeGigacage();
     v(Unsigned, maxB3WasmGCEpochSnapshotEntries, 1024 * 1024, Normal, "blocks times version counters above which B3 reduceStrength gives all wasm-GC struct fields one shared counter rather than one each"_s) \
     v(Bool, useB3SpecializeSelect, true, Normal, "turn Selects consumed by a nearby Check into control flow in B3"_s) \
     v(Bool, useAirOptimizePairedLoadStore, true, Normal, nullptr) \
+    v(Bool, useAirTailCallCodeGenerator, true, Normal, nullptr) \
     \
     v(Bool, useDollarVM, false, Restricted, "installs the $vm debugging tool in global objects"_s) \
     v(OptionString, functionOverrides, nullptr, Restricted, "file with debugging overrides for function bodies"_s) \
@@ -668,14 +671,23 @@ bool hasCapacityToUseLargeGigacage();
     \
     v(Bool, useBBQTierUpChecks, true, Normal, "Enables tier up checks for our BBQ code."_s) \
     v(Bool, useWasmOSR, true, Normal, nullptr) \
-    v(Int32, thresholdForBBQOptimizeAfterWarmUp, 150, Normal, "The count before we tier up a function to BBQ."_s) \
+    v(Int32, thresholdForBBQOptimizeAfterWarmUp, 100, Normal, "The count before we tier up a function to BBQ."_s) \
     v(Int32, thresholdForBBQOptimizeSoon, 50, Normal, nullptr) \
-    v(Int32, thresholdForOMGOptimizeAfterWarmUp, 50000, Normal, "The count before we tier up a function to OMG."_s) \
-    v(Int32, thresholdForOMGOptimizeSoon, 500, Normal, nullptr) \
+    v(Int32, thresholdForOMGOptimizeAfterWarmUp, 25000, Normal, "The count before we tier up a function to OMG."_s) \
+    v(Int32, thresholdForOMGOptimizeSoon, 250, Normal, nullptr) \
     v(Unsigned, maximumOMGCandidateCost, 100000, Normal, nullptr) \
-    v(Int32, omgTierUpCounterIncrementForLoop, 1, Normal, "The amount the tier up counter is incremented on each loop backedge."_s) \
-    v(Int32, omgTierUpCounterIncrementForEntry, 15, Normal, "The amount the tier up counter is incremented on each function entry."_s) \
-    v(Int32, wasmOMGEntryIncrementSizeReference, 128, Normal, "If non-zero, the BBQ->OMG function-entry tier-up increment is scaled down for functions whose bytecode size is below this reference (work-proportional tier-up): increment = clamp(entryIncrement * size / reference, 1, entryIncrement). 0 disables (flat increment)."_s) \
+    v(Int32, wasmTierUpCountPerCall, 5, Normal, "The fixed amount a Wasm tier-up counter is charged for each call."_s) \
+    v(Double, wasmTierUpCountPerCallOpcode, 0.75, Normal, "The amount a Wasm tier-up counter is charged per opcode a call is expected to execute outside of loops."_s) \
+    v(Int32, wasmIPIntMaximumCallTierUpCount, 42, Normal, "The most an IPInt function's tier-up counter is charged for one call."_s) \
+    v(Int32, wasmBBQMaximumCallTierUpCount, 240, Normal, "The most a BBQ function's tier-up counter is charged for one call."_s) \
+    v(Double, wasmIPIntLoopTierUpCostReference, 8, Normal, "An IPInt loop iteration is charged (expected opcodes per iteration / reference) ^ exponent."_s) \
+    v(Double, wasmIPIntLoopTierUpCostExponent, 1, Normal, nullptr) \
+    v(Double, wasmBBQLoopTierUpCostReference, 32, Normal, "A BBQ loop iteration is charged (expected opcodes per iteration / reference) ^ exponent."_s) \
+    v(Double, wasmBBQLoopTierUpCostExponent, 0.5, Normal, nullptr) \
+    v(Int32, wasmMaximumLoopTierUpCount, 16, Normal, "The most a Wasm tier-up counter is charged for one loop iteration."_s) \
+    v(Double, wasmOMGThresholdFunctionSizeExponent, 0.375, Normal, "BBQ->OMG thresholds are multiplied by (function size / wasmOMGThresholdFunctionSizeReference) ^ exponent, clamped to [1, wasmOMGThresholdMaximumFunctionSizeFactor]."_s) \
+    v(Double, wasmOMGThresholdFunctionSizeReference, 128, Normal, nullptr) \
+    v(Double, wasmOMGThresholdMaximumFunctionSizeFactor, 16, Normal, nullptr) \
     v(Bool, useWasmFastMemory, true, Normal, "If true, we will try to use a 32-bit address space with a signal handler to bounds check wasm memory."_s) \
     v(Bool, logWasmMemory, false, Normal, nullptr) \
     v(Unsigned, wasmFastMemoryRedzonePages, 128, Normal, "Wasm fast memories use 4GiB virtual allocations, plus a redzone (counted as multiple of 64KiB Wasm pages) at the end to catch reg+imm accesses which exceed 32-bit, anything beyond the redzone is explicitly bounds-checked"_s) \
@@ -752,11 +764,15 @@ bool hasCapacityToUseLargeGigacage();
     v(Bool, useWasmFaultSignalHandler, true, Normal, nullptr) \
     v(Bool, dumpUnlinkedDFGValidation, false, Normal, nullptr) \
     v(Bool, dumpWasmOpcodeStatistics, false, Normal, nullptr) \
+    v(Bool, useWasmParserReleaseDispatch, false, Normal, "In assertion-enabled builds, parse wasm functions with the release opcode dispatch, skipping the per-opcode hooks that exist only to run assertions."_s) \
     v(Bool, dumpWasmWarnings, false, Normal, nullptr) \
     v(Bool, useRecursiveJSONParse, true, Normal, nullptr) \
     v(Bool, useBackgroundPrefaultForLargeBuffers, true, Normal, "have a helper thread fault in large buffers that are written from start to end, such as JSON.stringify results, while they are written; off in mini mode"_s) \
     v(Unsigned, thresholdForStringReplaceCache, 0x1000, Normal, nullptr) \
     v(Bool, useWasmIPInt, ipintEnabledByDefault(), Normal, "Use the in-place interpereter for WASM instead of LLInt."_s) \
+    /* Bun: upstream has this on. Off, WebAssembly.Module(), compile() and instantiate() throw the CompileError of an invalid function body, as in V8. On, the first call of the function throws it. */ \
+    v(Bool, useWasmIPIntLazyParsing, false, Normal, "IPInt should lazily generate metadata on first call to a function. This defers function-body validation until first call for Module/compile/instantiate while WebAssembly.validate() stays eager."_s) \
+    v(Bool, acceptEagerWasmValidationOption, false, Normal, "Enable the non-standard `eagerValidate: true` field in WebAssembly compile/instantiate/Module options bags, which forces eager validation."_s) \
     v(Bool, useWasmIPIntPrologueOSR, true, Normal, "Allow IPInt to tier up during function prologues"_s) \
     v(Bool, useWasmIPIntLoopOSR, true, Normal, "Allow IPInt to tier up during loop iterations"_s) \
     v(Bool, useWasmIPIntEpilogueOSR, true, Normal, "Allow IPInt to tier up during function epilogues"_s) \

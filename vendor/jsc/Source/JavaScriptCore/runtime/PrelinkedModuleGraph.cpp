@@ -143,9 +143,9 @@ const Identifier& PrelinkedModuleGraph::identifier(uint32_t sid) const
 {
     ASSERT(!isCompilationThread());
     if (sid == starDefaultSid)
-        return m_vm.propertyNames->starDefaultPrivateName;
+        return Identifiers::starDefaultPrivateName();
     if (sid == starNamespaceSid)
-        return m_vm.propertyNames->starNamespacePrivateName;
+        return Identifiers::starNamespacePrivateName();
     RELEASE_ASSERT(sid < m_stringSlots.size(), sid, m_stringSlots.size());
     // Each sid is resolved through the string table once (its slot cache, or the atom table for a 1-3 character name)
     // and then served from here: request specifiers and resolved names repeat across the graph's modules and edges.

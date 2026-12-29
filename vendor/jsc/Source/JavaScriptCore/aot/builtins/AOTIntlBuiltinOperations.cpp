@@ -293,7 +293,7 @@ static std::pair<JSValue, JSValue> formatterArgumentsOf(JSGlobalObject* globalOb
 {
     VM& vm = globalObject->vm();
     FormatterArgumentsReader reader(header);
-    JSValue locale = jsString(vm, reader.readText());
+    JSValue locale = jsString(vm, reader.readText().releaseImpl());
     if (!reader.readByte())
         return { locale, jsUndefined() };
     JSObject* options = constructEmptyObject(globalObject);
@@ -303,7 +303,7 @@ static std::pair<JSValue, JSValue> formatterArgumentsOf(JSGlobalObject* globalOb
         JSValue value;
         switch (kind) {
         case FormatterOptionKind::String:
-            value = jsString(vm, reader.readText());
+            value = jsString(vm, reader.readText().releaseImpl());
             break;
         case FormatterOptionKind::Boolean:
             value = jsBoolean(reader.readByte());
@@ -429,7 +429,7 @@ JSC_DEFINE_HOST_FUNCTION(formatDateTimeBoundToPattern, (JSGlobalObject* globalOb
     auto record = IntlDateTimeFormat::handleDateTimeValue(globalObject, formatter, value);
     RETURN_IF_EXCEPTION(scope, { });
     if (String text = tryFormatWithPatternOf(globalObject, *formatter, record.value); !text.isNull())
-        return JSValue::encode(jsString(vm, WTF::move(text)));
+        return JSValue::encode(jsString(vm, text.releaseImpl()));
     RELEASE_AND_RETURN(scope, JSValue::encode(formatter->format(globalObject, record.value)));
 }
 
@@ -444,7 +444,7 @@ JSC_DEFINE_HOST_FUNCTION(formatNumberBoundToPattern, (JSGlobalObject* globalObje
     RETURN_IF_EXCEPTION(scope, { });
     if (auto number = value.tryGetDouble()) {
         if (String text = tryFormatWithPatternOf(globalObject, *formatter, number.value()); !text.isNull())
-            return JSValue::encode(jsString(vm, WTF::move(text)));
+            return JSValue::encode(jsString(vm, text.releaseImpl()));
         RELEASE_AND_RETURN(scope, JSValue::encode(formatter->format(globalObject, number.value())));
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(formatter->format(globalObject, WTF::move(value))));
@@ -462,9 +462,9 @@ static void bindFormatToPattern(JSGlobalObject* globalObject, Formatter& formatt
     JSFunction* target = JSFunction::create(vm, globalObject, 1, "format"_s, function, ImplementationVisibility::Public);
     JSBoundFunction* format = JSBoundFunction::create(vm, globalObject, target, &formatter, ArgList(bound), 1, jsEmptyString(vm), SourceTaintedOrigin::Untainted);
     RETURN_IF_EXCEPTION(scope, void());
-    format->template reifyLazyPropertyIfNeeded<>(vm, globalObject, vm.propertyNames->name);
+    format->template reifyLazyPropertyIfNeeded<>(vm, globalObject, Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, void());
-    format->putDirect(vm, vm.propertyNames->name, jsEmptyString(vm), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    format->putDirect(vm, Identifiers::nameAtom(), jsEmptyString(vm), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     formatter.setBoundFormat(vm, format);
 }
 
@@ -497,7 +497,7 @@ static void setUpWithOptions(JSGlobalObject* globalObject, JSCell* cell, Encoded
 {
     auto& formatter = *uncheckedDowncast<Formatter>(cell);
     const FormatPatternHeader& header = *patternOf(formatter).header;
-    setUpFormatter(globalObject, formatter, header, jsString(globalObject->vm(), FormatterArgumentsReader(header).readText()), JSValue::decode(options));
+    setUpFormatter(globalObject, formatter, header, jsString(globalObject->vm(), FormatterArgumentsReader(header).readText().releaseImpl()), JSValue::decode(options));
 }
 
 static ALWAYS_INLINE bool hasStructure(EncodedJSValue encodedValue, Structure* structure)
@@ -514,7 +514,7 @@ static ALWAYS_INLINE JSCell* tryFormat(JSGlobalObject* globalObject, EncodedJSVa
     VM& vm = globalObject->vm();
     auto* formatter = uncheckedDowncast<Formatter>(JSValue::decode(encodedFormatter).asCell());
     if (String text = tryFormatWithPatternOf(globalObject, *formatter, value); !text.isNull())
-        return jsString(vm, WTF::move(text));
+        return jsString(vm, text.releaseImpl());
     auto topScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSValue text = formatter->format(globalObject, value);
     if (topScope.exception()) [[unlikely]] {
@@ -544,7 +544,7 @@ static JSCell* tryFormatDateWithPattern(JSGlobalObject* globalObject, const Form
     if (!date || !isMadeByThisICU(*header) || !readsOptionsAsBuildDid(globalObject, *header)) [[unlikely]]
         return nullptr;
     String text = formatTimeValueWithPattern(vm, *header, date->internalNumber());
-    return text.isNull() ? nullptr : jsString(vm, WTF::move(text));
+    return text.isNull() ? nullptr : jsString(vm, text.releaseImpl());
 }
 
 static JSCell* tryFormatNumberWithPattern(JSGlobalObject* globalObject, const FormatPatternHeader* header, EncodedJSValue value)
@@ -553,7 +553,7 @@ static JSCell* tryFormatNumberWithPattern(JSGlobalObject* globalObject, const Fo
     if (!number.isNumber() || !isMadeByThisICU(*header) || !readsOptionsAsBuildDid(globalObject, *header)) [[unlikely]]
         return nullptr;
     String text = formatNumberWithPattern(header, number.asNumber());
-    return text.isNull() ? nullptr : jsString(globalObject->vm(), WTF::move(text));
+    return text.isNull() ? nullptr : jsString(globalObject->vm(), text.releaseImpl());
 }
 
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTFormatDateTime, JSCell*, (Instance* instance, EncodedJSValue formatter, double timeValue))

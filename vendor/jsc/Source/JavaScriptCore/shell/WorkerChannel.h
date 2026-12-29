@@ -72,7 +72,7 @@ private:
         Deque<Ref<Message>> messages;
     };
 
-    Port& port(Side side) WTF_REQUIRES_LOCK(m_lock) { return side == Side::Parent ? m_parent : m_worker; }
+    Port& port(Side side) LIFETIME_BOUND WTF_REQUIRES_LOCK(m_lock) { return side == Side::Parent ? m_parent : m_worker; }
     void scheduleDelivery(Side to) WTF_REQUIRES_LOCK(m_lock);
     void terminateWorkerIfStarted() WTF_REQUIRES_LOCK(m_lock);
     void deliverNext(Side to);

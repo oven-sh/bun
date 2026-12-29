@@ -190,7 +190,7 @@ static bool saysWhatTestsOfFrontEndWaitFor(const CompileOutput& output)
 
 static bool takeDirectivesOfProgramText(const TestCommand& command, const ProgramFile& file, const String& path, InputsOfCommand& inputs, PrintStream& errors)
 {
-    TestFile test = parseTestFile(makeString(String::fromUTF8(file.bytes.span()), "\n# RUN: "_s, command.name, '\n'), hostArchitecture(), FileSystem::parentPath(path));
+    TestFile test = parseTestFile(makeString(String::fromUTF8(file.bytes.span()), "\n# RUN: "_s, command.name, '\n'), hostArchitecture(), FileSystem::parentPath(path.impl()));
     for (const TestFileError& error : test.errors)
         errors.println(path, ":", error.line, ": ", error.message);
     if (!test.errors.isEmpty())
@@ -416,7 +416,7 @@ int runCompileSubcommand(std::span<const String> arguments)
     std::span<const uint8_t> image = output->section(Wire::ResultSection::Image);
     if (image.empty())
         return exitCodeForFailure;
-    if (FileSystem::overwriteEntireFile(flags->outputPath, image) != image.size()) {
+    if (FileSystem::overwriteEntireFile(flags->outputPath.impl(), image) != image.size()) {
         errors.println("cannot write ", flags->outputPath);
         return exitCodeForFailure;
     }

@@ -123,7 +123,12 @@ void SyntheticModuleRecord::runDeferredGenerator(JSGlobalObject* globalObject)
     Vector<Identifier, 4> exportNames;
     JSObject* lazyExportsSource = generator->generate(globalObject, moduleKey(), exportNames, exportValues);
     if (Exception* exception = scope.exception()) [[unlikely]] {
+        exportValues.overflowCheckNotNeeded();
         failed(exception);
+        return;
+    }
+    if (exportValues.hasOverflowed()) [[unlikely]] {
+        failed(throwOutOfMemoryError(globalObject, scope));
         return;
     }
 
@@ -195,9 +200,9 @@ void SyntheticModuleRecord::initializeExports(JSGlobalObject* globalObject, cons
     SymbolTable* exportSymbolTable = SymbolTable::create(vm);
     {
         auto offset = exportSymbolTable->takeNextScopeOffset(NoLockingNecessary);
-        exportSymbolTable->add(NoLockingNecessary, vm.propertyNames->starNamespacePrivateName.impl(), SymbolTableEntry(VarOffset(offset)));
+        exportSymbolTable->add(NoLockingNecessary, Identifiers::starNamespacePrivateName().impl(), SymbolTableEntry(VarOffset(offset)));
         offset = exportSymbolTable->takeNextScopeOffset(NoLockingNecessary);
-        exportSymbolTable->add(NoLockingNecessary, vm.propertyNames->builtinNames().moduleLoaderPrivateName().impl(), SymbolTableEntry(VarOffset(offset)));
+        exportSymbolTable->add(NoLockingNecessary, Identifiers::moduleLoaderPrivateName().impl(), SymbolTableEntry(VarOffset(offset)));
     }
     for (auto& exportName : exportNames) {
         auto offset = exportSymbolTable->takeNextScopeOffset(NoLockingNecessary);
@@ -267,7 +272,7 @@ void SyntheticModuleRecord::materializeLazyExport(JSGlobalObject* globalObject, 
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // *namespace* lives in the same symbol table but is not an export; getModuleNamespace() owns that binding.
-    if (localName == vm.propertyNames->starNamespacePrivateName)
+    if (localName == Identifiers::starNamespacePrivateName())
         return;
 
     JSModuleEnvironment* environment = moduleEnvironment();
@@ -319,13 +324,12 @@ void SyntheticModuleRecord::materializeLazyExport(JSGlobalObject* globalObject, 
 
 SyntheticModuleRecord* SyntheticModuleRecord::tryCreateDefaultExportSyntheticModule(JSGlobalObject* globalObject, JSModuleLoader* moduleLoader, const Identifier& moduleKey, JSValue defaultExport, SourceProviderSourceType sourceType)
 {
-    VM& vm = globalObject->vm();
 
     Vector<Identifier, 4> exportNames;
     auto exportValues = WTF::toArray<EncodedJSValue>({
         JSValue::encode(defaultExport),
     });
-    exportNames.append(vm.propertyNames->defaultKeyword);
+    exportNames.append(Identifiers::defaultAtom());
     return tryCreateWithExportNamesAndValues(globalObject, moduleLoader, moduleKey, exportNames, ArgList { exportValues.data(), exportValues.size() }, sourceType);
 }
 

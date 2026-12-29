@@ -39,12 +39,13 @@ void CompressedLazyValueProfileHolder::computeUpdatedPredictions(CodeBlock* code
     if (!m_data)
         return;
 
-    for (auto& profile : m_data->operandValueProfiles)
+    m_data->operandValueProfiles.forEachConcurrently([](auto& profile) {
         profile.computeUpdatedPrediction();
+    });
 
-    for (auto& pair : m_data->speculationFailureValueProfileBuckets) {
+    m_data->speculationFailureValueProfileBuckets.forEachConcurrently([&](auto& pair) {
         codeBlock->valueProfileForBytecodeIndex(pair.first).computeUpdatedPredictionForExtraValue(pair.second);
-    }
+    });
 }
 
 void CompressedLazyValueProfileHolder::initializeData()
@@ -95,9 +96,9 @@ HashMap<BytecodeIndex, JSValue*> CompressedLazyValueProfileHolder::speculationFa
 {
     HashMap<BytecodeIndex, JSValue*> result;
     if (m_data) {
-        result.reserveInitialCapacity(m_data->speculationFailureValueProfileBuckets.size());
-        for (auto& pair : m_data->speculationFailureValueProfileBuckets)
+        m_data->speculationFailureValueProfileBuckets.forEachConcurrently([&](auto& pair) {
             result.add(pair.first, &pair.second);
+        });
     }
 
     return result;
@@ -110,8 +111,9 @@ void LazyOperandValueProfileParser::initialize(CompressedLazyValueProfileHolder&
     if (!holder.m_data)
         return;
 
-    for (auto& profile : holder.m_data->operandValueProfiles)
+    holder.m_data->operandValueProfiles.forEachConcurrently([&](auto& profile) {
         m_map.add(profile.key(), &profile);
+    });
 }
 
 LazyOperandValueProfile* LazyOperandValueProfileParser::getIfPresent(const LazyOperandValueProfileKey& key) const

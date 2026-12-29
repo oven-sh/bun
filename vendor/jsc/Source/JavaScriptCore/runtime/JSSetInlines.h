@@ -49,7 +49,7 @@ ALWAYS_INLINE bool JSSet::isIteratorProtocolFastAndNonObservable()
     if (getPrototypeDirect() != globalObject->jsSetPrototype())
         return false;
 
-    if (getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    if (getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
         return false;
 
     return true;

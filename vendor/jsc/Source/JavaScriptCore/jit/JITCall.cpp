@@ -103,8 +103,7 @@ void JIT::compileSetupFrame(const Op& bytecode)
         {
             emitGetVirtualRegister(arguments, regT2);
             F_JITOperation_GFJZZ setupOperation = operationSetupVarargsFrame;
-            loadGlobalObject(regT4);
-            callOperation(setupOperation, regT4, regT1, regT2, firstVarArgOffset, regT0);
+            callOperation(setupOperation, GlobalObjectArgument { }, regT1, regT2, firstVarArgOffset, regT0);
             move(returnValueGPR, regT5);
         }
 
@@ -135,8 +134,7 @@ void JIT::compileSetupFrame(const Op& bytecode)
         const BitVector* bitVector = &m_unlinkedCodeBlock->bitVector(bytecode.m_bitVector);
 
         {
-            loadGlobalObject(regT3);
-            callOperation(operationSizeFrameForVarargsWithSpread, regT3, argvOffset, argc, TrustedImmPtr(bitVector), -firstFreeRegister);
+            callOperation(operationSizeFrameForVarargsWithSpread, GlobalObjectArgument { }, argvOffset, argc, TrustedImmPtr(bitVector), -firstFreeRegister);
             move(TrustedImm32(-firstFreeRegister), regT1);
             emitSetVarargsFrame(*this, returnValueGPR, false, regT1, regT1);
         }
@@ -144,8 +142,7 @@ void JIT::compileSetupFrame(const Op& bytecode)
         addPtr(TrustedImm32(-static_cast<int32_t>(sizeof(CallerFrameAndPC) + WTF::roundUpToMultipleOf<stackAlignmentBytes()>(5 * sizeof(void*)))), regT1, stackPointerRegister);
 
         {
-            loadGlobalObject(regT4);
-            callOperation(operationSetupVarargsFrameWithSpread, regT4, regT1, argvOffset, argc, TrustedImmPtr(bitVector), regT0);
+            callOperation(operationSetupVarargsFrameWithSpread, GlobalObjectArgument { }, regT1, argvOffset, argc, TrustedImmPtr(bitVector), regT0);
             move(returnValueGPR, regT5);
         }
 
@@ -465,7 +462,7 @@ void JIT::emitIteratorOpenGeneric(const JSInstruction* instruction)
 
     static_assert(noOverlap(returnValueGPR, propertyCacheGPR));
 
-    const Identifier* ident = &vm().propertyNames->next;
+    const Identifier* ident = &Identifiers::nextAtom();
 
     JITGetByIdGenerator gen(
         nullptr, propertyCache, JITType::BaselineJIT, CodeOrigin(m_bytecodeIndex), CallSiteIndex(BytecodeIndex(m_bytecodeIndex.offset())), RegisterSet::stubUnavailableRegisters(),
@@ -621,7 +618,7 @@ void JIT::emit_op_iterator_next(const JSInstruction* instruction)
     stringSlowCases.append(branch32(AboveOrEqual, indexGPR, Address(scratch1GPR, StringImpl::lengthMemoryOffset())));
     loadPtr(Address(scratch1GPR, StringImpl::dataOffset()), valueGPR);
     zeroExtend32ToWord(indexGPR, indexGPR);
-    Jump is16Bit = branchTest32(Zero, Address(scratch1GPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = branchTest64(Zero, Address(scratch1GPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     load8(BaseIndex(valueGPR, indexGPR, TimesOne), valueGPR);
     Label haveCharacter = label();
     move(TrustedImmPtr(vm().smallStrings.singleCharacterStrings()), scratch1GPR);
@@ -675,7 +672,7 @@ void JIT::emit_op_iterator_next(const JSInstruction* instruction)
 
         JITGetByIdGenerator gen(
             nullptr, propertyCache, JITType::BaselineJIT, CodeOrigin(m_bytecodeIndex), CallSiteIndex(BytecodeIndex(m_bytecodeIndex.offset())), RegisterSet::stubUnavailableRegisters(),
-            CacheableIdentifier::createFromImmortalIdentifier(vm().propertyNames->done.impl()), baseGPR, resultGPR, propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
+            CacheableIdentifier::createFromImmortalIdentifier(Identifiers::doneAtom().impl()), baseGPR, resultGPR, propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
 
         gen.generateDataICFastPath(*this);
         resetSP(); // We might OSR exit here, so we need to conservatively reset SP
@@ -698,7 +695,7 @@ void JIT::emit_op_iterator_next(const JSInstruction* instruction)
 
         JITGetByIdGenerator gen(
             nullptr, propertyCache, JITType::BaselineJIT, CodeOrigin(m_bytecodeIndex), CallSiteIndex(BytecodeIndex(m_bytecodeIndex.offset())), RegisterSet::stubUnavailableRegisters(),
-            CacheableIdentifier::createFromImmortalIdentifier(vm().propertyNames->value.impl()), baseGPR, resultGPR, propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
+            CacheableIdentifier::createFromImmortalIdentifier(Identifiers::valueAtom().impl()), baseGPR, resultGPR, propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
 
         gen.generateDataICFastPath(*this);
         resetSP(); // We might OSR exit here, so we need to conservatively reset SP
@@ -841,7 +838,7 @@ void JIT::emit_op_instanceof(const JSInstruction* instruction)
         JITGetByIdGenerator gen(
             nullptr, propertyCache, JITType::BaselineJIT, CodeOrigin(m_bytecodeIndex),
             CallSiteIndex(BytecodeIndex(m_bytecodeIndex.offset())), RegisterSet::stubUnavailableRegisters(),
-            CacheableIdentifier::createFromImmortalIdentifier(vm().propertyNames->hasInstanceSymbol.impl()),
+            CacheableIdentifier::createFromImmortalIdentifier(Identifiers::hasInstanceSymbol().impl()),
             GetById::baseGPR, GetById::resultGPR, GetById::propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
 
         gen.generateDataICFastPath(*this);
@@ -886,7 +883,7 @@ void JIT::emit_op_instanceof(const JSInstruction* instruction)
         JITGetByIdGenerator gen(
             nullptr, propertyCache, JITType::BaselineJIT, CodeOrigin(m_bytecodeIndex),
             CallSiteIndex(BytecodeIndex(m_bytecodeIndex.offset())), RegisterSet::stubUnavailableRegisters(),
-            CacheableIdentifier::createFromImmortalIdentifier(vm().propertyNames->prototype.impl()),
+            CacheableIdentifier::createFromImmortalIdentifier(Identifiers::prototypeAtom().impl()),
             GetById::baseGPR, GetById::resultGPR, GetById::propertyCacheGPR, AccessType::GetById, CacheType::GetByIdSelf);
 
         gen.generateDataICFastPath(*this);

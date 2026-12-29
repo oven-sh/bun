@@ -54,7 +54,6 @@
 #include <wtf/ThreadingEnums.h>
 #include <wtf/Vector.h>
 #include <wtf/WordLock.h>
-#include <wtf/text/AtomStringTable.h>
 
 #if USE(PTHREADS) && !OS(DARWIN)
 #include <signal.h>
@@ -265,18 +264,6 @@ public:
         return m_stack;
     }
 
-    AtomStringTable* atomStringTable()
-    {
-        return m_currentAtomStringTable;
-    }
-
-    AtomStringTable* setCurrentAtomStringTable(AtomStringTable* atomStringTable)
-    {
-        AtomStringTable* oldAtomStringTable = m_currentAtomStringTable;
-        m_currentAtomStringTable = atomStringTable;
-        return oldAtomStringTable;
-    }
-
 #if ENABLE(STACK_STATS)
     StackStats::PerThreadStats& stackStats()
     {
@@ -315,6 +302,10 @@ public:
 
     bool isCompilationThread() const { return m_isCompilationThread; }
     bool isJSThread() const { return m_isJSThread; }
+#if ASSERT_ENABLED
+    bool isInJITWriteScope() const { return m_isInJITWriteScope; }
+    void setIsInJITWriteScope(bool value) { m_isInJITWriteScope = value; }
+#endif
     GCThreadType gcThreadType() const { return static_cast<GCThreadType>(m_gcThreadType); }
 
     struct NewThreadContext;
@@ -368,7 +359,7 @@ protected:
     NODELETE static qos_class_t adjustedQOSClass(qos_class_t);
 #endif
 
-    NODELETE static const char* normalizeThreadName(const char* threadName);
+    NODELETE static const char* normalizeThreadName(const char* threadName LIFETIME_BOUND);
 
     enum JoinableState : uint8_t {
         // The default thread state. The thread can be joined on.
@@ -419,6 +410,9 @@ protected:
     bool m_isDestroyedOnce : 1 { false };
     bool m_isCompilationThread: 1 { false };
     bool m_isJSThread : 1 { false };
+#if ASSERT_ENABLED
+    bool m_isInJITWriteScope : 1 { false };
+#endif
     unsigned m_gcThreadType : 2 { static_cast<unsigned>(GCThreadType::None) };
 
     QOS m_qos { defaultQOS };
@@ -450,9 +444,6 @@ protected:
 #if OS(WINDOWS)
     SpecificStorage m_specificStorage;
 #endif
-
-    AtomStringTable* m_currentAtomStringTable { nullptr };
-    AtomStringTable m_defaultAtomStringTable;
 
 #if ENABLE(STACK_STATS)
     StackStats::PerThreadStats m_stackStats;

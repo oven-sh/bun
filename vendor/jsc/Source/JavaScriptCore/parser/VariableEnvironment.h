@@ -187,7 +187,7 @@ public:
     bool hasCapturedVariables() const;
     bool captures(UniquedStringImpl* identifier) const;
     void markVariableAsImported(const UniquedStringImpl* identifier);
-    void markVariableAsExported(const UniquedStringImpl* identifier);
+    NODELETE void markVariableAsExported(const UniquedStringImpl* identifier);
 
     bool isEverythingCaptured() const { return m_isEverythingCaptured; }
     bool hasUsingDeclaration() const

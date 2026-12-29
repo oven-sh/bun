@@ -290,7 +290,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTDefineField, void, (Instance* instance, Enc
 static bool tryDefineNameOfFunction(JSGlobalObject* globalObject, JSObject* function, PropertyName name, JSValue value, PropertyDescriptorBits bits)
 {
     VM& vm = globalObject->vm();
-    if (name != vm.propertyNames->name || !bits.hasValue || !value.isString())
+    if (name != Identifiers::nameAtom() || !bits.hasValue || !value.isString())
         return false;
     if ((bits.hasWritable && bits.isWritable) || (bits.hasEnumerable && bits.isEnumerable) || (bits.hasConfigurable && !bits.isConfigurable))
         return false;
@@ -310,10 +310,10 @@ static bool tryDefineNameOfFunction(JSGlobalObject* globalObject, JSObject* func
             if (closure->kind().hasInitialNamePrefix() || closure->refusesOwnProperty(vm, name))
                 return false;
             auto defined = asString(value)->tryGetValue();
-            if (defined->isNull())
+            if (!defined->get())
                 return false;
             auto initial = initialNamePropertyString(vm, closure->state(), closure->function())->tryGetValue();
-            if (!initial->isNull() && defined.data == initial.data)
+            if (initial->get() && equal(defined.data, initial.data))
                 return true;
             closure->setNameProperty(vm, asString(value), attributesAtBirth);
         }
@@ -479,15 +479,15 @@ static bool descriptorObjectsInheritNoMembers(JSGlobalObject* globalObject)
     return globalObject->propertyDescriptorFastPathWatchpointSet().isStillValid() && globalObject->objectPrototypeChainIsSane();
 }
 
-static bool definesWithoutOtherCode(VM& vm, JSObject* object, PropertyName name, JSValue value, PropertyDescriptorBits bits)
+static bool definesWithoutOtherCode(JSObject* object, PropertyName name, JSValue value, PropertyDescriptorBits bits)
 {
     auto define = object->methodTable()->defineOwnProperty;
     if (define == JSObject::defineOwnProperty || define == Object::info()->methodTable.defineOwnProperty)
         return true;
     if (define == JSArray::info()->methodTable.defineOwnProperty)
-        return name != vm.propertyNames->length || !bits.hasValue || value.isUInt32();
+        return name != Identifiers::lengthAtom() || !bits.hasValue || value.isUInt32();
     if (define == ErrorInstance::info()->methodTable.defineOwnProperty)
-        return name != vm.propertyNames->stack && name != vm.propertyNames->line && name != vm.propertyNames->column && name != vm.propertyNames->sourceURL;
+        return name != Identifiers::stackAtom() && name != Identifiers::lineAtom() && name != Identifiers::columnAtom() && name != Identifiers::sourceURLAtom();
     for (const ClassInfo* info : { Closure::info(), SlimClosure::info(), ReifiedSlimClosure::info(), ClassPrototype::info(), JSFunction::info() }) {
         if (define == info->methodTable.defineOwnProperty)
             return true;
@@ -513,7 +513,7 @@ static bool tryDefineOwnPropertyFromBits(JSGlobalObject* globalObject, JSObject*
         return false;
     if (tryDefineWithoutDescriptor(globalObject, object, name, valueOrGetter, setter, bits))
         return true;
-    if (!definesWithoutOtherCode(vm, object, name, valueOrGetter, bits))
+    if (!definesWithoutOtherCode(object, name, valueOrGetter, bits))
         return false;
     RELEASE_AND_RETURN(scope, object->methodTable()->defineOwnProperty(object, globalObject, name, descriptorFromBits(valueOrGetter, setter, bits), false));
 }
@@ -969,7 +969,7 @@ static std::optional<bool> isMarkedAsESModule(JSGlobalObject* globalObject, JSOb
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    const Identifier& marker = vm.propertyNames->__esModule;
+    const Identifier& marker = Identifiers::__esModuleAtom();
     PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
     bool isFound = object->getPropertySlot(globalObject, marker, slot);
     if (scope.exception()) [[unlikely]] {
@@ -1098,7 +1098,7 @@ static bool tryReExportFields(Instance* instance, JSObject* target, JSObject* so
     if (compiledTarget && compiledSource && &compiledTarget->instance() == instance && tryAddPendingStar(vm, *compiledTarget, *compiledSource, getter, rule))
         return true;
     bool isKeyInFirstSlot = !(rule & starRuleKeyCaptureSlot);
-    UniquedStringImpl* defaultName = vm.propertyNames->defaultKeyword.impl();
+    UniquedStringImpl* defaultName = Identifiers::defaultAtom().impl();
     return forEachEnumeratedName(globalObject, source, [&](JSString* key) {
         UniquedStringImpl* name = atomOfKey(key);
         if (!name)

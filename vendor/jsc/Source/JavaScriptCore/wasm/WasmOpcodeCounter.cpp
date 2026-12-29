@@ -44,11 +44,7 @@ namespace JSC::Wasm {
 
 WasmOpcodeCounter& WasmOpcodeCounter::singleton()
 {
-    static LazyNeverDestroyed<WasmOpcodeCounter> counter;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        counter.construct();
-    });
+    static NeverDestroyed<WasmOpcodeCounter> counter;
     return counter;
 }
 

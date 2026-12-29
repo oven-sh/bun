@@ -396,22 +396,14 @@ Vector<char, 32> canonicalizeUnicodeExtensionsAfterICULocaleCanonicalization(Vec
     return result;
 }
 
-String languageTagForLocaleID(const char* localeID, bool isImmortal)
+String languageTagForLocaleID(const char* localeID)
 {
     Vector<char, 32> buffer;
     auto status = callBufferProducingFunction(uloc_toLanguageTag, localeID, buffer, false);
     if (U_FAILURE(status))
         return String();
 
-    auto createResult = [&](Vector<char, 32>&& buffer) -> String {
-        // This is used to store into static variables that may be shared across JSC execution threads.
-        // This must be immortal to make concurrent ref/deref safe.
-        if (isImmortal)
-            return StringImpl::createStaticStringImpl(buffer.span());
-        return String::fromLatin1(buffer.span());
-    };
-
-    return createResult(canonicalizeUnicodeExtensionsAfterICULocaleCanonicalization(WTF::move(buffer)));
+    return String::fromLatin1(canonicalizeUnicodeExtensionsAfterICULocaleCanonicalization(WTF::move(buffer)).span());
 }
 
 // Ensure we have xx-ZZ whenever we have xx-Yyyy-ZZ.
@@ -437,31 +429,23 @@ static void addScriptlessLocaleIfNeeded(LocaleSet& availableLocales, StringView 
     ASSERT(subtags[2].is8Bit() && subtags[2].containsOnlyASCII());
     buffer.append(subtags[2].span8());
 
-    // A static StringImpl is never freed, so do not create one that the set would not keep.
-    if (availableLocales.contains(String::fromLatin1(buffer.span())))
-        return;
-    availableLocales.add(StringImpl::createStaticStringImpl(buffer.span()));
+    availableLocales.add(String::fromLatin1(buffer.span()));
 }
 
 const LocaleSet& intlAvailableLocales()
 {
-    static LazyNeverDestroyed<LocaleSet> availableLocales;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        availableLocales.construct();
-        ASSERT(availableLocales->isEmpty());
-        constexpr bool isImmortal = false;
+    static NeverDestroyed<LocaleSet> availableLocales = [] {
+        LocaleSet locales;
         int32_t count = uloc_countAvailable();
         for (int32_t i = 0; i < count; ++i) {
-            String locale = languageTagForLocaleID(uloc_getAvailable(i), isImmortal);
+            String locale = languageTagForLocaleID(uloc_getAvailable(i));
             if (locale.isEmpty())
                 continue;
-            // addScriptlessLocaleIfNeeded() may have added it already. A static StringImpl is never freed, so do not create one that the set would not keep.
-            if (!availableLocales->contains(locale))
-                availableLocales->add(StringImpl::createStaticStringImpl(locale.span8()));
-            addScriptlessLocaleIfNeeded(availableLocales.get(), locale);
+            locales.add(locale);
+            addScriptlessLocaleIfNeeded(locales, locale);
         }
-    });
+        return locales;
+    }();
     return availableLocales;
 }
 
@@ -585,44 +569,36 @@ const uint8_t ducetLevel3Weights[256] = {
 
 const LocaleSet& intlCollatorAvailableLocales()
 {
-    static LazyNeverDestroyed<LocaleSet> availableLocales;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        availableLocales.construct();
-        ASSERT(availableLocales->isEmpty());
-        constexpr bool isImmortal = false;
+    static NeverDestroyed<LocaleSet> availableLocales = [] {
+        LocaleSet locales;
         int32_t count = ucol_countAvailable();
         for (int32_t i = 0; i < count; ++i) {
-            String locale = languageTagForLocaleID(ucol_getAvailable(i), isImmortal);
+            String locale = languageTagForLocaleID(ucol_getAvailable(i));
             if (locale.isEmpty())
                 continue;
-            if (!availableLocales->contains(locale))
-                availableLocales->add(StringImpl::createStaticStringImpl(locale.span8()));
-            addScriptlessLocaleIfNeeded(availableLocales.get(), locale);
+            locales.add(locale);
+            addScriptlessLocaleIfNeeded(locales, locale);
         }
-        IntlCollator::checkICULocaleInvariants(availableLocales.get());
-    });
+        IntlCollator::checkICULocaleInvariants(locales);
+        return locales;
+    }();
     return availableLocales;
 }
 
 const LocaleSet& intlSegmenterAvailableLocales()
 {
-    static LazyNeverDestroyed<LocaleSet> availableLocales;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        availableLocales.construct();
-        ASSERT(availableLocales->isEmpty());
-        constexpr bool isImmortal = false;
+    static NeverDestroyed<LocaleSet> availableLocales = [] {
+        LocaleSet locales;
         int32_t count = ubrk_countAvailable();
         for (int32_t i = 0; i < count; ++i) {
-            String locale = languageTagForLocaleID(ubrk_getAvailable(i), isImmortal);
+            String locale = languageTagForLocaleID(ubrk_getAvailable(i));
             if (locale.isEmpty())
                 continue;
-            if (!availableLocales->contains(locale))
-                availableLocales->add(StringImpl::createStaticStringImpl(locale.span8()));
-            addScriptlessLocaleIfNeeded(availableLocales.get(), locale);
+            locales.add(locale);
+            addScriptlessLocaleIfNeeded(locales, locale);
         }
-    });
+        return locales;
+    }();
     return availableLocales;
 }
 
@@ -702,7 +678,7 @@ unsigned intlDefaultNumberOption(JSGlobalObject* globalObject, JSValue value, Pr
         RETURN_IF_EXCEPTION(scope, 0);
 
         if (!(doubleValue >= minimum && doubleValue <= maximum)) {
-            throwException(globalObject, scope, createRangeError(globalObject, makeString(property.publicName(), " is out of range"_s)));
+            throwException(globalObject, scope, createRangeError(globalObject, makeString(property.publicName(), " is out of range"_s).impl()));
             return 0;
         }
         return static_cast<unsigned>(doubleValue);
@@ -747,7 +723,7 @@ String canonicalizeUnicodeLocaleID(const ASCIICString& tag)
 String canonicalizeUnicodeLocaleID(const StringView tag)
 {
     ASSERT(tag.containsOnlyASCII());
-    return canonicalizeUnicodeLocaleID(makeLossyASCIICString(tag));
+    return canonicalizeUnicodeLocaleID(makeASCIICString(tag));
 }
 
 Vector<String> canonicalizeLocaleList(JSGlobalObject* globalObject, JSValue locales)
@@ -780,7 +756,7 @@ Vector<String> canonicalizeLocaleList(JSGlobalObject* globalObject, JSValue loca
     }
 
     // 6. Let len be ToLength(Get(O, "length")).
-    JSValue lengthProperty = localesObject->get(globalObject, vm.propertyNames->length);
+    JSValue lengthProperty = localesObject->get(globalObject, Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, Vector<String>());
 
     uint64_t length = lengthProperty.toLength(globalObject);
@@ -807,7 +783,7 @@ Vector<String> canonicalizeLocaleList(JSGlobalObject* globalObject, JSValue loca
                 JSString* string = kValue.toString(globalObject);
                 RETURN_IF_EXCEPTION(scope, Vector<String>());
 
-                tag = string->value(globalObject);
+                tag = string->value(globalObject)->get();
                 RETURN_IF_EXCEPTION(scope, Vector<String>());
             }
 
@@ -826,7 +802,7 @@ Vector<String> canonicalizeLocaleList(JSGlobalObject* globalObject, JSValue loca
                 throwException(globalObject, scope, createOutOfMemoryError(globalObject));
                 return { };
             }
-            throwException(globalObject, scope, createRangeError(globalObject, errorMessage));
+            throwException(globalObject, scope, createRangeError(globalObject, errorMessage.impl()));
             return { };
         }
     }
@@ -856,21 +832,16 @@ String defaultLocale(JSGlobalObject* globalObject)
             return locale;
     }
 
-    Vector<String> languages = userPreferredLanguages();
+    auto languages = userPreferredLanguages();
     for (const auto& language : languages) {
-        String locale = vm.intlCache().canonicalizeUnicodeLocaleID(language);
+        String locale = vm.intlCache().canonicalizeUnicodeLocaleID(language.get());
         if (!locale.isEmpty())
             return locale;
     }
 
     // If all else fails, ask ICU. It will probably say something bogus like en_us even if the user
     // has configured some other language, but being wrong is better than crashing.
-    static LazyNeverDestroyed<String> icuDefaultLocalString;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        constexpr bool isImmortal = true;
-        icuDefaultLocalString.construct(languageTagForLocaleID(uloc_getDefault(), isImmortal));
-    });
+    static NeverDestroyed<String> icuDefaultLocalString(languageTagForLocaleID(uloc_getDefault()));
     if (!icuDefaultLocalString->isEmpty())
         return icuDefaultLocalString.get();
 
@@ -1118,7 +1089,7 @@ static JSArray* lookupSupportedLocales(JSGlobalObject* globalObject, const Local
         String noExtensionsLocale = removeUnicodeLocaleExtension(locale);
         String availableLocale = bestAvailableLocale(availableLocales, noExtensionsLocale);
         if (!availableLocale.isNull()) {
-            subset->putDirectIndex(globalObject, index++, jsString(vm, locale));
+            subset->putDirectIndex(globalObject, index++, jsString(vm, locale.impl()));
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
     }
@@ -1147,7 +1118,7 @@ JSValue supportedLocales(JSGlobalObject* globalObject, const LocaleSet& availabl
     JSObject* options = intlCoerceOptionsToObject(globalObject, optionsValue);
     RETURN_IF_EXCEPTION(scope, JSValue());
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, JSValue());
 
     if (localeMatcher == LocaleMatcher::BestFit)
@@ -1157,11 +1128,8 @@ JSValue supportedLocales(JSGlobalObject* globalObject, const LocaleSet& availabl
 
 Vector<String> numberingSystemsForLocale(const String& locale)
 {
-    static LazyNeverDestroyed<Vector<String>> availableNumberingSystems;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        availableNumberingSystems.construct();
-        ASSERT(availableNumberingSystems->isEmpty());
+    static NeverDestroyed<Vector<String>> availableNumberingSystems = [] {
+        Vector<String> numberingSystems;
         UErrorCode status = U_ZERO_ERROR;
         auto numberingSystemNames = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(unumsys_openAvailableNames(&status));
         ASSERT(U_SUCCESS(status));
@@ -1174,12 +1142,13 @@ Vector<String> numberingSystemsForLocale(const String& locale)
             ASSERT(U_SUCCESS(status));
             // Only support algorithmic if it is the default fot the locale, handled below.
             if (!unumsys_isAlgorithmic(numsys.get()))
-                availableNumberingSystems->append(String(StringImpl::createStaticStringImpl({ result, static_cast<size_t>(resultLength) })));
+                numberingSystems.append(String::fromLatin1(unsafeMakeSpan(result, static_cast<size_t>(resultLength))));
         }
-    });
+        return numberingSystems;
+    }();
 
     UErrorCode status = U_ZERO_ERROR;
-    auto defaultSystem = std::unique_ptr<UNumberingSystem, ICUDeleter<unumsys_close>>(unumsys_open(makeLossyASCIICString(locale).data(), &status));
+    auto defaultSystem = std::unique_ptr<UNumberingSystem, ICUDeleter<unumsys_close>>(unumsys_open(makeASCIICString(locale).data(), &status));
     ASSERT(U_SUCCESS(status));
     auto defaultSystemName = String::fromLatin1(unumsys_getName(defaultSystem.get()));
 
@@ -1191,7 +1160,7 @@ Vector<String> numberingSystemsForLocale(const String& locale)
 String defaultNumberingSystemForLocale(const String& dataLocale)
 {
     UErrorCode status = U_ZERO_ERROR;
-    auto defaultSystem = std::unique_ptr<UNumberingSystem, ICUDeleter<unumsys_close>>(unumsys_open(makeLossyASCIICString(dataLocale).data(), &status));
+    auto defaultSystem = std::unique_ptr<UNumberingSystem, ICUDeleter<unumsys_close>>(unumsys_open(makeASCIICString(dataLocale).data(), &status));
     ASSERT(U_SUCCESS(status));
     return String::fromLatin1(unumsys_getName(defaultSystem.get()));
 }
@@ -1199,7 +1168,7 @@ String defaultNumberingSystemForLocale(const String& dataLocale)
 String defaultCalendarForLocale(const String& dataLocale)
 {
     UErrorCode status = U_ZERO_ERROR;
-    auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", makeLossyASCIICString(dataLocale).data(), false, &status));
+    auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", makeASCIICString(dataLocale).data(), false, &status));
     ASSERT(U_SUCCESS(status));
     int32_t length;
     const char* name = uenum_next(calendars.get(), &length, &status);
@@ -1717,7 +1686,7 @@ JSC_DEFINE_HOST_FUNCTION(intlObjectFuncGetCanonicalLocales, (JSGlobalObject* glo
     }
 
     for (size_t i = 0; i < length; ++i) {
-        localeArray->putDirectIndex(globalObject, i, jsString(vm, localeList[i]));
+        localeArray->putDirectIndex(globalObject, i, jsString(vm, localeList[i].impl()));
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
     }
     return JSValue::encode(localeArray);
@@ -1725,15 +1694,8 @@ JSC_DEFINE_HOST_FUNCTION(intlObjectFuncGetCanonicalLocales, (JSGlobalObject* glo
 
 const Vector<String>& intlAvailableCalendars()
 {
-    static LazyNeverDestroyed<Vector<String>> availableCalendars;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        auto createImmortalThreadSafeString = [&](String&& string) {
-            if (string.is8Bit())
-                return StringImpl::createStaticStringImpl(string.span8());
-            return StringImpl::createStaticStringImpl(string.span16());
-        };
-        availableCalendars.construct();
+    static NeverDestroyed<Vector<String>> availableCalendars = [] {
+        Vector<String> calendars;
 
         // https://tc39.es/proposal-intl-era-monthcode/#sup-availablecalendars
         // proposal-intl-era-monthcode "Calendar Type" table.
@@ -1743,26 +1705,23 @@ const Vector<String>& intlAvailableCalendars()
             "iso8601"_s,
         };
 #undef CANONICAL_CALENDAR_STRING
-        for (auto id : canonicalCalendars) {
-            String s(id);
-            availableCalendars->append(createImmortalThreadSafeString(WTF::move(s)));
-        }
+        for (auto id : canonicalCalendars)
+            calendars.append(id);
 
         // The AvailableCalendars abstract operation returns a List, ordered as if an Array of the same
         // values had been sorted using %Array.prototype.sort% using undefined as comparator
-        std::sort(availableCalendars->begin(), availableCalendars->end(),
+        std::sort(calendars.begin(), calendars.end(),
             [](const String& a, const String& b) {
                 return WTF::codePointCompare(a, b) < 0;
             });
-    });
+        return calendars;
+    }();
     return availableCalendars;
 }
 
 const HashMap<String, CalendarID, ASCIICaseInsensitiveHash>& intlAvailableCalendarIndex()
 {
-    static LazyNeverDestroyed<HashMap<String, CalendarID, ASCIICaseInsensitiveHash>> index;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<HashMap<String, CalendarID, ASCIICaseInsensitiveHash>> index = [] {
         const auto& calendars = intlAvailableCalendars();
         HashMap<String, CalendarID, ASCIICaseInsensitiveHash> table;
         for (CalendarID i = 0; i < calendars.size(); ++i)
@@ -1777,8 +1736,8 @@ const HashMap<String, CalendarID, ASCIICaseInsensitiveHash>& intlAvailableCalend
         addAlias("islamicc"_s, "islamic-civil"_s);
         addAlias("ethiopic-amete-alem"_s, "ethioaa"_s);
 
-        index.construct(WTF::move(table));
-    });
+        return table;
+    }();
     return index.get();
 }
 
@@ -1978,10 +1937,11 @@ static bool isValidTimeZoneNameFromICUTimeZone(StringView timeZoneName)
         return false;
     if (timeZoneName.startsWith("Etc/"_s))
         return true;
-    // IANA time zone names include '/'. Some of them are not including, but it is in backward links.
-    // And ICU already resolved these backward links.
+    // ICU's canonical enumeration only returns primary zones, never aliases. Some real IANA zones
+    // have no '/' (for example, CST6CDT, EST5EDT, MST7MDT, and PST8PDT in tzdb 2026e), so keep
+    // them unless they are ICU-specific non-IANA names.
     if (!timeZoneName.contains('/'))
-        return timeZoneName == "UTC"_s || timeZoneName == "GMT"_s;
+        return !isNonIANA(timeZoneName);
     return true;
 }
 
@@ -2064,21 +2024,8 @@ static unsigned primaryTimeZoneCount = 0;
 
 static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
 {
-    static LazyNeverDestroyed<Vector<TimeZoneEntry>> entries;
-    static std::once_flag initializeOnce;
-    std::call_once(initializeOnce, [&] {
-        auto createImmortalThreadSafeString = [](StringView view) -> String {
-            if (view.is8Bit())
-                return StringImpl::createStaticStringImpl(view.span8());
-            return StringImpl::createStaticStringImpl(view.span16());
-        };
-        auto reuseOrCreateImmortal = [&](String&& string) -> String {
-            if (string.impl() && string.impl()->isStatic())
-                return WTF::move(string);
-            return createImmortalThreadSafeString(StringView(string));
-        };
-
-        // Step 1: enumerate IANA primary identifiers (CLDR canonical → IANA primary, then dedup).
+    static NeverDestroyed<Vector<TimeZoneEntry>> entries = [] {
+        // Step 1: enumerate IANA primary identifiers (CLDR canonical -> IANA primary, then dedup).
         Vector<String> primaryNames;
         {
             UErrorCode status = U_ZERO_ERROR;
@@ -2094,6 +2041,9 @@ static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
                 if (!isValidTimeZoneNameFromICUTimeZone(timeZone))
                     continue;
                 String primary = toPrimaryIanaTimeZoneIdentifier(timeZone);
+                // ucal_openTimeZones() has "Factory", which ICU maps to its unknown zone.
+                if (primary == "Etc/Unknown"_s)
+                    continue;
                 if (auto mapped = canonicalizeTimeZoneNameFromICUTimeZone(WTF::move(primary)))
                     primaryNames.append(WTF::move(mapped.value()));
             }
@@ -2103,7 +2053,7 @@ static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
         }
 
         // Step 2: enumerate all known names; classify any non-primary as an alias and
-        // remember its primary's name. We store immortal strings keyed case-sensitively here
+        // remember its primary's name. We store strings keyed case-sensitively here
         // because Backward links are themselves canonically cased in ICU's enumeration.
         struct AliasRecord {
             String identifier;
@@ -2136,7 +2086,7 @@ static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
                 String primary = toPrimaryIanaTimeZoneIdentifier(nameSpan);
                 if (primary.isNull() || !primaryNameSet.contains(primary))
                     continue;
-                String aliasIdentifier = createImmortalThreadSafeString(nameView);
+                String aliasIdentifier = StringImpl::create8BitIfPossible(nameSpan);
                 if (!seenAliases.add(aliasIdentifier).isNewEntry)
                     continue;
                 aliases.append({ WTF::move(aliasIdentifier), WTF::move(primary) });
@@ -2152,10 +2102,9 @@ static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
         Vector<TimeZoneEntry> combined(ReserveCapacityTag { }, primaryNames.size() + aliases.size());
         HashMap<String, TimeZoneID> nameToIndex;
         for (auto& name : primaryNames) {
-            String identifier = reuseOrCreateImmortal(WTF::move(name));
             TimeZoneID id = static_cast<TimeZoneID>(combined.size());
-            nameToIndex.add(identifier, id);
-            combined.append({ WTF::move(identifier), id });
+            nameToIndex.add(name, id);
+            combined.append({ WTF::move(name), id });
         }
         primaryTimeZoneCount = static_cast<unsigned>(combined.size());
         for (auto& alias : aliases) {
@@ -2164,8 +2113,8 @@ static const Vector<TimeZoneEntry>& intlAvailableTimeZoneEntries()
             combined.append({ WTF::move(alias.identifier), primaryEntry->value });
         }
 
-        entries.construct(WTF::move(combined));
-    });
+        return combined;
+    }();
     return entries;
 }
 
@@ -2183,20 +2132,16 @@ TimeZoneID intlPrimaryTimeZoneID(TimeZoneID id)
 // TimeZoneID. Backward-link aliases like "Asia/Calcutta" map to the alias's TimeZoneID
 // (whose entry's `primary` field points to "Asia/Kolkata"); equality and ICU access
 // resolve the primary via intlPrimaryTimeZoneID. Lazily built; the time zone list is
-// fixed by the linked ICU/CLDR version, so a fixed map is safe. Stored keys are the
-// immortal static strings owned by intlAvailableTimeZoneEntries, so the read-only map
-// can be shared across VM threads.
+// fixed by the linked ICU/CLDR version, so a fixed map is safe.
 static const HashMap<String, TimeZoneID, ASCIICaseInsensitiveHash>& intlAvailableTimeZoneIndex()
 {
-    static LazyNeverDestroyed<HashMap<String, TimeZoneID, ASCIICaseInsensitiveHash>> index;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
+    static NeverDestroyed<HashMap<String, TimeZoneID, ASCIICaseInsensitiveHash>> index = [] {
         const auto& entries = intlAvailableTimeZoneEntries();
         HashMap<String, TimeZoneID, ASCIICaseInsensitiveHash> table;
         for (TimeZoneID i = 0; i < entries.size(); ++i)
             table.add(entries[i].identifier, i);
-        index.construct(WTF::move(table));
-    });
+        return table;
+    }();
     return index.get();
 }
 

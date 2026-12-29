@@ -310,7 +310,6 @@ set(WTF_PUBLIC_HEADERS
     SchedulePair.h
     Scope.h
     ScopedLambda.h
-    ScopedLeakSanitizerDisabler.h
     ScopedPrintStream.h
     Seconds.h
     SegmentedVector.h
@@ -394,8 +393,10 @@ set(WTF_PUBLIC_HEADERS
     TranslatedProcess.h
     TriState.h
     TypeCasts.h
+    TypeSwitch.h
     TypeTraits.h
     URL.h
+    URLEscapeSequences.h
     URLHelpers.h
     URLHash.h
     URLParser.h
@@ -502,6 +503,7 @@ set(WTF_PUBLIC_HEADERS
     text/StringHasherInlines.h
     text/SuperFastHash.h
     text/StringImpl.h
+    text/StringImplFunctions.h
     text/StringImplMallocWithBackgroundPrefault.h
     text/StringParsingBuffer.h
     text/StringSearch.h
@@ -516,6 +518,7 @@ set(WTF_PUBLIC_HEADERS
     text/UTF8CStringView.h
     text/UTF8ConversionError.h
     text/UniquedStringImpl.h
+    text/UniquedStringTable.h
     text/WTFString.h
 
     text/icu/TextBreakIteratorICU.h
@@ -645,6 +648,7 @@ set(WTF_SOURCES
     TimeZone.cpp
     TimingScope.cpp
     URL.cpp
+    URLEscapeSequences.cpp
     URLHelpers.cpp
     URLParser.cpp
     UUID.cpp
@@ -679,9 +683,10 @@ set(WTF_SOURCES
     text/ASCIILiteral.cpp
     text/AtomString.cpp
     text/AtomStringImpl.cpp
-    text/AtomStringTable.cpp
+    text/AtomStrings.cpp
     text/Base64.cpp
     text/CString.cpp
+    text/CharacterProperties.cpp
     text/ExternalStringImpl.cpp
     text/LineEnding.cpp
     text/StringBuffer.cpp
@@ -689,6 +694,7 @@ set(WTF_SOURCES
     text/StringBuilderJSON.cpp
     text/StringCommon.cpp
     text/StringImpl.cpp
+    text/StringImplFunctions.cpp
     text/StringView.cpp
     text/SymbolImpl.cpp
     text/SymbolRegistry.cpp
@@ -752,6 +758,7 @@ elseif (APPLE)
         darwin/DispatchExtras.h
         darwin/DispatchOSObject.h
         darwin/LibraryPathDiagnostics.h
+        darwin/MachOExtras.h
         darwin/NetworkOSObject.h
         darwin/OSLogPrintStream.h
         darwin/TypeCastsOSObject.h
@@ -837,6 +844,10 @@ if (ATOMICS_REQUIRE_LIBATOMIC)
     list(APPEND WTF_LIBRARIES atomic)
 endif ()
 
+if (USE_OPENSSL)
+    list(APPEND WTF_LIBRARIES OpenSSL::Crypto)
+endif ()
+
 if (COMPILER_IS_GCC_OR_CLANG)
     if (HAVE_STD_EXPERIMENTAL_FILESYSTEM)
         list(APPEND WTF_LIBRARIES stdc++fs)
@@ -845,7 +856,18 @@ endif ()
 
 set(WTF_INTERFACE_LIBRARIES WTF)
 set(WTF_INTERFACE_INCLUDE_DIRECTORIES ${WTF_FRAMEWORK_HEADERS_DIR})
-set(WTF_INTERFACE_DEPENDENCIES WTF_CopyHeaders)
+
+add_custom_command(
+    OUTPUT ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h
+    MAIN_DEPENDENCY ${WTF_DIR}/wtf/text/AtomStrings.yaml
+    DEPENDS ${WTF_DIR}/Scripts/GenerateAtomStrings.ts
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${WTF_DERIVED_SOURCES_DIR}/wtf/text ${WTF_HEADERS_DIR}/text
+    COMMAND ${BUN_EXECUTABLE} ${WTF_DIR}/Scripts/GenerateAtomStrings.ts --input ${WTF_DIR}/wtf/text/AtomStrings.yaml --header ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h --data ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h
+    COMMAND ${CMAKE_COMMAND} -E copy ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h
+    VERBATIM)
+add_custom_target(WTF_GenerateAtomStrings DEPENDS ${WTF_DERIVED_SOURCES_DIR}/wtf/text/AtomStrings.h ${WTF_HEADERS_DIR}/text/AtomStrings.h ${WTF_DERIVED_SOURCES_DIR}/AtomStringsData.h)
+set(WTF_INTERFACE_DEPENDENCIES WTF_CopyHeaders WTF_GenerateAtomStrings)
+set(WTF_DEPENDENCIES WTF_GenerateAtomStrings)
 
 WEBKIT_FRAMEWORK_DECLARE(WTF)
 WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()
@@ -855,6 +877,9 @@ WEBKIT_COPY_FILES(WTF_CopyHeaders
     DESTINATION ${WTF_HEADERS_DIR}
     FILES ${WTF_PUBLIC_HEADERS}
 )
+
+# Targets that only depend on WTF_CopyHeaders (e.g. LLIntSettingsExtractor) include the generated AtomStrings.h too.
+add_dependencies(WTF_CopyHeaders WTF_GenerateAtomStrings)
 
 # module.modulemap's Core submodule has `umbrella "."`, and Swift imports the module on every
 # platform that builds Swift.
@@ -878,13 +903,13 @@ if (NOT APPLE AND SWIFT_REQUIRED)
     file(WRITE "${WTF_HEADERS_DIR}/ios/WebCoreThread.h" "")
 endif ()
 
-# FIXME: Build WTF's Swift on Windows too. Building the wtf Clang module for it fails there:
-# StdLibExtras.h can't see std::views::transform, which MSVC's non-modular STL declares in
-# whichever submodule includes <__msvc_ranges_to.hpp> first.
-if (SWIFT_REQUIRED AND NOT WIN32)
+if (SWIFT_REQUIRED)
     target_sources(WTF PRIVATE
+        ${WTF_DIR}/wtf/Isolated.swift
         ${WTF_DIR}/wtf/WTFCompletionHandler+Extras.swift
+        ${WTF_DIR}/wtf/WTFVector+Extras.swift
         ${WTF_DIR}/wtf/wtf.swift
+        ${WTF_DIR}/wtf/text/WTFString+Extras.swift
     )
     if (APPLE)
         target_sources(WTF PRIVATE
@@ -916,14 +941,32 @@ if (SWIFT_REQUIRED AND NOT WIN32)
         # Swift still extends its underlying module and needs it explicitly.
         webkit_target_add_swift_options(WTF -import-underlying-module)
     endif ()
-    if (NOT APPLE AND NOT WIN32)
+    if (NOT APPLE)
         string(JSON _wtf_swift_arch GET "${WEBKIT_SWIFT_TARGET_INFO}" "target" "arch")
-        string(JSON _wtf_swift_runtime_dir GET "${WEBKIT_SWIFT_TARGET_INFO}" "paths" "runtimeLibraryPaths" 0)
-        foreach (_wtf_swift_library IN ITEMS swiftCxxStdlib swiftCxx swift_Concurrency swiftCore)
-            find_library(WTF_${_wtf_swift_library}_LIBRARY ${_wtf_swift_library} PATHS "${_wtf_swift_runtime_dir}" NO_DEFAULT_PATH REQUIRED)
+        if (WIN32)
+            # The runtime library path has only the runtime's DLLs; the import and static libraries, and
+            # swiftrt.obj, are in the SDK. JavaScriptCore, which WTF's objects are linked into, has no Swift of
+            # its own, so the C++ linker links it and adds neither.
+            cmake_path(CONVERT "$ENV{SDKROOT}" TO_CMAKE_PATH_LIST _wtf_swift_sdkroot)
+            cmake_path(APPEND _wtf_swift_sdkroot usr lib swift windows ${_wtf_swift_arch} OUTPUT_VARIABLE _wtf_swift_library_dir)
+            set(_wtf_swiftrt_dir "${_wtf_swift_library_dir}")
+            set(_wtf_swiftrt swiftrt.obj)
+            # WTF's Swift imports headers that include <windows.h>, so its objects autolink the WinSDK overlay.
+            set(_wtf_swift_platform_libraries swiftWinSDK)
+        else ()
+            string(JSON _wtf_swift_library_dir GET "${WEBKIT_SWIFT_TARGET_INFO}" "paths" "runtimeLibraryPaths" 0)
+            set(_wtf_swiftrt_dir "${_wtf_swift_library_dir}/${_wtf_swift_arch}")
+            set(_wtf_swiftrt swiftrt.o)
+            set(_wtf_swift_platform_libraries)
+        endif ()
+        foreach (_wtf_swift_library IN ITEMS swiftCxxStdlib swiftCxx swift_Concurrency swiftCore ${_wtf_swift_platform_libraries})
+            find_library(WTF_${_wtf_swift_library}_LIBRARY ${_wtf_swift_library} PATHS "${_wtf_swift_library_dir}" NO_DEFAULT_PATH REQUIRED)
             list(APPEND WTF_LIBRARIES "${WTF_${_wtf_swift_library}_LIBRARY}")
         endforeach ()
-        find_file(WTF_SWIFTRT_OBJECT swiftrt.o PATHS "${_wtf_swift_runtime_dir}/${_wtf_swift_arch}" NO_DEFAULT_PATH REQUIRED)
+        # Unoptimized (-Onone) Swift code also uses the generic specializations in SwiftOnoneSupport.
+        find_library(WTF_swiftSwiftOnoneSupport_LIBRARY swiftSwiftOnoneSupport PATHS "${_wtf_swift_library_dir}" NO_DEFAULT_PATH REQUIRED)
+        list(APPEND WTF_LIBRARIES "$<$<CONFIG:Debug>:${WTF_swiftSwiftOnoneSupport_LIBRARY}>")
+        find_file(WTF_SWIFTRT_OBJECT ${_wtf_swiftrt} PATHS "${_wtf_swiftrt_dir}" NO_DEFAULT_PATH REQUIRED)
         list(APPEND WTF_LIBRARIES "$<$<NOT:$<LINK_LANGUAGE:Swift>>:${WTF_SWIFTRT_OBJECT}>")
     endif ()
 endif ()

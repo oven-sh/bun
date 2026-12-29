@@ -38,24 +38,24 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC { namespace Yarr {
 
-static std::span<const uint16_t> bmpCanonicalForms(CanonicalMode canonicalMode)
+static std::span<const uint16_t> bmpCanonicalForms(bool isUnicode)
 {
     static LazyNeverDestroyed<std::array<Vector<uint16_t>, 2>> tables;
     static std::once_flag once;
     std::call_once(once, [] {
         tables.construct();
-        for (auto mode : { CanonicalMode::UCS2, CanonicalMode::Unicode }) {
-            auto& table = tables.get()[static_cast<unsigned>(mode)];
+        for (bool isUnicode : { false, true }) {
+            auto& table = tables.get()[isUnicode];
             table.grow(0x10000);
             for (char32_t character = 0; character < 0x10000; ++character) {
-                auto* info = canonicalRangeInfoFor(character, mode);
+                auto* info = isUnicode ? unicodeCanonicalRangeInfoFor(character) : ucs2CanonicalRangeInfoFor(static_cast<char16_t>(character));
                 char32_t form = character;
                 switch (info->type) {
                 case CanonicalizeUnique:
                 case CanonicalizeRangeLo:
                     break;
                 case CanonicalizeSet:
-                    for (auto* set = canonicalCharacterSetInfo(info->value, mode); *set; ++set)
+                    for (auto* set = isUnicode ? unicodeCanonicalCharacterSetInfo(info->value) : ucs2CanonicalCharacterSetInfo(info->value); *set; ++set)
                         form = std::min(form, *set);
                     break;
                 case CanonicalizeRangeHi:
@@ -72,7 +72,7 @@ static std::span<const uint16_t> bmpCanonicalForms(CanonicalMode canonicalMode)
             }
         }
     });
-    return tables.get()[static_cast<unsigned>(canonicalMode)].span();
+    return tables.get()[isUnicode].span();
 }
 
 std::span<const uint8_t> sharedTable(SharedTableID id)
@@ -83,22 +83,16 @@ std::span<const uint8_t> sharedTable(SharedTableID id)
     case SharedTableID::Latin1Canonicalization:
         return asBytes(std::span { latin1CanonicalizationTable });
     case SharedTableID::BMPCanonicalFormsUCS2:
-        return asBytes(bmpCanonicalForms(CanonicalMode::UCS2));
+        return asBytes(bmpCanonicalForms(false));
     case SharedTableID::BMPCanonicalFormsUnicode:
-        return asBytes(bmpCanonicalForms(CanonicalMode::Unicode));
+        return asBytes(bmpCanonicalForms(true));
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-SharedTableID bmpCanonicalFormsTable(CanonicalMode canonicalMode)
+SharedTableID bmpCanonicalFormsTable(bool isUnicode)
 {
-    switch (canonicalMode) {
-    case CanonicalMode::UCS2:
-        return SharedTableID::BMPCanonicalFormsUCS2;
-    case CanonicalMode::Unicode:
-        return SharedTableID::BMPCanonicalFormsUnicode;
-    }
-    RELEASE_ASSERT_NOT_REACHED();
+    return isUnicode ? SharedTableID::BMPCanonicalFormsUnicode : SharedTableID::BMPCanonicalFormsUCS2;
 }
 
 static std::optional<Vector<CanonicalizationRange>> computeRangeHiEntriesAboveBMP()

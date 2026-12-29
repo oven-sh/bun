@@ -214,6 +214,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> throwExceptionFromCallSlowPathGenerator(VM
     return FINALIZE_THUNK(patchBuffer, JITThunkPtrTag, "throwExceptionFromCallSlowPath"_s, "Throw exception from call slow path thunk");
 }
 
+// Jumped to from a JIT prologue whose stack check failed, with the callee saves as CallFrame::convertToZombieFrame requires.
 MacroAssemblerCodeRef<JITThunkPtrTag> throwStackOverflowAtPrologueGenerator(VM& vm)
 {
     CCallHelpers jit;
@@ -586,11 +587,12 @@ MacroAssemblerCodeRef<JITThunkPtrTag> stringGetByValGenerator(VM& vm)
     // Do an unsigned compare to simultaneously filter negative indices as well as indices that are too large
     failures.append(jit.branch32(JSInterfaceJIT::AboveOrEqual, indexGPR, scratchGPR));
 
+    // Load the string flags and data pointer
+    static_assert(StringImpl::stateOffset() + sizeof(uint64_t) == StringImpl::dataOffset());
+    jit.loadPair64(stringGPR, JSInterfaceJIT::TrustedImm32(StringImpl::stateOffset()), scratchGPR, stringGPR);
+
     // Load the character
     JSInterfaceJIT::JumpList cont8Bit;
-    // Load the string flags
-    jit.load32(JSInterfaceJIT::Address(stringGPR, StringImpl::flagsOffset()), scratchGPR);
-    jit.loadPtr(JSInterfaceJIT::Address(stringGPR, StringImpl::dataOffset()), stringGPR);
     auto is16Bit = jit.branchTest32(JSInterfaceJIT::Zero, scratchGPR, JSInterfaceJIT::TrustedImm32(StringImpl::flagIs8Bit()));
     jit.load8(JSInterfaceJIT::BaseIndex(stringGPR, indexGPR, JSInterfaceJIT::TimesOne, 0), stringGPR);
     cont8Bit.append(jit.jump());
@@ -655,9 +657,9 @@ MacroAssemblerCodeRef<JITThunkPtrTag> stringEqualThunkGenerator(VM& vm)
 
         // Non-rope: dataGPR holds the StringImpl pointer.
         jit.load32(JIT::Address(dataGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
-        jit.load32(JIT::Address(dataGPR, StringImpl::flagsOffset()), flagsGPR);
+        static_assert(StringImpl::stateOffset() + sizeof(uint64_t) == StringImpl::dataOffset());
+        jit.loadPair64(dataGPR, JIT::TrustedImm32(StringImpl::stateOffset()), flagsGPR, dataGPR);
         jit.and32(JIT::TrustedImm32(StringImpl::flagIs8Bit()), flagsGPR);
-        jit.loadPtr(JIT::Address(dataGPR, StringImpl::dataOffset()), dataGPR);
         auto done = jit.jump();
 
         // Rope: must be substring rope (concat ropes go to slowCase).
@@ -673,9 +675,8 @@ MacroAssemblerCodeRef<JITThunkPtrTag> stringEqualThunkGenerator(VM& vm)
 
         // Substring base is non-rope by construction, so its m_value is the StringImpl pointer.
         jit.loadPtr(JIT::Address(dataGPR, JSString::offsetOfValue()), dataGPR);
-        jit.load32(JIT::Address(dataGPR, StringImpl::flagsOffset()), flagsGPR);
+        jit.loadPair64(dataGPR, JIT::TrustedImm32(StringImpl::stateOffset()), flagsGPR, dataGPR);
         jit.and32(JIT::TrustedImm32(StringImpl::flagIs8Bit()), flagsGPR);
-        jit.loadPtr(JIT::Address(dataGPR, StringImpl::dataOffset()), dataGPR);
 
         jit.load32(JIT::Address(jsStringGPR, JSRopeString::offsetOfFiber2Lower()), lengthGPR);
         auto is8Bit = jit.branchTest32(JIT::NonZero, flagsGPR);
@@ -778,12 +779,13 @@ static void stringCharLoad(SpecializedThunkJIT& jit)
     // Do an unsigned compare to simultaneously filter negative indices as well as indices that are too large
     jit.appendFailure(jit.branch32(MacroAssembler::AboveOrEqual, SpecializedThunkJIT::regT1, SpecializedThunkJIT::regT2));
 
+    // Load the string flags and data pointer
+    static_assert(StringImpl::stateOffset() + sizeof(uint64_t) == StringImpl::dataOffset());
+    jit.loadPair64(SpecializedThunkJIT::regT0, MacroAssembler::TrustedImm32(StringImpl::stateOffset()), SpecializedThunkJIT::regT2, SpecializedThunkJIT::regT0);
+
     // Load the character
     SpecializedThunkJIT::JumpList is16Bit;
     SpecializedThunkJIT::JumpList cont8Bit;
-    // Load the string flags
-    jit.load32(MacroAssembler::Address(SpecializedThunkJIT::regT0, StringImpl::flagsOffset()), SpecializedThunkJIT::regT2);
-    jit.loadPtr(MacroAssembler::Address(SpecializedThunkJIT::regT0, StringImpl::dataOffset()), SpecializedThunkJIT::regT0);
     is16Bit.append(jit.branchTest32(MacroAssembler::Zero, SpecializedThunkJIT::regT2, MacroAssembler::TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load8(MacroAssembler::BaseIndex(SpecializedThunkJIT::regT0, SpecializedThunkJIT::regT1, MacroAssembler::TimesOne, 0), SpecializedThunkJIT::regT0);
     cont8Bit.append(jit.jump());
@@ -920,7 +922,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> stringPrototypeCodePointAtThunkGenerator(V
     CCallHelpers::JumpList done;
     // Load the string flags
     jit.loadPtr(CCallHelpers::Address(GPRInfo::regT0, StringImpl::dataOffset()), GPRInfo::regT2);
-    auto is16Bit = jit.branchTest32(CCallHelpers::Zero, CCallHelpers::Address(GPRInfo::regT0, StringImpl::flagsOffset()), CCallHelpers::TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = jit.branchTest64(CCallHelpers::Zero, CCallHelpers::Address(GPRInfo::regT0, StringImpl::stateOffset()), CCallHelpers::TrustedImm32(StringImpl::flagIs8Bit()));
     jit.load8(CCallHelpers::BaseIndex(GPRInfo::regT2, GPRInfo::regT1, CCallHelpers::TimesOne, 0), GPRInfo::regT0);
     done.append(jit.jump());
 
@@ -1229,7 +1231,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> absThunkGenerator(VM& vm)
     MacroAssembler::Jump integerIsIntMin = jit.branchTest32(MacroAssembler::Signed, GPRInfo::regT0);
 
     // Box and finish.
-    jit.or64(GPRInfo::numberTagRegister, GPRInfo::regT0);
+    jit.boxInt32(GPRInfo::regT0, GPRInfo::regT0);
     MacroAssembler::Jump doneWithIntegers = jit.jump();
 
     // Handle Doubles.
@@ -1314,7 +1316,7 @@ MacroAssemblerCodeRef<JITThunkPtrTag> randomThunkGenerator(VM& vm)
 {
     SpecializedThunkJIT jit(vm, 0);
 
-    jit.emitRandomThunk(vm, SpecializedThunkJIT::regT0, SpecializedThunkJIT::regT1, SpecializedThunkJIT::regT2, SpecializedThunkJIT::regT3, SpecializedThunkJIT::fpRegT0);
+    jit.emitRandomThunk(SpecializedThunkJIT::regT0, SpecializedThunkJIT::regT1, SpecializedThunkJIT::regT2, SpecializedThunkJIT::regT3, SpecializedThunkJIT::fpRegT0);
     jit.returnDouble(SpecializedThunkJIT::fpRegT0);
 
     return jit.finalize(vm.jitStubs->ctiNativeTailCall(vm), "random");
@@ -1844,6 +1846,105 @@ MacroAssemblerCodeRef<JITThunkPtrTag> objectIsThunkGenerator(VM& vm)
     jit.returnJSValue(GPRInfo::regT0);
 
     return jit.finalize(vm.jitStubs->ctiNativeTailCall(vm), "is");
+}
+
+// Covers the in-capacity case of JSArray::pushInline for a few arguments. Everything else, including a
+// store that needs a write barrier, falls back to arrayProtoFuncPush before anything is written.
+MacroAssemblerCodeRef<JITThunkPtrTag> arrayPushThunkGenerator(VM& vm)
+{
+    static constexpr unsigned maxArgumentCount = 8;
+
+    SpecializedThunkJIT jit(vm);
+    GPRReg arrayGPR = GPRInfo::regT0;
+    GPRReg countGPR = GPRInfo::regT1;
+    GPRReg butterflyGPR = GPRInfo::regT2;
+    GPRReg lengthGPR = GPRInfo::regT3;
+    GPRReg scratchGPR = GPRInfo::regT4;
+    GPRReg indexGPR = GPRInfo::regT5;
+    GPRReg valueGPR = GPRInfo::regT6;
+
+    CCallHelpers::BaseIndex argumentAt(GPRInfo::callFrameRegister, indexGPR, CCallHelpers::TimesEight, virtualRegisterForArgumentIncludingThis(1).offset() * static_cast<int>(sizeof(Register)));
+
+    jit.load32(CCallHelpers::lowWordFor(CallFrameSlot::argumentCountIncludingThis), countGPR);
+    jit.sub32(CCallHelpers::TrustedImm32(1), countGPR);
+    jit.appendFailure(jit.branchTest32(CCallHelpers::Zero, countGPR));
+    jit.appendFailure(jit.branch32(CCallHelpers::Above, countGPR, CCallHelpers::TrustedImm32(maxArgumentCount)));
+
+    jit.loadCellArgument(SpecializedThunkJIT::ThisArgument, arrayGPR);
+    jit.appendFailure(jit.branchIfNotType(arrayGPR, ArrayType));
+
+    jit.load8(CCallHelpers::Address(arrayGPR, JSCell::indexingTypeAndMiscOffset()), scratchGPR);
+    jit.and32(CCallHelpers::TrustedImm32(IndexingModeMask), scratchGPR);
+    auto isContiguous = jit.branch32(CCallHelpers::Equal, scratchGPR, CCallHelpers::TrustedImm32(ArrayWithContiguous));
+    jit.appendFailure(jit.branch32(CCallHelpers::NotEqual, scratchGPR, CCallHelpers::TrustedImm32(ArrayWithInt32)));
+
+    jit.move(CCallHelpers::TrustedImm32(0), indexGPR);
+    auto int32CheckLoop = jit.label();
+    jit.loadValue(argumentAt, valueGPR);
+    jit.appendFailure(jit.branchIfNotInt32(valueGPR));
+    jit.add32(CCallHelpers::TrustedImm32(1), indexGPR);
+    jit.branch32(CCallHelpers::Below, indexGPR, countGPR).linkTo(int32CheckLoop, &jit);
+    auto doStore = jit.jump();
+
+    isContiguous.link(&jit);
+    auto noBarrierNeeded = jit.barrierBranch(vm, arrayGPR, scratchGPR);
+    jit.move(CCallHelpers::TrustedImm32(0), indexGPR);
+    auto cellCheckLoop = jit.label();
+    jit.loadValue(argumentAt, valueGPR);
+    jit.appendFailure(jit.branchIfCell(valueGPR));
+    jit.add32(CCallHelpers::TrustedImm32(1), indexGPR);
+    jit.branch32(CCallHelpers::Below, indexGPR, countGPR).linkTo(cellCheckLoop, &jit);
+    noBarrierNeeded.link(&jit);
+
+    doStore.link(&jit);
+    jit.loadPtr(CCallHelpers::Address(arrayGPR, JSObject::butterflyOffset()), butterflyGPR);
+    jit.load32(CCallHelpers::Address(butterflyGPR, Butterfly::offsetOfPublicLength()), lengthGPR);
+    jit.add32(lengthGPR, countGPR, scratchGPR);
+    jit.appendFailure(jit.branch32(CCallHelpers::Above, scratchGPR, CCallHelpers::Address(butterflyGPR, Butterfly::offsetOfVectorLength())));
+    jit.store32(scratchGPR, CCallHelpers::Address(butterflyGPR, Butterfly::offsetOfPublicLength()));
+
+    jit.move(CCallHelpers::TrustedImm32(0), indexGPR);
+    auto storeLoop = jit.label();
+    jit.loadValue(argumentAt, valueGPR);
+    jit.storeValue(valueGPR, CCallHelpers::BaseIndex(butterflyGPR, lengthGPR, CCallHelpers::TimesEight));
+    jit.add32(CCallHelpers::TrustedImm32(1), lengthGPR);
+    jit.add32(CCallHelpers::TrustedImm32(1), indexGPR);
+    jit.branch32(CCallHelpers::Below, indexGPR, countGPR).linkTo(storeLoop, &jit);
+
+    jit.returnInt32(lengthGPR);
+
+    return jit.finalize(vm.jitStubs->ctiNativeTailCall(vm), "push");
+}
+
+// Covers JSArray::pop of a non-hole last element of a non-empty Int32 or Contiguous array.
+MacroAssemblerCodeRef<JITThunkPtrTag> arrayPopThunkGenerator(VM& vm)
+{
+    SpecializedThunkJIT jit(vm);
+    GPRReg valueGPR = GPRInfo::regT0;
+    GPRReg arrayGPR = GPRInfo::regT1;
+    GPRReg butterflyGPR = GPRInfo::regT2;
+    GPRReg lengthGPR = GPRInfo::regT3;
+    GPRReg scratchGPR = GPRInfo::regT4;
+
+    jit.loadCellArgument(SpecializedThunkJIT::ThisArgument, arrayGPR);
+    jit.appendFailure(jit.branchIfNotType(arrayGPR, ArrayType));
+    jit.load8(CCallHelpers::Address(arrayGPR, JSCell::indexingTypeAndMiscOffset()), scratchGPR);
+    jit.and32(CCallHelpers::TrustedImm32(IndexingModeMask), scratchGPR);
+    auto isContiguous = jit.branch32(CCallHelpers::Equal, scratchGPR, CCallHelpers::TrustedImm32(ArrayWithContiguous));
+    jit.appendFailure(jit.branch32(CCallHelpers::NotEqual, scratchGPR, CCallHelpers::TrustedImm32(ArrayWithInt32)));
+    isContiguous.link(&jit);
+
+    jit.loadPtr(CCallHelpers::Address(arrayGPR, JSObject::butterflyOffset()), butterflyGPR);
+    jit.load32(CCallHelpers::Address(butterflyGPR, Butterfly::offsetOfPublicLength()), lengthGPR);
+    jit.appendFailure(jit.branchTest32(CCallHelpers::Zero, lengthGPR));
+    jit.sub32(CCallHelpers::TrustedImm32(1), lengthGPR);
+    jit.loadValue(CCallHelpers::BaseIndex(butterflyGPR, lengthGPR, CCallHelpers::TimesEight), valueGPR);
+    jit.appendFailure(jit.branchIfEmpty(valueGPR));
+    jit.storeTrustedValue(JSValue(), CCallHelpers::BaseIndex(butterflyGPR, lengthGPR, CCallHelpers::TimesEight));
+    jit.store32(lengthGPR, CCallHelpers::Address(butterflyGPR, Butterfly::offsetOfPublicLength()));
+    jit.returnJSValue(valueGPR);
+
+    return jit.finalize(vm.jitStubs->ctiNativeTailCall(vm), "pop");
 }
 
 } // namespace JSC

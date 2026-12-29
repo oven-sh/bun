@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <wtf/Atomics.h>
 #include <wtf/ConcurrentBuffer.h>
 #include <wtf/Noncopyable.h>
 
@@ -81,8 +82,8 @@ private:
 // elements and another thread continues to access elements at lower indices. Only one thread can
 // append at a time, so that activity still needs locking. size() and last() are racy with append(),
 // in the sense that last() may crash if an append() is running concurrently because size()-1 does yet
-// have a segment. If you want iteration to be safe with additions use appendConcurrently() but note
-// appendConcurrently() is not multi-writer safe.
+// have a segment. To read while another thread adds elements, add with appendConcurrently() and read
+// with forEachConcurrently(); appendConcurrently() is not multi-writer safe.
 //
 // Typical users of ConcurrentVector already have some way of ensuring that by the time someone is
 // trying to use an index, some synchronization has happened to ensure that this index contains fully
@@ -91,7 +92,7 @@ private:
 // works because we guarantee shrinking the vector is impossible and that growing the vector doesn't
 // delete old vector spines.
 template <typename T, size_t SegmentSize>
-class ConcurrentVector final {
+class WTF_OWNER_TYPE ConcurrentVector final {
     friend class ConcurrentVectorIterator<T, SegmentSize>;
     WTF_MAKE_NONCOPYABLE(ConcurrentVector);
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(ConcurrentVector);
@@ -214,10 +215,21 @@ public:
 
     Iterator end() LIFETIME_BOUND
     {
-        size_t size = m_size;
-        // Pairs with the fence in appendConcurrently().
-        WTF::loadLoadFence();
-        return Iterator(*this, size);
+        return Iterator(*this, m_size);
+    }
+
+    // For a thread other than the appendConcurrently() caller: visits the elements published so far.
+    // Making the segment loads depend on the size load pairs with the fence in appendConcurrently().
+    template<typename Func>
+    void forEachConcurrently(NOESCAPE const Func& func)
+    {
+        size_t size;
+        Dependency dependency = Dependency::loadAndFence(&m_size, size);
+        if (!size)
+            return;
+        auto segments = dependency.consume(&m_segments)->array()->span();
+        for (size_t index = 0; index < size; ++index)
+            func(segments[index / SegmentSize]->entries[subscriptFor(index)]);
     }
 
 private:

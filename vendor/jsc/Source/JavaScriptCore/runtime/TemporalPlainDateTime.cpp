@@ -254,7 +254,7 @@ String TemporalPlainDateTime::toString(JSGlobalObject* globalObject, JSValue opt
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 8: Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", ~unset~).
-    auto smallestUnitResult = temporalUnitValued(globalObject, options, vm.propertyNames->smallestUnit);
+    auto smallestUnitResult = temporalUnitValued(globalObject, options, Identifiers::smallestUnitAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 9: Perform ? ValidateTemporalUnitValue(smallestUnit, ~time~).

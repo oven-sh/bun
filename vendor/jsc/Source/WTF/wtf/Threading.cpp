@@ -37,8 +37,11 @@
 #include <wtf/ThreadGroup.h>
 #include <wtf/ThreadingPrimitives.h>
 #include <wtf/WTFConfig.h>
-#include <wtf/text/AtomString.h>
 #include <wtf/threads/Signals.h>
+
+#if USE(OPENSSL)
+#include <openssl/crypto.h>
+#endif
 
 #if ENABLE(AOT)
 #include <wtf/MonotonicTime.h>
@@ -265,15 +268,6 @@ void Thread::initializeInThread()
 #if !HAVE(STACK_BOUNDS_FOR_NEW_THREAD)
     if (!isMainThread())
         allThreads().add(*this); // Must have stack bounds before adding to allThreads()
-#endif
-
-    m_currentAtomStringTable = &m_defaultAtomStringTable;
-#if USE(WEB_THREAD)
-    // On iOS, one AtomStringTable is shared between the main UI thread and the WebThread.
-    if (isWebThread() || isUIThread()) {
-        static NeverDestroyed<AtomStringTable> sharedStringTable;
-        m_currentAtomStringTable = &sharedStringTable.get();
-    }
 #endif
 
 #if OS(LINUX)
@@ -589,6 +583,10 @@ void initialize()
 {
     static std::once_flag onceKey;
     std::call_once(onceKey, [] {
+#if USE(OPENSSL) && defined(OPENSSL_INIT_NO_ATEXIT)
+        // Keep OpenSSL usable until the process ends to prevent race with JSC JIT workers.
+        OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+#endif
 #if ENABLE(CONJECTURE_ASSERT)
         wtfConjectureAssertIsEnabled = !!getenv("ENABLE_WEBKIT_CONJECTURE_ASSERT");
 #endif

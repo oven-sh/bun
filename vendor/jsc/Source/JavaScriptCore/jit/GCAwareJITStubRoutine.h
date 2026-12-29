@@ -150,6 +150,7 @@ public:
     }
 
     bool reconcileWeakReferencesAtGCEndImpl(VM&);
+    bool hasDeadWeakReferenceAtGCEndImpl(VM&) const;
 
 protected:
     void observeZeroRefCountImpl();
@@ -157,7 +158,7 @@ protected:
 
 private:
     VM& m_vm;
-    FixedVector<Ref<AccessCase>> m_cases;
+    const FixedVector<Ref<AccessCase>> m_cases;
     FixedVector<StructureID> m_weakStructures;
     RefPtr<WatchpointSet> m_watchpointSet;
     HashCountedSet<CodeBlock*> m_owners;
@@ -174,6 +175,7 @@ public:
     MarkingGCAwareJITStubRoutine(Type, const MacroAssemblerCodeRef<JITStubRoutinePtrTag>&, VM&, FixedVector<Ref<AccessCase>>&&, FixedVector<StructureID>&&, JSCell* owner, const Vector<JSCell*>&, Vector<std::unique_ptr<OptimizingCallLinkInfo>, 16>&&, bool isCodeImmutable);
 
     bool reconcileWeakReferencesAtGCEndImpl(VM&);
+    bool hasDeadWeakReferenceAtGCEndImpl(VM&) const;
     NODELETE CallLinkInfo* callLinkInfoAtImpl(const ConcurrentJSLocker&, unsigned);
 
 protected:
@@ -207,8 +209,6 @@ private:
         m_codeOriginPool = nullptr;
 #endif
     }
-
-    void observeZeroRefCountImpl();
 
     CodeBlock* m_codeBlockWithExceptionHandler;
 #if ENABLE(DFG_JIT)

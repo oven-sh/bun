@@ -28,15 +28,13 @@
 
 #include <wtf/DataLog.h>
 #include <wtf/HexNumber.h>
-#include <wtf/NeverDestroyed.h>
 #include <wtf/text/SuperFastHash.h>
 
 #if OS(UNIX)
 #include <dlfcn.h>
 #if OS(DARWIN)
-#include <mach-o/dyld.h>
 #include <uuid/uuid.h>
-#include <wtf/spi/darwin/dyldSPI.h>
+#include <wtf/darwin/MachOExtras.h>
 #elif OS(QNX)
 #include <sys/link.h>
 #else
@@ -73,21 +71,18 @@ uint32_t computeJSCBytecodeCacheVersion()
     return precomputedCacheVersion;
 #else
     UNUSED_VARIABLE(JSCBytecodeCacheVersionInternal::verbose);
-    static LazyNeverDestroyed<uint32_t> cacheVersion;
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [] {
+    static uint32_t cacheVersion = [] -> uint32_t {
         void* jsFunctionAddr = std::bit_cast<void*>(&computeJSCBytecodeCacheVersion);
 #if OS(DARWIN)
         uuid_t uuid;
-        if (const mach_header* header = dyld_image_header_containing_address(jsFunctionAddr); header && _dyld_get_image_uuid(header, uuid)) {
+        if (Dl_info info { }; dladdr(jsFunctionAddr, &info) && machOImageUUID(static_cast<const mach_header*>(info.dli_fbase), uuid)) {
             uuid_string_t uuidString = { };
             uuid_unparse(uuid, uuidString);
-            cacheVersion.construct(SuperFastHash::computeHash(uuidString));
             dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "UUID of JavaScriptCore.framework:", uuidString);
-            return;
+            return SuperFastHash::computeHash(uuidString);
         }
-        cacheVersion.construct(0);
         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+        return 0;
 #elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX)
         auto result = ([&] -> std::optional<uint32_t> {
             Dl_info info { };
@@ -166,19 +161,17 @@ uint32_t computeJSCBytecodeCacheVersion()
 
                 return SuperFastHash::computeHash(param.description);
         }());
-        if (result) {
-            cacheVersion.construct(result.value());
-            return;
-        }
-        cacheVersion.construct(0);
+        if (result)
+            return result.value();
         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+        return 0;
 #else
         UNUSED_VARIABLE(jsFunctionAddr);
         static constexpr uint32_t precomputedCacheVersion = SuperFastHash::computeHash(__TIMESTAMP__);
-        cacheVersion.construct(precomputedCacheVersion);
+        return precomputedCacheVersion;
 #endif
-    });
-    return cacheVersion.get();
+    }();
+    return cacheVersion;
 #endif
 }
 

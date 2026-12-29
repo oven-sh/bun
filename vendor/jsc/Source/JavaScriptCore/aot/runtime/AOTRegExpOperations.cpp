@@ -657,19 +657,19 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewRegExp, JSCell*, (Instance* instance, JS
         OPERATION_RETURN(scope, RegExpObject::create(vm, WTF::opaque(globalObject->regExpStructure()), found.created));
     auto pattern = text->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    OPERATION_RETURN(scope, regExpCreate(globalObject, JSValue(), pattern, OptionSet<Yarr::Flags>::fromRaw(flags)));
+    OPERATION_RETURN(scope, regExpCreate(globalObject, JSValue(), String { pattern->get() }, OptionSet<Yarr::Flags>::fromRaw(flags)));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTRegExpFlags, JSCell*, (Instance* instance, JSCell* regExp))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTRegExpFlags);
-    OPERATION_RETURN(scope, jsString(vm, String { Yarr::flagsString(cellArgument<RegExpObject>(regExp, Entry::operationAOTRegExpFlags)->regExp()->flags()).span() }));
+    OPERATION_RETURN(scope, jsString(vm, String { Yarr::flagsString(cellArgument<RegExpObject>(regExp, Entry::operationAOTRegExpFlags)->regExp()->flags()).span() }.releaseImpl()));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTRegExpSource, JSCell*, (Instance* instance, JSCell* regExp))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTRegExpSource);
-    OPERATION_RETURN(scope, jsString(vm, cellArgument<RegExpObject>(regExp, Entry::operationAOTRegExpSource)->regExp()->escapedPattern()));
+    OPERATION_RETURN(scope, jsString(vm, cellArgument<RegExpObject>(regExp, Entry::operationAOTRegExpSource)->regExp()->escapedPattern().releaseImpl()));
 }
 
 static JSString* replaceMatchesGeneric(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExpObject* regExpObject, JSValue replacement)
@@ -680,12 +680,12 @@ static JSString* replaceMatchesGeneric(JSGlobalObject* globalObject, VM& vm, JSS
     return asString(result);
 }
 
-static JSString* replaceInOnePass(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExpObject* object, JSString* replacement, const String& replacementText, bool& hasReplaced)
+static JSString* replaceInOnePass(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExpObject* object, JSString* replacement, StringImpl* replacementText, bool& hasReplaced)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     hasReplaced = false;
     RegExp* regExp = object->regExp();
-    if (!regExp->global() || replacementText.find('$') != notFound)
+    if (!regExp->global() || find(replacementText, '$') != notFound)
         return nullptr;
     auto source = string->view(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -698,7 +698,7 @@ static JSString* replaceInOnePass(JSGlobalObject* globalObject, VM& vm, JSString
     if (matches.isEmpty())
         return string;
     Vector<Range<int32_t>, 64> kept;
-    bool removes = replacementText.isEmpty();
+    bool removes = isEmpty(replacementText);
     size_t endOfLastMatch = 0;
     for (size_t i = 0; i < matches.size(); i += 2) {
         if ((!removes || endOfLastMatch < matches[i]) && !kept.tryConstructAndAppend(endOfLastMatch, matches[i])) [[unlikely]]
@@ -965,7 +965,7 @@ static JSString* replaceByCompiledCode(JSGlobalObject* globalObject, VM& vm, JSS
     if (firstAnswer) {
         constexpr unsigned maxFlatLength = 256;
         if (length > maxFlatLength || firstAnswer->length() > maxFlatLength) {
-            String inserted = firstAnswer->value(globalObject);
+            RefPtr<StringImpl> inserted { firstAnswer->value(globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, nullptr);
             const std::array kept { Range<int32_t>(0, firstMatch.start), Range<int32_t>(firstMatch.end, length) };
             RELEASE_AND_RETURN(scope, jsSpliceSubstringsWithSeparators(globalObject, string, source, kept.data(), firstMatch.end < length ? 2 : 1, &inserted, 1));
@@ -976,7 +976,7 @@ static JSString* replaceByCompiledCode(JSGlobalObject* globalObject, VM& vm, JSS
     RefPtr<StringImpl> impl = hasRoom && replaced.tryAppendSource(endOfLastMatch, length) ? replaced.tryFinish() : nullptr;
     if (!impl) [[unlikely]]
         OUT_OF_MEMORY(globalObject, scope);
-    RELEASE_AND_RETURN(scope, jsString(vm, String { WTF::move(impl) }));
+    RELEASE_AND_RETURN(scope, jsString(vm, WTF::move(impl)));
 }
 
 JSString* tryReplaceByCompiledCode(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExpObject* regExpObject, JSObject* replacer, const CallData& callData)
@@ -995,7 +995,7 @@ static JSString* replaceMatches(JSGlobalObject* globalObject, VM& vm, JSString* 
             auto text = asString(replacement)->value(globalObject);
             RETURN_IF_EXCEPTION(scope, nullptr);
             bool hasReplaced;
-            JSString* result = replaceInOnePass(globalObject, vm, string, regExpObject, asString(replacement), text, hasReplaced);
+            JSString* result = replaceInOnePass(globalObject, vm, string, regExpObject, asString(replacement), text->get(), hasReplaced);
             RETURN_IF_EXCEPTION(scope, nullptr);
             if (hasReplaced)
                 return result;
@@ -1033,10 +1033,10 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringReplaceAllRegExp, JSCell*, (Instance*
     OPERATION_RETURN(scope, replaceMatches(globalObject, vm, subject, regExpObject, JSValue::decode(replacement)));
 }
 
-static JSString* replaceOneMatch(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, const String& replacement, MatchResult match, const int* offsets)
+static JSString* replaceOneMatch(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, StringImpl* replacement, MatchResult match, const int* offsets)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (replacement.isEmpty()) {
+    if (isEmpty(replacement)) {
         if (!match.start)
             return jsSubstringOfResolved(vm, string, match.end, source.length() - match.end);
         if (match.end == source.length())
@@ -1044,7 +1044,7 @@ static JSString* replaceOneMatch(JSGlobalObject* globalObject, VM& vm, JSString*
     }
     StringBuilder substituted(OverflowPolicy::RecordOverflow);
     StringView inserted = replacement;
-    if (size_t dollar = replacement.find('$'); dollar != notFound) {
+    if (size_t dollar = find(replacement, '$'); dollar != notFound) {
         substituteBackreferencesSlow(substituted, replacement, source, offsets, regExp, dollar);
         if (substituted.hasOverflowed()) [[unlikely]]
             OUT_OF_MEMORY(globalObject, scope);
@@ -1053,7 +1053,7 @@ static JSString* replaceOneMatch(JSGlobalObject* globalObject, VM& vm, JSString*
     auto result = tryMakeString(source.left(match.start), inserted, source.substring(match.end));
     if (!result) [[unlikely]]
         OUT_OF_MEMORY(globalObject, scope);
-    RELEASE_AND_RETURN(scope, jsString(vm, WTF::move(result)));
+    RELEASE_AND_RETURN(scope, jsString(vm, result.releaseImpl()));
 }
 
 static JSString* removeEveryMatch(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, MatchResult match)
@@ -1117,7 +1117,7 @@ static JSString* removeSurroundingSpaces(JSGlobalObject* globalObject, VM& vm, J
     RELEASE_AND_RETURN(scope, jsSubstringOfResolved(vm, string, inside.begin(), inside.distance()));
 }
 
-static JSString* replaceEveryMatchWithPlainText(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, JSString* replacement, const String& replacementText, MatchResult match)
+static JSString* replaceEveryMatchWithPlainText(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, JSString* replacement, StringImpl* replacementText, MatchResult match)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     Vector<Range<int32_t>, 16> kept;
@@ -1141,7 +1141,7 @@ static JSString* replaceEveryMatchWithPlainText(JSGlobalObject* globalObject, VM
     RELEASE_AND_RETURN(scope, jsSpliceSubstringsWithSeparator(globalObject, string, source, kept.span().data(), kept.size(), replacement, replacementText, matches));
 }
 
-static JSString* replaceEveryMatchWithTemplate(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, const String& replacementText, size_t dollar, MatchResult match, const int* offsets)
+static JSString* replaceEveryMatchWithTemplate(JSGlobalObject* globalObject, VM& vm, JSString* string, StringView source, RegExp* regExp, StringImpl* replacementText, size_t dollar, MatchResult match, const int* offsets)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     StringReplaceTemplateParts parts;
@@ -1159,7 +1159,7 @@ static JSString* replaceEveryMatchWithTemplate(JSGlobalObject* globalObject, VM&
     if (!match) {
         auto resolved = string->value(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        RELEASE_AND_RETURN(scope, jsString(globalObject, resolved->substringSharingImpl(0, first.start), firstReplacement.toString(), resolved->substringSharingImpl(first.end)));
+        RELEASE_AND_RETURN(scope, jsString(globalObject, substringSharingImpl(resolved, 0, first.start), firstReplacement.toString().impl(), substringSharingImpl(resolved, first.end)));
     }
 
     StringBuilder result(OverflowPolicy::RecordOverflow);
@@ -1180,10 +1180,10 @@ static JSString* replaceEveryMatchWithTemplate(JSGlobalObject* globalObject, VM&
     result.append(source.substring(endOfLastMatch));
     if (result.hasOverflowed()) [[unlikely]]
         OUT_OF_MEMORY(globalObject, scope);
-    RELEASE_AND_RETURN(scope, jsString(vm, result.toString()));
+    RELEASE_AND_RETURN(scope, jsString(vm, result.toString().impl()));
 }
 
-static JSString* replaceFromFirstMatch(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExp* regExp, JSString* replacement, const String& replacementText, const int* offsets)
+static JSString* replaceFromFirstMatch(JSGlobalObject* globalObject, VM& vm, JSString* string, RegExp* regExp, JSString* replacement, StringImpl* replacementText, const int* offsets)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto source = string->view(globalObject);
@@ -1193,9 +1193,9 @@ static JSString* replaceFromFirstMatch(JSGlobalObject* globalObject, VM& vm, JSS
     globalObject->regExpGlobalData().recordMatch(vm, globalObject, regExp, string, match, false);
     if (!regExp->global())
         RELEASE_AND_RETURN(scope, replaceOneMatch(globalObject, vm, string, source, regExp, replacementText, match, offsets));
-    if (replacementText.isEmpty())
+    if (isEmpty(replacementText))
         RELEASE_AND_RETURN(scope, removeEveryMatch(globalObject, vm, string, source, regExp, match));
-    size_t dollar = replacementText.find('$');
+    size_t dollar = find(replacementText, '$');
     if (dollar == notFound)
         RELEASE_AND_RETURN(scope, replaceEveryMatchWithPlainText(globalObject, vm, string, source, regExp, replacement, replacementText, match));
     RELEASE_AND_RETURN(scope, replaceEveryMatchWithTemplate(globalObject, vm, string, source, regExp, replacementText, dollar, match, offsets));
@@ -1213,23 +1213,23 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringReplaceRegExpString, JSCell*, (Instan
     auto replacementText = replacement->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     RegExp* pattern = regExpObject->regExp();
-    if (startOfFirstMatchPlusOne && replacementText->isEmpty() && matchesSurroundingSpaces(pattern))
+    if (startOfFirstMatchPlusOne && isEmpty(replacementText->get()) && matchesSurroundingSpaces(pattern))
         OPERATION_RETURN(scope, removeSurroundingSpaces(globalObject, vm, subject, pattern));
     bool isAtom = pattern->hasValidAtom();
     if (!startOfFirstMatchPlusOne) {
         bool hasReplaced;
-        JSString* result = replaceInOnePass(globalObject, vm, subject, regExpObject, replacement, replacementText, hasReplaced);
+        JSString* result = replaceInOnePass(globalObject, vm, subject, regExpObject, replacement, replacementText->get(), hasReplaced);
         OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
         if (hasReplaced)
             OPERATION_RETURN(scope, result);
     }
-    if (!startOfFirstMatchPlusOne || (isAtom && pattern->global() && replacementText->isEmpty()))
-        OPERATION_RETURN(scope, replaceUsingRegExpSearch(vm, globalObject, subject, regExpObject, callData, replacementText, replacement));
+    if (!startOfFirstMatchPlusOne || (isAtom && pattern->global() && isEmpty(replacementText->get())))
+        OPERATION_RETURN(scope, replaceUsingRegExpSearch(vm, globalObject, subject, regExpObject, callData, replacementText->get(), replacement));
     if (!isAtom)
-        OPERATION_RETURN(scope, replaceFromFirstMatch(globalObject, vm, subject, pattern, replacement, replacementText, vm.aotState().regExpMatchOutput.get()));
+        OPERATION_RETURN(scope, replaceFromFirstMatch(globalObject, vm, subject, pattern, replacement, replacementText->get(), vm.aotState().regExpMatchOutput.get()));
     int start = static_cast<int>(startOfFirstMatchPlusOne - 1);
     std::array offsets { start, start + static_cast<int>(pattern->atom().length()) };
-    OPERATION_RETURN(scope, replaceFromFirstMatch(globalObject, vm, subject, pattern, replacement, replacementText, offsets.data()));
+    OPERATION_RETURN(scope, replaceFromFirstMatch(globalObject, vm, subject, pattern, replacement, replacementText->get(), offsets.data()));
 }
 
 static bool cannotOverlapItself(std::span<const Latin1Character> text)

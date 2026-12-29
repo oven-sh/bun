@@ -265,7 +265,6 @@ public:
  * - ObservedResults
  * - ObservedType for right-hand-side
  * - ObservedType for left-hand-side
- * - a bit used by division to indicate whether a special fast path was taken
  */
 using BinaryArithProfileBase = uint16_t;
 class BinaryArithProfile : public ArithProfile<BinaryArithProfileBase> {
@@ -273,18 +272,13 @@ class BinaryArithProfile : public ArithProfile<BinaryArithProfileBase> {
     static constexpr uint32_t lhsObservedTypeShift = rhsObservedTypeShift + ObservedType::numBitsNeeded;
 
     static_assert(ObservedType::numBitsNeeded == 3, "We make a hard assumption about that here.");
+    static_assert((lhsObservedTypeShift + ObservedType::numBitsNeeded) <= sizeof(BinaryArithProfileBase) * 8, "Should fit in the underlying type.");
     static constexpr BinaryArithProfileBase clearRhsObservedTypeBitMask = static_cast<BinaryArithProfileBase>(~(0b111 << rhsObservedTypeShift));
     static constexpr BinaryArithProfileBase clearLhsObservedTypeBitMask = static_cast<BinaryArithProfileBase>(~(0b111 << lhsObservedTypeShift));
 
     static constexpr BinaryArithProfileBase observedTypeMask = (1 << ObservedType::numBitsNeeded) - 1;
 
 public:
-    static constexpr BinaryArithProfileBase specialFastPathBit = 1 << (lhsObservedTypeShift + ObservedType::numBitsNeeded);
-    static_assert((lhsObservedTypeShift + ObservedType::numBitsNeeded + 1) <= sizeof(BinaryArithProfileBase) * 8, "Should fit in the underlying type.");
-    static_assert(!(specialFastPathBit & ~clearLhsObservedTypeBitMask), "These bits should not intersect.");
-    static_assert(specialFastPathBit & clearLhsObservedTypeBitMask, "These bits should intersect.");
-    static_assert(static_cast<unsigned>(specialFastPathBit) > static_cast<unsigned>(static_cast<BinaryArithProfileBase>(~clearLhsObservedTypeBitMask)), "These bits should not intersect and specialFastPathBit should be a higher bit.");
-
     BinaryArithProfile()
         : ArithProfile<BinaryArithProfileBase> ()
     {
@@ -338,8 +332,6 @@ public:
         m_bits = bits;
         ASSERT(rhsObservedType() == type);
     }
-
-    bool tookSpecialFastPath() const { return m_bits & specialFastPathBit; }
 
     void lhsSawInt32() { setLhsObservedType(lhsObservedType().withInt32()); }
     void lhsSawNumber() { setLhsObservedType(lhsObservedType().withNumber()); }

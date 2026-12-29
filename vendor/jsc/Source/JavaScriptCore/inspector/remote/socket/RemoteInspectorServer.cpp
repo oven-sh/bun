@@ -36,11 +36,7 @@ namespace Inspector {
 
 RemoteInspectorServer& RemoteInspectorServer::singleton()
 {
-    static LazyNeverDestroyed<RemoteInspectorServer> shared;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        shared.construct();
-    });
+    static NeverDestroyed<RemoteInspectorServer> shared;
     return shared;
 }
 

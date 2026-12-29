@@ -132,7 +132,7 @@ WorkerPool::~WorkerPool()
                 worker->notify(locker);
         }
     }
-    for (auto& worker : m_workers)
+    for (Ref worker : m_workers)
         worker->finalize();
     ASSERT(!m_numberOfActiveWorkers);
 }

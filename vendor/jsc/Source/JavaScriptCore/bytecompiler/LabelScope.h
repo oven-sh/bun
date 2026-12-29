@@ -48,8 +48,8 @@ public:
     {
     }
 
-    Label& breakTarget() const { return m_breakTarget.get(); }
-    Label* continueTarget() const { return m_continueTarget.get(); }
+    Label& breakTarget() const LIFETIME_BOUND { return m_breakTarget.get(); }
+    Label* continueTarget() const LIFETIME_BOUND { return m_continueTarget.get(); }
 
     Type type() const { return m_type; }
     UniquedStringImpl* name() const { return m_name; }

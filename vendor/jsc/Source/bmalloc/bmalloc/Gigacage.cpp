@@ -149,6 +149,8 @@ void ensureGigacage()
             for (Kind kind : shuffledKinds) {
                 nextCage = alignTo(kind, nextCage);
                 void* gigacageBasePtr = reinterpret_cast<char*>(base) + nextCage;
+                // The JIT ORs the base into a masked pointer, so the base must not overlap the mask.
+                RELEASE_BASSERT(!(reinterpret_cast<uintptr_t>(gigacageBasePtr) & mask(kind)));
                 g_gigacageConfig.setBasePtr(kind, gigacageBasePtr);
                 nextCage = bump(kind, nextCage);
 

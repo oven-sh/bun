@@ -125,7 +125,7 @@ JSValue JSRegExpStringIterator::nextImpl(JSGlobalObject* globalObject)
         if (regExpObject)
             thisIndex = regExpObject->getLastIndex().toLength(globalObject);
         else {
-            JSValue lastIndexValue = regExp->get(globalObject, vm.propertyNames->lastIndex);
+            JSValue lastIndexValue = regExp->get(globalObject, Identifiers::lastIndexAtom());
             RETURN_IF_EXCEPTION(scope, { });
             thisIndex = lastIndexValue.toLength(globalObject);
         }
@@ -141,7 +141,7 @@ JSValue JSRegExpStringIterator::nextImpl(JSGlobalObject* globalObject)
             regExpObject->setLastIndex(globalObject, jsNumber(nextIndex), true);
         else {
             PutPropertySlot slot(regExp, true);
-            regExp->methodTable()->put(regExp, globalObject, vm.propertyNames->lastIndex, jsNumber(nextIndex), slot);
+            regExp->methodTable()->put(regExp, globalObject, Identifiers::lastIndexAtom(), jsNumber(nextIndex), slot);
         }
         RETURN_IF_EXCEPTION(scope, { });
     }

@@ -203,7 +203,7 @@ void AsyncGeneratorPrototype::finishCreation(VM& vm, JSGlobalObject* globalObjec
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    putDirectWithoutTransition(vm, vm.propertyNames->next, globalObject->asyncGeneratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::nextAtom(), globalObject->asyncGeneratorPrototypeNextFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
 }
 

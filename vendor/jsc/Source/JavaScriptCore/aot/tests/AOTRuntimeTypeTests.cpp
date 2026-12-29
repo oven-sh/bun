@@ -272,29 +272,29 @@ static void testLiteralStrings(LoadedProgram& program)
     uint32_t green = findText("green"_s);
     uint32_t wide = findText(japanese);
 
-    JSString* rope = jsString(program.realm(), jsString(vm, String("gre"_s)), jsString(vm, String("en"_s)));
-    JSString* otherRope = jsString(program.realm(), jsString(vm, String("gre"_s)), jsString(vm, String("ys"_s)));
-    JSString* base = jsString(vm, String("a red or blue light"_s));
+    JSString* rope = jsString(program.realm(), jsString(vm, String("gre"_s).releaseImpl()), jsString(vm, String("en"_s).releaseImpl()));
+    JSString* otherRope = jsString(program.realm(), jsString(vm, String("gre"_s).releaseImpl()), jsString(vm, String("ys"_s).releaseImpl()));
+    JSString* base = jsString(vm, String("a red or blue light"_s).releaseImpl());
     JSString* substring = jsSubstring(program.realm(), base, 2, 3);
     JSString* otherSubstring = jsSubstring(program.realm(), base, 9, 4);
     AOT_TEST_CHECK(rope->isRope() && otherRope->isRope() && substring->isSubstring() && otherSubstring->isSubstring());
 
     for (PrimitiveSet bit : { PrimitiveSet::String, PrimitiveSet::LiteralString }) {
         TypeRecord type({ bit }, { }, { red, green, wide });
-        for (JSValue listed : { JSValue(jsString(vm, String("red"_s))), JSValue(jsString(vm, String("green"_s))), JSValue(jsString(vm, japanese)), JSValue(rope), JSValue(substring) })
+        for (JSValue listed : { JSValue(jsString(vm, String("red"_s).releaseImpl())), JSValue(jsString(vm, String("green"_s).releaseImpl())), JSValue(jsString(vm, japanese.impl())), JSValue(rope), JSValue(substring) })
             AOT_TEST_CHECK(values.hasType(type, listed));
-        for (JSValue unlisted : { JSValue(jsString(vm, String("blue"_s))), JSValue(jsString(vm, String("re"_s))), JSValue(jsString(vm, String("redd"_s))), JSValue(jsEmptyString(vm)), JSValue(jsString(vm, japanese.left(1))), JSValue(otherRope), JSValue(otherSubstring) })
+        for (JSValue unlisted : { JSValue(jsString(vm, String("blue"_s).releaseImpl())), JSValue(jsString(vm, String("re"_s).releaseImpl())), JSValue(jsString(vm, String("redd"_s).releaseImpl())), JSValue(jsEmptyString(vm)), JSValue(jsString(vm, japanese.left(1).releaseImpl())), JSValue(otherRope), JSValue(otherSubstring) })
             AOT_TEST_CHECK(!values.hasType(type, unlisted));
         AOT_TEST_CHECK(!values.hasType(type, jsNumber(1)) && !values.hasType(type, jsUndefined()));
     }
     AOT_TEST_CHECK(rope->isRope() && otherRope->isRope());
 
     TypeRecord listWithoutBit({ PrimitiveSet::Integer }, { }, { red });
-    AOT_TEST_CHECK(!values.hasType(listWithoutBit, jsString(vm, String("red"_s))));
+    AOT_TEST_CHECK(!values.hasType(listWithoutBit, jsString(vm, String("red"_s).releaseImpl())));
 
     TypeRecord everyString(Primitives { PrimitiveSet::String });
     TypeRecord noString(Primitives { PrimitiveSet::LiteralString });
-    for (JSValue string : { JSValue(jsString(vm, String("red"_s))), JSValue(jsString(vm, String("blue"_s))), JSValue(jsEmptyString(vm)), JSValue(otherRope) }) {
+    for (JSValue string : { JSValue(jsString(vm, String("red"_s).releaseImpl())), JSValue(jsString(vm, String("blue"_s).releaseImpl())), JSValue(jsEmptyString(vm)), JSValue(otherRope) }) {
         AOT_TEST_CHECK(values.hasType(everyString, string));
         AOT_TEST_CHECK(!values.hasType(noString, string));
     }

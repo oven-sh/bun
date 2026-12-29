@@ -28,6 +28,7 @@
 #include "RememberedSlot.h"
 #include "StackManager.h"
 #include "TypedArrayType.h"
+#include <atomic>
 #include <span>
 #include <type_traits>
 #include <wtf/text/UniquedStringImpl.h>
@@ -60,6 +61,9 @@ struct ProgramSymbols;
 struct RecordedOptions;
 struct State;
 struct VMState;
+
+// The alias of AOTImageText.h, which this header does not include.
+using IdentifierSlot = std::atomic<UniquedStringImpl*>;
 
 enum class Receiver : uint8_t { Map, Set, RegExp, Buffer };
 static constexpr unsigned numberOfReceivers = 4;
@@ -138,17 +142,22 @@ struct InstanceHeader {
     JSCell* typeStrings[numberOfTypeStrings];
 };
 
+// The image's table of identifiers by hash (IdentifierTable), laid out so that machine code reads each word with one 64-bit load.
+// A multiply by entryPerHashUnit puts the bits of a hash in their place in an entry. Machine code uses the low halves of it and of numberMask.
+struct IdentifierProbeWords {
+    const uint32_t* slots;
+    const uint16_t* displacements;
+    uint64_t numberOfSlots;
+    uint64_t bucketMask;
+    uint64_t numberMask;
+    uint64_t entryPerHashUnit;
+};
+
 struct ImageWords {
     const uint8_t* code;
     const ProgramTables* tables;
-    union {
-        UniquedStringImpl* programIdentifiers;
-        const ImageStringRecord* stringRecords;
-    };
-    union {
-        uint64_t sizeOfProgramIdentifiers;
-        const uint32_t* lazyStringHeaderOffsets;
-    };
+    const ImageStringRecord* stringRecords;
+    const uint32_t* lazyStringHeaderOffsets;
     const uint32_t* stringWords;
     const uint32_t* stringConstants;
     const uint8_t* namesOfSitesByDistance;
@@ -171,11 +180,15 @@ struct ImageWords {
     const ReturnedCaptureData* returnedCaptures;
     uint64_t capacityOfReturnedCaptures;
     uint8_t* statics;
+    IdentifierSlot* identifierSlots;
+    IdentifierProbeWords identifierProbe;
 };
 
 struct LazyStringWords {
     uint8_t* headers;
-    uint64_t capacity;
+    // An identifier number that a stub sets aside while its register holds something else.
+    // It stands in this part because the words of the image are written once: a hardened build lets nothing write them afterwards.
+    uint64_t nameSetAside;
 };
 
 enum class InlineAllocation : unsigned { Promise, Map, BoundFunction, BigInt, RegExpObject, NullPrototypeObject, RegExpMatchesArray, Set, GetterSetter, Arguments, MappedArguments, DefaultFinalObject, SmallNullPrototypeObject, MapIterator, SetIterator, ArrayIterator, Proxy, WeakMap, WeakSet, FullPromiseReaction };
@@ -530,7 +543,7 @@ static_assert(Instance::offsetOfHeadersOfPrototypeSlotsOfOrdinaryConstructors + 
 static_assert(PrototypeChainFilter::numberOfFilters * sizeof(PrototypeChainFilter) <= InstanceLayout::bytesReservedForPrototypeChainFilters);
 static_assert(sizeof(GlobalBinding) == InstanceLayout::sizeOfGlobalBinding);
 static_assert(sizeof(TypedArrayAllocation) == 32);
-static_assert(sizeof(UniquedStringImpl) == 24, "The image holds a header of this size per identifier, and a stub scales an identifier number by it.");
+static_assert(sizeof(IdentifierProbeWords) == 6 * sizeof(uint64_t), "Machine code reads each of the six words with one 64-bit load.");
 
 JS_EXPORT_PRIVATE JSCell* livenessToken(Instance*);
 size_t numberOfRunningInstances(const VMState&);

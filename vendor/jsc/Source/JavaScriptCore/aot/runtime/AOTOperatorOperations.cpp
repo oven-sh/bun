@@ -91,7 +91,7 @@ static JSValue primitiveFromValueOf(JSGlobalObject* globalObject, JSObject* obje
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue function = object->get(globalObject, vm.propertyNames->valueOf);
+    JSValue function = object->get(globalObject, Identifiers::valueOfAtom());
     RETURN_IF_EXCEPTION(scope, { });
     CallData callData = JSC::getCallData(function);
     if (callData.type != CallData::Type::None) {
@@ -113,7 +113,7 @@ static ALWAYS_INLINE JSValue tryPrimitiveByString(Instance* instance, Object& ob
         return { };
     if (CallData callData = compiledCallDataOf(method); callData.type == CallData::Type::Compiled)
         RELEASE_AND_RETURN(scope, callCompiledCode(vm, asObject(method), callData, &object, nullptr, ArgList()));
-    if (method == globalObject->objectProtoToStringFunction() && isKnownAbsent(instance, object, vm.propertyNames->toStringTagSymbol))
+    if (method == globalObject->objectProtoToStringFunction() && isKnownAbsent(instance, object, Identifiers::toStringTagSymbol()))
         return vm.smallStrings.objectObjectString();
     return { };
 }
@@ -144,12 +144,12 @@ static ALWAYS_INLINE JSValue tryPrimitiveOfCompiledObject(Instance* instance, Ob
     VM& vm = *instance->vm;
     JSGlobalObject* globalObject = instance->globalObject;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const Slot* exotic = findReadWithoutCode(instance, object, vm.propertyNames->toPrimitiveSymbol);
+    const Slot* exotic = findReadWithoutCode(instance, object, Identifiers::toPrimitiveSymbol());
     if (!exotic)
         return { };
     if (exotic->kind != Slot::Kind::Absent)
         RELEASE_AND_RETURN(scope, tryPrimitiveByHint(instance, object, *exotic, hint));
-    JSCell* valueOf = findMethodWithoutCode(instance, object, vm.propertyNames->valueOf);
+    JSCell* valueOf = findMethodWithoutCode(instance, object, Identifiers::valueOfAtom());
     if (!valueOf)
         return { };
     if (valueOf != globalObject->objectProtoValueOfFunction()) {
@@ -160,7 +160,7 @@ static ALWAYS_INLINE JSValue tryPrimitiveOfCompiledObject(Instance* instance, Ob
         RETURN_IF_EXCEPTION(scope, { });
         if (!result.isObject()) [[likely]]
             return result;
-        JSValue function = object.get(globalObject, vm.propertyNames->toString);
+        JSValue function = object.get(globalObject, Identifiers::toStringAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (CallData callDataOfFunction = JSC::getCallData(function); callDataOfFunction.type != CallData::Type::None) {
             result = call(globalObject, function, callDataOfFunction, &object, ArgList());
@@ -171,7 +171,7 @@ static ALWAYS_INLINE JSValue tryPrimitiveOfCompiledObject(Instance* instance, Ob
         throwTypeError(globalObject, scope, "No default value"_s);
         return { };
     }
-    JSValue result = tryPrimitiveByString(instance, object, findMethodWithoutCode(instance, object, vm.propertyNames->toString));
+    JSValue result = tryPrimitiveByString(instance, object, findMethodWithoutCode(instance, object, Identifiers::toStringAtom()));
     RETURN_IF_EXCEPTION(scope, { });
     if (result && result.isObject()) [[unlikely]] {
         throwTypeError(globalObject, scope, "No default value"_s);
@@ -205,10 +205,9 @@ static ALWAYS_INLINE bool isCompiledFunction(JSValue value)
 static NEVER_INLINE bool isFunctionConvertedToText(JSGlobalObject* globalObject, JSObject* function)
 {
     VM& vm = globalObject->vm();
-    const CommonIdentifiers& names = *vm.propertyNames;
     JSObject* functionPrototype = globalObject->functionPrototype();
     JSObject* objectPrototype = globalObject->objectPrototype();
-    const std::array<UniquedStringImpl*, 3> conversions { names.toPrimitiveSymbol.impl(), names.valueOf.impl(), names.toString.impl() };
+    const std::array<UniquedStringImpl*, 3> conversions { Identifiers::toPrimitiveSymbol().impl(), Identifiers::valueOfAtom().impl(), Identifiers::toStringAtom().impl() };
     auto isAbsent = [&](JSObject* object, PropertyName name) {
         return !isValidOffset(object->structure()->get(vm, name));
     };
@@ -218,8 +217,8 @@ static NEVER_INLINE bool isFunctionConvertedToText(JSGlobalObject* globalObject,
         if (object->type() == CompiledClosureType ? uncheckedDowncast<Closure>(object)->mayHoldOwnProperties(vm, conversions) : !std::ranges::all_of(conversions, [&](UniquedStringImpl* name) { return isAbsent(object, PropertyName(name)); }))
             return false;
     }
-    return functionPrototype->getPrototypeDirect() == JSValue(objectPrototype) && isAbsent(functionPrototype, names.toPrimitiveSymbol) && isAbsent(objectPrototype, names.toPrimitiveSymbol) && isAbsent(functionPrototype, names.valueOf)
-        && isHostFunctionNamed(functionPrototype->getDirect(vm, names.toString), functionProtoFuncToString) && objectPrototype->getDirect(vm, names.valueOf) == globalObject->objectProtoValueOfFunction();
+    return functionPrototype->getPrototypeDirect() == JSValue(objectPrototype) && isAbsent(functionPrototype, Identifiers::toPrimitiveSymbol()) && isAbsent(objectPrototype, Identifiers::toPrimitiveSymbol()) && isAbsent(functionPrototype, Identifiers::valueOfAtom())
+        && isHostFunctionNamed(functionPrototype->getDirect(vm, Identifiers::toStringAtom()), functionProtoFuncToString) && objectPrototype->getDirect(vm, Identifiers::valueOfAtom()) == globalObject->objectProtoValueOfFunction();
 }
 
 NEVER_INLINE JSValue textIfFunction(JSGlobalObject* globalObject, JSValue function)
@@ -549,11 +548,11 @@ static ALWAYS_INLINE JSValue tryStringPrimitive(Instance* instance, Object& obje
     VM& vm = *instance->vm;
     JSGlobalObject* globalObject = instance->globalObject;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const Slot* exotic = findReadWithoutCode(instance, object, vm.propertyNames->toPrimitiveSymbol);
+    const Slot* exotic = findReadWithoutCode(instance, object, Identifiers::toPrimitiveSymbol());
     bool isOrdinary = exotic && exotic->kind == Slot::Kind::Absent;
     JSValue result;
     if (isOrdinary) [[likely]]
-        result = tryPrimitiveByString(instance, object, findMethodWithoutCode(instance, object, vm.propertyNames->toString));
+        result = tryPrimitiveByString(instance, object, findMethodWithoutCode(instance, object, Identifiers::toStringAtom()));
     else if (exotic)
         result = tryPrimitiveByHint(instance, object, *exotic, PreferString);
     RETURN_IF_EXCEPTION(scope, { });

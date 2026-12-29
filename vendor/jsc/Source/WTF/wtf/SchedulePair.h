@@ -54,8 +54,8 @@ public:
     NSRunLoop* nsRunLoop() const { return m_nsRunLoop.get(); }
 #endif
 
-    CFRunLoopRef runLoop() const { return m_runLoop.get(); }
-    CFStringRef mode() const { return m_mode.get(); }
+    CFRunLoopRef runLoop() const LIFETIME_BOUND { return m_runLoop.get(); }
+    CFStringRef mode() const LIFETIME_BOUND { return m_mode.get(); }
 
     WTF_EXPORT_PRIVATE bool operator==(const SchedulePair& other) const;
 

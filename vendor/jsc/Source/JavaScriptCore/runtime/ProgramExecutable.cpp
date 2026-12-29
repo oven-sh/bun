@@ -107,7 +107,13 @@ JSObject* ProgramExecutable::initializeGlobalProperties(VM& vm, JSGlobalObject* 
     OptionSet<CodeGenerationMode> codeGenerationMode = globalObject->defaultCodeGenerationMode();
 #if USE(BUN_JSC_ADDITIONS)
     UnlinkedProgramCodeBlock* unlinkedCodeBlock = nullptr;
-    if (precompiled && precompiled->codeGenerationMode() == codeGenerationMode) {
+    // The precompiled block is used if the lookup could have returned it: the CodeCache's key (SourceCodeFlags) has the
+    // CodeGenerationMode and the with-scope taint of the executable. Code generated without the taint gives a bare call an
+    // undefined `this`, and under a scope extension the call needs the object its callee was found on. A block of the other
+    // kind is left alone, and the lookup finds or generates the one for this executable. Strict mode, the other bit of the
+    // features, comes from the parse.
+    if (precompiled && precompiled->codeGenerationMode() == codeGenerationMode
+        && (precompiled->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature) == (lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature)) {
         unlinkedCodeBlock = precompiled;
         recordParseFromUnlinkedCodeBlock(this, source(), unlinkedCodeBlock);
     } else {
@@ -153,13 +159,14 @@ JSObject* ProgramExecutable::initializeGlobalProperties(VM& vm, JSGlobalObject* 
                 if (hasProperty) {
                     if (vm.allowRedeclaringSymbols()) [[unlikely]]
                         continue;
+                    RefPtr key = entry.key;
                     if (entry.value.isConst() && !vm.globalConstRedeclarationShouldThrow() && !isInStrictContext()) [[unlikely]] {
                         // We only allow "const" duplicate declarations under this setting.
                         // For example, we don't allow "let" variables to be overridden by "const" variables.
-                        if (globalLexicalEnvironment->isConstVariable(entry.key.get()))
+                        if (globalLexicalEnvironment->isConstVariable(key.get()))
                             continue;
                     }
-                    return createErrorForDuplicateGlobalVariableDeclaration(globalObject, entry.key.get());
+                    return createErrorForDuplicateGlobalVariableDeclaration(globalObject, key.get());
                 }
             }
 
@@ -168,7 +175,7 @@ JSObject* ProgramExecutable::initializeGlobalProperties(VM& vm, JSGlobalObject* 
             RETURN_IF_EXCEPTION(throwScope, nullptr);
             switch (status) {
             case GlobalPropertyLookUpStatus::NonConfigurable:
-                return createSyntaxError(globalObject, makeString("Can't create duplicate variable that shadows a global property: '"_s, StringView(entry.key.get()), '\''));
+                return createSyntaxError(globalObject, makeString("Can't create duplicate variable that shadows a global property: '"_s, StringView(entry.key.get()), '\'').impl());
 #if ENABLE(AOT)
             case GlobalPropertyLookUpStatus::Immutable:
                 return createSyntaxError(globalObject, withAOTErrorNote(makeString("Cannot declare '"_s, StringView(entry.key.get()), "': compiled code treats the global '"_s, StringView(entry.key.get()), "' as a constant, so a script can't shadow it with a top-level let, const or class"_s)));
@@ -195,7 +202,7 @@ JSObject* ProgramExecutable::initializeGlobalProperties(VM& vm, JSGlobalObject* 
                 bool hasProperty = globalLexicalEnvironment->hasProperty(globalObject, entry.key.get());
                 RETURN_IF_EXCEPTION(throwScope, nullptr);
                 if (hasProperty)
-                    return createErrorForDuplicateGlobalVariableDeclaration(globalObject, entry.key.get());
+                    return createErrorForDuplicateGlobalVariableDeclaration(globalObject, protect(entry.key.get()).get());
             }
         }
 
@@ -292,7 +299,7 @@ JSObject* ProgramExecutable::initializeGlobalProperties(VM& vm, JSGlobalObject* 
             ScopeOffset offset = symbolTable->takeNextScopeOffset(locker);
             SymbolTableEntry newEntry(VarOffset(offset), static_cast<unsigned>(entry.value.isConst() ? PropertyAttribute::ReadOnly : PropertyAttribute::None));
             newEntry.prepareToWatch();
-            symbolTable->add(locker, entry.key.get(), WTF::move(newEntry));
+            symbolTable->add(locker, protect(entry.key.get()).get(), WTF::move(newEntry));
             
             ScopeOffset offsetForAssert = globalLexicalEnvironment->addVariables(1, jsTDZValue());
             RELEASE_ASSERT(offsetForAssert == offset);

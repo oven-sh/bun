@@ -58,14 +58,14 @@ public:
     // address.
     inline bool requiresSimpleAddr() const;
 
-    const HeapRange& range() const { return m_range; }
+    const HeapRange& range() const LIFETIME_BOUND { return m_range; }
     void setRange(const HeapRange& range) { m_range = range; }
     
     // This is an alias for range.
     const HeapRange& accessRange() const { return range(); }
     void setAccessRange(const HeapRange& range) { setRange(range); }
     
-    const HeapRange& fenceRange() const { return m_fenceRange; }
+    const HeapRange& fenceRange() const LIFETIME_BOUND { return m_fenceRange; }
     void setFenceRange(const HeapRange& range) { m_fenceRange = range; }
 
     Mutability readsMutability() const { return m_readsMutability; }

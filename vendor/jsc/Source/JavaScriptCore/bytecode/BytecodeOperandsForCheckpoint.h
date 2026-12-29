@@ -83,6 +83,7 @@ inline void validateGeneratorFrameSlots(CodeType codeType, JSCell* frame, unsign
     });
 }
 
+// Keep in sync with LowLevelInterpreter64.asm.
 // FIXME: Pass the rank to the functor so callers stop tracking m_valueProfile themselves.
 template<typename Block, typename Bytecode, typename Functor>
 void forEachLiveGeneratorLocal(Block* codeBlock, const Bytecode& bytecode, const Functor& functor)

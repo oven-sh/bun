@@ -718,7 +718,10 @@ static ALWAYS_INLINE bool areEqualIgnoringCase(char32_t expected, char32_t actua
         return true;
     if (!isUnicodeMode && (isASCII(expected) || isASCII(actual)))
         return toASCIIUpper(expected) == toASCIIUpper(actual);
-    return areCanonicallyEquivalent(expected, actual, isUnicodeMode ? CanonicalMode::Unicode : CanonicalMode::UCS2);
+    if (isUnicodeMode)
+        return areUnicodeCanonicallyEquivalent(expected, actual);
+    ASSERT(U_IS_BMP(expected) && U_IS_BMP(actual));
+    return areUCS2CanonicallyEquivalent(static_cast<char16_t>(expected), static_cast<char16_t>(actual));
 }
 
 static constexpr char32_t noCharacter = std::numeric_limits<char32_t>::max();

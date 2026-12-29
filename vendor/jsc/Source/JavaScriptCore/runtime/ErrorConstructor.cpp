@@ -44,13 +44,13 @@ void ErrorConstructor::finishCreation(VM& vm, ErrorPrototype* errorPrototype)
 {
     JSGlobalObject* globalObject = errorPrototype->realm();
 
-    Base::finishCreation(vm, 1, vm.propertyNames->Error.string(), PropertyAdditionMode::WithoutStructureTransition);
+    Base::finishCreation(vm, 1, Identifiers::ErrorAtom().string(), PropertyAdditionMode::WithoutStructureTransition);
     // ECMA 15.11.3.1 Error.prototype
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, errorPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectWithoutTransition(vm, vm.propertyNames->stackTraceLimit, jsNumber(Options::defaultErrorStackTraceLimit()), static_cast<unsigned>(PropertyAttribute::None));
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), errorPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::stackTraceLimitAtom(), jsNumber(Options::defaultErrorStackTraceLimit()), static_cast<unsigned>(PropertyAttribute::None));
 
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->captureStackTrace, errorConstructorCaptureStackTrace, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("isError"_s, errorConstructorIsError, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, ErrorIsErrorIntrinsic);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::captureStackTraceAtom(), errorConstructorCaptureStackTrace, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::isErrorAtom(), errorConstructorIsError, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, ErrorIsErrorIntrinsic);
 }
 
 // ECMA 15.9.3
@@ -109,10 +109,10 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorCaptureStackTrace, (JSGlobalObject* glo
             return encodedJSUndefined();
     }
 
-    JSValue stack = jsString(vm, Interpreter::stackTraceAsString(vm, stackTrace));
-    if (!object->putDirect(vm, vm.propertyNames->stack, stack, static_cast<unsigned>(PropertyAttribute::DontEnum))) [[unlikely]] {
+    JSValue stack = jsString(vm, Interpreter::stackTraceAsString(vm, stackTrace).impl());
+    if (!object->putDirect(vm, Identifiers::stackAtom(), stack, static_cast<unsigned>(PropertyAttribute::DontEnum))) [[unlikely]] {
         scope.release();
-        object->methodTable()->defineOwnProperty(object, globalObject, vm.propertyNames->stack, PropertyDescriptor(stack, static_cast<unsigned>(PropertyAttribute::DontEnum)), true);
+        object->methodTable()->defineOwnProperty(object, globalObject, Identifiers::stackAtom(), PropertyDescriptor(stack, static_cast<unsigned>(PropertyAttribute::DontEnum)), true);
     }
 
     return encodedJSUndefined();

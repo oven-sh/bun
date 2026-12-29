@@ -42,7 +42,6 @@
 #include <JavaScriptCore/RegisterAtOffsetList.h>
 #include <JavaScriptCore/WasmAddressType.h>
 #include <JavaScriptCore/WasmMemoryInformation.h>
-#include <JavaScriptCore/WasmName.h>
 #include <JavaScriptCore/WasmNameSection.h>
 #include <JavaScriptCore/WasmOps.h>
 #include <JavaScriptCore/WasmTypeDefinition.h>
@@ -89,66 +88,42 @@ public:
 
     unsigned argumentCount() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> unsigned {
-                return signature->argumentCount();
-            },
-            [](Type) -> unsigned {
-                return 0;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->argumentCount();
+        return 0;
     }
 
     unsigned returnCount() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> unsigned {
-                return signature->returnCount();
-            },
-            [](Type type) -> unsigned {
-                return type.isVoid() ? 0 : 1;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->returnCount();
+        return std::get<Type>(m_storage).isVoid() ? 0 : 1;
     }
 
     Type argumentType(unsigned index) const
     {
-        return WTF::switchOn(m_storage,
-            [&](const RTT* signature) -> Type {
-                ASSERT(index < signature->argumentCount());
-                return signature->argumentType(index);
-            },
-            [](Type) -> Type {
-                RELEASE_ASSERT_NOT_REACHED();
-                return Types::Void;
-            }
-        );
+        const RTT* const* signature = std::get_if<const RTT*>(&m_storage);
+        RELEASE_ASSERT(signature);
+        ASSERT(index < (*signature)->argumentCount());
+        return (*signature)->argumentType(index);
     }
 
     Type returnType(unsigned index) const
     {
-        return WTF::switchOn(m_storage,
-            [&](const RTT* signature) -> Type {
-                ASSERT(index < signature->returnCount());
-                return signature->returnType(index);
-            },
-            [](Type type) -> Type {
-                ASSERT(!type.isVoid());
-                return type;
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage)) {
+            ASSERT(index < (*signature)->returnCount());
+            return (*signature)->returnType(index);
+        }
+        Type type = std::get<Type>(m_storage);
+        ASSERT(!type.isVoid());
+        return type;
     }
 
     bool hasReturnedV128() const
     {
-        return WTF::switchOn(m_storage,
-            [](const RTT* signature) -> bool {
-                return signature->hasReturnedV128();
-            },
-            [](Type type) -> bool {
-                return type.isV128();
-            }
-        );
+        if (const RTT* const* signature = std::get_if<const RTT*>(&m_storage))
+            return (*signature)->hasReturnedV128();
+        return std::get<Type>(m_storage).isV128();
     }
 
     bool holdsRTT() const { return std::holds_alternative<const RTT*>(m_storage); }
@@ -282,7 +257,7 @@ inline bool isInternalref(Type type)
             return false;
         }
     }
-    return TypeInformation::getCanonicalRTT(type.index())->kind() != RTTKind::Function;
+    return TypeInformation::canonicalRTT(type.index()).kind() != RTTKind::Function;
 }
 
 inline bool isI31ref(Type type)
@@ -413,9 +388,7 @@ inline bool isSubtypeIndex(TypeIndex sub, TypeIndex parent)
     if (sub == parent)
         return true;
 
-    auto subRTT = TypeInformation::getCanonicalRTT(sub);
-    auto parentRTT = TypeInformation::getCanonicalRTT(parent);
-    return subRTT->isStrictSubRTT(parentRTT.get());
+    return TypeInformation::canonicalRTT(sub).isStrictSubRTT(TypeInformation::canonicalRTT(parent));
 }
 
 bool isSubtype(Type, Type);
@@ -430,19 +403,19 @@ inline bool isSubtypeSlow(Type sub, Type parent)
         if (isRefWithTypeIndex(parent))
             return isSubtypeIndex(sub.index(), parent.index());
 
-        Ref<const RTT> subRTT = TypeInformation::getCanonicalRTT(sub.index());
+        const RTT& subRTT = TypeInformation::canonicalRTT(sub.index());
 
         if ((isAnyref(parent) || isEqref(parent)))
-            return subRTT->kind() != RTTKind::Function;
+            return subRTT.kind() != RTTKind::Function;
 
         if (isArrayref(parent))
-            return subRTT->kind() == RTTKind::Array;
+            return subRTT.kind() == RTTKind::Array;
 
         if (isStructref(parent))
-            return subRTT->kind() == RTTKind::Struct;
+            return subRTT.kind() == RTTKind::Struct;
 
         if (isFuncref(parent))
-            return subRTT->kind() == RTTKind::Function;
+            return subRTT.kind() == RTTKind::Function;
     }
 
     if ((isI31ref(sub) || isStructref(sub) || isArrayref(sub)) && (isAnyref(parent) || isEqref(parent)))
@@ -630,20 +603,18 @@ inline ASCIILiteral makeString(ExternalKind kind)
 
 struct Import {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Import);
-    const Name module;
-    const Name field;
+    const AtomString module;
+    const AtomString field;
     ExternalKind kind;
     unsigned kindIndex; // Index in the vector of the corresponding kind.
 };
 
 struct Export {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Export);
-    const Name field;
+    const AtomString field;
     ExternalKind kind;
     unsigned kindIndex; // Index in the vector of the corresponding kind.
 };
-
-String makeString(const Name& characters);
 
 struct GlobalInformation {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(GlobalInformation);
@@ -672,15 +643,75 @@ struct GlobalInformation {
     } initialBits;
 };
 
+enum class SectionPayloadLifetime : uint8_t {
+    RetainedInModule,
+    Temporary,
+};
+
+class BorrowedOrOwnedBytes {
+public:
+    BorrowedOrOwnedBytes() = default;
+    explicit BorrowedOrOwnedBytes(std::span<const uint8_t> borrowed)
+        : m_storage(borrowed)
+    { }
+    explicit BorrowedOrOwnedBytes(Vector<uint8_t>&& owned)
+        : m_storage(WTF::move(owned))
+    { }
+
+    static std::optional<BorrowedOrOwnedBytes> tryCreate(std::span<const uint8_t> bytes, SectionPayloadLifetime lifetime)
+    {
+        if (lifetime == SectionPayloadLifetime::RetainedInModule)
+            return BorrowedOrOwnedBytes(bytes);
+        Vector<uint8_t> owned;
+        if (!owned.tryAppend(bytes))
+            return std::nullopt;
+        return BorrowedOrOwnedBytes(WTF::move(owned));
+    }
+
+    std::span<const uint8_t> span() const LIFETIME_BOUND
+    {
+        if (auto* borrowed = std::get_if<std::span<const uint8_t>>(&m_storage))
+            return *borrowed;
+        return std::get<Vector<uint8_t>>(m_storage).span();
+    }
+    const uint8_t* data() const LIFETIME_BOUND { return span().data(); }
+    size_t size() const { return span().size(); }
+    const uint8_t& operator[](size_t index) const LIFETIME_BOUND { return span()[index]; }
+    operator std::span<const uint8_t>() const LIFETIME_BOUND { return span(); }
+
+private:
+    Variant<std::span<const uint8_t>, Vector<uint8_t>> m_storage { std::span<const uint8_t> { } };
+};
+
 struct FunctionData {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(FunctionData);
+
+    static constexpr uint8_t usesSIMDBit = 1 << 0;
+    static constexpr uint8_t finishedValidatingBit = 1 << 1;
+
+    class AtomicFlags {
+    public:
+        AtomicFlags() = default;
+        AtomicFlags(AtomicFlags&& other)
+            : m_value(other.m_value.loadRelaxed())
+        { }
+        AtomicFlags& operator=(AtomicFlags&& other)
+        {
+            m_value.storeRelaxed(other.m_value.loadRelaxed());
+            return *this;
+        }
+
+        uint8_t load() const { return m_value.load<MemoryOrder::Acquire>(); }
+        void setBits(uint8_t bits) const { m_value.exchangeOr<MemoryOrder::Release>(bits); }
+
+    private:
+        mutable Atomic<uint8_t> m_value { 0 };
+    };
+
     size_t start;
     size_t end;
-    Vector<uint8_t> data;
-    bool usesSIMD : 1 { false };
-    bool usesExceptions : 1 { false };
-    bool usesAtomics : 1 { false };
-    bool finishedValidating : 1 { false };
+    BorrowedOrOwnedBytes data;
+    AtomicFlags flags;
 };
 
 class I32InitExpr {
@@ -749,7 +780,8 @@ struct Segment {
 class Segments {
 public:
     // Only a module with a Data Count section names its segments by index.
-    bool tryReserve(size_t numberOfSegments, size_t numberOfBytes, size_t numberOfIndices);
+    // Bytes that the module retains are not copied: the buffer holds a pointer to them in their place.
+    bool tryReserve(size_t numberOfSegments, size_t numberOfBytes, size_t numberOfIndices, SectionPayloadLifetime);
     [[nodiscard]] bool tryAppend(const Segment&);
 
     size_t size() const { return m_size; }
@@ -762,8 +794,12 @@ public:
         Segment segment { Segment::Kind::Active, 0, I32InitExpr::constValue(header.offset), { } };
         if (header.size & hasLongHeaderBit) [[unlikely]]
             readLongHeader(place, segment);
-        segment.bytes = m_buffer.subspan(place, size);
-        place += size;
+        if (m_borrowsBytes)
+            segment.bytes = unsafeMakeSpan(read<const uint8_t*>(place), size);
+        else {
+            segment.bytes = m_buffer.subspan(place, size);
+            place += size;
+        }
         return segment;
     }
     Segment operator[](size_t index) const
@@ -801,6 +837,7 @@ private:
     Vector<uint32_t> m_segmentOffsets;
     size_t m_size { 0 };
     bool m_hasIndices { false };
+    bool m_borrowsBytes { false };
 };
 
 struct Element {
@@ -900,8 +937,8 @@ private:
     
 struct CustomSection {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(CustomSection);
-    Name name;
-    Vector<uint8_t> payload;
+    String name;
+    BorrowedOrOwnedBytes payload;
 };
 
 enum class NameType : uint8_t {
@@ -909,7 +946,7 @@ enum class NameType : uint8_t {
     Function = 1,
     Local = 2,
 };
-    
+
 template<typename Int>
 inline bool isValidNameType(Int val)
 {

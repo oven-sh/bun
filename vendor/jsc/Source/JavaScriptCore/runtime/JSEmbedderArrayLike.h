@@ -35,7 +35,7 @@ class JSEmbedderArrayLike : public JSDestructibleObject {
 public:
     using Base = JSDestructibleObject;
 
-    EmbedderArrayLike& embeddedArrayLike() const { return m_embeddedArrayLike; }
+    EmbedderArrayLike& embeddedArrayLike() const LIFETIME_BOUND { return m_embeddedArrayLike; }
 
 protected:
     JSEmbedderArrayLike(VM& vm, Structure* structure, Ref<EmbedderArrayLike>&& embeddedArrayLike)

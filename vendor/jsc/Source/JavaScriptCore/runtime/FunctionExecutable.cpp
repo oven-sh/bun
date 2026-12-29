@@ -159,7 +159,7 @@ FunctionExecutable* FunctionExecutable::fromGlobalCode(const Identifier& name, J
     if (!unlinkedExecutable)
         return nullptr;
 
-    auto* executable = unlinkedExecutable->link(globalObject->vm(), nullptr, source, overrideLineNumber);
+    auto* executable = unlinkedExecutable->link(globalObject->vm(), nullptr, source, globalObject, overrideLineNumber);
     if (overrideLineNumber == overrideLineNumberNotFound) {
         if (executable)
             globalObject->cachedFunctionExecutableForFunctionConstructor(executable);

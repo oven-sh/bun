@@ -90,6 +90,7 @@ public:
 
     enum State { NotKnown, Compiling, Compiled };
     State compilationState(VM&, JITCompilationKey);
+    bool isCompiled(VM&, JITCompilationKey);
 
     State completeAllReadyPlansForVM(VM&, JITCompilationKey = JITCompilationKey());
 
@@ -142,7 +143,7 @@ private:
     template<typename MatchFunction>
     void removeMatchingPlansForVM(VM&, NOESCAPE const MatchFunction&);
 
-    State removeAllReadyPlansForVM(VM&, Vector<Ref<JITPlan>, 8>&, JITCompilationKey);
+    State removeAllReadyPlansForVM(VM&, Vector<Ref<JITPlan>, 8>&, JITCompilationKey, bool* shouldYield = nullptr);
 
     void dump(const AbstractLocker&, PrintStream&) const;
 

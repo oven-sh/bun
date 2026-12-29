@@ -25,43 +25,36 @@
 
 #pragma once
 
-#include <wtf/Compiler.h>
-#include <wtf/Noncopyable.h>
-#include <wtf/Platform.h>
+#if ENABLE(LIB_JSC_TOOLS)
 
-#if (OS(LINUX) || OS(FREEBSD) || OS(HURD)) && (COMPILER(GCC) || COMPILER(CLANG))
-#define HAVE_WEAK_LSAN 1
-#endif
+#include "MyaCommandRegistry.h"
+#include "MyaSession.h"
 
-#if HAVE(WEAK_LSAN)
-extern "C" {
-__attribute__((weak)) void __lsan_disable(void);
-__attribute__((weak)) void __lsan_enable(void);
-}
-#endif
+namespace Mya {
 
-namespace WTF {
+class Lexer;
 
-class ScopedLeakSanitizerDisabler {
-    WTF_MAKE_NONCOPYABLE(ScopedLeakSanitizerDisabler);
+// mya's command line: its arguments, then the interactive shell, which reads
+// lines and runs the commands they name.
+class Shell {
 public:
-    ScopedLeakSanitizerDisabler()
-    {
-#if HAVE(WEAK_LSAN)
-        if (__lsan_disable)
-            __lsan_disable();
-#endif
-    }
+    Shell();
 
-    ~ScopedLeakSanitizerDisabler()
-    {
-#if HAVE(WEAK_LSAN)
-        if (__lsan_enable)
-            __lsan_enable();
-#endif
-    }
+    int run(int argc, char** argv);
+
+private:
+    static constexpr const char* prompt = ">>> ";
+
+    enum class ContinuationAction { Continue, Exit, Error };
+    ContinuationAction parseArguments(int argc, char** argv);
+    void replayHistory(const char* line, Lexer);
+    void handleLine(const char* line);
+    void runInteractive();
+
+    Session m_session;
+    CommandRegistry m_registry;
 };
 
-} // namespace WTF
+} // namespace Mya
 
-using WTF::ScopedLeakSanitizerDisabler;
+#endif // ENABLE(LIB_JSC_TOOLS)

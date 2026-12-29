@@ -142,9 +142,6 @@ WTF_EXTERN_C_END
 
 WTF_EXTERN_C_BEGIN
 
-extern const char * const XPC_ACTIVITY_RANDOM_INITIAL_DELAY;
-extern const char * const XPC_ACTIVITY_REQUIRE_NETWORK_CONNECTIVITY;
-
 #if HAVE(XPC_CONNECTION_COPY_INVALIDATION_REASON)
 extern char * xpc_connection_copy_invalidation_reason(xpc_connection_t connection);
 #endif
@@ -202,6 +199,7 @@ void xpc_connection_send_message_with_reply(xpc_connection_t, xpc_object_t, disp
 void xpc_connection_set_event_handler(xpc_connection_t, xpc_handler_t);
 void xpc_connection_set_target_queue(xpc_connection_t, dispatch_queue_t);
 XPC_RETURNS_RETAINED xpc_object_t xpc_dictionary_create(const char*  const* keys, const xpc_object_t*, size_t count);
+XPC_RETURNS_RETAINED xpc_object_t xpc_dictionary_create_empty(void);
 XPC_RETURNS_RETAINED xpc_object_t xpc_dictionary_create_reply(xpc_object_t);
 int xpc_dictionary_dup_fd(xpc_object_t, const char* key);
 xpc_connection_t xpc_dictionary_get_remote_connection(xpc_object_t);
@@ -210,7 +208,9 @@ const char* xpc_dictionary_get_string(xpc_object_t, const char* key);
 uint64_t xpc_dictionary_get_uint64(xpc_object_t, const char* key);
 xpc_object_t xpc_dictionary_get_value(xpc_object_t, const char* key);
 void xpc_dictionary_set_bool(xpc_object_t, const char* key, bool value);
+void xpc_dictionary_set_double(xpc_object_t, const char* key, double value);
 void xpc_dictionary_set_fd(xpc_object_t, const char* key, int fd);
+void xpc_dictionary_set_int64(xpc_object_t, const char* key, int64_t value);
 void xpc_dictionary_set_string(xpc_object_t, const char* key, const char* string);
 void xpc_dictionary_set_uint64(xpc_object_t, const char* key, uint64_t value);
 void xpc_dictionary_set_data(xpc_object_t, const char *key, const void *bytes,

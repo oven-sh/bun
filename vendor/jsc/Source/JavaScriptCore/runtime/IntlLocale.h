@@ -53,14 +53,14 @@ public:
 
     void initializeLocale(JSGlobalObject*, const String& tag, JSValue optionsValue);
     void initializeLocale(JSGlobalObject*, JSValue tagValue, JSValue optionsValue);
-    const String& maximal();
-    const String& minimal();
-    const String& toString();
-    const String& baseName();
-    const String& language();
-    const String& script();
-    const String& region();
-    const String& variants();
+    const String& maximal() LIFETIME_BOUND;
+    const String& minimal() LIFETIME_BOUND;
+    const String& toString() LIFETIME_BOUND;
+    const String& baseName() LIFETIME_BOUND;
+    const String& language() LIFETIME_BOUND;
+    const String& script() LIFETIME_BOUND;
+    const String& region() LIFETIME_BOUND;
+    const String& variants() LIFETIME_BOUND;
 
     const String& calendar();
     const String& caseFirst();

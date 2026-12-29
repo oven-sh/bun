@@ -155,6 +155,7 @@ public:
     bool isClassConstructorFunction() const { return m_unlinkedExecutable->isClassConstructorFunction(); }
     const Identifier& name() { return m_unlinkedExecutable->name(); }
     const Identifier& ecmaName() { return m_unlinkedExecutable->ecmaName(); }
+    const Identifier& ecmaOrInferredName() const { return m_unlinkedExecutable->ecmaOrInferredName(); }
     // Unlike name() / ecmaName(), also callable from the collector's end phase (ErrorInstance::computeErrorInfo's stack traces).
     String nameWithoutGC() { return m_unlinkedExecutable->nameWithoutGC(); }
     String ecmaNameWithoutGC() { return m_unlinkedExecutable->ecmaNameWithoutGC(); }
@@ -249,7 +250,7 @@ public:
 
     DECLARE_EXPORT_INFO;
 
-    InferredValue<JSFunction>& singleton()
+    InferredValue<JSFunction>& singleton() LIFETIME_BOUND
     {
         return m_singleton;
     }
@@ -284,6 +285,7 @@ public:
     TemplateObjectMap& ensureTemplateObjectMap(VM&);
 
     void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
+    bool hasDeadWeakReferenceAtGCEnd(VM&);
 
     JSString* toString(JSGlobalObject*);
     JSString* asStringConcurrently() const

@@ -111,7 +111,7 @@ static ISO8601::ExactTime systemUTCEpochNanoseconds(JSGlobalObject* globalObject
 
     double epochMilliseconds = timeClip(overriddenDateNow);
     if (std::isnan(epochMilliseconds)) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString("Overridden current time "_s, overriddenDateNow, " ms is outside of supported range for Temporal.Now"_s));
+        throwRangeError(globalObject, scope, makeString("Overridden current time "_s, overriddenDateNow, " ms is outside of supported range for Temporal.Now"_s).impl());
         return { };
     }
 
@@ -137,7 +137,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalNowFuncInstant, (JSGlobalObject* globalObject, 
 JSC_DEFINE_HOST_FUNCTION(temporalNowFuncTimeZoneId, (JSGlobalObject* globalObject, CallFrame*))
 {
     VM& vm = globalObject->vm();
-    return JSValue::encode(jsNontrivialString(vm, vm.dateCache.defaultTimeZone().toString()));
+    return JSValue::encode(jsNontrivialString(vm, vm.dateCache.defaultTimeZone().toString().impl()));
 }
 
 // Resolve the timezone argument for Temporal.Now.* functions.

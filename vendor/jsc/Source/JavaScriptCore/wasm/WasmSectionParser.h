@@ -39,10 +39,11 @@ namespace JSC::Wasm {
 
 class SectionParser final : public Parser<void> {
 public:
-    SectionParser(std::span<const uint8_t> data, size_t offsetInSource, ModuleInformation& info)
+    SectionParser(std::span<const uint8_t> data, size_t offsetInSource, ModuleInformation& info, SectionPayloadLifetime payloadLifetime)
         : Parser(data)
         , m_offsetInSource(offsetInSource)
         , m_info(info)
+        , m_payloadLifetime(payloadLifetime)
     {
     }
 
@@ -96,6 +97,7 @@ private:
 
     size_t m_offsetInSource;
     const Ref<ModuleInformation> m_info;
+    const SectionPayloadLifetime m_payloadLifetime;
     // Parser-local scaffolding for the type section. Only populated during
     // parseType(); the base class's m_typeSectionState pointer references
     // this member for the duration of that call.

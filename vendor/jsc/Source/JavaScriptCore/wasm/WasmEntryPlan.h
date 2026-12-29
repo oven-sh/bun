@@ -66,7 +66,7 @@ public:
         if (Options::enableWasmDebugger()) [[unlikely]] {
             // Skip if already populated by the streaming path (StreamingCompiler::addBytes).
             if (m_moduleInformation->debugInfo->source.isEmpty())
-                m_moduleInformation->debugInfo->takeSource(WTF::move(m_source));
+                m_moduleInformation->debugInfo->takeSource(Vector<uint8_t>(m_moduleInformation->retainedBinary()));
         }
 #endif
         return WTF::move(m_moduleInformation);
@@ -105,6 +105,7 @@ private:
     class ThreadCountHolder;
     friend class ThreadCountHolder;
     friend class StreamingPlan;
+    friend class StreamingCompiler;
 
 protected:
     // For some reason friendship doesn't extend to parent classes...
@@ -123,7 +124,7 @@ protected:
     // workers can still report a lower-index failure.
     void failFunctionCompilation(FunctionCodeIndex, String&& errorMessage, CompilationError = CompilationError::Default) WTF_REQUIRES_LOCK(m_lock);
 
-    virtual bool prepareImpl() = 0;
+    virtual void prepareImpl() = 0;
     virtual void compileFunction(FunctionCodeIndex functionIndex) = 0;
     virtual void didCompleteCompilation() WTF_REQUIRES_LOCK(m_lock) = 0;
 
@@ -143,7 +144,6 @@ protected:
 
     void generateStubsIfNecessary() WTF_REQUIRES_LOCK(m_lock);
 
-    Vector<uint8_t> m_source;
     Vector<MacroAssemblerCodeRef<WasmEntryPtrTag>> m_wasmToWasmExitStubs;
     Vector<MacroAssemblerCodeRef<WasmEntryPtrTag>> m_wasmToJSExitStubs;
 

@@ -51,7 +51,7 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTag, (JSGlobalObject* globalObjec
         return throwVMTypeError(globalObject, scope, "WebAssembly.Tag constructor expects the tag type as the first argument."_s);
 
     JSValue tagTypeValue = callFrame->argument(0);
-    JSValue signatureObject = tagTypeValue.get(globalObject, Identifier::fromString(vm, "parameters"_s));
+    JSValue signatureObject = tagTypeValue.get(globalObject, Identifiers::parametersAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     if (!signatureObject.isObject())
@@ -115,7 +115,7 @@ Structure* WebAssemblyTagConstructor::createStructure(VM& vm, JSGlobalObject* gl
 void WebAssemblyTagConstructor::finishCreation(VM& vm, WebAssemblyTagPrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Tag"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 WebAssemblyTagConstructor::WebAssemblyTagConstructor(VM& vm, Structure* structure)

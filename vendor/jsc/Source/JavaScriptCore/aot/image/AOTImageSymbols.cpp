@@ -559,7 +559,7 @@ void writeMapFile(const UTF8CString& path, const Typed::Program& program, const 
         name = makeString(name, '.', number);
 
     Vector<uint8_t> rows = encodeRowsOfMapFile(program, built);
-    if (FileSystem::overwriteEntireFile(name, rows.span()) != rows.size())
+    if (FileSystem::overwriteEntireFile(name.impl(), rows.span()) != rows.size())
         dataLogLn("AOT: cannot write the map file ", name);
 }
 

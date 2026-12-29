@@ -26,18 +26,16 @@
 
 #include "DeferredWorkTimer.h"
 #include "JSPromise.h"
-#include <wtf/Condition.h>
 #include <wtf/HashMap.h>
 #include <wtf/Lock.h>
 #include <wtf/SentinelLinkedList.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/TimeWithDynamicClockType.h>
 
 namespace JSC {
 
 enum class AtomicsWaitType : uint8_t { Sync, Async };
 enum class AtomicsWaitValidation : uint8_t { Pass, Fail };
-
-class WaiterList;
 
 class Waiter final : public WTF::BasicRawSentinelNode<Waiter>, public ThreadSafeRefCounted<Waiter> {
     WTF_MAKE_TZONE_ALLOCATED(Waiter);
@@ -45,13 +43,6 @@ class Waiter final : public WTF::BasicRawSentinelNode<Waiter>, public ThreadSafe
 public:
     Waiter(VM*);
     Waiter(JSPromise*);
-    ~Waiter();
-
-    // Sync waiter only; any thread. Wake the VM's thread if it is parked in Atomics.wait /
-    // memory.atomic.wait so that it sees the termination request that was just fired.
-    void notifyOfTerminationRequest();
-    // Sync waiter only; its own thread, holding the lock of the list it is (un)parking on.
-    void setParkedList(RefPtr<WaiterList>&&);
 
     bool isAsync() const
     {
@@ -69,11 +60,11 @@ public:
         return m_globalObject;
     }
 
-    Condition& condition()
-    {
-        ASSERT(!m_isAsync);
-        return m_condition;
-    }
+    // shouldStop() is checked under ParkingLot's bucket lock, which notify() also takes, so a notifier can
+    // change what shouldStop() reads and then call notify() without holding listLock.
+    template<typename Functor>
+    void waitUntil(Lock& listLock, const TimeWithDynamicClockType& timeout, NOESCAPE const Functor& shouldStop) WTF_REQUIRES_LOCK(listLock);
+    void notify();
 
     RefPtr<DeferredWorkTimer::Ticket> ticket(const AbstractLocker&) const
     {
@@ -125,10 +116,6 @@ private:
     JSGlobalObject* m_globalObject { nullptr };
     ThreadSafeWeakPtr<DeferredWorkTimer::Ticket> m_ticket { nullptr };
     RefPtr<RunLoop::DispatchTimer> m_timer { nullptr };
-    Condition m_condition;
-    // Sync waiter only: the list it is parked on, for notifyOfTerminationRequest() to lock.
-    Lock m_parkedListLock;
-    RefPtr<WaiterList> m_parkedList WTF_GUARDED_BY_LOCK(m_parkedListLock);
     bool m_isAsync { false };
 };
 

@@ -41,7 +41,7 @@ void StringIteratorPrototype::finishCreation(VM& vm, JSGlobalObject* globalObjec
 {
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->next, stringIteratorProtoFuncNext, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, JSStringIteratorNextIntrinsic);
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::nextAtom(), stringIteratorProtoFuncNext, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, JSStringIteratorNextIntrinsic);
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
 }
 

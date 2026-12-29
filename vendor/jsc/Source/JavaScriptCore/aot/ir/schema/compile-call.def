@@ -71,7 +71,6 @@ record ObfuscatedSiteRecord abi { function: UInt32 site: UInt32 location: Source
 enum CompileAction { Compile VerifyOnly CheckOnly }
 enum Architecture { ARM64 X86_64 }
 enum ReferenceWidth { Wide Narrow }
-enum ImageForm { Absolute PositionIndependent }
 flags CheckSet { VerifyEachPass Validate ValidateBackEnd ValidateReferences VerifyEachStage ValidateReferenceGuards FlowFixpoint UsedValuesAreListed ClaimsToBackEnd MovedLoads DecidedComparisons SpillSlots AllocatedRegisters ClaimsOfFlow KeepGoing ReplayFinalLoopVisits RepeatFittingLoopVisits FlowMonotonicity }
 flags ReportSet { Flow Symbols Allocations AccessCounts Uses InlinedStrings }
 flags TestingSwitch { IgnoreBranchHints IgnoreExpectedTypes DelayFlowRules DelayOtherFlowRules ShuffleExpectedTypes AssumeNullishHostResults CheckProofsAtRunTime AssumeUnknownCallsReturnUndefined ForceStraightCompilation CheckProofsAtEntries CheckProofsAtEntriesAndFields DisableFrameCells CheckBoundsAtRunTime AssumeIndexesInBounds CheckEffectsAtRunTime UnderstateEffects AssumeCalleesRetainNothing AssumeArgumentsNeverEscape ShuffleBlockFrequencies FailSpeculations WidenFlowNodes ShuffleChoices DisableLaterUnitSpeculation CheckWalkAtRunTime ForceFallbackBlockOrder ForceWalkMode AbortLoopVisits DropLengthCheckedReads AssumeInvariantLoopBounds AssumeGuardsAndFacts SkipFencesAfterLateStores AssumeUInt32Dividends IgnoreAlternativeOverloads IgnoreFreshArrayEscapes MisroundLoopBounds SkipInt32Reboxing MisfoldBranchInSweep DropEdgeInSweep CheckBoundsInEmittersOnly SkipUnrollEntryChecks SkipUnrollTripCountCheck CheckHoistedCallsAtRunTime AssumeInlineBuiltinsPure AssumeNoNaNStores UseGenericOwnKeyReads MisidentifyHoistedReadOperands SkipUnrolledShapeChecks TreatEqualIntegersAsLess AssumeInvariantArrayStorage IgnoreMarksInShapeChecks IgnoreDormantMemberUpdates TreatMemberCalleesAsUnknown MisplaceUncheckedAccesses DisableFamilyReadShortcut CheckDictionaryReadProofs DropPatchOnlySaves MisplaceUncheckedReads AssumeSpillSlotsDead IgnoreEscapeAfterUnknownCall TreatLiteralFieldsAsDefined OverstateTypedArrayLength CheckResultFreshnessAtRunTime WaitInWalk }
@@ -79,7 +78,7 @@ flags FaultInjection { IgnoreCollectorSpillReads MisplaceHoistedArrayStorage Ass
 flags AdmittedCode { Inspector ReplacedBuiltins }
 flags ExcludedCode { EvaluatedText FunctionSource CodeOutsideImage HostEvaluatedText ForeignCalls ForeignCallsOfUnseenCode LibraryText FeaturesNamedAtRunTime UnlistedGlobals }
 flags OutputOptions { Obfuscate RunsInSeveralRealms KeepsFunctionNames RecordsOrder }
-record TargetOptions abi { features: UInt64 featuresRetainedByName: UInt64[8] architecture: Architecture referenceWidth: ReferenceWidth imageForm: ImageForm reserved: UInt32 }
+record TargetOptions abi { features: UInt64 featuresRetainedByName: UInt64[8] architecture: Architecture referenceWidth: ReferenceWidth reserved: UInt32[2] }
 record CompileOptions abi {
     target: TargetOptions sizeClassProgression: Double removedFeatures: UInt64[8] executableIdentity: UInt8[16] size: UInt32
     action: CompileAction checks: CheckSet reports: ReportSet testing: TestingSwitch injectedFaults: FaultInjection
@@ -95,7 +94,6 @@ word "verify-only" sets action VerifyOnly
 word "check-only" sets action CheckOnly
 word "testing" "<name>,.." "testing switch" custom applyTesting listTestingSwitches
 word "references" "narrow|wide" "reference width" names target::referenceWidth Narrow Wide
-word "image-form" "absolute|position-independent" "image form" names target::imageForm Absolute PositionIndependent
 word "cpu" "<name>" "CPU" custom applyCPU listCPUs
 word "threads" "<n>" number threadCount "the number of threads is at least 1"
 word "report" "<name>,.." "report" names reports

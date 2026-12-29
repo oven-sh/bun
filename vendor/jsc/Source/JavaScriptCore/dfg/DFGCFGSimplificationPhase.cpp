@@ -160,8 +160,10 @@ public:
                     
                     // Switch on constant -> jettison all other targets and merge.
                     Node* terminal = block->terminal();
-                    if (terminal->child1()->hasConstant()) {
-                        FrozenValue* value = terminal->child1()->constant();
+                    if (terminal->child1()->hasConstant() || terminal->child1()->hasLazyJSValue()) {
+                        LazyJSValue value = terminal->child1()->hasConstant()
+                            ? LazyJSValue(terminal->child1()->constant())
+                            : terminal->child1()->lazyJSValue();
                         TriState found = TriState::False;
                         BasicBlock* targetBlock = nullptr;
                         for (unsigned i = data->cases.size(); found == TriState::False && i--;) {

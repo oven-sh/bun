@@ -563,13 +563,13 @@ static JSObject* prototypeHolderIfMade(VM& vm, State& state, const LayoutData& c
     if (JSObject* prototype = state.objects->classes.classPrototypeIfExists(classLayout))
         return prototype;
     Closure* classObject = registeredClassObjectOf(state, classLayout);
-    JSValue stored = classObject ? classObject->getDirect(vm, vm.propertyNames->prototype) : JSValue();
+    JSValue stored = classObject ? classObject->getDirect(vm, Identifiers::prototypeAtom()) : JSValue();
     return stored && stored.isObject() ? asObject(stored) : nullptr;
 }
 
 bool ClassTable::inheritsFromAbove(const LayoutData& classLayout, const LayoutData& relinkedClass, ClassSide side, uint32_t name) const
 {
-    std::optional<uint32_t> constructorKey = side == ClassSide::Prototype ? identifiersOf(m_state.instance).numberOf(m_state.instance.vm->propertyNames->constructor.impl()) : std::nullopt;
+    std::optional<uint32_t> constructorKey = side == ClassSide::Prototype ? identifiersOf(m_state.instance).numberOf(Identifiers::constructorAtom().impl()) : std::nullopt;
     for (const LayoutData* declaring = &classLayout;; declaring = assumedBaseOf(*declaring)) {
         RELEASE_ASSERT(declaring);
         if (declaresMember(*declaring, side, name) || (name == constructorKey && isDefinedByClass(*declaring)))
@@ -987,14 +987,13 @@ static size_t numberOfComputedNameMembersInProperty(State& state, std::span<cons
     return static_cast<size_t>(hasGetter) + hasSetter;
 }
 
-static bool isImplicitMemberOfClassHolder(VM& vm, ClassSide side, UniquedStringImpl* uid)
+static bool isImplicitMemberOfClassHolder(ClassSide side, UniquedStringImpl* uid)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
     switch (side) {
     case ClassSide::Prototype:
-        return uid == names.constructor.impl();
+        return uid == Identifiers::constructorAtom().impl();
     case ClassSide::Static:
-        return uid == names.prototype.impl() || uid == names.name.impl() || uid == names.length.impl();
+        return uid == Identifiers::prototypeAtom().impl() || uid == Identifiers::nameAtom().impl() || uid == Identifiers::lengthAtom().impl();
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
@@ -1126,7 +1125,7 @@ static StateOfClassHolder stateOfClassHolder(VM& vm, State& state, const LayoutD
                 namesThatDiffer.add(key);
             return true;
         }
-        if (isImplicitMemberOfClassHolder(vm, side, entry.key())) {
+        if (isImplicitMemberOfClassHolder(side, entry.key())) {
             namesThatDiffer.someSeesAccesses |= side == ClassSide::Prototype && ClassTable::seesAccesses(vm, entry.key(), entry.attributes());
             return true;
         }
@@ -1235,7 +1234,7 @@ void ClassTable::defineLinkedSubclasses(VM& vm, const LayoutData& classLayout)
         JSObject* parent = base ? classPrototypeIfExists(*base) : nullptr;
         if (parent && !isDefinedByClass(*current) && !isClassOfCreatedObjects(*current) && !classPrototypeIfExists(*current)) {
             auto* function = dynamicDowncast<Closure>(m_state.objects->closures.closureIfCreated(FunctionID(current->classData().classConstructor)));
-            JSValue prototype = function ? function->getDirect(vm, vm.propertyNames->prototype) : JSValue();
+            JSValue prototype = function ? function->getDirect(vm, Identifiers::prototypeAtom()) : JSValue();
             bool isLinked = prototype && prototype.isObject() && asObject(prototype)->getPrototypeDirect() == JSValue(parent);
             if (isLinked && !overridesGuardedMemberOfBase(vm, m_state, *current, asObject(prototype)))
                 defineClassOfConstructorFunction(vm, *current);
@@ -1252,7 +1251,7 @@ static bool holdsClassObjectUnderConstructor(VM& vm, State& state, const LayoutD
         return false;
     constexpr unsigned attributesOfNoPlainValue = PropertyAttribute::Accessor | PropertyAttribute::CustomAccessor | PropertyAttribute::CustomValue;
     unsigned attributes = 0;
-    JSValue held = prototype->getDirect(vm, vm.propertyNames->constructor, attributes);
+    JSValue held = prototype->getDirect(vm, Identifiers::constructorAtom(), attributes);
     return held && !(attributes & attributesOfNoPlainValue) && held.isCell() && held.asCell() == registeredClassObjectOf(state, classLayout);
 }
 
@@ -1391,7 +1390,7 @@ static bool isLastMemberCreatedAtDefinition(const LayoutData& classLayout, Class
 
 static NameOnPrototypeHolder findNameOnPrototypeHolder(VM& vm, State& state, const LayoutData& classLayout, UniquedStringImpl* uid, std::optional<uint32_t> key)
 {
-    if (uid == vm.propertyNames->constructor.impl() || (key && declaresMember(classLayout, ClassSide::Prototype, *key)))
+    if (uid == Identifiers::constructorAtom().impl() || (key && declaresMember(classLayout, ClassSide::Prototype, *key)))
         return NameOnPrototypeHolder::Found;
     const ClassTable& classes = state.objects->classes;
     JSObject* holder = prototypeHolderIfMade(vm, state, classLayout);
@@ -1473,7 +1472,7 @@ void ClassTable::armMemberGuards(VM& vm, const LayoutData& layout, ClassSide sid
         namesThatDifferAbove = { };
     }
 
-    if (std::optional<uint32_t> constructorKey = identifiersOf(m_state.instance).numberOf(vm.propertyNames->constructor.impl()); constructorKey && side == ClassSide::Prototype && !isMadeAsDeclared && !isDefinedByClass(layout) && !holdsClassObjectUnderConstructor(vm, m_state, layout, holder))
+    if (std::optional<uint32_t> constructorKey = identifiersOf(m_state.instance).numberOf(Identifiers::constructorAtom().impl()); constructorKey && side == ClassSide::Prototype && !isMadeAsDeclared && !isDefinedByClass(layout) && !holdsClassObjectUnderConstructor(vm, m_state, layout, holder))
         namesThatDiffer.add(constructorKey);
     addNamesThatLookupsComeToAbove(layout, side, namesThatDifferAbove, namesThatDiffer);
     Vector<uint32_t, 4> lateMembers;
@@ -1548,7 +1547,7 @@ const LayoutData* ClassTable::classOfHolderLeftOut(JSObject* holder, ClassSide& 
     const LayoutData* layout = classObject->classData();
     if (!layout || !isDefinedByClass(*layout) || !everyGuardHasEnded(*layout))
         return nullptr;
-    JSValue prototype = classObject->getDirect(vm, vm.propertyNames->prototype);
+    JSValue prototype = classObject->getDirect(vm, Identifiers::prototypeAtom());
     if (!prototype || (side == ClassSide::Prototype && prototype != JSValue(holder)))
         return nullptr;
     return layout;
@@ -1566,14 +1565,13 @@ void ClassTable::didChangeMember(const LayoutData& layout, ClassSide side, Uniqu
     removeCheckedHolder(layout, side);
     if (hasNoGuardLeft(layout, side))
         return;
-    if (side == ClassSide::Prototype || uid == m_state.instance.vm->propertyNames->prototype.impl())
+    if (side == ClassSide::Prototype || uid == Identifiers::prototypeAtom().impl())
         forgetWhatCreatedFieldsHide();
     if (m_memberBeingDefined.classLayout && m_memberBeingDefined.classLayout->index == layout.index && m_memberBeingDefined.side == side && m_memberBeingDefined.uid == uid)
         return;
     if (!layout.classData().guardsHoldWhileClear && !isDefinedByClass(layout) && !classPrototypeIfExists(layout))
         return;
-    const CommonIdentifiers& names = *m_state.instance.vm->propertyNames;
-    if (side == ClassSide::Static && (uid == names.name.impl() || uid == names.length.impl()) && !hasStaticMethodNamed(layout, uid))
+    if (side == ClassSide::Static && (uid == Identifiers::nameAtom().impl() || uid == Identifiers::lengthAtom().impl()) && !hasStaticMethodNamed(layout, uid))
         return;
     std::optional<uint32_t> key = identifiersOf(m_state.instance).numberOf(uid);
     if (side == ClassSide::Static && key && m_state.objects->layouts.staticField(layout, *key) && !m_state.objects->layouts.staticMethod(layout, *key))
@@ -1683,7 +1681,7 @@ static void throwChangeOfClassHolderTakenBack(VM& vm, State& state, HolderMutati
     {
         auto scope = DECLARE_THROW_SCOPE(vm);
         if (!scope.exception())
-            throwTypeError(state.instance.globalObject, scope, changeThatCompiledCodeRulesOutMessage(change()));
+            throwTypeError(state.instance.globalObject, scope, changeThatCompiledCodeRulesOutMessage(change()).impl());
     }
     RELEASE_ASSERT(owesNoCheck.exception());
 }
@@ -1754,8 +1752,7 @@ static bool isHolderOfSideOfClass(const ClassTable& classes, JSObject* object, c
 
 bool ClassTable::nobodyHearsOfValueUnder(const LayoutData& layout, ClassSide side, UniquedStringImpl* uid) const
 {
-    const CommonIdentifiers& names = *m_state.instance.vm->propertyNames;
-    if (uid->isSymbol() || uid == names.prototype.impl() || uid == names.name.impl() || uid == names.length.impl() || parseIndex(PropertyName(uid)))
+    if (uid->isSymbol() || uid == Identifiers::prototypeAtom().impl() || uid == Identifiers::nameAtom().impl() || uid == Identifiers::lengthAtom().impl() || parseIndex(PropertyName(uid)))
         return false;
     if (!hasNoGuardLeft(layout, side) && !m_sidesWhereNamesEnded.get(indexOfGuard(layout, side)))
         return false;
@@ -1790,10 +1787,9 @@ bool ClassTable::someGuardMayName(const LayoutData& layout, ClassSide side, uint
 
 bool ClassTable::dependsOnValueUnder(const LayoutData& layout, ClassSide side, UniquedStringImpl* uid) const
 {
-    const CommonIdentifiers& names = *m_state.instance.vm->propertyNames;
-    if (uid->isSymbol() || uid == names.constructor.impl() || uid == names.underscoreProto.impl() || parseIndex(PropertyName(uid)))
+    if (uid->isSymbol() || uid == Identifiers::constructorAtom().impl() || uid == Identifiers::underscoreProtoAtom().impl() || parseIndex(PropertyName(uid)))
         return true;
-    if (side == ClassSide::Static && (uid == names.prototype.impl() || uid == names.name.impl() || uid == names.length.impl()))
+    if (side == ClassSide::Static && (uid == Identifiers::prototypeAtom().impl() || uid == Identifiers::nameAtom().impl() || uid == Identifiers::lengthAtom().impl()))
         return true;
     std::optional<uint32_t> key = identifiersOf(m_state.instance).numberOf(uid);
     if (key && m_state.tables.someClassGuardNames(*key) && (!subclassesInClassRecord(m_tables, layout).empty() || !guardsOfNameInClassRecord(m_tables, layout, side, *key).empty()))
@@ -1826,14 +1822,14 @@ void ClassTable::reportReplacementsOnHolder(VM& vm, const LayoutData& layout, Cl
 
 bool ClassTable::addsStaticUnobserved(VM& vm, const Closure& classObject, const LayoutData& layout, Structure* before, UniquedStringImpl* uid) const
 {
-    if (!hasNoGuardLeft(layout, ClassSide::Static) || uid->isSymbol() || isImplicitMemberOfClassHolder(vm, ClassSide::Static, uid) || parseIndex(PropertyName(uid)) || !closureAdmitsName(vm, &classObject, uid))
+    if (!hasNoGuardLeft(layout, ClassSide::Static) || uid->isSymbol() || isImplicitMemberOfClassHolder(ClassSide::Static, uid) || parseIndex(PropertyName(uid)) || !closureAdmitsName(vm, &classObject, uid))
         return false;
     std::optional<uint32_t> key = identifiersOf(m_state.instance).numberOf(uid);
     for (const LayoutData* current = &layout; current; current = assumedBaseOf(*current)) {
         if (hasComputedMemberNames(*current) || (key && declaresMember(*current, ClassSide::Static, *key)))
             return false;
     }
-    JSValue prototype = classObject.getDirect(vm, vm.propertyNames->prototype);
+    JSValue prototype = classObject.getDirect(vm, Identifiers::prototypeAtom());
     if (!prototype || !prototype.isObject() || !before->storedPrototype().isObject())
         return false;
     JSObject* parent = asObject(before->storedPrototype());
@@ -1893,7 +1889,7 @@ bool ClassTable::memberMayBeOverwritten(const LayoutData& layout, ClassSide side
 
 void ClassTable::noteReplacedMember(VM& vm, const LayoutData& layout, ClassSide side, JSObject* holder, UniquedStringImpl* uid)
 {
-    if (side != ClassSide::Prototype || vm.aotState().instances.size() != 1 || isCompiledObject(holder) || uid->isSymbol() || parseIndex(PropertyName(uid)) || isImplicitMemberOfClassHolder(vm, side, uid) || !m_lateMembers.isEmpty())
+    if (side != ClassSide::Prototype || vm.aotState().instances.size() != 1 || isCompiledObject(holder) || uid->isSymbol() || parseIndex(PropertyName(uid)) || isImplicitMemberOfClassHolder(side, uid) || !m_lateMembers.isEmpty())
         return;
     if ((!hasNoGuardLeft(layout, side) && !m_sidesWhereNamesEnded.get(indexOfGuard(layout, side))) || m_memberBeingDefined.classLayout || m_classDefinedFromRecord)
         return;
@@ -1927,7 +1923,7 @@ void ClassTable::holdMemberToProof(VM& vm, const LayoutData& layout, ClassSide s
         return;
     if (m_memberBeingDefined.classLayout && m_memberBeingDefined.classLayout->index == layout.index && m_memberBeingDefined.side == side && m_memberBeingDefined.uid == uid)
         return;
-    if ((uid->isSymbol() && static_cast<SymbolImpl*>(uid)->isPrivate()) || parseIndex(PropertyName(uid)) || isImplicitMemberOfClassHolder(vm, side, uid) || isCompiledObject(holder))
+    if ((uid->isSymbol() && static_cast<SymbolImpl*>(uid)->isPrivate()) || parseIndex(PropertyName(uid)) || isImplicitMemberOfClassHolder(side, uid) || isCompiledObject(holder))
         return;
 
     std::optional<uint32_t> key = identifiersOf(m_state.instance).numberOf(uid);
@@ -1973,7 +1969,7 @@ void ClassTable::holdMemberToProof(VM& vm, const LayoutData& layout, ClassSide s
         return;
 
     if (!isDeclaredInRow) {
-        bool isOwnHasInstance = layout.classData().classObjectLacksHasInstance && uid == vm.propertyNames->hasInstanceSymbol.impl();
+        bool isOwnHasInstance = layout.classData().classObjectLacksHasInstance && uid == Identifiers::hasInstanceSymbol().impl();
         if ((side == ClassSide::Prototype || isOwnHasInstance) && !holdsWhatIsFoundAbove(vm, holder, uid, value, attributes))
             stopUnlessStaticFieldMayAnswer(HolderMutation::AddName);
         return;
@@ -2082,9 +2078,9 @@ void ClassTable::didFreezeHolder(VM& vm, const LayoutData& layout, ClassSide sid
     });
 }
 
-bool ClassTable::seesAccesses(VM& vm, UniquedStringImpl* uid, unsigned attributes)
+bool ClassTable::seesAccesses(VM&, UniquedStringImpl* uid, unsigned attributes)
 {
-    return (attributes & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue) || uid == vm.propertyNames->underscoreProto.impl();
+    return (attributes & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue) || uid == Identifiers::underscoreProtoAtom().impl();
 }
 
 bool ClassTable::holdsMemberOfRecordUnder(VM& vm, const LayoutData& layout, ClassSide side, JSObject* holder, UniquedStringImpl* uid) const
@@ -2370,7 +2366,7 @@ bool ClassTable::takesObjectsLaidBelowPrototype(VM& vm, const LayoutData& instan
     bool mayHideMembers = std::ranges::all_of(between, [&](JSObject* object) {
         unsigned attributes = 0;
         Object* compiled = compiledObjectOrNull(object);
-        JSValue constructor = compiled ? compiled->getDirectFromNativeCode(vm, vm.propertyNames->constructor.impl(), &attributes) : object->getDirect(vm, vm.propertyNames->constructor);
+        JSValue constructor = compiled ? compiled->getDirectFromNativeCode(vm, Identifiers::constructorAtom().impl(), &attributes) : object->getDirect(vm, Identifiers::constructorAtom());
         JSObject* function = constructor ? constructor.getObject() : nullptr;
         auto* classObject = function ? dynamicDowncast<Closure>(function) : nullptr;
         if (function && !classObject && !isOfLibrary && function->structure()->realm() == realm) {
@@ -2391,7 +2387,7 @@ bool ClassTable::takesObjectsLaidBelowPrototype(VM& vm, const LayoutData& instan
         if (!key)
             return;
         names.append(*key);
-        if (mayHideMembers || name == vm.propertyNames->constructor.impl())
+        if (mayHideMembers || name == Identifiers::constructorAtom().impl())
             return;
         ChainWalk above = walkChain({ realm, between.last()->structure(), nullptr, ChainWalkMode::MayAllocate, ChainWalkUse::UsedAtOnce }, name);
         hidesMember |= above.result != ChainWalkResult::Absent;

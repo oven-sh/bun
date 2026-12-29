@@ -98,7 +98,7 @@ inline size_t JSValue::toTypedArrayIndex(JSGlobalObject* globalObject, ASCIILite
     double d = toNumber(globalObject);
     RETURN_IF_EXCEPTION(scope, 0);
     if (d <= -1) {
-        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative: "_s, d)));
+        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " cannot be negative: "_s, d).impl()));
         return 0;
     }
 
@@ -106,7 +106,7 @@ inline size_t JSValue::toTypedArrayIndex(JSGlobalObject* globalObject, ASCIILite
         return asInt32();
 
     if (d > static_cast<double>(MAX_ARRAY_BUFFER_SIZE)) {
-        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " too large: "_s, d)));
+        throwException(globalObject, scope, createRangeError(globalObject, makeString(errorName, " too large: "_s, d).impl()));
         return 0;
     }
 
@@ -183,7 +183,7 @@ inline std::optional<int32_t> JSValue::tryGetAsInt32()
     return std::nullopt;
 }
 
-template <typename Base> String HandleConverter<Base, Unknown>::getString(JSGlobalObject* globalObject) const
+template <typename Base> RefPtr<StringImpl> HandleConverter<Base, Unknown>::getString(JSGlobalObject* globalObject) const
 {
     return jsValue().getString(globalObject);
 }
@@ -197,11 +197,11 @@ ALWAYS_INLINE Identifier JSValue::toPropertyKey(JSGlobalObject* globalObject) co
         RELEASE_AND_RETURN(scope, asString(*this)->toIdentifier(globalObject));
 
     JSValue primitive = toPrimitive(globalObject, PreferString);
-    RETURN_IF_EXCEPTION(scope, vm.propertyNames->emptyIdentifier);
+    RETURN_IF_EXCEPTION(scope, Identifiers::emptyIdentifier());
 #if ENABLE(AOT)
     if (isObject() && vm.mayLockBuiltins()) [[unlikely]] {
         AOT::checkNameGivenByBuiltinFunction(globalObject, asCell(), primitive);
-        RETURN_IF_EXCEPTION(scope, vm.propertyNames->emptyIdentifier);
+        RETURN_IF_EXCEPTION(scope, Identifiers::emptyIdentifier());
     }
 #endif
     if (primitive.isSymbol())

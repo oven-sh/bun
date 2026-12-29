@@ -184,3 +184,9 @@ endif ()
 target_compile_options(WTF PRIVATE $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>)
 
 WEBKIT_ADD_PREFIX_HEADER(WTF WTFPrefix.h PREFIX_LANGUAGES CXX OBJCXX PREFIX_NO_CODEGEN)
+
+WEBKIT_COPY_FILES(WTF_CopySwiftAvailabilityMacrosScript
+    DESTINATION ${WTF_SCRIPTS_DIR}
+    FILES ../Scripts/generate-swift-availability-macros
+    FLATTENED
+)

@@ -42,11 +42,11 @@ class IPIntPlan final : public EntryPlan {
 public:
     // No: the function bodies are kept and validated even if an image of this process holds the module's code.
     enum class UsesCodeInImage : bool { No, Yes };
-    JS_EXPORT_PRIVATE IPIntPlan(VM&, Vector<uint8_t>&&, CompilerMode, CompletionTask&&, UsesCodeInImage = UsesCodeInImage::Yes);
+    JS_EXPORT_PRIVATE IPIntPlan(VM&, Vector<uint8_t>&&, CompilerMode, ValidationMode, CompletionTask&&, UsesCodeInImage = UsesCodeInImage::Yes);
     // The bytes are read only until the constructor returns.
-    IPIntPlan(VM&, std::span<const uint8_t>, CompilerMode, CompletionTask&&);
+    IPIntPlan(VM&, std::span<const uint8_t>, CompilerMode, ValidationMode, CompletionTask&&);
     IPIntPlan(VM&, Ref<ModuleInformation>, Ref<IPIntCallees>, CompletionTask&&);
-    IPIntPlan(VM&, Ref<ModuleInformation>, CompilerMode, CompletionTask&&); // For StreamingCompiler.
+    IPIntPlan(VM&, Ref<ModuleInformation>, CompilerMode, ValidationMode, CompletionTask&&);
 
     Ref<IPIntCallees> takeCallees()
     {
@@ -66,7 +66,7 @@ public:
     // Whether more than one thread can have a part of what is left to do. False with the code in an image, where nothing is
     // left to compile, and where one call of work() takes every function: EntryPlan::compileFunctions() hands out at least
     // wasmSmallPartialCompileLimit bytes.
-    bool hasWorkForSeveralThreads() const { return hasWork() && !hasCodeInImage() && m_moduleInformation->totalFunctionSize() >= Options::wasmSmallPartialCompileLimit(); }
+    bool hasWorkForSeveralThreads() const { return hasWork() && !prefersSynchronousExecution() && !hasCodeInImage() && m_moduleInformation->totalFunctionSize() >= Options::wasmSmallPartialCompileLimit(); }
 
     bool didReceiveFunctionData(FunctionCodeIndex, const FunctionData&) final;
 
@@ -76,15 +76,18 @@ public:
     void didCompileFunctionInStreaming();
     void didFailInStreaming(String&&);
 
+    bool prefersSynchronousExecution() const final { return m_lazyParsing; }
+
 private:
     void parseSource(VM&, std::span<const uint8_t>, UsesCodeInImage = UsesCodeInImage::Yes);
-    bool prepareImpl() final;
+    void prepareImpl() final;
     void didCompleteCompilation() WTF_REQUIRES_LOCK(m_lock) final;
 
-    Vector<std::unique_ptr<FunctionIPIntMetadataGenerator>> m_wasmInternalFunctions;
     RefPtr<IPIntCallees> m_ipintCallees;
+    CodePtr<WasmEntryPtrTag> m_entrypoint;
     const ModuleInImage* m_moduleInImage { nullptr };
     bool m_calleesAlreadyRegistered { false };
+    const bool m_lazyParsing { false };
 };
 
 } // namespace JSC::Wasm

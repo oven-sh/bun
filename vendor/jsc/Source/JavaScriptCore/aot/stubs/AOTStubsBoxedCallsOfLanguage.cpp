@@ -47,7 +47,7 @@ void emitStringIsWellFormed(StubAssembler& jit, GPRReg scratch, JumpList& callsH
 {
     jit.loadPtr(Address(thisGPR, JSString::offsetOfValue()), scratch);
     callsHostFunction.append(jit.branchIfRopeStringImpl(scratch));
-    callsHostFunction.append(jit.branchTest32(CCallHelpers::Zero, Address(scratch, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    callsHostFunction.append(jit.branchTest32(CCallHelpers::Zero, Address(scratch, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.move(TrustedImm32(JSValue::ValueTrue), jit.result());
     jit.returnToCaller();
 }

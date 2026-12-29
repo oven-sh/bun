@@ -28,7 +28,6 @@
 
 #include "IncrementalSweeper.h"
 #include "VM.h"
-#include <mutex>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/NoTailCalls.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -113,12 +112,7 @@ void JSRunLoopTimer::Manager::timerDidFire()
 
 JSRunLoopTimer::Manager& JSRunLoopTimer::Manager::singleton()
 {
-    static LazyNeverDestroyed<std::unique_ptr<Manager>> manager;
-    static std::once_flag once;
-    std::call_once(once, [&] {
-        auto newManager = std::unique_ptr<Manager> { new Manager };
-        manager.construct(WTF::move(newManager));
-    });
+    static NeverDestroyed<std::unique_ptr<Manager>> manager(std::unique_ptr<Manager> { new Manager });
     return *manager.get();
 }
 

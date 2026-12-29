@@ -20,6 +20,7 @@ namespace JSC {
 class JSCell;
 class JSGlobalObject;
 class JSObject;
+class JSString;
 class VM;
 
 namespace AOT {
@@ -42,6 +43,9 @@ UniquedStringImpl* atomOfKey(JSValue key);
 UniquedStringImpl* uidOfKey(JSCell* key);
 std::optional<UniquedStringImpl*> findNameEqualToLongString(JSValue base, JSValue key, bool checksPrototypes = true);
 bool hasOnlyOrdinaryLookupsOnChain(JSObject* base);
+// For a key that has no atom. It is false also when the image of a compiled object on the chain has the key's text as a name: the text may
+// name a field, and the name has its atom from then on.
+bool hasOnlyOrdinaryLookupsOnChain(JSGlobalObject*, JSObject* base, JSString* keyWithoutAtom);
 
 bool hasStructureAtHand(VM&);
 bool canCreateFieldInSlot(VM&, const Object&, const FieldData&);

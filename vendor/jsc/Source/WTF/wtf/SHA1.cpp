@@ -41,6 +41,10 @@
 #include <wtf/cf/VectorCF.h>
 #endif
 
+#if !PLATFORM(COCOA) && USE(OPENSSL)
+#include <openssl/evp.h>
+#endif
+
 namespace WTF {
 
 #if PLATFORM(COCOA)
@@ -102,13 +106,57 @@ static inline uint32_t rotateLeft(int n, uint32_t x)
     return (x << n) | (x >> (32 - n));
 }
 
+#if USE(OPENSSL)
+static const EVP_MD* sha1Algorithm()
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(OPENSSL_IS_BORINGSSL)
+    static EVP_MD* algorithm = EVP_MD_fetch(nullptr, "SHA1", nullptr);
+    return algorithm;
+#else
+    return EVP_sha1();
+#endif
+}
+
+struct SHA1::EVPContext {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(EVPContext);
+    WTF_MAKE_NONCOPYABLE(EVPContext);
+
+    EVPContext()
+        : context(EVP_MD_CTX_new())
+    {
+    }
+
+    ~EVPContext()
+    {
+        EVP_MD_CTX_free(context);
+    }
+
+    EVP_MD_CTX* const context;
+};
+
+SHA1::~SHA1() = default;
+#endif
+
 SHA1::SHA1()
 {
+#if USE(OPENSSL)
+    if (auto* algorithm = sha1Algorithm()) {
+        m_context = makeUnique<EVPContext>();
+        RELEASE_ASSERT(m_context->context && EVP_DigestInit_ex(m_context->context, algorithm, nullptr));
+    }
+#endif
     reset();
 }
 
 void SHA1::addBytes(std::span<const std::byte> input)
 {
+#if USE(OPENSSL)
+    if (m_context) {
+        RELEASE_ASSERT(EVP_DigestUpdate(m_context->context, input.data(), input.size()));
+        return;
+    }
+#endif
+
     for (auto byte : input) {
         ASSERT(m_cursor < 64);
         m_buffer[m_cursor++] = std::to_integer<uint8_t>(byte);
@@ -120,6 +168,16 @@ void SHA1::addBytes(std::span<const std::byte> input)
 
 void SHA1::computeHash(Digest& digest)
 {
+#if USE(OPENSSL)
+    if (m_context) {
+        unsigned length = 0;
+        RELEASE_ASSERT(EVP_DigestFinal_ex(m_context->context, digest.data(), &length));
+        ASSERT_UNUSED(length, length == digest.size());
+        RELEASE_ASSERT(EVP_DigestInit_ex(m_context->context, sha1Algorithm(), nullptr));
+        return;
+    }
+#endif
+
     finalize();
 
     for (size_t i = 0; i < 5; ++i) {
@@ -214,7 +272,7 @@ void SHA1::addUTF8Bytes(StringView string)
         if (string.is8Bit())
             addBytes(asBytes(string.span8()));
         else
-            addBytes(asBytes(String::make8Bit(string.span16()).span8()));
+            addBytes(asBytes(span8(StringImpl::make8Bit(string.span16()))));
     } else
         addBytes(utf8Bytes(string));
 }
@@ -238,7 +296,7 @@ void SHA1::addUTF8Bytes(CFStringRef string)
         }
     }
 
-    addUTF8Bytes(String(string));
+    addUTF8Bytes(StringImpl::create(string).get());
 }
 #endif // USE(CF)
 

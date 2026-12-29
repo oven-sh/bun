@@ -46,9 +46,12 @@ bool WasmCallableFunction::isJS() const
     return boxedCallee == CalleeBits { &WasmToJSCallee::singleton() };
 }
 
-bool Segments::tryReserve(size_t numberOfSegments, size_t numberOfBytes, size_t numberOfIndices)
+bool Segments::tryReserve(size_t numberOfSegments, size_t numberOfBytes, size_t numberOfIndices, SectionPayloadLifetime lifetime)
 {
     m_hasIndices = numberOfIndices;
+    m_borrowsBytes = lifetime == SectionPayloadLifetime::RetainedInModule;
+    if (m_borrowsBytes)
+        numberOfBytes = numberOfSegments * sizeof(const uint8_t*);
     // Passive segments are the usual ones with a long header, and only an index can name them.
     size_t sizeOfHeaders = numberOfSegments * sizeof(Header) + numberOfIndices * sizeof(LongHeader);
     return m_buffer.tryReserveInitialCapacity(sizeOfHeaders + numberOfBytes) && m_segmentOffsets.tryReserveInitialCapacity(numberOfIndices);
@@ -77,7 +80,11 @@ bool Segments::tryAppend(const Segment& segment)
         if (!m_buffer.tryAppend(asByteSpan(header)) || !m_buffer.tryAppend(asByteSpan(longHeader)))
             return false;
     }
-    if (!m_buffer.tryAppend(segment.bytes))
+    if (m_borrowsBytes) {
+        const uint8_t* bytes = segment.bytes.data();
+        if (!m_buffer.tryAppend(asByteSpan(bytes)))
+            return false;
+    } else if (!m_buffer.tryAppend(segment.bytes))
         return false;
     ++m_size;
     return true;
@@ -96,11 +103,6 @@ void Segments::readLongHeader(size_t& place, Segment& segment) const
         segment.offsetIfActive = I32InitExpr::extendedExpression(header.offset);
     else
         segment.offsetIfActive = I32InitExpr::constValue(header.offset);
-}
-
-String makeString(const Name& characters)
-{
-    return WTF::makeString(characters);
 }
 
 #if ASSERT_ENABLED
@@ -129,14 +131,14 @@ void validateWasmValue(uint64_t wasmValue, Type expectedType)
             ASSERT(is<JSWebAssemblyArray>(value));
 
         if (isRefWithTypeIndex(expectedType)) {
-            auto expectedRTT = Wasm::TypeInformation::getCanonicalRTT(expectedType.index());
+            Ref expectedRTT = Wasm::TypeInformation::canonicalRTT(expectedType.index());
             if (expectedRTT->kind() == RTTKind::Function) {
                 ASSERT(is<JSFunction>(value));
                 return;
             }
             auto objectPtr = uncheckedDowncast<WebAssemblyGCObjectBase>(value);
-            auto& objectRTT = objectPtr->rtt();
-            ASSERT(objectRTT.isSubRTT(expectedRTT.get()));
+            Ref objectRTT = objectPtr->rtt();
+            ASSERT(objectRTT->isSubRTT(expectedRTT));
         }
     }
 }

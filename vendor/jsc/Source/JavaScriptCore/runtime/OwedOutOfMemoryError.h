@@ -35,7 +35,7 @@ ALWAYS_INLINE bool throwOutOfMemoryErrorIfOwed(VM& vm, JSGlobalObject* globalObj
         didThrowOwedOutOfMemoryError(vm);
         RELEASE_ASSERT_NOT_REACHED();
     }
-    throwOutOfMemoryError(globalObject, scope, vm.heap.cage().describeExhaustedLimit());
+    throwOutOfMemoryError(globalObject, scope, vm.heap.cage().describeExhaustedLimit().impl());
     didThrowOwedOutOfMemoryError(vm);
     return true;
 }

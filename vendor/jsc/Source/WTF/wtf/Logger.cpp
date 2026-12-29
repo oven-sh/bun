@@ -35,16 +35,16 @@ namespace WTF {
 Lock loggerObserverLock;
 Lock messageHandlerLoggerObserverLock;
 
-String Logger::LogSiteIdentifier::toString() const
+RefPtr<StringImpl> Logger::LogSiteIdentifier::toString() const
 {
     if (className)
-        return makeString(className, "::"_s, unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s);
-    return makeString(unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s);
+        return makeString(className, "::"_s, unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s).releaseImpl();
+    return makeString(unsafeSpan(methodName), '(', hex(objectIdentifier), ") "_s).releaseImpl();
 }
 
-String LogArgument<const void*>::toString(const void* argument)
+RefPtr<StringImpl> LogArgument<const void*>::toString(const void* argument)
 {
-    return makeString('(', hex(reinterpret_cast<uintptr_t>(argument)), ')');
+    return makeString('(', hex(reinterpret_cast<uintptr_t>(argument)), ')').releaseImpl();
 }
 
 Vector<std::reference_wrapper<Logger::Observer>>& Logger::observers()

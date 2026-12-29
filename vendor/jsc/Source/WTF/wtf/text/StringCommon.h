@@ -693,20 +693,52 @@ NODELETE SUPPRESS_NODELETE ALWAYS_INLINE const LaneType* find64BitLaneImpl(const
     auto* cursor = pointer + index;
     auto* end = pointer + length;
 
-    for (; cursor + unrolledStride <= end; cursor += unrolledStride) {
-        auto eq0 = SIMD::equal(SIMD::load(cursor), targetsVector);
-        auto eq1 = SIMD::equal(SIMD::load(cursor + stride), targetsVector);
-        auto eq2 = SIMD::equal(SIMD::load(cursor + stride * 2), targetsVector);
-        auto eq3 = SIMD::equal(SIMD::load(cursor + stride * 3), targetsVector);
-        if (SIMD::findFirstNonZeroIndex(SIMD::bitOr(eq0, eq1, eq2, eq3))) [[unlikely]] {
-            for (size_t offset = 0; offset < unrolledStride; ++offset) {
-                if (cursor[offset] == target)
-                    return cursor + offset;
+    struct FourVectorMatch {
+        simde_uint64x2_t eq0;
+        simde_uint64x2_t eq1;
+        simde_uint64x2_t eq2;
+        simde_uint64x2_t eq3;
+        simde_uint64x2_t any;
+    };
+    auto compareFourVectors = [&](const LaneType* base) ALWAYS_INLINE_LAMBDA -> FourVectorMatch {
+        auto eq0 = SIMD::equal(SIMD::load(base), targetsVector);
+        auto eq1 = SIMD::equal(SIMD::load(base + stride), targetsVector);
+        auto eq2 = SIMD::equal(SIMD::load(base + stride * 2), targetsVector);
+        auto eq3 = SIMD::equal(SIMD::load(base + stride * 3), targetsVector);
+        return { eq0, eq1, eq2, eq3, SIMD::bitOr(SIMD::bitOr(eq0, eq1), SIMD::bitOr(eq2, eq3)) };
+    };
+    auto findFirstInFourVectors = [](const LaneType* base, FourVectorMatch match) ALWAYS_INLINE_LAMBDA -> const LaneType* {
+        if (auto idx = SIMD::findFirstNonZeroIndex(match.eq0))
+            return base + idx.value();
+        if (auto idx = SIMD::findFirstNonZeroIndex(match.eq1))
+            return base + stride + idx.value();
+        if (auto idx = SIMD::findFirstNonZeroIndex(match.eq2))
+            return base + stride * 2 + idx.value();
+        return base + stride * 3 + SIMD::findFirstNonZeroIndex(match.eq3).value_or(0);
+    };
+
+    constexpr size_t wideStride = unrolledStride * 2;
+    // Over short runs the wider loop is slower than the one below.
+    if (static_cast<size_t>(end - cursor) >= wideStride * 4) {
+        const auto* wideEnd = end - wideStride;
+        for (; cursor <= wideEnd; cursor += wideStride) {
+            auto lo = compareFourVectors(cursor);
+            auto hi = compareFourVectors(cursor + unrolledStride);
+            if (SIMD::isNonZero(SIMD::bitOr(lo.any, hi.any))) [[unlikely]] {
+                if (SIMD::isNonZero(lo.any))
+                    return findFirstInFourVectors(cursor, lo);
+                return findFirstInFourVectors(cursor + unrolledStride, hi);
             }
         }
     }
 
-    for (; cursor + stride <= end; cursor += stride) {
+    for (; static_cast<size_t>(end - cursor) >= unrolledStride; cursor += unrolledStride) {
+        auto match = compareFourVectors(cursor);
+        if (SIMD::isNonZero(match.any)) [[unlikely]]
+            return findFirstInFourVectors(cursor, match);
+    }
+
+    for (; static_cast<size_t>(end - cursor) >= stride; cursor += stride) {
         if (auto idx = SIMD::findFirstNonZeroIndex(SIMD::equal(SIMD::load(cursor), targetsVector)))
             return cursor + idx.value();
     }

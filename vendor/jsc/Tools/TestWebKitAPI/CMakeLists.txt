@@ -173,6 +173,8 @@ set(TestWTF_SOURCES
     Tests/WTF/StringHasher.cpp
     Tests/WTF/SuperFastHash.cpp
     Tests/WTF/StringImpl.cpp
+    Tests/WTF/StringImplFunctions.cpp
+    Tests/WTF/StringImplPointerSemantics.cpp
     Tests/WTF/StringParsingBuffer.cpp
     Tests/WTF/StringSearch.cpp
     Tests/WTF/StringToIntegerConversion.cpp
@@ -187,6 +189,7 @@ set(TestWTF_SOURCES
     Tests/WTF/Time.cpp
     Tests/WTF/TinyLRUCache.cpp
     Tests/WTF/TruncateFloat.cpp
+    Tests/WTF/TypeSwitch.cpp
     Tests/WTF/URL.cpp
     Tests/WTF/URLParser.cpp
     Tests/WTF/UTF8CStringView.cpp
@@ -205,12 +208,6 @@ set(TestWTF_SOURCES
     Tests/WTF/WorkerPool.cpp
     Tests/WTF/ZmijTest.cpp
 )
-
-# These tests check conversions that copy elision would otherwise remove.
-if (COMPILER_IS_GCC_OR_CLANG)
-    set_source_files_properties(Tests/WTF/ScopedLambda.cpp PROPERTIES
-        COMPILE_OPTIONS -fno-elide-constructors)
-endif ()
 
 set(TestWTF_PRIVATE_INCLUDE_DIRECTORIES
     ${CMAKE_BINARY_DIR}
@@ -257,6 +254,8 @@ if (ENABLE_JAVASCRIPTCORE)
     set(TestJavaScriptCore_SOURCES
         Runner/TestsController.cpp
 
+        Tests/JavaScriptCore/StaticIdentifiers.cpp
+        Tests/JavaScriptCore/BytecodeIndex.cpp
         Tests/JavaScriptCore/DisallowVMEntry.cpp
         Tests/JavaScriptCore/InspectorConsoleMessage.cpp
         Tests/JavaScriptCore/MarkedVector.cpp
@@ -310,6 +309,7 @@ if (ENABLE_WEBCORE)
         Tests/WebCore/CSSTokenizerTests.cpp
         Tests/WebCore/CSSValueAggregates.cpp
         Tests/WebCore/CachedMatchFinder.cpp
+        Tests/WebCore/CanvasNoiseInjectionTests.cpp
         Tests/WebCore/ColorTests.cpp
         Tests/WebCore/ComplexTextController.cpp
         Tests/WebCore/ContextMenuAction.cpp
@@ -338,6 +338,7 @@ if (ENABLE_WEBCORE)
         Tests/WebCore/FlowModeTests.cpp
         Tests/WebCore/FontCascade.cpp
         Tests/WebCore/FontShadowTests.cpp
+        Tests/WebCore/GeolocationPositionData.cpp
         Tests/WebCore/GradientColorStopsTests.cpp
         Tests/WebCore/GridPosition.cpp
         Tests/WebCore/H264UtilitiesTests.cpp
@@ -367,6 +368,7 @@ if (ENABLE_WEBCORE)
         Tests/WebCore/MediaQueryListCapacity.cpp
         Tests/WebCore/MediaReorderQueue.cpp
         Tests/WebCore/MeshGradientRendererTests.cpp
+        Tests/WebCore/MessagePortChannelRegistry.cpp
         Tests/WebCore/MixedContentChecker.cpp
         Tests/WebCore/MonospaceFontTests.cpp
         Tests/WebCore/NativeImageTests.cpp
@@ -429,6 +431,7 @@ if (ENABLE_WEBCORE)
 
     if (USE_SKIA)
         list(APPEND TestWebCore_SOURCES
+            Tests/WebCore/skia/SkiaImageAtlasLayoutBuilderTests.cpp
             Tests/WebCore/skia/SkiaTextureAtlasPackerTests.cpp
         )
     endif ()
@@ -760,6 +763,9 @@ if (ENABLE_WEBKIT)
                 ${WEBKIT_DIR}/Platform/Logging.cpp
                 ${WEBKIT_DIR}/Shared/WebFoundTextRange.cpp
                 ${WebKit_DERIVED_SOURCES_DIR}/MessageNames.cpp
+                ${WebKit_DERIVED_SOURCES_DIR}/MessageNamesGPU.cpp
+                ${WebKit_DERIVED_SOURCES_DIR}/MessageNamesLookup.cpp
+                ${WebKit_DERIVED_SOURCES_DIR}/MessageNamesNetworking.cpp
                 ${WebKit_DERIVED_SOURCES_DIR}/WebKitPlatformGeneratedSerializers.cpp
             )
 

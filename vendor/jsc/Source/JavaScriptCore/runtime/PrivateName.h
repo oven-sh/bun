@@ -56,7 +56,7 @@ public:
 
     PrivateName(PrivateName&&) = default;
 
-    SymbolImpl& uid() const { return m_uid; }
+    SymbolImpl& uid() const LIFETIME_BOUND { return m_uid; }
 
     bool operator==(const PrivateName& other) const { return &uid() == &other.uid(); }
 

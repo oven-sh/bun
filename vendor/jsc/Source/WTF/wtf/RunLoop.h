@@ -162,7 +162,7 @@ public:
         DidDispatch
     };
 
-    using EventObserver = Observer<void(Event, const String&)>;
+    using EventObserver = Observer<void(Event, StringImpl*)>;
     WTF_EXPORT_PRIVATE void observeEvent(const EventObserver&);
 #endif
 
@@ -370,7 +370,7 @@ public:
 
     void dispatchAfter(Seconds delay, Function<void()>&& function) final { scheduleTimer(delay, WTF::move(function)); }
 
-    WTF_EXPORT_PRIVATE String listActiveTimersForLogging() const;
+    WTF_EXPORT_PRIVATE RefPtr<StringImpl> listActiveTimersForLogging() const;
 
 private:
     class Holder;
@@ -452,9 +452,6 @@ private:
     Lock m_activityObserversLock;
     ActivityObservers m_activityObservers WTF_GUARDED_BY_LOCK(m_activityObserversLock);
     OptionCountedSet<Activity> m_activities WTF_GUARDED_BY_LOCK(m_activityObserversLock);
-
-    static constexpr size_t s_pollFDsCapacity = 64;
-    Vector<GPollFD, s_pollFDsCapacity> m_pollFDs;
 
     int m_nestedLoopLevel { 0 };
     std::atomic<bool> m_shouldStop { false };

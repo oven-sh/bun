@@ -59,16 +59,16 @@ void CachedSpecialPropertyAdaptiveStructureWatchpoint::fireInternal(VM& vm, cons
     }
 
     CachedSpecialPropertyKey key = CachedSpecialPropertyKey::ToStringTag;
-    if (m_key.uid() == vm.propertyNames->toStringTagSymbol.impl())
+    if (m_key.uid() == Identifiers::toStringTagSymbol().impl())
         key = CachedSpecialPropertyKey::ToStringTag;
-    else if (m_key.uid() == vm.propertyNames->toString.impl())
+    else if (m_key.uid() == Identifiers::toStringAtom().impl())
         key = CachedSpecialPropertyKey::ToString;
-    else if (m_key.uid() == vm.propertyNames->valueOf.impl())
+    else if (m_key.uid() == Identifiers::valueOfAtom().impl())
         key = CachedSpecialPropertyKey::ValueOf;
-    else if (m_key.uid() == vm.propertyNames->toJSON.impl())
+    else if (m_key.uid() == Identifiers::toJSONAtom().impl())
         key = CachedSpecialPropertyKey::ToJSON;
     else {
-        ASSERT(m_key.uid() == vm.propertyNames->toPrimitiveSymbol.impl());
+        ASSERT(m_key.uid() == Identifiers::toPrimitiveSymbol().impl());
         key = CachedSpecialPropertyKey::ToPrimitive;
     }
 

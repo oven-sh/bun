@@ -14,6 +14,7 @@
 #include "AOTErrorMessages.h"
 #include "AOTHeapCacheRegistry.h"
 #include "AOTInstance.h"
+#include "AOTModuleNamespace.h"
 #include "AOTModules.h"
 #include "AOTObjectModel.h"
 #include "AOTObjectModelCaches.h"
@@ -28,12 +29,14 @@
 #include "DirectArguments.h"
 #include "DirectEvalCodeCache.h"
 #include "Error.h"
+#include "ErrorInstance.h"
 #include "ExceptionHelpers.h"
 #include "Interpreter.h"
 #include "JSCInlines.h"
 #include "JSCellButterfly.h"
 #include "JSDestructibleObject.h"
 #include "JSLexicalEnvironmentInlines.h"
+#include "JSModuleNamespaceObject.h"
 #include "JSNativeStdFunction.h"
 #include "JSWithScope.h"
 #include "ObjectConstructor.h"
@@ -47,6 +50,7 @@
 #include <optional>
 #include <span>
 #include <wtf/HashMap.h>
+#include <wtf/text/MakeString.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -56,7 +60,7 @@ enum class EvalBindingForm : uint8_t { ModuleVariable, EnvironmentSlot, MappedAr
 
 static EvalBindingKind kindOf(const EvalBindingData& binding)
 {
-    RELEASE_ASSERT(binding.kind <= static_cast<uint32_t>(EvalBindingKind::PrivateAccessorPair));
+    RELEASE_ASSERT(binding.kind <= static_cast<uint32_t>(EvalBindingKind::ImportedName));
     return static_cast<EvalBindingKind>(binding.kind);
 }
 
@@ -130,7 +134,7 @@ static const EvalBindingData* findBinding(std::span<const EvalBindingData> bindi
 static bool isNamedBinding(EvalBindingKind kind)
 {
     return isAssignableBinding(kind) || kind == EvalBindingKind::Constant || kind == EvalBindingKind::FunctionName
-        || kind == EvalBindingKind::PrivateName || kind == EvalBindingKind::PrivateMethod || kind == EvalBindingKind::PrivateAccessor;
+        || kind == EvalBindingKind::ImportedName || kind == EvalBindingKind::PrivateName || kind == EvalBindingKind::PrivateMethod || kind == EvalBindingKind::PrivateAccessor;
 }
 
 static unsigned attributesOf(EvalBindingKind kind)
@@ -172,6 +176,7 @@ static std::optional<PrivateNameEntry> privateNameEntryOf(const EvalBindingData&
     case EvalBindingKind::SimpleCatchParameter:
     case EvalBindingKind::PrivateFunction:
     case EvalBindingKind::PrivateAccessorPair:
+    case EvalBindingKind::ImportedName:
         return std::nullopt;
     }
     RELEASE_ASSERT_NOT_REACHED();
@@ -194,12 +199,11 @@ static Symbol* privateSymbolOf(Instance* instance, JSCellButterfly* operands, co
 
 static JSObject* createAccessorPair(VM& vm, JSGlobalObject* globalObject, JSValue getter, JSValue setter)
 {
-    auto& builtinNames = vm.propertyNames->builtinNames();
     JSObject* pair = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     if (getter)
-        pair->putDirect(vm, builtinNames.getPrivateName(), getter);
+        pair->putDirect(vm, Identifiers::getPrivateName(), getter);
     if (setter)
-        pair->putDirect(vm, builtinNames.setPrivateName(), setter);
+        pair->putDirect(vm, Identifiers::setPrivateName(), setter);
     return pair;
 }
 
@@ -292,6 +296,8 @@ private:
     JSCell* createPrivateValue(VM&, const EvalBindingData&);
     JSValue readWhatBindingHolds(uint32_t index) const;
     JSValue readAccessorPair(JSGlobalObject*, const EvalBindingData&);
+    JSValue readImportedName(JSGlobalObject*, const EvalBindingData&) const;
+    bool mayImportedNameBeUninitialized(const EvalBindingData&) const;
     JSObject* createStaticFieldAccessors(VM&, const EvalBindingData&);
     JSValue readStaticField(JSGlobalObject*, const EvalBindingData&) const;
     void storeStaticField(JSGlobalObject*, const EvalBindingData&, JSValue);
@@ -336,9 +342,9 @@ JSValue EvalBindings::readAccessorPair(JSGlobalObject* globalObject, const EvalB
     bool isHeldAsPair = binding.function != EvalBindingData::noOperand && kindOf(unsafeMakeSpan(m_request->bindings, m_request->numberOfBindings)[binding.function]) == EvalBindingKind::PrivateAccessorPair;
     if (isHeldAsPair && getter && getter.isObject()) {
         JSObject* held = asObject(getter);
-        getter = held->get(globalObject, vm.propertyNames->get);
+        getter = held->get(globalObject, Identifiers::getAtom());
         RETURN_IF_EXCEPTION(scope, JSValue());
-        setter = held->get(globalObject, vm.propertyNames->set);
+        setter = held->get(globalObject, Identifiers::setAtom());
         RETURN_IF_EXCEPTION(scope, JSValue());
     }
     JSObject* pair = createAccessorPair(vm, realm(), getter, setter);
@@ -347,6 +353,52 @@ JSValue EvalBindings::readAccessorPair(JSGlobalObject* globalObject, const EvalB
     if (getterIsMade && setterIsMade)
         m_operands->setIndex(vm, indexOfPair, pair);
     return pair;
+}
+
+static bool isErrorOfUninitializedName(JSGlobalObject* globalObject, JSValue value, const Identifier& name)
+{
+    auto* error = dynamicDowncast<ErrorInstance>(value);
+    return error && error->errorType() == ErrorType::ReferenceError
+        && String { error->sanitizedMessageString(globalObject) } == makeString("Cannot access '"_s, name.string(), "' before initialization."_s);
+}
+
+JSValue EvalBindings::readImportedName(JSGlobalObject* globalObject, const EvalBindingData& binding) const
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue holder = operandOrEmpty(m_operands.get(), binding.operand);
+    JSValue name = operandOrEmpty(m_operands.get(), binding.function);
+    RELEASE_ASSERT(name && name.isString());
+    if (!holder)
+        return JSValue();
+    if (!holder.isObject())
+        return jsUndefined();
+    Identifier nameInHolder = asString(name)->toIdentifier(globalObject);
+    RETURN_IF_EXCEPTION(scope, JSValue());
+    JSValue value = asObject(holder)->get(globalObject, nameInHolder);
+    Exception* exception = scope.exception();
+    if (!exception) [[likely]]
+        return value;
+    if (!mayImportedNameBeUninitialized(binding))
+        return JSValue();
+    TRY_CLEAR_EXCEPTION(scope, JSValue());
+    // The error names the export. Whoever reads the binding throws one with the name that the import has in this file.
+    bool isUninitialized = isErrorOfUninitializedName(globalObject, exception->value(), nameInHolder);
+    RETURN_IF_EXCEPTION(scope, JSValue());
+    if (!isUninitialized)
+        throwException(globalObject, scope, exception);
+    return JSValue();
+}
+
+// The exports of a mock all have their values, and reading one of them may run a getter.
+bool EvalBindings::mayImportedNameBeUninitialized(const EvalBindingData& binding) const
+{
+    JSValue holder = operandOrEmpty(m_operands.get(), binding.operand);
+    if (!holder || holder.inherits<JSModuleNamespaceObject>())
+        return true;
+    if (auto* namespaceObject = dynamicDowncast<ModuleNamespace>(holder))
+        return !namespaceObject->activeMock();
+    return holder.isObject() && asObject(holder) == m_instance->state->modules->uninitializedMock();
 }
 
 JSObject* EvalBindings::createStaticFieldAccessors(VM& vm, const EvalBindingData& binding)
@@ -413,10 +465,9 @@ DEFINE_VISIT_CHILDREN(EvalBindings);
 
 const EvalBindingData* EvalBindings::find(VM& vm, PropertyName name) const
 {
-    auto& builtinNames = vm.propertyNames->builtinNames();
-    if (name == builtinNames.thisPrivateName())
+    if (name == Identifiers::thisPrivateName())
         return findBinding(bindings(), EvalBindingKind::This);
-    if (name == builtinNames.derivedConstructorPrivateName())
+    if (name == Identifiers::derivedConstructorPrivateName())
         return findBinding(bindings(), EvalBindingKind::HomeObject);
 
     std::optional<uint32_t> number = vm.aotState().identifiers->numberOf(name.uid());
@@ -443,6 +494,8 @@ JSValue EvalBindings::read(JSGlobalObject* globalObject, const EvalBindingData& 
         return m_operands->get(privateValueIndexOf(binding));
     if (kind == EvalBindingKind::PrivateAccessor)
         return readAccessorPair(globalObject, binding);
+    if (kind == EvalBindingKind::ImportedName)
+        return readImportedName(globalObject, binding);
     if (kind == EvalBindingKind::PrivateMethod)
         return readWhatBindingHolds(binding.function);
     JSValue value = readBinding(m_instance, m_operands.get(), binding);
@@ -536,11 +589,13 @@ bool EvalBindings::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName 
         return true;
     }
     RELEASE_ASSERT(isNamedBinding(kind));
-    JSValue held = thisObject->read(globalObject, *binding);
-    RETURN_IF_EXCEPTION(scope, false);
-    if (!held) {
-        throwException(globalObject, scope, createTDZError(globalObject, StringView(name.uid())));
-        return false;
+    if (kind != EvalBindingKind::ImportedName || thisObject->mayImportedNameBeUninitialized(*binding)) {
+        JSValue held = thisObject->read(globalObject, *binding);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!held) {
+            throwException(globalObject, scope, createTDZError(globalObject, StringView(name.uid())));
+            return false;
+        }
     }
     if (isAssignableBinding(kind))
         RELEASE_AND_RETURN(scope, thisObject->storeVariable(globalObject, *binding, value));
@@ -758,14 +813,14 @@ static EvalScopeChain buildScopeChain(Instance* instance, JSGlobalObject* global
         if (thisBinding && canBeBoundByText(*thisBinding)) {
             homeObjectHolder = DerivedConstructorStandIn::create(vm, ensureStructure(vm, *instance, &DirectEvalStructures::derivedConstructorStandIn, DerivedConstructorStandIn::createStructure), asObject(operandCopy->get(thisBinding->function)));
             if (JSValue initializer = operandOrEmpty(operandCopy, thisBinding->setter))
-                homeObjectHolder->putDirect(vm, vm.propertyNames->builtinNames().instanceFieldInitializerPrivateName(), initializer);
+                homeObjectHolder->putDirect(vm, Identifiers::instanceFieldInitializerPrivateName(), initializer);
         } else if (request.isInDerivedConstructor)
             homeObjectHolder = constructEmptyObject(globalObject, JSFunction::create(vm, globalObject, 0, String(), throwSuperCallInDirectEvalError, ImplementationVisibility::Private, NoIntrinsic, throwSuperCallInDirectEvalError));
         else if (JSObject* parent = request.allowsSuperCall ? parentOfClass(*homeObject) : nullptr)
             homeObjectHolder = constructEmptyObject(globalObject, parent);
         else
             homeObjectHolder = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-        homeObjectHolder->putDirect(vm, vm.propertyNames->builtinNames().homeObjectPrivateName(), read(*homeObject));
+        homeObjectHolder->putDirect(vm, Identifiers::homeObjectPrivateName(), read(*homeObject));
     }
     JSValue newTarget;
     if (request.allowsNewTarget) {
@@ -933,12 +988,17 @@ JSC_DEFINE_JIT_OPERATION(operationAOTDirectEval, EncodedJSValue, (Instance* inst
         caches = DirectEvalCaches::create(vm, instance->globalObject);
         instance->state->immortalCells->add(caches);
     }
+    LexicallyScopedFeatures lexicallyScopedFeatures = request.isStrict ? StrictModeLexicallyScopedFeature : NoLexicallyScopedFeatures;
+    // For a WithObject binding buildScopeChain() puts a JSWithScope around the text. Only code with the taint that the parser
+    // sets inside `with` passes the with object as the receiver of a bare call that finds its callee there.
+    if (findBinding(unsafeMakeSpan(request.bindings, request.numberOfBindings), EvalBindingKind::WithObject))
+        lexicallyScopedFeatures |= TaintedByWithScopeLexicallyScopedFeature;
     DirectEvalCaller caller {
         .callFrame = std::bit_cast<CallFrame*>(frameRecord),
         .scope = chain.innermost,
         .thisValue = chain.thisValue,
         .sourceOrigin = instance->state->modules->sourceOrigin(ModuleID(request.module)),
-        .lexicallyScopedFeatures = request.isStrict ? StrictModeLexicallyScopedFeature : NoLexicallyScopedFeatures,
+        .lexicallyScopedFeatures = lexicallyScopedFeatures,
         .derivedContextType = request.allowsSuperCall ? DerivedContextType::DerivedConstructorContext : request.allowsSuperProperty ? DerivedContextType::DerivedMethodContext : DerivedContextType::None,
         .evalContextType = request.isInFieldInitializer ? EvalContextType::InstanceFieldEvalContext : request.isInFunction ? EvalContextType::FunctionEvalContext : EvalContextType::None,
         .needsClassFieldInitializer = initializesInstances ? NeedsClassFieldInitializer::Yes : NeedsClassFieldInitializer::No,

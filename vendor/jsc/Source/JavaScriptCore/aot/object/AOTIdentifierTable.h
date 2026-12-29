@@ -87,6 +87,15 @@ public:
     static Vector<uint32_t> createFromSortedKeys(std::span<const Key>);
     static bool isOrderedBefore(const Key& a, const Key& b) { return std::pair(a.hash, a.number) < std::pair(b.hash, b.number); }
 
+    // For machine code, which probes without a test of isEmpty(): a header of one slot, one bucket and one number bit, then the slot and the displacement.
+    // The slot is empty, so a probe finds no name, whatever the hash.
+    static std::span<const uint32_t> wordsOfEmptyTable()
+    {
+        static constexpr uint32_t words[] { 1, 1, 1, 0, 0, 0 };
+        static_assert(std::size(words) == wordsInHeader + 2);
+        return words;
+    }
+
 private:
     NEVER_INLINE std::optional<uint32_t> findAmongOthers(uint32_t hash, const Invocable<bool(uint32_t)> auto& isText) const
     {

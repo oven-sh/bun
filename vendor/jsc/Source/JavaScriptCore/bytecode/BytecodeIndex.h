@@ -38,10 +38,13 @@ using Checkpoint = uint8_t;
 static constexpr Checkpoint noCheckpoints = 0;
 
 class BytecodeIndex {
+    static constexpr uint32_t invalidBits = std::numeric_limits<uint32_t>::max();
+    static constexpr uint32_t deletedBits = invalidBits - 1;
+
 public:
     BytecodeIndex() = default;
     BytecodeIndex(WTF::HashTableDeletedValueType)
-        : m_packedBits(deletedValue().asBits())
+        : m_packedBits(deletedBits)
     {
     }
 
@@ -56,12 +59,16 @@ public:
     static constexpr uint32_t checkpointMask = numberOfCheckpoints - 1;
     static constexpr uint32_t checkpointShift = WTF::getMSBSet(numberOfCheckpoints);
 
+    static constexpr uint32_t maxOffset = (deletedBits >> checkpointShift) - 1;
+    static_assert((maxOffset << checkpointShift | checkpointMask) < deletedBits,
+        "any checkpoint of maxOffset must be distinct from the invalid or deleted bits");
+
     uint32_t offset() const { return m_packedBits >> checkpointShift; }
     Checkpoint checkpoint() const { return m_packedBits & checkpointMask; }
     uint32_t asBits() const { return m_packedBits; }
 
     unsigned hash() const { return intHash(m_packedBits); }
-    static BytecodeIndex deletedValue() { return fromBits(invalidOffset - 1); }
+    static BytecodeIndex deletedValue() { return fromBits(deletedBits); }
     bool isHashTableDeletedValue() const { return *this == deletedValue(); }
     static constexpr bool safeToCompareToHashTableEmptyOrDeletedValue = true;
 
@@ -69,17 +76,15 @@ public:
     BytecodeIndex withCheckpoint(Checkpoint checkpoint) const { return BytecodeIndex(offset(), checkpoint); }
 
     // Comparison operators.
-    explicit operator bool() const { return m_packedBits != invalidOffset && m_packedBits != deletedValue().offset(); }
+    explicit operator bool() const { return offset() <= maxOffset; }
     friend auto operator<=>(const BytecodeIndex&, const BytecodeIndex&) = default;
 
     void dump(WTF::PrintStream&, bool inIonGraph = false) const;
 
 private:
-    static constexpr uint32_t invalidOffset = std::numeric_limits<uint32_t>::max();
-
     static uint32_t pack(uint32_t bytecodeIndex, Checkpoint);
 
-    uint32_t m_packedBits { invalidOffset };
+    uint32_t m_packedBits { invalidBits };
 };
 
 inline uint32_t BytecodeIndex::pack(uint32_t bytecodeIndex, Checkpoint checkpoint)

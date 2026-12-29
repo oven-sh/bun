@@ -168,6 +168,105 @@ public:
         template<typename, typename, typename> friend class WeakHashMap;
     };
 
+    template<typename BaseIterator, typename IteratorKeyType>
+    class WTF_VIEW_TYPE WeakHashMapKeysIterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = std::remove_const_t<IteratorKeyType>;
+        using difference_type = ptrdiff_t;
+        using pointer = IteratorKeyType*;
+        using reference = IteratorKeyType&;
+
+        WeakHashMapKeysIterator() = default;
+        explicit WeakHashMapKeysIterator(BaseIterator iterator)
+            : m_iterator { WTF::move(iterator) }
+        {
+        }
+
+        IteratorKeyType& operator*() const { return (*m_iterator).key; }
+        IteratorKeyType* operator->() const { return &(*m_iterator).key; }
+
+        WeakHashMapKeysIterator& operator++()
+        {
+            ++m_iterator;
+            return *this;
+        }
+
+        WeakHashMapKeysIterator operator++(int)
+        {
+            auto result = *this;
+            ++*this;
+            return result;
+        }
+
+        bool operator==(const WeakHashMapKeysIterator&) const = default;
+
+    private:
+        BaseIterator m_iterator;
+    };
+
+    template<typename BaseIterator, typename IteratorValueType>
+    class WTF_VIEW_TYPE WeakHashMapValuesIterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = std::remove_const_t<IteratorValueType>;
+        using difference_type = ptrdiff_t;
+        using pointer = IteratorValueType*;
+        using reference = IteratorValueType&;
+
+        WeakHashMapValuesIterator() = default;
+        explicit WeakHashMapValuesIterator(BaseIterator iterator)
+            : m_iterator { WTF::move(iterator) }
+        {
+        }
+
+        IteratorValueType& operator*() const { return (*m_iterator).value; }
+        IteratorValueType* operator->() const { return &(*m_iterator).value; }
+
+        WeakHashMapValuesIterator& operator++()
+        {
+            ++m_iterator;
+            return *this;
+        }
+
+        WeakHashMapValuesIterator operator++(int)
+        {
+            auto result = *this;
+            ++*this;
+            return result;
+        }
+
+        bool operator==(const WeakHashMapValuesIterator&) const = default;
+
+    private:
+        BaseIterator m_iterator;
+    };
+
+    // Like SizedIteratorRange, but sized with computeSize(), which walks the map to skip null references.
+    template<typename Iterator>
+    class WTF_VIEW_TYPE WeakHashMapIteratorRange {
+    public:
+        WeakHashMapIteratorRange(const WeakHashMap& map LIFETIME_BOUND, Iterator begin, Iterator end)
+            : m_map { map }
+            , m_begin { WTF::move(begin) }
+            , m_end { WTF::move(end) }
+        {
+        }
+
+        Iterator begin() const { return m_begin; }
+        Iterator end() const { return m_end; }
+
+        unsigned computeSize() const { return m_map.computeSize(); }
+        bool computeIsEmpty() const { return m_map.computeIsEmpty(); }
+
+        friend size_t containerSize(const WeakHashMapIteratorRange& range) { return range.computeSize(); }
+
+    private:
+        const WeakHashMap& m_map;
+        Iterator m_begin;
+        Iterator m_end;
+    };
+
     struct WTF_VIEW_TYPE AddResult {
         AddResult() : isNewEntry(false) { }
         AddResult(WeakHashMapIterator&& it, bool isNewEntry)
@@ -187,6 +286,22 @@ public:
     iterator end() LIFETIME_BOUND { return WeakHashMapIterator(*this, m_map.end()); }
     const_iterator begin() const LIFETIME_BOUND { return WeakHashMapConstIterator(*this, m_map.begin()); }
     const_iterator end() const LIFETIME_BOUND { return WeakHashMapConstIterator(*this, m_map.end()); }
+
+    using KeysIterator = WeakHashMapKeysIterator<iterator, KeyType>;
+    using KeysConstIterator = WeakHashMapKeysIterator<const_iterator, const KeyType>;
+    using ValuesIterator = WeakHashMapValuesIterator<iterator, ValueType>;
+    using ValuesConstIterator = WeakHashMapValuesIterator<const_iterator, const ValueType>;
+
+    using KeysIteratorRange = WeakHashMapIteratorRange<KeysIterator>;
+    using KeysConstIteratorRange = WeakHashMapIteratorRange<KeysConstIterator>;
+    using ValuesIteratorRange = WeakHashMapIteratorRange<ValuesIterator>;
+    using ValuesConstIteratorRange = WeakHashMapIteratorRange<ValuesConstIterator>;
+
+    KeysIteratorRange keys() LIFETIME_BOUND { return { *this, KeysIterator { begin() }, KeysIterator { end() } }; }
+    KeysConstIteratorRange keys() const LIFETIME_BOUND { return { *this, KeysConstIterator { begin() }, KeysConstIterator { end() } }; }
+
+    ValuesIteratorRange values() LIFETIME_BOUND { return { *this, ValuesIterator { begin() }, ValuesIterator { end() } }; }
+    ValuesConstIteratorRange values() const LIFETIME_BOUND { return { *this, ValuesConstIterator { begin() }, ValuesConstIterator { end() } }; }
 
     template<typename Functor>
     AddResult ensure(const KeyType* key, NOESCAPE const Functor& functor) LIFETIME_BOUND
@@ -425,6 +540,12 @@ private:
 
     template<typename, typename, typename, typename> friend class WeakHashMapIteratorBase;
 };
+
+template<typename KeyType, typename ValueType, typename WeakPtrImplType>
+size_t containerSize(const WeakHashMap<KeyType, ValueType, WeakPtrImplType>& container)
+{
+    return container.computeSize();
+}
 
 } // namespace WTF
 

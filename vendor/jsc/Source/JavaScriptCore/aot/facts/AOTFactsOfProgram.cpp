@@ -4316,6 +4316,8 @@ public:
         return isReached || m_namesAddedInSight.contains(numberOfNameInProgramFacts(canonicalHolder, key)) || reasonNoLockHolds() != ReasonBuiltinStaysOpen::None || reasonToLeaveOpenUnder(canonicalHolder, key, false, m_isLost) != ReasonBuiltinStaysOpen::None;
     }
     bool canLockAbsentName(BuiltinID canonicalHolder, PropertyKeyID) const;
+    void noteChanged(BuiltinID canonicalHolder) { m_isChanged.set(canonicalHolder.index()); }
+    bool mayChangeWithoutLock(BuiltinID canonicalHolder) const;
 
 private:
     ReasonBuiltinStaysOpen reasonToLeaveOpen(BuiltinID member, const BitVector& lost) const;
@@ -4334,6 +4336,8 @@ private:
     const LookupsPastProgramObjects& m_lookups;
 
     BitVector m_isWritten;
+    BitVector m_isChanged;
+    BitVector m_isCalledByProgram;
     BitVector m_isCarriedOutByProgram;
     BitVector m_isCarriedOutBesideProduct;
     BitVector m_isWrittenUnderAnyName;
@@ -4514,6 +4518,8 @@ void WritesOnBuiltinsInProgramFacts::take(const FindingOfProgramFacts& finding)
         BuiltinID canonical = m_builtins.canonicalID(BuiltinID(finding.subject));
         if (uses.containsAny(writingUses))
             noteWritten(BuiltinID(finding.subject));
+        if (isOfProgram && uses.contains(BuiltinUse::Called))
+            m_isCalledByProgram.set(finding.subject);
         if (isOfProgram && uses.containsAny(usesOfObjectItselfInProgramFacts))
             m_locksAreLaid &= !runsCodeThatNoLockIsLaidBeside(canonical, uses.contains(BuiltinUse::Escaped));
         if (isOfProgram && !(uses - OptionSet<BuiltinUse> { BuiltinUse::Tested }).isEmpty())
@@ -4528,6 +4534,7 @@ void WritesOnBuiltinsInProgramFacts::take(const FindingOfProgramFacts& finding)
         break;
     case Kind::WriteOnBuiltin: {
         BuiltinID holder = objectAnsweredByBindingInProgramFacts(m_builtins, m_builtins.canonicalID(BuiltinID(finding.subject)));
+        noteChanged(holder);
         if (finding.key == Wire::none && isFileOfProductInTestRun(m_source, FunctionID(finding.witness.function))) {
             for (BuiltinID member : m_builtins.membersOf(holder))
                 noteWritten(member);
@@ -4553,6 +4560,8 @@ void WritesOnBuiltinsInProgramFacts::take(const FindingOfProgramFacts& finding)
         break;
     }
     case Kind::PrototypeChangeOfBuiltin:
+        noteChanged(m_builtins.canonicalID(BuiltinID(finding.subject)));
+        break;
     case Kind::ReadThatNoRowAnswers:
     case Kind::PartOfClassIsUsed:
     case Kind::NamespaceIsGivenByImportCall:
@@ -4581,6 +4590,18 @@ bool WritesOnBuiltinsInProgramFacts::canLockAtStartUp(BuiltinID member) const
     if (entry.scope != BuiltinScope::Realm || (!m_builtins.isUnder(member, Builtins::GlobalThis) && !m_source.isLockLeftToProgram(member)))
         return false;
     return m_builtins.findOwnMember(entry.holder, entry.name) == member;
+}
+
+// One change counts for every member: a function that is laid on the holder, or above it, gets the holder as `this`.
+bool WritesOnBuiltinsInProgramFacts::mayChangeWithoutLock(BuiltinID canonicalHolder) const
+{
+    if (m_isChanged.get(canonicalHolder.index()) || isLost(canonicalHolder) || isReachedThroughUnseen(canonicalHolder))
+        return true;
+    for (BuiltinID member : m_builtins.membersOf(canonicalHolder)) {
+        if (isWrittenAsFarAsLinkGoes(member) || (m_isCalledByProgram.get(member.index()) && exportMayBeCopyOfGlobal(m_builtins, member)))
+            return true;
+    }
+    return false;
 }
 
 bool WritesOnBuiltinsInProgramFacts::isReadOffUnseen(BuiltinName name) const
@@ -8897,6 +8918,7 @@ void BuiltinsInReach::noteWrite(BuiltinID holder, PropertyKeyID key, bool onlyDe
 {
     const Program& program = m_inputs->program;
     holder = program.builtins().canonicalID(holder);
+    m_builder->writes().noteChanged(holder);
     if (onlyDeletes && (!key || findOwnMember(program, holder, key)) && !m_linked->lookups.holdersWhoseMembersAreDeleted.set(holder.index())) {
         m_wasToldSomethingNew = true;
         m_builder->noteDeletionOfMemberOf(holder);
@@ -9155,6 +9177,17 @@ bool BuiltinsInReach::takeForConstant(BuiltinID member)
         return false;
     taken.set(member.index());
     return true;
+}
+
+// No lock is laid on the object of a module. Its members stay only while every use of it is in sight.
+bool BuiltinsInReach::objectOfModuleMayChange(BuiltinID canonical) const
+{
+    if (m_builder->hasRecordOfUnseenCode() || m_builder->machineCodeMayBeLoaded() || isOutOfSight(canonical) || m_builder->writes().mayChangeWithoutLock(canonical))
+        return true;
+    const BuiltinTable& builtins = m_inputs->program.builtins();
+    return std::ranges::any_of(builtins.marked(BuiltinMark::HandsOutObjectsOfModules), [&](const BuiltinMarkedEntry& marked) {
+        return isInReach(builtins.canonicalID(marked.builtin));
+    });
 }
 
 LookupsPastProgramObjects BuiltinsInReach::takeLookups()

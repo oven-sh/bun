@@ -101,7 +101,7 @@ const String& SourceProvider::sourceURLStripped()
         return m_sourceURLStripped;
     if (!m_sourceURLStripped.isNull()) [[likely]]
         return m_sourceURLStripped;
-    m_sourceURLStripped = URL(m_sourceURL).strippedForUseAsReport();
+    m_sourceURLStripped = URL(m_sourceURL.impl()).strippedForUseAsReport();
     return m_sourceURLStripped;
 }
 
@@ -122,31 +122,31 @@ UTF8CString SourceProvider::sourceCodeDumpFilePath(const UTF8CString& dumpDirect
         if (urlString.startsWith('/'))
             return urlString;
         if (urlString.startsWith("file://"_s))
-            return URL(urlString).fileSystemPath();
+            return URL(urlString.impl()).fileSystemPath();
         return { };
     };
 
     String localPath = tryExtractLocalPath(sourceURL());
 
     if (!localPath.isNull())
-        m_sourceCodeDumpFilePath = FileSystem::fileSystemRepresentation(localPath);
+        m_sourceCodeDumpFilePath = FileSystem::fileSystemRepresentation(localPath.impl());
     else {
         auto baseName = makeString("source-"_s, asID(), '-', WTF::getCurrentProcessID());
         String filePath;
         FileSystem::FileHandle handle;
         if (dumpDirectory.isNull()) {
             auto result = FileSystem::openTemporaryFile(baseName, ".js"_s);
-            filePath = result.first;
+            filePath = WTF::move(result.first);
             handle = WTF::move(result.second);
         } else {
             filePath = makeString(dumpDirectory, FileSystem::pathSeparator, baseName, ".js"_s);
-            handle = FileSystem::openFile(filePath, FileSystem::FileOpenMode::Truncate);
+            handle = FileSystem::openFile(filePath.impl(), FileSystem::FileOpenMode::Truncate);
         }
         if (handle) {
             auto sourceText = makeUTF8CString(source());
             handle.write(WTF::asByteSpan(sourceText.span()));
             handle.flush();
-            m_sourceCodeDumpFilePath = FileSystem::fileSystemRepresentation(filePath);
+            m_sourceCodeDumpFilePath = FileSystem::fileSystemRepresentation(filePath.impl());
         }
     }
 

@@ -52,6 +52,7 @@ class BuiltinsSeparateImplementationGenerator(BuiltinsGenerator):
         args = {
             'namespace': self.model().framework.setting('namespace'),
             'macroPrefix': self.macro_prefix(),
+            'objectName': self.object.object_name,
             'objectMacro': self.object.object_name.upper(),
             'objectNameLC': WK_lcfirst(self.object.object_name),
         }

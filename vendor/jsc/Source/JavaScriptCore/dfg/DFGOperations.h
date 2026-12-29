@@ -130,6 +130,7 @@ JSC_DECLARE_JIT_OPERATION(operationToPropertyKey, EncodedJSValue, (JSGlobalObjec
 JSC_DECLARE_JIT_OPERATION(operationToPropertyKeyOrNumber, EncodedJSValue, (JSGlobalObject*, EncodedJSValue));
 JSC_DECLARE_JIT_OPERATION(operationToNumber, EncodedJSValue, (JSGlobalObject*, EncodedJSValue));
 JSC_DECLARE_JIT_OPERATION(operationToNumberString, EncodedJSValue, (JSGlobalObject*, JSString*));
+JSC_DECLARE_JIT_OPERATION(operationToNumberStringAfterInteger, EncodedJSValue, (JSGlobalObject*, JSString*, unsigned integerLength, uint32_t integer));
 JSC_DECLARE_JIT_OPERATION(operationToNumeric, EncodedJSValue, (JSGlobalObject*, EncodedJSValue));
 JSC_DECLARE_JIT_OPERATION(operationCallNumberConstructor, EncodedJSValue, (JSGlobalObject*, EncodedJSValue));
 JSC_DECLARE_JIT_OPERATION(operationGetPrototypeOf, EncodedJSValue, (JSGlobalObject*, EncodedJSValue));
@@ -202,10 +203,18 @@ JSC_DECLARE_JIT_OPERATION(operationPutByValDirectCellSymbolStrict, void, (JSGlob
 JSC_DECLARE_JIT_OPERATION(operationPutByValDirectCellSymbolSloppy, void, (JSGlobalObject*, JSCell*, JSCell* symbol, EncodedJSValue encodedValue));
 JSC_DECLARE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsStrict, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
 JSC_DECLARE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
+JSC_DECLARE_JIT_OPERATION(operationPutByValBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
+JSC_DECLARE_JIT_OPERATION(operationPutByValBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
+JSC_DECLARE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
+JSC_DECLARE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, EncodedJSValue encodedValue));
 JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsStrict, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
 JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
 JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsStrict, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
 JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
+JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
+JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
+JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
+JSC_DECLARE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject*, JSObject*, int32_t index, double value));
 JSC_DECLARE_JIT_OPERATION(operationPutByIdWithThis, void, (JSGlobalObject*, EncodedJSValue, EncodedJSValue, EncodedJSValue, uintptr_t));
 JSC_DECLARE_JIT_OPERATION(operationPutByIdWithThisStrict, void, (JSGlobalObject*, EncodedJSValue, EncodedJSValue, EncodedJSValue, uintptr_t));
 JSC_DECLARE_JIT_OPERATION(operationPutByValWithThis, void, (JSGlobalObject*, EncodedJSValue, EncodedJSValue, EncodedJSValue, EncodedJSValue));
@@ -635,6 +644,30 @@ inline auto operationOwnPropertyKeysVariantObject(NodeType type) -> decltype(&op
         RELEASE_ASSERT_NOT_REACHED();
         return nullptr;
     }
+}
+
+inline auto selectPutByValBeyondArrayBoundsOperation(bool isSaneChain, bool isStrict, bool isDirect) -> decltype(&operationPutByValBeyondArrayBoundsStrict)
+{
+    if (isSaneChain) {
+        if (isDirect)
+            return isStrict ? operationPutByValDirectBeyondArrayBoundsSaneChainStrict : operationPutByValDirectBeyondArrayBoundsSaneChainSloppy;
+        return isStrict ? operationPutByValBeyondArrayBoundsSaneChainStrict : operationPutByValBeyondArrayBoundsSaneChainSloppy;
+    }
+    if (isDirect)
+        return isStrict ? operationPutByValDirectBeyondArrayBoundsStrict : operationPutByValDirectBeyondArrayBoundsSloppy;
+    return isStrict ? operationPutByValBeyondArrayBoundsStrict : operationPutByValBeyondArrayBoundsSloppy;
+}
+
+inline auto selectPutDoubleByValBeyondArrayBoundsOperation(bool isSaneChain, bool isStrict, bool isDirect) -> decltype(&operationPutDoubleByValBeyondArrayBoundsStrict)
+{
+    if (isSaneChain) {
+        if (isDirect)
+            return isStrict ? operationPutDoubleByValDirectBeyondArrayBoundsSaneChainStrict : operationPutDoubleByValDirectBeyondArrayBoundsSaneChainSloppy;
+        return isStrict ? operationPutDoubleByValBeyondArrayBoundsSaneChainStrict : operationPutDoubleByValBeyondArrayBoundsSaneChainSloppy;
+    }
+    if (isDirect)
+        return isStrict ? operationPutDoubleByValDirectBeyondArrayBoundsStrict : operationPutDoubleByValDirectBeyondArrayBoundsSloppy;
+    return isStrict ? operationPutDoubleByValBeyondArrayBoundsStrict : operationPutDoubleByValBeyondArrayBoundsSloppy;
 }
 
 } } // namespace JSC::DFG

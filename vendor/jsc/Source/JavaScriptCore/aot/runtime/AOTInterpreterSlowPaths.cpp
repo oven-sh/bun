@@ -310,7 +310,7 @@ void didPutById(JSGlobalObject* globalObject, JSObject* base, Structure* structu
 bool isClassWithLazyMembers(VM& vm, JSCell* cell)
 {
     Closure* closure = uncheckedDowncast<Closure>(cell);
-    return closure->kind().isConstructor && closure->classData() && !closure->getDirect(vm, vm.propertyNames->prototype);
+    return closure->kind().isConstructor && closure->classData() && !closure->getDirect(vm, Identifiers::prototypeAtom());
 }
 
 std::optional<PropertyOffset> fieldOffsetForSiteCache(JSGlobalObject* globalObject, Structure* structure, const Identifier& ident)
@@ -366,7 +366,7 @@ std::optional<PropertyOffset> fieldOffsetForSiteCache(JSGlobalObject* globalObje
 void didGetById(JSGlobalObject* globalObject, JSCell* base, Structure* structureBefore, const Identifier& ident, const PropertySlot& slot, bool isStoredInTable)
 {
     Instance* instance = base->isObject() ? instanceOfTables(globalObject) : interpreterInstance(globalObject);
-    if (!instance || (!isStoredInTable && ((structureBefore->isDictionary() && !slot.isCacheableGetter() && !slot.isUnset()) || slot.isCacheableValue())) || (isJSArray(base) && ident == instance->vm->propertyNames->length))
+    if (!instance || (!isStoredInTable && ((structureBefore->isDictionary() && !slot.isCacheableGetter() && !slot.isUnset()) || slot.isCacheableValue())) || (isJSArray(base) && ident == Identifiers::lengthAtom()))
         return;
     PropertyCaches& caches = *instance->state->propertyCaches;
     UniquedStringImpl* uid = ident.impl();

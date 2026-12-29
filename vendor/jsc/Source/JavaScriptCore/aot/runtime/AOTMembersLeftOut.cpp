@@ -75,7 +75,7 @@ bool throwMessageOfStandIn(JSGlobalObject* realm, JSCell* standIn)
         }
     }
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
-    throwException(realm, scope, createError(realm, message));
+    throwException(realm, scope, createError(realm, message.impl()));
     return false;
 }
 
@@ -104,8 +104,7 @@ public:
 
     static bool getOwnPropertySlot(JSObject* object, JSGlobalObject* realm, PropertyName name, PropertySlot& slot)
     {
-        const CommonIdentifiers& names = *realm->vm().propertyNames;
-        bool isKnown = (name == names.name || name == names.length || name == names.prototype) && isOmittedFunctionPlaceholder(object);
+        bool isKnown = (name == Identifiers::nameAtom() || name == Identifiers::lengthAtom() || name == Identifiers::prototypeAtom()) && isOmittedFunctionPlaceholder(object);
         if (isKnown || slot.internalMethodType() == PropertySlot::InternalMethodType::VMInquiry)
             return Base::getOwnPropertySlot(object, realm, name, slot);
         return throwMessageOfStandIn(realm, object);
@@ -154,10 +153,10 @@ static bool isMakingMemberForRead()
 void noteOmittedCodeError(JSGlobalObject* realm, JSObject* error)
 {
     VM& vm = realm->vm();
-    JSValue message = error->getDirect(vm, vm.propertyNames->message);
+    JSValue message = error->getDirect(vm, Identifiers::messageAtom());
     if (!message || !message.isString())
         return;
-    String text = asString(message)->tryGetValue();
+    String text { asString(message)->tryGetValue()->get() };
     Locker locker { membersLock };
     MembersLeftOut& members = membersByVM().ensure(&vm, [] {
         return MembersLeftOut { };
@@ -206,7 +205,7 @@ static JSValue createThrowingPlaceholder(JSGlobalObject* realm, String&& message
     bool canBeConstructed = function && function->canBeConstructed;
     JSObject* standIn = StandInForValue::create(vm, realm, nameOfMember, function ? function->length : 0, !function || canBeConstructed);
     if (canBeConstructed && function->hasPrototype)
-        standIn->putDirect(vm, vm.propertyNames->prototype, constructEmptyObject(realm), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+        standIn->putDirect(vm, Identifiers::prototypeAtom(), constructEmptyObject(realm), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
 
     Locker locker { membersLock };
     Vector<StandIn>& standIns = membersByVM().find(&vm)->value.standIns;
@@ -286,13 +285,13 @@ void explainOmittedMemberError(JSGlobalObject* realm, JSObject* error, JSValue b
     }
     if (sentence.isNull())
         return;
-    JSValue message = error->getDirect(vm, vm.propertyNames->message);
+    JSValue message = error->getDirect(vm, Identifiers::messageAtom());
     if (!message || !message.isString())
         return;
-    String text = asString(message)->tryGetValue();
+    String text { asString(message)->tryGetValue()->get() };
     if (text.isNull())
         return;
-    error->putDirect(vm, vm.propertyNames->message, jsString(vm, makeString(text, text.endsWith('.') ? " "_s : ". "_s, sentence)), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    error->putDirect(vm, Identifiers::messageAtom(), jsString(vm, makeString(text, text.endsWith('.') ? " "_s : ". "_s, sentence).releaseImpl()), static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 bool hasOmittedMemberNotes(const VM* vm)

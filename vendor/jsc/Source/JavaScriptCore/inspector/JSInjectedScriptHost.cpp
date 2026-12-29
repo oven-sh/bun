@@ -28,6 +28,7 @@
 
 #include "AOTCompiledCallee.h"
 #include "ArrayPrototype.h"
+#include "ArrayStorage.h"
 #include "BuiltinNames.h"
 #include "Completion.h"
 #include "DateInstance.h"
@@ -45,6 +46,7 @@
 #include "JSArrayIterator.h"
 #include "JSBoundFunction.h"
 #include "JSCInlines.h"
+#include "JSCellButterfly.h"
 #include "JSFinalizationRegistry.h"
 #include "JSInjectedScriptHostPrototype.h"
 #include "JSLexicalEnvironment.h"
@@ -68,8 +70,13 @@
 #include "RegExpObject.h"
 #include "ScopedArguments.h"
 #include "SourceCode.h"
+#include "SparseArrayValueMap.h"
 #include "StructureCreateInlines.h"
 #include "SymbolTable.h"
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <optional>
 #include <wtf/Function.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
@@ -113,7 +120,7 @@ JSValue JSInjectedScriptHost::savedResultAlias(JSGlobalObject* globalObject) con
     auto savedResultAlias = impl().savedResultAlias();
     if (!savedResultAlias)
         return jsUndefined();
-    return jsString(globalObject->vm(), savedResultAlias.value());
+    return jsString(globalObject->vm(), savedResultAlias.value().impl());
 }
 
 JSValue JSInjectedScriptHost::evaluateWithScopeExtension(JSGlobalObject* globalObject, CallFrame* callFrame)
@@ -137,7 +144,7 @@ JSValue JSInjectedScriptHost::evaluateWithScopeExtension(JSGlobalObject* globalO
         vm.setAllowRedeclaringSymbols(didAllowRedeclaringSymbols);
     });
 
-    JSValue result = JSC::evaluateWithScopeExtension(globalObject, makeSource(program, callFrame->callerSourceOrigin(vm), SourceTaintedOrigin::Untainted), scopeExtension, exception);
+    JSValue result = JSC::evaluateWithScopeExtension(globalObject, makeSource(program->get(), callFrame->callerSourceOrigin(vm), SourceTaintedOrigin::Untainted), scopeExtension, exception);
 
     if (exception)
         throwException(globalObject, scope, exception);
@@ -318,20 +325,20 @@ JSValue JSInjectedScriptHost::functionDetails(JSGlobalObject* globalObject, Call
 
     String scriptID = String::number(sourceCode->provider()->asID());
     JSObject* location = constructEmptyObject(globalObject);
-    location->putDirect(vm, Identifier::fromString(vm, "scriptId"_s), jsString(vm, WTF::move(scriptID)));
-    location->putDirect(vm, Identifier::fromString(vm, "lineNumber"_s), jsNumber(lineNumber));
-    location->putDirect(vm, Identifier::fromString(vm, "columnNumber"_s), jsNumber(columnNumber));
+    location->putDirect(vm, Identifiers::scriptIdAtom(), jsString(vm, scriptID.releaseImpl()));
+    location->putDirect(vm, Identifiers::lineNumberAtom(), jsNumber(lineNumber));
+    location->putDirect(vm, Identifiers::columnNumberAtom(), jsNumber(columnNumber));
 
     JSObject* result = constructEmptyObject(globalObject);
-    result->putDirect(vm, Identifier::fromString(vm, "location"_s), location);
+    result->putDirect(vm, Identifiers::locationAtom(), location);
 
     String name = function->name(vm);
     if (!name.isEmpty())
-        result->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, WTF::move(name)));
+        result->putDirect(vm, Identifiers::nameAtom(), jsString(vm, name.releaseImpl()));
 
     String displayName = function->displayName(vm);
     if (!displayName.isEmpty())
-        result->putDirect(vm, Identifier::fromString(vm, "displayName"_s), jsString(vm, WTF::move(displayName)));
+        result->putDirect(vm, Identifiers::displayNameAtom(), jsString(vm, displayName.releaseImpl()));
 
     return result;
 }
@@ -340,8 +347,247 @@ static JSObject* constructInternalProperty(JSGlobalObject* globalObject, const S
 {
     VM& vm = globalObject->vm();
     JSObject* result = constructEmptyObject(globalObject);
-    result->putDirect(vm, Identifier::fromString(vm, "name"_s), jsString(vm, name));
-    result->putDirect(vm, Identifier::fromString(vm, "value"_s), value);
+    result->putDirect(vm, Identifiers::nameAtom(), jsString(vm, name.impl()));
+    result->putDirect(vm, Identifiers::valueAtom(), value);
+    return result;
+}
+
+static bool collectSmallestSparseIndexes(const SparseArrayValueMap& map, uint32_t minIndex, uint64_t limit, Vector<uint32_t>& result)
+{
+    ASSERT(limit);
+    result.reserveInitialCapacity(static_cast<size_t>(std::min<uint64_t>(limit, map.size())));
+
+    if (limit >= map.size()) {
+        for (const auto& entry : map) {
+            uint32_t index = entry.index();
+            if (index >= minIndex)
+                result.append(index);
+        }
+        return false;
+    }
+
+    size_t heapLimit = static_cast<size_t>(limit);
+    bool isHeap = false;
+    for (const auto& entry : map) {
+        uint32_t index = entry.index();
+        if (index < minIndex)
+            continue;
+        if (result.size() < heapLimit) {
+            result.append(index);
+            if (result.size() == heapLimit) {
+                std::ranges::make_heap(result);
+                isHeap = true;
+            }
+        } else if (index < result.first()) {
+            std::ranges::pop_heap(result);
+            result.last() = index;
+            std::ranges::push_heap(result);
+        }
+    }
+    return isHeap;
+}
+
+static std::optional<uint32_t> findSparseIndexAtRank(const SparseArrayValueMap& map, uint32_t startIndex, uint64_t targetRank, uint64_t& countIfInsufficient)
+{
+    uint32_t prefix = 0;
+    uint32_t prefixMask = 0;
+
+    for (unsigned shift = 24; ; shift -= 8) {
+        std::array<uint32_t, 256> counts { };
+        uint64_t totalInPrefix = 0;
+        for (const auto& entry : map) {
+            uint32_t index = entry.index();
+            if (index < startIndex || (index & prefixMask) != prefix)
+                continue;
+            ++counts[(index >> shift) & 0xff];
+            ++totalInPrefix;
+        }
+
+        if (totalInPrefix <= targetRank) {
+            ASSERT(!prefixMask);
+            countIfInsufficient = totalInPrefix;
+            return std::nullopt;
+        }
+
+        for (unsigned bucket = 0; bucket < counts.size(); ++bucket) {
+            if (targetRank < counts[bucket]) {
+                prefix |= bucket << shift;
+                prefixMask |= 0xffu << shift;
+                break;
+            }
+            targetRank -= counts[bucket];
+        }
+
+        if (!shift)
+            return prefix;
+    }
+}
+
+static void collectSparseIndexes(const SparseArrayValueMap& map, uint32_t startIndex, uint64_t skipCount, uint64_t maxCount, uint64_t& skipped, Vector<uint32_t>& indexes)
+{
+    uint64_t remainingSkip = skipCount - skipped;
+    uint64_t remainingCount = maxCount - indexes.size();
+    if (!remainingCount) {
+        for (const auto& entry : map) {
+            if (entry.index() < startIndex)
+                continue;
+            if (++skipped == skipCount)
+                break;
+        }
+        return;
+    }
+
+    if (map.isEmpty())
+        return;
+
+    uint32_t minIndex = startIndex;
+    constexpr uint64_t maxInlineSkip = 4096;
+    if (remainingSkip > std::max(remainingCount, maxInlineSkip)) {
+        uint64_t countIfInsufficient = 0;
+        auto rankIndex = findSparseIndexAtRank(map, startIndex, remainingSkip, countIfInsufficient);
+        if (!rankIndex) {
+            skipped += countIfInsufficient;
+            return;
+        }
+        skipped = skipCount;
+        remainingSkip = 0;
+        minIndex = *rankIndex;
+    }
+
+    uint64_t heapLimit = remainingSkip + remainingCount;
+    Vector<uint32_t> sparseIndexes;
+    bool isHeap = collectSmallestSparseIndexes(map, minIndex, heapLimit, sparseIndexes);
+
+    if (sparseIndexes.size() <= remainingSkip) {
+        skipped += sparseIndexes.size();
+        return;
+    }
+
+    skipped += remainingSkip;
+    if (!remainingSkip) {
+        if (isHeap)
+            std::ranges::sort_heap(sparseIndexes);
+        else
+            std::ranges::sort(sparseIndexes);
+        if (indexes.isEmpty())
+            indexes = WTF::move(sparseIndexes);
+        else
+            indexes.append(sparseIndexes.span());
+        return;
+    }
+
+    size_t skipOffset = static_cast<size_t>(remainingSkip);
+    auto span = sparseIndexes.mutableSpan();
+    std::ranges::nth_element(span, std::next(span.begin(), static_cast<ptrdiff_t>(skipOffset)));
+    auto slice = span.subspan(skipOffset);
+    std::ranges::sort(slice);
+    indexes.append(slice);
+}
+
+JSValue JSInjectedScriptHost::arrayIndexes(JSGlobalObject* globalObject, CallFrame* callFrame)
+{
+    if (callFrame->argumentCount() < 4) [[unlikely]]
+        return jsNull();
+
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSArray* array = dynamicDowncast<JSArray>(callFrame->uncheckedArgument(0));
+    if (!array)
+        return jsNull();
+
+    uint32_t startIndex = static_cast<uint32_t>(std::min<double>(std::max(0.0, callFrame->uncheckedArgument(1).toNumber(globalObject)), std::numeric_limits<uint32_t>::max()));
+    RETURN_IF_EXCEPTION(scope, { });
+    uint64_t skipCount = std::min<double>(std::max(0.0, callFrame->uncheckedArgument(2).toNumber(globalObject)), std::numeric_limits<uint32_t>::max());
+    RETURN_IF_EXCEPTION(scope, { });
+    uint64_t maxCount = std::min<double>(std::max(0.0, callFrame->uncheckedArgument(3).toNumber(globalObject)), std::numeric_limits<uint32_t>::max());
+    RETURN_IF_EXCEPTION(scope, { });
+
+    uint64_t skipped = 0;
+    Vector<uint32_t> indexes;
+    auto appendAscending = [&](uint32_t index) -> bool {
+        if (skipped < skipCount) {
+            ++skipped;
+            return skipped < skipCount || maxCount > 0;
+        }
+        if (!maxCount)
+            return false;
+        indexes.append(index);
+        return indexes.size() < maxCount;
+    };
+
+    switch (array->indexingType()) {
+    case ALL_BLANK_INDEXING_TYPES:
+    case ALL_UNDECIDED_INDEXING_TYPES:
+        break;
+
+    case ALL_INT32_INDEXING_TYPES:
+    case ALL_CONTIGUOUS_INDEXING_TYPES: {
+        if (!skipCount && !maxCount)
+            break;
+        Butterfly* butterfly = array->butterfly();
+        uint64_t usedLength = butterfly->publicLength();
+        for (uint64_t i = startIndex; i < usedLength; ++i) {
+            if (!butterfly->contiguous().at(array, i))
+                continue;
+            if (!appendAscending(static_cast<uint32_t>(i)))
+                break;
+        }
+        break;
+    }
+
+    case ALL_DOUBLE_INDEXING_TYPES: {
+        if (!skipCount && !maxCount)
+            break;
+        Butterfly* butterfly = array->butterfly();
+        uint64_t usedLength = butterfly->publicLength();
+        for (uint64_t i = startIndex; i < usedLength; ++i) {
+            double value = butterfly->contiguousDouble().at(array, i);
+            if (value != value)
+                continue;
+            if (!appendAscending(static_cast<uint32_t>(i)))
+                break;
+        }
+        break;
+    }
+
+    case ALL_ARRAY_STORAGE_INDEXING_TYPES: {
+        if (!skipCount && !maxCount)
+            break;
+        ArrayStorage* storage = array->butterfly()->arrayStorage();
+        uint64_t usedVectorLength = std::min(storage->length(), storage->vectorLength());
+        WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+        for (uint64_t i = startIndex; i < usedVectorLength; ++i) {
+            if (!storage->m_vector[i])
+                continue;
+            if (!appendAscending(static_cast<uint32_t>(i)))
+                break;
+        }
+        WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+        if (SparseArrayValueMap* map = storage->m_sparseMap.get()) {
+            if (skipped < skipCount || indexes.size() < maxCount)
+                collectSparseIndexes(*map, startIndex, skipCount, maxCount, skipped, indexes);
+        }
+        break;
+    }
+
+    default:
+        return jsNull();
+    }
+
+    JSArray* presentIndexes = constructEmptyArray(globalObject, nullptr, static_cast<unsigned>(indexes.size()));
+    RETURN_IF_EXCEPTION(scope, { });
+    for (size_t i = 0; i < indexes.size(); ++i) {
+        presentIndexes->putDirectIndex(globalObject, static_cast<unsigned>(i), jsNumber(indexes[i]));
+        RETURN_IF_EXCEPTION(scope, { });
+    }
+
+    JSArray* result = constructEmptyArray(globalObject, nullptr, 2);
+    RETURN_IF_EXCEPTION(scope, { });
+    result->putDirectIndex(globalObject, 0, jsNumber(skipped));
+    RETURN_IF_EXCEPTION(scope, { });
+    result->putDirectIndex(globalObject, 1, presentIndexes);
+    RETURN_IF_EXCEPTION(scope, { });
     return result;
 }
 
@@ -400,10 +646,10 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
     if (!object) [[unlikely]]
         return result;
 
-    Identifier nameIdentifier = Identifier::fromString(vm, "name"_s);
-    Identifier valueIdentifier = Identifier::fromString(vm, "value"_s);
-    Identifier getIdentifier = Identifier::fromString(vm, "get"_s);
-    Identifier setIdentifier = Identifier::fromString(vm, "set"_s);
+    Identifier nameIdentifier = Identifiers::nameAtom();
+    Identifier valueIdentifier = Identifiers::valueAtom();
+    Identifier getIdentifier = Identifiers::getAtom();
+    Identifier setIdentifier = Identifiers::setAtom();
 
     enum class IncludeStatic : bool { No, Yes };
 
@@ -437,16 +683,16 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
             RETURN_IF_EXCEPTION(scope, void());
 
             JSObject* descriptor = constructEmptyObject(globalObject);
-            descriptor->putDirect(vm, nameIdentifier, jsString(vm, memberIdentifier.string()));
+            descriptor->putDirect(vm, nameIdentifier, jsString(vm, memberIdentifier.string().impl()));
             if (entry.isMethod())
                 descriptor->putDirect(vm, valueIdentifier, memberValue);
             else {
                 JSValue getter = jsUndefined();
                 JSValue setter = jsUndefined();
                 if (JSObject* holder = dynamicDowncast<JSObject>(memberValue)) {
-                    getter = holder->get(globalObject, vm.propertyNames->builtinNames().getPrivateName());
+                    getter = holder->get(globalObject, Identifiers::getPrivateName());
                     RETURN_IF_EXCEPTION(scope, void());
-                    setter = holder->get(globalObject, vm.propertyNames->builtinNames().setPrivateName());
+                    setter = holder->get(globalObject, Identifiers::setPrivateName());
                     RETURN_IF_EXCEPTION(scope, void());
                 }
                 descriptor->putDirect(vm, getIdentifier, getter);
@@ -477,7 +723,7 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
             if (!symbolTable || !scopeHasPrivateMethod(symbolTable, IncludeStatic::Yes))
                 continue;
 
-            JSValue classBrand = classScope->get(globalObject, vm.propertyNames->builtinNames().privateClassBrandPrivateName());
+            JSValue classBrand = classScope->get(globalObject, Identifiers::privateClassBrandPrivateName());
             RETURN_IF_EXCEPTION(scope, void());
             if (classBrand != classConstructor)
                 continue;
@@ -497,9 +743,9 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
         }
 
         // When inspecting the class `prototype`, either directly or via the instance.
-        JSValue classConstructorValue = object->getDirect(vm, vm.propertyNames->constructor);
+        JSValue classConstructorValue = object->getDirect(vm, Identifiers::constructorAtom());
         if (JSFunction* classConstructor = classConstructorValue ? dynamicDowncast<JSFunction>(classConstructorValue) : nullptr) {
-            JSValue classConstructorPrototype = classConstructor->get(globalObject, vm.propertyNames->prototype);
+            JSValue classConstructorPrototype = classConstructor->get(globalObject, Identifiers::prototypeAtom());
             RETURN_IF_EXCEPTION(scope, { });
             if (classConstructorPrototype == object) {
                 appendStaticPrivateMethods(classConstructor);
@@ -514,7 +760,7 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
     MarkedVector<SymbolTable*> seenSymbolTables;
     MarkedVector<JSScope*> instanceScopes;
     for (JSValue prototype = object->getPrototypeDirect(); prototype.isObject(); prototype = asObject(prototype)->getPrototypeDirect()) {
-        JSValue constructorValue = asObject(prototype)->getDirect(vm, vm.propertyNames->constructor);
+        JSValue constructorValue = asObject(prototype)->getDirect(vm, Identifiers::constructorAtom());
         if (!constructorValue)
             continue;
         JSFunction* constructorFunction = dynamicDowncast<JSFunction>(constructorValue);
@@ -531,7 +777,7 @@ JSValue JSInjectedScriptHost::getOwnPrivatePropertyMethods(JSGlobalObject* globa
             if (!scopeHasPrivateMethod(symbolTable, IncludeStatic::No))
                 continue;
 
-            JSValue instanceBrand = classScope->get(globalObject, vm.propertyNames->builtinNames().privateBrandPrivateName());
+            JSValue instanceBrand = classScope->get(globalObject, Identifiers::privateBrandPrivateName());
             RETURN_IF_EXCEPTION(scope, { });
             if (!instanceBrand.isSymbol())
                 continue;
@@ -610,7 +856,7 @@ JSValue JSInjectedScriptHost::getInternalProperties(JSGlobalObject* globalObject
             unsigned index = 0;
             JSArray* array = constructEmptyArray(globalObject, nullptr);
             RETURN_IF_EXCEPTION(scope, JSValue());
-            JSValue thisObject = jsScope->get(globalObject, vm.propertyNames->builtinNames().thisPrivateName());
+            JSValue thisObject = jsScope->get(globalObject, Identifiers::thisPrivateName());
             RETURN_IF_EXCEPTION(scope, JSValue());
             array->putDirectIndex(globalObject, index++, constructInternalProperty(globalObject, "boundThis"_s, thisObject));
             RETURN_IF_EXCEPTION(scope, JSValue());
@@ -656,14 +902,27 @@ JSValue JSInjectedScriptHost::getInternalProperties(JSGlobalObject* globalObject
         array->putDirectIndex(globalObject, index++, constructInternalProperty(globalObject, "cleanupCallback"_s, finalizationRegistry->callback()));
         RETURN_IF_EXCEPTION(scope, JSValue());
 
-        DeferGC deferGC(vm);
         JSFinalizationRegistry::CopiedLiveRegistrations liveRegistrations;
         JSFinalizationRegistry::CopiedDeadRegistrations deadRegistrations;
+
         {
             Locker locker { finalizationRegistry->cellLock() };
 
             liveRegistrations = finalizationRegistry->liveRegistrations(locker);
             deadRegistrations = finalizationRegistry->deadRegistrations(locker);
+        }
+
+        MarkedArgumentBuffer protectedValues;
+        for (auto& liveRegistration : liveRegistrations) {
+            protectedValues.appendWithCrashOnOverflow(liveRegistration.target);
+            protectedValues.appendWithCrashOnOverflow(liveRegistration.heldValue);
+            if (liveRegistration.unregisterToken)
+                protectedValues.appendWithCrashOnOverflow(liveRegistration.unregisterToken);
+        }
+        for (auto& deadRegistration : deadRegistrations) {
+            protectedValues.appendWithCrashOnOverflow(deadRegistration.heldValue);
+            if (deadRegistration.unregisterToken)
+                protectedValues.appendWithCrashOnOverflow(deadRegistration.unregisterToken);
         }
 
         unsigned liveIndex = 0;
@@ -672,10 +931,10 @@ JSValue JSInjectedScriptHost::getInternalProperties(JSGlobalObject* globalObject
 
         for (auto&& liveRegistration : WTF::move(liveRegistrations)) {
             JSObject* registrationObject = constructEmptyObject(globalObject);
-            registrationObject->putDirect(vm, Identifier::fromString(vm, "target"_s), liveRegistration.target);
-            registrationObject->putDirect(vm, Identifier::fromString(vm, "heldValue"_s), liveRegistration.heldValue);
+            registrationObject->putDirect(vm, Identifiers::targetAtom(), liveRegistration.target);
+            registrationObject->putDirect(vm, Identifiers::heldValueAtom(), liveRegistration.heldValue);
             if (liveRegistration.unregisterToken)
-                registrationObject->putDirect(vm, Identifier::fromString(vm, "unregisterToken"_s), liveRegistration.unregisterToken);
+                registrationObject->putDirect(vm, Identifiers::unregisterTokenAtom(), liveRegistration.unregisterToken);
             liveArray->putDirectIndex(globalObject, liveIndex++, registrationObject);
             RETURN_IF_EXCEPTION(scope, JSValue());
         }
@@ -689,9 +948,9 @@ JSValue JSInjectedScriptHost::getInternalProperties(JSGlobalObject* globalObject
 
         for (auto&& deadRegistration : WTF::move(deadRegistrations)) {
             JSObject* registrationObject = constructEmptyObject(globalObject);
-            registrationObject->putDirect(vm, Identifier::fromString(vm, "heldValue"_s), deadRegistration.heldValue);
+            registrationObject->putDirect(vm, Identifiers::heldValueAtom(), deadRegistration.heldValue);
             if (deadRegistration.unregisterToken)
-                registrationObject->putDirect(vm, Identifier::fromString(vm, "unregisterToken"_s), deadRegistration.unregisterToken);
+                registrationObject->putDirect(vm, Identifiers::unregisterTokenAtom(), deadRegistration.unregisterToken);
             deadArray->putDirectIndex(globalObject, deadIndex++, registrationObject);
             RETURN_IF_EXCEPTION(scope, JSValue());
         }
@@ -839,8 +1098,8 @@ JSValue JSInjectedScriptHost::weakMapEntries(JSGlobalObject* globalObject, CallF
 
     for (unsigned index = 0; index < buffer.size(); index += 2) {
         JSObject* entry = constructEmptyObject(globalObject);
-        entry->putDirect(vm, Identifier::fromString(vm, "key"_s), buffer.at(index));
-        entry->putDirect(vm, Identifier::fromString(vm, "value"_s), buffer.at(index + 1));
+        entry->putDirect(vm, Identifiers::keyAtom(), buffer.at(index));
+        entry->putDirect(vm, Identifiers::valueAtom(), buffer.at(index + 1));
         array->putDirectIndex(globalObject, index / 2, entry);
         RETURN_IF_EXCEPTION(scope, JSValue());
     }
@@ -883,7 +1142,7 @@ JSValue JSInjectedScriptHost::weakSetEntries(JSGlobalObject* globalObject, CallF
 
     for (unsigned index = 0; index < buffer.size(); ++index) {
         JSObject* entry = constructEmptyObject(globalObject);
-        entry->putDirect(vm, Identifier::fromString(vm, "value"_s), buffer.at(index));
+        entry->putDirect(vm, Identifiers::valueAtom(), buffer.at(index));
         array->putDirectIndex(globalObject, index, entry);
         RETURN_IF_EXCEPTION(scope, JSValue());
     }
@@ -952,7 +1211,7 @@ JSValue JSInjectedScriptHost::iteratorEntries(JSGlobalObject* globalObject, Call
     if (!iterator)
         return jsUndefined();
 
-    IterationRecord iterationRecord = { iterator, iterator.get(globalObject, vm.propertyNames->next) };
+    IterationRecord iterationRecord = { iterator, iterator.get(globalObject, Identifiers::nextAtom()) };
     RETURN_IF_EXCEPTION(scope, { });
 
     unsigned numberToFetch = 5;
@@ -976,7 +1235,7 @@ JSValue JSInjectedScriptHost::iteratorEntries(JSGlobalObject* globalObject, Call
         RETURN_IF_EXCEPTION(scope, { });
 
         JSObject* entry = constructEmptyObject(globalObject);
-        entry->putDirect(vm, Identifier::fromString(vm, "value"_s), nextValue);
+        entry->putDirect(vm, Identifiers::valueAtom(), nextValue);
         array->putDirectIndex(globalObject, i, entry);
         if (scope.exception()) [[unlikely]] {
             scope.release();
@@ -1016,10 +1275,10 @@ JSValue JSInjectedScriptHost::queryInstances(JSGlobalObject* globalObject, CallF
     JSValue prototype = object;
 
     PropertySlot prototypeSlot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    if (object->getPropertySlot(globalObject, vm.propertyNames->prototype, prototypeSlot)) {
+    if (object->getPropertySlot(globalObject, Identifiers::prototypeAtom(), prototypeSlot)) {
         RETURN_IF_EXCEPTION(scope, { });
         if (prototypeSlot.isValue()) {
-            JSValue prototypeValue = prototypeSlot.getValue(globalObject, vm.propertyNames->prototype);
+            JSValue prototypeValue = prototypeSlot.getValue(globalObject, Identifiers::prototypeAtom());
             if (prototypeValue.isObject()) {
                 prototype = prototypeValue;
                 object = asObject(prototype);
@@ -1123,7 +1382,7 @@ public:
         });
     }
 
-    NODELETE HashSet<JSCell*>& holders() { return m_holders; }
+    NODELETE HashSet<JSCell*>& holders() LIFETIME_BOUND { return m_holders; }
 
     void analyzeEdge(JSCell* from, JSCell* to, RootMarkReason reason) final
     {

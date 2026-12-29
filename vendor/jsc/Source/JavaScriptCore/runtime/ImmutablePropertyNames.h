@@ -6,6 +6,7 @@
 #pragma once
 
 #include <JavaScriptCore/Identifier.h>
+#include <wtf/HashSet.h>
 #include <wtf/OptionSet.h>
 #include <wtf/RefCounted.h>
 #include <wtf/TZoneMalloc.h>

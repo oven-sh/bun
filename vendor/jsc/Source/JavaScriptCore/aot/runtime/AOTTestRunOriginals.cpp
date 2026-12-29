@@ -957,7 +957,7 @@ JSValue Modules::answerOwnFactoryRequire(ModuleID module)
         return answer;
     JSObject* own = originalNamespace(module);
     RETURN_IF_EXCEPTION(scope, { });
-    RELEASE_AND_RETURN(scope, readExportForRequire(own, m_instance.vm->propertyNames->defaultKeyword));
+    RELEASE_AND_RETURN(scope, readExportForRequire(own, Identifiers::defaultAtom()));
 }
 
 BitVector Modules::importClosureOfOriginal(ModuleID module) const
@@ -1055,7 +1055,7 @@ JSValue Modules::requireOriginalUnderMock(ModuleID module)
     RETURN_IF_EXCEPTION(scope, { });
     JSValue answer = whatRequireMakesOfNamespace(own);
     RETURN_IF_EXCEPTION(scope, { });
-    if (auto* names = uncheckedDowncast<ModuleNamespace>(own); !names->hasExport(m_instance.vm->propertyNames->__esModule.impl()))
+    if (auto* names = uncheckedDowncast<ModuleNamespace>(own); !names->hasExport(Identifiers::__esModuleAtom().impl()))
         names->setESModuleMarker(true);
     return answer;
 }

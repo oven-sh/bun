@@ -32,36 +32,33 @@
 #include "GPRInfo.h"
 #include "MacroAssembler.h"
 #include "RegisterAtOffsetList.h"
-#include <wtf/NeverDestroyed.h>
 
 namespace JSC {
 
 RegisterAtOffsetList* RegisterSet::vmCalleeSaveRegisterOffsets()
 {
-    static RegisterAtOffsetList* result;
-    static std::once_flag calleeSavesFlag;
-    std::call_once(calleeSavesFlag, [] () {
-        result = new RegisterAtOffsetList(vmCalleeSaveRegisters(), RegisterAtOffsetList::ZeroBased);
-        ASSERT(result->registerCount() == result->sizeOfAreaInBytes() / sizeof(CPURegister));
-    });
+    static RegisterAtOffsetList* result = [] {
+        auto* list = new RegisterAtOffsetList(vmCalleeSaveRegisters(), RegisterAtOffsetList::ZeroBased);
+        ASSERT(list->registerCount() == list->sizeOfAreaInBytes() / sizeof(CPURegister));
+        return list;
+    }();
     return result;
 }
 
 std::span<const int8_t> RegisterSet::vmCalleeSaveBufferSlotsByRegIndex()
 {
-    static LazyNeverDestroyed<std::array<int8_t, Reg::maxIndex() + 1>> slots;
-    static std::once_flag onceFlag;
-    std::call_once(onceFlag, [] () {
-        slots.construct();
-        slots->fill(-1);
+    static std::array<int8_t, Reg::maxIndex() + 1> slots = [] {
+        std::array<int8_t, Reg::maxIndex() + 1> result;
+        result.fill(-1);
         RegisterAtOffsetList* list = vmCalleeSaveRegisterOffsets();
         for (unsigned i = 0; i < list->registerCount(); i++) {
             RegisterAtOffset entry = list->at(i);
             ASSERT(entry.offsetAsIndex() >= 0 && entry.offsetAsIndex() <= INT8_MAX);
-            slots.get()[entry.reg().index()] = static_cast<int8_t>(entry.offsetAsIndex());
+            result[entry.reg().index()] = static_cast<int8_t>(entry.offsetAsIndex());
         }
-    });
-    return slots.get();
+        return result;
+    }();
+    return slots;
 }
 
 RegisterSet RegisterSet::stackRegisters()

@@ -1242,7 +1242,7 @@ bool Modules::beginModuleInRecord(ModuleID module)
         }
         RETURN_IF_EXCEPTION(scope, false);
         if (loaded->status() != JSPromise::Status::Rejected) {
-            throwTypeError(realm, scope, makeString("Cannot load '"_s, m_table.fullPath(file), "': it was written after this test run was compiled"_s));
+            throwTypeError(realm, scope, makeString("Cannot load '"_s, m_table.fullPath(file), "': it was written after this test run was compiled"_s).impl());
             return false;
         }
         loaded->markAsHandled();
@@ -5545,7 +5545,7 @@ JSValue Modules::loadEvictedFile(ModuleID file, ModuleID referrer)
     JSValue exportsBefore = isFile ? exportsGivenBackToCompiledCode(file) : JSValue();
     JSString* path = pathString(file);
     if (String text = m_table.fullPath(file); text.contains('?')) [[unlikely]]
-        path = jsString(*m_instance.vm, text.left(text.reverseFind('?')));
+        path = jsString(*m_instance.vm, text.left(text.reverseFind('?')).releaseImpl());
     moduleObject(file);
     RETURN_IF_EXCEPTION(scope, { });
     JSValue value = requireSpecifier(path, referrer ? referrer : file, NamedByBuild::CompiledModule);
@@ -5571,7 +5571,7 @@ JSValue Modules::exportsOnObjectMadeByRequire(const LoadedModule& loaded)
     JSObject* entry = loaded.moduleObjectFromRequire;
     if (!entry)
         return { };
-    return entry->get(m_instance.globalObject, m_instance.vm->propertyNames->exports);
+    return entry->get(m_instance.globalObject, Identifiers::exportsAtom());
 }
 
 JSValue Modules::requireThroughCache(ModuleID target, ModuleID referrer)
@@ -5628,11 +5628,11 @@ JSValue Modules::requiredExportsOfMock(JSObject* exports)
     VM& vm = *m_instance.vm;
     JSGlobalObject* realm = m_instance.globalObject;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue esModule = exports->getIfPropertyExists(realm, vm.propertyNames->__esModule);
+    JSValue esModule = exports->getIfPropertyExists(realm, Identifiers::__esModuleAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!esModule || !esModule.toBoolean(realm))
         return exports;
-    JSValue defaultExport = exports->getIfPropertyExists(realm, vm.propertyNames->defaultKeyword);
+    JSValue defaultExport = exports->getIfPropertyExists(realm, Identifiers::defaultAtom());
     RETURN_IF_EXCEPTION(scope, { });
     return defaultExport && !defaultExport.isUndefined() ? defaultExport : JSValue(exports);
 }
@@ -5975,7 +5975,7 @@ JSValue Modules::answerRequire(ModuleID target, ModuleID referrer, RequiredBy re
     });
     auto answer = [&](JSValue answered) {
         if (wasBeingRequired && loaded.isKeptByRequire && loaded.moduleObjectFromRequire) [[unlikely]] {
-            loaded.moduleObjectFromRequire->putDirect(vm, vm.propertyNames->exports, answered);
+            loaded.moduleObjectFromRequire->putDirect(vm, Identifiers::exportsAtom(), answered);
             loaded.exportsGivenToObjectMadeByRequire.set(*this, answered);
         }
         return answered;
@@ -5996,10 +5996,10 @@ JSValue Modules::answerRequire(ModuleID target, ModuleID referrer, RequiredBy re
     }
     if (result) {
     } else if (answersDefaultExport) {
-        std::optional<unsigned> index = m_table.findExport(target, vm.propertyNames->defaultKeyword.impl());
+        std::optional<unsigned> index = m_table.findExport(target, Identifiers::defaultAtom().impl());
         RELEASE_ASSERT(index);
         if (m_table.exports(target)[*index].staysIn) {
-            refuseToHandOutExportOf(target, vm.propertyNames->defaultKeyword.string());
+            refuseToHandOutExportOf(target, Identifiers::defaultAtom().string());
             return { };
         }
         result = readExport(target, *index);
@@ -6095,7 +6095,7 @@ JSValue Modules::exportsSeenByLoader(ModuleID module)
     bool isExportsVariableBound = loaded && loaded->moduleObjectBoundToExports.get() == loaded->requirer.get();
     if (!loaded || !loaded->requirer || (data(module).hasValue() && !isExportsVariableBound) || data(module).hasUnescapedExports()) [[likely]]
         return exportsGivenBackToCompiledCode(module);
-    return loaded->requirer->get(m_instance.globalObject, m_instance.vm->propertyNames->exports);
+    return loaded->requirer->get(m_instance.globalObject, Identifiers::exportsAtom());
 }
 
 static std::optional<ModuleID> firstFileThatRunsWithGraphOf(const Modules& modules, ModuleID root)
@@ -6370,7 +6370,7 @@ JSObject* Modules::createModuleObjectFromRequire(ModuleID module, JSValue answer
     host().createModuleObject(m_instance.globalObject, pathString(module), module, traits, objects);
     RETURN_IF_EXCEPTION(scope, nullptr);
     notePrototypeOfModuleObjects(objects.module);
-    objects.module->putDirect(vm, vm.propertyNames->exports, answered);
+    objects.module->putDirect(vm, Identifiers::exportsAtom(), answered);
     ensureLoaded(module).moduleObjectFromRequire.set(*this, objects.module);
     ensureLoaded(module).isCreatedByRequireCache = isCreatedByRequireCache;
     ensureLoaded(module).exportsGivenToObjectMadeByRequire.set(*this, answered);
@@ -6401,7 +6401,7 @@ public:
         Structure* structure = Structure::create(vm, realm, jsNull(), TypeInfo(ObjectType, StructureFlags), info());
         auto* standIn = new (NotNull, allocateCell<StandInForModuleObject>(vm)) StandInForModuleObject(vm, structure);
         standIn->finishCreation(vm);
-        standIn->putDirect(vm, vm.propertyNames->message, jsString(vm, messageOfRefusal));
+        standIn->putDirect(vm, Identifiers::messageAtom(), jsString(vm, messageOfRefusal.impl()));
         return standIn;
     }
 
@@ -6439,7 +6439,7 @@ private:
     static bool isAnsweredByModuleObject(JSObject* standIn, JSGlobalObject* realm, PropertyName name)
     {
         VM& vm = realm->vm();
-        if (name == vm.propertyNames->exports || name == Identifier::fromString(vm, "require"_s))
+        if (name == Identifiers::exportsAtom() || name == Identifier::fromString(vm, "require"_s))
             return true;
         JSObject* prototype = modulesOf(standIn->globalObject())->prototypeOfModuleObjects();
         if (!prototype)
@@ -6454,7 +6454,7 @@ private:
         JSGlobalObject* realm = standIn->globalObject();
         VM& vm = realm->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        throwException(realm, scope, createError(realm, asString(standIn->getDirect(vm, vm.propertyNames->message))->tryGetValue()));
+        throwException(realm, scope, createError(realm, asString(standIn->getDirect(vm, Identifiers::messageAtom()))->tryGetValue()->get()));
         return false;
     }
 };
@@ -6512,7 +6512,7 @@ bool Modules::findWhetherExportsVariableIsTakenOffModuleObject(ModuleID module)
         return false;
     VM& vm = *m_instance.vm;
     if (isCommonJSFile && loaded->moduleObjectBoundToExports.get() == moduleObject && !isMocked(module) && data(module).hasValue() && !data(module).hasUnescapedExports()) {
-        JSValue laid = moduleObject->getDirect(vm, vm.propertyNames->exports);
+        JSValue laid = moduleObject->getDirect(vm, Identifiers::exportsAtom());
         bool isTaken = !laid || !laid.isCustomGetterSetter();
         if (isTaken && !data(module).hasExportsReadOffModuleObject()) {
             loaded->isExportsVariableTakenOffModuleObject = true;
@@ -6543,7 +6543,7 @@ void Modules::readExportsOffModuleObjectIntoVariable(ModuleID module)
 {
     auto scope = DECLARE_THROW_SCOPE(*m_instance.vm);
     JSObject* moduleObject = loadedIfExists(module)->requirer.get();
-    JSValue exports = moduleObject->get(m_instance.globalObject, m_instance.vm->propertyNames->exports);
+    JSValue exports = moduleObject->get(m_instance.globalObject, Identifiers::exportsAtom());
     RETURN_IF_EXCEPTION(scope, void());
     LoadedModule* loaded = loadedIfExists(module);
     if (!loaded || !loaded->isExportsVariableTakenOffModuleObject || loaded->requirer.get() != moduleObject)
@@ -6897,9 +6897,9 @@ void Modules::layValueInPlaceOfExportsVariable(ModuleID file)
     if (!loaded || !loaded->requirer || !data(file).hasValue())
         return;
     VM& vm = *m_instance.vm;
-    JSValue laid = loaded->requirer->getDirect(vm, vm.propertyNames->exports);
+    JSValue laid = loaded->requirer->getDirect(vm, Identifiers::exportsAtom());
     if (laid && laid.isCustomGetterSetter())
-        loaded->requirer->putDirect(vm, vm.propertyNames->exports, commonJSExports(file));
+        loaded->requirer->putDirect(vm, Identifiers::exportsAtom(), commonJSExports(file));
 }
 
 void Modules::discardModuleObject(ModuleID file)
@@ -7236,7 +7236,7 @@ void Modules::markNamespaceAsRequired(ModuleID module)
     bool isMarkDeferred = current != ModuleStatus::Evaluated && (current != ModuleStatus::Evaluating || data(module).hasTopLevelAwait());
     m_modulesWithDeferredMark.set(module.index(), isMarkDeferred);
     auto* namespaceObject = uncheckedDowncast<ModuleNamespace>(namespaceIfCreated(module, ModulePhase::Evaluation));
-    if (!namespaceObject || namespaceObject->hasExport(m_instance.vm->propertyNames->__esModule.impl()))
+    if (!namespaceObject || namespaceObject->hasExport(Identifiers::__esModuleAtom().impl()))
         return;
     if (isMarkDeferred)
         namespaceObject->setMarkerDeferred(true);
@@ -7288,7 +7288,7 @@ JSObject* Modules::namespaceForRequire(ModuleID module)
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* namespaceObject = moduleNamespace(module, ModulePhase::Evaluation, false);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    if (auto* names = uncheckedDowncast<ModuleNamespace>(namespaceObject); !names->hasExport(vm.propertyNames->__esModule.impl()))
+    if (auto* names = uncheckedDowncast<ModuleNamespace>(namespaceObject); !names->hasExport(Identifiers::__esModuleAtom().impl()))
         names->setESModuleMarker(true);
     return namespaceObject;
 }
@@ -7299,7 +7299,7 @@ JSValue Modules::whatRequireMakesOfNamespace(JSObject* namespaceObject)
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (m_moduleExportsName.isNull())
         m_moduleExportsName = Identifier::fromString(vm, "module.exports"_s);
-    JSValue esModule = readExportForRequire(namespaceObject, vm.propertyNames->__esModule);
+    JSValue esModule = readExportForRequire(namespaceObject, Identifiers::__esModuleAtom());
     RETURN_IF_EXCEPTION(scope, { });
     JSValue moduleExports;
     if (esModule) {

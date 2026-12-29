@@ -44,11 +44,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(RemoteInspectorSocketEndpoint::ClientConnection);
 NEVER_INLINE RemoteInspectorSocketEndpoint& RemoteInspectorSocketEndpoint::singleton()
 {
     JSC_REMOVABLE_DEFINITION(Inspector, &RemoteInspectorSocketEndpoint::singleton);
-    static LazyNeverDestroyed<RemoteInspectorSocketEndpoint> shared;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        shared.construct();
-    });
+    static NeverDestroyed<RemoteInspectorSocketEndpoint> shared;
     return shared;
 }
 

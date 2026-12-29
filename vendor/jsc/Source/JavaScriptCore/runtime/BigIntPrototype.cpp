@@ -114,7 +114,7 @@ JSC_DEFINE_HOST_FUNCTION(bigIntProtoFuncToString, (JSGlobalObject* globalObject,
     if (resultString.length() == 1)
         return JSValue::encode(vm.smallStrings.singleCharacterString(resultString[0]));
 
-    return JSValue::encode(jsNontrivialString(vm, resultString));
+    return JSValue::encode(jsNontrivialString(vm, resultString.impl()));
 }
 
 // FIXME: this function should introduce the right separators for thousands and similar things.

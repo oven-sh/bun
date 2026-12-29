@@ -68,11 +68,7 @@ uint64_t ProfilerSupport::generateTimestamp()
 
 ProfilerSupport& ProfilerSupport::singleton()
 {
-    static LazyNeverDestroyed<ProfilerSupport> profiler;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        profiler.construct();
-    });
+    static NeverDestroyed<ProfilerSupport> profiler;
     return profiler.get();
 }
 

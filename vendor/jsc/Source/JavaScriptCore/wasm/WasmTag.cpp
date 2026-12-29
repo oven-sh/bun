@@ -38,12 +38,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(Tag);
 
 Tag& Tag::jsExceptionTag()
 {
-    static std::once_flag onceKey;
-    static LazyNeverDestroyed<Ref<Tag>> result;
-    std::call_once(onceKey, [] {
-        Ref rtt = TypeInformation::signatureForJSException();
-        result.construct(Tag::create(WTF::move(rtt)));
-    });
+    static NeverDestroyed<Ref<Tag>> result(Tag::create(TypeInformation::signatureForJSException()));
     return result.get();
 }
 

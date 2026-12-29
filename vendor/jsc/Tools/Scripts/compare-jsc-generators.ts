@@ -1,8 +1,8 @@
 // bun Tools/Scripts/compare-jsc-generators.ts
 //
-// Runs JavaScriptCore's Ruby generators and their TypeScript ports, which are what the build runs, and fails unless
-// they write the same. Needs ruby, and no compiler or build: the executables that offlineasm reads its numbers from are
-// made up here. When asm.rb itself rejects a number here and not in a build, give it a fitting one in madeUpValue().
+// Runs the Ruby generators of JavaScriptCore and WTF and their TypeScript ports, which are what the build runs, and fails
+// unless they write the same. Needs ruby, and no compiler or build: the executables that offlineasm reads its numbers from
+// are made up here. When asm.rb itself rejects a number here and not in a build, give it a fitting one in madeUpValue().
 
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
@@ -58,7 +58,7 @@ const configurations: Configuration[] = [
   { name: "arm64-boundaries", backend: "ARM64", settings: ["ADDRESS64"], flags: [], program: boundaries },
   { name: "x64-scopes", backend: "X86_64", settings: [], flags: [], program: writeScopesProgram() },
 ];
-const offInEveryLane = ["ARM64E", "RISCV64", "C_LOOP", "TRACING", "JIT_CAGE"];
+const offInEveryLane = ["ARM64E", "RISCV64", "C_LOOP", "TRACING", "JIT_CAGE", "JIT_CAGE_RELAXATION"];
 const offForBackend: Record<string, string[]> = { X86_64: ["ARM64", ...branchProtection], ARM64: ["X86_64"] };
 
 function writeWorkFile(name: string, contents: string | BigInt64Array): string {
@@ -107,6 +107,7 @@ function writeBoundariesProgram(): string {
     ...each("bqeq bqneq bqa bqaeq bqb bqbeq btqz btqnz", ...branchOperands),
     ...each("bbneq bineq bqneq", "value[t0, t1, 8], t2, .done", "t2, value[t0, t1, 8], .done"),
     ...each("btbz btbnz btiz btinz btpz btpnz btqz btqnz", "value[t0], .done", "value[t0, t1, 8], .done"),
+    ...each("btiz btinz btpz btpnz btqz btqnz", "value, t0, .done"),
     ...each("baddis baddiz", "1, value[t0], .done"),
     ...each("cieq cqeq cqneq tiz tqnz", "t0, value, t1"),
     ...each("cbeq cbaeq cpeq tinz", "value[t0], int32, t1"),
@@ -228,6 +229,22 @@ function compareScript(name: string, script: string, args: string[]): Promise<st
   return compare(name, [join(jsc, `${script}.rb`), ...args], [join(jsc, `${script}.ts`), ...args]);
 }
 
+/** Both have to fail, with the same message but for the name of the generator in front of it. */
+async function compareFailure(name: string, rubyArguments: string[], bunArguments: string[]): Promise<void> {
+  const failure = async (directory: string, cmd: string[]) => {
+    const cwd = join(work, directory, name);
+    mkdirSync(cwd, { recursive: true });
+    const child = Bun.spawn({ cmd, cwd, stdout: "inherit", stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([child.stderr.text(), child.exited]);
+    if (exitCode === 0) throw new Error(`${name}: this has to fail\n${cmd.join(" ")}`);
+    return stderr.replace(/^(\S+)\.(?:rb|ts)(?=: error: )/, "$1").trimEnd();
+  };
+  const expected = await failure("ruby", ["ruby", "-r", rubyPrelude, ...rubyArguments]);
+  const actual = await failure("bun", [process.execPath, ...bunArguments]);
+  if (expected !== actual) throw new Error(`${name}: make the .ts and the .rb agree\n  ruby: ${expected}\n  bun:  ${actual}`);
+  console.log(`same ${name} (${expected})`);
+}
+
 /** Stands in for the value of a C++ expression. The magnitudes vary, because the backends pick instructions by them. */
 function madeUpValue(expression: string): bigint {
   // These have to be small: the scale of an index, what is subtracted from another value, the amount of a shift.
@@ -292,6 +309,69 @@ await compare(
   [join(wtfScripts, "GeneratePreferences.rb"), "--frontend", "JavaScriptCore", "--template", template, ...preferences],
   [join(jsc, "Scripts/generate-web-preference-options.ts"), ...preferences],
 ).catch(fail);
+
+// Every kind of entry that GenerateAtomStrings.rb takes, and every kind of character that it escapes.
+const madeUpAtomStrings = `\
+# A comment.
+- plain
+- true # A string to Psych's nodes, and none to YAML.
+- a
+- string: "not an identifier"
+  name: explicitName
+- string: aliased
+  aliases: [firstAlias, secondAlias]
+- string: both
+  name: named
+  aliases:
+    - listedAlias
+- string: "$"
+  name: dollar
+- string: "\\xE9"
+  name: eAcute
+  aliases: [eWithAcute]
+- string: "\\"\\\\\\t\\x7F\\xFF ~"
+  name: escaped
+- string: caf\u00e9
+  name: notEscaped
+- string: 'it''s'
+  name: singleQuoted
+- string: 1.0
+  name: onePointZero
+`;
+// One for each error of GenerateAtomStrings.rb.
+const rejectedAtomStrings = {
+  "no-list": "string: a\n",
+  "no-document": "# Nothing.\n",
+  "list-as-entry": "- [a, b]\n",
+  "list-as-key": "- [a, b]: c\n",
+  "unknown-key": "- string: a\n  nickname: b\n",
+  "duplicate-key": "- string: a\n  string: b\n",
+  "aliases-without-list": "- string: a\n  aliases: b\n",
+  "list-as-alias": "- string: a\n  aliases: [[b]]\n",
+  "list-as-string": "- string: [a]\n",
+  "no-string": "- name: a\n",
+  "empty-string": '- ""\n',
+  "wide-character": '- "\\u0100"\n',
+  "no-identifier": "- not an identifier\n",
+  "duplicate-string": "- a\n- string: a\n  name: b\n",
+  "name-without-identifier": "- string: a\n  name: 1a\n",
+  "reserved-name": "- string: a\n  name: empty\n",
+  "duplicate-name": "- a\n- string: b\n  aliases: [a]\n",
+};
+const atomStrings = join(wtfScripts, "GenerateAtomStrings");
+const bothAtomStrings = (args: string[]): [string[], string[]] => [
+  [`${atomStrings}.rb`, ...args],
+  [`${atomStrings}.ts`, ...args],
+];
+const atomStringsOf = (input: string) => bothAtomStrings(["--input", input, "--header", "AtomStrings.h", "--data", "AtomStringsData.h"]);
+await compare("atom-strings", ...atomStringsOf(resolve(wtfScripts, "../wtf/text/AtomStrings.yaml"))).catch(fail);
+await compare("atom-strings-made-up", ...atomStringsOf(writeWorkFile("AtomStrings.yaml", madeUpAtomStrings))).catch(fail);
+for (const [name, yaml] of Object.entries(rejectedAtomStrings))
+  await compareFailure(`atom-strings-${name}`, ...atomStringsOf(writeWorkFile(`${name}.yaml`, yaml))).catch(fail);
+for (const [index, missing] of ["input", "header", "data"].entries()) {
+  const given = ["--input", "a", "--header", "b"].slice(0, 2 * index);
+  await compareFailure(`atom-strings-without-${missing}`, ...bothAtomStrings(given)).catch(fail);
+}
 
 const bytecodes = await compareScript("bytecodes", "generator/main", [
   join(jsc, "bytecode/BytecodeList.rb"),

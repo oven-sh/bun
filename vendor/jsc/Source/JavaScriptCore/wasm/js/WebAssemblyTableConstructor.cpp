@@ -66,7 +66,7 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
     }
 
     Wasm::AddressType addressType = Wasm::AddressType::I32;
-    Identifier addressIdent = Identifier::fromString(vm, "address"_s);
+    Identifier addressIdent = Identifiers::addressAtom();
     JSValue addressTypeValue = memoryDescriptor->get(globalObject, addressIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!addressTypeValue.isUndefined()) {
@@ -88,7 +88,7 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
 
     Wasm::TableElementType type;
     {
-        Identifier elementIdent = Identifier::fromString(vm, "element"_s);
+        Identifier elementIdent = Identifiers::elementAtom();
         JSValue elementValue = memoryDescriptor->get(globalObject, elementIdent);
         RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
         String elementString = elementValue.toWTFString(globalObject);
@@ -101,10 +101,10 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
             return throwVMTypeError(globalObject, throwScope, "WebAssembly.Table expects its 'element' field to be the string 'funcref' or 'externref'"_s);
     }
 
-    Identifier initialIdent = Identifier::fromString(vm, "initial"_s);
+    Identifier initialIdent = Identifiers::initialAtom();
     JSValue initialSizeValue = memoryDescriptor->get(globalObject, initialIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
-    Identifier minimumIdent = Identifier::fromString(vm, "minimum"_s);
+    Identifier minimumIdent = Identifiers::minimumAtom();
     JSValue minSizeValue = memoryDescriptor->get(globalObject, minimumIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!initialSizeValue.isUndefined() && !minSizeValue.isUndefined())
@@ -117,14 +117,14 @@ JSC_DEFINE_HOST_FUNCTION(constructJSWebAssemblyTable, (JSGlobalObject* globalObj
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
 
     if (!Wasm::Table::isValidLength(initial64))
-        return throwVMRangeError(globalObject, throwScope, WTF::makeString("WebAssembly.Table 'initial' value is above the upper bound "_s, Wasm::maxTableEntries));
+        return throwVMRangeError(globalObject, throwScope, WTF::makeString("WebAssembly.Table 'initial' value is above the upper bound "_s, Wasm::maxTableEntries).impl());
 
     uint32_t initial = static_cast<uint32_t>(initial64);
 
     // In WebIDL, "present" means that [[Get]] result is undefined, not [[HasProperty]] result.
     // https://webidl.spec.whatwg.org/#idl-dictionaries
     std::optional<uint64_t> maximum;
-    Identifier maximumIdent = Identifier::fromString(vm, "maximum"_s);
+    Identifier maximumIdent = Identifiers::maximumAtom();
     JSValue maxSizeValue = memoryDescriptor->get(globalObject, maximumIdent);
     RETURN_IF_EXCEPTION(throwScope, encodedJSValue());
     if (!maxSizeValue.isUndefined()) {
@@ -175,7 +175,7 @@ Structure* WebAssemblyTableConstructor::createStructure(VM& vm, JSGlobalObject* 
 void WebAssemblyTableConstructor::finishCreation(VM& vm, WebAssemblyTablePrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Table"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 WebAssemblyTableConstructor::WebAssemblyTableConstructor(VM& vm, Structure* structure)

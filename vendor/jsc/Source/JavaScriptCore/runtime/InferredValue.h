@@ -124,6 +124,7 @@ public:
     }
     
     void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
+    bool hasDeadWeakReferenceAtGCEnd(VM&);
 
 private:
     class InferredValueWatchpointSet final : public WatchpointSet {

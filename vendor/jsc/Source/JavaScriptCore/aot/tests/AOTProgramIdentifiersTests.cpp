@@ -7,8 +7,6 @@
 
 #if ENABLE(AOT)
 
-#include "AOTEngineNames.h"
-#include "AOTHost.h"
 #include "AOTIdentifierTable.h"
 #include "AOTImage.h"
 #include "AOTLoadedProgramTestSupport.h"
@@ -17,15 +15,19 @@
 #include "BuiltinNames.h"
 #include "Identifier.h"
 #include "IdentifierInlines.h"
+#include "Identifiers.h"
 #include "JSCInlines.h"
+#include <algorithm>
 #include <atomic>
 #include <optional>
+#include <wtf/HashMap.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Threading.h>
 #include <wtf/text/AtomStringImpl.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
+#include <wtf/text/StringHasherInlines.h>
 #include <wtf/text/SymbolImpl.h>
 #include <wtf/text/SymbolRegistry.h>
 
@@ -81,6 +83,19 @@ static constexpr ASCIILiteral programWithSymbols =
     "    Return\n"
     "}\n"_s;
 
+static constexpr ASCIILiteral programWithRegisteredSymbol =
+    "layout L0 name=\"Names\" fields=[{key=Symbol.for(\"registeredByTheProgram\") declared={type=number}}]\n"
+    "variable g0 name=\"kept\" module=m0 declared={type=anything} initialization=Undefined\n"
+    "module m0 path=\"/main.js\" displayPath=\"main.js\" body=f0 exports=[{name=\"kept\" variable=g0}]\n"
+    "entry module=m0 hostReads=[{exportName=\"kept\"}]\n"
+    "function f0 name=\"main\" kind=Module results=[{type=anything}] {\n"
+    "  b0():\n"
+    "    v0 = Integer integer=1\n"
+    "    v1 = NewObject -, v0 layout=L0 fields=[0]\n"
+    "    PutModuleVariable v1 variable=g0\n"
+    "    Return\n"
+    "}\n"_s;
+
 static const ImageText& imageText()
 {
     return Image::current()->text();
@@ -99,7 +114,7 @@ static uint32_t findNumber(const Invocable<bool(const ImageIdentifierWord&)> aut
     return *found;
 }
 
-static uint32_t findNumber(PropertyKeyKind kind, ASCIILiteral text)
+static uint32_t findNumber(PropertyKeyKind kind, StringView text)
 {
     return findNumber([&](const ImageIdentifierWord& record) {
         return record.kind() == kind && record.text() && imageText().equals(record.text(), text);
@@ -120,37 +135,12 @@ static uint32_t findNumberOfSymbolWithoutDescription()
     });
 }
 
-static bool isAtomOfImage(uint32_t number)
-{
-    const ImageIdentifierWord& record = imageText().identifier(number);
-    return record.kind() == PropertyKeyKind::Text && record.text() && !imageText().view(record.text()).isEmpty();
-}
-
 static String copyOfText(uint32_t number)
 {
-    AOT_TEST_CHECK(isAtomOfImage(number));
-    String copy = imageText().view(imageText().identifier(number).text()).toString();
+    AOT_TEST_CHECK(imageText().hasCharacters(number));
+    String copy = imageText().recordView(number).toString();
     AOT_TEST_CHECK(!copy.impl()->isAtom() && !copy.impl()->isStatic());
     return copy;
-}
-
-static UniquedStringImpl* atomOfImage(uint32_t number)
-{
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    return static_cast<UniquedStringImpl*>(&imageText().ensureLazyHeader(number));
-}
-
-static bool hasNoHeader(uint32_t number)
-{
-    return !imageText().stringRecords()[number].hasText() && !imageText().tryGetLazyHeader(number);
-#else
-    return imageText().identifierAtoms() + number;
-}
-
-static bool hasNoHeader(uint32_t number)
-{
-    return !atomOfImage(number)->length();
-#endif
 }
 
 static ProgramIdentifiers* identifiersOfVM(LoadedProgram& program)
@@ -158,15 +148,25 @@ static ProgramIdentifiers* identifiersOfVM(LoadedProgram& program)
     return program.vm().aotState().identifiers.get();
 }
 
-static void testTextMadeAtRunTimeIsAtomOfImage(LoadedProgram& program)
+// Relies on: only this program has the name alpha, so nothing has asked for its uid or made an atom of its text, and the first uid() makes the atom of the table out of the characters of the image.
+static void testAtomOfNumberIsAtomOfTable(LoadedProgram& program)
 {
     VM& vm = program.vm();
     ProgramIdentifiers& table = *vm.aotState().identifiers;
     uint32_t alpha = findNumber(PropertyKeyKind::Text, "alpha"_s);
-    UniquedStringImpl* atom = atomOfImage(alpha);
     static constexpr char16_t wideCharacters[] = { 'a', 'l', 'p', 'h', 'a' };
     String copy = copyOfText(alpha);
     String longer = makeString(copy, "Omega"_s);
+
+    AOT_TEST_CHECK(!imageText().tryGetUid(alpha));
+    AOT_TEST_CHECK(!AtomStringImpl::lookUp("alpha"_span8));
+
+    UniquedStringImpl* atom = table.uid(alpha);
+    // The atom that a published image makes is never counted.
+    AOT_TEST_CHECK(atom->isAtom() && atom->isStatic());
+    AOT_TEST_CHECK(Image::current()->containsCharactersOf(*atom));
+    AOT_TEST_CHECK(imageText().tryGetUid(alpha) == atom);
+    AOT_TEST_CHECK(table.numberOf(atom) == alpha);
 
     AOT_TEST_CHECK(Identifier::fromString(vm, "alpha"_s).impl() == atom);
     AOT_TEST_CHECK(Identifier::fromString(vm, copy).impl() == atom);
@@ -178,9 +178,9 @@ static void testTextMadeAtRunTimeIsAtomOfImage(LoadedProgram& program)
     AOT_TEST_CHECK(AtomStringImpl::lookUp(copy.impl()).get() == atom);
     AOT_TEST_CHECK(!copy.impl()->isAtom());
 
-    AOT_TEST_CHECK(ProgramIdentifiers::findAtom(copy, copy.impl()->hash()) == atom);
-    AOT_TEST_CHECK(!ProgramIdentifiers::findAtom(longer, longer.impl()->hash()));
-    AOT_TEST_CHECK(!ProgramIdentifiers::findAtom(emptyString(), emptyString().impl()->hash()));
+    AOT_TEST_CHECK(imageText().atomOfText(copy, copy.impl()->hash()) == atom);
+    AOT_TEST_CHECK(!imageText().atomOfText(longer, longer.impl()->hash()));
+    AOT_TEST_CHECK(!imageText().atomOfText(emptyString(), emptyString().impl()->hash()));
 }
 
 static void testUnnamedNumberZero(LoadedProgram& program)
@@ -190,7 +190,7 @@ static void testUnnamedNumberZero(LoadedProgram& program)
     auto checkNumberZero = [&] {
         AOT_TEST_CHECK(!table.uid(0));
         AOT_TEST_CHECK(table.identifier(0).isNull());
-        AOT_TEST_CHECK(hasNoHeader(0));
+        AOT_TEST_CHECK(!imageText().tryGetUid(0));
         AOT_TEST_CHECK(!table.symbols().find(0));
         AOT_TEST_CHECK(!table.tryGetIdentifierConcurrently(0));
     };
@@ -218,6 +218,10 @@ static unsigned countCompleteEntries(const ProgramIdentifiers& table)
 static void testReaderSeesNullOrCompleteEntry(LoadedProgram& program)
 {
     ProgramIdentifiers table(program.vm(), *Image::current(), identifiersOfVM(program));
+    // Only the two names of the program are sure to be without a uid here. The first Instance has asked for names and symbols of the table of built-ins.
+    for (ASCIILiteral name : { "alpha"_s, "beta"_s })
+        AOT_TEST_CHECK(!table.tryGetIdentifierConcurrently(findNumber(PropertyKeyKind::Text, name)));
+
     std::atomic<bool> hasCreatedAll { false };
     unsigned lastCount = 0;
     Ref<Thread> reader = Thread::create("program-identifiers-tests"_s, [&] {
@@ -255,6 +259,7 @@ static void testNameOutsideProgramHasNoNumber(LoadedProgram& program)
     checkBothHaveNoNumber();
 }
 
+// Relies on: an atom finds its number by the probe of the hashed table and the text of the record, so the slot of the name need not be filled, and the slot holds that atom from then on.
 static void testNamesOfOneBucket(LoadedProgram& program)
 {
     VM& vm = program.vm();
@@ -263,78 +268,105 @@ static void testNamesOfOneBucket(LoadedProgram& program)
     AOT_TEST_CHECK(!byHash.isEmpty() && hasOneBitSet(byHash.header().numberOfBuckets));
     Vector<unsigned> namesInBucket(FillWith { }, byHash.header().numberOfBuckets, 0u);
     unsigned mostNamesInBucket = 0;
+    auto checkAtomFindsNumber = [&](uint32_t number) {
+        String copy = copyOfText(number);
+        unsigned hash = copy.impl()->hash();
+        AOT_TEST_CHECK(imageText().stringRecords()[number].hash() == hash && imageText().hash(imageText().identifier(number).text()) == hash);
+
+        Identifier name = Identifier::fromString(vm, copy);
+        AOT_TEST_CHECK(name.impl()->existingHash() == hash);
+        AOT_TEST_CHECK(table.numberOf(name.impl()) == number);
+        AOT_TEST_CHECK(imageText().tryGetUid(number) == name.impl());
+        AOT_TEST_CHECK(table.uid(number) == name.impl());
+    };
     for (uint32_t entry : byHash.slots()) {
-        if (!entry || !isAtomOfImage(byHash.numberIn(entry)))
+        if (!entry || !imageText().hasCharacters(byHash.numberIn(entry)))
             continue;
         uint32_t number = byHash.numberIn(entry);
-        UniquedStringImpl* atom = atomOfImage(number);
-        mostNamesInBucket = std::max(mostNamesInBucket, ++namesInBucket[atom->existingHash() & (byHash.header().numberOfBuckets - 1)]);
-        String copy = copyOfText(number);
-        AOT_TEST_CHECK(atom->existingHash() == copy.impl()->hash() && imageText().hash(imageText().identifier(number).text()) == atom->existingHash());
-        AOT_TEST_CHECK(ProgramIdentifiers::findAtom(copy, copy.impl()->hash()) == atom);
-        AOT_TEST_CHECK(Identifier::fromString(vm, copy).impl() == atom);
-        AOT_TEST_CHECK(table.numberOf(atom) == number);
+        mostNamesInBucket = std::max(mostNamesInBucket, ++namesInBucket[imageText().stringRecords()[number].hash() & (byHash.header().numberOfBuckets - 1)]);
+        checkAtomFindsNumber(number);
+    }
+    for (const IdentifierTable::Key& other : byHash.others()) {
+        if (imageText().hasCharacters(other.number))
+            checkAtomFindsNumber(other.number);
     }
     AOT_TEST_CHECK(mostNamesInBucket > 1);
 }
 
-static void testNameIsAskedForAgainAndAgain(LoadedProgram&)
+// Relies on: the table remembers an answer under the address of the characters that it was asked with, as for a text of native code, so every text of the test lives as long as the test.
+static void testNativeTextFindsItsName(LoadedProgram& program)
 {
-    IdentifierTable byHash(Image::current()->programTables().identifiersByHash());
-    unsigned numberOfNames = 0;
-    unsigned numberOfHashesWithoutName = 0;
-    for (unsigned round = 0; round < 3; ++round) {
-        for (uint32_t entry : byHash.slots()) {
-            if (!entry || !isAtomOfImage(byHash.numberIn(entry)))
-                continue;
-            UniquedStringImpl* atom = atomOfImage(byHash.numberIn(entry));
-            unsigned hash = atom->existingHash();
-            String copy = copyOfText(byHash.numberIn(entry));
-            ++numberOfNames;
+    ProgramIdentifiers& table = *program.vm().aotState().identifiers;
+    struct Texts {
+        uint32_t number;
+        String name;
+        String withOtherEnd;
+        String longer;
+    };
+    Vector<Texts> texts;
+    for (uint32_t number = 1; number < table.count(); ++number) {
+        if (!imageText().hasCharacters(number) || imageText().stringRecords()[number].is16Bit())
+            continue;
+        String name = copyOfText(number);
+        texts.append({ number, name, makeString(name.left(name.length() - 1), name[name.length() - 1] == '~' ? '!' : '~'), makeString(name, '~') });
+    }
+
+    unsigned numberOfTextsThatAreNoNames = 0;
+    for (unsigned round = 0; round < 2; ++round) {
+        for (const Texts& text : texts) {
             for (unsigned time = 0; time < 2; ++time) {
-                AOT_TEST_CHECK(ProgramIdentifiers::findAtom(copy, hash) == atom);
-                AOT_TEST_CHECK(!ProgramIdentifiers::findAtom(makeString(copy.left(copy.length() - 1), copy[copy.length() - 1] == '~' ? '!' : '~'), hash));
-                AOT_TEST_CHECK(!ProgramIdentifiers::findAtom(makeString(copy, '~'), hash));
-                Vector<char16_t> wide;
-                for (unsigned index = 0; index < copy.length(); ++index)
-                    wide.append(copy[index]);
-                AOT_TEST_CHECK(ProgramIdentifiers::findAtom(String(wide.span()), hash) == atom);
+                AtomStringImpl* atom = table.findAtomOfNativeText(text.name.span8());
+                AOT_TEST_CHECK(atom && atom == table.uid(text.number));
+            }
+            for (const String& other : { text.withOtherEnd, text.longer }) {
+                if (imageText().numberOfText(other, other.impl()->hash()))
+                    continue;
+                ++numberOfTextsThatAreNoNames;
+                for (unsigned time = 0; time < 2; ++time)
+                    AOT_TEST_CHECK(!table.findAtomOfNativeText(other.span8()));
             }
         }
-        for (unsigned hash = 1; hash < 4096; ++hash) {
-            if (byHash.inSlotFor(hash))
-                continue;
-            ++numberOfHashesWithoutName;
-            for (unsigned time = 0; time < 2; ++time)
-                AOT_TEST_CHECK(!ProgramIdentifiers::findAtom("nameThatNoProgramHas"_s, hash));
-        }
     }
-    AOT_TEST_CHECK(numberOfNames && numberOfHashesWithoutName > 3 * 64);
+    AOT_TEST_CHECK(!texts.isEmpty() && numberOfTextsThatAreNoNames);
 }
 
-static void testEngineNamesAreAtomsOfImage(LoadedProgram& program)
+// Relies on: the atom table has the static atoms of the engine from its construction, so the atom of the table for such a text is the static atom, in every image that names the text.
+static void testNameOfEngineIsTheEnginesAtom(LoadedProgram& program)
 {
-    VM& vm = program.vm();
-    std::span<const uint32_t> numbers = Image::current()->programTables().identifiersOfEngineNames();
-    AOT_TEST_CHECK(listsEngineAndHostNames(numbers));
-    unsigned numberOfNamesInImage = 0;
-    for (size_t index = 0; index < textsOfEngineNames.size(); ++index) {
-        ASCIILiteral text = textsOfEngineNames[index];
-        AtomStringImpl* atom = ProgramIdentifiers::findAtom(text, StringHasher::computeHashAndMaskTop8Bits(text.span8()));
-        uint32_t number = numbers[index];
-        AOT_TEST_CHECK(!!atom == !!number && (!number || atomOfImage(number) == atom));
-        numberOfNamesInImage += !!number;
-        AOT_TEST_CHECK(identifierOfEngineName(vm, static_cast<EngineName>(index), text) == Identifier::fromString(vm, text));
-    }
-    AOT_TEST_CHECK(numberOfNamesInImage == textsOfEngineNames.size());
-    AOT_TEST_CHECK(!numbers[textsOfEngineNames.size()]);
-    AOT_TEST_CHECK(identifierOfNameOfHost(vm, namesOfHost().size(), "aNameThatIsNotOfTheHost"_s) == Identifier::fromString(vm, "aNameThatIsNotOfTheHost"_s));
-    for (unsigned character = 1; character < numberOfCharactersAmongEngineNames; ++character) {
-        uint32_t number = numbers[firstCharacterAmongEngineNames + character];
-        AOT_TEST_CHECK(number && vm.smallStrings.singleCharacterStringRep(character).ptr() == atomOfImage(number));
-    }
-    AOT_TEST_CHECK(vm.propertyNames->length.impl() == atomOfImage(findNumber(PropertyKeyKind::Text, "length"_s)));
-    AOT_TEST_CHECK(vm.propertyNames->awaitKeyword.impl() == atomOfImage(findNumber(PropertyKeyKind::Text, "await"_s)));
+    ProgramIdentifiers& table = *program.vm().aotState().identifiers;
+
+    auto checkNumberIsOfEnginesAtom = [&](ASCIILiteral text, const Identifier& name) {
+        UniquedStringImpl* atom = name.impl();
+        uint32_t number = findNumber(PropertyKeyKind::Text, text);
+        AOT_TEST_CHECK(table.numberOf(atom) == number);
+        AOT_TEST_CHECK(table.uid(number) == atom);
+        AOT_TEST_CHECK(imageText().tryGetUid(number) == atom);
+    };
+    checkNumberIsOfEnginesAtom("length"_s, Identifiers::lengthAtom());
+    checkNumberIsOfEnginesAtom("await"_s, Identifiers::awaitAtom());
+    // The program spells neither of these two. Each is a name of the table of built-ins, which every image has: the guards of classes ask for the number of constructor whether or not a program spells it.
+    checkNumberIsOfEnginesAtom("constructor"_s, Identifiers::constructorAtom());
+    checkNumberIsOfEnginesAtom("valueOf"_s, Identifiers::valueOfAtom());
+
+    unsigned numberOfAtomsWithNumber = 0;
+    unsigned numberOfAtomsWithoutNumber = 0;
+    auto checkStaticAtom = [&](const Identifier& name) {
+        UniquedStringImpl* atom = name.impl();
+        std::optional<uint32_t> number = table.numberOf(atom);
+        AOT_TEST_CHECK(number == imageText().numberOfText(StringView { *atom }, atom->existingHash()));
+        if (!number) {
+            ++numberOfAtomsWithoutNumber;
+            return;
+        }
+        ++numberOfAtomsWithNumber;
+        AOT_TEST_CHECK(table.uid(*number) == atom);
+    };
+#define AOT_CHECK_STATIC_ATOM(name) \
+    checkStaticAtom(Identifiers::name##Atom());
+    WTF_FOR_EACH_STATIC_ATOM_STRING(AOT_CHECK_STATIC_ATOM)
+#undef AOT_CHECK_STATIC_ATOM
+    // No text is an identifier because the engine has an atom for it: only what the program or the table of built-ins names has a number.
+    AOT_TEST_CHECK(numberOfAtomsWithNumber && numberOfAtomsWithoutNumber);
 }
 
 static void testTableOfIdentifiers()
@@ -393,7 +425,7 @@ static void testSymbolIsCreatedOnce(LoadedProgram& program)
 
     Vector<UniquedStringImpl*, 3> symbols;
     for (uint32_t number : numbers) {
-        AOT_TEST_CHECK(hasNoHeader(number));
+        AOT_TEST_CHECK(!imageText().tryGetUid(number));
         AOT_TEST_CHECK(!table.symbols().find(number));
         AOT_TEST_CHECK(table.tryGetIdentifierConcurrently(number) == identifiersOfVM(program)->tryGetIdentifierConcurrently(number));
 
@@ -414,21 +446,31 @@ static void testEmptyTextIsTheEngines(LoadedProgram& program)
     VM& vm = program.vm();
     ProgramIdentifiers table(vm, *Image::current());
     uint32_t number = findNumber(PropertyKeyKind::Text, ""_s);
-    UniquedStringImpl* empty = vm.propertyNames->emptyIdentifier.impl();
+    UniquedStringImpl* empty = Identifiers::emptyIdentifier().impl();
     AOT_TEST_CHECK(empty == StringImpl::empty());
 
-    AOT_TEST_CHECK(hasNoHeader(number));
+    AOT_TEST_CHECK(!imageText().tryGetUid(number));
     AOT_TEST_CHECK(!table.tryGetIdentifierConcurrently(number));
     AOT_TEST_CHECK(table.numberOf(empty) == number);
 
     AOT_TEST_CHECK(table.uid(number) == empty);
-    AOT_TEST_CHECK(table.identifier(number) == vm.propertyNames->emptyIdentifier);
-    AOT_TEST_CHECK(table.symbols().find(number) == empty);
+    AOT_TEST_CHECK(table.identifier(number) == Identifiers::emptyIdentifier());
+    AOT_TEST_CHECK(!table.symbols().find(number));
+    AOT_TEST_CHECK(imageText().tryGetUid(number) == empty);
     AOT_TEST_CHECK(table.tryGetIdentifierConcurrently(number) == empty);
     AOT_TEST_CHECK(table.numberOf(empty) == number);
 
     String text = ProgramIdentifiers::textOf(*Image::current(), number);
     AOT_TEST_CHECK(!text.isNull() && text.isEmpty());
+}
+
+static Vector<char> charactersOfProgram(const String& text)
+{
+    Vector<char> characters;
+    for (Latin1Character character : text.span8())
+        characters.append(static_cast<char>(character));
+    characters.append('\0');
+    return characters;
 }
 
 static constexpr ASCIILiteral tableOfSymbolsGrowsTest = "program-identifiers/table-of-symbols-grows"_s;
@@ -462,12 +504,7 @@ static Vector<char> createProgramWithManySymbols()
     for (unsigned layout = 0; layout < numberOfLayoutsWithSymbols; ++layout)
         builder.append(layout ? ", v"_s : "v"_s, layout + 1);
     builder.append(" contents=anything\n    Return v"_s, numberOfLayoutsWithSymbols + 1, "\n}\n"_s);
-    String text = builder.toString();
-    Vector<char> characters;
-    for (Latin1Character character : text.span8())
-        characters.append(static_cast<char>(character));
-    characters.append('\0');
-    return characters;
+    return charactersOfProgram(builder.toString());
 }
 
 static ASCIILiteral programWithManySymbols()
@@ -484,8 +521,16 @@ static void checkTableOfSymbolsGrows(LoadedProgram& program)
 
     Vector<uint32_t> numbers;
     for (uint32_t number = 1; number < table.count(); ++number) {
-        if (!isAtomOfImage(number))
+        PropertyKeyKind kind = imageText().kindOfIdentifier(number);
+        if (kind == PropertyKeyKind::PrivateName || kind == PropertyKeyKind::CreatedSymbol) {
             numbers.append(number);
+            continue;
+        }
+        if (imageText().hasCharacters(number))
+            continue;
+        // A symbol of the engine and the empty text are one for the process: the uid is in the slot of the image, and a table files none of them.
+        UniquedStringImpl* uid = table.uid(number);
+        AOT_TEST_CHECK(uid && !symbols.find(number) && imageText().tryGetUid(number) == uid);
     }
     AOT_TEST_CHECK(numbers.size() >= numberOfLayoutsWithSymbols * numberOfSymbolsPerLayout);
     AOT_TEST_CHECK(numbers.size() > numberOfPlacesAtStart / 2);
@@ -512,6 +557,161 @@ static void testTableOfSymbolsGrows()
     runWithLoadedProgram(tableOfSymbolsGrowsTest, programWithManySymbols(), checkTableOfSymbolsGrows);
 }
 
+// Relies on: nothing in the process names beta before the test, so the Identifier makes its own string the atom of the table, and the slot takes the atom that the table has.
+static void testAtomMadeBeforeFirstUseIsTaken(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    ProgramIdentifiers& table = *vm.aotState().identifiers;
+    uint32_t beta = findNumber(PropertyKeyKind::Text, "beta"_s);
+    String copy = copyOfText(beta);
+
+    Identifier early = Identifier::fromString(vm, copy);
+    AOT_TEST_CHECK(early.impl() == copy.impl() && !Image::current()->containsCharactersOf(*early.impl()));
+    AOT_TEST_CHECK(!imageText().tryGetUid(beta));
+
+    AOT_TEST_CHECK(table.numberOf(early.impl()) == beta);
+    AOT_TEST_CHECK(imageText().tryGetUid(beta) == early.impl());
+    AOT_TEST_CHECK(table.uid(beta) == early.impl());
+}
+
+// Relies on: the atom table takes a string that is no atom yet as the atom itself, so an atom first made from a 16-bit string is that string, and the slot of an 8-bit record holds it.
+static void testAtomMadeFirstFromWideStringIsTaken(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    ProgramIdentifiers& table = *vm.aotState().identifiers;
+    uint32_t alpha = findNumber(PropertyKeyKind::Text, "alpha"_s);
+    static constexpr char16_t wideCharacters[] = { 'a', 'l', 'p', 'h', 'a' };
+    String wide { std::span<const char16_t> { wideCharacters } };
+    AOT_TEST_CHECK(!imageText().stringRecords()[alpha].is16Bit());
+
+    RefPtr early = AtomStringImpl::add(wide.impl());
+    AOT_TEST_CHECK(early.get() == wide.impl() && !early->is8Bit());
+
+    AOT_TEST_CHECK(table.numberOf(early.get()) == alpha);
+    AOT_TEST_CHECK(imageText().tryGetUid(alpha) == early.get());
+    AOT_TEST_CHECK(table.uid(alpha) == early.get());
+    AOT_TEST_CHECK(Identifier::fromString(vm, "alpha"_s).impl() == early.get());
+    // The answers for native texts are compared as 8-bit characters, so such a name is not answered there.
+    for (unsigned time = 0; time < 2; ++time)
+        AOT_TEST_CHECK(!table.findAtomOfNativeText("alpha"_span8));
+}
+
+struct NamesWithOneHash {
+    String first;
+    String second;
+    unsigned hash;
+};
+
+static NamesWithOneHash findNamesWithOneHash()
+{
+    HashMap<uint32_t, unsigned, IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> indicesByHash;
+    for (unsigned index = 0;; ++index) {
+        String name = makeString('a', index);
+        unsigned hash = StringHasher::computeHashAndMaskTop8Bits(name.span8());
+        auto added = indicesByHash.add(hash, index);
+        if (!added.isNewEntry)
+            return { makeString('a', added.iterator->value), name, hash };
+    }
+}
+
+static constexpr ASCIILiteral namesWithOneHashTest = "program-identifiers/names-with-one-hash-have-two-numbers"_s;
+
+static Vector<char> createProgramWithNamesOfOneHash()
+{
+    NamesWithOneHash names = findNamesWithOneHash();
+    StringBuilder builder;
+    builder.append("layout L0 name=\"Names\" fields=[{key=\""_s, names.first, "\" declared={type=number}}, {key=\""_s, names.second, "\" declared={type=number}}]\n"
+        "variable g0 name=\"kept\" module=m0 declared={type=anything} initialization=Undefined\n"
+        "module m0 path=\"/main.js\" displayPath=\"main.js\" body=f0 exports=[{name=\"kept\" variable=g0}]\n"
+        "entry module=m0 hostReads=[{exportName=\"kept\"}]\n"
+        "function f0 name=\"main\" kind=Module results=[{type=anything}] {\n"
+        "  b0():\n"
+        "    v0 = Integer integer=1\n"
+        "    v1 = NewObject -, v0, v0 layout=L0 fields=[0, 1]\n"
+        "    PutModuleVariable v1 variable=g0\n"
+        "    Return\n"
+        "}\n"_s);
+    return charactersOfProgram(builder.toString());
+}
+
+static ASCIILiteral programWithNamesOfOneHash()
+{
+    static NeverDestroyed<Vector<char>> text(createProgramWithNamesOfOneHash());
+    return ASCIILiteral::fromLiteralUnsafe(text->span().data());
+}
+
+// Relies on: two names of one hash differ in their text, and the probe compares the text, so an atom finds its own number among the names of its hash, whichever of their slots are filled.
+static void checkNamesWithOneHashHaveTwoNumbers(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    ProgramIdentifiers& table = *vm.aotState().identifiers;
+    NamesWithOneHash names = findNamesWithOneHash();
+    uint32_t numbers[] = { findNumber(PropertyKeyKind::Text, names.first), findNumber(PropertyKeyKind::Text, names.second) };
+    for (uint32_t number : numbers)
+        AOT_TEST_CHECK(imageText().stringRecords()[number].hash() == names.hash && !imageText().tryGetUid(number));
+
+    // The table has one slot for a hash. Every other name of that hash is listed behind the slots.
+    IdentifierTable byHash(Image::current()->programTables().identifiersByHash());
+    std::optional<uint32_t> numberInSlot = byHash.inSlotFor(names.hash);
+    AOT_TEST_CHECK(numberInSlot);
+    for (uint32_t number : numbers) {
+        bool isListedBehindSlots = std::ranges::any_of(byHash.others(), [&](const IdentifierTable::Key& other) {
+            return other.hash == names.hash && other.number == number;
+        });
+        AOT_TEST_CHECK(isListedBehindSlots == (numberInSlot != number));
+    }
+
+    Identifier atoms[] = { Identifier::fromString(vm, names.first), Identifier::fromString(vm, names.second) };
+    AOT_TEST_CHECK(atoms[0].impl() != atoms[1].impl() && atoms[0].impl()->existingHash() == names.hash && atoms[1].impl()->existingHash() == names.hash);
+    // A name that is listed behind the slots is asked first: the probe then meets the empty slot of a name with the same hash and another text, and must leave it empty.
+    unsigned askedFirst = numberInSlot == numbers[0] ? 1 : 0;
+    unsigned askedSecond = 1 - askedFirst;
+    AOT_TEST_CHECK(table.numberOf(atoms[askedFirst].impl()) == numbers[askedFirst]);
+    AOT_TEST_CHECK(imageText().tryGetUid(numbers[askedFirst]) == atoms[askedFirst].impl() && !imageText().tryGetUid(numbers[askedSecond]));
+    AOT_TEST_CHECK(table.numberOf(atoms[askedSecond].impl()) == numbers[askedSecond]);
+    for (unsigned index = 0; index < 2; ++index) {
+        AOT_TEST_CHECK(imageText().tryGetUid(numbers[index]) == atoms[index].impl());
+        AOT_TEST_CHECK(table.numberOf(atoms[index].impl()) == numbers[index]);
+        AOT_TEST_CHECK(table.uid(numbers[index]) == atoms[index].impl());
+    }
+}
+
+static void testNamesWithOneHashHaveTwoNumbers()
+{
+    runWithLoadedProgram(namesWithOneHashTest, programWithNamesOfOneHash(), checkNamesWithOneHashHaveTwoNumbers);
+}
+
+// Relies on: a symbol of Symbol.for() is one for the process, so its slot holds the symbol of the registry, every VM reads that slot, and a VM that did not fill it learns the number before its first Instance.
+static void testRegisteredSymbolIsOneForTheProcess(LoadedProgram& program)
+{
+    static constexpr ASCIILiteral key = "registeredByTheProgram"_s;
+    ProgramIdentifiers& table = *program.vm().aotState().identifiers;
+    uint32_t number = findNumber(PropertyKeyKind::RegisteredSymbol, key);
+
+    UniquedStringImpl* symbol = table.uid(number);
+    AOT_TEST_CHECK(symbol->isSymbol() && static_cast<SymbolImpl*>(symbol)->isRegistered());
+    AOT_TEST_CHECK(SymbolRegistry::symbolForKey(*String(key).impl()).ptr() == symbol);
+    AOT_TEST_CHECK(imageText().tryGetUid(number) == symbol && !table.symbols().find(number));
+    AOT_TEST_CHECK(table.numberOf(symbol) == number);
+
+    RefPtr<VM> otherVM = VM::create();
+    Thread::create("program-identifiers-tests"_s, [&] {
+        JSLockHolder locker(*otherVM);
+        ProgramIdentifiers& tableOfOtherVM = *otherVM->aotState().identifiers;
+        AOT_TEST_CHECK(&tableOfOtherVM != &table && tableOfOtherVM.uid(number) == symbol);
+        AOT_TEST_CHECK(SymbolRegistry::symbolForKey(*String(key).impl()).ptr() == symbol);
+        AOT_TEST_CHECK(Instance::of(JSGlobalObject::createWithCustomMethodTable(*otherVM, JSGlobalObject::createStructure(*otherVM, jsNull()), program.realm()->globalObjectMethodTable())));
+        AOT_TEST_CHECK(tableOfOtherVM.numberOf(symbol) == number);
+    })->waitForCompletion();
+    {
+        JSLockHolder locker(*otherVM);
+        otherVM = nullptr;
+    }
+
+    // The other VM is gone. The slot has a reference of its own, so the registry still has the symbol.
+    AOT_TEST_CHECK(table.uid(number) == symbol && SymbolRegistry::symbolForKey(*String(key).impl()).ptr() == symbol);
+}
+
 template<LoadedProgramTest body>
 static constexpr void (*withTextNames)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithTextNames, body>;
 
@@ -521,20 +721,27 @@ static constexpr void (*withEngineNames)() = runNativeTestWithLoadedProgram<prog
 template<LoadedProgramTest body>
 static constexpr void (*withSymbols)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithSymbols, body>;
 
+template<LoadedProgramTest body>
+static constexpr void (*withRegisteredSymbol)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithRegisteredSymbol, body>;
+
 std::span<const NativeTest> programIdentifiersTests()
 {
     static constexpr NativeTest tests[] = {
-        { "program-identifiers/text-made-at-run-time-is-atom-of-image"_s, withTextNames<testTextMadeAtRunTimeIsAtomOfImage> },
+        { "program-identifiers/atom-of-number-is-atom-of-table"_s, withTextNames<testAtomOfNumberIsAtomOfTable> },
         { "program-identifiers/unnamed-number-zero"_s, withTextNames<testUnnamedNumberZero> },
         { "program-identifiers/reader-sees-null-or-complete-entry"_s, withTextNames<testReaderSeesNullOrCompleteEntry> },
         { "program-identifiers/name-outside-program-has-no-number"_s, withTextNames<testNameOutsideProgramHasNoNumber> },
         { "program-identifiers/names-of-one-bucket"_s, withTextNames<testNamesOfOneBucket> },
-        { "program-identifiers/name-is-asked-for-again-and-again"_s, withTextNames<testNameIsAskedForAgainAndAgain> },
-        { "program-identifiers/engine-names-are-atoms-of-image"_s, withEngineNames<testEngineNamesAreAtomsOfImage> },
+        { "program-identifiers/native-text-finds-its-name"_s, withTextNames<testNativeTextFindsItsName> },
+        { "program-identifiers/name-of-engine-is-the-engines-atom"_s, withEngineNames<testNameOfEngineIsTheEnginesAtom> },
         { "program-identifiers/table-of-identifiers"_s, testTableOfIdentifiers },
         { "program-identifiers/symbol-is-created-once"_s, withSymbols<testSymbolIsCreatedOnce> },
         { "program-identifiers/empty-text-is-the-engines"_s, withSymbols<testEmptyTextIsTheEngines> },
         { tableOfSymbolsGrowsTest, testTableOfSymbolsGrows },
+        { "program-identifiers/atom-made-before-first-use-is-taken"_s, withTextNames<testAtomMadeBeforeFirstUseIsTaken> },
+        { "program-identifiers/atom-made-first-from-a-wide-string-is-taken"_s, withTextNames<testAtomMadeFirstFromWideStringIsTaken> },
+        { namesWithOneHashTest, testNamesWithOneHashHaveTwoNumbers },
+        { "program-identifiers/registered-symbol-is-one-for-the-process"_s, withRegisteredSymbol<testRegisteredSymbolIsOneForTheProcess> },
     };
     return tests;
 }

@@ -81,11 +81,7 @@ Ref<const RTT> ParsedDef::canonicalRTT() const
 
 const RecursionGroup* RecursionGroup::emptySingleton()
 {
-    static LazyNeverDestroyed<RecursionGroup> result;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        result.construct();
-    });
+    static NeverDestroyed<RecursionGroup> result;
     return &result.get();
 }
 

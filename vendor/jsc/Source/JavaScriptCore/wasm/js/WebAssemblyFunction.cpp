@@ -118,7 +118,7 @@ Wasm::JSToWasmCallee& WebAssemblyFunction::ensureJSToWasmCallee()
         return *m_boxedJSToWasmCallee;
 
     auto* wasmCallee = uncheckedDowncast<Wasm::Callee>(importableFunction().boxedCallee.asNativeCallee());
-    auto& callee = instance()->calleeGroup()->ensureJSToWasmCallee(instance()->moduleInformation(), wasmCallee->index());
+    auto& callee = instance()->calleeGroup()->ensureJSToWasmCallee(wasmCallee->index());
     m_frameSize = callee.frameSize();
     m_boxedJSToWasmCallee = &callee;
     return callee;

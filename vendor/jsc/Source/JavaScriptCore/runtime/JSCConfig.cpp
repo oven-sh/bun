@@ -26,11 +26,19 @@
 #include "config.h"
 #include "JSCConfig.h"
 
+#include "SourceProfiler.h"
+
 namespace JSC {
 
 Config& Config::singleton()
 {
     return g_jscConfig;
+}
+
+void Config::finalize()
+{
+    SourceProfiler::finalize();
+    WTF::Config::finalize();
 }
 
 void Config::enableRestrictedOptions()

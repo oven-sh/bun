@@ -159,7 +159,7 @@ void NativeErrorConstructorBase::finishCreation(VM& vm, NativeErrorPrototype* pr
     Base::finishCreation(vm, 1, errorTypeName(errorType), PropertyAdditionMode::WithoutStructureTransition);
     ASSERT(inherits(info()));
     
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 }
 
 template class NativeErrorConstructor<ErrorType::EvalError>;

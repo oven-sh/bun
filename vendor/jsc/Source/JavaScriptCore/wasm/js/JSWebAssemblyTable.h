@@ -68,7 +68,7 @@ public:
     void clear(uint32_t);
     JSObject* type(JSGlobalObject*);
 
-    Wasm::Table* table() { return m_table.ptr(); }
+    Wasm::Table* table() LIFETIME_BOUND { return m_table.ptr(); }
 
 private:
     JSWebAssemblyTable(VM&, Structure*, Ref<Wasm::Table>&&);

@@ -58,7 +58,7 @@ namespace JSC {
 class GdbJIT {
     WTF_MAKE_TZONE_ALLOCATED(GdbJIT);
     WTF_MAKE_NONCOPYABLE(GdbJIT);
-    friend class LazyNeverDestroyed<GdbJIT>;
+    friend class NeverDestroyed<GdbJIT>;
 public:
     static void log(const UTF8CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag>);
 

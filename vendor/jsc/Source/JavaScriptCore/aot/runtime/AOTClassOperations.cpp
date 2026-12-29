@@ -129,7 +129,7 @@ static OperationReturnType<JSCell*> JIT_OPERATION_ATTRIBUTES getConstructPrototy
         }
         OPERATION_RETURN(scope, prototype);
     }
-    JSValue prototype = target->get(globalObject, vm.propertyNames->prototype);
+    JSValue prototype = target->get(globalObject, Identifiers::prototypeAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     if (prototype.isObject())
         OPERATION_RETURN(scope, asObject(prototype));
@@ -910,9 +910,13 @@ void PropertyWalk::getPropertyNames(JSGlobalObject* globalObject, JSObject* lowe
     std::optional<size_t> numberBelowProxies;
     unsigned prototypeCount = 0;
     for (JSObject* object = lowest;;) {
-        if (object->type() != ProxyObjectType)
+        if (object->type() != ProxyObjectType) {
             chain.objects.append(object);
-        else if (!numberBelowProxies)
+            if (chain.objects.hasOverflowed()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return;
+            }
+        } else if (!numberBelowProxies)
             numberBelowProxies = chain.objects.size();
         object->methodTable()->getOwnPropertyNames(object, globalObject, names, mode);
         RETURN_IF_EXCEPTION(scope, void());
@@ -985,6 +989,8 @@ static void forEachWrittenPrivateFieldOn(JSGlobalObject* globalObject, JSObject*
     MarkedArgumentBuffer tokens;
     collectClassTokens(vm, state, objects, tokens);
     if (objects.hasOverflowed() || tokens.hasOverflowed()) [[unlikely]] {
+        // The test above does not ask tokens when objects has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+        tokens.overflowCheckNotNeeded();
         throwOutOfMemoryError(globalObject, scope);
         return;
     }

@@ -51,7 +51,7 @@ std::optional<Type> typeFromJS(JSGlobalObject* globalObject, JSValue value)
         double tag = value.asNumber();
         if (tag == std::trunc(tag) && tag >= 0 && tag < numberOfTypes)
             return static_cast<Type>(static_cast<uint8_t>(tag));
-        throwTypeError(globalObject, scope, makeString("Unknown FFI type tag "_s, tag));
+        throwTypeError(globalObject, scope, makeString("Unknown FFI type tag "_s, tag).impl());
         return std::nullopt;
     }
 
@@ -60,7 +60,7 @@ std::optional<Type> typeFromJS(JSGlobalObject* globalObject, JSValue value)
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         if (std::optional<Type> type = parseType(string))
             return type;
-        throwTypeError(globalObject, scope, makeString("Unknown FFI type '"_s, string, '\''));
+        throwTypeError(globalObject, scope, makeString("Unknown FFI type '"_s, string, '\'').impl());
         return std::nullopt;
     }
 
@@ -91,7 +91,7 @@ RefPtr<Signature> signatureFromJS(JSGlobalObject* globalObject, JSValue descript
         uint64_t length = toLength(globalObject, argsObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (length > Signature::maxArguments) {
-            throwTypeError(globalObject, scope, makeString("FFI signatures support at most "_s, Signature::maxArguments, " arguments"_s));
+            throwTypeError(globalObject, scope, makeString("FFI signatures support at most "_s, Signature::maxArguments, " arguments"_s).impl());
             return nullptr;
         }
         argumentTypes.reserveInitialCapacity(static_cast<unsigned>(length));
@@ -102,7 +102,7 @@ RefPtr<Signature> signatureFromJS(JSGlobalObject* globalObject, JSValue descript
             RETURN_IF_EXCEPTION(scope, nullptr);
             ASSERT(type);
             if (!isValidArgumentType(*type)) {
-                throwTypeError(globalObject, scope, makeString("FFI argument type '"_s, name(*type), "' is not allowed"_s));
+                throwTypeError(globalObject, scope, makeString("FFI argument type '"_s, name(*type), "' is not allowed"_s).impl());
                 return nullptr;
             }
             argumentTypes.append(*type);
@@ -117,7 +117,7 @@ RefPtr<Signature> signatureFromJS(JSGlobalObject* globalObject, JSValue descript
         RETURN_IF_EXCEPTION(scope, nullptr);
         ASSERT(type);
         if (!isValidReturnType(*type)) {
-            throwTypeError(globalObject, scope, makeString("FFI return type '"_s, name(*type), "' is not allowed"_s));
+            throwTypeError(globalObject, scope, makeString("FFI return type '"_s, name(*type), "' is not allowed"_s).impl());
             return nullptr;
         }
         returnType = *type;

@@ -59,7 +59,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeSetFromBase64, (JSGlobalObject* glob
         if (!optionsValue.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Uint8Array.prototype.setFromBase64 requires that options be an object"_s);
 
-        JSValue alphabetValue = optionsObject->get(globalObject, vm.propertyNames->alphabet);
+        JSValue alphabetValue = optionsObject->get(globalObject, Identifiers::alphabetAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!alphabetValue.isUndefined()) {
             JSString* alphabetString = dynamicDowncast<JSString>(alphabetValue);
@@ -74,7 +74,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeSetFromBase64, (JSGlobalObject* glob
                 return throwVMTypeError(globalObject, scope, "Uint8Array.prototype.setFromBase64 requires that alphabet be \"base64\" or \"base64url\""_s);
         }
 
-        JSValue lastChunkHandlingValue = optionsObject->get(globalObject, vm.propertyNames->lastChunkHandling);
+        JSValue lastChunkHandlingValue = optionsObject->get(globalObject, Identifiers::lastChunkHandlingAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!lastChunkHandlingValue.isUndefined()) {
             JSString* lastChunkHandlingString = dynamicDowncast<JSString>(lastChunkHandlingValue);
@@ -106,8 +106,8 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeSetFromBase64, (JSGlobalObject* glob
         return JSValue::encode(throwSyntaxError(globalObject, scope, "Uint8Array.prototype.setFromBase64 requires a valid base64 string"_s));
 
     JSObject* resultObject = constructEmptyObject(globalObject);
-    resultObject->putDirect(vm, vm.propertyNames->read, jsNumber(readLength));
-    resultObject->putDirect(vm, vm.propertyNames->written, jsNumber(writeLength));
+    resultObject->putDirect(vm, Identifiers::readAtom(), jsNumber(readLength));
+    resultObject->putDirect(vm, Identifiers::writtenAtom(), jsNumber(writeLength));
 
     return JSValue::encode(resultObject);
 }
@@ -150,8 +150,8 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeSetFromHex, (JSGlobalObject* globalO
         return JSValue::encode(throwSyntaxError(globalObject, scope, "Uint8Array.prototype.setFromHex requires a string containing only \"0123456789abcdefABCDEF\""_s));
 
     JSObject* resultObject = constructEmptyObject(globalObject);
-    resultObject->putDirect(vm, vm.propertyNames->read, jsNumber(readCount));
-    resultObject->putDirect(vm, vm.propertyNames->written, jsNumber(writtenCount));
+    resultObject->putDirect(vm, Identifiers::readAtom(), jsNumber(readCount));
+    resultObject->putDirect(vm, Identifiers::writtenAtom(), jsNumber(writtenCount));
     return JSValue::encode(resultObject);
 }
 
@@ -172,7 +172,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeToBase64, (JSGlobalObject* globalObj
         if (!optionsObject) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Uint8Array.prototype.toBase64 requires that options be an object"_s);
 
-        JSValue alphabetValue = optionsObject->get(globalObject, vm.propertyNames->alphabet);
+        JSValue alphabetValue = optionsObject->get(globalObject, Identifiers::alphabetAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!alphabetValue.isUndefined()) {
             JSString* alphabetString = dynamicDowncast<JSString>(alphabetValue);
@@ -187,7 +187,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeToBase64, (JSGlobalObject* globalObj
                 return throwVMTypeError(globalObject, scope, "Uint8Array.prototype.toBase64 requires that alphabet be \"base64\" or \"base64url\""_s);
         }
 
-        JSValue omitPaddingValue = optionsObject->get(globalObject, vm.propertyNames->omitPadding);
+        JSValue omitPaddingValue = optionsObject->get(globalObject, Identifiers::omitPaddingAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (omitPaddingValue.toBoolean(globalObject))
             options.add(Base64EncodeOption::OmitPadding);
@@ -199,13 +199,13 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeToBase64, (JSGlobalObject* globalObj
 
     const uint8_t* data = uint8Array->typedVector();
     size_t length = uint8Array->length();
-    auto result = base64EncodeToStringReturnNullIfOverflow({ data, length }, options);
+    String result = base64EncodeToStringReturnNullIfOverflow({ data, length }, options);
     if (result.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope, "generated stirng is too long"_s);
         return { };
     }
 
-    return JSValue::encode(jsString(vm, WTF::move(result)));
+    return JSValue::encode(jsString(vm, result.releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(uint8ArrayPrototypeToHex, (JSGlobalObject* globalObject, CallFrame* callFrame))

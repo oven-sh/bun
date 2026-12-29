@@ -49,7 +49,7 @@ TEST(StackTraceTest, MAYBE(StackTraceWorks))
     StackTracePrinter stackTrace { { samples, static_cast<size_t>(frames) } };
     StringPrintStream out;
     out.print(stackTrace);
-    auto results = out.toString().split(newlineCharacter);
+    auto results = String { out.toString() }.split(newlineCharacter);
     ASSERT_GT(results.size(), 2u);
     EXPECT_TRUE(results[0].contains("WTFGetBacktrace"_s));
     EXPECT_TRUE(results[1].contains("StackTraceWorks"_s));

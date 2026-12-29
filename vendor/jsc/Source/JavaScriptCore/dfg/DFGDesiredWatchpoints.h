@@ -269,11 +269,11 @@ public:
     // The caller keeps the object alive.
     void addLoadedProperty(JSObject*, Structure*, PropertyOffset, JSValue);
     
-    void countWatchpoints(CodeBlock*, DesiredIdentifiers&, CommonData*);
+    void countWatchpoints(CodeBlock*, CommonData*);
     
-    bool reallyAdd(CodeBlock*, DesiredIdentifiers&, CommonData*);
+    bool reallyAdd(CodeBlock*, CommonData*);
     
-    bool areStillValidOnMainThread(VM&, DesiredIdentifiers&);
+    bool areStillValidOnMainThread(VM&, CodeBlock*);
 
     bool hasInvalidatedSingleton() const;
     

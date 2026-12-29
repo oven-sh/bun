@@ -400,7 +400,7 @@ std::optional<HeapSnapshotNode> InspectorHeapAgent::nodeForHeapObjectIdentifier(
     }
 
     // The VM's snapshots also hold the cells that other agents of the VM report.
-    if (!includesCell(*optionalNode->cell)) {
+    if (!includesNode(*optionalNode)) {
         errorString = "No object for identifier in this target"_s;
         return std::nullopt;
     }
@@ -429,7 +429,7 @@ Protocol::ErrorStringOr<std::tuple<String, RefPtr<Protocol::Debugger::FunctionDe
         return makeUnexpected("Unable to get object details - internal buffer"_s);
 #endif
     if (cell->isString())
-        return { { asString(cell)->tryGetValue(), nullptr, nullptr } };
+        return { { String { asString(cell)->tryGetValue()->get() }, nullptr, nullptr } };
 
     // BigInt preview.
     if (cell->isHeapBigInt())
@@ -542,15 +542,27 @@ void InspectorHeapAgent::didGarbageCollect(CollectionScope scope)
     m_gcStartTime = Seconds::nan();
 }
 
-bool InspectorHeapAgent::heapSnapshotBuilderIgnoreNode(const HeapSnapshotBuilder&, JSC::JSCell* cell)
+HeapSnapshotBuilder::Client::NodeInclusion InspectorHeapAgent::heapSnapshotBuilderNodeInclusion(const HeapSnapshotBuilder&, const HeapSnapshotNode& node)
 {
-    JSGlobalObject* globalObject = realmForCell(*cell);
-    if (!globalObject)
-        return !includesCell(*cell);
+    if (JSGlobalObject* globalObject = realmForCell(*node.cell)) {
+        bool includesRealm = m_includedGlobalObjectsForSerialization.ensure(globalObject, [&] {
+            return includesGlobalObject(*globalObject);
+        }).iterator->value;
+        return includesRealm ? NodeInclusion::Include : NodeInclusion::Ignore;
+    }
 
-    return !m_includedGlobalObjectsForSerialization.ensure(globalObject, [&] {
-        return includesGlobalObject(*globalObject);
-    }).iterator->value;
+    if (includesNode(node))
+        return NodeInclusion::Include;
+
+    return NodeInclusion::IncludeIfReachable;
+}
+
+void InspectorHeapAgent::heapSnapshotBuilderDidIncludeReachableNode(const HeapSnapshotBuilder&, const HeapSnapshotNode& node)
+{
+    // Grow geometrically, since identifiers arrive in no particular order.
+    if (node.identifier >= m_includedNodeIdentifiersOfNoRealm.size())
+        m_includedNodeIdentifiersOfNoRealm.ensureSize(std::max<size_t>(static_cast<size_t>(node.identifier) + 1, m_includedNodeIdentifiersOfNoRealm.size() * 2));
+    m_includedNodeIdentifiersOfNoRealm.quickSet(node.identifier);
 }
 
 bool InspectorHeapAgent::includesGlobalObject(JSGlobalObject& globalObject) const
@@ -558,14 +570,12 @@ bool InspectorHeapAgent::includesGlobalObject(JSGlobalObject& globalObject) cons
     return protect(m_environment)->canAccessInspectedScriptState(&globalObject);
 }
 
-bool InspectorHeapAgent::includesCell(JSCell& cell) const
+bool InspectorHeapAgent::includesNode(const HeapSnapshotNode& node) const
 {
-    if (JSGlobalObject* globalObject = realmForCell(cell))
+    if (JSGlobalObject* globalObject = realmForCell(*node.cell))
         return includesGlobalObject(*globalObject);
 
-    // FIXME: <https://webkit.org/b/331565> Every agent of a VM includes the cells that belong to no realm, such as
-    // strings, also those that only other agents' realms use.
-    return true;
+    return !includesCellsOfNoRealmOnlyIfReachable() || m_includedNodeIdentifiersOfNoRealm.get(node.identifier);
 }
 
 void InspectorHeapAgent::clearHeapSnapshots()
@@ -577,6 +587,8 @@ void InspectorHeapAgent::clearHeapSnapshots()
         removeSnapshotUser(*this);
         m_usesSnapshots = false;
     }
+
+    m_includedNodeIdentifiersOfNoRealm = { };
 
     if (hasSnapshotUsers(vm))
         return;

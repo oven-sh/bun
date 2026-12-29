@@ -25,24 +25,78 @@ import sys
 #
 #   cmake feature defines (--print-feature-defines): writes the truthy platform
 #   define names to --output (or stdout) for the generators' --defines-file.
+#
+# The modes that feed the generators preprocess MACRO_FUNCTION_PROBES on stdin,
+# so the generators can evaluate a function-like macro such as
+# RELEASE_SECURITY_UPDATE(6) from the value its SDK header gives
+# RELEASE_SECURITY_UPDATE_CURRENT. --cmake feeds only Swift, so it does not.
 
 DEFINE_RE = re.compile(r'^#define (\w+) (.+)', re.MULTILINE)
 PLATFORM_PREFIX_RE = re.compile(r'^(HAVE_|USE_|ENABLE_|WTF_PLATFORM|ASSERT_|LOG_|RELEASE_LOG_|RC_REMOVE_SEC_ACCEL_)')
 NEGATION_RE = re.compile(r'^!\s*(\w+)$')
 STL_FEATURE_MACRO_RE = re.compile(r'^#define (__cpp_lib_\w+) (.+)', re.MULTILINE)
+POSITIVE_NUMBER_RE = re.compile(r'^[1-9][0-9]*$')
+
+# Each function-like macro NAME(n) the generators' preprocessor evaluates as
+# NAME_CURRENT >= n, the wtf/Platform.h condition for SDKs that ship its
+# headers, and the headers.
+MACRO_FUNCTION_PROBES = [
+    ('RELEASE_SECURITY_UPDATE', 'USE(APPLE_INTERNAL_SDK) && HAVE(SECURITY_RELEASE_VERSION_H)', ['AppleFeatures/SecurityReleaseVersion.h']),
+]
 
 
-def platform_defines_from_dM(stdout):
-    """Parse `clang -E -dM` output and return the names of the truthy
-    HAVE_/USE_/ENABLE_/WTF_PLATFORM_/ASSERT_/LOG_/RELEASE_LOG_/RC_REMOVE_SEC_ACCEL_
-    macros. Resolves simple macro indirection and negation (`!NAME`): clang
-    -dM emits macros alphabetically rather than topologically, so a macro may
-    reference another we have not yet seen; iterate to a fixed point with a
-    bound to avoid recursive definitions looping forever."""
+def macro_function_probe():
+    """Return the clang input that defines NAME_IS_MACRO_FUNCTION for each
+    macro, so the generators can reject NAME used as a plain define, and, on an
+    SDK that ships the macro's headers, includes them and defines NAME_PROBED.
+    A missing header on such an SDK fails the build."""
+    lines = []
+    for name, condition, headers in MACRO_FUNCTION_PROBES:
+        lines.append(f'#define {name}_IS_MACRO_FUNCTION 1')
+        lines.append(f'#if {condition}')
+        lines.extend(f'#include <{header}>' for header in headers)
+        lines.append(f'#define {name}_PROBED 1')
+        lines.append('#endif')
+    return '\n'.join(lines) + '\n'
+
+
+def macro_function_defines(definitions):
+    """Return the generators' defines for MACRO_FUNCTION_PROBES: NAME_IS_MACRO_FUNCTION,
+    and, where the headers were probed, NAME_CURRENT_<n> when they give NAME_CURRENT a
+    positive number, or else NAME_CURRENT_INVALID, so only a use of NAME(n) fails.
+    The level is part of the name because Swift, which shares the Xcode response
+    file, warns on a -D flag with a value."""
+    defines = []
+    for name, _, _ in MACRO_FUNCTION_PROBES:
+        defines.append(f'{name}_IS_MACRO_FUNCTION')
+        if definitions.get(f'{name}_PROBED') != 1:
+            continue
+        current = str(definitions.get(f'{name}_CURRENT', ''))
+        if POSITIVE_NUMBER_RE.match(current):
+            defines.append(f'{name}_CURRENT_{current}')
+        else:
+            defines.append(f'{name}_CURRENT_INVALID')
+    return defines
+
+
+def definitions_from_dM(stdout):
+    """Parse `clang -E -dM` output into a {name: value} dict. Resolves simple
+    macro indirection and negation (`!NAME`): clang -dM emits macros
+    alphabetically rather than topologically, so a macro may reference another
+    we have not yet seen; iterate to a fixed point with a bound to avoid
+    recursive definitions looping forever.
+
+    -dM prints each definition as written, without evaluating it, so any other
+    value of a HAVE_/USE_/ENABLE_/WTF_PLATFORM_/ASSERT_/LOG_/RELEASE_LOG_/
+    RC_REMOVE_SEC_ACCEL_ macro (an expression such as `(ENABLE_A || ENABLE_B)`,
+    or the name of a macro that wtf/Platform.h does not define) is an error
+    rather than silently false."""
     definitions = {}
+    raw_definitions = {}
     for m in re.finditer(DEFINE_RE, stdout):
         name = m.group(1)
         value = m.group(2)
+        raw_definitions[name] = value
         if value == '1':
             definitions[name] = 1
         elif value == '0':
@@ -64,10 +118,38 @@ def platform_defines_from_dM(stdout):
                 changed = True
         if not changed:
             break
+    unresolved = sorted(
+        name for name, value in definitions.items()
+        if type(value) == str and PLATFORM_PREFIX_RE.match(name)
+    )
+    if unresolved:
+        sys.exit(
+            'error: generate-platform-args cannot evaluate these macros, so Swift '
+            'and the generators would see them as false:\n'
+            + ''.join(f'    #define {name} {raw_definitions[name]}\n' for name in unresolved)
+            + 'Define each as 0, 1, another macro, or !another macro, moving any '
+            'condition into the #if:\n'
+            '    #if !defined(ENABLE_FOO) && (ENABLE(BAR) || ENABLE(BAZ))\n'
+            '    #define ENABLE_FOO 1\n'
+            '    #endif')
+    return definitions
+
+
+def platform_defines(definitions):
+    """Return the names of the truthy
+    HAVE_/USE_/ENABLE_/WTF_PLATFORM_/ASSERT_/LOG_/RELEASE_LOG_/RC_REMOVE_SEC_ACCEL_
+    macros."""
     return [
         name for name, value in definitions.items()
         if value == 1 and PLATFORM_PREFIX_RE.match(name)
     ]
+
+
+def generator_defines_from_dM(stdout):
+    """Return the platform defines and the MACRO_FUNCTION_PROBES defines for
+    the generators."""
+    definitions = definitions_from_dM(stdout)
+    return platform_defines(definitions) + macro_function_defines(definitions)
 
 
 def run_xcode_mode():
@@ -133,25 +215,28 @@ def run_xcode_mode():
              *(arg for path in header_search_paths for arg in ('-I', path)),
              *(arg for path in system_framework_search_paths for arg in ('-iframework', path)),
              *(arg for path in system_header_search_paths for arg in ('-isystem', path)),
-             '-include', 'wtf/Platform.h', '/dev/zero'), text=True)
+             '-include', 'wtf/Platform.h', '-'), input=macro_function_probe(), text=True)
 
         # Concatenate all the depfiles, in case a header is only imported on specific architectures.
         shutil.copyfileobj(open(depfile), combined_depfile_fd)
 
-        names = platform_defines_from_dM(feature_and_platform_defines)
+        names = generator_defines_from_dM(feature_and_platform_defines)
         swift_args = '\n'.join(f'-D{name}' for name in names)
         print(f'{output_file}:\t', swift_args.replace('\n', ' '))
         open(output_file, 'w').write(swift_args)
 
 
-def run_clang_command(command):
-    """Run the clang preprocess command that follows `--` and return its stdout."""
+def run_clang_command(command, stdin):
+    """Run the clang preprocess command that follows `--` with stdin as its
+    input and return its stdout."""
     cmd = command
     if cmd and cmd[0] == '--':
         cmd = cmd[1:]
     if not cmd:
         sys.exit('clang command is required after --')
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    if '-' not in cmd:
+        sys.exit('the clang command must read its input from - (stdin)')
+    result = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
         sys.exit(result.returncode)
@@ -159,8 +244,8 @@ def run_clang_command(command):
 
 
 def run_cmake_mode(args):
-    dM_output = run_clang_command(args.command)
-    swift_defines = platform_defines_from_dM(dM_output)
+    dM_output = run_clang_command(args.command, '')
+    swift_defines = platform_defines(definitions_from_dM(dM_output))
 
     cmake_seeds = []
     with open(args.cmakeconfig) as f:
@@ -197,7 +282,7 @@ def write_if_changed(path, content):
 
 
 def run_print_feature_defines_mode(args):
-    names = platform_defines_from_dM(run_clang_command(args.command))
+    names = generator_defines_from_dM(run_clang_command(args.command, macro_function_probe()))
     if args.output:
         write_if_changed(args.output, '\n'.join(names) + '\n')
     else:
@@ -218,7 +303,8 @@ def main():
     ap.add_argument('--cmakeconfig',
                     help='cmake mode: path to cmakeconfig.h to seed the clang importer.')
     ap.add_argument('command', nargs=argparse.REMAINDER,
-                    help='cmake mode: clang preprocess command (preceded by --).')
+                    help='cmake mode: clang preprocess command (preceded by --), '
+                         'reading its input from -.')
     args = ap.parse_args()
 
     if args.print_feature_defines:

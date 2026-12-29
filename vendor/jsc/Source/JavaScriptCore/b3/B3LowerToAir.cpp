@@ -2270,11 +2270,11 @@ private:
         append(Air::VectorReplaceLaneInt64, Arg::imm(1), rhsUpper, dst);
     }
 
-    void emitVectorAllTrueARM64(SIMDValue* value)
+    // Returns a GP tmp that is nonzero exactly when every lane of the vector is nonzero.
+    Tmp emitVectorAllTrueBitsARM64(SIMDValue* value)
     {
         SIMDInfo simdInfo = value->simdInfo();
         Tmp vec = tmp(value->child(0));
-        Tmp dst = tmp(value);
 
         Tmp vtmp = m_code.newTmp(FP);
 
@@ -2295,20 +2295,30 @@ private:
 
         Tmp gptmp = m_code.newTmp(GP);
         append(Air::MoveFloatTo32, vtmp, gptmp);
-        append(Air::Compare32, Arg::relCond(MacroAssembler::NotEqual), gptmp, Arg::imm(0), dst);
+        return gptmp;
     }
 
-    void emitVectorAnyTrueARM64(SIMDValue* value)
+    void emitVectorAllTrueARM64(SIMDValue* value)
+    {
+        append(Air::Compare32, Arg::relCond(MacroAssembler::NotEqual), emitVectorAllTrueBitsARM64(value), Arg::imm(0), tmp(value));
+    }
+
+    // Returns a GP tmp that is nonzero exactly when some bit of the vector is set.
+    Tmp emitVectorAnyTrueBitsARM64(SIMDValue* value)
     {
         Tmp vec = tmp(value->child(0));
-        Tmp dst = tmp(value);
 
         Tmp gptmp = m_code.newTmp(GP);
         Tmp vtmp = m_code.newTmp(FP);
 
         append(Air::VectorUnsignedMax, Arg::simdInfo({ SIMDLane::i32x4, SIMDSignMode::None }), vec, vtmp);
         append(Air::MoveFloatTo32, vtmp, gptmp);
-        append(Air::Compare32, Arg::relCond(MacroAssembler::NotEqual), gptmp, Arg::imm(0), dst);
+        return gptmp;
+    }
+
+    void emitVectorAnyTrueARM64(SIMDValue* value)
+    {
+        append(Air::Compare32, Arg::relCond(MacroAssembler::NotEqual), emitVectorAnyTrueBitsARM64(value), Arg::imm(0), tmp(value));
     }
 
     void emitVectorAbsFloatX86(SIMDValue* value)
@@ -3224,7 +3234,7 @@ private:
             m_conditionalCompares.append({ ccmpCondition, defaultFlags, left, right, opcode });
         }
 
-        NODELETE const Vector<ConditionalCompare, 16>& conditionalCompares() const
+        NODELETE const Vector<ConditionalCompare, 16>& conditionalCompares() const LIFETIME_BOUND
         {
             return m_conditionalCompares;
         }
@@ -7677,6 +7687,16 @@ private:
                     }
                     break;
                 }
+                case B3::VectorAnyTrue:
+                case B3::VectorAllTrue:
+                    if (isARM64()) {
+                        commitInternal(branchChild);
+                        SIMDValue* vectorTest = branchChild->as<SIMDValue>();
+                        Tmp bits = branchChild->opcode() == B3::VectorAnyTrue ? emitVectorAnyTrueBitsARM64(vectorTest) : emitVectorAllTrueBitsARM64(vectorTest);
+                        append(BranchTest32, Arg::resCond(MacroAssembler::NonZero), bits, bits);
+                        return;
+                    }
+                    break;
                 case AtomicWeakCAS:
                     if (!crossesInterference(branchChild)) {
                         commitInternal(branchChild);

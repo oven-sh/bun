@@ -86,7 +86,7 @@ JSValueRef JSEvaluateScript(JSContextRef ctx, JSStringRef script, JSObjectRef th
     JSLockHolder locker(globalObject->vm());
     startingLineNumber = std::max(1, startingLineNumber);
 
-    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string()) : URL();
+    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string().impl()) : URL();
     SourceCode source = makeSource(script->string(), SourceOrigin { sourceURL }, SourceTaintedOrigin::Untainted, sourceURL.string(), TextPosition(OrdinalNumber::fromOneBasedInt(startingLineNumber), OrdinalNumber()));
 
     return JSEvaluateScriptInternal(locker, ctx, thisObject, source, exception);
@@ -103,7 +103,7 @@ bool JSCheckScriptSyntax(JSContextRef ctx, JSStringRef script, JSStringRef sourc
 
     startingLineNumber = std::max(1, startingLineNumber);
 
-    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string()) : URL();
+    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string().impl()) : URL();
     SourceCode source = makeSource(script->string(), SourceOrigin { sourceURL }, SourceTaintedOrigin::Untainted, sourceURL.string(), TextPosition(OrdinalNumber::fromOneBasedInt(startingLineNumber), OrdinalNumber()));
     
     JSValue syntaxException;
@@ -212,14 +212,14 @@ JSObjectRef JSGetMemoryUsageStatistics(JSContextRef ctx)
         objectTypeCounts->putDirect(vm, Identifier::fromString(vm, it.key), jsNumber(it.value));
 
     JSObject* object = constructEmptyObject(globalObject);
-    object->putDirect(vm, Identifier::fromString(vm, "heapSize"_s), jsNumber(vm.heap.size()));
-    object->putDirect(vm, Identifier::fromString(vm, "heapCapacity"_s), jsNumber(vm.heap.capacity()));
-    object->putDirect(vm, Identifier::fromString(vm, "extraMemorySize"_s), jsNumber(vm.heap.extraMemorySize()));
-    object->putDirect(vm, Identifier::fromString(vm, "objectCount"_s), jsNumber(vm.heap.objectCount()));
-    object->putDirect(vm, Identifier::fromString(vm, "protectedObjectCount"_s), jsNumber(vm.heap.protectedObjectCount()));
-    object->putDirect(vm, Identifier::fromString(vm, "globalObjectCount"_s), jsNumber(vm.heap.globalObjectCount()));
-    object->putDirect(vm, Identifier::fromString(vm, "protectedGlobalObjectCount"_s), jsNumber(vm.heap.protectedGlobalObjectCount()));
-    object->putDirect(vm, Identifier::fromString(vm, "objectTypeCounts"_s), objectTypeCounts);
+    object->putDirect(vm, Identifiers::heapSizeAtom(), jsNumber(vm.heap.size()));
+    object->putDirect(vm, Identifiers::heapCapacityAtom(), jsNumber(vm.heap.capacity()));
+    object->putDirect(vm, Identifiers::extraMemorySizeAtom(), jsNumber(vm.heap.extraMemorySize()));
+    object->putDirect(vm, Identifiers::objectCountAtom(), jsNumber(vm.heap.objectCount()));
+    object->putDirect(vm, Identifiers::protectedObjectCountAtom(), jsNumber(vm.heap.protectedObjectCount()));
+    object->putDirect(vm, Identifiers::globalObjectCountAtom(), jsNumber(vm.heap.globalObjectCount()));
+    object->putDirect(vm, Identifiers::protectedGlobalObjectCountAtom(), jsNumber(vm.heap.protectedGlobalObjectCount()));
+    object->putDirect(vm, Identifiers::objectTypeCountsAtom(), objectTypeCounts);
 
     return toRef(object);
 }

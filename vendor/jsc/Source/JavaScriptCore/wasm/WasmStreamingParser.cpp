@@ -34,6 +34,7 @@
 #include "WasmParser.h"
 #include "WasmSectionParser.h"
 #include "WasmTypeDefinitionInlines.h"
+#include <wtf/Borrow.h>
 #include <wtf/FileHandle.h>
 #include <wtf/FileSystem.h>
 #include <wtf/SetForScope.h>
@@ -88,7 +89,7 @@ static void dumpWasmSource(const Vector<uint8_t>& source)
     const char8_t* file = Options::dumpWasmSourceFileName();
     if (!file)
         return;
-    auto fileHandle = FileSystem::openFile(WTF::makeString(unsafeSpan(file), (count++), ".wasm"_s),
+    auto fileHandle = FileSystem::openFile(WTF::makeString(unsafeSpan(file), (count++), ".wasm"_s).impl(),
         FileSystem::FileOpenMode::Truncate,
         FileSystem::FileAccessPermission::All,
         { },
@@ -178,7 +179,7 @@ auto StreamingParser::parseFunctionSize(uint32_t functionSize) -> State
     return State::FunctionPayload;
 }
 
-auto StreamingParser::parseFunctionPayload(Vector<uint8_t>&& data) -> State
+auto StreamingParser::parseFunctionPayload(BorrowedOrOwnedBytes&& data) -> State
 {
     auto& function = m_info->functions[m_functionIndex];
     function.start = m_offset;
@@ -200,9 +201,9 @@ auto StreamingParser::parseFunctionPayload(Vector<uint8_t>&& data) -> State
     return State::FunctionSize;
 }
 
-auto StreamingParser::parseSectionPayload(std::span<const uint8_t> data) -> State
+auto StreamingParser::parseSectionPayload(std::span<const uint8_t> data, SectionPayloadLifetime payloadLifetime) -> State
 {
-    SectionParser parser(data, m_offset, m_info.get());
+    SectionParser parser(data, m_offset, m_info.get(), payloadLifetime);
     switch (m_section) {
 #define WASM_SECTION_PARSE(NAME, ID, ORDERING, DESCRIPTION) \
     case Section::NAME: { \
@@ -265,32 +266,23 @@ auto StreamingParser::consume(std::span<const uint8_t> bytes, size_t& offsetInBy
     return result;
 }
 
-auto StreamingParser::consumeInPlace(std::span<const uint8_t> bytes, size_t& offsetInBytes, size_t requiredSize) -> std::optional<std::span<const uint8_t>>
-{
-    if (!m_bytesAreImmutable || !m_remaining.isEmpty() || bytes.size() - offsetInBytes < requiredSize)
-        return std::nullopt;
-    auto result = bytes.subspan(offsetInBytes, requiredSize);
-    offsetInBytes += requiredSize;
-    m_nextOffset += requiredSize;
-    hashConsumedBytes(result);
-    return result;
-}
-
 auto StreamingParser::consumeVarUInt32(std::span<const uint8_t> bytes, size_t& offsetInBytes, IsEndOfStream isEndOfStream) -> std::expected<uint32_t, State>
 {
     constexpr size_t maxSize = WTF::LEBDecoder::maxByteLength<uint32_t>();
     size_t bytesRemainingSize = bytes.size() - offsetInBytes;
+    size_t totalDataSize = m_remaining.size() + bytesRemainingSize;
+
     if (m_bytesAreImmutable && m_remaining.isEmpty() && bytesRemainingSize >= maxSize) {
-        size_t end = offsetInBytes;
+        size_t offset = offsetInBytes;
         uint32_t result = 0;
-        if (!WTF::LEBDecoder::decodeUInt32(bytes, end, result))
+        if (!WTF::LEBDecoder::decodeUInt32(bytes, offset, result))
             return makeUnexpected(State::FatalError);
-        hashConsumedBytes(bytes.subspan(offsetInBytes, end - offsetInBytes));
-        m_nextOffset += end - offsetInBytes;
-        offsetInBytes = end;
+        hashConsumedBytes(bytes.subspan(offsetInBytes, offset - offsetInBytes));
+        m_nextOffset += offset - offsetInBytes;
+        offsetInBytes = offset;
         return result;
     }
-    size_t totalDataSize = m_remaining.size() + bytesRemainingSize;
+
     if (m_remaining.size() >= maxSize) {
         // Do nothing.
     } else if (totalDataSize >= maxSize) {
@@ -366,7 +358,18 @@ auto StreamingParser::addBytes(std::span<const uint8_t> bytes, IsEndOfStream isE
         return m_state;
     }
 
+    bool bytesAreRetainedBinary = m_info->isRetainedBinary(bytes);
+
     size_t offsetInBytes = 0;
+    auto tryConsumeContiguous = [&](size_t size) -> std::optional<std::span<const uint8_t>> {
+        if (!m_bytesAreImmutable || !m_remaining.isEmpty() || (bytes.size() - offsetInBytes) < size)
+            return std::nullopt;
+        auto payload = bytes.subspan(offsetInBytes, size);
+        offsetInBytes += size;
+        m_nextOffset += size;
+        hashConsumedBytes(payload);
+        return payload;
+    };
     while (true) {
         ASSERT(offsetInBytes <= bytes.size());
         switch (m_state) {
@@ -400,14 +403,15 @@ auto StreamingParser::addBytes(std::span<const uint8_t> bytes, IsEndOfStream isE
         }
 
         case State::SectionPayload: {
-            if (auto payload = consumeInPlace(bytes, offsetInBytes, m_sectionLength)) {
-                m_state = parseSectionPayload(*payload);
+            if (auto payload = tryConsumeContiguous(m_sectionLength)) {
+                auto lifetime = bytesAreRetainedBinary ? SectionPayloadLifetime::RetainedInModule : SectionPayloadLifetime::Temporary;
+                m_state = parseSectionPayload(*payload, lifetime);
                 break;
             }
             auto result = consume(bytes, offsetInBytes, m_sectionLength);
             if (!result)
                 return m_state;
-            m_state = parseSectionPayload(result->span());
+            m_state = parseSectionPayload(borrow(*result)->span(), SectionPayloadLifetime::Temporary);
             break;
         }
 
@@ -438,14 +442,21 @@ auto StreamingParser::addBytes(std::span<const uint8_t> bytes, IsEndOfStream isE
         }
 
         case State::FunctionPayload: {
-            if (m_info->moduleWithSkippedFunctions && consumeInPlace(bytes, offsetInBytes, m_functionSize)) {
+            // Skipping saves the copy that consume() makes. A body in the retained binary is borrowed below without a copy.
+            if (m_info->moduleWithSkippedFunctions && !bytesAreRetainedBinary && tryConsumeContiguous(m_functionSize)) {
                 m_state = parseFunctionPayload({ });
                 break;
+            }
+            if (bytesAreRetainedBinary) {
+                if (auto body = tryConsumeContiguous(m_functionSize)) {
+                    m_state = parseFunctionPayload(BorrowedOrOwnedBytes(*body));
+                    break;
+                }
             }
             auto result = consume(bytes, offsetInBytes, m_functionSize);
             if (!result)
                 return m_state;
-            m_state = parseFunctionPayload(WTF::move(*result));
+            m_state = parseFunctionPayload(BorrowedOrOwnedBytes(WTF::move(*result)));
             break;
         }
 

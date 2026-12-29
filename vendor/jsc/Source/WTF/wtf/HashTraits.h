@@ -225,8 +225,9 @@ template<> struct HashTraits<ASCIILiteral> : SimpleClassHashTraits<ASCIILiteral>
     static bool isDeletedValue(const ASCIILiteral& value) { return value.isDeletedValue(); }
 };
 
-template<typename P, typename Q, typename R> struct HashTraits<RefPtr<P, Q, R>> : SimpleClassHashTraits<RefPtr<P, Q, R>> {
+template<typename P, typename Q, typename R> struct RefPtrHashTraits : SimpleClassHashTraits<RefPtr<P, Q, R>> {
     static P* emptyValue() { return nullptr; }
+    static constexpr bool hasIsEmptyValueFunction = true;
     static bool isEmptyValue(const RefPtr<P, Q, R>& value) { return !value; }
 
     using PeekType = P*;
@@ -242,6 +243,21 @@ template<typename P, typename Q, typename R> struct HashTraits<RefPtr<P, Q, R>> 
         auto valueToBeDestroyed = WTF::move(value);
         SimpleClassHashTraits<RefPtr<P, Q, R>>::constructDeletedValue(value);
     }
+};
+
+template<typename P, typename Q, typename R> struct HashTraits<RefPtr<P, Q, R>> : RefPtrHashTraits<P, Q, R> { };
+
+// Return an owning pointer so that chained calls and stored results keep the string alive.
+template<> struct HashTraits<RefPtr<StringImpl>> : RefPtrHashTraits<StringImpl, RawPtrTraits<StringImpl>, DefaultRefDerefTraits<StringImpl>> {
+    using PeekType = RefPtr<StringImpl>;
+    static PeekType peek(const RefPtr<StringImpl>&);
+    static PeekType peek(StringImpl*);
+};
+
+template<> struct HashTraits<RefPtr<AtomStringImpl>> : RefPtrHashTraits<AtomStringImpl, RawPtrTraits<AtomStringImpl>, DefaultRefDerefTraits<AtomStringImpl>> {
+    using PeekType = RefPtr<AtomStringImpl>;
+    static PeekType peek(const RefPtr<AtomStringImpl>&);
+    static PeekType peek(AtomStringImpl*);
 };
 
 template<typename P> struct RefHashTraits : SimpleClassHashTraits<Ref<P>> {

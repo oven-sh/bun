@@ -166,13 +166,13 @@ NEVER_INLINE JSString* JSONCache::makeJSStringSlow(VM& vm, uint64_t key, std::sp
     if (index != stringCapacity) {
         if (JSString* cached = m_jsStrings[index])
             return cached;
-        JSString* result = jsString(vm, String { m_atomStrings[index].m_impl.get() });
+        JSString* result = jsString(vm, protect(m_atomStrings[index].m_impl.get()));
         m_jsStrings[index] = result;
         return result;
     }
 
     Ref impl = AtomStringImpl::add(characters).releaseNonNull();
-    JSString* result = jsString(vm, String { impl.copyRef() });
+    JSString* result = jsString(vm, impl.copyRef());
     m_jsStrings[addAtomString(key, characters, WTF::move(impl))] = result;
     return result;
 }
@@ -243,7 +243,7 @@ inline JSString* JSONCache::tryMakeLongJSString(VM& vm, std::span<const Characte
         if (!impl) [[unlikely]]
             return nullptr;
         WTF::copyElements(buffer, characters);
-        return jsNontrivialString(vm, String(WTF::move(impl)));
+        return jsNontrivialString(vm, WTF::move(impl));
     };
 
     if (characters.size() > maxLongStringLength)

@@ -70,6 +70,7 @@ class RTTGroup;
 class SectionParser;
 class TypeSectionState;
 struct CallInformation;
+enum class CallRole : uint8_t;
 
 // Shared aINT/uINT bytecode, canonicalized per signature. Aliased so
 // offlineasm can reference it without template syntax.
@@ -714,7 +715,7 @@ public:
     void forEachPayloadRTTRef(NOESCAPE const Callback& cb) const
     {
         if (m_elementTypeAnchor)
-            cb(m_elementTypeAnchor.get());
+            cb(protect(m_elementTypeAnchor).get());
     }
 
 private:
@@ -755,9 +756,9 @@ public:
     // to `const RTT*`.
     TypeIndex asTypeIndex() const { return std::bit_cast<TypeIndex>(this); }
 
-    const RTTFunctionPayload& functionPayload() const LIFETIME_BOUND { return std::get<RTTFunctionPayload>(m_payload); }
-    const RTTStructPayload& structPayload() const LIFETIME_BOUND { return std::get<RTTStructPayload>(m_payload); }
-    const RTTArrayPayload& arrayPayload() const LIFETIME_BOUND { return std::get<RTTArrayPayload>(m_payload); }
+    const RTTFunctionPayload& functionPayload() const LIFETIME_BOUND { return checkedPayload<RTTFunctionPayload>(); }
+    const RTTStructPayload& structPayload() const LIFETIME_BOUND { return checkedPayload<RTTStructPayload>(); }
+    const RTTArrayPayload& arrayPayload() const LIFETIME_BOUND { return checkedPayload<RTTArrayPayload>(); }
 
     // Function payload accessors.
     FunctionArgCount argumentCount() const { return functionPayload().argumentCount(); }
@@ -876,10 +877,12 @@ public:
     bool emitJSToWasmICEntrypoint(CCallHelpers&, const RegisterAtOffsetList& registersToSpill, void* boxedCallee, std::optional<ICEntrypointImagePointers>) const;
 #endif
 
-    // Function-kind only. Lazy-installed via a CAS in ThreadSafeLazyUniquePtr;
-    // buffer is immutable once published.
-    void ensureArgumINTBytecode(const CallInformation&) const;
-    void ensureUINTBytecode(const CallInformation&) const;
+    uint32_t headerAndArgumentStackSizeInBytes(CallRole) const;
+
+    void ensureIPIntCalleeBytecode() const;
+
+    const IPIntSharedBytecode* argumINTBytecode() const LIFETIME_BOUND { return m_argumINTBytecode.get(); }
+    const IPIntSharedBytecode* uINTBytecode() const LIFETIME_BOUND { return m_uINTBytecode.get(); }
 
     // Unified mINT call bytecode: [arg bytecode][Call][CallReturnMetadata][result bytecode][End].
     // MC walks through this buffer during the entire call -- arg dispatch leaves MC at
@@ -1039,10 +1042,19 @@ private:
     mutable RefPtr<JSToWasmICCallee> m_jsToWasmICCallee;
     mutable Lock m_jitCodeLock;
 #endif
+    mutable Atomic<uint32_t> m_calleeHeaderAndArgumentStackSizeInBytes { 0 };
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_argumINTBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_uINTBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_callBytecode;
     mutable ThreadSafeLazyUniquePtr<const IPIntSharedBytecode> m_tailCallBytecode;
+    template<typename PayloadType>
+    const PayloadType& checkedPayload() const LIFETIME_BOUND
+    {
+        const PayloadType* payload = std::get_if<PayloadType>(&m_payload);
+        RELEASE_ASSERT(payload);
+        return *payload;
+    }
+
     Variant<RTTFunctionPayload, RTTStructPayload, RTTArrayPayload> m_payload;
 };
 
@@ -1202,13 +1214,18 @@ public:
     // External TypeIndex values for concrete types are RTT pointers (set up
     // by ModuleInformation::typeIndexFromTypeSignatureIndex / Tag::typeIndex /
     // WebAssemblyFunctionBase). This bit-casts directly, no lookup.
-    static Ref<const RTT> getCanonicalRTT(TypeIndex);
+    static const RTT& canonicalRTT(TypeIndex type) { return *std::bit_cast<const RTT*>(type); }
 
-    // The index passed to tryGetRTTRef may be an abstract type or
+    // The index passed to tryGetRTT may be an abstract type or
     // invalid, in which case nullptr is returned. The non-null result
     // assumes the index is a bare RTT pointer (the external/canonical
     // convention).
-    static RefPtr<const RTT> tryGetRTT(TypeIndex);
+    static RefPtr<const RTT> tryGetRTT(TypeIndex typeIndex)
+    {
+        if (isAbstractTypeIndex(typeIndex) || typeIndex == invalidTypeIndex)
+            return nullptr;
+        return std::bit_cast<const RTT*>(typeIndex);
+    }
 
     static void requestCleanup();
     static void cleanupIfRequested();

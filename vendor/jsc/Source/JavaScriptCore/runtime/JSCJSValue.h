@@ -228,8 +228,8 @@ public:
     NODELETE JS_EXPORT_PRIVATE bool isStringSlow() const;
 
     // Extracting the value.
-    inline bool getString(JSGlobalObject*, WTF::String&) const; // Defined in JSCJSValueCell.h
-    inline WTF::String getString(JSGlobalObject*) const; // null string if not a string. Defined in JSCJSValueCell.h
+    inline bool getString(JSGlobalObject*, RefPtr<StringImpl>&) const; // Defined in JSCJSValueCell.h
+    inline RefPtr<StringImpl> getString(JSGlobalObject*) const; // null string if not a string. Defined in JSCJSValueCell.h
     inline JSObject* getObject() const; // 0 if not an object. Defined in JSCJSValueCell.h
 
     // Extracting integer values.
@@ -255,8 +255,8 @@ public:
     inline JSString* toStringOrNull(JSGlobalObject*) const; // On exception, this returns null, to make exception checks faster. Defined in JSCJSValuePropertyInlines.h
     Identifier toPropertyKey(JSGlobalObject*) const;
     JSValue toPropertyKeyValue(JSGlobalObject*) const;
-    inline WTF::String toWTFString(JSGlobalObject*) const; // Defined in JSCJSValuePropertyInlines.h
-    JS_EXPORT_PRIVATE WTF::String toWTFStringForConsole(JSGlobalObject*) const;
+    inline RefPtr<StringImpl> toWTFString(JSGlobalObject*) const; // Defined in JSCJSValuePropertyInlines.h
+    JS_EXPORT_PRIVATE RefPtr<StringImpl> toWTFStringForConsole(JSGlobalObject*) const;
     inline JSObject* toObject(JSGlobalObject*) const; // Defined in JSCJSValueCell.h
 
     // Integer conversions.
@@ -390,6 +390,7 @@ public:
     // If all bits in the mask are set, this indicates an integer number,
     // if any but not all are set this value is a double precision number.
     static constexpr int64_t NumberTag = 0xfffe000000000000ll;
+    static_assert(NumberTag == -DoubleEncodeOffset);
     // The following constant is used for a trick in the implementation of strictEq, to detect if either of the arguments is a double
     static constexpr int64_t LowestOfHighBits = 1ULL << 49;
     static_assert(LowestOfHighBits & NumberTag);
@@ -408,7 +409,8 @@ public:
     static constexpr int64_t MiscTag = OtherTag | BoolTag | UndefinedTag;
 
     // NotCellMask is used to check for all types of immediate values (either number or 'other').
-    static constexpr int64_t NotCellMask = NumberTag | OtherTag;
+    // Bit 0 is never set without OtherTag or NumberTag; including it makes the mask an arm64 logical immediate.
+    static constexpr int64_t NotCellMask = NumberTag | OtherTag | 0x1;
     
     // These special values are never visible to JavaScript code; Empty is used to represent
     // Array holes, and for uninitialized JSValues. Deleted is used in hash table code.
@@ -447,7 +449,7 @@ private:
     inline const JSValue asValue() const { return *this; }
     JS_EXPORT_PRIVATE double toNumberSlowCase(JSGlobalObject*) const;
     JS_EXPORT_PRIVATE JSString* toStringSlowCase(JSGlobalObject*, bool returnEmptyStringOnError) const;
-    JS_EXPORT_PRIVATE WTF::String toWTFStringSlowCase(JSGlobalObject*) const;
+    JS_EXPORT_PRIVATE RefPtr<StringImpl> toWTFStringSlowCase(JSGlobalObject*) const;
     JS_EXPORT_PRIVATE JSObject* toObjectSlowCase(JSGlobalObject*) const;
     JS_EXPORT_PRIVATE JSValue toThisSloppySlowCase(JSGlobalObject*) const;
 

@@ -33,7 +33,7 @@ ALWAYS_INLINE bool isRegExp(VM& vm, JSGlobalObject* globalObject, JSValue value)
         return false;
 
     JSObject* object = asObject(value);
-    JSValue matchValue = object->get(globalObject, vm.propertyNames->matchSymbol);
+    JSValue matchValue = object->get(globalObject, Identifiers::matchSymbol());
     RETURN_IF_EXCEPTION(scope, false);
     if (!matchValue.isUndefined())
         return matchValue.toBoolean(globalObject);

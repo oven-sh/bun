@@ -225,12 +225,12 @@ protected:
         ConstructionContext(Structure*, size_t length, void* vector);
         
         JS_EXPORT_PRIVATE ConstructionContext(
-            VM&, Structure*, RefPtr<ArrayBuffer>&&,
+            VM&, Structure*, ArrayBuffer&,
             size_t byteOffset, std::optional<size_t> length);
         
         enum DataViewTag { DataView };
         ConstructionContext(
-            Structure*, RefPtr<ArrayBuffer>&&,
+            Structure*, ArrayBuffer&,
             size_t byteOffset, std::optional<size_t> length, DataViewTag);
         
         bool operator!() const { return !m_structure; }

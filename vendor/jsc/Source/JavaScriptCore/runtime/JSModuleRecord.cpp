@@ -175,6 +175,7 @@ JSValue JSModuleRecord::readFunctionDeclarationSlot(VM& vm, JSModuleEnvironment*
     ModuleProgramExecutable* executable = uninstantiated->executable.get();
     // The declaration's code is every record's, and what it is specialized on is the executable's symbol table.
     RELEASE_ASSERT(environment->symbolTable() == executable->moduleEnvironmentSymbolTable());
+    JSGlobalObject* globalObject = environment->globalObject();
     FunctionExecutable* functionExecutable = executable->linkedFunctionDeclaration(*index);
     if (!functionExecutable) {
         UnlinkedFunctionExecutable* unlinkedExecutable = nullptr;
@@ -185,12 +186,11 @@ JSValue JSModuleRecord::readFunctionDeclarationSlot(VM& vm, JSModuleEnvironment*
         else
             unlinkedExecutable = m_functionDeclarationSlots->decode(vm, *index);
         RELEASE_ASSERT(unlinkedExecutable);
-        functionExecutable = executable->linkFunctionDeclaration(vm, *index, unlinkedExecutable);
+        functionExecutable = executable->linkFunctionDeclaration(vm, globalObject, *index, unlinkedExecutable);
     }
     UnlinkedFunctionExecutable* unlinkedExecutable = functionExecutable->unlinkedExecutable();
 
     // InitializeEnvironment step 24.a.iii, for this one declaration.
-    JSGlobalObject* globalObject = environment->globalObject();
     JSFunction* function = nullptr;
     SourceParseMode parseMode = functionExecutable->parseMode();
     if (isAsyncGeneratorWrapperParseMode(parseMode))
@@ -647,8 +647,8 @@ ModuleProgramExecutable* JSModuleRecord::getOrMakeExecutable(JSGlobalObject* glo
 
     // Where an executable is made for the source, as upstream has it, and so not for a record that shares one above: a
     // direct eval that finds its executable in the cache is not profiled again (evaluateDirectEvalAt in Interpreter.cpp).
-    if (SourceProfiler::g_profilerHook) [[unlikely]]
-        SourceProfiler::profile(SourceProfiler::Type::Module, sourceCode());
+    if (SourceProfiler::isActive()) [[unlikely]]
+        SourceProfiler::profile(SourceProfiler::Type::Module, globalObject, sourceCode());
 
     String liveImports;
 #if USE(BUN_JSC_ADDITIONS)

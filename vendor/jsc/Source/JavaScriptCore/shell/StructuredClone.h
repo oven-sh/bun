@@ -42,6 +42,7 @@ public:
     static Result serialize(JSC::JSGlobalObject* globalObject, JSC::JSValue value, Vector<uint8_t>& out, const JSC::ArgList& transferList = JSC::ArgList())
     {
         JSCCloneSerializer serializer(globalObject, out);
+        serializer.enableStringSharing();
         for (unsigned i = 0; i < transferList.size(); ++i)
             serializer.m_transferredArrayBuffers.add(asObject(transferList.at(i)), i);
         auto code = serializer.Base::serialize(value);

@@ -93,11 +93,6 @@ public:
 
     friend constexpr auto operator<=>(GenericTimeMixin, GenericTimeMixin) = default;
 
-    DerivedTime isolatedCopy() const
-    {
-        SUPPRESS_MEMORY_UNSAFE_CAST return *static_cast<const DerivedTime*>(this);
-    }
-
     static constexpr DerivedTime timePointFromNow(Seconds relativeTimeFromNow)
     {
         if (relativeTimeFromNow.isInfinity())

@@ -107,7 +107,7 @@ std::optional<String> Coder<String>::decodeForPersistence(Decoder& decoder)
 
 void Coder<URL>::encodeForPersistence(Encoder& encoder, const URL& url)
 {
-    encoder << url.string();
+    encoder << String { url.string() };
 }
 
 std::optional<URL> Coder<URL>::decodeForPersistence(Decoder& decoder)
@@ -116,7 +116,7 @@ std::optional<URL> Coder<URL>::decodeForPersistence(Decoder& decoder)
     decoder >> string;
     if (!string)
         return std::nullopt;
-    return URL(WTF::move(*string));
+    return URL(WTF::move(*string).releaseImpl());
 }
 
 void Coder<SHA1::Digest>::encodeForPersistence(Encoder& encoder, const SHA1::Digest& digest)

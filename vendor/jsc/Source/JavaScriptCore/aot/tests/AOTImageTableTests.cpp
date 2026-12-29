@@ -279,9 +279,33 @@ static void testOtherCageShift()
     checkHeaderChange(Verdict::OptionsConflict, [](ImageHeader& header) { header.heap.markedBlockCageShift += 1; });
 }
 
-static void testOtherImageForm()
+static void testIdentifierTableNotWellFormed()
 {
-    checkHeaderChange(Verdict::OptionsConflict, [](ImageHeader& header) { header.options.imageForm ^= 1; });
+    auto verdictWith = [](const auto& change) {
+        return verdictAfter(smallImage(), [&](ImageHeader& header, std::span<uint8_t> bytes) {
+            ImageSectionRange section = rangeOf(header, ImageSection::ProgramTables);
+            auto& tables = *reinterpret_cast<ProgramTables*>(bytes.subspan(section.offset, section.size).data());
+            TableRange& range = tables.ranges[static_cast<unsigned>(ProgramTableIndex::identifiersByHash)];
+            auto& table = *reinterpret_cast<IdentifierTable::Header*>(bytes.subspan(section.offset + range.offset, sizeof(IdentifierTable::Header)).data());
+            change(range, table, section.size);
+        });
+    };
+    AOT_TEST_CHECK(!smallImage().image->programTables().identifiersByHash().empty());
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header&, uint32_t) { }) == Verdict::Accepted);
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t) { range.count = 0; }) == Verdict::Accepted);
+
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t) { range.offset = sizeof(ProgramTables) - sizeof(uint32_t); }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t) { range.offset += 2; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t sizeOfTables) { range.offset = sizeOfTables - sizeof(uint32_t); }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t) { range.count = UINT32_MAX; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange& range, IdentifierTable::Header&, uint32_t) { range.count = IdentifierTable::wordsInHeader - 1; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberOfSlots = 0; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberOfSlots += 1; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberOfBuckets = 0; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberOfBuckets *= 3; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberBits = 0; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberBits = 32; }) == Verdict::MalformedTables);
+    AOT_TEST_CHECK(verdictWith([](TableRange&, IdentifierTable::Header& table, uint32_t) { table.numberOfOthers += 1; }) == Verdict::MalformedTables);
 }
 
 static void testSectionOffsetUnaligned()
@@ -488,8 +512,6 @@ static void testStamp()
     AOT_TEST_CHECK(imageStamp(buildTarget, testIdentity) == imageStamp(buildTarget, testIdentity));
     AOT_TEST_CHECK(imageStamp(buildTarget, testIdentity) != imageStamp(buildTarget, otherIdentity()));
     AOT_TEST_CHECK(imageStamp(noFeatures, testIdentity) != imageStamp(oneFeature, testIdentity));
-    AOT_TEST_CHECK(imageStamp(buildTarget, testIdentity) == imageStamp(buildTarget, testIdentity, imageFormOfThisRuntime()));
-    AOT_TEST_CHECK(imageStamp(buildTarget, testIdentity, Wire::ImageForm::Absolute) != imageStamp(buildTarget, testIdentity, Wire::ImageForm::PositionIndependent));
 }
 
 static void testRuntimeDescriptionNamesFormatVersion()
@@ -676,11 +698,9 @@ static String textOfProgramWithRecords(SizeOfProgramWithRecords size)
     return text.toString();
 }
 
-static Vector<uint8_t> bytesOfImageForAddressZero(const TestImage& image)
+static Vector<uint8_t> copyBytes(const TestImage& image)
 {
-    Vector<uint8_t> bytes(image.bytes.span());
-    relocateImage(bytes.mutableSpan(), 0);
-    return bytes;
+    return Vector<uint8_t>(image.bytes.span());
 }
 
 template<typename BuildBytes>
@@ -752,7 +772,7 @@ static Vector<uint8_t> bytesOfImageWithManyRowsInFieldTable(unsigned threadCount
     TestBuild build(textOfProgramWithRecords(recordsThatShareNames), { .threadCount = threadCount });
     TestImage image = builtImage(build, bodies(plainBody(1)));
     checkFieldTableReadsBack(image.image->programTables(), recordsThatShareNames);
-    return bytesOfImageForAddressZero(image);
+    return copyBytes(image);
 }
 
 static void testFieldTableOfManyShapes() { checkSameBytesOnThreadsOfTableGroups(bytesOfImageWithManyRowsInFieldTable); }
@@ -794,7 +814,7 @@ static Vector<uint8_t> bytesOfImageWithLongConstantTables(unsigned threadCount)
         AOT_TEST_CHECK(found == number);
     }
     AOT_TEST_CHECK(numberOfIdentifiersFoundByText > fewestSortedOnPoolForTableGroups);
-    return bytesOfImageForAddressZero(image);
+    return copyBytes(image);
 }
 
 static void testLongConstantTables() { checkSameBytesOnThreadsOfTableGroups(bytesOfImageWithLongConstantTables); }
@@ -907,7 +927,7 @@ std::span<const NativeTest> imageTableTests()
         { "image/check/other-identity"_s, testOtherIdentity },
         { "image/check/needs-cell-cage"_s, testNeedsCellCage },
         { "image/check/other-cage-shift"_s, testOtherCageShift },
-        { "image/check/other-image-form"_s, testOtherImageForm },
+        { "image/check/identifier-table-not-well-formed"_s, testIdentifierTableNotWellFormed },
         { "image/check/section-offset-unaligned"_s, testSectionOffsetUnaligned },
         { "image/check/section-size-not-whole-records"_s, testSectionSizeNotWholeRecords },
         { "image/check/function-count"_s, testFunctionCount },

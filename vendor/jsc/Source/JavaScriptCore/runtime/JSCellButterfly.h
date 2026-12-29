@@ -26,6 +26,7 @@
 #pragma once
 
 #include "Butterfly.h"
+#include "GCMemoryOperations.h"
 #include "IndexingHeader.h"
 #include "JSArray.h"
 #include "JSCJSValueInlines.h"
@@ -69,6 +70,20 @@ public:
         if (!buffer) [[unlikely]]
             return nullptr;
         JSCellButterfly* result = new (NotNull, buffer) JSCellButterfly(vm, structure, length);
+        result->finishCreation(vm);
+        return result;
+    }
+
+    ALWAYS_INLINE static JSCellButterfly* tryCreateFromSpan(VM& vm, Structure* structure, std::span<const JSValue> values)
+    {
+        if (values.size() > IndexingHeader::maximumLength) [[unlikely]]
+            return nullptr;
+
+        // Because of the above maximumLength requirement, allocationSize can never overflow.
+        void* buffer = tryAllocateCell<JSCellButterfly>(vm, allocationSize(values.size()));
+        if (!buffer) [[unlikely]]
+            return nullptr;
+        JSCellButterfly* result = new (NotNull, buffer) JSCellButterfly(vm, structure, values);
         result->finishCreation(vm);
         return result;
     }
@@ -258,6 +273,26 @@ public:
     }
 
 private:
+    JSCellButterfly(VM& vm, Structure* structure, std::span<const JSValue> values)
+        : Base(vm, structure)
+    {
+        m_header.setVectorLength(values.size());
+        m_header.setPublicLength(values.size());
+        if (hasDouble(indexingType())) {
+            auto doubles = toButterfly()->contiguousDouble().data();
+            for (size_t index = 0; index < values.size(); ++index)
+                doubles[index] = values[index].asNumber();
+        } else {
+            ASSERT(hasInt32(indexingType()) || hasContiguous(indexingType()) || values.empty());
+            auto elements = unsafeMakeSpan(std::bit_cast<EncodedJSValue*>(toButterfly()->contiguous().data()), values.size());
+            auto encodedValues = spanReinterpretCast<const EncodedJSValue>(values);
+            if (hasInt32(indexingType()))
+                memcpySpan(elements, encodedValues);
+            else
+                gcSafeMemcpySpan(elements, encodedValues);
+        }
+    }
+
     JSCellButterfly(VM& vm, Structure* structure, unsigned length)
         : Base(vm, structure)
     {

@@ -164,7 +164,7 @@ static intptr_t openForMappingCode(const char* path)
 static void useImageAt(const char* path)
 {
     static NeverDestroyed<ImageTests::AlignedBytes> image;
-    std::optional<Vector<uint8_t>> contents = FileSystem::readEntireFile(String::fromUTF8(path));
+    std::optional<Vector<uint8_t>> contents = FileSystem::readEntireFile(String::fromUTF8(path).impl());
     AOT_TEST_CHECK(contents);
     image.get() = ImageTests::AlignedBytes(contents->span());
     Wire::ImageVerdict verdict = useImage(image->span(), ImageFile { openForMappingCode(path), 0 }, ImageTests::testIdentity);

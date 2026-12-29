@@ -17,7 +17,7 @@
         {
             "id": "ColorSpace",
             "type": "string",
-            "enum": ["srgb", "srgb-linear", "display-p3", "display-p3-linear"]
+            "enum": ["srgb", "srgb-linear", "display-p3", "display-p3-linear", "rec2100-hlg", "rec2100-pq", "rec2100-linear"]
         },
         {
             "id": "ContextType",

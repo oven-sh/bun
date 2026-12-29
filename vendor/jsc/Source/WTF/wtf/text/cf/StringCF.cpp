@@ -30,43 +30,8 @@
 namespace WTF {
 
 String::String(CFStringRef str)
+    : m_impl(StringImpl::create(str))
 {
-    if (!str)
-        return;
-
-    // We cannot use CFIndex here since CFStringGetLength can return values larger than
-    // CFIndex can hold.  (<rdar://problem/6806478>)
-    size_t size = CFStringGetLength(str);
-    if (!size) {
-        m_impl = StringImpl::empty();
-        return;
-    }
-
-    // Fast path: check if CF exposes its internal buffer directly.
-    if (auto span = CFStringGetLatin1CStringSpan(str); span.data()) {
-        m_impl = StringImpl::create(span);
-        return;
-    }
-
-    if (auto span = CFStringGetCharactersSpan(str); span.data()) {
-        m_impl = StringImpl::create8BitIfPossible(span);
-        return;
-    }
-
-    // Slow path: try converting to Latin1, then fall back to UTF-16.
-    {
-        StringBuffer<Latin1Character> buffer(size);
-        CFIndex usedBufLen;
-        CFIndex convertedSize = CFStringGetBytes(str, CFRangeMake(0, size), kCFStringEncodingISOLatin1, 0, false, byteCast<UInt8>(buffer.characters()), size, &usedBufLen);
-        if (static_cast<size_t>(convertedSize) == size && static_cast<size_t>(usedBufLen) == size) {
-            m_impl = StringImpl::adopt(WTF::move(buffer));
-            return;
-        }
-    }
-
-    StringBuffer<char16_t> ucharBuffer(size);
-    CFStringCopyCharactersSpan(str, ucharBuffer.span());
-    m_impl = StringImpl::adopt(WTF::move(ucharBuffer));
 }
 
 RetainPtr<CFStringRef> String::createCFString() const

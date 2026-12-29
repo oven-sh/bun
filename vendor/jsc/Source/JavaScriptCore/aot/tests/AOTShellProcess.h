@@ -14,7 +14,7 @@ namespace JSC { namespace AOT {
 
 inline String shellPath()
 {
-    return FileSystem::pathByAppendingComponent(FileSystem::parentPath(programPath()), "jsc"_s);
+    return FileSystem::pathByAppendingComponent(FileSystem::parentPath(programPath().impl()), "jsc"_s);
 }
 
 } } // namespace JSC::AOT

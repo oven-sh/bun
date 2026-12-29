@@ -124,7 +124,7 @@ TemporalPlainMonthDay* TemporalPlainMonthDay::from(JSGlobalObject* globalObject,
         auto dateTime = ISO8601::parseISODateTime(string, ISO8601::TemporalProduction::MonthDay);
         if (!dateTime) [[unlikely]] {
             String message = tryMakeString("Temporal.PlainMonthDay.from: invalid date string "_s, string);
-            throwRangeError(globalObject, scope, message.isNull() ? "Temporal.PlainMonthDay.from: invalid date string"_s : message);
+            throwRangeError(globalObject, scope, (message.isNull() ? "Temporal.PlainMonthDay.from: invalid date string"_s : message).impl());
             return { };
         }
         auto [plainDateOpt, plainTimeOptional, timeZoneOptional, calendarOptional, matched, isShortForm] = WTF::move(*dateTime);
@@ -169,7 +169,7 @@ TemporalPlainMonthDay* TemporalPlainMonthDay::from(JSGlobalObject* globalObject,
         if (!looksLikeShortForm && ISO8601::isYearWithinLimits(plainDate.year())) {
             auto resolved = TemporalCore::plainMonthDayFromISODate(calendarId, plainDate, TemporalOverflow::Constrain);
             if (!resolved) [[unlikely]] {
-                throwRangeError(globalObject, scope, String(resolved.error().message));
+                throwRangeError(globalObject, scope, resolved.error().message.impl());
                 return { };
             }
             auto* result = TemporalPlainMonthDay::create(vm, globalObject->plainMonthDayStructure(), WTF::move(resolved->isoDate));
@@ -178,7 +178,7 @@ TemporalPlainMonthDay* TemporalPlainMonthDay::from(JSGlobalObject* globalObject,
         }
 
         String message = tryMakeString("Temporal.PlainMonthDay.from: invalid date string "_s, string);
-        throwRangeError(globalObject, scope, message.isNull() ? "Temporal.PlainMonthDay.from: invalid date string"_s : message);
+        throwRangeError(globalObject, scope, (message.isNull() ? "Temporal.PlainMonthDay.from: invalid date string"_s : message).impl());
         return { };
     }
 
@@ -229,9 +229,9 @@ TemporalPlainMonthDay* TemporalPlainMonthDay::from(JSGlobalObject* globalObject,
         auto resolved = TemporalCore::monthDayFromFields(calendarId, fields, overflow);
         if (!resolved) [[unlikely]] {
             if (resolved.error().kind == TemporalErrorKind::TypeError)
-                throwTypeError(globalObject, scope, String(resolved.error().message));
+                throwTypeError(globalObject, scope, resolved.error().message.impl());
             else
-                throwRangeError(globalObject, scope, String(resolved.error().message));
+                throwRangeError(globalObject, scope, resolved.error().message.impl());
             return { };
         }
 

@@ -572,6 +572,8 @@ export const builtinMarks = [
   "MayLayListenerForUncaughtExceptions",
   "IsReportedAsReadOnly",
   "AppliesMethodDecorators",
+  // Leads to the object of any module without a load in sight, as jest.requireActual() does.
+  "HandsOutObjectsOfModules",
 ] as const;
 export type BuiltinMark = (typeof builtinMarks)[number];
 

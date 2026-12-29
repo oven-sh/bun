@@ -44,7 +44,7 @@ NEVER_INLINE DirectEvalExecutable* DirectEvalExecutable::create(JSGlobalObject* 
 
     if (!globalObject->evalEnabled() && globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::EnforcedWithEvalEnabled) {
         globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, source.provider() ? source.provider()->source().toString() : nullString());
-        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage()));
+        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage().impl()));
         return nullptr;
     }
 
@@ -67,6 +67,18 @@ NEVER_INLINE DirectEvalExecutable* DirectEvalExecutable::create(JSGlobalObject* 
 
     executable->m_unlinkedCodeBlock.set(vm, executable, unlinkedEvalCode);
 
+    return executable;
+}
+
+NEVER_INLINE DirectEvalExecutable* DirectEvalExecutable::createSharingUnlinkedCode(JSGlobalObject* globalObject, DirectEvalExecutable& other)
+{
+    JSC_REMOVABLE_DEFINITION(Interpreter, &DirectEvalExecutable::createSharingUnlinkedCode);
+    VM& vm = globalObject->vm();
+    UnlinkedEvalCodeBlock* unlinkedEvalCode = other.unlinkedCodeBlock();
+    auto* executable = new (NotNull, allocateCell<DirectEvalExecutable>(vm)) DirectEvalExecutable(globalObject, other.source(), unlinkedEvalCode->lexicallyScopedFeatures(), other.derivedContextType(), other.needsClassFieldInitializer(), other.privateBrandRequirement(), other.isArrowFunctionContext(), other.isInsideOrdinaryFunction(), other.evalContextType());
+    executable->finishCreation(vm);
+    executable->recordParse(unlinkedEvalCode->codeFeatures(), unlinkedEvalCode->lexicallyScopedFeatures(), unlinkedEvalCode->hasCapturedVariables());
+    executable->m_unlinkedCodeBlock.set(vm, executable, unlinkedEvalCode);
     return executable;
 }
 

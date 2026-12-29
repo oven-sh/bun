@@ -332,15 +332,15 @@ static void checkOptionSetsOnlyField(T& option, std::type_identity_t<T> value, c
 {
     B3::Air::Policy expected;
     fieldOf(expected) = value;
-    CHECK(!toString(expected).isEmpty());
+    CHECK(!String { toString(expected) }.isEmpty());
     SetForScope scope(option, value);
-    CHECK(toString(B3::Air::Policy::fromProcessOptions()) == toString(expected));
+    CHECK(String { toString(B3::Air::Policy::fromProcessOptions()) } == String { toString(expected) });
 }
 
 void testPolicyFromProcessOptions()
 {
     using AirPolicy = B3::Air::Policy;
-    CHECK(toString(AirPolicy::fromProcessOptions()).isEmpty());
+    CHECK(String { toString(AirPolicy::fromProcessOptions()) }.isEmpty());
     checkOptionSetsOnlyField(Options::airRandomizeRegs(), true, [](AirPolicy& policy) -> auto& { return policy.registers.randomizesRegisterOrder; });
     checkOptionSetsOnlyField(Options::airRandomizeRegsSeed(), 7, [](AirPolicy& policy) -> auto& { return policy.registers.registerOrderSeed; });
     checkOptionSetsOnlyField(Options::rareBlockPenalty(), 0.5, [](AirPolicy& policy) -> auto& { return policy.registers.rareBlockPenalty; });
@@ -357,12 +357,12 @@ void testPolicyFromProcessOptions()
 #define CHECK_POLICY_DUMP_NAMES(part, field, value) do { \
         B3::Air::Policy policy; \
         policy.part.field = value; \
-        CHECK(toString(policy).contains(#field ""_s)); \
+        CHECK(String { toString(policy) }.contains(#field ""_s)); \
     } while (false)
 
 void testPolicyDumpNamesEveryField()
 {
-    CHECK(toString(B3::Air::Policy { }).isEmpty());
+    CHECK(String { toString(B3::Air::Policy { }) }.isEmpty());
     RegisterSet calleeSaves = RegisterSet::calleeSaveRegisters();
     CHECK_POLICY_DUMP_NAMES(registers, randomizesRegisterOrder, true);
     CHECK_POLICY_DUMP_NAMES(registers, registerOrderSeed, 7);

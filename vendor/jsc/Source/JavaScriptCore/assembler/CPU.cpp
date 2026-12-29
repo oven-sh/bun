@@ -82,15 +82,14 @@ bool enableKernTCSM()
 
 int kernTCSMAwareNumberOfProcessorCores()
 {
-    static std::once_flag onceFlag;
-    static int result;
-    std::call_once(onceFlag, [] {
-        result = WTF::numberOfProcessorCores();
+    static int result = [] {
+        int result = WTF::numberOfProcessorCores();
         if (result <= 1)
-            return;
+            return result;
         if (isKernTCSMAvailable())
             --result;
-    });
+        return result;
+    }();
     return result;
 }
 
@@ -171,9 +170,8 @@ static CoreCategory categoryFromPerfLevelRank(unsigned rank, unsigned count)
 
 int32_t hwNumberOfCores(CoreCategory category)
 {
-    static std::once_flag onceFlag;
-    static std::array<int32_t, numberOfCoreCategories> coresPerCategory { };
-    std::call_once(onceFlag, [] {
+    static std::array<int32_t, numberOfCoreCategories> coresPerCategory = [] {
+        std::array<int32_t, numberOfCoreCategories> coresPerCategory { };
         constexpr unsigned maxLevelCount = perfLevelSysctls.size();
         std::array<int32_t, maxLevelCount> coresPerLevel { };
         std::array<std::optional<CoreCategory>, maxLevelCount> categoryPerLevel { };
@@ -196,7 +194,8 @@ int32_t hwNumberOfCores(CoreCategory category)
             coresPerCategory[static_cast<unsigned>(levelCategory)] += coresPerLevel[level];
             ++populatedRank;
         }
-    });
+        return coresPerCategory;
+    }();
     return coresPerCategory[static_cast<unsigned>(category)];
 }
 #endif // #if CPU(ARM64) && OS(DARWIN)

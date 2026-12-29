@@ -53,13 +53,13 @@ public:
         return sizeof(JSInternalFieldObjectImpl);
     }
 
-    const WriteBarrier<Unknown>& internalField(unsigned index) const
+    const WriteBarrier<Unknown>& internalField(unsigned index) const LIFETIME_BOUND
     {
         ASSERT(index < numberOfInternalFields);
         return m_internalFields[index];
     }
 
-    WriteBarrier<Unknown>& internalField(unsigned index)
+    WriteBarrier<Unknown>& internalField(unsigned index) LIFETIME_BOUND
     {
         ASSERT(index < numberOfInternalFields);
         return m_internalFields[index];

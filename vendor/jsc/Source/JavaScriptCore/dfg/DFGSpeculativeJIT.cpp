@@ -81,6 +81,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include "LLIntThunks.h"
 #include "MaxFrameExtentForSlowPathCall.h"
 #include "MicrotaskCall.h"
+#include "ParseInt.h"
 #include "ProbeContext.h"
 #include "ProxyObject.h"
 #include "RegExpObject.h"
@@ -89,6 +90,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include "TypeProfilerLog.h"
 #include "WeakMapImpl.h"
 #include "WebAssemblyModuleRecord.h"
+#include "YarrMatchingContextHolder.h"
 #include <wtf/BitVector.h>
 #include <wtf/Box.h>
 #include <wtf/MathExtras.h>
@@ -906,17 +908,17 @@ void SpeculativeJIT::silentFillImpl(const SilentRegisterSavePlan& plan)
         loadLinkableConstant(LinkableConstant(*this, plan.node()->constant()->value().asCell()), plan.gpr());
         break;
     case SetTrustedJSConstant:
-        move(valueOfJSConstantAsImm64(plan.node()).asTrustedImm64(), plan.gpr());
+        moveTrustedValue(plan.node()->asJSValue(), plan.gpr(), HaveTagRegisters);
         break;
     case SetJSConstant:
-        move(valueOfJSConstantAsImm64(plan.node()), plan.gpr());
+        moveValue(plan.node()->asJSValue(), plan.gpr(), HaveTagRegisters);
         break;
     case SetDoubleConstant:
         move64ToDouble(Imm64(reinterpretDoubleToInt64(plan.node()->asNumber())), plan.fpr());
         break;
     case Load32PayloadBoxInt:
         load32(lowWordFor(plan.node()->virtualRegister()), plan.gpr());
-        or64(GPRInfo::numberTagRegister, plan.gpr());
+        boxInt32(plan.gpr(), plan.gpr());
         break;
     case Load32Payload:
         load32(lowWordFor(plan.node()->virtualRegister()), plan.gpr());
@@ -1040,68 +1042,73 @@ void SpeculativeJIT::checkArray(Node* node)
     SpeculateCellOperand base(this, node->child1());
     GPRReg baseReg = base.gpr();
     
-    if (arrayMode.alreadyChecked(m_graph, node, m_state.forNode(node->child1()))) {
+    bool alreadyChecked = arrayMode.alreadyChecked(m_graph, node, m_state.forNode(node->child1()));
+    Jump isEmpty;
+    if (alreadyChecked) {
         // We can purge Empty check completely in this case of CheckArrayOrEmpty since CellUse only accepts SpecCell | SpecEmpty.
         ASSERT(typeFilterFor(node->child1().useKind()) & SpecEmpty);
-        noResult(m_currentNode);
-        return;
+    } else {
+        std::optional<GPRTemporary> temp;
+        std::optional<GPRReg> tempGPR;
+        switch (arrayMode.type()) {
+        case Array::Int32:
+        case Array::Double:
+        case Array::Contiguous:
+        case Array::Undecided:
+        case Array::ArrayStorage:
+        case Array::SlowPutArrayStorage: {
+            temp.emplace(this);
+            tempGPR = temp->gpr();
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (node->op() == CheckArrayOrEmpty) {
+            if (m_interpreter.forNode(node->child1()).m_type & SpecEmpty)
+                isEmpty = branchIfEmpty(baseReg);
+        }
+
+        switch (arrayMode.type()) {
+        case Array::String:
+            RELEASE_ASSERT_NOT_REACHED(); // Should have been a Phantom(String:)
+            return;
+        case Array::Int32:
+        case Array::Double:
+        case Array::Contiguous:
+        case Array::Undecided:
+        case Array::ArrayStorage:
+        case Array::SlowPutArrayStorage: {
+            load8(Address(baseReg, JSCell::indexingTypeAndMiscOffset()), tempGPR.value());
+            speculationCheck(
+                BadIndexingType, JSValueSource(baseReg), nullptr,
+                jumpSlowForUnwantedArrayMode(tempGPR.value(), arrayMode));
+            break;
+        }
+        case Array::DirectArguments:
+            speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, DirectArgumentsType);
+            break;
+        case Array::ScopedArguments:
+            speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, ScopedArgumentsType);
+            break;
+        default: {
+            DFG_ASSERT(m_graph, node, arrayMode.isSomeTypedArrayView());
+
+            if (arrayMode.type() == Array::AnyTypedArray)
+                speculationCheck(BadType, JSValueSource(baseReg), nullptr, branchIfNotType(baseReg, JSTypeRange { JSType(FirstTypedArrayType), JSType(LastTypedArrayTypeExcludingDataView) }));
+            else
+                speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, typeForTypedArrayType(arrayMode.typedArrayType()));
+            break;
+        }
+        }
     }
 
-    std::optional<GPRTemporary> temp;
-    std::optional<GPRReg> tempGPR;
-    switch (arrayMode.type()) {
-    case Array::Int32:
-    case Array::Double:
-    case Array::Contiguous:
-    case Array::Undecided:
-    case Array::ArrayStorage:
-    case Array::SlowPutArrayStorage: {
-        temp.emplace(this);
-        tempGPR = temp->gpr();
-        break;
-    }
-    default:
-        break;
-    }
-
-    Jump isEmpty;
-
-    if (node->op() == CheckArrayOrEmpty) {
-        if (m_interpreter.forNode(node->child1()).m_type & SpecEmpty)
-            isEmpty = branchIfEmpty(baseReg);
-    }
-
-    switch (arrayMode.type()) {
-    case Array::String:
-        RELEASE_ASSERT_NOT_REACHED(); // Should have been a Phantom(String:)
-        return;
-    case Array::Int32:
-    case Array::Double:
-    case Array::Contiguous:
-    case Array::Undecided:
-    case Array::ArrayStorage:
-    case Array::SlowPutArrayStorage: {
-        load8(Address(baseReg, JSCell::indexingTypeAndMiscOffset()), tempGPR.value());
-        speculationCheck(
-            BadIndexingType, JSValueSource(baseReg), nullptr,
-            jumpSlowForUnwantedArrayMode(tempGPR.value(), arrayMode));
-        break;
-    }
-    case Array::DirectArguments:
-        speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, DirectArgumentsType);
-        break;
-    case Array::ScopedArguments:
-        speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, ScopedArgumentsType);
-        break;
-    default: {
-        DFG_ASSERT(m_graph, node, arrayMode.isSomeTypedArrayView());
-
-        if (arrayMode.type() == Array::AnyTypedArray)
-            speculationCheck(BadType, JSValueSource(baseReg), nullptr, branchIfNotType(baseReg, JSTypeRange { JSType(FirstTypedArrayType), JSType(LastTypedArrayTypeExcludingDataView) }));
-        else
-            speculateCellTypeWithoutTypeFiltering(node->child1(), baseReg, typeForTypedArrayType(arrayMode.typedArrayType()));
-        break;
-    }
+    // A fixed view cannot be out of bounds. The array mode records that assumption, but CheckArray's type check does not.
+    if (arrayMode.isSomeTypedArrayView() && !arrayMode.mayBeResizableOrGrowableSharedTypedArray()
+        && !m_graph.isNeverResizableOrGrowableSharedTypedArrayIncludingDataView(m_state.forNode(node->child1()))) {
+        speculationCheck(UnexpectedResizableArrayBufferView, JSValueSource(baseReg), node->child1(),
+            branchTest8(NonZero, Address(baseReg, JSArrayBufferView::offsetOfMode()), TrustedImm32(isResizableOrGrowableSharedMode)));
     }
 
     if (isEmpty.isSet())
@@ -1575,7 +1582,7 @@ void SpeculativeJIT::compileStringSliceOrSubstring(Node* node)
 
     // Load the character into scratchReg
     zeroExtend32ToWord(startIndexGPR, startIndexGPR);
-    auto is16Bit = branchTest32(Zero, Address(temp2GPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = branchTest64(Zero, Address(temp2GPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
 
     load8(BaseIndex(tempGPR, startIndexGPR, TimesOne, 0), tempGPR);
     auto cont8Bit = jump();
@@ -1676,7 +1683,7 @@ void SpeculativeJIT::compileStringSubstr(Node* node)
     loadPtr(Address(temp2GPR, StringImpl::dataOffset()), tempGPR);
 
     zeroExtend32ToWord(startIndexGPR, startIndexGPR);
-    auto is16Bit = branchTest32(Zero, Address(temp2GPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = branchTest64(Zero, Address(temp2GPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
 
     load8(BaseIndex(tempGPR, startIndexGPR, TimesOne, 0), tempGPR);
     auto cont8Bit = jump();
@@ -1735,8 +1742,8 @@ void SpeculativeJIT::compileToUpperCase(Node* node)
         slowPath.append(branchIfRopeStringImpl(tempGPR));
     load32(Address(tempGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
     loadPtr(Address(tempGPR, StringImpl::dataOffset()), dataGPR);
-    auto is16Bit = branchTest32(
-        Zero, Address(tempGPR, StringImpl::flagsOffset()),
+    auto is16Bit = branchTest64(
+        Zero, Address(tempGPR, StringImpl::stateOffset()),
         TrustedImm32(StringImpl::flagIs8Bit()));
 
     // 16-bit strings need this scan as much as 8-bit ones: one non-Latin1 character anywhere in a
@@ -1802,8 +1809,8 @@ void SpeculativeJIT::compileToLowerCase(Node* node)
         slowPath.append(branchIfRopeStringImpl(tempGPR));
     load32(Address(tempGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
     loadPtr(Address(tempGPR, StringImpl::dataOffset()), dataGPR);
-    auto is16Bit = branchTest32(
-        Zero, Address(tempGPR, StringImpl::flagsOffset()),
+    auto is16Bit = branchTest64(
+        Zero, Address(tempGPR, StringImpl::stateOffset()),
         TrustedImm32(StringImpl::flagIs8Bit()));
 
     // 16-bit strings need this scan as much as 8-bit ones: one non-Latin1 character anywhere in a
@@ -1871,7 +1878,6 @@ void SpeculativeJIT::compileStringTrim(Node* node)
 
 void SpeculativeJIT::compileStringCodePointAt(Node* node)
 {
-    // And CheckArray also ensures that this String is not a rope.
     SpeculateCellOperand string(this, node->child1());
     SpeculateStrictInt32Operand index(this, node->child2());
     GPRTemporary scratch1(this);
@@ -1886,32 +1892,42 @@ void SpeculativeJIT::compileStringCodePointAt(Node* node)
     GPRReg scratch3GPR = scratch3.gpr();
     GPRReg scratch4GPR = scratch4.gpr();
 
-    loadPtr(Address(stringGPR, JSString::offsetOfValue()), scratch1GPR);
-    if (auto stringLength = tryGetConstantStringLength(node->child1()))
-        move(TrustedImm32(*stringLength), scratch2GPR);
-    else
-        load32(Address(scratch1GPR, StringImpl::lengthMemoryOffset()), scratch2GPR);
+    GPRReg characterIndexGPR = indexGPR;
+    std::optional<GPRTemporary> offset;
+    if (canBeRope(node->child1())) {
+        offset.emplace(this);
+        loadStringCharacters(node, stringGPR, scratch1GPR, offset->gpr(), scratch2GPR);
+        characterIndexGPR = offset->gpr();
+    } else {
+        loadPtr(Address(stringGPR, JSString::offsetOfValue()), scratch1GPR);
+        if (auto stringLength = tryGetConstantStringLength(node->child1()))
+            move(TrustedImm32(*stringLength), scratch2GPR);
+        else
+            load32(Address(scratch1GPR, StringImpl::lengthMemoryOffset()), scratch2GPR);
+    }
 
     // unsigned comparison so we can filter out negative indices and indices that are too large
     speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexGPR, scratch2GPR));
 
-    // Load the character into scratch1GPR
+    if (characterIndexGPR != indexGPR)
+        add32(indexGPR, characterIndexGPR);
+
     loadPtr(Address(scratch1GPR, StringImpl::dataOffset()), scratch4GPR);
-    auto is16Bit = branchTest32(Zero, Address(scratch1GPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = branchTest64(Zero, Address(scratch1GPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
 
     JumpList done;
 
-    load8(BaseIndex(scratch4GPR, indexGPR, TimesOne, 0), scratch1GPR);
+    load8(BaseIndex(scratch4GPR, characterIndexGPR, TimesOne, 0), scratch1GPR);
     done.append(jump());
 
     is16Bit.link(this);
-    load16(BaseIndex(scratch4GPR, indexGPR, TimesTwo, 0), scratch1GPR);
+    load16(BaseIndex(scratch4GPR, characterIndexGPR, TimesTwo, 0), scratch1GPR);
     // This is ok. indexGPR must be positive int32_t here and adding 1 never causes overflow if we treat indexGPR as uint32_t.
     add32(TrustedImm32(1), indexGPR, scratch3GPR);
     done.append(branch32(AboveOrEqual, scratch3GPR, scratch2GPR));
     and32(TrustedImm32(0xfffffc00), scratch1GPR, scratch2GPR);
     done.append(branch32(NotEqual, scratch2GPR, TrustedImm32(0xd800)));
-    load16(BaseIndex(scratch4GPR, scratch3GPR, TimesTwo, 0), scratch3GPR);
+    load16(BaseIndex(scratch4GPR, characterIndexGPR, TimesTwo, sizeof(char16_t)), scratch3GPR);
     and32(TrustedImm32(0xfffffc00), scratch3GPR, scratch2GPR);
     done.append(branch32(NotEqual, scratch2GPR, TrustedImm32(0xdc00)));
     lshift32(TrustedImm32(10), scratch1GPR);
@@ -2283,7 +2299,7 @@ void SpeculativeJIT::checkArgumentTypes()
             break;
         }
         case FlushedCell: {
-            speculationCheck(BadType, valueSource, node, branchTest64(NonZero, addressFor(virtualRegister), GPRInfo::notCellMaskRegister));
+            speculationCheck(BadType, valueSource, node, branchIfNotCell(addressFor(virtualRegister)));
             break;
         }
         default:
@@ -2444,9 +2460,7 @@ void SpeculativeJIT::compileContiguousPutByVal(Node* node)
     if (arrayMode.isOutOfBounds()) {
         addSlowPathGenerator(slowPathCall(
             slowCase, this,
-            node->ecmaMode().isStrict() ?
-                (node->op() == PutByValDirect ? operationPutByValDirectBeyondArrayBoundsStrict : operationPutByValBeyondArrayBoundsStrict) :
-                (node->op() == PutByValDirect ? operationPutByValDirectBeyondArrayBoundsSloppy : operationPutByValBeyondArrayBoundsSloppy),
+            selectPutByValBeyondArrayBoundsOperation(arrayMode.isOutOfBoundsSaneChain(), node->ecmaMode().isStrict(), node->op() == PutByValDirect),
             NoResult, LinkableConstant::globalObject(*this, node), baseReg, propertyReg, valueGPR));
     }
 
@@ -2526,9 +2540,7 @@ void SpeculativeJIT::compileDoublePutByVal(Node* node)
         addSlowPathGenerator(
             slowPathCall(
                 slowCase, this,
-                node->ecmaMode().isStrict() ?
-                    (node->op() == PutByValDirect ? operationPutDoubleByValDirectBeyondArrayBoundsStrict : operationPutDoubleByValBeyondArrayBoundsStrict) :
-                    (node->op() == PutByValDirect ? operationPutDoubleByValDirectBeyondArrayBoundsSloppy : operationPutDoubleByValBeyondArrayBoundsSloppy),
+                selectPutDoubleByValBeyondArrayBoundsOperation(arrayMode.isOutOfBoundsSaneChain(), node->ecmaMode().isStrict(), node->op() == PutByValDirect),
                 NoResult, LinkableConstant::globalObject(*this, node), baseReg, propertyReg, valueReg));
     }
 
@@ -2548,25 +2560,36 @@ void SpeculativeJIT::compileGetCharCodeAt(Node* node)
     GPRTemporary scratch(this);
     GPRReg scratchReg = scratch.gpr();
 
-    loadPtr(Address(stringReg, JSString::offsetOfValue()), scratchReg);
+    GPRReg characterIndexReg = indexReg;
+    std::optional<GPRTemporary> offset;
+    std::optional<GPRTemporary> length;
+    if (canBeRope(node->child1())) {
+        offset.emplace(this);
+        length.emplace(this);
+        loadStringCharacters(node, stringReg, scratchReg, offset->gpr(), length->gpr());
+        // unsigned comparison so we can filter out negative indices and indices that are too large
+        speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexReg, length->gpr()));
+        add32(indexReg, offset->gpr());
+        characterIndexReg = offset->gpr();
+    } else {
+        loadPtr(Address(stringReg, JSString::offsetOfValue()), scratchReg);
+        // unsigned comparison so we can filter out negative indices and indices that are too large
+        if (auto stringLength = tryGetConstantStringLength(node->child1()))
+            speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexReg, TrustedImm32(*stringLength)));
+        else
+            speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexReg, Address(scratchReg, StringImpl::lengthMemoryOffset())));
+    }
 
-    // unsigned comparison so we can filter out negative indices and indices that are too large
-    if (auto stringLength = tryGetConstantStringLength(node->child1()))
-        speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexReg, TrustedImm32(*stringLength)));
-    else
-        speculationCheck(Uncountable, JSValueSource(), nullptr, branch32(AboveOrEqual, indexReg, Address(scratchReg, StringImpl::lengthMemoryOffset())));
-
-    // Load the character into scratchReg
-    Jump is16Bit = branchTest32(Zero, Address(scratchReg, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = branchTest64(Zero, Address(scratchReg, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
 
     loadPtr(Address(scratchReg, StringImpl::dataOffset()), scratchReg);
-    load8(BaseIndex(scratchReg, indexReg, TimesOne, 0), scratchReg);
+    load8(BaseIndex(scratchReg, characterIndexReg, TimesOne, 0), scratchReg);
     Jump cont8Bit = jump();
 
     is16Bit.link(this);
 
     loadPtr(Address(scratchReg, StringImpl::dataOffset()), scratchReg);
-    load16(BaseIndex(scratchReg, indexReg, TimesTwo, 0), scratchReg);
+    load16(BaseIndex(scratchReg, characterIndexReg, TimesTwo, 0), scratchReg);
 
     cont8Bit.link(this);
 
@@ -2623,7 +2646,7 @@ void SpeculativeJIT::compileGetByValOnString(Node* node, NOESCAPE const ScopedLa
         speculationCheck(OutOfBounds, JSValueSource(), nullptr, outOfBounds);
 
     // Load the character into scratchReg
-    Jump is16Bit = branchTest32(Zero, Address(scratchReg, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = branchTest64(Zero, Address(scratchReg, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
 
     loadPtr(Address(scratchReg, StringImpl::dataOffset()), scratchReg);
     load8(BaseIndex(scratchReg, propertyTempReg, TimesOne, 0), scratchReg);
@@ -3391,7 +3414,7 @@ bool SpeculativeJIT::getIntTypedArrayStoreOperand(
                 fixed.append(branchTruncateDoubleToInt32(
                     fpr, gpr, BranchIfTruncateSuccessful));
 
-                or64(GPRInfo::numberTagRegister, property);
+                boxInt32(property, property);
                 boxDouble(fpr, gpr);
                 slowPathCases.append(jump());
 
@@ -3763,6 +3786,53 @@ void SpeculativeJIT::compileCheckTypeInfoFlags(Node* node)
     speculationCheck(BadTypeInfoFlags, JSValueSource(), nullptr, branchTest8(Zero, Address(baseGPR, JSCell::typeInfoFlagsOffset()), TrustedImm32(node->typeInfoOperand())));
 
     noResult(node);
+}
+
+void SpeculativeJIT::compileToNumberString(Node* node)
+{
+    SpeculateCellOperand argument(this, node->child1());
+    GPRTemporary result(this);
+    GPRTemporary data(this);
+    GPRTemporary length(this);
+    GPRTemporary index(this);
+    GPRTemporary character(this);
+
+    GPRReg argumentGPR = argument.gpr();
+    GPRReg resultGPR = result.gpr();
+    GPRReg dataGPR = data.gpr();
+    GPRReg lengthGPR = length.gpr();
+    GPRReg indexGPR = index.gpr();
+    GPRReg characterGPR = character.gpr();
+
+    speculateString(node->child1(), argumentGPR);
+
+    JumpList slowCases;
+
+    loadPtr(Address(argumentGPR, JSString::offsetOfValue()), dataGPR);
+    if (canBeRope(node->child1()))
+        slowCases.append(branchIfRopeStringImpl(dataGPR));
+    load32(Address(dataGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
+    sub32(lengthGPR, TrustedImm32(1), characterGPR);
+    slowCases.append(branch32(AboveOrEqual, characterGPR, TrustedImm32(numberOfDigitsForSafeInt32)));
+    slowCases.append(branchTest64(Zero, Address(dataGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    loadPtr(Address(dataGPR, StringImpl::dataOffset()), dataGPR);
+    move(TrustedImm32(0), indexGPR);
+    move(TrustedImm32(0), resultGPR);
+
+    Label loop = label();
+    load8(BaseIndex(dataGPR, indexGPR, TimesOne), characterGPR);
+    sub32(TrustedImm32('0'), characterGPR);
+    Jump notDigit = branch32(Above, characterGPR, TrustedImm32(9));
+    mul32(TrustedImm32(10), resultGPR, resultGPR);
+    add32(characterGPR, resultGPR);
+    add32(TrustedImm32(1), indexGPR);
+    branch32(NotEqual, indexGPR, lengthGPR).linkTo(loop, this);
+    boxInt32(resultGPR, resultGPR);
+
+    addSlowPathGenerator(slowPathCall(notDigit, this, operationToNumberStringAfterInteger, resultGPR, LinkableConstant::globalObject(*this, node), argumentGPR, indexGPR, resultGPR));
+    addSlowPathGenerator(slowPathCall(slowCases, this, operationToNumberString, resultGPR, LinkableConstant::globalObject(*this, node), argumentGPR));
+
+    jsValueResult(resultGPR, node);
 }
 
 void SpeculativeJIT::compileParseInt(Node* node)
@@ -4645,7 +4715,7 @@ void SpeculativeJIT::compileHasStructureWithFlags(Node* node)
     GPRReg objectGPR = object.gpr();
     GPRReg resultGPR = result.gpr();
 
-    emitLoadStructure(vm(), objectGPR, resultGPR);
+    emitLoadStructure(objectGPR, resultGPR);
     test32(NonZero, Address(resultGPR, Structure::bitFieldOffset()), TrustedImm32(node->structureFlags()), resultGPR);
 
     unblessedBooleanResult(resultGPR, node);
@@ -7190,10 +7260,24 @@ void SpeculativeJIT::compileStringEquality(
     const JumpList& fastTrue, const JumpList& fastFalse,
     Edge leftEdge, Edge rightEdge)
 {
-    String leftConst = leftEdge ? leftEdge->tryGetString(m_graph) : String();
-    String rightConst = rightEdge ? rightEdge->tryGetString(m_graph) : String();
-    bool leftAtom = !leftConst.isNull() && leftConst.impl()->isAtom();
-    bool rightAtom = !rightConst.isNull() && rightConst.impl()->isAtom();
+    auto tryGetAtomConstant = [](Edge edge) -> RefPtr<AtomStringImpl> {
+        if (!edge)
+            return nullptr;
+        String constStr = edge->tryGetString();
+        if (constStr.isNull())
+            return nullptr;
+        if (constStr.impl()->isAtom())
+            return uncheckedDowncast<AtomStringImpl>(constStr.impl());
+        if (constStr.length() > Graph::maxFoldedIdentifierLength)
+            return nullptr;
+        return AtomStringImpl::add(constStr.impl());
+    };
+    RefPtr leftAtomImpl = tryGetAtomConstant(leftEdge);
+    RefPtr rightAtomImpl = tryGetAtomConstant(rightEdge);
+    bool leftAtom = !!leftAtomImpl;
+    bool rightAtom = !!rightAtomImpl;
+    unsigned leftConstLength = leftAtom ? leftAtomImpl->length() : 0;
+    unsigned rightConstLength = rightAtom ? rightAtomImpl->length() : 0;
 
     JumpList trueCase;
     JumpList falseCase;
@@ -7210,11 +7294,12 @@ void SpeculativeJIT::compileStringEquality(
         ropeCase.append(branchIfRopeStringImpl(implGPR));
     };
 
-    auto resolveDataPtr = [&](bool atom, const String& constStr, GPRReg implGPR) {
-        if (atom) {
-            const void* data = constStr.is8Bit()
-                ? static_cast<const void*>(constStr.span8().data())
-                : static_cast<const void*>(constStr.span16().data());
+    auto resolveDataPtr = [&](AtomStringImpl* atomImpl, GPRReg implGPR) {
+        if (atomImpl) {
+            m_graph.identifiers().ensure(atomImpl);
+            const void* data = atomImpl->is8Bit()
+                ? static_cast<const void*>(atomImpl->span8().data())
+                : static_cast<const void*>(atomImpl->span16().data());
             move(TrustedImmPtr(data), implGPR);
             return;
         }
@@ -7222,9 +7307,9 @@ void SpeculativeJIT::compileStringEquality(
     };
 
     auto branchSlowIfWidthMismatch = [&](GPRReg dynImplGPR, bool constIs8Bit) {
-        slowCase.append(branchTest32(
+        slowCase.append(branchTest64(
             constIs8Bit ? Zero : NonZero,
-            Address(dynImplGPR, StringImpl::flagsOffset()),
+            Address(dynImplGPR, StringImpl::stateOffset()),
             TrustedImm32(StringImpl::flagIs8Bit())));
     };
 
@@ -7237,23 +7322,22 @@ void SpeculativeJIT::compileStringEquality(
     loadImplAndCheckRope(rightAtom, rightGPR, rightTempGPR);
 
     if (leftAtom || rightAtom) {
-        const String& constStr = leftAtom ? leftConst : rightConst;
+        AtomStringImpl* constImpl = leftAtom ? leftAtomImpl.get() : rightAtomImpl.get();
         if (leftAtom && rightAtom) {
-            if (leftConst.length() != rightConst.length())
+            if (leftAtomImpl->length() != rightAtomImpl->length())
                 falseCase.append(jump());
         } else {
             GPRReg dynImplGPR = leftAtom ? rightTempGPR : leftTempGPR;
-            falseCase.append(branch32(NotEqual, Address(dynImplGPR, StringImpl::lengthMemoryOffset()), TrustedImm32(constStr.length())));
+            falseCase.append(branch32(NotEqual, Address(dynImplGPR, StringImpl::lengthMemoryOffset()), TrustedImm32(constImpl->length())));
         }
-        move(TrustedImm32(constStr.length()), lengthGPR);
+        move(TrustedImm32(constImpl->length()), lengthGPR);
 
-        unsigned constLength = leftAtom ? leftConst.length() : rightConst.length();
-        if (!constLength)
+        if (!constImpl->length())
             trueCase.append(jump());
 
-        bool constIs8Bit = leftAtom ? leftConst.is8Bit() : rightConst.is8Bit();
+        bool constIs8Bit = constImpl->is8Bit();
         if (leftAtom && rightAtom) {
-            if (leftConst.is8Bit() != rightConst.is8Bit())
+            if (leftAtomImpl->is8Bit() != rightAtomImpl->is8Bit())
                 slowCase.append(jump());
         } else {
             GPRReg dynImplGPR = leftAtom ? rightTempGPR : leftTempGPR;
@@ -7266,17 +7350,17 @@ void SpeculativeJIT::compileStringEquality(
 
         trueCase.append(branchTest32(Zero, lengthGPR));
 
-        Jump leftIs8Bit = branchTest32(NonZero, Address(leftTempGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
-        slowCase.append(branchTest32(NonZero, Address(rightTempGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        Jump leftIs8Bit = branchTest64(NonZero, Address(leftTempGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+        slowCase.append(branchTest64(NonZero, Address(rightTempGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         lshift32(TrustedImm32(1), lengthGPR);
         Jump widthDone = jump();
         leftIs8Bit.link(this);
-        slowCase.append(branchTest32(Zero, Address(rightTempGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        slowCase.append(branchTest64(Zero, Address(rightTempGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         widthDone.link(this);
     }
 
-    resolveDataPtr(leftAtom, leftConst, leftTempGPR);
-    resolveDataPtr(rightAtom, rightConst, rightTempGPR);
+    resolveDataPtr(leftAtomImpl.get(), leftTempGPR);
+    resolveDataPtr(rightAtomImpl.get(), rightTempGPR);
 
     constexpr unsigned wordSize = sizeof(void*);
 
@@ -7321,7 +7405,7 @@ void SpeculativeJIT::compileStringEquality(
     Vector<SilentRegisterSavePlan> savePlans;
     silentSpillAllRegistersImpl(false, savePlans, leftTempGPR);
     Label doneOperationCall = label();
-    addSlowPathGeneratorLambda([=, this, savePlans = WTF::move(savePlans), slowCase = WTF::move(slowCase), ropeCase = WTF::move(ropeCase)]() mutable {
+    addSlowPathGeneratorLambda([this, node, leftGPR, rightGPR, leftTempGPR, rightTempGPR, leftAtom, rightAtom, leftConstLength, rightConstLength, falseResult, doneOperationCall, savePlans = WTF::move(savePlans), slowCase = WTF::move(slowCase), ropeCase = WTF::move(ropeCase)] mutable {
         auto loadLength = [&](GPRReg jsStringGPR, GPRReg resultGPR) {
             loadPtr(Address(jsStringGPR, JSString::offsetOfValue()), resultGPR);
             Jump isRope = branchIfRopeStringImpl(resultGPR);
@@ -7333,9 +7417,17 @@ void SpeculativeJIT::compileStringEquality(
         };
 
         ropeCase.link(this);
-        loadLength(leftGPR, leftTempGPR);
-        loadLength(rightGPR, rightTempGPR);
-        branch32(NotEqual, leftTempGPR, rightTempGPR).linkTo(falseResult, this);
+        if (leftAtom && !rightAtom) {
+            loadLength(rightGPR, rightTempGPR);
+            branch32(NotEqual, rightTempGPR, TrustedImm32(leftConstLength)).linkTo(falseResult, this);
+        } else if (rightAtom && !leftAtom) {
+            loadLength(leftGPR, leftTempGPR);
+            branch32(NotEqual, leftTempGPR, TrustedImm32(rightConstLength)).linkTo(falseResult, this);
+        } else if (!leftAtom && !rightAtom) {
+            loadLength(leftGPR, leftTempGPR);
+            loadLength(rightGPR, rightTempGPR);
+            branch32(NotEqual, leftTempGPR, rightTempGPR).linkTo(falseResult, this);
+        }
 
         slowCase.link(this);
         silentSpill(savePlans);
@@ -7943,7 +8035,7 @@ void SpeculativeJIT::compileGetGlobalObject(Node* node)
 
     speculateObject(node->child1(), objectGPR);
 
-    emitLoadStructure(vm(), objectGPR, resultGPR);
+    emitLoadStructure(objectGPR, resultGPR);
     loadPtr(Address(resultGPR, Structure::realmOffset()), resultGPR);
     cellResult(resultGPR, node);
 }
@@ -7983,15 +8075,14 @@ bool SpeculativeJIT::canBeRope(Edge edge)
     }
 
     // If this value is LazyValue, it will be converted to JSString, and the result must be non-rope string.
-    String string = edge->tryGetString(m_graph);
-    if (!string.isNull())
+    if (edge->hasLazyJSValue())
         return false;
     return true;
 }
 
 std::optional<unsigned> SpeculativeJIT::tryGetConstantStringLength(Edge edge)
 {
-    String string = edge->tryGetString(m_graph);
+    String string = edge->tryGetString(StringImpl::MaxLength);
     if (!!string)
         return string.length();
     if (JSValue value = m_state.forNode(edge).m_value) {
@@ -7999,6 +8090,30 @@ std::optional<unsigned> SpeculativeJIT::tryGetConstantStringLength(Edge edge)
             return asString(value)->length();
     }
     return std::nullopt;
+}
+
+// Loads the StringImpl holding the string's characters, which start at offsetGPR, and the string's length. A
+// substring rope is read in place from its base; any other rope is resolved. The caller must check the width
+// of implGPR, since atomizing a substring's base can swap in an impl of the other width.
+void SpeculativeJIT::loadStringCharacters(Node* node, GPRReg stringGPR, GPRReg implGPR, GPRReg offsetGPR, GPRReg lengthGPR)
+{
+    loadPtr(Address(stringGPR, JSString::offsetOfValue()), implGPR);
+    Jump isResolved = branchIfNotRopeStringImpl(implGPR);
+
+    Jump isNotSubstring = branchTestPtr(Zero, implGPR, TrustedImm32(JSRopeString::isSubstringInPointer));
+    load64(Address(stringGPR, JSRopeString::offsetOfFiber1Lower()), implGPR);
+    and64(TrustedImm64(JSRopeString::CompactFibers::addressMask), implGPR);
+    loadPtr(Address(implGPR, JSString::offsetOfValue()), implGPR);
+    load32(Address(stringGPR, JSRopeString::offsetOfFiber2Lower()), offsetGPR);
+    load32(Address(stringGPR, JSRopeString::offsetOfLength()), lengthGPR);
+    Jump done = jump();
+
+    isResolved.link(this);
+    addSlowPathGenerator(slowPathCall(isNotSubstring, this, operationResolveRope, implGPR, LinkableConstant::globalObject(*this, node), stringGPR));
+    move(TrustedImm32(0), offsetGPR);
+    load32(Address(implGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
+
+    done.link(this);
 }
 
 void SpeculativeJIT::compileGetArrayLength(Node* node)
@@ -9998,16 +10113,30 @@ void SpeculativeJIT::compileArrayIndexOfOrArrayIncludes(Node* node)
             return false;
         };
 
-        loadPtr(Address(searchElementGPR, JSString::offsetOfValue()), rightStringGPR);
-        if (canBeRope(searchElementEdge))
-            slowCase.append(branchIfRopeStringImpl(rightStringGPR));
+        RefPtr<AtomStringImpl> constantSearchAtom;
+        if (String searchStr = searchElementEdge->tryGetString(); !searchStr.isNull()) {
+            if (searchStr.impl()->isAtom() || searchStr.length() <= Graph::maxFoldedIdentifierLength) {
+                constantSearchAtom = AtomStringImpl::add(searchStr.impl());
+                m_graph.identifiers().ensure(constantSearchAtom.get());
+            }
+        }
+        bool searchIsKnownAtom = constantSearchAtom || !needsTypeCheck(searchElementEdge, SpecStringIdent | ~SpecString);
+
+        if (constantSearchAtom)
+            move(TrustedImmPtr(constantSearchAtom.get()), rightStringGPR);
+        else {
+            loadPtr(Address(searchElementGPR, JSString::offsetOfValue()), rightStringGPR);
+            if (!searchIsKnownAtom && canBeRope(searchElementEdge))
+                slowCase.append(branchIfRopeStringImpl(rightStringGPR));
+        }
 
         Jump skipGeneric;
         if (isCopyOnWriteArrayWithContiguous()) {
             operation = operationCopyOnWriteArrayIndexOfString;
             auto notAtomStructure = branchWeakStructure(NotEqual, Address(storageGPR, -static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData()) + JSCell::structureIDOffset()), m_graph.registerStructure(vm().cellButterflyOnlyAtomStringsStructure.get()));
 
-            slowCase.append(branchTest32(Zero, Address(rightStringGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom())));
+            if (!searchIsKnownAtom)
+                slowCase.append(branchTest64(Zero, Address(rightStringGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIsAtom())));
 
             JumpList atomFound;
             Label atomLoop = label();
@@ -10028,7 +10157,9 @@ void SpeculativeJIT::compileArrayIndexOfOrArrayIncludes(Node* node)
         // match, so its characters are never read. The first string without that bit goes to the generic loop.
         Jump skipGenericFromAtomLoop;
         {
-            Jump searchIsNotAtom = branchTest32(Zero, Address(rightStringGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
+            Jump searchIsNotAtom;
+            if (!searchIsKnownAtom)
+                searchIsNotAtom = branchTest64(Zero, Address(rightStringGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIsAtom()));
 
             Jump atomNotFound = branch32(Equal, indexGPR, lengthGPR);
             JumpList atomFound;
@@ -10049,10 +10180,15 @@ void SpeculativeJIT::compileArrayIndexOfOrArrayIncludes(Node* node)
             skipGenericFromAtomLoop = jump();
 
             notDefinitelyAtomString.link(this);
-            searchIsNotAtom.link(this);
+            if (!searchIsKnownAtom)
+                searchIsNotAtom.link(this);
         }
 
-        slowCase.append(branchTest32(Zero, Address(rightStringGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        if (constantSearchAtom) {
+            if (!constantSearchAtom->is8Bit())
+                slowCase.append(jump());
+        } else
+            slowCase.append(branchTest64(Zero, Address(rightStringGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
 
         auto emitLoop = [&](auto emitCompare) {
 #if ENABLE(DFG_REGISTER_ALLOCATION_VALIDATION)
@@ -10081,28 +10217,38 @@ void SpeculativeJIT::compileArrayIndexOfOrArrayIncludes(Node* node)
             falseCase.append(branchIfNotString(leftStringGPR));
 
             loadPtr(Address(leftStringGPR, JSString::offsetOfValue()), leftCharGPR);
-            loadPtr(Address(searchElementGPR, JSString::offsetOfValue()), rightStringGPR);
+            if (!constantSearchAtom)
+                loadPtr(Address(searchElementGPR, JSString::offsetOfValue()), rightStringGPR);
 
             auto notRopeElement = branchIfNotRopeStringImpl(leftCharGPR);
             load32(Address(leftStringGPR, JSRopeString::offsetOfLength()), compareLengthGPR);
-            falseCase.append(branch32(NotEqual, Address(rightStringGPR, StringImpl::lengthMemoryOffset()), compareLengthGPR));
+            if (constantSearchAtom)
+                falseCase.append(branch32(NotEqual, compareLengthGPR, TrustedImm32(constantSearchAtom->length())));
+            else
+                falseCase.append(branch32(NotEqual, Address(rightStringGPR, StringImpl::lengthMemoryOffset()), compareLengthGPR));
             slowCase.append(jump());
             notRopeElement.link(this);
 
             move(leftCharGPR, leftStringGPR);
             load32(Address(leftStringGPR, StringImpl::lengthMemoryOffset()), compareLengthGPR);
-            falseCase.append(branch32(NotEqual, Address(rightStringGPR, StringImpl::lengthMemoryOffset()), compareLengthGPR));
+            if (constantSearchAtom)
+                falseCase.append(branch32(NotEqual, compareLengthGPR, TrustedImm32(constantSearchAtom->length())));
+            else
+                falseCase.append(branch32(NotEqual, Address(rightStringGPR, StringImpl::lengthMemoryOffset()), compareLengthGPR));
 
             trueCase.append(branchTest32(Zero, compareLengthGPR));
 
-            slowCase.append(branchTest32(
+            slowCase.append(branchTest64(
                 Zero,
-                Address(leftStringGPR, StringImpl::flagsOffset()),
+                Address(leftStringGPR, StringImpl::stateOffset()),
                 TrustedImm32(StringImpl::flagIs8Bit())
             ));
 
             loadPtr(Address(leftStringGPR, StringImpl::dataOffset()), leftStringGPR);
-            loadPtr(Address(rightStringGPR, StringImpl::dataOffset()), rightStringGPR);
+            if (constantSearchAtom && constantSearchAtom->is8Bit())
+                move(TrustedImmPtr(constantSearchAtom->span8().data()), rightStringGPR);
+            else if (!constantSearchAtom)
+                loadPtr(Address(rightStringGPR, StringImpl::dataOffset()), rightStringGPR);
 
             constexpr unsigned pointerSize = sizeof(void*);
 
@@ -11111,7 +11257,7 @@ void SpeculativeJIT::compileCheckJSCast(Node* node)
         GPRReg otherGPR = other.gpr();
         GPRReg specifiedGPR = specified.gpr();
 
-        emitLoadStructure(vm(), baseGPR, otherGPR);
+        emitLoadStructure(baseGPR, otherGPR);
         loadPtr(Address(otherGPR, Structure::classInfoOffset()), otherGPR);
         move(TrustedImmPtr(node->classInfo()), specifiedGPR);
 
@@ -11410,7 +11556,7 @@ void SpeculativeJIT::compileFunctionToString(Node* node)
 
     speculateFunction(node->child1(), function.gpr());
 
-    emitLoadStructure(vm(), function.gpr(), result.gpr());
+    emitLoadStructure(function.gpr(), result.gpr());
     loadPtr(Address(result.gpr(), Structure::classInfoOffset()), result.gpr());
     static_assert(std::is_final_v<JSBoundFunction>, "We don't handle subclasses when comparing classInfo below");
     slowCases.append(branchPtr(Equal, result.gpr(), TrustedImmPtr(JSBoundFunction::info())));
@@ -12861,9 +13007,9 @@ void SpeculativeJIT::emitSwitchCharStringJump(Node* node, SwitchData* data, GPRR
     
     loadPtr(Address(scratch, StringImpl::dataOffset()), value);
     
-    Jump is8Bit = branchTest32(
+    Jump is8Bit = branchTest64(
         NonZero,
-        Address(scratch, StringImpl::flagsOffset()),
+        Address(scratch, StringImpl::stateOffset()),
         TrustedImm32(StringImpl::flagIs8Bit()));
     
     load16(Address(value), scratch);
@@ -13108,9 +13254,9 @@ void SpeculativeJIT::emitSwitchStringOnString(Node* node, SwitchData* data, GPRR
         isRopeCases.append(branchIfRopeStringImpl(tempGPR));
     load32(Address(tempGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
 
-    slowCases.append(branchTest32(
+    slowCases.append(branchTest64(
         Zero,
-        Address(tempGPR, StringImpl::flagsOffset()),
+        Address(tempGPR, StringImpl::stateOffset()),
         TrustedImm32(StringImpl::flagIs8Bit())));
 
     loadPtr(Address(tempGPR, StringImpl::dataOffset()), stringGPR);
@@ -13126,7 +13272,7 @@ void SpeculativeJIT::emitSwitchStringOnString(Node* node, SwitchData* data, GPRR
         and64(TrustedImm64(JSRopeString::CompactFibers::addressMask), tempGPR);
         loadPtr(Address(tempGPR, JSString::offsetOfValue()), tempGPR);
         // The base's current impl decides the width; the rope's cached is8BitInPointer can be stale.
-        notReadableInPlace.append(branchTest32(Zero, Address(tempGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        notReadableInPlace.append(branchTest64(Zero, Address(tempGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
 
         load32(Address(stringGPR, JSRopeString::offsetOfFiber2Lower()), lengthGPR);
         loadPtr(Address(tempGPR, StringImpl::dataOffset()), tempGPR);
@@ -13377,19 +13523,12 @@ void SpeculativeJIT::compilePutGlobalVariable(Node* node)
 {
     if (node->child2().useKind() == DoubleRepUse) {
         SpeculateDoubleOperand value(this, node->child2());
-        FPRTemporary scratch1(this);
         FPRTemporary result(this);
 
         FPRReg valueFPR = value.fpr();
-        FPRReg scratch1FPR = scratch1.fpr();
         FPRReg resultFPR = result.fpr();
 
-        if (m_state.forNode(node->child2()).couldBeType(SpecDoubleImpureNaN))
-            purifyNaN(valueFPR, scratch1FPR);
-        else
-            moveDouble(valueFPR, scratch1FPR);
-
-        boxDoubleAsDouble(scratch1FPR, resultFPR);
+        boxDoubleAsDouble(node->child2(), valueFPR, resultFPR);
         storeDouble(resultFPR, TrustedImmPtr(node->variablePointer()));
         noResult(node);
         return;
@@ -13472,20 +13611,13 @@ void SpeculativeJIT::compilePutClosureVar(Node* node)
     if (node->child2().useKind() == DoubleRepUse) {
         SpeculateCellOperand base(this, node->child1());
         SpeculateDoubleOperand value(this, node->child2());
-        FPRTemporary scratch1(this);
         FPRTemporary result(this);
 
         GPRReg baseGPR = base.gpr();
         FPRReg valueFPR = value.fpr();
-        FPRReg scratch1FPR = scratch1.fpr();
         FPRReg resultFPR = result.fpr();
 
-        if (m_state.forNode(node->child2()).couldBeType(SpecDoubleImpureNaN))
-            purifyNaN(valueFPR, scratch1FPR);
-        else
-            moveDouble(valueFPR, scratch1FPR);
-
-        boxDoubleAsDouble(scratch1FPR, resultFPR);
+        boxDoubleAsDouble(node->child2(), valueFPR, resultFPR);
         storeDouble(resultFPR, Address(baseGPR, JSLexicalEnvironment::offsetOfVariable(node->scopeOffset())));
         noResult(node);
         return;
@@ -13541,20 +13673,13 @@ void SpeculativeJIT::compilePutInternalField(Node* node)
     if (node->child2().useKind() == DoubleRepUse) {
         SpeculateCellOperand base(this, node->child1());
         SpeculateDoubleOperand value(this, node->child2());
-        FPRTemporary scratch1(this);
         FPRTemporary result(this);
 
         GPRReg baseGPR = base.gpr();
         FPRReg valueFPR = value.fpr();
-        FPRReg scratch1FPR = scratch1.fpr();
         FPRReg resultFPR = result.fpr();
 
-        if (m_state.forNode(node->child2()).couldBeType(SpecDoubleImpureNaN))
-            purifyNaN(valueFPR, scratch1FPR);
-        else
-            moveDouble(valueFPR, scratch1FPR);
-
-        boxDoubleAsDouble(scratch1FPR, resultFPR);
+        boxDoubleAsDouble(node->child2(), valueFPR, resultFPR);
         jitAssertGeneratorFrameSlotInBounds(baseGPR, node->internalFieldIndex());
         storeDouble(resultFPR, Address(baseGPR, fieldOffset));
         noResult(node);
@@ -13700,7 +13825,7 @@ void SpeculativeJIT::compileRegExpTest(Node* node)
             speculateRegExpObject(node->child2(), baseGPR);
             speculateString(node->child3(), argumentGPR);
 
-            emitRegExpTestWithFilter(node, globalObjectGPR, baseGPR, argumentGPR, node->child2(), node->child3());
+            emitRegExpTestWithDirectJITCallAndFilter(node, globalObjectGPR, baseGPR, argumentGPR, node->child2(), node->child3());
             return;
         }
 
@@ -13710,7 +13835,7 @@ void SpeculativeJIT::compileRegExpTest(Node* node)
         GPRReg argumentGPR = argument.gpr();
         speculateRegExpObject(node->child2(), baseGPR);
 
-        emitRegExpTestWithFilter(node, globalObjectGPR, baseGPR, argumentGPR, node->child2(), node->child3());
+        emitRegExpTestWithDirectJITCallAndFilter(node, globalObjectGPR, baseGPR, argumentGPR, node->child2(), node->child3());
         return;
     }
 
@@ -13726,56 +13851,55 @@ void SpeculativeJIT::compileRegExpTest(Node* node)
     unblessedBooleanResult(result.gpr(), node);
 }
 
-// RegExp.test(input) fast-fail: answer false without entering the RegExp engine when the input cannot
-// match. A sticky pattern looks at input[lastIndex] and must also reset lastIndex to 0, as a failed
-// RegExpBuiltinExec does.
-void SpeculativeJIT::emitRegExpTestWithFilter(Node* node, GPRReg globalObjectGPR, GPRReg baseGPR, GPRReg argumentGPR, Edge baseEdge, Edge argumentEdge)
+void SpeculativeJIT::emitRegExpTestWithDirectJITCallAndFilter(Node* node, GPRReg globalObjectGPR, GPRReg baseGPR, GPRReg argumentGPR, Edge baseEdge, Edge argumentEdge)
 {
     GPRTemporary result(this);
     GPRTemporary scratch1(this);
     GPRTemporary scratch2(this);
+    GPRTemporary scratch3(this);
     GPRReg resultGPR = result.gpr();
     GPRReg scratch1GPR = scratch1.gpr();
     GPRReg scratch2GPR = scratch2.gpr();
     bool argumentIsString = argumentEdge.useKind() == StringUse || argumentEdge.useKind() == KnownStringUse;
+    RegExpTestFilter filter = m_graph.regExpTestFilter(baseEdge.node());
 
-    // baseGPR/argumentGPR/globalObjectGPR are preserved across flushRegisters for the slow-path
-    // operation call; the scratch registers are free to clobber.
+#if ENABLE(YARR_JIT)
+    bool emitDirectJITCall = Options::useRegExpJIT();
+#else
+    bool emitDirectJITCall = false;
+#endif
+    std::optional<GPRTemporary> scratch4;
+    std::optional<GPRTemporary> scratch5;
+    if (emitDirectJITCall && filter.bitmap) {
+        scratch4.emplace(this);
+        scratch5.emplace(this);
+    }
+
     flushRegisters();
 
     JumpList slowCases;
     JumpList doneCases;
 
-    // At most one position can apply: AtStart requires a non-global non-sticky pattern, AtLastIndex a sticky one.
-    auto position = FirstCharacterFilterPosition::AtStart;
-    const auto* localBitmap = m_graph.tryGetConstantRegExpFirstCharacterBitmap(baseEdge.node(), position);
-    if (!localBitmap) {
-        position = FirstCharacterFilterPosition::AtLastIndex;
-        localBitmap = m_graph.tryGetConstantRegExpFirstCharacterBitmap(baseEdge.node(), position);
-    }
+#if ENABLE(YARR_JIT)
+    if (emitDirectJITCall)
+        emitRegExpTestDirectJITCall(globalObjectGPR, baseGPR, argumentGPR, argumentIsString, canBeRope(argumentEdge), resultGPR, scratch1GPR, scratch2GPR, scratch3.gpr(), filter, scratch4 ? scratch4->gpr() : InvalidGPRReg, scratch5 ? scratch5->gpr() : InvalidGPRReg, slowCases, doneCases);
+#endif
 
-    std::optional<unsigned> constantMinimumSize;
-    bool emitFilter = true;
-    if (!localBitmap) {
-        constantMinimumSize = m_graph.tryGetConstantRegExpTestMinimumSize(baseEdge.node());
-        if (constantMinimumSize && !*constantMinimumSize)
-            emitFilter = false;
-    }
-
-    if (emitFilter) {
+    bool minimumSizeLeftToCheck = filter.checksMinimumSize() && !emitDirectJITCall;
+    if (filter.bitmap || minimumSizeLeftToCheck) {
         if (!argumentIsString) {
             slowCases.append(branchIfNotCell(argumentGPR));
             slowCases.append(branchIfNotString(argumentGPR));
         }
 
-        if (!localBitmap)
-            emitRegExpMinimumLengthFilterGuards(constantMinimumSize, baseGPR, argumentGPR, canBeRope(argumentEdge), scratch1GPR, scratch2GPR, slowCases);
-        else if (position == FirstCharacterFilterPosition::AtStart) {
+        if (!filter.bitmap)
+            emitRegExpMinimumLengthFilterGuards(filter.constantMinimumSize, baseGPR, argumentGPR, canBeRope(argumentEdge), scratch1GPR, scratch2GPR, slowCases);
+        else if (filter.position == FirstCharacterFilterPosition::AtStart) {
             load64(Address(baseGPR, RegExpObject::offsetOfLastIndex()), scratch1GPR);
             slowCases.append(branchIfNotInt32(scratch1GPR));
-            emitRegExpAnchoredFirstCharacterFilterGuards(localBitmap->storageBytes().data(), argumentGPR, scratch1GPR, scratch2GPR, resultGPR, slowCases);
+            emitRegExpAnchoredFirstCharacterFilterGuards(filter.bitmap->storageBytes().data(), argumentGPR, scratch1GPR, scratch2GPR, resultGPR, slowCases);
         } else {
-            emitRegExpStickyFirstCharacterFilterGuards(localBitmap->storageBytes().data(), baseGPR, argumentGPR, scratch1GPR, scratch2GPR, resultGPR, slowCases);
+            emitRegExpStickyFirstCharacterFilterGuards(filter.bitmap->storageBytes().data(), baseGPR, argumentGPR, scratch1GPR, scratch2GPR, resultGPR, slowCases);
             store64(TrustedImm64(JSValue::encode(jsNumber(0))), Address(baseGPR, RegExpObject::offsetOfLastIndex()));
         }
 
@@ -13792,6 +13916,221 @@ void SpeculativeJIT::emitRegExpTestWithFilter(Node* node, GPRReg globalObjectGPR
     doneCases.link(this);
     unblessedBooleanResult(resultGPR, node);
 }
+
+void SpeculativeJIT::emitLoad8BitStringCharactersAndLength(GPRReg stringGPR, bool canBeRope, GPRReg charactersGPR, GPRReg lengthGPR, JumpList& slowCases, NOESCAPE const ScopedLambda<void(GPRReg)>* checkLength)
+{
+    loadPtr(Address(stringGPR, JSString::offsetOfValue()), charactersGPR);
+    Jump isRope;
+    if (canBeRope)
+        isRope = branchIfRopeStringImpl(charactersGPR);
+    load32(Address(charactersGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
+    if (checkLength)
+        (*checkLength)(lengthGPR);
+    slowCases.append(branchTest64(Zero, Address(charactersGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    loadPtr(Address(charactersGPR, StringImpl::dataOffset()), charactersGPR);
+
+    if (!canBeRope)
+        return;
+
+    Jump done = jump();
+
+    isRope.link(this);
+    if (checkLength) {
+        load32(Address(stringGPR, JSRopeString::offsetOfLength()), lengthGPR);
+        (*checkLength)(lengthGPR);
+    }
+    slowCases.append(branchTestPtr(Zero, charactersGPR, TrustedImm32(JSRopeString::isSubstringInPointer)));
+    load64(Address(stringGPR, JSRopeString::offsetOfFiber1Lower()), charactersGPR);
+    and64(TrustedImm64(JSRopeString::CompactFibers::addressMask), charactersGPR);
+    loadPtr(Address(charactersGPR, JSString::offsetOfValue()), charactersGPR);
+    // Take the width from the base's current impl, not the rope's cached is8BitInPointer: atomizing the base can
+    // swap in an existing atom of the other width after the rope was created.
+    slowCases.append(branchTest64(Zero, Address(charactersGPR, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    loadPtr(Address(charactersGPR, StringImpl::dataOffset()), charactersGPR);
+    load32(Address(stringGPR, JSRopeString::offsetOfFiber2Lower()), lengthGPR);
+    addPtr(lengthGPR, charactersGPR);
+    load32(Address(stringGPR, JSRopeString::offsetOfLength()), lengthGPR);
+
+    done.link(this);
+}
+
+#if ENABLE(YARR_JIT)
+void SpeculativeJIT::emitLoadRegExpAndInputForDirectJITCall(GPRReg argumentGPR, bool argumentIsString, bool argumentCanBeRope, GPRReg regExpGPR, GPRReg charactersGPR, GPRReg lengthGPR, JumpList& slowCases)
+{
+    if (!argumentIsString) {
+        slowCases.append(branchIfNotCell(argumentGPR));
+        slowCases.append(branchIfNotString(argumentGPR));
+    }
+
+    andPtr(TrustedImmPtr(RegExpObject::regExpMask), regExpGPR);
+    slowCases.append(branchTestPtr(Zero, Address(regExpGPR, RegExp::offsetOfDirectMatchOnly8BitJITCode())));
+
+    emitLoad8BitStringCharactersAndLength(argumentGPR, argumentCanBeRope, charactersGPR, lengthGPR, slowCases);
+}
+
+// Assumes registers are flushed and direct JIT code is non-null. Restores operands and regExpGPR;
+// returns (matchStart, matchEnd) in (startGPR, lengthGPR) and jumps on negative matchStart (no match or JIT failure).
+SpeculativeJIT::Jump SpeculativeJIT::emitCallRegExpMatchOnly8BitJITCode(GPRReg globalObjectGPR, GPRReg baseGPR, GPRReg argumentGPR, GPRReg charactersGPR, GPRReg lengthGPR, GPRReg startGPR, GPRReg regExpGPR)
+{
+    static constexpr int32_t matchingContextSize = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(sizeof(Yarr::MatchingContextHolder));
+
+    pushPair(globalObjectGPR, baseGPR);
+    pushPair(argumentGPR, regExpGPR);
+    subPtr(TrustedImm32(matchingContextSize), stackPointerRegister);
+
+    GPRReg calleeRegExpGPR = GPRInfo::nonPreservedNonArgumentGPR0;
+    GPRReg codeGPR = GPRInfo::nonPreservedNonArgumentGPR1;
+    shuffleRegisters<GPRReg, 4>({ charactersGPR, startGPR, lengthGPR, regExpGPR }, { GPRInfo::argumentGPR0, GPRInfo::argumentGPR1, GPRInfo::argumentGPR2, calleeRegExpGPR });
+    loadPtr(Address(calleeRegExpGPR, RegExp::offsetOfDirectMatchOnly8BitJITCode()), codeGPR);
+
+    emitStoreCodeOrigin(m_currentNode->origin.semantic);
+    Yarr::emitCallMatchOnly8BitCode(*this, vm());
+
+    shuffleRegisters<GPRReg, 2>({ GPRInfo::returnValueGPR, GPRInfo::returnValueGPR2 }, { startGPR, lengthGPR });
+    addPtr(TrustedImm32(matchingContextSize), stackPointerRegister);
+    popPair(argumentGPR, regExpGPR);
+    popPair(globalObjectGPR, baseGPR);
+    return branchTest64(Signed, startGPR);
+}
+
+// Assumes registers are flushed: the write barrier slow path preserves only preservedGPR across its call.
+void SpeculativeJIT::emitRecordRegExpMatch(GPRReg globalObjectGPR, GPRReg regExpGPR, GPRReg inputGPR, GPRReg matchStartGPR, GPRReg matchEndGPR, GPRReg scratchGPR, GPRReg preservedGPR)
+{
+    emitStoreRegExpCachedResult(globalObjectGPR, regExpGPR, inputGPR, matchStartGPR, matchEndGPR, scratchGPR, true);
+
+    Jump needsBarrier = barrierBranch(vm(), globalObjectGPR, scratchGPR, true);
+    Label done = label();
+
+    addSlowPathGeneratorLambda([=, this] {
+        needsBarrier.link(this);
+        Jump noFence = jumpIfMutatorFenceNotNeeded(vm());
+        memoryFence();
+        barrierBranchWithoutFence(globalObjectGPR).linkTo(done, this);
+        noFence.link(this);
+        if (preservedGPR != InvalidGPRReg) {
+            subPtr(TrustedImm32(stackAlignmentBytes()), stackPointerRegister);
+            storePtr(preservedGPR, Address(stackPointerRegister));
+        }
+        callOperationWithoutExceptionCheck(operationWriteBarrierSlowPath, TrustedImmPtr(&vm()), globalObjectGPR);
+        if (preservedGPR != InvalidGPRReg) {
+            loadPtr(Address(stackPointerRegister), preservedGPR);
+            addPtr(TrustedImm32(stackAlignmentBytes()), stackPointerRegister);
+        }
+        jump().linkTo(done, this);
+    });
+}
+
+void SpeculativeJIT::emitRegExpTestDirectJITCall(GPRReg globalObjectGPR, GPRReg baseGPR, GPRReg argumentGPR, bool argumentIsString, bool argumentCanBeRope, GPRReg resultGPR, GPRReg scratch1GPR, GPRReg scratch2GPR, GPRReg scratch3GPR, const RegExpTestFilter& filter, GPRReg filterScratch1GPR, GPRReg filterScratch2GPR, JumpList& operationCases, JumpList& doneCases)
+{
+    GPRReg charactersGPR = resultGPR;
+    GPRReg lengthGPR = scratch1GPR;
+    GPRReg startGPR = scratch2GPR;
+    GPRReg regExpGPR = scratch3GPR;
+    JumpList noMatchCases;
+    JumpList unsupportedCases;
+
+    if (!argumentIsString) {
+        operationCases.append(branchIfNotCell(argumentGPR));
+        operationCases.append(branchIfNotString(argumentGPR));
+    }
+
+    loadPtr(Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()), regExpGPR);
+    andPtr(TrustedImmPtr(RegExpObject::regExpMask), regExpGPR);
+    load64(Address(baseGPR, RegExpObject::offsetOfLastIndex()), startGPR);
+    operationCases.append(branchIfNotInt32(startGPR));
+
+    if (filter.checksMinimumSize()) {
+        auto checkMinimumSizeLambda = [&](GPRReg lengthGPR) {
+            if (filter.constantMinimumSize)
+                noMatchCases.append(branch32(Below, lengthGPR, TrustedImm32(static_cast<int32_t>(*filter.constantMinimumSize))));
+            else
+                noMatchCases.append(branch32(Below, lengthGPR, Address(regExpGPR, RegExp::offsetOfMinimumSize())));
+        };
+        ScopedLambda<void(GPRReg)> checkMinimumSize = checkMinimumSizeLambda;
+        emitLoad8BitStringCharactersAndLength(argumentGPR, argumentCanBeRope, charactersGPR, lengthGPR, unsupportedCases, &checkMinimumSize);
+        unsupportedCases.append(branchTestPtr(Zero, Address(regExpGPR, RegExp::offsetOfDirectMatchOnly8BitJITCode())));
+    } else {
+        unsupportedCases.append(branchTestPtr(Zero, Address(regExpGPR, RegExp::offsetOfDirectMatchOnly8BitJITCode())));
+        emitLoad8BitStringCharactersAndLength(argumentGPR, argumentCanBeRope, charactersGPR, lengthGPR, unsupportedCases);
+    }
+
+    Jump isGlobalOrSticky = branchTest16(NonZero, Address(regExpGPR, RegExp::offsetOfFlags()), TrustedImm32(RegExp::globalOrStickyFlagsMask));
+    move(TrustedImm32(0), startGPR);
+    Jump haveStart = jump();
+
+    isGlobalOrSticky.link(this);
+    operationCases.append(branchTestPtr(NonZero, Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()), TrustedImm32(RegExpObject::lastIndexIsNotWritableFlag)));
+    zeroExtend32ToWord(startGPR, startGPR);
+    operationCases.append(branch32(Above, startGPR, lengthGPR));
+
+    haveStart.link(this);
+    if (filter.bitmap) {
+        Jump atEnd = branch32(AboveOrEqual, startGPR, lengthGPR);
+        load8(BaseIndex(charactersGPR, startGPR, TimesOne), startGPR);
+        JumpList mayMatch;
+        emitFirstCharacterBitmapMatch(filter.bitmap->storageBytes().data(), startGPR, filterScratch1GPR, filterScratch2GPR, mayMatch);
+        noMatchCases.append(jump());
+        mayMatch.link(this);
+        if (filter.position == FirstCharacterFilterPosition::AtStart)
+            move(TrustedImm32(0), startGPR);
+        else
+            load32(Address(baseGPR, RegExpObject::offsetOfLastIndex()), startGPR);
+        atEnd.link(this);
+    }
+
+    Jump notMatched = emitCallRegExpMatchOnly8BitJITCode(globalObjectGPR, baseGPR, argumentGPR, charactersGPR, lengthGPR, startGPR, regExpGPR);
+    GPRReg matchStartGPR = startGPR;
+    GPRReg matchEndGPR = lengthGPR;
+
+    Jump keepLastIndexOnMatch = branchTest16(Zero, Address(regExpGPR, RegExp::offsetOfFlags()), TrustedImm32(RegExp::globalOrStickyFlagsMask));
+    boxInt32(matchEndGPR, charactersGPR);
+    store64(charactersGPR, Address(baseGPR, RegExpObject::offsetOfLastIndex()));
+    keepLastIndexOnMatch.link(this);
+    emitRecordRegExpMatch(globalObjectGPR, regExpGPR, argumentGPR, matchStartGPR, matchEndGPR, charactersGPR, InvalidGPRReg);
+    move(TrustedImm32(1), resultGPR);
+    doneCases.append(jump());
+
+    notMatched.link(this);
+    operationCases.append(branch64(NotEqual, matchStartGPR, TrustedImm64(static_cast<int64_t>(Yarr::JSRegExpResult::ErrorNoMatch))));
+    noMatchCases.link(this);
+    Jump keepLastIndexOnNoMatch = branchTest16(Zero, Address(regExpGPR, RegExp::offsetOfFlags()), TrustedImm32(RegExp::globalOrStickyFlagsMask));
+    if (filter.checksMinimumSize())
+        operationCases.append(branchTestPtr(NonZero, Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()), TrustedImm32(RegExpObject::lastIndexIsNotWritableFlag)));
+    store64(TrustedImm64(JSValue::encode(jsNumber(0))), Address(baseGPR, RegExpObject::offsetOfLastIndex()));
+    keepLastIndexOnNoMatch.link(this);
+    move(TrustedImm32(0), resultGPR);
+    doneCases.append(jump());
+
+    unsupportedCases.link(this);
+}
+
+void SpeculativeJIT::emitRegExpSearchDirectJITCall(GPRReg globalObjectGPR, GPRReg baseGPR, GPRReg argumentGPR, bool argumentIsString, bool argumentCanBeRope, GPRReg regExpAndFlagsGPR, GPRReg resultGPR, GPRReg scratch1GPR, GPRReg scratch2GPR, JumpList& doneCases)
+{
+    GPRReg charactersGPR = resultGPR;
+    GPRReg lengthGPR = scratch1GPR;
+    GPRReg startGPR = scratch2GPR;
+    GPRReg regExpGPR = regExpAndFlagsGPR;
+    JumpList operationCases;
+
+    emitLoadRegExpAndInputForDirectJITCall(argumentGPR, argumentIsString, argumentCanBeRope, regExpGPR, charactersGPR, lengthGPR, operationCases);
+    move(TrustedImm32(0), startGPR);
+
+    Jump notMatched = emitCallRegExpMatchOnly8BitJITCode(globalObjectGPR, baseGPR, argumentGPR, charactersGPR, lengthGPR, startGPR, regExpGPR);
+    GPRReg matchStartGPR = startGPR;
+    GPRReg matchEndGPR = lengthGPR;
+
+    emitRecordRegExpMatch(globalObjectGPR, regExpGPR, argumentGPR, matchStartGPR, matchEndGPR, charactersGPR, matchStartGPR);
+    move(matchStartGPR, resultGPR);
+    doneCases.append(jump());
+
+    notMatched.link(this);
+    operationCases.append(branch64(NotEqual, matchStartGPR, TrustedImm64(static_cast<int64_t>(Yarr::JSRegExpResult::ErrorNoMatch))));
+    move(TrustedImm32(-1), resultGPR);
+    doneCases.append(jump());
+
+    operationCases.link(this);
+}
+#endif
 
 void SpeculativeJIT::compileStringReplace(Node* node)
 {
@@ -13880,11 +14219,11 @@ void SpeculativeJIT::compileStringReplaceString(Node* node)
 {
     if (node->child3().useKind() == StringUse) {
         const BoyerMooreHorspoolTable<uint8_t>* tablePointer = nullptr;
-        String searchString = node->child2()->tryGetString(m_graph);
+        String searchString = node->child2()->tryGetString();
         if (!!searchString)
             tablePointer = m_graph.tryAddStringSearchTable8(searchString);
 
-        String replacementString = node->child3()->tryGetString(m_graph);
+        String replacementString = node->child3()->tryGetString();
         if (!!replacementString) {
             if (!replacementString.length()) {
                 SpeculateCellOperand string(this, node->child1());
@@ -14179,47 +14518,47 @@ void SpeculativeJIT::compileRegExpSearch(Node* node)
     GPRReg globalObjectGPR = globalObject.gpr();
     GPRReg baseGPR = base.gpr();
 
+    auto emitSearch = [&](GPRReg argumentGPR, bool argumentIsString) {
+        GPRTemporary result(this);
+        GPRTemporary scratch1(this);
+        GPRTemporary scratch2(this);
+        GPRTemporary regExpAndFlags(this);
+        GPRReg resultGPR = result.gpr();
+        GPRReg regExpAndFlagsGPR = regExpAndFlags.gpr();
+
+        loadPtr(Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()), regExpAndFlagsGPR);
+        speculationCheck(
+            ExoticObjectMode, JSValueSource(), nullptr,
+            branchTestPtr(NonZero, regExpAndFlagsGPR, TrustedImm32(RegExpObject::lastIndexIsNotWritableFlag)));
+
+        flushRegisters();
+        JumpList doneCases;
+#if ENABLE(YARR_JIT)
+        if (Options::useRegExpJIT())
+            emitRegExpSearchDirectJITCall(globalObjectGPR, baseGPR, argumentGPR, argumentIsString, canBeRope(node->child3()), regExpAndFlagsGPR, resultGPR, scratch1.gpr(), scratch2.gpr(), doneCases);
+#endif
+        if (argumentIsString)
+            callOperation(operationRegExpSearchString, resultGPR, globalObjectGPR, baseGPR, argumentGPR);
+        else
+            callOperation(operationRegExpSearch, resultGPR, globalObjectGPR, baseGPR, argumentGPR);
+
+        doneCases.link(this);
+        strictInt32Result(resultGPR, node);
+    };
+
     if (node->child3().useKind() == StringUse) {
         SpeculateCellOperand argument(this, node->child3());
         GPRReg argumentGPR = argument.gpr();
-
         speculateRegExpObject(node->child2(), baseGPR);
         speculateString(node->child3(), argumentGPR);
-        speculationCheck(
-            ExoticObjectMode, JSValueSource(), nullptr,
-            branchTestPtr(
-                NonZero,
-                Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()),
-                TrustedImm32(RegExpObject::lastIndexIsNotWritableFlag)));
-
-        flushRegisters();
-        GPRFlushedCallResult result(this);
-        GPRReg resultGPR = result.gpr();
-        callOperation(
-            operationRegExpSearchString, resultGPR,
-            globalObjectGPR, baseGPR, argumentGPR);
-
-        strictInt32Result(resultGPR, node);
+        emitSearch(argumentGPR, true);
         return;
     }
 
     JSValueOperand argument(this, node->child3());
     GPRReg argumentGPR = argument.gpr();
-
     speculateRegExpObject(node->child2(), baseGPR);
-    speculationCheck(
-        ExoticObjectMode, JSValueSource(), nullptr,
-        branchTestPtr(
-            NonZero,
-            Address(baseGPR, RegExpObject::offsetOfRegExpAndFlags()),
-            TrustedImm32(RegExpObject::lastIndexIsNotWritableFlag)));
-
-    flushRegisters();
-    GPRFlushedCallResult result(this);
-    GPRReg resultGPR = result.gpr();
-    callOperation(operationRegExpSearch, resultGPR, globalObjectGPR, baseGPR, argumentGPR);
-
-    strictInt32Result(result.gpr(), node);
+    emitSearch(argumentGPR, false);
 }
 
 void SpeculativeJIT::compileLazyJSConstant(Node* node)
@@ -14307,6 +14646,23 @@ void SpeculativeJIT::compileMaterializeNewObject(Node* node)
     cellResult(resultGPR, node);
 }
 
+void SpeculativeJIT::emitStoreRegExpCachedResult(GPRReg globalObjectGPR, GPRReg regExpGPR, GPRReg inputGPR, GPRReg matchStartGPR, GPRReg matchEndGPR, GPRReg scratchGPR, bool matchBoundsAre64Bit)
+{
+    static_assert(OBJECT_OFFSETOF(MatchResult, end) == OBJECT_OFFSETOF(MatchResult, start) + 8);
+    static_assert(RegExpCachedResult::offsetOfOneCharacterMatch() == RegExpCachedResult::offsetOfReified() + 1);
+    static_assert(RegExpCachedResult::offsetOfLastRegExp() == RegExpCachedResult::offsetOfLastInput() + 8);
+
+    addPtr(TrustedImm32(JSGlobalObject::regExpGlobalDataOffset() + RegExpGlobalData::offsetOfCachedResult()), globalObjectGPR, scratchGPR);
+    if (matchBoundsAre64Bit)
+        storePair64(matchStartGPR, matchEndGPR, scratchGPR, TrustedImm32(RegExpCachedResult::offsetOfResult() + OBJECT_OFFSETOF(MatchResult, start)));
+    else {
+        store32(matchStartGPR, Address(scratchGPR, RegExpCachedResult::offsetOfResult() + OBJECT_OFFSETOF(MatchResult, start)));
+        store32(matchEndGPR, Address(scratchGPR, RegExpCachedResult::offsetOfResult() + OBJECT_OFFSETOF(MatchResult, end)));
+    }
+    store16(TrustedImm32(0), Address(scratchGPR, RegExpCachedResult::offsetOfReified()));
+    storePair64(inputGPR, regExpGPR, scratchGPR, TrustedImm32(RegExpCachedResult::offsetOfLastInput()));
+}
+
 void SpeculativeJIT::compileRecordRegExpCachedResult(Node* node)
 {
     Edge globalObjectEdge = m_graph.varArgChild(node, 0);
@@ -14327,30 +14683,8 @@ void SpeculativeJIT::compileRecordRegExpCachedResult(Node* node)
     GPRReg startGPR = start.gpr();
     GPRReg endGPR = end.gpr();
 
-    ptrdiff_t offset = JSGlobalObject::regExpGlobalDataOffset() + RegExpGlobalData::offsetOfCachedResult();
-
-    storePtr(
-        regExpGPR,
-        Address(globalObjectGPR, offset + RegExpCachedResult::offsetOfLastRegExp()));
-    storePtr(
-        stringGPR,
-        Address(globalObjectGPR, offset + RegExpCachedResult::offsetOfLastInput()));
-    store32(
-        startGPR,
-        Address(
-            globalObjectGPR,
-            offset + RegExpCachedResult::offsetOfResult() + OBJECT_OFFSETOF(MatchResult, start)));
-    store32(
-        endGPR,
-        Address(
-            globalObjectGPR,
-            offset + RegExpCachedResult::offsetOfResult() + OBJECT_OFFSETOF(MatchResult, end)));
-    store8(
-        TrustedImm32(0),
-        Address(globalObjectGPR, offset + RegExpCachedResult::offsetOfReified()));
-    store8(
-        TrustedImm32(0),
-        Address(globalObjectGPR, offset + RegExpCachedResult::offsetOfOneCharacterMatch()));
+    GPRTemporary scratch(this);
+    emitStoreRegExpCachedResult(globalObjectGPR, regExpGPR, stringGPR, startGPR, endGPR, scratch.gpr(), false);
 
     noResult(node);
 }
@@ -15111,12 +15445,8 @@ void SpeculativeJIT::compileEnumeratorNextUpdateIndexAndMode(Node* node)
         and32(TrustedImm32(JSPropertyNameEnumerator::enumerationModeMask), newIndex.gpr());
         speculationCheck(BadCache, JSValueSource(), node, branch32(NotEqual, TrustedImm32(JSPropertyNameEnumerator::OwnStructureMode), newIndex.gpr()));
 
-        move(indexGPR, newIndex.gpr());
-        Jump initMode = branchTest32(Zero, modeGPR);
-
-        add32(TrustedImm32(1), newIndex.gpr());
-
-        initMode.link(this);
+        add32(TrustedImm32(1), indexGPR, newIndex.gpr());
+        moveConditionallyTest32(Zero, modeGPR, TrustedImm32(-1), indexGPR, newIndex.gpr());
 
         if (m_graph.m_tupleData.at(node->tupleOffset() + 1).refCount)
             move(TrustedImm32(static_cast<unsigned>(JSPropertyNameEnumerator::OwnStructureMode)), newMode.gpr());
@@ -15150,10 +15480,8 @@ void SpeculativeJIT::compileEnumeratorNextUpdateIndexAndMode(Node* node)
         load32(Address(baseGPR, JSCell::structureIDOffset()), newIndexGPR);
         operationCases.append(branch32(NotEqual, newIndexGPR, Address(enumeratorGPR, JSPropertyNameEnumerator::cachedStructureIDForNamesOffset())));
 
-        move(indexGPR, newIndexGPR);
-        Jump initMode = branchTest32(Zero, modeGPR);
-        add32(TrustedImm32(1), newIndexGPR);
-        initMode.link(this);
+        add32(TrustedImm32(1), indexGPR, newIndexGPR);
+        moveConditionallyTest32(Zero, modeGPR, TrustedImm32(-1), indexGPR, newIndexGPR);
 
         Jump hasNoGenericProperties = branchTest32(Zero, Address(enumeratorGPR, JSPropertyNameEnumerator::flagsOffset()), TrustedImm32(JSPropertyNameEnumerator::GenericMode));
         operationCases.append(branch32(AboveOrEqual, newIndexGPR, Address(enumeratorGPR, JSPropertyNameEnumerator::endStructurePropertyIndexOffset())));
@@ -15349,22 +15677,15 @@ void SpeculativeJIT::compilePutByOffset(Node* node)
     if (node->child3().useKind() == DoubleRepUse) {
         StorageOperand storage(this, node->child1());
         SpeculateDoubleOperand value(this, node->child3());
-        FPRTemporary scratch1(this);
         FPRTemporary result(this);
 
         GPRReg storageGPR = storage.gpr();
         FPRReg valueFPR = value.fpr();
-        FPRReg scratch1FPR = scratch1.fpr();
         FPRReg resultFPR = result.fpr();
 
         speculate(node, node->child2());
 
-        if (m_state.forNode(node->child3()).couldBeType(SpecDoubleImpureNaN))
-            purifyNaN(valueFPR, scratch1FPR);
-        else
-            moveDouble(valueFPR, scratch1FPR);
-
-        boxDoubleAsDouble(scratch1FPR, resultFPR);
+        boxDoubleAsDouble(node->child3(), valueFPR, resultFPR);
         storeDouble(resultFPR, Address(storageGPR, offsetRelativeToBase(storageAccessData.offset)));
         noResult(node);
         return;
@@ -15469,7 +15790,7 @@ void SpeculativeJIT::compileGetPropertyEnumerator(Node* node)
             if (onlyStructure)
                 move(TrustedImmPtr(onlyStructure), scratch1GPR);
             else
-                emitLoadStructure(vm(), baseGPR, scratch1GPR);
+                emitLoadStructure(baseGPR, scratch1GPR);
             loadPtr(Address(scratch1GPR, Structure::previousOrRareDataOffset()), scratch1GPR);
             slowCases.append(branchTestPtr(Zero, scratch1GPR));
             slowCases.append(branchIfStructure(scratch1GPR));
@@ -16049,7 +16370,7 @@ void SpeculativeJIT::compileOwnPropertyKeysVariant(Node* node)
             speculateObject(node->child1(), objectGPR);
 
             JumpList slowCases;
-            emitLoadStructure(vm(), objectGPR, structureGPR);
+            emitLoadStructure(objectGPR, structureGPR);
             loadPtr(Address(structureGPR, Structure::previousOrRareDataOffset()), scratchGPR);
 
             slowCases.append(branchTestPtr(Zero, scratchGPR));
@@ -16136,7 +16457,7 @@ void SpeculativeJIT::compileObjectAssign(Node* node)
 
         genericCases.append(branchIfNotType(sourceGPR, FinalObjectType));
         genericCases.append(branchTest8(NonZero, Address(sourceGPR, JSObject::indexingTypeAndMiscOffset()), CCallHelpers::TrustedImm32(IndexingShapeMask)));
-        emitLoadStructure(vm(), sourceGPR, scratch1GPR);
+        emitLoadStructure(sourceGPR, scratch1GPR);
         if constexpr (sizeof(Structure::SeenProperties) == sizeof(void*))
             doneCases.append(branchTestPtr(Zero, Address(scratch1GPR, Structure::seenPropertiesOffset())));
         else
@@ -16231,7 +16552,7 @@ void SpeculativeJIT::compileObjectToString(Node* node)
         speculateObject(node->child1(), argumentGPR);
 
         JumpList slowCases;
-        emitLoadStructure(vm(), argumentGPR, resultGPR);
+        emitLoadStructure(argumentGPR, resultGPR);
         loadPtr(Address(resultGPR, Structure::previousOrRareDataOffset()), resultGPR);
 
         slowCases.append(branchTestPtr(Zero, resultGPR));
@@ -16917,7 +17238,7 @@ void SpeculativeJIT::compileGetPrototypeOf(Node* node)
             break;
         }
 
-        emitLoadStructure(vm(), objectGPR, tempGPR);
+        emitLoadStructure(objectGPR, tempGPR);
 
         AbstractValue& value = m_state.forNode(node->child1());
         if ((value.m_type && !(value.m_type & ~SpecObject)) && value.m_structure.isFinite()) {
@@ -16956,7 +17277,7 @@ void SpeculativeJIT::compileGetPrototypeOf(Node* node)
         speculateObject(node->child1(), objectGPR);
 
         JumpList slowCases;
-        emitLoadPrototype(vm(), objectGPR, resultGPR, slowCases);
+        emitLoadPrototype(objectGPR, resultGPR, slowCases);
         addSlowPathGenerator(slowPathCall(slowCases, this, operationGetPrototypeOfObject,
             resultGPR, LinkableConstant::globalObject(*this, node), objectGPR));
 
@@ -16972,7 +17293,7 @@ void SpeculativeJIT::compileGetPrototypeOf(Node* node)
 
         slowCases.append(branchIfNotObject(valueGPR));
 
-        emitLoadPrototype(vm(), valueGPR, resultGPR, slowCases);
+        emitLoadPrototype(valueGPR, resultGPR, slowCases);
         addSlowPathGenerator(slowPathCall(slowCases, this, operationGetPrototypeOf,
             resultGPR, LinkableConstant::globalObject(*this, node), valueGPR));
 
@@ -17691,7 +18012,7 @@ void SpeculativeJIT::compileMakeRope(Node* node)
             if (needsRopeCase)
                 isRope = branchIfRopeStringImpl(scratch2GPR);
 
-            load32(Address(scratch2GPR, StringImpl::flagsOffset()), scratchGPR);
+            load64(Address(scratch2GPR, StringImpl::stateOffset()), scratchGPR);
             load32(Address(scratch2GPR, StringImpl::lengthMemoryOffset()), allocatorGPR);
 
             if (needsRopeCase) {
@@ -17729,8 +18050,9 @@ void SpeculativeJIT::compileMakeRope(Node* node)
                 if (needsRopeCase)
                     isRope = branchIfRopeStringImpl(scratch2GPR);
 
-                and32(Address(scratch2GPR, StringImpl::flagsOffset()), scratchGPR);
                 outOfMemory.append(branchAdd32(Overflow, Address(scratch2GPR, StringImpl::lengthMemoryOffset()), allocatorGPR));
+                load64(Address(scratch2GPR, StringImpl::stateOffset()), scratch2GPR);
+                and32(scratch2GPR, scratchGPR);
                 if (needsRopeCase) {
                     auto done = jump();
 
@@ -17838,10 +18160,10 @@ void SpeculativeJIT::compileMakeAtomString(Node* node)
     case 2: {
         const ConcatKeyAtomStringCache* cache = nullptr;
         GPRReg variableGPR = InvalidGPRReg;
-        if (auto string = node->child1()->tryGetString(m_graph); !string.isNull()) {
+        if (auto string = node->child1()->tryGetString(); !string.isNull()) {
             cache = m_graph.tryAddConcatKeyAtomStringCache(string, emptyString(), ConcatKeyAtomStringCache::Mode::Variable1);
             variableGPR = opGPRs[1];
-        } else if (auto string = node->child2()->tryGetString(m_graph); !string.isNull()) {
+        } else if (auto string = node->child2()->tryGetString(); !string.isNull()) {
             cache = m_graph.tryAddConcatKeyAtomStringCache(string, emptyString(), ConcatKeyAtomStringCache::Mode::Variable0);
             variableGPR = opGPRs[0];
         }
@@ -17868,16 +18190,16 @@ void SpeculativeJIT::compileMakeAtomString(Node* node)
     case 3: {
         const ConcatKeyAtomStringCache* cache = nullptr;
         GPRReg variableGPR = InvalidGPRReg;
-        if (auto s0 = node->child1()->tryGetString(m_graph); !s0.isNull()) {
-            if (auto s1 = node->child2()->tryGetString(m_graph); !s1.isNull()) {
+        if (auto s0 = node->child1()->tryGetString(); !s0.isNull()) {
+            if (auto s1 = node->child2()->tryGetString(); !s1.isNull()) {
                 cache = m_graph.tryAddConcatKeyAtomStringCache(s0, s1, ConcatKeyAtomStringCache::Mode::Variable2);
                 variableGPR = opGPRs[2];
-            } else if (auto s2 = node->child3()->tryGetString(m_graph); !s2.isNull()) {
+            } else if (auto s2 = node->child3()->tryGetString(); !s2.isNull()) {
                 cache = m_graph.tryAddConcatKeyAtomStringCache(s0, s2, ConcatKeyAtomStringCache::Mode::Variable1);
                 variableGPR = opGPRs[1];
             }
-        } else if (auto s1 = node->child2()->tryGetString(m_graph); !s1.isNull()) {
-            if (auto s2 = node->child3()->tryGetString(m_graph); !s2.isNull()) {
+        } else if (auto s1 = node->child2()->tryGetString(); !s1.isNull()) {
+            if (auto s2 = node->child3()->tryGetString(); !s2.isNull()) {
                 cache = m_graph.tryAddConcatKeyAtomStringCache(s1, s2, ConcatKeyAtomStringCache::Mode::Variable0);
                 variableGPR = opGPRs[0];
             }
@@ -18048,7 +18370,7 @@ void SpeculativeJIT::compileStringLocaleCompare(Node* node)
 void SpeculativeJIT::compileStringIndexOf(Node* node)
 {
     std::optional<char16_t> character;
-    String searchString = node->child2()->tryGetString(m_graph);
+    String searchString = node->child2()->tryGetString();
     if (!!searchString && searchString.length() == 1)
         character = searchString.codeUnitAt(0);
 
@@ -18199,7 +18521,7 @@ void SpeculativeJIT::compileStringSearch(Node* node)
 void SpeculativeJIT::compileStringLastIndexOf(Node* node)
 {
     std::optional<char16_t> character;
-    String searchString = node->child2()->tryGetString(m_graph);
+    String searchString = node->child2()->tryGetString();
     if (!!searchString && searchString.length() == 1)
         character = searchString.codeUnitAt(0);
 
@@ -18279,12 +18601,13 @@ void SpeculativeJIT::compileStringStartsOrEndsWithConstant(Node* node, bool isSt
     load32(Address(implGPR, StringImpl::lengthMemoryOffset()), lengthGPR);
     falseCase.append(branch32(Below, lengthGPR, TrustedImm32(searchLength)));
 
+    static_assert(StringImpl::stateOffset() + sizeof(uint64_t) == StringImpl::dataOffset());
+    loadPair64(implGPR, TrustedImm32(StringImpl::stateOffset()), scratchGPR, implGPR);
     // 16-bit base strings (and any other rare width mismatch) fall to the runtime helper.
-    slowCase.append(branchTest32(Zero, Address(implGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    slowCase.append(branchTest64(Zero, scratchGPR, TrustedImm32(StringImpl::flagIs8Bit())));
 
     // Anchor implGPR at the start of the matched window: data[0] for startsWith, or
     // data[length - searchLength] for endsWith.
-    loadPtr(Address(implGPR, StringImpl::dataOffset()), implGPR);
     Label haveCharacters = label();
     if (!isStartsWith) {
         addPtr(lengthGPR, implGPR);
@@ -18334,8 +18657,8 @@ void SpeculativeJIT::compileStringStartsOrEndsWithConstant(Node* node, bool isSt
     load64(Address(baseGPR, JSRopeString::offsetOfFiber1Lower()), implGPR);
     and64(TrustedImm64(JSRopeString::CompactFibers::addressMask), implGPR);
     loadPtr(Address(implGPR, JSString::offsetOfValue()), implGPR);
-    slowCase.append(branchTest32(Zero, Address(implGPR, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
-    loadPtr(Address(implGPR, StringImpl::dataOffset()), implGPR);
+    loadPair64(implGPR, TrustedImm32(StringImpl::stateOffset()), scratchGPR, implGPR);
+    slowCase.append(branchTest64(Zero, scratchGPR, TrustedImm32(StringImpl::flagIs8Bit())));
     load32(Address(baseGPR, JSRopeString::offsetOfFiber2Lower()), scratchGPR);
     addPtr(scratchGPR, implGPR);
     jump().linkTo(haveCharacters, this);
@@ -18360,7 +18683,7 @@ void SpeculativeJIT::compileStringStartsOrEndsWith(Node* node)
     bool isStartsWith = node->op() == StringStartsWith;
 
     if (!node->child3()) {
-        String search = node->child2()->tryGetString(m_graph);
+        String search = node->child2()->tryGetString();
         if (!search.isNull() && search.length() >= 1 && search.length() <= maxConstantSearchLength && search.is8Bit()) {
             compileStringStartsOrEndsWithConstant(node, isStartsWith, search.span8());
             return;

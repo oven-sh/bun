@@ -45,8 +45,9 @@ namespace {
 class PutStackSinkingPhase : public Phase {
     static constexpr bool verbose = false;
 public:
-    PutStackSinkingPhase(Graph& graph)
+    PutStackSinkingPhase(Graph& graph, bool* didIntroduceValueNodes)
         : Phase(graph, "PutStack sinking"_s)
+        , m_didIntroduceValueNodes(didIntroduceValueNodes)
     {
     }
     
@@ -71,6 +72,18 @@ public:
         // https://bugs.webkit.org/show_bug.cgi?id=145296
         
         dataLogIf(verbose, "Graph before PutStack sinking:\n", m_graph);
+
+        auto hasPutStack = [&] {
+            for (BasicBlock* block : m_graph.blocksInNaturalOrder()) {
+                for (Node* node : *block) {
+                    if (node->op() == PutStack)
+                        return true;
+                }
+            }
+            return false;
+        };
+        if (!hasPutStack())
+            return false;
 
         m_graph.ensureSSADominators();
         
@@ -393,6 +406,8 @@ public:
                 
                 Node* phiNode = m_graph.addNode(SpecHeapTop, Phi, block->at(0)->origin.withInvalidExit());
                 phiNode->mergeFlags(resultFor(format));
+                if (m_didIntroduceValueNodes)
+                    *m_didIntroduceValueNodes = true;
                 return phiNode;
             });
         
@@ -451,6 +466,8 @@ public:
                     Node* incoming = mapping.operand(data->operand);
                     node->child1() = incoming->defaultEdge();
                     node->convertToIdentity();
+                    if (m_didIntroduceValueNodes)
+                        *m_didIntroduceValueNodes = true;
                     break;
                 }
 
@@ -543,6 +560,8 @@ public:
                             upsilonInsertionPoint, SpecNone, GetStack, upsilonOrigin,
                             OpInfo(m_graph.m_stackAccessData.add(operand, format)));
                         incoming->setResult(resultFor(format));
+                        if (m_didIntroduceValueNodes)
+                            *m_didIntroduceValueNodes = true;
                     }
                     
                     insertionSet.insertNode(
@@ -607,13 +626,16 @@ public:
         dataLogIf(verbose, "Graph after PutStack sinking:\n", m_graph);
         return true;
     }
+
+private:
+    bool* m_didIntroduceValueNodes;
 };
 
 } // anonymous namespace
     
-bool performPutStackSinking(Graph& graph)
+bool performPutStackSinking(Graph& graph, bool* didIntroduceValueNodes)
 {
-    return runPhase<PutStackSinkingPhase>(graph);
+    return runPhase<PutStackSinkingPhase>(graph, didIntroduceValueNodes);
 }
 
 } // namespace JSC::DFG

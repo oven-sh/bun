@@ -83,7 +83,9 @@ static uint32_t expectedVMCount = 0;
 static DebugServer* debugServer = nullptr;
 static ExecutionHandler* executionHandler = nullptr;
 UNUSED_FUNCTION static const TestScript* currentScript = nullptr;
-UNUSED_FUNCTION bool doneTesting = false;
+UNUSED_FUNCTION std::atomic<bool> doneTesting = false;
+UNUSED_FUNCTION std::atomic<bool> vmDestructionIsHeld = false;
+UNUSED_FUNCTION std::atomic<bool> releaseVMDestruction = false;
 
 #define VLOG(...) dataLogLnIf(verboseLogging, __VA_ARGS__)
 #define TEST_LOG(...) dataLogLn(__VA_ARGS__)
@@ -149,7 +151,7 @@ static void switchTarget(VM* newDebuggee)
 // The address LLDB would install a site at for this instance's view of the callee's entry.
 static JSC::Wasm::VirtualAddress entryAddress(JSWebAssemblyInstance* instance, JSC::Wasm::IPIntCallee* callee)
 {
-    return JSC::Wasm::VirtualAddress::toVirtual(instance, callee->functionIndex(), callee->bytecode());
+    return JSC::Wasm::VirtualAddress::toVirtual(instance, callee->functionIndex(), callee->firstOpcode());
 }
 
 // Installs a site at every function entry of every live instance, the way LLDB does once a symbol
@@ -178,7 +180,7 @@ static void setBreakpointsAtAllFunctionEntries()
             auto callee = instance->calleeGroup()->ipintCalleeFromFunctionIndexSpace(spaceIndex);
             // Instances of one module share the bytecode a site patches, but each instance needs a
             // site of its own: a site only stops the instance its address names.
-            breakpointManager->setBreakpointAt(entryAddress(instance, callee.ptr()), moduleInfo, const_cast<uint8_t*>(callee->bytecode()));
+            breakpointManager->setBreakpointAt(entryAddress(instance, callee.ptr()), moduleInfo, const_cast<uint8_t*>(callee->firstOpcode()));
             count++;
         }
     }
@@ -496,11 +498,11 @@ static void testSharedBytecodeBreakpoints()
             auto callee = instance->calleeGroup()->ipintCalleeFromFunctionIndexSpace(spaceIndex);
 
             if (!sharedPC) {
-                sharedPC = callee->bytecode();
+                sharedPC = callee->firstOpcode();
                 owner = &moduleInfo;
                 originalBytecode = *sharedPC;
             } else
-                CHECK(sharedPC == callee->bytecode(), "Instances of module ", RawPointer(pair.key), " should share function 0's bytecode");
+                CHECK(sharedPC == callee->firstOpcode(), "Instances of module ", RawPointer(pair.key), " should share function 0's bytecode");
 
             // Instance-scoped addresses, one shared patch.
             auto address = entryAddress(instance, callee.ptr());
@@ -639,7 +641,7 @@ static void testPatchLifetime()
     FunctionSpaceIndex spaceIndex = moduleInfo.toSpaceIndex(JSC::Wasm::FunctionCodeIndex(0));
     auto callee = instance->calleeGroup()->ipintCalleeFromFunctionIndexSpace(spaceIndex);
     auto address = entryAddress(instance, callee.ptr());
-    uint8_t* pc = const_cast<uint8_t*>(callee->bytecode());
+    uint8_t* pc = const_cast<uint8_t*>(callee->firstOpcode());
     const uint8_t originalBytecode = *pc;
 
     CHECK(!breakpointManager->removeBreakpointAt(address), "Removing an address that holds no site should report there was nothing to remove");
@@ -682,6 +684,9 @@ static void waitForVMCleanupFromPreviousTest()
     });
 
     CHECK(cleanedUp, "VMs not cleaned up within timeout (count: ", VMManager::info().numberOfVMs, ")");
+    // Clear the exit flag only after every VM is gone. An agent that hasn't polled $.shouldExit() yet
+    // would never see the flag and would loop forever.
+    doneTesting = false;
     TEST_LOG("All VMs cleaned up successfully");
 }
 
@@ -738,7 +743,34 @@ static void cleanupAfterScript(const TestScript& script, RefPtr<Thread>& workerT
     doneTesting = true;
     workerThread->waitForCompletion();
     executionHandler->reset();
-    doneTesting = false;
+}
+
+// A stop while a worker's ~VM() has left VMManager but not yet destroyed its instances must not expose them.
+void testInstanceOfVMBeingDestroyed()
+{
+    TEST_LOG("\n=== Instance Of A VM Being Destroyed ===");
+    uint32_t initialFailures = failuresFound;
+
+    waitForConditionAndCheck("The worker's ~VM() should be held in heap shutdown"_s, [] {
+        return vmDestructionIsHeld.load();
+    });
+    interrupt();
+
+    ModuleManager& moduleManager = debugServer->moduleManager();
+    unsigned liveInstances = 0;
+    for (uint32_t instanceId = 0; instanceId < moduleManager.nextInstanceId(); ++instanceId) {
+        if (moduleManager.jsInstance(instanceId))
+            liveInstances++;
+    }
+    CHECK(liveInstances == 1, "Only the main VM's instance should be live, got ", liveInstances);
+
+    resume();
+    releaseVMDestruction = true;
+    waitForConditionAndCheck("The worker's ~VM() should resume"_s, [] {
+        return !vmDestructionIsHeld.load();
+    });
+    releaseVMDestruction = false;
+    TEST_LOG(failuresFound == initialFailures ? "PASS" : "FAIL");
 }
 
 // ========== MAIN TEST RUNNER ==========
@@ -754,6 +786,7 @@ UNUSED_FUNCTION static int runTests()
     int totalFailures = 0;
 
     setupTestEnvironment(debugServer, executionHandler);
+    CHECK(JSC::Options::enableWasmDebugger() && !JSC::Options::useWasmIPIntLazyParsing(), "enableWasmDebugger must disable lazy IPInt parsing");
     auto scripts = TestScripts::getTestScripts();
 
     for (const auto& script : scripts) {
@@ -772,14 +805,18 @@ UNUSED_FUNCTION static int runTests()
         RefPtr<Thread> workerThread;
         RELEASE_ASSERT(setupScriptAndWaitForVMs(script, workerThread));
 
-        testRapidInterruptResumeCycles();
-        testVMContextSwitching();
-        testBreakpointContinueCycles();
-        testBreakpointSingleStepping();
-        testContinueRunsOnlyContinueThread();
-        testInstanceScopedAddressing();
-        testPatchLifetime();
-        testSharedBytecodeBreakpoints();
+        if (script.specificTest)
+            script.specificTest();
+        else {
+            testRapidInterruptResumeCycles();
+            testVMContextSwitching();
+            testBreakpointContinueCycles();
+            testBreakpointSingleStepping();
+            testContinueRunsOnlyContinueThread();
+            testInstanceScopedAddressing();
+            testPatchLifetime();
+            testSharedBytecodeBreakpoints();
+        }
 
         cleanupAfterScript(script, workerThread);
 

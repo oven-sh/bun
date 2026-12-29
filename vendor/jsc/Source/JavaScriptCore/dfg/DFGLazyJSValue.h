@@ -31,6 +31,7 @@
 #include "DFGFrozenValue.h"
 #include "GPRInfo.h"
 #include "SpeculatedType.h"
+#include <wtf/text/AtomStringImpl.h>
 #include <wtf/text/StringImpl.h>
 
 namespace JSC {
@@ -47,11 +48,11 @@ class Plan;
 
 class LazyJSValue {
 public:
+    static constexpr unsigned ginormousStringLength = 10000;
+
     enum LazinessKind {
         KnownValue,
-        SingleCharacterString,
-        KnownStringImpl,
-        NewStringImpl
+        KnownStringImpl
     };
 
     LazyJSValue(FrozenValue* value = FrozenValue::emptySingleton())
@@ -59,15 +60,7 @@ public:
     {
         u.value = value;
     }
-    
-    static LazyJSValue singleCharacterString(char16_t character)
-    {
-        LazyJSValue result;
-        result.m_kind = SingleCharacterString;
-        result.u.character = character;
-        return result;
-    }
-    
+
     static LazyJSValue knownStringImpl(AtomStringImpl* string)
     {
         LazyJSValue result;
@@ -76,56 +69,60 @@ public:
         return result;
     }
 
+    static LazyJSValue knownStringImpl(Graph&, char16_t);
     static LazyJSValue newString(Graph&, const String&);
 
     LazinessKind kind() const { return m_kind; }
-    SpeculatedType speculatedType() const { return kind() == KnownValue ? SpecBytecodeTop : SpecString; }
-    
+    SpeculatedType speculatedType() const
+    {
+        switch (m_kind) {
+        case KnownValue:
+            return value()->value() ? speculationFromValue(value()->value()) : SpecBytecodeTop;
+        case KnownStringImpl:
+            return SpecStringIdent;
+        }
+        RELEASE_ASSERT_NOT_REACHED();
+        return SpecBytecodeTop;
+    }
+
     FrozenValue* tryGetValue(Graph&) const
     {
         if (m_kind == KnownValue)
             return value();
         return nullptr;
     }
-    
+
     JSValue getValue(VM&) const;
-    
+
     FrozenValue* value() const
     {
         ASSERT(m_kind == KnownValue);
         return u.value;
     }
-    
-    char16_t character() const
-    {
-        ASSERT(m_kind == SingleCharacterString);
-        return u.character;
-    }
 
-    String tryGetString(Graph&) const;
-    
-    StringImpl* stringImpl() const
+    String tryGetString(unsigned maxLength = ginormousStringLength) const;
+
+    AtomStringImpl* stringImpl() const
     {
-        ASSERT(m_kind == KnownStringImpl || m_kind == NewStringImpl);
+        ASSERT(m_kind == KnownStringImpl);
         return u.stringImpl;
     }
 
     TriState strictEqual(const LazyJSValue& other) const;
-    
+
     NODELETE uintptr_t switchLookupValue(SwitchKind) const;
 
     void emit(CCallHelpers&, GPRReg, Plan&) const;
-    
+
     void dump(PrintStream&) const;
     void dumpInContext(PrintStream&, DumpContext*) const;
-    
+
 private:
-    NODELETE const StringImpl* tryGetStringImpl() const;
-    
+    NODELETE StringImpl* tryGetStringImpl() const;
+
     union {
         FrozenValue* value;
-        char16_t character;
-        StringImpl* stringImpl;
+        AtomStringImpl* stringImpl;
     } u;
     LazinessKind m_kind;
 };

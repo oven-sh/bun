@@ -62,9 +62,9 @@ Allocator CompleteSubspace::allocatorForSlow(size_t size)
     // just-as-good solution would be to return null if we're in the JIT since the JIT treats null
     // allocator as "please always take the slow path". But, that could lead to performance
     // surprises and the algorithm here is pretty easy. Only this code has to hold the lock, to
-    // prevent simultaneously BlockDirectory creations from multiple threads. This code ensures
-    // that any "forEachAllocator" traversals will only see this allocator after it's initialized
-    // enough: it will have 
+    // prevent simultaneously BlockDirectory creations from multiple threads. Readers that do not take
+    // the lock, such as allocatorFor() on JIT threads and "forEachAllocator" traversals, must only see
+    // this allocator after it is fully initialized.
     Locker locker { m_space.directoryLock() };
     if (Allocator allocator = m_allocatorForSizeStep[index])
         return allocator;

@@ -53,6 +53,7 @@ namespace Inspector {
 class AsyncStackTrace;
 class InjectedScript;
 class InjectedScriptManager;
+class ScriptCallStack;
 
 class JS_EXPORT_PRIVATE InspectorDebuggerAgent
     : public InspectorAgentBase
@@ -125,8 +126,8 @@ public:
     void applyBreakpoints(JSC::CodeBlock*) final;
     void breakpointActionSound(JSC::BreakpointActionID) final;
     void breakpointActionProbe(JSC::JSGlobalObject*, JSC::BreakpointActionID, unsigned batchId, unsigned sampleId, JSC::JSValue sample) final;
-    void didDeferBreakpointPause(JSC::BreakpointID) final;
     void didDropPauseAtNextOpportunity() final;
+    void didStepEndInAnotherDebugger() final;
 
     NODELETE bool isPaused() const;
     NODELETE bool breakpointsActive() const;
@@ -144,10 +145,12 @@ public:
     };
 
     void didScheduleAsyncCall(JSC::JSGlobalObject*, AsyncCallType, uint64_t callbackId, bool singleShot);
+    void didScheduleAsyncCall(Ref<ScriptCallStack>&&, AsyncCallType, uint64_t callbackId, bool singleShot, RefPtr<AsyncStackTrace>&& parent);
     void didCancelAsyncCall(AsyncCallType, uint64_t callbackId);
     void willDispatchAsyncCall(AsyncCallType, uint64_t callbackId);
     void didDispatchAsyncCall(AsyncCallType, uint64_t callbackId);
     AsyncStackTrace* currentParentStackTrace() const;
+    int asyncStackTraceDepth() const { return m_asyncStackTraceDepth; }
 
     void schedulePauseAtNextOpportunity(DebuggerFrontendDispatcher::Reason, RefPtr<JSON::Object>&& data = nullptr);
     void cancelPauseAtNextOpportunity();
@@ -175,7 +178,7 @@ protected:
 
     Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::optional<bool> /* wasThrown */, std::optional<int> /* savedResultIndex */>> evaluateOnCallFrame(InjectedScript&, const Protocol::Debugger::CallFrameId&, const String& expression, const String& objectGroup, std::optional<bool>&& includeCommandLineAPI, std::optional<bool>&& doNotPauseOnExceptionsAndMuteConsole, std::optional<bool>&& returnByValue, std::optional<bool>&& generatePreview, std::optional<bool>&& saveResult, std::optional<bool>&& emulateUserGesture);
 
-    InjectedScriptManager& injectedScriptManager() const { return m_injectedScriptManager; }
+    InjectedScriptManager& injectedScriptManager() const LIFETIME_BOUND { return m_injectedScriptManager; }
     virtual InjectedScript injectedScriptForEval(Protocol::ErrorString&, std::optional<Protocol::Runtime::ExecutionContextId>&&) = 0;
 
     JSC::Debugger& debugger() { return m_debugger; }
@@ -239,6 +242,7 @@ private:
     void clearPauseDetails();
     void clearExceptionValue();
     void clearAsyncStackTraceData();
+    void removeActiveAsyncCalls();
 
     enum class ShouldDispatchResumed { No, WhenIdle, WhenContinued };
     void registerIdleHandler();

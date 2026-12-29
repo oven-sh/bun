@@ -14,9 +14,14 @@
 #include <cstddef>
 #include <optional>
 #include <span>
+#include <wtf/HashMap.h>
+#include <wtf/Lock.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/text/AtomStringImpl.h>
+#include <wtf/text/StringHash.h>
 #include <wtf/text/StringImpl.h>
 #include <wtf/text/StringView.h>
+#include <wtf/text/SymbolImpl.h>
 #include <wtf/text/UniquedStringImpl.h>
 #include <memory>
 #include <wtf/Noncopyable.h>
@@ -44,7 +49,6 @@ struct ImageString {
     static constexpr uint32_t hasNoHeaderFlag = 1u << 27;
     static constexpr uint32_t hasTextFlag = 1u << 28;
     static constexpr uint32_t hasListedHashFlag = 1u << 29;
-    static constexpr uint32_t isShorterThanTwoFlag = 1u << 30;
     static constexpr uint32_t isCodedFlag = 1u << 31;
 
     bool hasText() const { return !!location; }
@@ -134,14 +138,13 @@ inline ImageLongString ImageString::range(std::span<const ImageLongString> longS
 }
 
 struct ImageStringRecord {
-    static ImageStringRecord create(uint32_t rangeOrIndex, uint32_t hash, bool is16Bit, bool isAtom)
+    static ImageStringRecord create(uint32_t rangeOrIndex, uint32_t hash, bool is16Bit)
     {
-        return { rangeOrIndex, hash | ImageString::hasTextFlag | (is16Bit ? ImageString::is16BitFlag : 0) | (isAtom ? ImageString::isAtomFlag : 0) };
+        return { rangeOrIndex, hash | ImageString::hasTextFlag | (is16Bit ? ImageString::is16BitFlag : 0) };
     }
 
     bool hasText() const { return !!hashAndFlags; }
     bool is16Bit() const { return hashAndFlags & ImageString::is16BitFlag; }
-    bool isAtom() const { return hashAndFlags & ImageString::isAtomFlag; }
     uint32_t hash() const { return hashAndFlags & ImageString::hashMask; }
 
     uint32_t rangeOrIndex;
@@ -150,34 +153,33 @@ struct ImageStringRecord {
 static_assert(sizeof(ImageStringRecord) == 8 && isImageRecord<ImageStringRecord>);
 
 struct ImageStringHeader {
-    static ImageStringHeader create(uint64_t characters, uint32_t length, uint32_t hash, bool is16Bit, StringImpl::StringKind kind)
+    static ImageStringHeader create(uint64_t characters, uint32_t length, uint32_t hash, bool is16Bit)
     {
-        return { StringImpl::refCountOfStaticString(), length, characters, StringImpl::hashAndFlagsOfStaticString(hash, !is16Bit, kind), 0 };
+        return { StringImpl::hashAndFlagsOfStaticString(hash, !is16Bit), StringImpl::refCountOfStaticString(), characters, length, 0 };
     }
 
     uint32_t hash() const { return hashAndFlags >> StringImpl::s_flagCount; }
     bool is8Bit() const { return hashAndFlags & StringImpl::flagIs8Bit(); }
 
-    uint32_t refCount;
-    uint32_t length;
-    uint64_t characters;
     uint32_t hashAndFlags;
+    uint32_t refCount;
+    uint64_t characters;
+    uint32_t length;
     uint32_t unused;
 };
 static_assert(sizeof(ImageStringHeader) == sizeof(StringImpl) && alignof(ImageStringHeader) == alignof(StringImpl) && isImageRecord<ImageStringHeader>);
-static_assert(offsetof(ImageStringHeader, length) == static_cast<size_t>(StringImpl::lengthMemoryOffset()));
+static_assert(offsetof(ImageStringHeader, hashAndFlags) == StringImpl::hashAndFlagsOffset() && offsetof(ImageStringHeader, refCount) == StringImpl::refCountOffset());
 static_assert(offsetof(ImageStringHeader, characters) == StringImpl::dataOffset());
-static_assert(offsetof(ImageStringHeader, hashAndFlags) == StringImpl::flagsOffset());
+static_assert(offsetof(ImageStringHeader, length) == static_cast<size_t>(StringImpl::lengthMemoryOffset()));
 
 constexpr unsigned flagIsInImage = 1u << 7;
-static_assert(StringImpl::hashAndFlagsOfStaticString(0, false, StringImpl::StringNormal) & flagIsInImage);
+static_assert(StringImpl::hashAndFlagsOfStaticString(0, false) & flagIsInImage);
 static_assert(!(flagIsInImage & (StringImpl::flagIs8Bit() | StringImpl::flagIsAtom() | StringImpl::flagIsSymbol())));
 constexpr unsigned flagsOfUniqueTexts = StringImpl::flagIsAtom() | flagIsInImage;
 
 struct LazyStringHeader {
     ImageStringHeader header;
-    uint32_t number;
-    uint32_t unused;
+    uint64_t unused;
 };
 static_assert(sizeof(LazyStringHeader) == 32 && !offsetof(LazyStringHeader, header));
 
@@ -257,11 +259,18 @@ inline ImageIdentifierWord ImageIdentifier::word(uint32_t textNumberPlusOne) con
     return { textNumberPlusOne | kindBitsInPlace | static_cast<uint32_t>(nameClass()) << nameClassShift };
 }
 
+// Null until the uid of its identifier is asked for. Then it holds that uid, with a reference, for as long as the image lives.
+using IdentifierSlot = std::atomic<UniquedStringImpl*>;
+static_assert(sizeof(IdentifierSlot) == sizeof(void*) && IdentifierSlot::is_always_lock_free);
+
 class ImageText {
     WTF_MAKE_NONCOPYABLE(ImageText);
 public:
     JS_EXPORT_PRIVATE explicit ImageText(const Image&);
     JS_EXPORT_PRIVATE ~ImageText();
+
+    // A published image lives as long as the process, so an atom made for it from then on points at its characters.
+    void willBePublished() { m_aliasesCharacters = true; }
 
     uint32_t numberOfStrings() const { return endOfStringsWithWords() + m_numberOfCodedTexts; }
     uint32_t endOfStringsWithWords() const { return m_endOfIdentifiers + static_cast<uint32_t>(m_strings.size()); }
@@ -280,18 +289,7 @@ public:
         return { ImageString::hasTextFlag | ImageString::hasNoHeaderFlag | ImageString::isCodedFlag | (number - endOfStringsWithWords()) };
     }
     StringView view(StringID string) const { return view(wordOf(string)); }
-    ALWAYS_INLINE StringView viewInline(StringID string) const
-    {
-        ImageStringWord word = wordOf(string);
-#if !ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        if ((word.bits & (ImageString::hasTextFlag | ImageString::hasNoHeaderFlag)) == ImageString::hasTextFlag) [[likely]] {
-            const ImageStringHeader& header = headerAt(word.number());
-            if (header.length && header.is8Bit()) [[likely]]
-                return StringView(unsafeMakeSpan(std::bit_cast<const Latin1Character*>(header.characters), header.length));
-        }
-#endif
-        return view(word);
-    }
+    ALWAYS_INLINE StringView viewInline(StringID string) const { return view(wordOf(string)); }
     unsigned hash(StringID string) const { return hash(wordOf(string)); }
     JS_EXPORT_PRIVATE bool equals(StringID, StringView) const;
     String createString(StringID string) const { return createString(wordOf(string)); }
@@ -314,20 +312,29 @@ public:
         word.bits |= word.kind() == PropertyKeyKind::Text ? (number ? number + 1 : 0) : textOfListedIdentifier(number);
         return word;
     }
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
+
+    // Number to uid and back. Any thread may call these, with or without a VM.
+    IdentifierSlot* identifierSlots() const { return m_identifierSlots; }
+    bool hasCharacters(uint32_t number) const { return m_stringRecords[number].hasText(); }
+    ALWAYS_INLINE UniquedStringImpl* tryGetUid(uint32_t number) const;
+    ALWAYS_INLINE AtomStringImpl& atom(uint32_t number) const;
+    // For the uid of a name that the caller holds: a symbol, the empty atom, the atom of the name's text. Returns what the slot holds.
+    JS_EXPORT_PRIVATE UniquedStringImpl& publishUid(uint32_t number, UniquedStringImpl&) const;
+    JS_EXPORT_PRIVATE std::optional<uint32_t> numberOfAtom(AtomStringImpl&) const;
+    JS_EXPORT_PRIVATE std::optional<uint32_t> numberOfText(StringView, unsigned hash) const;
+    // Null for the empty text and for a text that is no name of the image. Else the name's slot is filled from here on.
+    JS_EXPORT_PRIVATE AtomStringImpl* atomOfText(StringView, unsigned hash) const;
+    Ref<PrivateSymbolImpl> ownPrivateName(const String& text) const;
+
     std::span<const ImageStringRecord> stringRecords() const { return m_stringRecords; }
     StringView recordView(uint32_t number) const { return view(m_stringRecords[number]); }
     StringView view(const ImageStringRecord&) const;
     StringImpl* tryGetLazyHeader(uint32_t number) const;
     StringImpl& ensureLazyHeader(uint32_t number) const;
-    std::optional<uint32_t> lazyHeaderNumber(const StringImpl&) const;
     const uint32_t* lazyHeaderOffsets() const { return reinterpret_cast<const uint32_t*>(m_lazyHeaderOffsets); }
     uint8_t* lazyHeaders() const { return m_lazyHeaders; }
     size_t lazyHeadersCapacity() const { return (m_stringRecords.size() + 1) * sizeof(LazyStringHeader); }
     JS_EXPORT_PRIVATE size_t lazyHeadersSize() const;
-#else
-    UniquedStringImpl* identifierAtoms() const { return reinterpret_cast<UniquedStringImpl*>(const_cast<ImageStringHeader*>(m_stringHeaders.data())); }
-#endif
     ImageStringWord stringConstant(uint32_t number) const { return number < m_hashesOfPlacedConstants.size() ? ImageStringWord::ofPlacedConstant(number) : ImageStringWord { m_stringConstants[number] }; }
     std::span<const uint32_t> hashesOfPlacedConstants() const { return m_hashesOfPlacedConstants; }
     std::span<const Latin1Character> charactersAt(uint32_t place, uint32_t length) const { return byteCast<Latin1Character>(m_text.subspan(place, length)); }
@@ -336,14 +343,14 @@ public:
 private:
     static bool hasHeader(ImageStringWord word) { return !word.hasText() || word.hasHeader(); }
     StringImpl* headerOf(ImageStringWord) const;
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
+    JS_EXPORT_PRIVATE AtomStringImpl& atomSlow(uint32_t number) const;
+    size_t identifierSlotsSize() const;
     ImageLongString rangeFor(const ImageStringRecord&) const;
     JS_EXPORT_PRIVATE StringImpl& createLazyHeader(uint32_t number) const;
     size_t lazyHeaderOffsetsSize() const;
     size_t lazyHeadersReservationSize() const;
 
     static constexpr size_t lazyHeadersAlignment = 2 * MB;
-#endif
     String createStringWithoutHeader(ImageStringWord) const;
     String createStringOfCodedText(ImageStringWord) const;
     JS_EXPORT_PRIVATE uint32_t textOfListedIdentifier(uint32_t number) const;
@@ -351,6 +358,8 @@ private:
 
     struct DecodedTexts;
 
+    // Asked for its program tables at each call: an image that a test forges has none.
+    const Image& m_image;
     const uint32_t m_endOfIdentifiers;
     std::span<const ImageStringWord> m_strings;
     std::span<const uint8_t> m_codedTexts;
@@ -362,20 +371,17 @@ private:
     std::span<const ImageOtherIdentifier> m_otherIdentifiers;
     std::span<const uint32_t> m_stringConstants;
     std::span<const uint32_t> m_hashesOfPlacedConstants;
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     std::span<const ImageStringRecord> m_stringRecords;
+    IdentifierSlot* m_identifierSlots { nullptr };
+    // The headers of the strings that have a record and are no identifiers.
     std::atomic<uint32_t>* m_lazyHeaderOffsets { nullptr };
     uint8_t* m_lazyHeaders { nullptr };
     void* m_lazyHeadersReservation { nullptr };
-#else
-    const ImageStringHeader& headerAt(uint32_t number) const { return m_stringHeaders.data()[number]; }
-
-    std::span<const ImageStringHeader> m_stringHeaders;
-    uint64_t m_addressOfText { 0 };
-#endif
+    bool m_aliasesCharacters { false };
+    mutable Lock m_ownPrivateNamesLock;
+    mutable HashMap<String, Ref<PrivateSymbolImpl>> m_ownPrivateNames WTF_GUARDED_BY_LOCK(m_ownPrivateNamesLock);
 };
 
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
 inline ImageLongString ImageText::rangeFor(const ImageStringRecord& record) const
 {
     if (uint32_t length = record.rangeOrIndex & ImageString::lengthMask) [[likely]]
@@ -407,43 +413,33 @@ inline StringImpl& ImageText::ensureLazyHeader(uint32_t number) const
     return createLazyHeader(number);
 }
 
-inline std::optional<uint32_t> ImageText::lazyHeaderNumber(const StringImpl& string) const
+ALWAYS_INLINE UniquedStringImpl* ImageText::tryGetUid(uint32_t number) const
 {
-    uintptr_t offset = std::bit_cast<uintptr_t>(&string) - std::bit_cast<uintptr_t>(m_lazyHeaders);
-    if (offset >= lazyHeadersCapacity())
-        return std::nullopt;
-    return reinterpret_cast<const LazyStringHeader&>(string).number;
+    ASSERT(number < m_endOfIdentifiers);
+    return m_identifierSlots[number].load(std::memory_order_acquire);
 }
-#endif
+
+// The slot of a text name with characters holds nothing but the atom of the process for those characters.
+ALWAYS_INLINE AtomStringImpl& ImageText::atom(uint32_t number) const
+{
+    ASSERT(number < m_endOfIdentifiers && hasCharacters(number));
+    if (UniquedStringImpl* uid = tryGetUid(number)) [[likely]]
+        return static_cast<AtomStringImpl&>(*uid);
+    return atomSlow(number);
+}
 
 inline StringImpl* ImageText::tryGetHeader(ImageStringWord word) const
 {
     if (!word.hasHeader())
         return nullptr;
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     if (rangeFor(m_stringRecords[word.number()]).length < 2)
         return nullptr;
-    if (word.isAtom() && !word.hasIdentifierNumber())
+    if (word.hasIdentifierNumber())
+        return &atom(word.number());
+    if (word.isAtom())
         return nullptr;
     return &ensureLazyHeader(word.number());
-#else
-    const ImageStringHeader& header = headerAt(word.number());
-    if (header.length < 2)
-        return nullptr;
-    auto* impl = reinterpret_cast<StringImpl*>(const_cast<ImageStringHeader*>(&header));
-    if (word.isAtom() && !impl->isAtom())
-        return nullptr;
-    return impl;
-#endif
 }
-
-JS_EXPORT_PRIVATE void relocateImage(std::span<uint8_t> image, uint64_t address);
-
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-[[nodiscard]] inline bool relocateLoadedImage(std::span<const uint8_t>) { return true; }
-#else
-[[nodiscard]] JS_EXPORT_PRIVATE bool relocateLoadedImage(std::span<const uint8_t> image);
-#endif
 
 } } // namespace JSC::AOT
 

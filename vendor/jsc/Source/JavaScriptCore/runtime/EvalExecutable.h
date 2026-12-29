@@ -73,7 +73,7 @@ public:
 
     unsigned numTopLevelFunctionDecls() { return unlinkedCodeBlock()->numberOfFunctionDecls(); }
     std::span<const WriteBarrier<UnlinkedFunctionExecutable>> topLevelFunctionDecls() const { return unlinkedCodeBlock()->functionDecls(); }
-    bool allowDirectEvalCache() const { return unlinkedCodeBlock()->allowDirectEvalCache(); }
+    bool canShareExecutable() const { return unlinkedCodeBlock()->canShareExecutable(); }
     NeedsClassFieldInitializer needsClassFieldInitializer() const { return static_cast<NeedsClassFieldInitializer>(m_needsClassFieldInitializer); }
     PrivateBrandRequirement privateBrandRequirement() const { return static_cast<PrivateBrandRequirement>(m_privateBrandRequirement); }
     TemplateObjectMap& ensureTemplateObjectMap(VM&);

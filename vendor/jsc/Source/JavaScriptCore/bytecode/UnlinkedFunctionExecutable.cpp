@@ -122,13 +122,14 @@ UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(VM& vm, Structure* struct
     , m_inlineAttribute(static_cast<unsigned>(inlineAttribute))
     , m_evalContextType(static_cast<unsigned>(evalContextType))
     , m_hasName(!!node->ident())
+    , m_isInferredName(false)
     , m_isClass(false)
     , m_nameIsDeferred(false)
     , m_membersAreDeferred(false)
     , m_scalarsAreDeferred(false)
     , m_unlinkedCodeBlockForCall()
     , m_unlinkedCodeBlockForConstruct()
-    , m_ecmaName(Identifier::fromUid(vm, node->ecmaName()))
+    , m_ecmaOrInferredName(Identifier::fromUid(vm, node->ecmaName()))
     , m_members(WTF::move(parentScopeTDZVariables))
 {
     ASSERT(!node->ident() || node->ident() == node->ecmaName());
@@ -151,13 +152,18 @@ UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(VM& vm, Structure* struct
         ensureRareData().m_generatorOrAsyncWrapperFunctionParameterNames = FixedVector<Identifier>(WTF::move(generatorOrAsyncWrapperFunctionParameterNames));
     if (parentPrivateNameEnvironment)
         ensureRareData().m_parentPrivateNameEnvironment = WTF::move(parentPrivateNameEnvironment);
+
+    if (m_ecmaOrInferredName.isNull()) {
+        m_ecmaOrInferredName = Identifier::fromUid(vm, node->inferredName());
+        m_isInferredName = !m_ecmaOrInferredName.isNull();
+    }
 }
 
 const Identifier& UnlinkedFunctionExecutable::name() const
 {
-    if (m_hasName)
+    if (m_hasName && !m_isInferredName)
         return ecmaName();
-    return vm().propertyNames->nullIdentifier;
+    return Identifiers::nullIdentifier();
 }
 
 UnlinkedFunctionExecutable::~UnlinkedFunctionExecutable()
@@ -213,7 +219,7 @@ SourceCode UnlinkedFunctionExecutable::linkedSourceCode(const SourceCode& passed
     return SourceCode(parentSource.provider(), startOffset, startOffset + m_sourceLength);
 }
 
-FunctionExecutable* UnlinkedFunctionExecutable::link(VM& vm, ScriptExecutable* topLevelExecutable, const SourceCode& passedParentSource, std::optional<int> overrideLineNumber, Intrinsic intrinsic, bool isInsideOrdinaryFunction)
+FunctionExecutable* UnlinkedFunctionExecutable::link(VM& vm, ScriptExecutable* topLevelExecutable, const SourceCode& passedParentSource, JSGlobalObject* globalObject, std::optional<int> overrideLineNumber, Intrinsic intrinsic, bool isInsideOrdinaryFunction)
 {
     SourceCode source = linkedSourceCode(passedParentSource);
     FunctionOverrides::OverrideInfo overrideInfo;
@@ -221,8 +227,11 @@ FunctionExecutable* UnlinkedFunctionExecutable::link(VM& vm, ScriptExecutable* t
     if (Options::functionOverrides()) [[unlikely]]
         hasFunctionOverride = FunctionOverrides::initializeOverrideFor(source, overrideInfo);
 
-    if (SourceProfiler::g_profilerHook) [[unlikely]]
-        SourceProfiler::profile(SourceProfiler::Type::Function, source);
+    ASSERT(globalObject || isBuiltinFunction() || isBuiltinDefaultClassConstructor());
+    if (SourceProfiler::isActive()) [[unlikely]] {
+        if (!isBuiltinFunction() && !isBuiltinDefaultClassConstructor())
+            SourceProfiler::profile(SourceProfiler::Type::Function, globalObject, source);
+    }
 
     FunctionExecutable* result = FunctionExecutable::create(vm, topLevelExecutable, source, this, intrinsic, isInsideOrdinaryFunction);
     if (m_singletonHasBeenInvalidated)

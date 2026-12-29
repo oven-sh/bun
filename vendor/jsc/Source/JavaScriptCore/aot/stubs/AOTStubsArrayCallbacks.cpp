@@ -840,8 +840,8 @@ void ElementTester::emitComparisonOfStrings(JumpList& passes, JumpList& fails, J
     jit.load32(Address(compared, StringImpl::lengthMemoryOffset()), length);
     const bool comparesBeginning = m_test == ElementTest::StartsWith;
     differ.append(jit.branch32(comparesBeginning ? CCallHelpers::Below : CCallHelpers::NotEqual, Address(value, StringImpl::lengthMemoryOffset()), length));
-    jit.load32(Address(compared, StringImpl::flagsOffset()), character);
-    jit.load32(Address(value, StringImpl::flagsOffset()), other);
+    jit.load32(Address(compared, StringImpl::hashAndFlagsOffset()), character);
+    jit.load32(Address(value, StringImpl::hashAndFlagsOffset()), other);
     jit.and32(other, character);
     if (!comparesBeginning)
         differ.append(jit.branchTest32(CCallHelpers::NonZero, character, TrustedImm32(StringImpl::flagIsAtom())));
@@ -1078,7 +1078,7 @@ static void searchString(StubAssembler& jit, const CallbackRegisters& registers,
     ColdParts coldParts;
     jit.loadPtr(Address(registers.operand, JSString::offsetOfValue()), value);
     bailouts.append(jit.branchIfRopeStringImpl(value));
-    isOtherString.append(jit.branchTest32(CCallHelpers::Zero, Address(value, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isOtherString.append(jit.branchTest32(CCallHelpers::Zero, Address(value, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load32(Address(value, StringImpl::lengthMemoryOffset()), length);
     isOtherString.append(jit.branchTest32(CCallHelpers::Zero, length));
     jit.loadPtr(Address(value, StringImpl::dataOffset()), characters);
@@ -1092,7 +1092,7 @@ static void searchString(StubAssembler& jit, const CallbackRegisters& registers,
     jit.loadPtr(Address(value, JSString::offsetOfValue()), value);
     bailouts.append(jit.branchIfRopeStringImpl(value));
     mismatches.append(jit.branch32(CCallHelpers::NotEqual, Address(value, StringImpl::lengthMemoryOffset()), length));
-    bailouts.append(jit.branchTest32(CCallHelpers::Zero, Address(value, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    bailouts.append(jit.branchTest32(CCallHelpers::Zero, Address(value, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(value, StringImpl::dataOffset()), value);
     jit.load8(BaseIndex(value, length, CCallHelpers::TimesOne, -1), character);
     Jump endsAlike = jit.branch32(CCallHelpers::Equal, character, lastCharacter);

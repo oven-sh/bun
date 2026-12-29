@@ -28,17 +28,82 @@
 
 #if ENABLE(LIB_JSC_TOOLS)
 
+#include "MyaCommandRegistry.h"
 #include "MyaHistoryCommands.h"
 #include "MyaPrintCommands.h"
+#include "MyaProcessCommands.h"
+#include "MyaShellCommands.h"
+#include "MyaSnapshotCommands.h"
 #include "MyaThreadCommands.h"
+#include <wtf/Assertions.h>
+#include <wtf/HashMap.h>
+#include <wtf/StdLibExtras.h>
+#include <wtf/text/StringHash.h>
+#include <wtf/text/WTFString.h>
 
 namespace Mya {
 
 void registerAllCommands(CommandRegistry& registry)
 {
-    registerHistoryCommands(registry);
-    registerPrintCommands(registry);
+    // The following are sorted in the order that we wish their commands to be
+    // presented in the top level help text. The order we want is generally in
+    // the order of commands a user would use in a typical workflow (upon entering
+    // mya) from top to bottom.
+
+    registerProcessCommands(registry);
+    registerSnapshotCommands(registry);
     registerThreadCommands(registry);
+    registerPrintCommands(registry);
+    registerHistoryCommands(registry);
+    registerShellCommands(registry);
+}
+
+static void reportDuplicate(ASCIILiteral name, ASCIILiteral primary, ASCIILiteral firstOwner, ASCIILiteral parentCommand)
+{
+    bool isAlias = !equalSpans(name.span(), primary.span());
+    if (parentCommand.isNull()) {
+        // Command case.
+        if (isAlias)
+            SAFE_FPRINTF(stderr, "mya: Duplicate command name '%s' (alias of '%s'); first used by '%s'\n", name, primary, firstOwner);
+        else
+            SAFE_FPRINTF(stderr, "mya: Duplicate command '%s'; first used by '%s'\n", name, firstOwner);
+        return;
+    }
+
+    // Sub-command case.
+    if (isAlias)
+        SAFE_FPRINTF(stderr, "mya: Duplicate sub-command name '%s' (alias of '%s') of command '%s'; first used by '%s'\n", name, primary, parentCommand, firstOwner);
+    else
+        SAFE_FPRINTF(stderr, "mya: Duplicate sub-command '%s' of command '%s'; first used by '%s'\n", name, parentCommand, firstOwner);
+}
+
+void verifyNoDuplicateCommands(const CommandRegistry& registry)
+{
+    bool foundDuplicate = false;
+
+    HashMap<String, ASCIILiteral> seenCommandNames;
+    for (auto& command : registry.commands()) {
+        for (auto name : command.names) {
+            auto result = seenCommandNames.add(String { name }, command.names[0]);
+            if (result.isNewEntry)
+                continue;
+            reportDuplicate(name, command.names[0], result.iterator->value, ASCIILiteral());
+            foundDuplicate = true;
+        }
+
+        HashMap<String, ASCIILiteral> seenSubcommandNames;
+        for (auto& subcommand : command.subcommands) {
+            for (auto name : subcommand.names) {
+                auto result = seenSubcommandNames.add(String { name }, subcommand.names[0]);
+                if (result.isNewEntry)
+                    continue;
+                reportDuplicate(name, subcommand.names[0], result.iterator->value, command.names[0]);
+                foundDuplicate = true;
+            }
+        }
+    }
+
+    RELEASE_ASSERT(!foundDuplicate);
 }
 
 } // namespace Mya

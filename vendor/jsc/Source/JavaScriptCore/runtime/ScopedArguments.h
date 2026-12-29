@@ -25,7 +25,7 @@
 
 #pragma once
 
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "GenericArgumentsImpl.h"
 #include "JSLexicalEnvironment.h"
 #include "Watchpoint.h"

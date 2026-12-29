@@ -38,6 +38,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include "WasmJS.h"
 #include "WasmMemory.h"
 #include "WasmOps.h"
+#include "WasmStreamingParser.h"
 #include <wtf/Lock.h>
 #include <wtf/SharedTask.h>
 #include <wtf/ThreadSafeRefCounted.h>
@@ -62,20 +63,20 @@ public:
     typedef void CallbackType(ValidationResult&&);
     using AsyncValidationCallback = RefPtr<SharedTask<CallbackType>>;
 
-    static ValidationResult validateSync(VM&, Vector<uint8_t>&& source);
-    static ValidationResult validateSync(VM&, std::span<const uint8_t> source);
-    static void validateAsync(VM&, Vector<uint8_t>&& source, Module::AsyncValidationCallback&&);
-    static void validateAsync(VM&, Vector<uint8_t>&& source, Name&& sourceURL, Module::AsyncValidationCallback&&);
+    static ValidationResult validateSync(VM&, Vector<uint8_t>&& source, ValidationMode);
+    static ValidationResult validateSync(VM&, std::span<const uint8_t> source, ValidationMode);
+    static void validateAsync(VM&, Vector<uint8_t>&& source, ValidationMode, Module::AsyncValidationCallback&&);
+    static void validateAsync(VM&, Vector<uint8_t>&& source, String&& sourceURL, ValidationMode, Module::AsyncValidationCallback&&);
     // Returns when the plan is complete. The calling thread compiles.
     static void completeSync(IPIntPlan&);
 
-    static Ref<Module> create(IPIntPlan& plan, Name&& sourceURL = { })
+    static Ref<Module> create(IPIntPlan& plan, String&& sourceURL = { })
     {
         return adoptRef(*new Module(plan, WTF::move(sourceURL)));
     }
 
     const Wasm::RTT& rttFromFunctionIndexSpace(FunctionSpaceIndex functionIndexSpace) const;
-    const Wasm::ModuleInformation& moduleInformation() const { return m_moduleInformation.get(); }
+    const Wasm::ModuleInformation& moduleInformation() const LIFETIME_BOUND { return m_moduleInformation.get(); }
 
     void applyCompileOptions(const WebAssemblyCompileOptions&);
 
@@ -91,7 +92,7 @@ public:
 
     CodePtr<WasmEntryPtrTag> importFunctionStub(FunctionSpaceIndex importFunctionNum) { return m_wasmToJSExitStubs[importFunctionNum].code(); }
 
-    IPIntCallees& ipintCallees() const { return m_ipintCallees.get(); }
+    IPIntCallees& ipintCallees() const LIFETIME_BOUND { return m_ipintCallees.get(); }
 
     Ref<Wasm::InstanceAnchor> registerAnchor(JSWebAssemblyInstance*);
 
@@ -100,7 +101,7 @@ public:
 private:
     Ref<CalleeGroup> getOrCreateCalleeGroup(VM&, MemoryMode);
 
-    Module(IPIntPlan&, Name&& sourceURL);
+    Module(IPIntPlan&, String&& sourceURL);
     const Ref<ModuleInformation> m_moduleInformation;
     RefPtr<CalleeGroup> m_calleeGroups[numberOfMemoryModes];
     const Ref<IPIntCallees> m_ipintCallees;

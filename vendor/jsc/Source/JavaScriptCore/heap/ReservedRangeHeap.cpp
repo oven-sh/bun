@@ -152,19 +152,10 @@ static size_t findUsedGranule(const BitVector& usedGranules, size_t position, si
     return result < usedGranules.size() ? result : granuleCount;
 }
 
-static void resizeGranuleBits(BitVector& bits, size_t size)
-{
-#if ASAN_ENABLED && OS(LINUX)
-    // BitVector stores its pointer shifted, so LeakSanitizer cannot follow it. A range is never destroyed.
-    __lsan::ScopedDisabler disabler;
-#endif
-    bits.ensureSize(size);
-}
-
 static void ensureGranuleBits(BitVector& bits, size_t end, size_t granuleCount)
 {
     if (end > bits.size())
-        resizeGranuleBits(bits, std::min(std::max(end, 2 * bits.size()), granuleCount));
+        bits.ensureSize(std::min(std::max(end, 2 * bits.size()), granuleCount));
 }
 
 static std::atomic<size_t> s_accessBorderCount { 0 };
@@ -394,7 +385,7 @@ ReservedRangeHeap::ReservedRangeHeap(uintptr_t start, size_t size, size_t reserv
     }
 
     size_t prefixGranuleCount = request.unusedPrefixSize / granuleSize;
-    resizeGranuleBits(m_usedGranules, prefixGranuleCount);
+    m_usedGranules.ensureSize(prefixGranuleCount);
     for (size_t index = 0; index < prefixGranuleCount; ++index)
         m_usedGranules.quickSet(index);
     m_firstGranuleToSearch = prefixGranuleCount;
@@ -691,6 +682,10 @@ void* ReservedRangeHeap::tryAllocateGranules(size_t size)
 #if ASAN_ENABLED
     __asan_unpoison_memory_region(result, count * granuleSize);
 #endif
+#if ASAN_ENABLED && OS(LINUX)
+    // Cells own memory from malloc, and LeakSanitizer does not look for pointers in memory from mmap.
+    __lsan_register_root_region(result, count * granuleSize);
+#endif
     return result;
 }
 
@@ -709,6 +704,9 @@ void ReservedRangeHeap::freeGranules(void* pointer)
             setAccess(first, count, false);
     }
 
+#if ASAN_ENABLED && OS(LINUX)
+    __lsan_unregister_root_region(pointer, count * granuleSize);
+#endif
     // The run stays marked as used until it is decommitted, so that nobody is handed it meanwhile.
 #if ASAN_ENABLED
     __asan_poison_memory_region(pointer, count * granuleSize);

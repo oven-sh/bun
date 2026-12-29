@@ -62,7 +62,7 @@ JSCustomSetterFunction* JSCustomSetterFunction::create(VM& vm, JSGlobalObject* g
     auto name = makeString("set "_s, propertyName.publicName());
     FunctionRareData* rareData = function->ensureRareData(vm);
     rareData->setHasReifiedName();
-    function->putDirect(vm, vm.propertyNames->name, jsString(vm, WTF::move(name)), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    function->putDirect(vm, Identifiers::nameAtom(), jsString(vm, name.releaseImpl()), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     return function;
 }
 

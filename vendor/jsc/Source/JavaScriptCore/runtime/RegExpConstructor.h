@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "InternalFunction.h"
 #include "RegExp.h"
 #include "RegExpCachedResult.h"

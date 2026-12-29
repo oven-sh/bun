@@ -413,8 +413,7 @@ void JIT::emit_compareSlowImpl(VirtualRegister op1, VirtualRegister op2, size_t 
         fail1.link(this);
 
         emitGetVirtualRegister(op, gpr1);
-        loadGlobalObject(regT4);
-        callOperation(operation, regT4, regT0, regT2);
+        callOperation(operation, GlobalObjectArgument { }, regT0, regT2);
         handleReturnValueGPR();
         return true;
     };
@@ -441,8 +440,7 @@ void JIT::emit_compareSlowImpl(VirtualRegister op1, VirtualRegister op2, size_t 
     fail3.link(this);
 
     linkSlowCase(iter); // RHS is not Int.
-    loadGlobalObject(regT4);
-    callOperation(operation, regT4, regT0, regT2);
+    callOperation(operation, GlobalObjectArgument { }, regT0, regT2);
     handleReturnValueGPR();
 }
 
@@ -763,6 +761,79 @@ void JIT::emitBitBinaryOpFastPath(const JSInstruction* currentInstruction)
     emitPutVirtualRegister(result, resultGPR);
 
     addSlowCase(gen.slowPathJumpList());
+}
+
+// Relies on the fast path leaving the non-constant operands in regT0 / regT2. They may be clobbered
+// before falling back, since the C++ slow path reloads its operands from the frame.
+template<typename Op>
+void JIT::emitBitBinaryOpSlowPath(const JSInstruction* currentInstruction, Vector<SlowCaseEntry>::iterator& iter, SlowPathFunction slowPathFunction)
+{
+    linkAllSlowCases(iter);
+
+    auto bytecode = currentInstruction->as<Op>();
+
+    constexpr GPRReg leftGPR = regT0;
+    constexpr GPRReg rightGPR = regT2;
+    constexpr GPRReg resultGPR = leftGPR;
+
+    JumpList slowCases;
+    auto emitToInt32 = [&](VirtualRegister operand, GPRReg valueGPR) {
+        if (isOperandConstantInt(operand)) {
+            move(TrustedImm32(getOperandConstantInt(operand)), valueGPR);
+            return;
+        }
+        auto isInt32 = branchIfInt32(valueGPR);
+        slowCases.append(branchIfNotNumber(valueGPR));
+        unboxDouble(valueGPR, fpRegT0);
+#if CPU(ARM64)
+        if (MacroAssemblerARM64::supportsDoubleToInt32ConversionUsingJavaScriptSemantics())
+            convertDoubleToInt32UsingJavaScriptSemantics(fpRegT0, valueGPR);
+        else
+#endif
+            slowCases.append(branchTruncateDoubleToInt32(fpRegT0, valueGPR));
+        isInt32.link(this);
+    };
+
+    emitToInt32(bytecode.m_lhs, leftGPR);
+    emitToInt32(bytecode.m_rhs, rightGPR);
+
+    if constexpr (Op::opcodeID == op_bitand)
+        and32(leftGPR, rightGPR, resultGPR);
+    else if constexpr (Op::opcodeID == op_bitor)
+        or32(leftGPR, rightGPR, resultGPR);
+    else if constexpr (Op::opcodeID == op_bitxor)
+        xor32(leftGPR, rightGPR, resultGPR);
+    else {
+        static_assert(Op::opcodeID == op_lshift);
+        lshift32(leftGPR, rightGPR, resultGPR);
+    }
+    boxInt32(resultGPR, resultGPR);
+    emitPutVirtualRegister(bytecode.m_dst, resultGPR);
+    jump().linkTo(fastPathResumePoint(), this);
+
+    slowCases.link(this);
+    JITSlowPathCall slowPathCall(this, slowPathFunction);
+    slowPathCall.call();
+}
+
+void JIT::emitSlow_op_bitand(const JSInstruction* currentInstruction, Vector<SlowCaseEntry>::iterator& iter)
+{
+    emitBitBinaryOpSlowPath<OpBitand>(currentInstruction, iter, slow_path_bitand);
+}
+
+void JIT::emitSlow_op_bitor(const JSInstruction* currentInstruction, Vector<SlowCaseEntry>::iterator& iter)
+{
+    emitBitBinaryOpSlowPath<OpBitor>(currentInstruction, iter, slow_path_bitor);
+}
+
+void JIT::emitSlow_op_bitxor(const JSInstruction* currentInstruction, Vector<SlowCaseEntry>::iterator& iter)
+{
+    emitBitBinaryOpSlowPath<OpBitxor>(currentInstruction, iter, slow_path_bitxor);
+}
+
+void JIT::emitSlow_op_lshift(const JSInstruction* currentInstruction, Vector<SlowCaseEntry>::iterator& iter)
+{
+    emitBitBinaryOpSlowPath<OpLshift>(currentInstruction, iter, slow_path_lshift);
 }
 
 void JIT::emit_op_bitnot(const JSInstruction* currentInstruction)

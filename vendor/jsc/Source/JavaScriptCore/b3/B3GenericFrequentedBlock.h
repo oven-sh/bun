@@ -53,7 +53,7 @@ public:
     }
 
     BasicBlock* block() const { return m_block; }
-    BasicBlock*& block() { return m_block; }
+    BasicBlock*& block() LIFETIME_BOUND { return m_block; }
     FrequencyClass frequency() const { return m_frequency; }
     FrequencyClass& frequency() LIFETIME_BOUND { return m_frequency; }
 

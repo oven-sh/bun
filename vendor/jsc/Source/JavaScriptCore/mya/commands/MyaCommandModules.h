@@ -34,6 +34,11 @@ class CommandRegistry;
 // Adds every command, in the order `help` lists them.
 void registerAllCommands(CommandRegistry&);
 
+// find() and dispatch() take the first match, so a name (or alias) must
+// name only one command, and only one subcommand of a command. Prints each
+// collision, then RELEASE_ASSERTs there were none.
+void verifyNoDuplicateCommands(const CommandRegistry&);
+
 } // namespace Mya
 
 #endif // ENABLE(LIB_JSC_TOOLS)

@@ -62,9 +62,9 @@ Structure* createProxyRevocableResultStructure(VM& vm, JSGlobalObject& globalObj
     constexpr unsigned inlineCapacity = 2;
     Structure* structure = globalObject.structureCache().emptyObjectStructureForPrototype(&globalObject, globalObject.objectPrototype(), inlineCapacity);
     PropertyOffset offset;
-    structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->proxy, 0, offset);
+    structure = Structure::addPropertyTransition(vm, structure, Identifiers::proxyAtom(), 0, offset);
     RELEASE_ASSERT(offset == proxyRevocableResultProxyPropertyOffset);
-    structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->revoke, 0, offset);
+    structure = Structure::addPropertyTransition(vm, structure, Identifiers::revokeAtom(), 0, offset);
     RELEASE_ASSERT(offset == proxyRevocableResultRevokePropertyOffset);
     return structure;
 }
@@ -107,7 +107,7 @@ JSC_DEFINE_HOST_FUNCTION(makeRevocableProxy, (JSGlobalObject* globalObject, Call
 void ProxyConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm, 2, "Proxy"_s, PropertyAdditionMode::WithoutStructureTransition);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("revocable"_s, makeRevocableProxy, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::revocableAtom(), makeRevocableProxy, static_cast<unsigned>(PropertyAttribute::DontEnum), 2, ImplementationVisibility::Public);
 }
 
 JSC_DEFINE_HOST_FUNCTION(constructProxyObject, (JSGlobalObject* globalObject, CallFrame* callFrame))

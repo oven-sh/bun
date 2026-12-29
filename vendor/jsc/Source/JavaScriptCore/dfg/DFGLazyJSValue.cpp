@@ -32,15 +32,27 @@
 #include "DFGGraph.h"
 #include "JSCJSValueInlines.h"
 #include "LinkBuffer.h"
+#include <wtf/text/AtomStrings.h>
 
 namespace JSC::DFG {
 
+LazyJSValue LazyJSValue::knownStringImpl(Graph& graph, char16_t character)
+{
+    if (character <= maxSingleCharacterString)
+        return knownStringImpl(WTF::AtomStrings::singleCharacterAtom(static_cast<Latin1Character>(character)).impl());
+    return knownStringImpl(graph.m_localStrings.add(AtomString { span(character) }).iterator->impl());
+}
+
 LazyJSValue LazyJSValue::newString(Graph& graph, const String& string)
 {
-    LazyJSValue result;
-    result.m_kind = NewStringImpl;
-    result.u.stringImpl = graph.m_localStrings.add(string).iterator->impl();
-    return result;
+    if (string.isEmpty())
+        return LazyJSValue(graph.freeze(graph.m_vm.smallStrings.emptyString()));
+    if (string.length() == 1) {
+        char16_t character = string[0];
+        if (character <= maxSingleCharacterString)
+            return LazyJSValue(graph.freeze(graph.m_vm.smallStrings.singleCharacterString(static_cast<unsigned char>(character))));
+    }
+    return knownStringImpl(graph.m_localStrings.add(AtomString { string }).iterator->impl());
 }
 
 JSValue LazyJSValue::getValue(VM& vm) const
@@ -48,31 +60,11 @@ JSValue LazyJSValue::getValue(VM& vm) const
     switch (m_kind) {
     case KnownValue:
         return value()->value();
-    case SingleCharacterString:
-        return jsSingleCharacterString(vm, u.character);
     case KnownStringImpl:
-        return jsString(vm, String { u.stringImpl });
-    case NewStringImpl:
-        return jsString(vm, AtomStringImpl::add(u.stringImpl));
+        return jsString(vm, protect(u.stringImpl));
     }
     RELEASE_ASSERT_NOT_REACHED();
     return JSValue();
-}
-
-NODELETE static TriState equalToSingleCharacter(JSValue value, char16_t character)
-{
-    if (!value.isString())
-        return TriState::False;
-    
-    JSString* jsString = asString(value);
-    if (jsString->length() != 1)
-        return TriState::False;
-    
-    const StringImpl* string = jsString->tryGetValueImpl();
-    if (!string)
-        return TriState::Indeterminate;
-    
-    return triState(string->at(0) == character);
 }
 
 NODELETE static TriState equalToStringImpl(JSValue value, StringImpl* stringImpl)
@@ -88,64 +80,28 @@ NODELETE static TriState equalToStringImpl(JSValue value, StringImpl* stringImpl
     return triState(WTF::equal(stringImpl, string));
 }
 
-const StringImpl* LazyJSValue::tryGetStringImpl() const
+StringImpl* LazyJSValue::tryGetStringImpl() const
 {
     switch (m_kind) {
     case KnownStringImpl:
-    case NewStringImpl:
         return u.stringImpl;
 
     case KnownValue:
         if (JSString* string = value()->dynamicCast<JSString*>())
             return string->tryGetValueImpl();
         return nullptr;
-
-    case SingleCharacterString:
-        return nullptr;
     }
     RELEASE_ASSERT_NOT_REACHED();
     return nullptr;
 }
 
-struct CrossThreadStringTranslator {
-    static unsigned hash(const StringImpl* impl)
-    {
-        return impl->concurrentHash();
-    }
-
-    NODELETE static bool equal(const String& string, const StringImpl* impl)
-    {
-        return WTF::equal(string.impl(), impl);
-    }
-
-    static void translate(String* location, const StringImpl* impl, unsigned)
-    {
-        new (NotNull, location) String(impl->isolatedCopy());
-    }
-};
-
-String LazyJSValue::tryGetString(Graph& graph) const
+String LazyJSValue::tryGetString(unsigned maxLength) const
 {
-    switch (m_kind) {
-    case NewStringImpl:
-        return u.stringImpl;
-
-    case SingleCharacterString:
-        return span(u.character);
-
-    case KnownValue:
-    case KnownStringImpl:
-        if (const StringImpl* string = tryGetStringImpl()) {
-            unsigned ginormousStringLength = 10000;
-            if (string->length() > ginormousStringLength)
-                return String();
-            
-            return *graph.m_copiedStrings.add<CrossThreadStringTranslator>(string).iterator;
-        }
-        
-        return String();
+    if (auto* string = tryGetStringImpl()) {
+        if (string->length() > maxLength)
+            return String();
+        return String { string };
     }
-    RELEASE_ASSERT_NOT_REACHED();
     return String();
 }
 
@@ -159,39 +115,17 @@ TriState LazyJSValue::strictEqual(const LazyJSValue& other) const
                 return value()->value() == other.value()->value() ? TriState::True : TriState::False;
             return JSValue::pureStrictEqual(value()->value(), other.value()->value());
         }
-        case SingleCharacterString: {
-            if (!value()->value())
-                return TriState::False;
-            return equalToSingleCharacter(value()->value(), other.character());
-        }
-        case KnownStringImpl:
-        case NewStringImpl: {
+        case KnownStringImpl: {
             if (!value()->value())
                 return TriState::False;
             return equalToStringImpl(value()->value(), other.stringImpl());
         }
         }
         break;
-    case SingleCharacterString:
-        switch (other.m_kind) {
-        case SingleCharacterString:
-            return triState(character() == other.character());
-        case KnownStringImpl:
-        case NewStringImpl:
-            if (other.stringImpl()->length() != 1)
-                return TriState::False;
-            return triState(other.stringImpl()->at(0) == character());
-        case KnownValue:
-            return other.strictEqual(*this);
-        }
-        break;
     case KnownStringImpl:
-    case NewStringImpl:
         switch (other.m_kind) {
         case KnownStringImpl:
-        case NewStringImpl:
-            return triState(WTF::equal(stringImpl(), other.stringImpl()));
-        case SingleCharacterString:
+            return triState(stringImpl() == other.stringImpl());
         case KnownValue:
             return other.strictEqual(*this);
         }
@@ -221,35 +155,31 @@ uintptr_t LazyJSValue::switchLookupValue(SwitchKind kind) const
             RELEASE_ASSERT_NOT_REACHED();
             return 0;
         }
-    case SingleCharacterString:
+    case KnownStringImpl:
         switch (kind) {
         case SwitchChar:
-            return character();
+            ASSERT(stringImpl()->length() == 1);
+            return stringImpl()->at(0);
         default:
             RELEASE_ASSERT_NOT_REACHED();
             return 0;
         }
-    case KnownStringImpl:
-    case NewStringImpl:
-        RELEASE_ASSERT_NOT_REACHED();
-        return 0;
     }
     RELEASE_ASSERT_NOT_REACHED();
     return 0;
 }
 
-// LazyJSValue borrows NewStringImpl storage from Graph::m_localStrings, which dies before the
-// deferred materialization runs, so an escaping copy must own it. KnownStringImpl needs no
-// reference: those belong to the unlinked code block, which outlives finalization.
+// LazyJSValue may borrow KnownStringImpl storage from Graph::m_localStrings, which dies before
+// deferred materialization runs, so an escaping copy must hold a reference.
 struct EscapedLazyJSValue {
     explicit EscapedLazyJSValue(const LazyJSValue& value)
         : value(value)
-        , ownedString(value.kind() == LazyJSValue::NewStringImpl ? value.stringImpl() : nullptr)
+        , ownedString(value.kind() == LazyJSValue::KnownStringImpl ? value.stringImpl() : nullptr)
     {
     }
 
     LazyJSValue value;
-    RefPtr<StringImpl> ownedString;
+    RefPtr<AtomStringImpl> ownedString;
 };
 
 void LazyJSValue::emit(CCallHelpers& jit, GPRReg result, Plan& planRef) const
@@ -288,16 +218,8 @@ void LazyJSValue::dumpInContext(PrintStream& out, DumpContext* context) const
     case KnownValue:
         value()->dumpInContext(out, context);
         return;
-    case SingleCharacterString:
-        out.print("Lazy:SingleCharacterString(");
-        out.printf("%04X", static_cast<unsigned>(character()));
-        out.print(" / ", makeUTF8CString(span(u.character)), ")");
-        return;
     case KnownStringImpl:
         out.print("Lazy:KnownString(", stringImpl(), ")");
-        return;
-    case NewStringImpl:
-        out.print("Lazy:NewString(", stringImpl(), ")");
         return;
     }
     RELEASE_ASSERT_NOT_REACHED();

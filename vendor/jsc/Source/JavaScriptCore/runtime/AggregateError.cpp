@@ -26,7 +26,7 @@
 #include "config.h"
 #include "AggregateError.h"
 
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "ErrorInstanceInlines.h"
 #include "JSArrayInlines.h"
 
@@ -34,8 +34,8 @@ namespace JSC {
 
 ErrorInstance* createAggregateError(VM& vm, Structure* structure, JSArray* errors, const String& message, JSValue cause, ErrorInstance::SourceAppender appender, RuntimeType type, bool useCurrentFrame)
 {
-    auto* error = ErrorInstance::create(vm, structure, message, cause, appender, type, ErrorType::AggregateError, useCurrentFrame);
-    error->putDirect(vm, vm.propertyNames->errors, errors, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    auto* error = ErrorInstance::create(vm, structure, message.impl(), cause, appender, type, ErrorType::AggregateError, useCurrentFrame);
+    error->putDirect(vm, Identifiers::errorsAtom(), errors, static_cast<unsigned>(PropertyAttribute::DontEnum));
     return error;
 }
 

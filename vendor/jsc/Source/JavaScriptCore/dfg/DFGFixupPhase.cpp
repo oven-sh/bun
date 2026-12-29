@@ -247,7 +247,7 @@ private:
                 break;
             }
 
-            if (Node::shouldSpeculateUntypedForArithmetic(node->child1().node(), node->child2().node())) {
+            if (m_graph.binaryArithShouldSpeculateUntyped(node)) {
                 fixEdge<UntypedUse>(child1);
                 fixEdge<UntypedUse>(child2);
                 break;
@@ -658,7 +658,7 @@ private:
             // 
             // In such scenario, we need to emit ValueMul(Untyped, Untyped), so the runtime can throw 
             // an exception whenever it gets excuted.
-            if (Node::shouldSpeculateUntypedForArithmetic(leftChild.node(), rightChild.node())) {
+            if (m_graph.binaryArithShouldSpeculateUntyped(node)) {
                 fixEdge<UntypedUse>(leftChild);
                 fixEdge<UntypedUse>(rightChild);
                 break;
@@ -690,7 +690,7 @@ private:
                 break;
             }
 
-            if (Node::shouldSpeculateUntypedForArithmetic(leftChild.node(), rightChild.node())) {
+            if (m_graph.binaryArithShouldSpeculateUntyped(node)) {
                 fixEdge<UntypedUse>(leftChild);
                 fixEdge<UntypedUse>(rightChild);
                 break;
@@ -774,7 +774,7 @@ private:
                 break;
             }
 
-            if (Node::shouldSpeculateUntypedForArithmetic(node->child1().node(), node->child2().node())) {
+            if (m_graph.binaryArithShouldSpeculateUntyped(node)) {
                 fixEdge<UntypedUse>(node->child1());
                 fixEdge<UntypedUse>(node->child2());
                 break;
@@ -1038,7 +1038,11 @@ private:
                 ASSERT(node->arrayMode() == ArrayMode(Array::String, Array::Read, Array::OutOfBounds) || node->arrayMode() == ArrayMode(Array::String, Array::Read, Array::InBounds));
             else
                 ASSERT(node->arrayMode() == ArrayMode(Array::String, Array::Read));
-            blessArrayOperation(node->child1(), node->child2(), node->child1()); // Rewrite child1 with ResolveRope.
+            // These read a substring rope's characters from its base and resolve any other rope themselves.
+            if (op == StringCharCodeAt || op == StringCodePointAt)
+                blessArrayOperation(node->child1(), node->child2(), node->child1(), neverNeedsStorage);
+            else
+                blessArrayOperation(node->child1(), node->child2(), node->child1()); // Rewrite child1 with ResolveRope.
             fixEdge<KnownStringUse>(node->child1());
             fixEdge<Int32Use>(node->child2());
             break;
@@ -1255,7 +1259,7 @@ private:
                         break;
                     }
 
-                    if (node->op() == GetByVal && m_graph.child(node, 1)->shouldSpeculateInt32()) {
+                    if (node->op() == GetByVal && shouldSpeculateInt32Index(node, m_graph.child(node, 1))) {
                         if (m_graph.hasExitSite(node->origin.semantic, OutOfBounds)) {
                             auto old = node->arrayMode();
                             old.setSpeculation(Array::OutOfBounds);
@@ -1273,6 +1277,7 @@ private:
                         if (!info)
                             break;
 
+                        ArrayModes observedArrayModes = arrayModes;
                         NodeFlags flags = 0;
                         std::tie(arrayModes, flags) = info.value();
 
@@ -1280,11 +1285,12 @@ private:
                         fixEdge<Int32Use>(m_graph.child(node, 1));
                         auto* data = m_graph.m_multiGetByValData.add(MultiGetByValData {
                             arrayModes,
+                            observedArrayModes,
                             arrayMode,
                         });
                         node->convertToMultiGetByVal(data);
-                        if (flags == NodeResultDouble)
-                            node->setResult(NodeResultDouble);
+                        if (flags != NodeResultJS)
+                            node->setResult(flags);
                         break;
                     }
                 }
@@ -1428,6 +1434,22 @@ private:
             }
 
             blessArrayOperation(child1, child2, m_graph.varArgChild(node, 3));
+
+            if (node->op() != PutByValDirectResolved) {
+                ArrayMode arrayMode = node->arrayMode();
+                switch (arrayMode.type()) {
+                case Array::Int32:
+                case Array::Double:
+                case Array::Contiguous:
+                    if (arrayMode.isEffectfulOutOfBounds()
+                        && arrayMode.isJSArrayWithOriginalStructure()
+                        && watchSaneChain(node))
+                        node->setArrayMode(arrayMode.withSpeculation(Array::OutOfBoundsSaneChain));
+                    break;
+                default:
+                    break;
+                }
+            }
             
             switch (node->arrayMode().modeForPut().type()) {
             case Array::SelectUsingPredictions:
@@ -1452,7 +1474,7 @@ private:
                     }
 
                     // Right now, we only support the pattern MultiPutByVal(Object, Int32, Int32)
-                    if (node->op() == PutByVal && child2->shouldSpeculateInt32() && child3->shouldSpeculateInt32()) {
+                    if (node->op() == PutByVal && shouldSpeculateInt32Index(node, child2) && child3->shouldSpeculateInt32()) {
                         ArrayModes arrayModes = 0;
                         {
                             CodeBlock* profiledBlock = m_graph.baselineCodeBlockFor(node->origin.semantic);
@@ -1503,7 +1525,11 @@ private:
             case Array::Uint32Array:
                 fixEdge<KnownCellUse>(child1);
                 fixEdge<Int32Use>(child2);
-                if (child3->shouldSpeculateInt32())
+                // The store takes an Int52 directly. Converting one to Int32 adds a check that fails for every
+                // uint32 at or above 2^31, such as a DataView getUint32 result, even when its prediction says Int32.
+                if (child3->hasInt52Result())
+                    fixEdge<Int52RepUse>(child3);
+                else if (child3->shouldSpeculateInt32())
                     fixIntOrBooleanEdge(child3);
                 else if (child3->shouldSpeculateInt52())
                     fixEdge<Int52RepUse>(child3);
@@ -2370,12 +2396,12 @@ private:
                 && !m_graph.hasExitSite(node->origin.semantic, BadIndexingType)
                 && !m_graph.hasExitSite(node->origin.semantic, ExoticObjectMode)) {
                 
-                if (uid == vm().propertyNames->length.impl()) {
+                if (uid == Identifiers::lengthAtom().impl()) {
                     attemptToMakeGetArrayLength(node);
                     break;
                 }
 
-                if (uid == vm().propertyNames->lastIndex.impl()
+                if (uid == Identifiers::lastIndexAtom().impl()
                     && node->child1()->shouldSpeculateRegExpObject()) {
                     node->setOp(GetRegExpObjectLastIndex);
                     node->clearFlags(NodeMustGenerate);
@@ -2385,7 +2411,7 @@ private:
             }
 
             if (node->child1()->shouldSpeculateNumber()) {
-                if (uid == vm().propertyNames->toString.impl()) {
+                if (uid == Identifiers::toStringAtom().impl()) {
                     if (m_graph.isWatchingNumberToStringWatchpoint(node)) {
                         JSGlobalObject* globalObject = m_graph.globalObjectFor(node->origin.semantic);
                         if (node->child1()->shouldSpeculateInt32()) {
@@ -2443,7 +2469,7 @@ private:
                 && !m_graph.hasExitSite(node->origin.semantic, ExoticObjectMode)) {
                 UniquedStringImpl* uid = node->cacheableIdentifier().uid();
                 
-                if (uid == vm().propertyNames->lastIndex.impl()
+                if (uid == Identifiers::lastIndexAtom().impl()
                     && node->child1()->shouldSpeculateRegExpObject()) {
                     node->convertToSetRegExpObjectLastIndex();
                     fixEdge<RegExpObjectUse>(node->child1());
@@ -2647,7 +2673,7 @@ private:
         case InByValMegamorphic: {
             if ((node->child1()->shouldSpeculateObject()
                 || (node->child1()->shouldSpeculateObjectOrOther() && !m_graph.hasExitSite(node->origin.semantic, BadType)))
-                && node->child2()->shouldSpeculateInt32()) {
+                && shouldSpeculateInt32Index(node, node->child2())) {
                 convertToHasIndexedProperty(node);
                 break;
             }
@@ -4335,16 +4361,19 @@ private:
 
         // If the prediction of the child is Number, we attempt to convert ToNumber to Identity.
         if (node->child1()->shouldSpeculateNumber()) {
-            if ((node->op() == CallNumberConstructor && isInt32Speculation(node->getHeapPrediction())) || (!node->mayHaveDoubleResult() && !node->mayHaveBigIntResult())) {
-                // If the both predictions of this node and the child is Int32, we just convert ToNumber to Identity, that's simple.
+            bool speculateInt32;
+            if (node->op() == CallNumberConstructor) {
+                speculateInt32 = isInt32Speculation(node->getHeapPrediction())
+                    && !m_graph.hasExitSite(node->origin.semantic, Overflow);
+            } else
+                speculateInt32 = !node->mayHaveDoubleResult() && !node->mayHaveBigIntResult();
+            if (speculateInt32) {
                 if (node->child1()->shouldSpeculateInt32()) {
                     fixEdge<Int32Use>(node->child1());
                     node->convertToIdentity();
                     return;
                 }
 
-                // The another case is that the predicted type of the child is Int32, but the heap prediction tell the users that this will produce non Int32 values.
-                // In that case, let's receive the child value as a Double value and convert it to Int32. This case happens in misc-bugs-847389-jpeg2000.
                 fixEdge<DoubleRepUse>(node->child1());
                 node->setOp(DoubleAsInt32);
                 node->setArithMode(Arith::CheckOverflowAndNegativeZero);
@@ -4745,6 +4774,14 @@ private:
             OpInfo(arrayMode.asWord()), Edge(array, KnownCellUse));
     }
 
+    bool shouldSpeculateInt32Index(Node* node, Edge index)
+    {
+        if (index->shouldSpeculateInt32())
+            return true;
+        return isInt32Speculation(index->prediction() & ~SpecOther)
+            && !m_graph.hasExitSite(node->origin.semantic, BadType);
+    }
+
     void setJSArraySaneChainIfPossible(Node* node)
     {
         ArrayMode arrayMode = node->arrayMode();
@@ -4848,7 +4885,7 @@ private:
         } }
     }
 
-    static std::optional<std::tuple<ArrayModes, NodeFlags>> refineArrayModesForMultiGetByVal(Node* node, ArrayModes arrayModes)
+    std::optional<std::tuple<ArrayModes, NodeFlags>> refineArrayModesForMultiGetByVal(Node* node, ArrayModes arrayModes)
     {
         constexpr ArrayModes supportedArrays = 0
             | asArrayModesIgnoringTypedArrays(ArrayWithInt32)
@@ -4877,6 +4914,21 @@ private:
             | Float16ArrayMode
             | Float32ArrayMode
             | Float64ArrayMode;
+
+        // Element values of these always fit in an int32.
+        constexpr ArrayModes preferInt32Result = 0
+            | asArrayModesIgnoringTypedArrays(ArrayWithInt32)
+            | Int8ArrayMode
+            | Int16ArrayMode
+            | Int32ArrayMode
+            | Uint8ArrayMode
+            | Uint8ClampedArrayMode
+            | Uint16ArrayMode;
+
+        // Element values of these are integers or, for ArrayWithDouble, checked to be Int52 at the load.
+        constexpr ArrayModes preferInt52Result = preferInt32Result
+            | asArrayModesIgnoringTypedArrays(ArrayWithDouble)
+            | Uint32ArrayMode;
 
         if (!arrayModes)
             return { };
@@ -4910,6 +4962,13 @@ private:
         if (!node->arrayMode().isOutOfBounds()) {
             if (!(arrayModes & ~preferDoubleResult))
                 flags = NodeResultDouble;
+            else if (!m_graph.m_plan.isFTL() && !node->arrayMode().isInBoundsSaneChain()) {
+                // FTL picks unboxed results in ValueRepReduction from the actual uses; DFG has only the prediction.
+                if (!(arrayModes & ~preferInt32Result) && node->shouldSpeculateInt32())
+                    flags = NodeResultInt32;
+                else if (!(arrayModes & ~preferInt52Result) && isIntAnyFormat(node->prediction()) && !m_graph.hasExitSite(node->origin.semantic, Int52Overflow))
+                    flags = NodeResultInt52;
+            }
         }
 
         return std::tuple { arrayModes, flags };
@@ -5089,13 +5148,13 @@ private:
     void fixIntConvertingEdge(Edge& edge)
     {
         Node* node = edge.node();
-        if (node->shouldSpeculateInt32OrBoolean()) {
+        if (node->shouldSpeculateInt32OrBoolean() && !node->hasInt52Result()) {
             fixIntOrBooleanEdge(edge);
             return;
         }
         
         UseKind useKind;
-        if (node->shouldSpeculateInt52())
+        if (node->hasInt52Result() || node->shouldSpeculateInt52())
             useKind = Int52RepUse;
         else if (node->shouldSpeculateNumber())
             useKind = DoubleRepUse;
@@ -5897,7 +5956,7 @@ private:
             case ValueToInt32:
                 if (node->child1().useKind() == DoubleRepUse
                     && !node->child1()->hasDoubleResult()) {
-                    node->child1().setUseKind(NumberUse);
+                    node->child1().setUseKind(node->child1()->hasInt52Result() ? Int52RepUse : NumberUse);
                     break;
                 }
                 break;

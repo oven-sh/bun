@@ -409,20 +409,21 @@ function matchForms(
   columnGetter: (columnIndex: number) => string,
   filter: ((forms: Form[]) => boolean) | undefined,
   callback: (form: Form) => void,
+  emitLeafBreak = true,
 ): void {
   if (!forms.length || filter?.(forms)) return;
 
   if (columnIndex >= forms[0]!.kinds.length) {
     if (forms.length !== 1) fail(`Did not reduce to one form: ${forms.map(form => `${fileName}:${form.lineNumber}`).join(", ")}`);
     callback(forms[0]!);
-    puts("break;");
+    if (emitLeafBreak) puts("break;");
     return;
   }
 
   const groups = Map.groupBy(forms, form => form.kinds[columnIndex]!.name);
 
   if (speed === "fast" && groups.size === 1) {
-    matchForms(speed, forms, columnIndex + 1, columnGetter, filter, callback);
+    matchForms(speed, forms, columnIndex + 1, columnGetter, filter, callback, emitLeafBreak);
     return;
   }
 
@@ -430,7 +431,7 @@ function matchForms(
   groups.forEach((group, kind) => {
     puts(`case Arg::${kind}:`);
     if (kind === "Addr") puts("case Arg::Stack:\ncase Arg::CallArg:");
-    matchForms(speed, group, columnIndex + 1, columnGetter, filter, callback);
+    matchForms(speed, group, columnIndex + 1, columnGetter, filter, callback, emitLeafBreak);
     puts("break;");
   });
   puts(endSwitch);
@@ -470,11 +471,11 @@ const runTimeArchs = new Map([
 // A form of a run-time arch is valid when the CPU the code is generated for has the feature,
 // so a generated function that tests such a form needs a CPUFeatureSet named features in scope.
 function writeRunTimeArchQueries(): void {
-  for (const [arch, { compileTimeArch, query }] of runTimeArchs) {
+  for (const [arch, { query }] of runTimeArchs) {
     puts(`\
 inline bool is${arch}(CPUFeatureSet features)
 {
-#if CPU(${compileTimeArch})
+#if CPU(${compileTimeArch(arch)})
 return MacroAssembler::${query}(features);
 #else
 UNUSED_PARAM(features);
@@ -484,13 +485,17 @@ return false;
   }
 }
 
+function compileTimeArch(arch: string): string {
+  return runTimeArchs.get(arch)?.compileTimeArch ?? arch;
+}
+
 function beginArchs(archs: Archs): void {
   if (!archs) return;
   if (!archs.length) {
     puts("#if 0");
     return;
   }
-  puts(`#if ${archs.map(arch => `CPU(${runTimeArchs.get(arch)?.compileTimeArch ?? arch})`).join(" || ")}`);
+  puts(`#if ${archs.map(arch => `CPU(${compileTimeArch(arch)})`).join(" || ")}`);
   puts(`if (${archs.map(arch => (runTimeArchs.has(arch) ? `is${arch}(features)` : `is${arch}()`)).join(" || ")}) {`);
 }
 
@@ -867,28 +872,244 @@ function masmAccessor(kind: Kind, arg: Arg): string {
   }
 }
 
-function writeGenerate(): void {
-  puts(`\
-CCallHelpers::Jump Inst::generate(CCallHelpers& jit, GenerationContext& context)
-{
-auto args = this->args();
-UNUSED_PARAM(jit);
-UNUSED_PARAM(context);
-CPUFeatureSet features = jit.policy().features;
-UNUSED_VARIABLE(features);
-CCallHelpers::Jump result;`);
-  matchInstOverloadForm("fast", "generate(*this, jit, context)", (opcode, overload, form) => {
-    if (opcode.attributes.nocode) {
-      puts("OPGEN_RETURN(result);");
-      return;
+function masmCall(opcode: Opcode, overload: Overload, form: Form): string {
+  const args = form.kinds.map((kind, index) => `args[${index}].${masmAccessor(kind, overload.signature[index]!)}()`);
+  return `jit.${form.altName ?? masmName(opcode)}(${args.join(", ")})`;
+}
+
+function opcodeCompileTimeArchs(opcode: Opcode): Archs {
+  if (opcode.custom) return undefined;
+  const forms = opcode.overloads.flatMap(overload => overload.forms);
+  if (forms.some(form => !form.archs)) return undefined;
+  return [...new Set(forms.flatMap(form => form.archs!.map(compileTimeArch)))];
+}
+
+function opcodeCompileTimeGuard(opcode: Opcode): string | undefined {
+  const archs = opcodeCompileTimeArchs(opcode);
+  if (!archs) return undefined;
+  if (!archs.length) return "0";
+  return archs.map(arch => `CPU(${arch})`).join(" || ");
+}
+
+function emitUnderOpcodeCompileTimeGuard(
+  opcode: Opcode,
+  { extraGuard, elseBranch }: { extraGuard?: string; elseBranch?: () => void },
+  emitBody: () => void,
+): void {
+  const guard = opcodeCompileTimeGuard(opcode);
+  if (guard === "0") {
+    elseBranch?.();
+    return;
+  }
+  const combinedGuard = extraGuard && guard ? `${extraGuard} && (${guard})` : (extraGuard ?? guard);
+  if (combinedGuard) puts(`#if ${combinedGuard}`);
+  emitBody();
+  if (combinedGuard && elseBranch) {
+    puts("#else");
+    elseBranch();
+  }
+  if (combinedGuard) puts("#endif");
+}
+
+const instInlineCapacity = 3;
+
+function emitArgsBinding(overloads: Overload[], instRefExpr: string): void {
+  const arities = overloads.map(overload => overload.signature.length);
+  const maxArity = Math.max(...arities);
+  const minArity = Math.min(...arities);
+  if (maxArity === 0) return;
+  if (maxArity <= instInlineCapacity) puts(`auto* args = CodeGenerator::inlineArgsData(${instRefExpr});`);
+  else if (minArity > instInlineCapacity) puts(`auto* args = CodeGenerator::outOfLineArgsData(${instRefExpr});`);
+  else puts(`auto* args = CodeGenerator::argsData(${instRefExpr});`);
+}
+
+/** Without `targetCPU`, for every CPU that is neither ARM64 nor X86_64. */
+function filterOverloadsForCPU(opcode: Opcode, targetCPU?: "ARM64" | "X86_64"): Overload[] {
+  const result: Overload[] = [];
+  for (const { signature, forms } of opcode.overloads) {
+    const filteredForms: Form[] = [];
+    for (const form of forms) {
+      if (!form.archs) {
+        filteredForms.push(form);
+        continue;
+      }
+      if (!targetCPU) continue;
+      const matching = form.archs.filter(arch => compileTimeArch(arch) === targetCPU || (targetCPU === "ARM64" && arch === "ARM64E"));
+      if (!matching.length) continue;
+      filteredForms.push({ ...form, archs: matching.includes(targetCPU) ? undefined : matching });
     }
-    beginArchs(form.archs);
-    const args = form.kinds.map((kind, index) => `args[${index}].${masmAccessor(kind, overload.signature[index]!)}()`);
-    puts(`${opcode.attributes.branch ? "result = " : ""}jit.${form.altName ?? masmName(opcode)}(${args.join(", ")});`);
-    puts("OPGEN_RETURN(result);");
-    endArchs(form.archs);
-  });
-  puts("RELEASE_ASSERT_NOT_REACHED();\nreturn result;\n}");
+    if (filteredForms.length) result.push({ signature, forms: filteredForms });
+  }
+  return result;
+}
+
+function trivialSingleForm(overloads: Overload[]): boolean {
+  return overloads.length === 1 && overloads[0]!.forms.length === 1 && !overloads[0]!.forms[0]!.archs;
+}
+
+function emitOverloadSwitch(overloads: Overload[], instExpr: string, emitForm: (overload: Overload, form: Form) => void): void {
+  const testsRunTimeArch = overloads.some(overload => overload.forms.some(form => form.archs?.some(arch => runTimeArchs.has(arch))));
+  if (testsRunTimeArch) puts("CPUFeatureSet features = jit.policy().features;");
+  const needOverloadSwitch = overloads.length !== 1;
+  if (needOverloadSwitch) puts(`switch (${instExpr}argsSize()) {`);
+  for (const overload of overloads) {
+    if (needOverloadSwitch) puts(`case ${overload.signature.length}:`);
+    const callback = (form: Form) => {
+      beginArchs(form.archs);
+      emitForm(overload, form);
+      endArchs(form.archs);
+    };
+    matchForms("fast", overload.forms, 0, kindOfArg, undefined, callback, false);
+    if (needOverloadSwitch) puts("break;");
+  }
+  if (needOverloadSwitch) puts(endSwitch);
+  puts("RELEASE_ASSERT_NOT_REACHED();");
+}
+
+function emitNonTerminalBody(opcode: Opcode, overloads: Overload[]): void {
+  puts("    UNUSED_PARAM(context);");
+  emitArgsBinding(overloads, "*insts.data()");
+  if (trivialSingleForm(overloads)) {
+    const overload = overloads[0]!;
+    puts(`${masmCall(opcode, overload, overload.forms[0]!)};`);
+    puts("    AIR_GENERATE_NEXT();");
+  } else {
+    emitOverloadSwitch(overloads, "insts.data()->", (overload, form) => {
+      puts(`${masmCall(opcode, overload, form)};`);
+      puts("AIR_GENERATE_GOTO_NEXT();");
+    });
+    puts("dispatchNext:");
+    puts("AIR_GENERATE_NEXT();");
+  }
+}
+
+function emitTerminalReturn(opcode: Opcode, overload: Overload, form: Form, useOpgenReturn: boolean): void {
+  const call = masmCall(opcode, overload, form);
+  if (opcode.attributes.branch) {
+    puts(useOpgenReturn ? `OPGEN_RETURN(${call});` : `    return ${call};`);
+  } else {
+    puts(useOpgenReturn ? `${call};` : `    ${call};`);
+    puts(useOpgenReturn ? "OPGEN_RETURN(CCallHelpers::Jump());" : "    return CCallHelpers::Jump();");
+  }
+}
+
+function emitTerminalBody(opcode: Opcode, overloads: Overload[]): void {
+  emitArgsBinding(overloads, "inst");
+  if (trivialSingleForm(overloads)) {
+    const overload = overloads[0]!;
+    if (!overload.signature.length) puts("    UNUSED_PARAM(inst);");
+    emitTerminalReturn(opcode, overload, overload.forms[0]!, false);
+  } else {
+    emitOverloadSwitch(overloads, "inst.", (overload, form) => emitTerminalReturn(opcode, overload, form, true));
+  }
+}
+
+function opcodeAllFormsUnrestricted(opcode: Opcode): boolean {
+  return opcode.overloads.every(overload => overload.forms.every(form => !form.archs));
+}
+
+function emitPerCPUBodies(opcode: Opcode, emitBody: (overloads: Overload[]) => void): void {
+  if (opcodeAllFormsUnrestricted(opcode)) {
+    emitBody(opcode.overloads);
+    return;
+  }
+  const arm64Overloads = filterOverloadsForCPU(opcode, "ARM64");
+  const x86Overloads = filterOverloadsForCPU(opcode, "X86_64");
+  const otherOverloads = filterOverloadsForCPU(opcode);
+  let firstBranch = true;
+  if (arm64Overloads.length) {
+    puts("#if CPU(ARM64)");
+    emitBody(arm64Overloads);
+    firstBranch = false;
+  }
+  if (x86Overloads.length) {
+    puts(firstBranch ? "#if CPU(X86_64)" : "#elif CPU(X86_64)");
+    emitBody(x86Overloads);
+    firstBranch = false;
+  }
+  if (otherOverloads.length) {
+    puts(firstBranch ? "#if 1" : "#else");
+    emitBody(otherOverloads);
+    firstBranch = false;
+  }
+  if (!firstBranch) puts("#endif");
+}
+
+function terminalHandler({ name, attributes }: Opcode): string {
+  if (name === "Jump") return "CodeGenerator::generateOp_Jump";
+  if (attributes.return) return "CodeGenerator::generateOp_Return";
+  if (name === "Oops") return "CodeGenerator::generateOp_Oops";
+  if (attributes.branch) return "CodeGenerator::generateOp_TerminalBranch";
+  fail(`Unhandled terminal opcode ${name}`);
+}
+
+function writeGenerate(): void {
+  puts(`static_assert(Inst::inlineCapacity == ${instInlineCapacity});`);
+
+  for (const opcode of opcodes) {
+    if (opcode.attributes.terminal || opcode.name === "Patch") continue;
+
+    emitUnderOpcodeCompileTimeGuard(opcode, {}, () => {
+      puts(`static AIR_GENERATE_PRESERVE_NONE void generateOp_${opcode.name}(AIR_GENERATE_HANDLER_PARAMS)\n{`);
+      if (opcode.custom) {
+        puts(`    CCallHelpers::Jump jump = ${opcode.name}Custom::generate(*insts.data(), jit, context);`);
+        puts("    ASSERT_UNUSED(jump, !jump.isSet());\n    AIR_GENERATE_NEXT();");
+      } else if (opcode.attributes.nocode) {
+        puts("    UNUSED_PARAM(jit);\n    UNUSED_PARAM(context);\n    AIR_GENERATE_NEXT();");
+      } else {
+        emitPerCPUBodies(opcode, overloads => emitNonTerminalBody(opcode, overloads));
+      }
+      puts("}");
+    });
+  }
+
+  let dispatchTableSize = 1;
+  while (dispatchTableSize < opcodes.length) dispatchTableSize <<= 1;
+  puts(`static_assert(GenerateDispatchTable::size == ${dispatchTableSize});`);
+  const unreachableRow = () => puts("    CodeGenerator::generateUnreachable,");
+  puts("constinit const GenerateDispatchTable CodeGenerator::s_dispatchTable = { {");
+  for (const opcode of opcodes) {
+    if (opcode.attributes.terminal) {
+      const handler = terminalHandler(opcode);
+      const guards = { extraGuard: "HAVE(MUST_TAIL_CALL)", elseBranch: unreachableRow };
+      emitUnderOpcodeCompileTimeGuard(opcode, guards, () => puts(`    ${handler},`));
+    } else {
+      const handler = opcode.name === "Patch" ? "CodeGenerator::generateOp_Patch" : `generateOp_${opcode.name}`;
+      emitUnderOpcodeCompileTimeGuard(opcode, { elseBranch: unreachableRow }, () => puts(`    ${handler},`));
+    }
+  }
+  for (let row = opcodes.length; row < dispatchTableSize; row++) unreachableRow();
+  puts("} };");
+
+  for (const opcode of opcodes) {
+    if (!opcode.attributes.terminal) continue;
+
+    emitUnderOpcodeCompileTimeGuard(opcode, {}, () => {
+      puts(`static NEVER_INLINE CCallHelpers::Jump generateTerminal_${opcode.name}(Inst& inst, CCallHelpers& jit)\n{`);
+      emitPerCPUBodies(opcode, overloads => emitTerminalBody(opcode, overloads));
+      puts("}");
+    });
+  }
+
+  puts("CCallHelpers::Jump Inst::generate(CCallHelpers& jit, GenerationContext& context)\n{\n    switch (kind.opcode) {");
+  for (const opcode of opcodes) {
+    if (!opcode.attributes.terminal) continue;
+    emitUnderOpcodeCompileTimeGuard(opcode, {}, () => {
+      puts(`    case Opcode::${opcode.name}:\n        return generateTerminal_${opcode.name}(*this, jit);`);
+    });
+  }
+  puts(`\
+    case Opcode::Patch:
+        return PatchCustom::generate(*this, jit, context);
+    default:
+        return CodeGenerator::generateNonTerminal(*this, jit, context);
+    }
+}
+#undef AIR_GENERATE_PRESERVE_NONE
+#undef AIR_GENERATE_HANDLER_PARAMS
+#undef AIR_GENERATE_UNUSED_DISPATCH_PARAMS
+#undef AIR_GENERATE_NEXT
+#undef AIR_GENERATE_GOTO_NEXT`);
 }
 
 writeH("OpcodeGenerated", () => {
@@ -897,6 +1118,7 @@ writeH("OpcodeGenerated", () => {
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #if ENABLE(B3_JIT)
+#include "AirCodeGenerator.h"
 #include "AirInstInlines.h"
 #include "B3ProcedureInlines.h"
 #include "CCallHelpers.h"

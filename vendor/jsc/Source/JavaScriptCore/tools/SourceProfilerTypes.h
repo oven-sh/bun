@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017 Apple Inc. All rights reserved.
+ * Copyright (C) 2026 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -25,10 +25,30 @@
 
 #pragma once
 
-#include <wtf/Forward.h>
+#include <wtf/PtrTag.h>
 
-namespace JSC::Wasm {
+namespace JSC::SourceProfiler {
 
-using Name = Vector<char8_t>;
+enum class Type;
+struct Payload;
 
-} // namespace JSC::Wasm
+using ProfilerHandler = void (*)(Type, const Payload*);
+using ProfilerHook = ProfilerHandler;
+
+#define SOURCE_PROFILER_CONFIG_METHOD(method) \
+    WTF_FUNCPTR_PTRAUTH_STR("SourceProfilerConfig." #method) method
+
+// Version of the Payload that the handler requires.
+struct Version {
+    unsigned major { 0 };
+    unsigned minor { 0 };
+
+    friend constexpr auto operator<=>(const Version&, const Version&) = default;
+};
+
+struct Config {
+    Version version;
+    ProfilerHandler SOURCE_PROFILER_CONFIG_METHOD(handler);
+};
+
+} // namespace JSC::SourceProfiler

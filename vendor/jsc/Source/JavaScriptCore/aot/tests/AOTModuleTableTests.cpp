@@ -212,8 +212,8 @@ static void checkFindExportOfSymbol(LoadedProgram& program)
 {
     ModuleTable table = tableOfImage();
     VM& vm = program.vm();
-    AOT_TEST_CHECK(!table.findExport(sharedModule, vm.propertyNames->iteratorSymbol.impl()));
-    AOT_TEST_CHECK(!table.findExport(sharedModule, vm.propertyNames->toStringTagSymbol.impl()));
+    AOT_TEST_CHECK(!table.findExport(sharedModule, Identifiers::iteratorSymbol().impl()));
+    AOT_TEST_CHECK(!table.findExport(sharedModule, Identifiers::toStringTagSymbol().impl()));
 
     Ref<SymbolImpl> symbolNamedLikeAnExport = SymbolImpl::create(*String("alpha"_s).impl());
     AOT_TEST_CHECK(!table.findExport(sharedModule, symbolNamedLikeAnExport.ptr()));

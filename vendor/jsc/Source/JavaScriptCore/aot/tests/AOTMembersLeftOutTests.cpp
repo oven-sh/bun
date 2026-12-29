@@ -24,7 +24,7 @@ static void refuse(Realms& realms)
 {
     JSGlobalObject* realm = realms.plain();
     auto scope = DECLARE_THROW_SCOPE(realms.vm());
-    JSObject* error = createError(realm, String(sentence));
+    JSObject* error = createError(realm, sentence);
     noteOmittedCodeError(realm, error);
     throwException(realm, scope, error);
 }

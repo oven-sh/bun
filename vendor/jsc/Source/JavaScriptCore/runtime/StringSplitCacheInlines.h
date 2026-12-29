@@ -28,46 +28,47 @@
 
 #include "DeferGC.h"
 #include "StringSplitCache.h"
+#include <wtf/text/StringImplFunctions.h>
 
 namespace JSC {
 
-inline JSCellButterfly* StringSplitCache::getForString(const String& subject, const String& separator)
+inline JSCellButterfly* StringSplitCache::getForString(StringImpl* subject, StringImpl* separator)
 {
     AssertNoGC assertNoGC;
-    if (!canBeKey(subject.impl()))
+    if (!canBeKey(subject))
         return nullptr;
-    if (!canBeKey(separator.impl()))
+    if (!canBeKey(separator))
         return nullptr;
-    return getForKeys(subject.impl(), separator.impl());
+    return getForKeys(subject, separator);
 }
 
 inline JSCellButterfly* StringSplitCache::getForKeys(StringImpl* subjectImpl, StringImpl* separatorImpl)
 {
     ASSERT((canBeKey(subjectImpl) || canBeRepeatedText(subjectImpl)) && canBeKey(separatorImpl));
-    size_t index = subjectImpl->hash() & (m_stringEntries.size() - 1);
+    size_t index = stringEntryIndex(subjectImpl, separatorImpl);
     {
         auto& entry = m_stringEntries[index];
-        if (entry.m_subject == subjectImpl && entry.m_separator == separatorImpl)
+        if (isSameImpl(entry.m_subject, subjectImpl) && isSameImpl(entry.m_separator, separatorImpl))
             return entry.m_butterfly;
     }
     {
         auto& entry = m_stringEntries[(index + 1) & (m_stringEntries.size() - 1)];
-        if (entry.m_subject == subjectImpl && entry.m_separator == separatorImpl)
+        if (isSameImpl(entry.m_subject, subjectImpl) && isSameImpl(entry.m_separator, separatorImpl))
             return entry.m_butterfly;
     }
     return nullptr;
 }
 
-inline void StringSplitCache::setForString(const String& subject, const String& separator, JSCellButterfly* butterfly)
+inline void StringSplitCache::setForString(StringImpl* subject, StringImpl* separator, JSCellButterfly* butterfly)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
-    if (!canBeKey(separator.impl()))
+    ASSERT(canBeKey(subject) || canBeRepeatedText(subject));
+    if (!canBeKey(separator))
         return;
 
-    auto* subjectImpl = subject.impl();
-    auto* separatorImpl = separator.impl();
-    size_t index = subjectImpl->hash() & (m_stringEntries.size() - 1);
+    auto* subjectImpl = subject;
+    auto* separatorImpl = separator;
+    size_t index = stringEntryIndex(subjectImpl, separatorImpl);
     {
         auto& entry1 = m_stringEntries[index];
         if (!entry1.m_subject) {
@@ -91,25 +92,25 @@ inline void StringSplitCache::setForString(const String& subject, const String& 
     }
 }
 
-inline JSCellButterfly* StringSplitCache::getForRegExp(const String& subject, RegExp* regExp, MatchResult& lastMatch)
+inline JSCellButterfly* StringSplitCache::getForRegExp(StringImpl* subject, RegExp* regExp, MatchResult& lastMatch)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
+    ASSERT(canBeKey(subject) || canBeRepeatedText(subject));
     if (!regExp)
         return nullptr;
 
-    auto* subjectImpl = subject.impl();
+    auto* subjectImpl = subject;
     size_t index = regExpEntryIndex(subjectImpl, regExp);
     {
         auto& entry = m_regExpEntries[index];
-        if (entry.m_subject == subjectImpl && entry.m_regExp == regExp) {
+        if (isSameImpl(entry.m_subject, subjectImpl) && entry.m_regExp == regExp) {
             lastMatch = entry.m_lastMatch;
             return entry.m_butterfly;
         }
     }
     {
         auto& entry = m_regExpEntries[(index + 1) & (m_regExpEntries.size() - 1)];
-        if (entry.m_subject == subjectImpl && entry.m_regExp == regExp) {
+        if (isSameImpl(entry.m_subject, subjectImpl) && entry.m_regExp == regExp) {
             lastMatch = entry.m_lastMatch;
             return entry.m_butterfly;
         }
@@ -117,14 +118,14 @@ inline JSCellButterfly* StringSplitCache::getForRegExp(const String& subject, Re
     return nullptr;
 }
 
-inline void StringSplitCache::setForRegExp(const String& subject, RegExp* regExp, JSCellButterfly* butterfly, MatchResult lastMatch)
+inline void StringSplitCache::setForRegExp(StringImpl* subject, RegExp* regExp, JSCellButterfly* butterfly, MatchResult lastMatch)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
+    ASSERT(canBeKey(subject) || canBeRepeatedText(subject));
     if (!regExp)
         return;
 
-    auto* subjectImpl = subject.impl();
+    auto* subjectImpl = subject;
     size_t index = regExpEntryIndex(subjectImpl, regExp);
     auto store = [&](RegExpEntry& entry) {
         entry.m_subject = subjectImpl;

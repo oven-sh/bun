@@ -122,12 +122,11 @@ JSGlobalContextRef JSGlobalContextCreate(JSClassRef globalObjectClass)
 #if OS(DARWIN)
     // If the application was linked before JSGlobalContextCreate was changed to use a unique VM,
     // we use a shared one for backwards compatibility.
-    static VM* s_sharedVM;
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static VM* s_sharedVM = [] -> VM* {
         if (NSVersionOfLinkTimeLibrary("JavaScriptCore") <= webkitFirstVersionWithConcurrentGlobalContexts)
-            s_sharedVM = &VM::createContextGroup().leakRef();
-    });
+            return &VM::createContextGroup().leakRef();
+        return nullptr;
+    }();
     if (s_sharedVM) [[unlikely]]
         return JSGlobalContextCreateInGroup(toRef(s_sharedVM), globalObjectClass);
 #endif // OS(DARWIN)

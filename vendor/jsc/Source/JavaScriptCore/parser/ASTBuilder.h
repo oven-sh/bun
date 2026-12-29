@@ -208,7 +208,7 @@ public:
     bool isImportMeta(ExpressionNode* node) { return node->isImportMeta(); }
     ExpressionNode* createResolve(const JSTokenLocation& location, UniquedStringImpl* uid, const JSTextPosition& start, const JSTextPosition& end, const bool needToCheckUsesArguments = true)
     {
-        if (needToCheckUsesArguments && uid == m_vm.propertyNames->arguments.impl())
+        if (needToCheckUsesArguments && uid == Identifiers::argumentsAtom().impl())
             usesArguments();
 
         if (uid->isSymbol()) {
@@ -232,9 +232,9 @@ public:
     }
 
     ExpressionNode* createArray(const JSTokenLocation& location, ElementNode* elems) { return new (m_parserArena) ArrayNode(location, elems); }
-    ExpressionNode* createConstantArray(const JSTokenLocation& location, std::span<const JSValue> values, std::span<const unsigned> int32DoubleLiteralIndices, IndexingType indexingType)
+    ExpressionNode* createConstantArray(const JSTokenLocation& location, std::span<const JSValue> values, IndexingType indexingType)
     {
-        return new (m_parserArena) ArrayNode(location, new (m_parserArena) ConstantArrayElements(values, int32DoubleLiteralIndices, indexingType));
+        return new (m_parserArena) ArrayNode(location, new (m_parserArena) ConstantArrayElements(values, indexingType));
     }
     ExpressionNode* createConstantArrayElement(const JSTokenLocation& location, JSValue value, SourceCodeRepresentation representation)
     {
@@ -601,7 +601,7 @@ public:
     {
         SUPPRESS_UNCOUNTED_ARG FuncDeclNode* decl = new (m_parserArena) FuncDeclNode(location, functionInfo.name, functionInfo.body,
             m_sourceCode->subExpression(functionInfo.startOffset, functionInfo.endOffset));
-        if (functionInfo.name == m_vm.propertyNames->arguments.impl())
+        if (functionInfo.name == Identifiers::argumentsAtom().impl())
             usesArguments();
         functionInfo.body->setStartOffset(location.startOffset);
         return decl;
@@ -1000,14 +1000,16 @@ public:
     {
         AssignmentInfo& info = m_assignmentInfoStack.last();
         checkArgumentsLengthModification(info.m_node);
-        ExpressionNode* result = makeAssignNode(location, info.m_node, info.m_op, rhs, info.m_initAssignments != initialAssignmentCount, info.m_initAssignments != currentAssignmentCount, info.m_start, info.m_divot + 1, lastTokenEnd);
+        // The parser counts this assignment itself right after recording m_initAssignments.
+        bool rightHasAssignments = info.m_initAssignments + 1 != currentAssignmentCount;
+        ExpressionNode* result = makeAssignNode(location, info.m_node, info.m_op, rhs, info.m_initAssignments != initialAssignmentCount, rightHasAssignments, info.m_start, info.m_divot + 1, lastTokenEnd);
         m_assignmentInfoStack.removeLast();
         assignmentStackDepth--;
         return result;
     }
 
     PropertyNode::Type getType(const Property& property) const { return property->type(); }
-    bool isUnderscoreProtoSetter(const Property& property) const { return PropertyNode::isUnderscoreProtoSetter(m_vm, *property); }
+    bool isUnderscoreProtoSetter(const Property& property) const { return PropertyNode::isUnderscoreProtoSetter(*property); }
     bool isResolve(ExpressionNode* expr) const { return expr->isResolveNode(); }
 
     ExpressionNode* createDestructuringAssignment(const JSTokenLocation& location, DestructuringPattern pattern, ExpressionNode* initializer)
@@ -1142,7 +1144,7 @@ private:
     {
         // Since we exclude pattern `arguments.length` to enable ArgumentsFeature,
         // we need re-enable ArgumentsFeature for `arguments.length` modification.
-        if (node && node->isArgumentsLengthAccess(m_vm))
+        if (node && node->isArgumentsLengthAccess())
             usesArguments();
     }
 
@@ -1471,7 +1473,7 @@ ExpressionNode* ASTBuilder::makeFunctionCallNode(const JSTokenLocation& location
     if (func->isResolveNode()) {
         ResolveNode* resolve = static_cast<ResolveNode*>(func);
         UniquedStringImpl* uid = resolve->ident();
-        if (uid == m_vm.propertyNames->eval.impl() && !isOptionalCall) {
+        if (uid == Identifiers::evalAtom().impl() && !isOptionalCall) {
             usesEval();
             return new (m_parserArena) EvalFunctionCallNode(location, args, divot, divotStart, divotEnd);
         }
@@ -1486,15 +1488,15 @@ ExpressionNode* ASTBuilder::makeFunctionCallNode(const JSTokenLocation& location
     ASSERT(func->isDotAccessorNode());
     DotAccessorNode* dot = static_cast<DotAccessorNode*>(func);
     FunctionCallDotNode* node = nullptr;
-    if (!previousBaseWasSuper && (dot->ident() == m_vm.propertyNames->builtinNames().callPublicName().impl() || dot->ident() == m_vm.propertyNames->builtinNames().callPrivateName().impl()))
+    if (!previousBaseWasSuper && (dot->ident() == Identifiers::callAtom().impl() || dot->ident() == Identifiers::callPrivateName().impl()))
         node = new (m_parserArena) CallFunctionCallDotNode(location, dot->base(), dot->ident(), dot->type(), args, divot, divotStart, divotEnd, isOptionalCall, callOrApplyChildDepth);
-    else if (!previousBaseWasSuper && (dot->ident() == m_vm.propertyNames->builtinNames().applyPublicName().impl() || dot->ident() == m_vm.propertyNames->builtinNames().applyPrivateName().impl())) {
+    else if (!previousBaseWasSuper && (dot->ident() == Identifiers::applyAtom().impl() || dot->ident() == Identifiers::applyPrivateName().impl())) {
         // FIXME: This check is only needed because we haven't taught the bytecode generator to inline
         // Reflect.apply yet. See https://bugs.webkit.org/show_bug.cgi?id=190668.
-        if (!dot->base()->isResolveNode() || static_cast<ResolveNode*>(dot->base())->ident() != m_vm.propertyNames->Reflect.impl())
+        if (!dot->base()->isResolveNode() || static_cast<ResolveNode*>(dot->base())->ident() != Identifiers::ReflectAtom().impl())
             node = new (m_parserArena) ApplyFunctionCallDotNode(location, dot->base(), dot->ident(), dot->type(), args, divot, divotStart, divotEnd, isOptionalCall, callOrApplyChildDepth);
     } else if (!previousBaseWasSuper
-        && dot->ident() == m_vm.propertyNames->hasOwnProperty.impl()
+        && dot->ident() == Identifiers::hasOwnPropertyAtom().impl()
         && args->m_listNode
         && args->m_listNode->m_expr
         && args->m_listNode->m_expr->isResolveNode()
@@ -1505,9 +1507,9 @@ ExpressionNode* ASTBuilder::makeFunctionCallNode(const JSTokenLocation& location
         // i.e:
         // o.hasOwnProperty(p)
         node = new (m_parserArena) HasOwnPropertyFunctionCallDotNode(location, dot->base(), dot->ident(), dot->type(), args, divot, divotStart, divotEnd, isOptionalCall);
-    } else if (dot->ident() == m_vm.propertyNames->construct.impl()
+    } else if (dot->ident() == Identifiers::constructAtom().impl()
         && dot->base()->isResolveNode()
-        && static_cast<ResolveNode*>(dot->base())->ident() == m_vm.propertyNames->Reflect.impl()
+        && static_cast<ResolveNode*>(dot->base())->ident() == Identifiers::ReflectAtom().impl()
         && args->m_listNode
         && args->m_listNode->m_next) {
         node = new (m_parserArena) ReflectConstructFunctionCallDotNode(location, dot->base(), dot->ident(), dot->type(), args, divot, divotStart, divotEnd, isOptionalCall);
@@ -1666,8 +1668,13 @@ ExpressionNode* ASTBuilder::makeAssignNode(const JSTokenLocation& location, Expr
     ASSERT(loc->isDotAccessorNode());
     DotAccessorNode* dot = static_cast<DotAccessorNode*>(loc);
 
-    if (op == Operator::Equal)
+    if (op == Operator::Equal) {
+        if (expr->isBaseFuncExprNode()) {
+            auto metadata = static_cast<BaseFuncExprNode*>(expr)->metadata();
+            SUPPRESS_UNCOUNTED_ARG metadata->setInferredName(dot->ident());
+        }
         return new (m_parserArena) AssignDotNode(location, dot->base(), dot->ident(), dot->type(), expr, exprHasAssignments, dot->divot(), start, end);
+    }
 
     if (op == Operator::CoalesceEq || op == Operator::OrEq || op == Operator::AndEq) {
         auto* node = new (m_parserArena) ShortCircuitReadModifyDotNode(location, dot->base(), dot->ident(), dot->type(), op, expr, exprHasAssignments, divot, start, end);

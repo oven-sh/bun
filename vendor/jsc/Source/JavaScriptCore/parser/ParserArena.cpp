@@ -32,6 +32,7 @@
 #include "TopExceptionScope.h"
 #include "VMTrapsInlines.h"
 #include <wtf/text/MakeString.h>
+#include <wtf/text/SymbolRegistry.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -112,10 +113,10 @@ UniquedStringImpl* IdentifierArena::makeBigIntDecimalIdentifier(VM& vm, UniquedS
     return m_identifiers.last().ptr();
 }
 
-UniquedStringImpl* IdentifierArena::makePrivateIdentifier(VM& vm, ASCIILiteral prefix, unsigned identifier)
+UniquedStringImpl* IdentifierArena::makePrivateIdentifier(ASCIILiteral prefix, unsigned identifier)
 {
     auto symbolName = makeString(prefix, identifier);
-    Ref<RegisteredSymbolImpl> symbol = protect(vm.privateSymbolRegistry())->symbolForKey(symbolName);
+    Ref<RegisteredSymbolImpl> symbol = SymbolRegistry::privateSymbolForKey(*symbolName.impl());
     SUPPRESS_UNCOUNTED_LOCAL UniquedStringImpl* ptr = static_cast<UniquedStringImpl*>(&symbol.get());
     m_identifiers.append(Ref<UniquedStringImpl> { *ptr });
     return ptr;

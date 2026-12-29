@@ -25,18 +25,8 @@ constexpr StubKey createConstantAtSite(ConstantAtSite constant) { return StubKey
 
 inline constexpr int32_t offsetOfNumberBehindCall = static_cast<int32_t>(ThrowSiteWord::sizeOfWordBehindCall - sizeof(uint32_t));
 
-struct LazyHeaderRegisters {
-    GPRReg number;
-    GPRReg record;
-    GPRReg offset;
-    GPRReg lazyHeaders;
-    GPRReg word;
-};
-
 void loadStringConstantsAndJump(StubAssembler&, std::span<const GPRReg> numbers, StubKey target);
 void loadStringConstantsAndContinue(StubAssembler&, std::span<const GPRReg> numbers, const ScopedLambda<void()>& body);
-
-void createLazyHeader(StubAssembler&, const LazyHeaderRegisters&, unsigned longestTextWithoutHeader, JumpList& cannot);
 
 static_assert(exists(createConstant(CreatedConstant::Key)) && !exists(createConstant(CreatedConstant::Key).withForm(3)));
 static_assert(exists(builtinCell()) && exists(builtinCell().withImmediate(1)) && !exists(createConstant(CreatedConstant::Key).withImmediate(1)));

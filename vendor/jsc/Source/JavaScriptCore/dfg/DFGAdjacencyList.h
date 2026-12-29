@@ -70,13 +70,13 @@ public:
     
     bool isEmpty() const { return !child1(); }
     
-    const Edge& child(unsigned i) const
+    const Edge& child(unsigned i) const LIFETIME_BOUND
     {
         ASSERT(i < Size);
         return m_words[i];
     }    
     
-    Edge& child(unsigned i)
+    Edge& child(unsigned i) LIFETIME_BOUND
     {
         ASSERT(i < Size);
         return m_words[i];
@@ -92,9 +92,9 @@ public:
     Edge child2() const { return child(1); }
     Edge child3() const { return child(2); }
 
-    Edge& child1() { return child(0); }
-    Edge& child2() { return child(1); }
-    Edge& child3() { return child(2); }
+    Edge& child1() LIFETIME_BOUND { return child(0); }
+    Edge& child2() LIFETIME_BOUND { return child(1); }
+    Edge& child3() LIFETIME_BOUND { return child(2); }
     
     void setChild1(Edge nodeUse) { setChild(0, nodeUse); }
     void setChild2(Edge nodeUse) { setChild(1, nodeUse); }

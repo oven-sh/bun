@@ -30,20 +30,20 @@ namespace WTF {
 // Using pango_language_get_default() here is not an option, because
 // it doesn't support changing the locale in runtime, so it returns
 // always the same value.
-static String platformLanguage()
+static RefPtr<StringImpl> platformLanguage()
 {
     // language[_territory][.codeset][@modifier]: only language and territory name a locale. Strip the
     // rest first so "C.UTF-8" (glibc, and bionic's default) is recognized as the C locale below.
-    auto localeDefault = String::fromLatin1(setlocale(LC_CTYPE, nullptr));
-    if (auto suffix = localeDefault.find([](UChar c) { return c == '.' || c == '@'; }); suffix != notFound)
-        localeDefault = localeDefault.left(suffix);
-    if (localeDefault.isEmpty() || equalIgnoringASCIICase(localeDefault, "C"_s) || equalIgnoringASCIICase(localeDefault, "POSIX"_s))
-        return "en-US"_s;
+    auto localeDefault = StringImpl::fromLatin1(setlocale(LC_CTYPE, nullptr));
+    if (auto suffix = find(localeDefault, [](UChar c) { return c == '.' || c == '@'; }); suffix != notFound)
+        localeDefault = left(localeDefault, suffix);
+    if (isEmpty(localeDefault) || equalIgnoringASCIICase(localeDefault, "C"_s) || equalIgnoringASCIICase(localeDefault, "POSIX"_s))
+        return "en-US"_si;
 
     return makeStringByReplacingAll(localeDefault, '_', '-');
 }
 
-Vector<String> platformUserPreferredLanguages(ShouldMinimizeLanguages)
+Vector<RefPtr<StringImpl>> platformUserPreferredLanguages(ShouldMinimizeLanguages)
 {
     return { platformLanguage() };
 }

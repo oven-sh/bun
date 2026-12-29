@@ -252,10 +252,9 @@ static Presence classPrototypeHasProperty(JSObject* classPrototype, UniquedStrin
     return classPrototype->butterfly() ? Presence::Unknown : Presence::Absent;
 }
 
-static bool isLazyFunctionProperty(VM& vm, UniquedStringImpl* name)
+static bool isLazyFunctionProperty(UniquedStringImpl* name)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    return name == names.prototype || name == names.length || name == names.name || name == names.hasInstanceSymbol;
+    return name == Identifiers::prototypeAtom() || name == Identifiers::lengthAtom() || name == Identifiers::nameAtom() || name == Identifiers::hasInstanceSymbol();
 }
 
 static bool declaresStaticMethod(const Closure& closure, UniquedStringImpl* name)
@@ -274,7 +273,7 @@ static Presence presenceOfStaticFieldInVariable(const Closure& closure, UniquedS
 static Presence functionHasProperty(JSObject* function, UniquedStringImpl* name)
 {
     VM& vm = function->vm();
-    if (isLazyFunctionProperty(vm, name))
+    if (isLazyFunctionProperty(name))
         return Presence::Unknown;
     if (function->type() == SlimClosureType)
         return Presence::Absent;
@@ -512,7 +511,7 @@ static Result readFieldsCallingGetters(JSGlobalObject* globalObject, Object& typ
     State& state = typed.state();
     RuntimeLayoutTable& layouts = state.objects->layouts;
     const LayoutData& layout = typed.layout();
-    if (hooks.refusesProtoName && layouts.field(vm, layout, vm.propertyNames->underscoreProto.impl()))
+    if (hooks.refusesProtoName && layouts.field(vm, layout, Identifiers::underscoreProtoAtom().impl()))
         return Result::NeedsGenericPath;
     std::span<const FieldData> fields = layout.fields();
     Vector<uint16_t, 32> order;
@@ -579,7 +578,7 @@ Result readOwnPropertiesCallingGetters(JSGlobalObject* globalObject, JSObject* o
     if (extra && (extra->type() != FinalObjectType || JSC::hasIndexedProperties(extra->indexingType()) || extra->hasNonReifiedStaticProperties()))
         return Result::NeedsGenericPath;
     Vector<OrderedKey, 32> ordered = extra ? collectKeysInOrder(vm, *typed, extra) : collectFieldsInOrder(vm, *typed);
-    if (hooks.refusesProtoName && std::ranges::contains(ordered, vm.propertyNames->underscoreProto.impl(), &OrderedKey::name))
+    if (hooks.refusesProtoName && std::ranges::contains(ordered, Identifiers::underscoreProtoAtom().impl(), &OrderedKey::name))
         return Result::NeedsGenericPath;
     for (const OrderedKey& key : ordered) {
         if (!key.field)
@@ -677,7 +676,7 @@ static NEVER_INLINE void fillGetterSourceList(JSGlobalObject* globalObject, Gett
         for (const OrderedKey& key : ordered) {
             if (key.name->isSymbol() != wantsSymbols || PropertyName(key.name).isPrivateName())
                 continue;
-            if (key.attributes & PropertyAttribute::CustomAccessorOrValue || key.name == vm.propertyNames->underscoreProto.impl() || parseIndex(PropertyName(key.name)))
+            if (key.attributes & PropertyAttribute::CustomAccessorOrValue || key.name == Identifiers::underscoreProtoAtom().impl() || parseIndex(PropertyName(key.name)))
                 return;
             bool isEnumerable = !(key.attributes & PropertyAttribute::DontEnum);
             list.hasGetter |= isEnumerable && key.attributes & PropertyAttribute::Accessor;
@@ -1010,7 +1009,7 @@ bool ordinaryGetOwnPropertySlot(JSGlobalObject* globalObject, JSObject* object, 
         if (declaresStaticMethod(closure, name.uid()) || StaticFields::tryRead(closure, name.uid()))
             closure.ensureClassObject(vm);
     } else if (object->classInfo() == ClassPrototype::info()) {
-        if (name == vm.propertyNames->constructor) {
+        if (name == Identifiers::constructorAtom()) {
             slot.setValue(object, static_cast<unsigned>(PropertyAttribute::DontEnum), uncheckedDowncast<ClassPrototype>(object)->classObject());
             return true;
         }
@@ -1039,8 +1038,7 @@ Presence tryGetOwnValue(JSObject* object, UniquedStringImpl* name, JSValue& valu
 
 static void findDescriptorFields(VM& vm, RuntimeLayoutTable& layouts, const LayoutData& layout, DescriptorFields& found)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    std::array<UniquedStringImpl*, 6> keys { names.enumerable.impl(), names.configurable.impl(), names.value.impl(), names.writable.impl(), names.get.impl(), names.set.impl() };
+    std::array<UniquedStringImpl*, 6> keys { Identifiers::enumerableAtom().impl(), Identifiers::configurableAtom().impl(), Identifiers::valueAtom().impl(), Identifiers::writableAtom().impl(), Identifiers::getAtom().impl(), Identifiers::setAtom().impl() };
     found.layout = &layout;
     for (size_t index = 0; index < keys.size(); ++index)
         found.fields[index] = layouts.field(vm, layout, keys[index]);
@@ -1160,7 +1158,7 @@ static bool readPropertiesInOrderOfCreation(JSGlobalObject* realm, JSObject* sou
                     return IterationStatus::Continue;
                 value = { };
             }
-            if (own.name == vm.propertyNames->underscoreProto.impl() || parseIndex(*own.name))
+            if (own.name == Identifiers::underscoreProtoAtom().impl() || parseIndex(*own.name))
                 return IterationStatus::Done;
             names.append(own.name);
             values.appendWithCrashOnOverflow(value);
@@ -1394,7 +1392,7 @@ bool isKnownNotToBeIterable(JSObject* object)
     if (typed.getPrototypeDirect() != JSValue(prototype) || TypeInfo::overridesGetOwnPropertySlot(flags) || TypeInfo::hasStaticPropertyTable(flags))
         return false;
     VM& vm = realm->vm();
-    return !isValidOffset(prototype->structure()->get(vm, vm.propertyNames->iteratorSymbol));
+    return !isValidOffset(prototype->structure()->get(vm, Identifiers::iteratorSymbol()));
 }
 
 std::optional<size_t> tryListStringFields(JSObject* object, std::span<StringField> strings)

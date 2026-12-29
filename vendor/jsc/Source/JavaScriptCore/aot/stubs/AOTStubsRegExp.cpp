@@ -185,7 +185,7 @@ static void loadMatchingCode(StubAssembler& jit, const MatchRegisters& registers
     const auto [scratch, impl, regExp, characters, subjectLength, length] = registers;
     const GPRReg flags = length;
     jit.loadPtr(Address(regExp, RegExp::offsetOfRegExpJITCode()), scratch);
-    Jump is8Bit = jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is8Bit = jit.branchTest32(CCallHelpers::NonZero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     isWideUnderUnicode.append(jit.branchTest32(CCallHelpers::NonZero, flags, TrustedImm32(unicodeFlags)));
     jit.loadPtr(Address(scratch, Yarr::YarrCodeBlock::offsetOf16BitCode()), scratch);
     Jump is16Bit;
@@ -247,8 +247,8 @@ static void loadAtom(StubAssembler& jit, const MatchRegisters& registers, JumpLi
     const GPRReg atom = scratch;
     jit.loadPtr(Address(regExp, RegExp::offsetOfAtom()), atom);
     hasNoAtom.append(jit.branchTestPtr(CCallHelpers::Zero, atom));
-    slowCases.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
-    Jump atomIsNarrow = jit.branchTest32(CCallHelpers::NonZero, Address(atom, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    slowCases.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    Jump atomIsNarrow = jit.branchTest32(CCallHelpers::NonZero, Address(atom, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.loadPtr(Address(atom, StringImpl::dataOffset()), atom);
     jit.load16(Address(atom), atom);
     isInNoNarrowText.append(jit.branch32(CCallHelpers::Above, atom, TrustedImm32(0xff)));
@@ -295,7 +295,7 @@ static void matchFromLastIndex(StubAssembler& jit, const MatchRegisters& registe
     const GPRReg start = jit.reuseScratch(StubRegister::A3);
     slowCases.append(jit.branchIfNotInt32(lastIndex));
     Jump isNotUnicode = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(unicodeFlags));
-    slowCases.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    slowCases.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     isNotUnicode.link(&jit);
     slowCases.append(branchIfReadOnlyLastIndex(jit, regExpObject));
     jit.zeroExtend32ToWord(lastIndex, start);
@@ -329,7 +329,7 @@ static void matchWholeTexts(StubAssembler& jit, const MatchRegisters& registers,
     isNotAnswered.append(jit.branchTestPtr(CCallHelpers::Zero, Address(program, OBJECT_OFFSETOF(Yarr::FlatProgram, firstWholeTextSlot))));
     isNotAnswered.append(jit.branchTest32(CCallHelpers::Zero, subjectLength));
     isMiss.append(jit.branch32(CCallHelpers::Above, subjectLength, Address(program, OBJECT_OFFSETOF(Yarr::FlatProgram, maxWholeTextLength))));
-    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     auto search = [&](bool is8Bit) {
         auto loadUnit = [&](auto address, GPRReg result) {
             if (is8Bit)
@@ -419,7 +419,7 @@ static void matchOnFlatProgram(StubAssembler& jit, const MatchRegisters& registe
     jit.move(characters, charactersArgument);
     loadMatchOutput(jit, output);
     jit.move(program, programArgument);
-    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.move(instanceGPR, instanceArgument);
     jit.callLeaf(Entry::operationAOTRegExpMatchFlatProgram8, bytesPushedInMatchFrame);
     Jump isSearched = jit.jump();

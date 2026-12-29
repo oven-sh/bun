@@ -117,8 +117,16 @@ public:
     static constexpr size_t alignment = passedAlignment;
     static constexpr bool isPackedType = true;
     static constexpr unsigned alignmentShiftSizeIfProfitable = getLSBSet(alignment);
+#if ASAN_ENABLED && OS(LINUX)
+    // LeakSanitizer only follows pointers that are whole and aligned.
+    static constexpr size_t storageAlignment = alignof(uintptr_t);
+    static constexpr unsigned storageSizeWithoutAlignmentShift = sizeof(uintptr_t);
+    static constexpr unsigned storageSizeWithAlignmentShift = sizeof(uintptr_t);
+#else
+    static constexpr size_t storageAlignment = 1;
     static constexpr unsigned storageSizeWithoutAlignmentShift = roundUpToMultipleOf<8>(OS_CONSTANT(EFFECTIVE_ADDRESS_WIDTH)) / 8;
     static constexpr unsigned storageSizeWithAlignmentShift = roundUpToMultipleOf<8>(OS_CONSTANT(EFFECTIVE_ADDRESS_WIDTH) - alignmentShiftSizeIfProfitable) / 8;
+#endif
     static constexpr bool isAlignmentShiftProfitable = storageSizeWithoutAlignmentShift > storageSizeWithAlignmentShift;
     static constexpr unsigned alignmentShiftSize = isAlignmentShiftProfitable ? alignmentShiftSizeIfProfitable : 0;
     static constexpr unsigned storageSize = storageSizeWithAlignmentShift;
@@ -229,7 +237,7 @@ public:
     }
 
 private:
-    std::array<uint8_t, storageSize> m_storage;
+    alignas(storageAlignment) std::array<uint8_t, storageSize> m_storage;
 };
 
 template<typename T>

@@ -62,6 +62,7 @@ public:
     Protocol::ErrorStringOr<void> initialized() final;
 
     // CommandLineAPI
+    bool enabled() const { return m_enabled; }
     void inspect(Ref<Protocol::Runtime::RemoteObject>&&, Ref<JSON::Object>&& hints);
 
     void evaluateForTestInFrontend(const String& script);

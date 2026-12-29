@@ -1968,7 +1968,7 @@ JSValue Modules::requireOriginalInRegistry(ModuleID file)
     if (data(file).isESModuleOfProgram()) {
         JSValue answer = whatRequireMakesOfNamespace(compiled);
         RETURN_IF_EXCEPTION(scope, { });
-        if (!compiled->hasExport(vm.propertyNames->__esModule.impl()))
+        if (!compiled->hasExport(Identifiers::__esModuleAtom().impl()))
             compiled->setESModuleMarker(true);
         return answer;
     }
@@ -1977,12 +1977,12 @@ JSValue Modules::requireOriginalInRegistry(ModuleID file)
         RETURN_IF_EXCEPTION(scope, { });
         if (exports)
             return exports;
-        JSValue esModule = compiled->get(realm, vm.propertyNames->__esModule);
+        JSValue esModule = compiled->get(realm, Identifiers::__esModuleAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (esModule.toBoolean(realm))
             return compiled;
     }
-    RELEASE_AND_RETURN(scope, compiled->get(realm, vm.propertyNames->defaultKeyword));
+    RELEASE_AND_RETURN(scope, compiled->get(realm, Identifiers::defaultAtom()));
 }
 
 bool Modules::hasLoaderSettledOriginalOf(ModuleID mocked)

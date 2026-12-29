@@ -52,6 +52,8 @@ Breakpoint::Breakpoint(BreakpointID id, String condition, ActionsVector&& action
 {
 }
 
+Breakpoint::~Breakpoint() = default;
+
 bool Breakpoint::link(SourceID sourceID, unsigned lineNumber, unsigned columnNumber)
 {
     ASSERT(!isLinked());

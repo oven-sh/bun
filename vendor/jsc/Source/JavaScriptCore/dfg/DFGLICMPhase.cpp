@@ -50,6 +50,8 @@ class LICMPhase : public Phase {
 
     struct LoopData {
         ClobberSet writes;
+        ClobberSet arrayifyWrites;
+        HashSet<Node*> arrayifiedCells;
         BasicBlock* preHeader { nullptr };
     };
     
@@ -100,6 +102,11 @@ public:
                 if (node->op() == ForceOSRExit)
                     break;
 
+                if (node->op() == ArrayifyToStructure) {
+                    addArrayifyWrites(node, data);
+                    continue;
+                }
+
                 addWrites(m_graph, node, data.writes);
             }
         }
@@ -114,8 +121,13 @@ public:
             for (
                 const NaturalLoop* outerLoop = m_graph.m_ssaNaturalLoops->innerMostOuterLoop(loop);
                 outerLoop;
-                outerLoop = m_graph.m_ssaNaturalLoops->innerMostOuterLoop(*outerLoop))
-                m_data[outerLoop->index()].writes.addAll(data.writes);
+                outerLoop = m_graph.m_ssaNaturalLoops->innerMostOuterLoop(*outerLoop)) {
+                LoopData& outerData = m_data[outerLoop->index()];
+                outerData.writes.addAll(data.writes);
+                outerData.arrayifyWrites.addAll(data.arrayifyWrites);
+                for (Node* cell : data.arrayifiedCells)
+                    outerData.arrayifiedCells.add(cell);
+            }
             
             BasicBlock* header = loop.header();
             BasicBlock* preHeader = nullptr;
@@ -233,6 +245,47 @@ public:
     }
 
 private:
+    void addArrayifyWrites(Node* node, LoopData& data)
+    {
+        NoOpClobberize noOp;
+        clobberize(m_graph, node, noOp, [&](AbstractHeap heap) {
+            switch (heap.kind()) {
+            case JSCell_structureID:
+            case JSCell_indexingType:
+            case JSObject_butterfly:
+                data.arrayifyWrites.add(heap);
+                break;
+            default:
+                data.writes.add(heap);
+                break;
+            }
+        }, noOp);
+        data.arrayifiedCells.add(node->child1().node());
+    }
+
+    // An Arrayify changes a cell's butterfly only by transitioning the cell away from its current
+    // structure. If every structure the base may have is already watched, that transition fires a
+    // watchpoint and the next invalidation point exits before anything uses the stale butterfly. The
+    // Arrayify's own operand is excluded since it is used right after the conversion, before that
+    // invalidation point. We do not add watchpoints here: arrays commonly transition away from the
+    // structures an Arrayify converts, and watching those would just jettison this code. Hoisting to
+    // a pre-header that is not control equivalent is avoided because the hoisted edge checks then
+    // exit on paths that never reached the loop body.
+    bool isButterflyUnaffectedByArrayify(Node* node, LoopData& data, bool isControlEquivalent)
+    {
+        if (!isControlEquivalent || node->op() != GetButterfly || data.arrayifiedCells.contains(node->child1().node()))
+            return false;
+
+        StructureAbstractValue& structures = m_state.forNode(node->child1()).m_structure;
+        if (!structures.isFinite())
+            return false;
+        bool result = true;
+        structures.forEach([&](RegisteredStructure structure) {
+            result &= m_graph.watchpoints().isWatched(structure->transitionWatchpointSet());
+        });
+        return result;
+    }
+
     bool attemptHoist(BasicBlock* fromBlock, Node*& nodeRef, const NaturalLoop* loop)
     {
         Node* node = nodeRef;
@@ -405,6 +458,13 @@ private:
             dataLogLnIf(verbose,
                 "    Not hoisting ", node,
                 " because it reads things that the loop writes.");
+            return tryHoistChecks();
+        }
+
+        if (readsOverlap(m_graph, node, data.arrayifyWrites) && !isButterflyUnaffectedByArrayify(node, data, isControlEquivalent)) {
+            dataLogLnIf(verbose,
+                "    Not hoisting ", node,
+                " because it reads things that an Arrayify in the loop writes.");
             return tryHoistChecks();
         }
         

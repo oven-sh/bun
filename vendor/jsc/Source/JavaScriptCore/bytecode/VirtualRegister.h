@@ -53,7 +53,7 @@ public:
     static constexpr int invalidVirtualRegister = 0x3fffffff;
     static constexpr int firstConstantRegisterIndex = FirstConstantRegisterIndex;
 
-    VirtualRegister(RegisterID*);
+    NODELETE VirtualRegister(RegisterID*);
     VirtualRegister(RefPtr<RegisterID>);
 
     VirtualRegister()

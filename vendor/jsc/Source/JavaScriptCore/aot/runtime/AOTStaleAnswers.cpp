@@ -112,7 +112,7 @@ static bool areSameAnswer(JSValue first, JSValue second)
     if (first.isNumber() && second.isNumber())
         return (first.asNumber() == second.asNumber() && std::signbit(first.asNumber()) == std::signbit(second.asNumber())) || (first.asNumber() != first.asNumber() && second.asNumber() != second.asNumber());
     if (first.isString() && second.isString() && !asString(first)->isRope() && !asString(second)->isRope())
-        return equal(asString(first)->tryGetValue().data.impl(), asString(second)->tryGetValue().data.impl());
+        return equal(asString(first)->tryGetValue()->get(), asString(second)->tryGetValue()->get());
     return JSValue::encode(first) == JSValue::encode(second);
 }
 
@@ -394,7 +394,7 @@ static void stopAtChangedChainAbovePrototype(Instance& instance, uint32_t number
     auto* classObject = current ? dynamicDowncast<Closure>(instance.state->objects->closures.closureIfCreated(FunctionID(current->classData().classConstructor))) : nullptr;
     if (!classObject)
         return;
-    JSValue stored = classObject->getDirect(vm, vm.propertyNames->prototype);
+    JSValue stored = classObject->getDirect(vm, Identifiers::prototypeAtom());
     JSObject* object = stored ? stored.getObject() : classes.classPrototypeIfExists(*current);
     if (!stored && !object)
         return;

@@ -61,7 +61,7 @@ private:
 
     ExternalStringImplFreeFunction m_free;
     void* m_freeCtx;
-};
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(.ref, .deref);
 
 ALWAYS_INLINE void ExternalStringImpl::freeExternalBuffer(void* buffer, unsigned bufferSize)
 {

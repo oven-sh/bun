@@ -375,8 +375,13 @@
 #define USE_SANDBOX_VERSION_3 1
 #endif
 
-#if !defined(USE_EXTENSIONKIT) && PLATFORM(IOS)
+#if !defined(USE_EXTENSIONKIT) && (PLATFORM(IOS) || (PLATFORM(MAC) && HAVE(MACOS_PROCESS_EXTENSIONS)))
 #define USE_EXTENSIONKIT 1
+#endif
+
+// BrowserEngineKit's layer hosting (BELayerHierarchy) is not available on macOS.
+#if !defined(USE_EXTENSIONKIT_LAYER_HOSTING) && USE(EXTENSIONKIT) && PLATFORM(IOS)
+#define USE_EXTENSIONKIT_LAYER_HOSTING 1
 #endif
 
 #if !defined(USE_BROWSERENGINEKIT) && PLATFORM(IOS) && __has_include(<BrowserEngineKit/BETextInput.h>)

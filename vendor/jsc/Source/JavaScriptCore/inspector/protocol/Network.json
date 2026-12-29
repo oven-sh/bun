@@ -222,7 +222,7 @@
         {
             "name": "setClearResourceDataOnNavigate",
             "description": "Toggles whether resource data is cleared on page navigations / reloads.",
-            "targetTypes": ["page"],
+            "targetTypes": ["page", "web-page"],
             "parameters": [
                 { "name": "clearResourceDataOnNavigate", "type": "boolean", "description": "Whether to clear resource data on navigations." }
             ]

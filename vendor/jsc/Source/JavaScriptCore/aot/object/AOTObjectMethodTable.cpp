@@ -1396,7 +1396,7 @@ JSObject* RuntimeHooks::proxyDefinePropertyTarget(VM& vm, JSValue receiver)
     Object* compiled = compiledHandler ? compiledHandler : compiledObjectOrNull(proxy->target());
     if (!compiled)
         return nullptr;
-    return hasNoTraps(vm, compiled->state(), handler, { &vm.propertyNames->defineProperty, &vm.propertyNames->getOwnPropertyDescriptor }) ? proxy->target() : nullptr;
+    return hasNoTraps(vm, compiled->state(), handler, { &Identifiers::definePropertyAtom(), &Identifiers::getOwnPropertyDescriptorAtom() }) ? proxy->target() : nullptr;
 }
 
 JSObject* RuntimeHooks::proxyOwnKeysTarget(VM& vm, JSObject* object, bool asksDescriptors)
@@ -1407,7 +1407,7 @@ JSObject* RuntimeHooks::proxyOwnKeysTarget(VM& vm, JSObject* object, bool asksDe
     if (!handler || !(compiledObjectOrNull(target) || target->type() == FinalObjectType || target->type() == ArrayType))
         return nullptr;
     State& state = handler->state();
-    bool listsTarget = asksDescriptors ? hasNoTraps(vm, state, handler, { &vm.propertyNames->ownKeys, &vm.propertyNames->getOwnPropertyDescriptor }) : hasNoTraps(vm, state, handler, { &vm.propertyNames->ownKeys });
+    bool listsTarget = asksDescriptors ? hasNoTraps(vm, state, handler, { &Identifiers::ownKeysAtom(), &Identifiers::getOwnPropertyDescriptorAtom() }) : hasNoTraps(vm, state, handler, { &Identifiers::ownKeysAtom() });
     return listsTarget ? target : nullptr;
 }
 

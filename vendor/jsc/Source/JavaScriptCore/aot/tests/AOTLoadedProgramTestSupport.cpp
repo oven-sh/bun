@@ -98,7 +98,7 @@ static std::span<const uint8_t> leakAlignedCopy(std::span<const uint8_t> bytes)
 static std::optional<ImageFile> fileToMapCodeFrom(const String& path)
 {
 #if OS(DARWIN) || OS(LINUX)
-    int descriptor = open(byteCast<char>(FileSystem::fileSystemRepresentation(path).data()), O_RDONLY | O_CLOEXEC);
+    int descriptor = open(byteCast<char>(FileSystem::fileSystemRepresentation(path.impl()).data()), O_RDONLY | O_CLOEXEC);
     AOT_TEST_CHECK(descriptor >= 0);
     return ImageFile { descriptor, 0 };
 #elif OS(WINDOWS)
@@ -113,7 +113,7 @@ static std::optional<ImageFile> fileToMapCodeFrom(const String& path)
 
 static void useImageAt(const String& path)
 {
-    std::optional<Vector<uint8_t>> file = FileSystem::readEntireFile(path);
+    std::optional<Vector<uint8_t>> file = FileSystem::readEntireFile(path.impl());
     AOT_TEST_CHECK(file);
 
     Wire::ImageVerdict verdict = useImage(leakAlignedCopy(file->span()), fileToMapCodeFrom(path), executableIdentityOfTests);

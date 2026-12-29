@@ -318,7 +318,7 @@ InspectorDebuggerAgent& JSGlobalObjectInspectorController::ensureDebuggerAgent()
         auto context = jsAgentContext();
         auto debuggerAgent = makeUniqueRef<JSGlobalObjectDebuggerAgent>(context, m_consoleAgent);
         m_debuggerAgent = debuggerAgent.ptr();
-        m_consoleClient->setDebuggerAgent(m_debuggerAgent);
+        m_consoleClient->setDebuggerAgent(debuggerAgent.ptr());
         m_agents.append(WTF::move(debuggerAgent));
     }
     return *m_debuggerAgent;

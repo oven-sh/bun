@@ -39,7 +39,7 @@
 
 // Forward declaration to ensure proper linkage
 namespace JSC::Wasm {
-void parseForDebugInfo(std::span<const uint8_t>, const RTT&, ModuleInformation&, FunctionCodeIndex, FunctionDebugInfo&);
+void parseForDebugInfo(std::span<const uint8_t>, const RTT&, const ModuleInformation&, FunctionCodeIndex, FunctionDebugInfo&);
 }
 
 namespace JSC::Wasm {

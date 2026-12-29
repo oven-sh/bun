@@ -277,7 +277,7 @@ auto StringBuilderStorage::append(JSGlobalObject* globalObject, std::span<const 
         return AppendResult::Failed;
     }
     StringImpl::copyCharacters(copy, characters);
-    return addSegment(globalObject, jsString(globalObject->vm(), String { impl.releaseNonNull() }));
+    return addSegment(globalObject, jsString(globalObject->vm(), impl.releaseNonNull()));
 }
 
 static ALWAYS_INLINE std::span<const char16_t> unitsOfShortWideString(const JSString& string)
@@ -468,7 +468,7 @@ JSString* StringBuilderStorage::createStringFromUnits(JSGlobalObject* globalObje
         return nullptr;
     }
     StringImpl::copyCharacters(output, m_units.span());
-    return jsString(globalObject->vm(), String { impl.releaseNonNull() });
+    return jsString(globalObject->vm(), impl.releaseNonNull());
 }
 
 template<typename CopyUnits>
@@ -668,7 +668,7 @@ ALWAYS_INLINE_INTO_OTHER_FILES JSString* StringBuilderStorage::copyBufferToStrin
         return nullptr;
     }
     StringImpl::copyCharacters(output, std::span<const Latin1Character> { m_characters, m_position });
-    return jsNontrivialString(globalObject->vm(), String { impl.releaseNonNull() });
+    return jsNontrivialString(globalObject->vm(), impl.releaseNonNull());
 }
 
 static JSString* tryCreateStringKeyOfIndexInStringBuilder(VM& vm, StringKeyCache& keys, std::span<const Latin1Character> characters)
@@ -700,7 +700,7 @@ JSString* StringBuilderStorage::createStringFromBuffer(JSGlobalObject* globalObj
             return key;
     }
     if (RefPtr<StringImpl> impl = tryShareOrGiveAwayBuffer(mayGiveBufferAway))
-        return jsNontrivialString(vm, String { impl.releaseNonNull() });
+        return jsNontrivialString(vm, impl.releaseNonNull());
     return copyBufferToString(globalObject);
 }
 
@@ -755,7 +755,7 @@ JSString* StringBuilderStorage::createFlatRun(JSGlobalObject* globalObject, std:
     else
         copyPieces(output16);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return jsString(vm, String { impl.releaseNonNull() });
+    return jsString(vm, impl.releaseNonNull());
 }
 
 JSString* StringBuilderStorage::createStringFromPieces(JSGlobalObject* globalObject)
@@ -996,7 +996,7 @@ JSString* StackStringBuilder::joinHeldStrings(JSGlobalObject* globalObject)
         copyStrings(output8);
     else
         copyStrings(output16);
-    return jsNontrivialString(vm, String { impl.releaseNonNull() });
+    return jsNontrivialString(vm, impl.releaseNonNull());
 }
 
 void StackStringBuilder::didChangeLengthOutsideBuffer()
@@ -1037,7 +1037,7 @@ JSString* StackStringBuilder::toString(JSGlobalObject* globalObject, Instance& i
         std::span<const Latin1Character> characters = charactersOnStack(cursor);
         if (characters.size() <= 1)
             return characters.empty() ? jsEmptyString(vm) : jsSingleCharacterString(vm, characters[0]);
-        return jsNontrivialString(vm, String(characters));
+        return jsNontrivialString(vm, String(characters).releaseImpl());
     }
     if (!moveToStorage(globalObject, instance, cursor)) [[unlikely]]
         return nullptr;
@@ -1070,7 +1070,7 @@ JSString* StackStringBuilder::finish(JSGlobalObject* globalObject, Instance& ins
         if (JSString* key = tryCreateStringKeyInStringBuilder(vm, instance, characters))
             return key;
     }
-    return jsNontrivialString(vm, String(characters));
+    return jsNontrivialString(vm, String(characters).releaseImpl());
 }
 
 static ALWAYS_INLINE StringBuilderStorage::StringUse stringUseOf(uint32_t isLikelyKey)

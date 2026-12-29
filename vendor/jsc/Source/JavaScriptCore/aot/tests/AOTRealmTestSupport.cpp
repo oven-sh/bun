@@ -51,7 +51,7 @@ static JSObject* captureSyntheticExports(JSGlobalObject* realm, SyntheticExportR
     values.append(asObject(value)->getDirect(vm, property));
     names.append(Identifier::fromString(vm, "deferredByHost"_s));
     values.append(JSValue());
-    names.append(vm.propertyNames->defaultKeyword);
+    names.append(Identifiers::defaultAtom());
     values.append(value);
     return asObject(value);
 }
@@ -59,7 +59,7 @@ static JSObject* captureSyntheticExports(JSGlobalObject* realm, SyntheticExportR
 static JSObject* captureNativeModuleExports(JSGlobalObject* realm, uint32_t registryID, WTF::Vector<Identifier, 4>& names, MarkedArgumentBuffer& values)
 {
     VM& vm = realm->vm();
-    names.append(vm.propertyNames->defaultKeyword);
+    names.append(Identifiers::defaultAtom());
     values.append(jsNumber(registryID));
     names.append(Identifier::fromString(vm, "listedByHost"_s));
     values.append(jsNumber(2));
@@ -83,6 +83,7 @@ static constexpr ModuleHost testModuleHost {
     .requireExtensions = nullptr,
     .createAsyncModuleRequiredError = failOnModuleHostCall,
     .createLoadError = nullptr,
+    .findErrorOfLoadByName = nullptr,
     .mockOperations = mockOperations,
     .shouldBypassMock = givesOriginalToPackages,
 };

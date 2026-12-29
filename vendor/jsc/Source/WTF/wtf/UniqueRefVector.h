@@ -103,7 +103,7 @@ private:
 };
 
 template<typename T, size_t inlineCapacity = 0>
-class UniqueRefVector : public WTF::Vector<WTF::UniqueRef<T>, inlineCapacity> {
+class WTF_OWNER_TYPE UniqueRefVector : public WTF::Vector<WTF::UniqueRef<T>, inlineCapacity> {
     using Base = WTF::Vector<WTF::UniqueRef<T>, inlineCapacity>;
 
 public:

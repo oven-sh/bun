@@ -62,52 +62,52 @@ void SetPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    JSFunction* addFunc = JSFunction::create(vm, globalObject, 1, vm.propertyNames->add.string(), setProtoFuncAdd, ImplementationVisibility::Public, JSSetAddIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->add, addFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().addPrivateName(), addFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* addFunc = JSFunction::create(vm, globalObject, 1, Identifiers::addAtom().string(), setProtoFuncAdd, ImplementationVisibility::Public, JSSetAddIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::addAtom(), addFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::addPrivateName(), addFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    JSFunction* clearFunc = JSFunction::create(vm, globalObject, 0, vm.propertyNames->clear.string(), setProtoFuncClear, ImplementationVisibility::Public);
-    putDirectWithoutTransition(vm, vm.propertyNames->clear, clearFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().clearPrivateName(), clearFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* clearFunc = JSFunction::create(vm, globalObject, 0, Identifiers::clearAtom().string(), setProtoFuncClear, ImplementationVisibility::Public);
+    putDirectWithoutTransition(vm, Identifiers::clearAtom(), clearFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::clearPrivateName(), clearFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    JSFunction* deleteFunc = JSFunction::create(vm, globalObject, 1, vm.propertyNames->deleteKeyword.string(), setProtoFuncDelete, ImplementationVisibility::Public, JSSetDeleteIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->deleteKeyword, deleteFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().deletePrivateName(), deleteFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* deleteFunc = JSFunction::create(vm, globalObject, 1, Identifiers::deleteAtom().string(), setProtoFuncDelete, ImplementationVisibility::Public, JSSetDeleteIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::deleteAtom(), deleteFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::deletePrivateName(), deleteFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    JSFunction* entriesFunc = JSFunction::create(vm, globalObject, 0, vm.propertyNames->builtinNames().entriesPublicName().string(), setProtoFuncEntries, ImplementationVisibility::Public, JSSetEntriesIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().entriesPublicName(), entriesFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().entriesPrivateName(), entriesFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* entriesFunc = JSFunction::create(vm, globalObject, 0, Identifiers::entriesAtom().string(), setProtoFuncEntries, ImplementationVisibility::Public, JSSetEntriesIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::entriesAtom(), entriesFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::entriesPrivateName(), entriesFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* forEachFunc = JSFunction::create(vm, globalObject, setPrototypeForEachCodeGenerator(vm), globalObject);
-    putDirectWithoutTransition(vm, vm.propertyNames->forEach, forEachFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().forEachPrivateName(), forEachFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::forEachAtom(), forEachFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::forEachPrivateName(), forEachFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    JSFunction* hasFunc = JSFunction::create(vm, globalObject, 1, vm.propertyNames->has.string(), setProtoFuncHas, ImplementationVisibility::Public, JSSetHasIntrinsic);
-    putDirectWithoutTransition(vm, vm.propertyNames->has, hasFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().hasPrivateName(), hasFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* hasFunc = JSFunction::create(vm, globalObject, 1, Identifiers::hasAtom().string(), setProtoFuncHas, ImplementationVisibility::Public, JSSetHasIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::hasAtom(), hasFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::hasPrivateName(), hasFunc, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* values = globalObject->setProtoValuesFunction();
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().keysPublicName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().keysPrivateName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::keysAtom(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::keysPrivateName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* sizeGetter = JSFunction::create(vm, globalObject, 0, "get size"_s, setProtoFuncSize, ImplementationVisibility::Public, JSSetSizeIntrinsic);
     GetterSetter* sizeAccessor = GetterSetter::create(vm, globalObject, sizeGetter, nullptr);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->size, sizeAccessor, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
-    putDirectNonIndexAccessorWithoutTransition(vm, vm.propertyNames->builtinNames().sizePrivateName(), sizeAccessor, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::sizeAtom(), sizeAccessor, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+    putDirectNonIndexAccessorWithoutTransition(vm, Identifiers::sizePrivateName(), sizeAccessor, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
 
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().valuesPublicName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().valuesPrivateName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::valuesAtom(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::valuesPrivateName(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
-    putDirectWithoutTransition(vm, vm.propertyNames->iteratorSymbol, values, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::iteratorSymbol(), values, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
 
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("union"_s, setProtoFuncUnion, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("intersection"_s, setProtoFuncIntersection, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("difference"_s, setProtoFuncDifference, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("symmetricDifference"_s, setProtoFuncSymmetricDifference, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("isSubsetOf"_s, setProtoFuncIsSubsetOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("isSupersetOf"_s, setProtoFuncIsSupersetOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION("isDisjointFrom"_s, setProtoFuncIsDisjointFrom, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::unionAtom(), setProtoFuncUnion, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::intersectionAtom(), setProtoFuncIntersection, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::differenceAtom(), setProtoFuncDifference, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::symmetricDifferenceAtom(), setProtoFuncSymmetricDifference, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::isSubsetOfAtom(), setProtoFuncIsSubsetOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::isSupersetOfAtom(), setProtoFuncIsSupersetOf, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+    JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::isDisjointFromAtom(), setProtoFuncIsDisjointFrom, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
 
     globalObject->installSetPrototypeWatchpoint(this);
 }
@@ -198,7 +198,7 @@ static uint32_t getSetSizeAsInt(JSGlobalObject* globalObject, JSValue value)
 
     JSObject* obj = asObject(value);
 
-    JSValue rawSize = obj->get(globalObject, vm.propertyNames->size);
+    JSValue rawSize = obj->get(globalObject, Identifiers::sizeAtom());
     RETURN_IF_EXCEPTION(scope, 0);
 
     double numSize = rawSize.toNumber(globalObject);
@@ -272,12 +272,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIntersection, (JSGlobalObject* globalObject
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.intersection expects other.has to be callable");
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.intersection expects other.keys to be callable");
@@ -387,12 +387,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncUnion, (JSGlobalObject* globalObject, CallF
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.union expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.union expects other.keys to be callable"_s);
@@ -497,12 +497,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncDifference, (JSGlobalObject* globalObject, 
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.difference expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.difference expects other.keys to be callable"_s);
@@ -552,7 +552,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncDifference, (JSGlobalObject* globalObject, 
     JSValue keysResult = call(globalObject, keys, keysCallData, otherValue, ArgList { });
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue nextMethod = keysResult.get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = keysResult.get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!nextMethod.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.difference expects other.keys().next to be callable"_s);
@@ -578,7 +578,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncDifference, (JSGlobalObject* globalObject, 
         if (!nextResult.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Iterator result interface is not an object."_s);
 
-        JSValue doneValue = nextResult.get(globalObject, vm.propertyNames->done);
+        JSValue doneValue = nextResult.get(globalObject, Identifiers::doneAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool done = doneValue.toBoolean(globalObject);
@@ -586,7 +586,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncDifference, (JSGlobalObject* globalObject, 
         if (done)
             break;
 
-        JSValue value = nextResult.get(globalObject, vm.propertyNames->value);
+        JSValue value = nextResult.get(globalObject, Identifiers::valueAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool resultHasValue = result->has(globalObject, value);
@@ -658,12 +658,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncSymmetricDifference, (JSGlobalObject* globa
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.symmetricDifference expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.symmetricDifference expects other.keys to be callable"_s);
@@ -672,7 +672,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncSymmetricDifference, (JSGlobalObject* globa
     JSValue keysResult = call(globalObject, keys, keysCallData, otherValue, ArgList { });
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue nextMethod = keysResult.get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = keysResult.get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!nextMethod.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.symmetricDifference expects other.keys().next to be callable"_s);
@@ -701,7 +701,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncSymmetricDifference, (JSGlobalObject* globa
         if (!nextResult.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Iterator result interface is not an object."_s);
 
-        JSValue doneValue = nextResult.get(globalObject, vm.propertyNames->done);
+        JSValue doneValue = nextResult.get(globalObject, Identifiers::doneAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool done = doneValue.toBoolean(globalObject);
@@ -709,7 +709,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncSymmetricDifference, (JSGlobalObject* globa
         if (done)
             break;
 
-        JSValue value = nextResult.get(globalObject, vm.propertyNames->value);
+        JSValue value = nextResult.get(globalObject, Identifiers::valueAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool thisHasValue = thisSet->has(globalObject, value);
@@ -750,12 +750,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsSubsetOf, (JSGlobalObject* globalObject, 
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isSubsetOf expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isSubsetOf expects other.keys to be callable"_s);
@@ -856,12 +856,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsSupersetOf, (JSGlobalObject* globalObject
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isSupersetOf expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isSupersetOf expects other.keys to be callable"_s);
@@ -873,7 +873,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsSupersetOf, (JSGlobalObject* globalObject
     JSValue keysResult = call(globalObject, keys, keysCallData, otherValue, ArgList { });
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue nextMethod = keysResult.get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = keysResult.get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!nextMethod.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isSupersetOf expects other.keys().next to be callable"_s);
@@ -899,7 +899,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsSupersetOf, (JSGlobalObject* globalObject
         if (!nextResult.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Iterator result interface is not an object."_s);
 
-        JSValue doneValue = nextResult.get(globalObject, vm.propertyNames->done);
+        JSValue doneValue = nextResult.get(globalObject, Identifiers::doneAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool done = doneValue.toBoolean(globalObject);
@@ -907,7 +907,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsSupersetOf, (JSGlobalObject* globalObject
         if (done)
             break;
 
-        JSValue value = nextResult.get(globalObject, vm.propertyNames->value);
+        JSValue value = nextResult.get(globalObject, Identifiers::valueAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool thisHasValue = thisSet->has(globalObject, value);
@@ -980,12 +980,12 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsDisjointFrom, (JSGlobalObject* globalObje
     ASSERT(otherValue.isObject());
     JSObject* otherObject = asObject(otherValue);
 
-    JSValue has = otherObject->get(globalObject, vm.propertyNames->has);
+    JSValue has = otherObject->get(globalObject, Identifiers::hasAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!has.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isDisjointFrom expects other.has to be callable"_s);
 
-    JSValue keys = otherObject->get(globalObject, vm.propertyNames->keys);
+    JSValue keys = otherObject->get(globalObject, Identifiers::keysAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!keys.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isDisjointFrom expects other.keys to be callable"_s);
@@ -1034,7 +1034,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsDisjointFrom, (JSGlobalObject* globalObje
     JSValue keysResult = call(globalObject, keys, keysCallData, otherValue, ArgList { });
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue nextMethod = keysResult.get(globalObject, vm.propertyNames->next);
+    JSValue nextMethod = keysResult.get(globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!nextMethod.isCallable()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Set.prototype.isDisjointFrom expects other.keys().next to be callable"_s);
@@ -1060,7 +1060,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsDisjointFrom, (JSGlobalObject* globalObje
         if (!nextResult.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Iterator result interface is not an object."_s);
 
-        JSValue doneValue = nextResult.get(globalObject, vm.propertyNames->done);
+        JSValue doneValue = nextResult.get(globalObject, Identifiers::doneAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool done = doneValue.toBoolean(globalObject);
@@ -1068,7 +1068,7 @@ JSC_DEFINE_HOST_FUNCTION(setProtoFuncIsDisjointFrom, (JSGlobalObject* globalObje
         if (done)
             break;
 
-        JSValue value = nextResult.get(globalObject, vm.propertyNames->value);
+        JSValue value = nextResult.get(globalObject, Identifiers::valueAtom());
         RETURN_IF_EXCEPTION(scope, { });
 
         bool thisHasValue = thisSet->has(globalObject, value);

@@ -118,12 +118,7 @@ void WebAssemblyBuiltinSet::finalizeCreation()
         m_builtinsByName.add(builtinName, &builtin);
 
         // Create a simulated wasm name section entry for the builtin
-        String fullName = makeString(String(m_qualifiedName), "."_s, builtinName);
-        auto span = fullName.span8();
-        Wasm::Name name;
-        name.grow(span.size());
-        memcpySpan(name.mutableSpan(), span);
-        m_nameSection->functionNames[i] = WTF::move(name);
+        m_nameSection->functionNames[i] = makeString(m_qualifiedName, '.', builtinName);
         builtin.m_wasmName = &m_nameSection->functionNames[i];
         builtin.m_nameSection = m_nameSection.ptr();
         // Effectively leaked, which is okay because builtins live forever
@@ -133,11 +128,7 @@ void WebAssemblyBuiltinSet::finalizeCreation()
 
 const WebAssemblyBuiltinRegistry& WebAssemblyBuiltinRegistry::singleton()
 {
-    static std::once_flag onceFlag;
-    static LazyNeverDestroyed<WebAssemblyBuiltinRegistry> registry;
-    std::call_once(onceFlag, [] {
-        registry.construct();
-    });
+    static NeverDestroyed<WebAssemblyBuiltinRegistry> registry;
     return registry.get();
 }
 
@@ -524,7 +515,7 @@ DEFINE_BUILTIN_IMPLEMENTATION(jsstring, fromCharCodeArray, JSGlobalObject* globa
 
     auto chars = array->span<char16_t>();
     auto slice = chars.subspan(start, end - start);
-    JSString* result = jsString(vm, String(slice));
+    JSString* result = jsString(vm, StringImpl::create8BitIfPossible(slice));
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
@@ -603,7 +594,7 @@ DEFINE_BUILTIN_IMPLEMENTATION(jsstring, fromCodePoint, JSGlobalObject* globalObj
     auto codePoint = static_cast<char32_t>(arg);
     if (codePoint > 0x10ffff) [[unlikely]]
         THROW_ILLEGAL_ARGUMENT_EXCEPTION;
-    JSValue result = JSValue(jsString(globalObject->vm(), makeString(codePoint)));
+    JSValue result = JSValue(jsString(globalObject->vm(), makeString(codePoint).releaseImpl()));
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
@@ -763,12 +754,10 @@ DEFINE_BUILTIN_IMPLEMENTATION_I32(jsstring, equals, JSGlobalObject* globalObject
     bool rightIsNull = right.isNull();
     if (!(leftIsString || leftIsNull) || !(rightIsString || rightIsNull)) [[unlikely]]
         THROW_ILLEGAL_ARGUMENT_EXCEPTION;
-    if (!((leftIsString && rightIsString) || (leftIsNull && rightIsNull))) [[unlikely]]
-        THROW_ILLEGAL_ARGUMENT_EXCEPTION;
 
     int32_t result;
-    if (leftIsNull)
-        result = true;
+    if (leftIsNull || rightIsNull)
+        result = leftIsNull && rightIsNull;
     else {
         JSString* leftString = asString(left);
         JSString* rightString = asString(right);

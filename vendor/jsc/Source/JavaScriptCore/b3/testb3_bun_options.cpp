@@ -153,7 +153,7 @@ static void testNoProcessOptionsChangeCode()
 
         if (changedJITPolicyDump == jitPolicyDump)
             reportFailure(option, "does not reach Policy::fromProcessOptions()");
-        if (toString(Policy::fromProcessOptions()) != jitPolicyDump)
+        if (String { toString(Policy::fromProcessOptions()) } != jitPolicyDump)
             reportFailure(option, "was not restored");
         for (unsigned index = 0; index < numberOfSeeds; ++index) {
             if (found[index] != expected[index])
@@ -172,7 +172,7 @@ static void testDefaultPolicyRunsUpstreamSteps()
     const ExpectedStep upstreamSteps[] = {
         { "resetReachability"_s, true },
         { "reduceDoubleToFloat"_s, true },
-        { "specializeSelect"_s, Options::useB3SpecializeSelect() },
+        { "specializeSelect"_s, true },
         { "reduceStrength"_s, true },
         { "hoistLoopInvariantValues"_s, Options::useB3HoistLoopInvariantValues() },
         { "eliminateCommonSubexpressions"_s, true },

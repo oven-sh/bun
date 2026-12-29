@@ -119,10 +119,29 @@ void WeakBlock::assertAtomStatesAreConsistent(bool blockIsVisibleToOtherThreads)
         break;
     }
 }
+
+void WeakBlock::assertCanClear() const
+{
+    if (m_heap.worldIsStopped()) {
+        // Stopped-world clearing is allowed from the conductor or marking helpers only after marking
+        // ends, so no marker is walking WeakBlocks and Heap::weakBlockLock() serializes didBecomeEmpty().
+        m_heap.collector().assertIsMarkerWithWorldStopped();
+        ASSERT(!m_heap.objectSpace().isMarking());
+        ASSERT(m_heap.isInPhase(CollectorPhase::End));
+        return;
+    }
+
+    if (isIterationTarget())
+        return;
+
+    m_heap.assertIsExclusiveAccessHolder();
+}
 #endif
 
 void WeakBlock::didBecomeEmpty()
 {
+    // Synchronize with other threads' Release updates to m_freeList before this thread can destroy or recycle the block.
+    std::atomic_thread_fence(std::memory_order_acquire);
     Locker locker { weakBlockLock() };
     didBecomeEmpty(locker, IsConcurrent::No);
 }

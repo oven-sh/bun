@@ -209,12 +209,14 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
     gint maxPriority = 0;
     g_main_context_prepare(m_mainContext.get(), &maxPriority);
 
-    m_pollFDs.resize(s_pollFDsCapacity);
+    // Not a member: observers notified below can run a nested iteration.
+    static constexpr size_t pollFDsInlineCapacity = 64;
+    Vector<GPollFD, pollFDsInlineCapacity> pollFDs(pollFDsInlineCapacity);
 
     gint timeoutInMilliseconds = 0;
     gint numFDs = 0;
-    while ((numFDs = g_main_context_query(m_mainContext.get(), maxPriority, &timeoutInMilliseconds, m_pollFDs.mutableSpan().data(), m_pollFDs.size())) > static_cast<int>(m_pollFDs.size()))
-        m_pollFDs.grow(numFDs);
+    while ((numFDs = g_main_context_query(m_mainContext.get(), maxPriority, &timeoutInMilliseconds, pollFDs.mutableSpan().data(), pollFDs.size())) > static_cast<int>(pollFDs.size()))
+        pollFDs.grow(numFDs);
 
     if (mayBlock == MayBlock::No)
         timeoutInMilliseconds = 0;
@@ -223,13 +225,13 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
 
     if (numFDs || timeoutInMilliseconds) {
         auto* pollFunction = g_main_context_get_poll_func(m_mainContext.get());
-        auto result = (*pollFunction)(m_pollFDs.mutableSpan().data(), numFDs, timeoutInMilliseconds);
+        auto result = (*pollFunction)(pollFDs.mutableSpan().data(), numFDs, timeoutInMilliseconds);
         if (result < 0 && errno != EINTR)
             LOG_ERROR("RunLoop::runGLibMainLoopIteration() - polling failed, ignoring. Error message: %s", safeStrerror(errno));
     }
     notifyActivity(Activity::AfterWaiting);
 
-    g_main_context_check(m_mainContext.get(), maxPriority, m_pollFDs.mutableSpan().data(), numFDs);
+    g_main_context_check(m_mainContext.get(), maxPriority, pollFDs.mutableSpan().data(), numFDs);
     g_main_context_dispatch(m_mainContext.get());
 }
 
@@ -341,8 +343,8 @@ void RunLoop::notifyEvent(RunLoop::Event event, const char* name)
     if (m_eventObservers.computeIsEmpty())
         return;
 
-    m_eventObservers.forEach([event, name = String::fromUTF8(name)](auto& observer) {
-        observer(event, name);
+    m_eventObservers.forEach([event, name = StringImpl::fromUTF8(name)](auto& observer) {
+        observer(event, name.get());
     });
 }
 

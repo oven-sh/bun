@@ -27,49 +27,65 @@
 #include "config.h"
 #include <wtf/text/SymbolRegistry.h>
 
+#include <wtf/NeverDestroyed.h>
 #include <wtf/text/SymbolImpl.h>
+#include <wtf/text/UniquedStringTable.h>
+#include <wtf/text/WTFString.h>
 
 namespace WTF {
 
-SymbolRegistry::SymbolRegistry(Type type)
-    : m_symbolType(type)
+using SymbolRegistryTable = UniquedStringTable<RegisteredSymbolImpl>;
+
+static ALWAYS_INLINE SymbolRegistryTable& symbolTable(SymbolRegistry::Type type)
 {
+    static NeverDestroyed<SymbolRegistryTable> publicTable;
+    static NeverDestroyed<SymbolRegistryTable> privateTable;
+    return type == SymbolRegistry::Type::Private ? privateTable.get() : publicTable.get();
 }
 
-SymbolRegistry::~SymbolRegistry()
+Ref<RegisteredSymbolImpl> SymbolRegistry::createSymbol(StringImpl& key, unsigned hash, SymbolImpl::Flags flags)
 {
-    for (auto& key : m_table)
-        SUPPRESS_UNCOUNTED_ARG downcast<SymbolImpl>(key.get())->asRegisteredSymbolImpl()->clearSymbolRegistry();
+    return RegisteredSymbolImpl::create(key, hash, flags);
 }
 
-Ref<RegisteredSymbolImpl> SymbolRegistry::symbolForKey(const String& rep)
-{
-    auto addResult = m_table.add(rep.impl());
-    if (!addResult.isNewEntry)
-        return *downcast<SymbolImpl>(addResult.iterator->get())->asRegisteredSymbolImpl();
-
-    RefPtr<RegisteredSymbolImpl> symbol;
-    if (m_symbolType == Type::PrivateSymbol)
-        symbol = RegisteredSymbolImpl::createPrivate(*rep.impl(), *this);
-    else
-        symbol = RegisteredSymbolImpl::create(*rep.impl(), *this);
-
-    *addResult.iterator = symbol;
-    return symbol.releaseNonNull();
-}
-
-// When removing a registered symbol from the table, we know it's already the one in the table, so no need for a string equality check.
-struct SymbolRegistryTableRemovalHashTranslator {
-    static unsigned hash(const RegisteredSymbolImpl* key) { return key->hash(); }
-    NODELETE static bool equal(const RefPtr<StringImpl>& a, const RegisteredSymbolImpl* b) { return a == b; }
+template<SymbolRegistry::Type type>
+struct RegisteredSymbolTranslator {
+    static unsigned hash(const StringImpl* key) { return key->hash(); }
+    NODELETE static bool equal(const SymbolRegistryTable::StringEntry& entry, const StringImpl* key)
+    {
+        return WTF::equal(entry.get(), key);
+    }
+    static void translate(SymbolRegistryTable::StringEntry* location, const StringImpl* key, unsigned hash)
+    {
+        Ref symbol = SymbolRegistry::createSymbol(*const_cast<StringImpl*>(key), hash, static_cast<SymbolImpl::Flags>(type));
+        std::construct_at(location, &symbol.leakRef());
+    }
 };
+
+Ref<RegisteredSymbolImpl> SymbolRegistry::symbolForKey(StringImpl& rep)
+{
+    return symbolTable(Type::Public).add<const StringImpl*, RegisteredSymbolTranslator<Type::Public>>(&rep);
+}
+
+Ref<RegisteredSymbolImpl> SymbolRegistry::privateSymbolForKey(StringImpl& rep)
+{
+    return symbolTable(Type::Private).add<const StringImpl*, RegisteredSymbolTranslator<Type::Private>>(&rep);
+}
+
+RefPtr<RegisteredSymbolImpl> SymbolRegistry::lookUp(StringImpl& rep)
+{
+    return symbolTable(Type::Public).lookUp(rep);
+}
+
+RefPtr<RegisteredSymbolImpl> SymbolRegistry::lookUpPrivate(StringImpl& rep)
+{
+    return symbolTable(Type::Private).lookUp(rep);
+}
 
 void SymbolRegistry::remove(RegisteredSymbolImpl& uid)
 {
-    ASSERT(uid.symbolRegistry() == this);
-    auto iterator = m_table.find<SymbolRegistryTableRemovalHashTranslator>(&uid);
-    ASSERT_WITH_MESSAGE(iterator != m_table.end(), "The string being removed is registered in the string table of another thread!");
-    m_table.remove(iterator);
+    ASSERT(uid.isRegistered());
+    symbolTable(uid.isPrivate() ? Type::Private : Type::Public).remove(&uid);
 }
 
-}
+} // namespace WTF

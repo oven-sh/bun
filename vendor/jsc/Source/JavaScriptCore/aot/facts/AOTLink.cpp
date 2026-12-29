@@ -6128,6 +6128,7 @@ static void writeTablesOfProvingReading(Program& program, Mechanisms mechanisms,
     tables.modulesWhoseRecordIsHandedOutFrozen.filter(flow.modulesWhoseValueStaysInSight);
     tables.unseenCodeCanRun = flow.builtinsInReach().unseenCodeCanRun();
     tables.modulesBegunInSightAlone = findModulesBegunInSightAlone(flow);
+    tables.importsOfBuiltins = flow.importsOfBuiltins;
     flow.takeOverCallsWhoseRowsLinkTells();
     tables.lookups = flow.builtinsInReach().takeLookups();
     tables.lookups.writesFollowedToBuiltins = flow.takeWritesFollowedToBuiltins();

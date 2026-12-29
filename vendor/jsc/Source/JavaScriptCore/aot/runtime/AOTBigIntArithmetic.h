@@ -70,7 +70,7 @@ public:
 
         ALWAYS_INLINE JSBigInt* finish(JSBigInt* result) const
         {
-            result->finishCreation(m_vm);
+            finishCreation(result);
             return result;
         }
 
@@ -78,11 +78,20 @@ public:
         {
             length = trimmedLength(result, length);
             result->setLength(length);
-            result->finishCreation(m_vm);
+            finishCreation(result);
             return length ? result : zero();
         }
 
     private:
+        ALWAYS_INLINE void finishCreation(JSBigInt* result) const
+        {
+#if ENABLE(GC_VALIDATION)
+            // tryMake() takes the cell from the free list by hand, so nothing has named its class to the validation of JSCell::finishCreation().
+            m_vm.setInitializingObjectClass(JSBigInt::info());
+#endif
+            result->finishCreation(m_vm);
+        }
+
         VM& m_vm;
     };
 

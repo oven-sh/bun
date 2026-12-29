@@ -26,30 +26,30 @@
 
 #pragma once
 
-#include <wtf/CheckedRef.h>
-#include <wtf/HashSet.h>
-#include <wtf/text/StringHash.h>
+#include <wtf/Ref.h>
+#include <wtf/RefPtr.h>
+#include <wtf/text/SymbolImpl.h>
 
 namespace WTF {
 
-class RegisteredSymbolImpl;
-
-class SymbolRegistry final : public CanMakeThreadSafeCheckedPtr<SymbolRegistry> {
-    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SymbolRegistry);
-    WTF_MAKE_NONCOPYABLE(SymbolRegistry);
-    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(SymbolRegistry);
+class SymbolRegistry final {
 public:
-    enum class Type : uint8_t { PublicSymbol, PrivateSymbol };
-    WTF_EXPORT_PRIVATE SymbolRegistry(Type = Type::PublicSymbol);
-    WTF_EXPORT_PRIVATE ~SymbolRegistry();
+    enum class Type : SymbolImpl::Flags {
+        Public = SymbolImpl::s_flagIsRegistered,
+        Private = SymbolImpl::s_flagIsRegistered | SymbolImpl::s_flagIsPrivate,
+    };
 
-    WTF_EXPORT_PRIVATE Ref<RegisteredSymbolImpl> symbolForKey(const String&);
+    WTF_EXPORT_PRIVATE static Ref<RegisteredSymbolImpl> symbolForKey(StringImpl&);
+    WTF_EXPORT_PRIVATE static Ref<RegisteredSymbolImpl> privateSymbolForKey(StringImpl&);
+    WTF_EXPORT_PRIVATE static RefPtr<RegisteredSymbolImpl> lookUp(StringImpl&);
+    WTF_EXPORT_PRIVATE static RefPtr<RegisteredSymbolImpl> lookUpPrivate(StringImpl&);
 
-    void remove(RegisteredSymbolImpl&);
+    static void remove(RegisteredSymbolImpl&);
 
 private:
-    HashSet<RefPtr<StringImpl>> m_table;
-    Type m_symbolType;
+    template<Type> friend struct RegisteredSymbolTranslator;
+
+    static Ref<RegisteredSymbolImpl> createSymbol(StringImpl&, unsigned hash, SymbolImpl::Flags);
 };
 
 } // namespace WTF

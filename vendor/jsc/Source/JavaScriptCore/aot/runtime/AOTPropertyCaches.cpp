@@ -161,9 +161,6 @@ StructureRows::StructureRows()
     size_t sizeOfWords = (size >> StructureRowWords::granuleShift) << StructureRowWords::wordShift;
     void* words = reserveGuardedPages(sizeOfWords);
 #endif
-#if OS(LINUX)
-    while (madvise(words, sizeOfWords, MADV_NOHUGEPAGE) == -1 && errno == EAGAIN) { }
-#endif
     m_rowsForStructureIDZero = static_cast<uint32_t*>(words) - (static_cast<uint32_t>(start) >> StructureRowWords::granuleShift);
 }
 
@@ -894,7 +891,7 @@ ALWAYS_INLINE_INTO_OTHER_FILES void HashedSlotTable::forgetPlacesCopiedFrom(cons
 {
     if (filed.access() == SlotAccess::Store) [[unlikely]]
         forgetPlacesCopiedFromSlotForStores(filed.slot);
-    else if (filed.key == HashedSlot::keyFor(m_vm.propertyNames->hasInstanceSymbol.impl(), SlotAccess::Read) || filed.key == HashedSlot::keyFor(m_vm.propertyNames->prototype.impl(), SlotAccess::Read)) [[unlikely]]
+    else if (filed.key == HashedSlot::keyFor(Identifiers::hasInstanceSymbol().impl(), SlotAccess::Read) || filed.key == HashedSlot::keyFor(Identifiers::prototypeAtom().impl(), SlotAccess::Read)) [[unlikely]]
         forgetOrdinaryConstructorsWith(filed.slot.structureID);
 }
 
@@ -1269,7 +1266,7 @@ void VMPropertyCaches::didChangeObjectPrototype(JSObject* prototype, UniquedStri
     auto add = [&](UniquedStringImpl* uid, bool stopsStores) {
         if (!uid->isSymbol())
             m_tables.nameShapesOfObjectPrototypes.add(*uid);
-        if (stopsStores && uid != m_vm.propertyNames->underscoreProto.impl())
+        if (stopsStores && uid != Identifiers::underscoreProtoAtom().impl())
             setBitOfName(m_objectPrototypeStoreStoppers, FieldTableEntry::noName);
         std::optional<uint32_t> number = identifiers->numberOf(uid);
         if (!number || !FieldTableEntry::hasColumn(*number))
@@ -1776,10 +1773,12 @@ void initializePropertyCacheWords(Instance& instance)
     words.booleanStructureID = (booleanStructure ? booleanStructure : structureOfNoReceiver)->id().bits();
     uintptr_t wordsToUndefined = (std::bit_cast<uintptr_t>(instance.state->objectThatHoldsUndefined->inlineStorage()) - vm.heap.cage().base()) / sizeof(EncodedJSValue);
     words.wordOfCageThatHoldsUndefined = wordsToUndefined <= UINT32_MAX ? static_cast<uint32_t>(wordsToUndefined) : 0;
-    words.hasInstanceUID = vm.propertyNames->hasInstanceSymbol.impl();
-    words.prototypeUID = vm.propertyNames->prototype.impl();
-    words.lengthUID = vm.propertyNames->length.impl();
-    words.nameUID = vm.propertyNames->name.impl();
+    words.hasInstanceUID = Identifiers::hasInstanceSymbol().impl();
+    words.prototypeUID = Identifiers::prototypeAtom().impl();
+    words.lengthUID = Identifiers::lengthAtom().impl();
+    words.nameUID = Identifiers::nameAtom().impl();
+    words.doneUID = Identifiers::doneAtom().impl();
+    words.valueUID = Identifiers::valueAtom().impl();
     words.lookupOfOrdinaryObjects = std::bit_cast<const void*>(JSFinalObject::info()->methodTable.getOwnPropertySlot);
     words.lookupOfArrays = std::bit_cast<const void*>(JSArray::info()->methodTable.getOwnPropertySlot);
     words.lookupOfFunctions = std::bit_cast<const void*>(JSFunction::info()->methodTable.getOwnPropertySlot);
@@ -1788,9 +1787,9 @@ void initializePropertyCacheWords(Instance& instance)
         std::optional<uint32_t> number = identifiers ? identifiers->numberOf(name.impl()) : std::nullopt;
         words.numbersOfNamesOfTraps[static_cast<unsigned>(trap)] = number && RowDisplacementTable::hasColumn(*number) ? *number : 0;
     };
-    setNumberOfNameOfTrap(TrapOfProxy::Get, vm.propertyNames->get);
-    setNumberOfNameOfTrap(TrapOfProxy::Has, vm.propertyNames->has);
-    setNumberOfNameOfTrap(TrapOfProxy::Set, vm.propertyNames->set);
+    setNumberOfNameOfTrap(TrapOfProxy::Get, Identifiers::getAtom());
+    setNumberOfNameOfTrap(TrapOfProxy::Has, Identifiers::hasAtom());
+    setNumberOfNameOfTrap(TrapOfProxy::Set, Identifiers::setAtom());
     words.defaultHasInstanceFunction = globalObject->functionProtoHasInstanceSymbolFunction();
     words.holderOfDefaultHasInstanceFunction = globalObject->functionPrototype();
     const Image& image = *vm.aotState().image;
@@ -1989,7 +1988,7 @@ void PropertyCaches::cache(const CachedAccess& access, const PropertyAnswer& ans
         m_errorsWithMessage.keepIfRead(structure, access.name.uid);
     if (access.access == SlotAccess::Read) {
         keepIfBelowBuiltinClass(structure);
-        bool isLengthOfView = answer.kind == PropertyAnswerKind::TypedArrayLength && !answer.readsByteOffset && access.name.uid == m_vm.propertyNames->length.impl();
+        bool isLengthOfView = answer.kind == PropertyAnswerKind::TypedArrayLength && !answer.readsByteOffset && access.name.uid == Identifiers::lengthAtom().impl();
         if (isLengthOfView && !structure->isDictionary() && !structure->hasPolyProto() && !m_structuresBelowBuiltinClasses.holds(structure))
             m_structuresBelowBuiltinClasses.keep(structure, answer.changeableObjects.span());
     }
@@ -3451,8 +3450,7 @@ size_t ErrorsWithMessage::removeDeadEntries(VM& vm, CollectionScope)
 
 void ErrorsWithMessage::keepIfRead(Structure* structure, UniquedStringImpl* uid)
 {
-    VM& vm = *m_state.instance.vm;
-    if (uid != vm.propertyNames->message.impl() || structure->classInfoForCells() != ErrorInstance::info() || structure->isDictionary())
+    if (uid != Identifiers::messageAtom().impl() || structure->classInfoForCells() != ErrorInstance::info() || structure->isDictionary())
         return;
     uint32_t& place = m_state.instance.propertyCaches.placeOfErrorWithMessage(structure->id().bits());
     if (place)

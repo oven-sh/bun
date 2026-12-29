@@ -82,26 +82,26 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     String systemPath = cachePathURL.fileSystemPath();
 
-    if (auto fileType = FileSystem::fileType(systemPath)) {
+    if (auto fileType = FileSystem::fileType(systemPath.impl())) {
         if (*fileType != FileSystem::FileType::Regular) {
             createError([NSString stringWithFormat:@"Cache path `%@` already exists and is not a file", systemPath.createNSString().get()], error);
             return false;
         }
     }
 
-    String directory = FileSystem::parentPath(systemPath);
+    String directory = FileSystem::parentPath(systemPath.impl());
     if (directory.isNull()) {
         createError([NSString stringWithFormat:@"Cache path `%@` does not contain in a valid directory", systemPath.createNSString().get()], error);
         return false;
     }
 
-    if (FileSystem::fileType(directory) != FileSystem::FileType::Directory) {
+    if (FileSystem::fileType(directory.impl()) != FileSystem::FileType::Directory) {
         createError([NSString stringWithFormat:@"Cache directory `%@` is not a directory or does not exist", directory.createNSString().get()], error);
         return false;
     }
 
 #if USE(APPLE_INTERNAL_SDK)
-    if (rootlessCheckDatavaultFlag(FileSystem::fileSystemRepresentation(directory), nullptr)) {
+    if (rootlessCheckDatavaultFlag(FileSystem::fileSystemRepresentation(directory.impl()), nullptr)) {
         createError([NSString stringWithFormat:@"Cache directory `%@` is not a data vault", directory.createNSString().get()], error);
         return false;
     }
@@ -135,7 +135,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
         return createError([NSString stringWithFormat:@"File path %@ is not a local file", filePathURL.createNSURL().get()], error);
 
     String systemPath = filePathURL.fileSystemPath();
-    auto fileData = FileSystem::mapFile(systemPath, FileSystem::MappedFileMode::Shared);
+    auto fileData = FileSystem::mapFile(systemPath.impl(), FileSystem::MappedFileMode::Shared);
     if (!fileData)
         return createError([NSString stringWithFormat:@"File at path %@ could not be mapped.", systemPath.createNSString().get()], error);
 
@@ -160,7 +160,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     String cacheFilename = [m_cachePath path];
 
-    auto handle = FileSystem::openFile(cacheFilename, FileSystem::FileOpenMode::Read, FileSystem::FileAccessPermission::All, { FileSystem::FileLockMode::Exclusive, FileSystem::FileLockMode::Nonblocking });
+    auto handle = FileSystem::openFile(cacheFilename.impl(), FileSystem::FileOpenMode::Read, FileSystem::FileAccessPermission::All, { FileSystem::FileLockMode::Exclusive, FileSystem::FileLockMode::Nonblocking });
     if (!handle)
         return;
 
@@ -172,7 +172,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 
     // Ensure we at least have a SHA1::Digest to read.
     if (fileData.size() < sizeof(SHA1::Digest)) {
-        FileSystem::deleteFile(cacheFilename);
+        FileSystem::deleteFile(cacheFilename.impl());
         return;
     }
 
@@ -188,7 +188,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
     memcpySpan(std::span { fileHash }, hashSpan);
 
     if (computedHash != fileHash) {
-        FileSystem::deleteFile(cacheFilename);
+        FileSystem::deleteFile(cacheFilename.impl());
         return;
     }
 
@@ -264,7 +264,7 @@ static bool validateBytecodeCachePath(NSURL* cachePath, NSError** error)
 {
     TextPosition startPosition { };
     String filename = String { [[self sourceURL] absoluteString] };
-    URL url = URL({ }, filename);
+    URL url = URL({ }, filename.impl());
     auto type = m_type == kJSScriptTypeModule ? JSC::SourceProviderSourceType::Module : JSC::SourceProviderSourceType::Program;
     JSC::SourceOrigin origin(url);
     Ref<JSScriptSourceProvider> sourceProvider = JSScriptSourceProvider::create(self, origin, WTF::move(filename), String(), JSC::SourceTaintedOrigin::Untainted, startPosition, type);

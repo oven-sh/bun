@@ -684,7 +684,7 @@ JSValueRef JSValueMakeString(JSContextRef ctx, JSStringRef string)
     VM& vm = globalObject->vm();
     JSLockHolder locker(vm);
 
-    return toRef(globalObject, jsString(vm, string ? string->string() : String()));
+    return toRef(globalObject, jsString(vm, (string ? string->string() : String()).impl()));
 }
 
 JSValueRef JSValueMakeFromJSONString(JSContextRef ctx, JSStringRef string)

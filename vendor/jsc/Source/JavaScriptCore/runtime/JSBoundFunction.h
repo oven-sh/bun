@@ -71,14 +71,14 @@ public:
             name(vm);
         ASSERT(!m_nameMayBeNull->isRope());
         bool allocationAllowed = false;
-        return m_nameMayBeNull->tryGetValue(allocationAllowed);
+        return String { m_nameMayBeNull->tryGetValue(allocationAllowed)->get() };
     }
     String nameStringWithoutGC(VM& vm)
     {
         if (m_nameMayBeNull) {
             ASSERT(!m_nameMayBeNull->isRope());
             bool allocationAllowed = false;
-            return m_nameMayBeNull->tryGetValue(allocationAllowed);
+            return String { m_nameMayBeNull->tryGetValue(allocationAllowed)->get() };
         }
         return nameStringWithoutGCSlow(vm);
     }

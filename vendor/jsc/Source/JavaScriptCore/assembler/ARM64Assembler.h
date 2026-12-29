@@ -4140,9 +4140,10 @@ public:
         return 4;
     }
 
+    template<RepatchingInfo repatch = jitMemcpyRepatchFlush>
     static void repatchPointer(void* where, void* valuePtr)
     {
-        linkPointer<jitMemcpyRepatchFlush>(static_cast<int*>(where), valuePtr);
+        linkPointer<repatch>(static_cast<int*>(where), valuePtr);
     }
 
     template<RepatchingInfo repatch>

@@ -149,6 +149,50 @@ inline void add(Hasher& hasher, const AtomString& string)
     add(hasher, std::bit_cast<uintptr_t>(string.impl()));
 }
 
+// Chose to hash the characters here. Assuming this is better than hashing the possibly-already-computed hash of the characters.
+inline void addStringImplCharacters(Hasher& hasher, StringImpl* string)
+{
+    unsigned length = string ? string->length() : 0;
+    bool remainder = length & 1;
+    unsigned roundedLength = length - remainder;
+    for (unsigned i = 0; i < roundedLength; i += 2)
+        add(hasher, (string->at(i) << 16) | string->at(i + 1));
+    if (remainder)
+        add(hasher, string->at(roundedLength));
+}
+
+inline void add(Hasher& hasher, StringImpl* string)
+{
+    addStringImplCharacters(hasher, string);
+}
+
+// Chose to hash the pointer here. Assuming this is better than hashing the characters or hashing the already-computed hash of the characters.
+inline void add(Hasher& hasher, AtomStringImpl* string)
+{
+    add(hasher, std::bit_cast<uintptr_t>(string));
+}
+
+// These are constrained templates so that they are exact matches only, and don't make Ref<Other> arguments ambiguous.
+template<std::same_as<StringImpl> T> inline void add(Hasher& hasher, const RefPtr<T>& string)
+{
+    addStringImplCharacters(hasher, string.get());
+}
+
+template<std::same_as<StringImpl> T> inline void add(Hasher& hasher, const Ref<T>& string)
+{
+    addStringImplCharacters(hasher, string.ptr());
+}
+
+template<std::same_as<AtomStringImpl> T> inline void add(Hasher& hasher, const RefPtr<T>& string)
+{
+    add(hasher, std::bit_cast<uintptr_t>(string.get()));
+}
+
+template<std::same_as<AtomStringImpl> T> inline void add(Hasher& hasher, const Ref<T>& string)
+{
+    add(hasher, std::bit_cast<uintptr_t>(string.ptr()));
+}
+
 inline void add(Hasher& hasher, ASCIILiteral literal)
 {
     // Chose to hash the characters here. Assuming this is better than hashing the possibly-already-computed hash of the characters.

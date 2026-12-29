@@ -76,7 +76,7 @@ void IntlListFormat::initializeListFormat(JSGlobalObject* globalObject, JSValue 
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
     auto localeData = [](const String&, RelevantExtensionKey) -> Vector<String> {
@@ -92,13 +92,13 @@ void IntlListFormat::initializeListFormat(JSGlobalObject* globalObject, JSValue 
         return;
     }
 
-    m_type = intlOption<Type>(globalObject, options, vm.propertyNames->type, { { "conjunction"_s, Type::Conjunction }, { "disjunction"_s, Type::Disjunction }, { "unit"_s, Type::Unit } }, "type must be either \"conjunction\", \"disjunction\", or \"unit\""_s, Type::Conjunction);
+    m_type = intlOption<Type>(globalObject, options, Identifiers::typeAtom(), { { "conjunction"_s, Type::Conjunction }, { "disjunction"_s, Type::Disjunction }, { "unit"_s, Type::Unit } }, "type must be either \"conjunction\", \"disjunction\", or \"unit\""_s, Type::Conjunction);
     RETURN_IF_EXCEPTION(scope, void());
 
-    m_style = intlOption<Style>(globalObject, options, vm.propertyNames->style, { { "long"_s, Style::Long }, { "short"_s, Style::Short }, { "narrow"_s, Style::Narrow } }, "style must be either \"long\", \"short\", or \"narrow\""_s, Style::Long);
+    m_style = intlOption<Style>(globalObject, options, Identifiers::styleAtom(), { { "long"_s, Style::Long }, { "short"_s, Style::Short }, { "narrow"_s, Style::Narrow } }, "style must be either \"long\", \"short\", or \"narrow\""_s, Style::Long);
     RETURN_IF_EXCEPTION(scope, void());
 
-    m_listFormat = ListFormatter { makeLossyASCIICString(m_locale), m_type, m_style };
+    m_listFormat = ListFormatter { makeASCIICString(m_locale), m_type, m_style };
     if (!m_listFormat) {
         throwTypeError(globalObject, scope, "failed to initialize ListFormat"_s);
         return;
@@ -135,7 +135,7 @@ JSValue IntlListFormat::format(JSGlobalObject* globalObject, JSValue list) const
     const auto stringList = stringListFromIterable(globalObject, list);
     RETURN_IF_EXCEPTION(scope, { });
 
-    auto result = m_listFormat.format(stringList.span());
+    auto result = m_listFormat.format(WTF::map(stringList, [](auto& string) { return RefPtr { string.impl() }; }).span());
     if (!result && isICUMemoryAllocationError(result.error())) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return { };
@@ -143,7 +143,7 @@ JSValue IntlListFormat::format(JSGlobalObject* globalObject, JSValue list) const
     if (!result)
         return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
 
-    return jsString(vm, WTF::move(*result));
+    return jsString(vm, String { WTF::move(*result) }.releaseImpl());
 }
 
 // https://tc39.es/proposal-intl-list-format/#sec-Intl.ListFormat.prototype.formatToParts
@@ -155,7 +155,7 @@ JSValue IntlListFormat::formatToParts(JSGlobalObject* globalObject, JSValue list
     const auto stringList = stringListFromIterable(globalObject, list);
     RETURN_IF_EXCEPTION(scope, { });
 
-    auto formattedList = m_listFormat.formatToParts(stringList.span());
+    auto formattedList = m_listFormat.formatToParts(WTF::map(stringList, [](auto& string) { return RefPtr { string.impl() }; }).span());
     if (!formattedList)
         return throwTypeError(globalObject, scope, "failed to format list of strings"_s);
 
@@ -163,7 +163,7 @@ JSValue IntlListFormat::formatToParts(JSGlobalObject* globalObject, JSValue list
     if (!parts)
         return throwOutOfMemoryError(globalObject, scope);
 
-    StringView resultStringView = formattedList->string;
+    StringView resultStringView = formattedList->string.get();
 
     auto literalString = jsNontrivialString(vm, "literal"_s);
     auto elementString = jsNontrivialString(vm, "element"_s);
@@ -207,9 +207,9 @@ JSObject* IntlListFormat::resolvedOptions(JSGlobalObject* globalObject) const
 {
     VM& vm = globalObject->vm();
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsString(vm, m_locale));
-    options->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, typeString(m_type)));
-    options->putDirect(vm, vm.propertyNames->style, jsNontrivialString(vm, styleString(m_style)));
+    options->putDirect(vm, Identifiers::localeAtom(), jsString(vm, m_locale.impl()));
+    options->putDirect(vm, Identifiers::typeAtom(), jsNontrivialString(vm, typeString(m_type)));
+    options->putDirect(vm, Identifiers::styleAtom(), jsNontrivialString(vm, styleString(m_style)));
     return options;
 }
 

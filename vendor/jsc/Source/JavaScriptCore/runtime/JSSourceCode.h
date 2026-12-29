@@ -60,7 +60,7 @@ public:
         return create(vm, vm.sourceCodeStructure.get(), WTF::move(sourceCode));
     }
 
-    const SourceCode& sourceCode() const
+    const SourceCode& sourceCode() const LIFETIME_BOUND
     {
         return m_sourceCode;
     }

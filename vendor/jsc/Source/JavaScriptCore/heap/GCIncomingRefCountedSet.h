@@ -47,9 +47,9 @@ public:
     bool tryReserveCapacityForNewObject();
     // Keeps room for an eighth of the capacity more, so that an error can be owed while objects can still be added.
     bool tryGrowEarly();
-    
-    void sweep(VM&, CollectionScope);
-    
+
+    void sweepInParallel(VM&, CollectionScope, NOESCAPE const Invocable<bool(T*)> auto& destroyInParallel);
+
     size_t size() const { return m_bytes; };
     
 private:

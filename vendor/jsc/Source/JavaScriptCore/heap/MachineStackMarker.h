@@ -53,7 +53,7 @@ public:
     bool addCurrentThread() { return m_threadGroup->addCurrentThread() == ThreadGroupAddResult::NewlyAdded; }
 
     WordLock& getLock() { return m_threadGroup->getLock(); }
-    const OrderedHashSet<Ref<Thread>>& threads(const AbstractLocker& locker) const { return m_threadGroup->threads(locker); }
+    const OrderedHashSet<Ref<Thread>>& threads(const AbstractLocker& locker) const LIFETIME_BOUND { return m_threadGroup->threads(locker); }
 
 private:
     void gatherFromConductor(ConservativeRoots&, JITStubRoutineSet&, CodeBlockSet&, CurrentThreadState& conductingMutatorState) WTF_REQUIRES_SHARED_CAPABILITY(markerWithWorldStoppedRole);

@@ -288,10 +288,10 @@ static int32_t findInQuery(JSGlobalObject* globalObject, JSValue textValue, JSVa
 static JSString* keyString(VM& vm, std::span<const Latin1Character> name)
 {
     if (name.size() > KeyAtomStringCache::maxStringLengthForCache)
-        return jsString(vm, String(AtomString(name)));
+        return jsString(vm, AtomString(name).releaseImpl());
     WTF::HashTranslatorCharBuffer<Latin1Character> buffer { name };
     return vm.keyAtomStringCache.make(vm, buffer, [](VM& vm, auto& buffer) {
-        return jsString(vm, String(AtomString(buffer.characters)));
+        return jsString(vm, AtomString(buffer.characters).releaseImpl());
     });
 }
 
@@ -305,7 +305,7 @@ static EncodedJSValue listQueryPairs(JSGlobalObject* globalObject, JSValue textV
     unsigned index = 0;
     forEachPlainQueryPair(text, [&](auto name, size_t value, size_t end) {
         JSString* key = kind == IterationKind::Values ? nullptr : keyString(vm, name);
-        JSString* valueString = kind == IterationKind::Keys ? nullptr : jsString(vm, String(text.subspan(value, end - value)));
+        JSString* valueString = kind == IterationKind::Keys ? nullptr : jsString(vm, String(text.subspan(value, end - value)).releaseImpl());
         JSValue entry = key ? key : valueString;
         if (kind == IterationKind::Entries) {
             JSArray* pair = JSArray::create(vm, structure, 2);

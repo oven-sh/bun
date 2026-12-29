@@ -222,7 +222,7 @@ private:
     {
         if (!value || !value.isString())
             return { };
-        String text = asString(value)->value(m_globalObject);
+        String text { asString(value)->value(m_globalObject)->get() };
         return hasException() ? String() : text;
     }
 
@@ -255,7 +255,7 @@ private:
 
     bool isSupportedLocale(const Formatter& formatter, const String& locale)
     {
-        return lengthOf(callMethod(get(formatter.object, "constructor"_s), "supportedLocalesOf"_s, { jsString(m_vm, locale) })) == 1u;
+        return lengthOf(callMethod(get(formatter.object, "constructor"_s), "supportedLocalesOf"_s, { jsString(m_vm, locale.impl()) })) == 1u;
     }
 
     String formatted(const Formatter& formatter, double value)

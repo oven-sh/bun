@@ -1,0 +1,19 @@
+# for (..) switch (kind) { case "plover": .. case "dunlin": .. case "curlew": .. }: the word of the cell is held against the slots of the three names, one after the other, and nothing else is asked of a string that holds one of them.
+# Only behind the third does a string that holds none of them ask whether a slot was read as empty. That way is rare, and the call that fills the slot stands on it alone, once for each case.
+# The call is told to read and to write nothing that the function remembers, so the way of the filled slots is the code that it was: three loads, and no fourth.
+# RUN: emit f1:Body
+# CHECK-LABEL: unit f1:Body
+# CHECK: Int64 @[[first]] = Load({{*}}AOTImage_identifierSlots
+# CHECK: Int64 @[[second]] = Load({{*}}AOTImage_identifierSlots
+# CHECK: Int64 @[[third]] = Load({{*}}AOTImage_identifierSlots
+# CHECK-NOT: AOTImage_identifierSlots
+# CHECK: = Branch(@[[first]]{{*}}rare #
+# CHECK: Int64 @[[atomOfFirst]] = Patch({{*}}effects = ControlDependent, {{*}}generator =
+# CHECK: = Equal({{*}}@[[atomOfFirst]]
+# CHECK: = Branch(@[[second]]{{*}}rare #
+# CHECK: Int64 @[[atomOfSecond]] = Patch({{*}}effects = ControlDependent, {{*}}generator =
+# CHECK: = Equal({{*}}@[[atomOfSecond]]
+# CHECK: = Branch(@[[third]]{{*}}rare #
+# CHECK: Int64 @[[atomOfThird]] = Patch({{*}}effects = ControlDependent, {{*}}generator =
+# CHECK: = Equal({{*}}@[[atomOfThird]]
+# PROGRAM-OF: ../answers/a-name-that-a-switch-only-compares-gets-its-atom-at-the-first-comparison.ir

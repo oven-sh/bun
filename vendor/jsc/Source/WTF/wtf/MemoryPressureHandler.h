@@ -203,6 +203,7 @@ public:
     WTF_EXPORT_PRIVATE static ASCIILiteral processStateDescription();
 
     WTF_EXPORT_PRIVATE static void setPageCount(unsigned);
+    WTF_EXPORT_PRIVATE static size_t thresholdForMemoryKillOfActiveProcess(unsigned tabCount);
 
     void setShouldLogMemoryMemoryPressureEvents(bool shouldLog) { m_shouldLogMemoryMemoryPressureEvents = shouldLog; }
 

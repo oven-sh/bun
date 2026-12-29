@@ -97,7 +97,7 @@ static void throwPoolFailure(JSGlobalObject* globalObject, ThrowScope& scope, FF
         throwTypeError(globalObject, scope, "bun:ffi: this process may not set up the entry points of JSCallback"_s);
         return;
     case FFI::CallbackEntryPool::Failure::CannotMapMoreEntries:
-        throwRangeError(globalObject, scope, makeString("bun:ffi: the system lets this process map no more entry points of JSCallback: "_s, FFI::CallbackEntryPool::singleton().numberOfEntries(), " are open. Close the ones that are no longer used"_s));
+        throwRangeError(globalObject, scope, makeString("bun:ffi: the system lets this process map no more entry points of JSCallback: "_s, FFI::CallbackEntryPool::singleton().numberOfEntries(), " are open. Close the ones that are no longer used"_s).impl());
         return;
     }
     RELEASE_ASSERT_NOT_REACHED();

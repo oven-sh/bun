@@ -42,7 +42,7 @@ uint64_t DirectArguments::length(JSGlobalObject* globalObject) const
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (m_mappedArguments) [[unlikely]] {
-        JSValue value = get(globalObject, vm.propertyNames->length);
+        JSValue value = get(globalObject, Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, { });
         RELEASE_AND_RETURN(scope, value.toLength(globalObject));
     }
@@ -132,9 +132,9 @@ void DirectArguments::overrideThings(JSGlobalObject* globalObject)
 
     RELEASE_ASSERT(!m_mappedArguments);
     
-    putDirect(vm, vm.propertyNames->length, jsNumber(m_length), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirect(vm, vm.propertyNames->callee, m_callee.get(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirect(vm, vm.propertyNames->iteratorSymbol, globalObject->arrayProtoValuesFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirect(vm, Identifiers::lengthAtom(), jsNumber(m_length), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirect(vm, Identifiers::calleeAtom(), m_callee.get(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirect(vm, Identifiers::iteratorSymbol(), globalObject->arrayProtoValuesFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
     
     void* backingStore = vm.gigacageAuxiliarySpace(m_mappedArguments.kind).allocate(vm, mappedArgumentsSize(), nullptr, AllocationFailureMode::ReturnNull);
     if (!backingStore) [[unlikely]] {

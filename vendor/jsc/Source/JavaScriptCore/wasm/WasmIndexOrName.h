@@ -25,7 +25,6 @@
 
 #pragma once
 
-#include "WasmName.h"
 #include "WasmNameSection.h"
 #include <wtf/RefPtr.h>
 #include <wtf/StdLibExtras.h>
@@ -52,7 +51,7 @@ public:
         m_indexName.index = emptyTag;
     }
 
-    IndexOrName(Index, std::pair<const Name*, RefPtr<NameSection>>&&);
+    IndexOrName(Index, std::pair<const String*, RefPtr<NameSection>>&&);
 
     bool isEmpty() const
     {
@@ -75,19 +74,17 @@ public:
         return m_indexName.index & ~indexTag;
     }
 
-    const Name* name() const
+    const String* name() const
     {
         ASSERT(isName());
         return m_indexName.name;
     }
 
-    const std::span<const char8_t> moduleName() const
+    const String& moduleName() const
     {
-        if (nameSection()->moduleName.size())
-            return nameSection()->moduleName.span();
-        if (nameSection()->moduleHash.size())
-            return nameSection()->moduleHash.span();
-        return std::span<const char8_t>();
+        if (!nameSection()->moduleName.isEmpty())
+            return nameSection()->moduleName;
+        return nameSection()->moduleHash;
     }
 
     NameSection* nameSection() const { return m_nameSection.get(); }
@@ -96,7 +93,7 @@ public:
 private:
     union {
         Index index;
-        const Name* name;
+        const String* name;
     } m_indexName;
     RefPtr<NameSection> m_nameSection;
 

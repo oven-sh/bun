@@ -113,13 +113,11 @@
         },
         {
             "name": "startTracking",
-            "description": "Start tracking animations. This will produce a `trackingStart` event.",
-            "targetTypes": ["page"]
+            "description": "Start tracking animations. This will produce a `trackingStart` event. When Site Isolation is enabled, a page target's tracking produces no `trackingUpdate` events, and each frame target tracks the animations in its own frame."
         },
         {
             "name": "stopTracking",
-            "description": "Stop tracking animations. This will produce a `trackingComplete` event.",
-            "targetTypes": ["page"]
+            "description": "Stop tracking animations. This will produce a `trackingComplete` event."
         }
     ],
     "events": [
@@ -162,15 +160,13 @@
         {
             "name": "trackingStart",
             "description": "Dispatched after `startTracking` command.",
-            "targetTypes": ["page"],
             "parameters": [
                 { "name": "timestamp", "type": "number" }
             ]
         },
         {
             "name": "trackingUpdate",
-            "description": "Fired for each phase of Web Animation.",
-            "targetTypes": ["page"],
+            "description": "Fired for each phase of Web Animation. When Site Isolation is enabled, only frame targets fire this event, each for the animations in its own frame.",
             "parameters": [
                 { "name": "timestamp", "type": "number" },
                 { "name": "event", "$ref": "TrackingUpdate" }
@@ -179,7 +175,6 @@
         {
             "name": "trackingComplete",
             "description": "Dispatched after `stopTracking` command.",
-            "targetTypes": ["page"],
             "parameters": [
                 { "name": "timestamp", "type": "number" }
             ]

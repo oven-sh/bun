@@ -101,8 +101,8 @@ void JSONObject::finishCreation(VM& vm, JSGlobalObject* globalObject)
     ASSERT(inherits(info()));
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
     if (Options::useJSONSourceTextAccess()) {
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->isRawJSON, jsonProtoFuncIsRawJSON, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
-        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->rawJSON, jsonProtoFuncRawJSON, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::isRawJSONAtom(), jsonProtoFuncIsRawJSON, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
+        JSC_NATIVE_FUNCTION_WITHOUT_TRANSITION(Identifiers::rawJSONAtom(), jsonProtoFuncRawJSON, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public);
     }
 }
 
@@ -251,11 +251,11 @@ JSValue PropertyNameForFunctionCall::value(VM& vm) const
 {
     if (!m_value) {
         if (!m_propertyName.isNull())
-            m_value = jsString(vm, String { m_propertyName.uid() });
+            m_value = jsString(vm, protect(m_propertyName.uid()));
         else {
             if (m_number <= 9)
                 return vm.smallStrings.singleCharacterString(m_number + '0');
-            m_value = jsNontrivialString(vm, vm.numericStrings.add(m_number));
+            m_value = jsNontrivialString(vm, protect(vm.numericStrings.add(m_number)));
         }
     }
     return m_value;
@@ -313,14 +313,14 @@ String Stringifier::stringify(JSGlobalObject& globalObject, JSValue value, JSVal
     RETURN_IF_EXCEPTION(scope, { });
     stringifier.m_toJSONWasCalled = toJSONOfRoot == ToJSONOfRoot::WasCalled;
 
-    PropertyNameForFunctionCall emptyPropertyName(vm.propertyNames->emptyIdentifier.impl());
+    PropertyNameForFunctionCall emptyPropertyName(Identifiers::emptyIdentifier().impl());
 
     // If the replacer is not callable, root object wrapper is non-user-observable.
     // We can skip creating this wrapper object.
     JSObject* object = nullptr;
     if (stringifier.isCallableReplacer()) {
         object = constructEmptyObject(&globalObject);
-        object->putDirect(vm, vm.propertyNames->emptyIdentifier, value);
+        object->putDirect(vm, Identifiers::emptyIdentifier(), value);
     }
 
     constexpr unsigned capacityOfShortList = 256;
@@ -352,9 +352,9 @@ ALWAYS_INLINE JSValue Stringifier::toJSON(JSGlobalObject* globalObject, JSValue 
     if (!toJSONFunction) {
         PropertySlot slot(baseValue, PropertySlot::InternalMethodType::Get);
         VMEntryObserver entryObserver(vm);
-        bool hasProperty = baseValue.getPropertySlot(globalObject, vm.propertyNames->toJSON, slot);
+        bool hasProperty = baseValue.getPropertySlot(globalObject, Identifiers::toJSONAtom(), slot);
         RETURN_IF_EXCEPTION(scope, { });
-        toJSONFunction = hasProperty ? slot.getValue(globalObject, vm.propertyNames->toJSON) : jsUndefined();
+        toJSONFunction = hasProperty ? slot.getValue(globalObject, Identifiers::toJSONAtom()) : jsUndefined();
         RETURN_IF_EXCEPTION(scope, { });
 
         if (baseValue.isObject() && !entryObserver.didEnter())
@@ -409,7 +409,7 @@ Stringifier::StringifyResult Stringifier::appendStringifiedValue(StringBuilder& 
     if (value.isObject() && asObject(value)->type() != CompiledObjectType && asObject(value)->type() != ArrayType) {
         JSObject* object = asObject(value);
         if (object->inherits<JSRawJSONObject>()) {
-            String string = uncheckedDowncast<JSRawJSONObject>(object)->rawJSON(vm)->value(m_globalObject);
+            String string { uncheckedDowncast<JSRawJSONObject>(object)->rawJSON(vm)->value(m_globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, StringifyFailed);
             builder.append(WTF::move(string));
             return StringifySucceeded;
@@ -435,7 +435,7 @@ Stringifier::StringifyResult Stringifier::appendStringifiedValue(StringBuilder& 
     if (value.isString()) {
         auto string = asString(value)->value(m_globalObject);
         RETURN_IF_EXCEPTION(scope, StringifyFailed);
-        builder.appendQuotedJSONString(string);
+        builder.appendQuotedJSONString(string->get());
         return StringifySucceeded;
     }
 
@@ -582,7 +582,7 @@ bool Stringifier::tryAppendCompiledObjectOfPrimitives(StringBuilder& builder, JS
             builder.append(',');
         builder.append(field.jsonKey.subspan(1));
         if (value.isString())
-            builder.appendQuotedJSONString(asString(value)->tryGetValue().data);
+            builder.appendQuotedJSONString(asString(value)->tryGetValue()->get());
         else if (value.isInt32())
             builder.append(value.asInt32());
         else if (value.isBoolean())
@@ -837,7 +837,7 @@ using AOT::WatchedJSONLevels;
 // The lengths in characters of the last two results produced by a dynamic-buffer FastStringifier of each character
 // type are kept in the VM, the newer in the low 32 bits.
 template<typename CharType>
-static uint64_t& dynamicBufferLengths(VM& vm)
+static uint64_t& dynamicBufferLengths(VM& vm LIFETIME_BOUND)
 {
     if constexpr (std::is_same_v<CharType, Latin1Character>)
         return vm.recentLatin1JSONStringifyLengths();
@@ -914,6 +914,7 @@ private:
     void appendInt32(int32_t);
     template<HasGap hasGap> void appendArray(JSArray&);
     template<HasGap hasGap> void appendInt32Array(JSArray&);
+    template<HasGap hasGap> void appendDoubleArray(JSArray&);
 #if ENABLE(AOT)
     void appendDate(DateInstance&);
     bool datesHaveBuiltinToJSON(JSObject& datePrototype);
@@ -1465,7 +1466,7 @@ inline bool FastStringifier<CharType, bufferMode>::mayHaveToJSON(JSObject& objec
 {
     if (auto function = object.structure()->cachedSpecialProperty(CachedSpecialPropertyKey::ToJSON))
         return !function.isUndefined();
-    if (object.noSideEffectMayHaveNonIndexProperty(m_vm, m_vm.propertyNames->toJSON)) [[unlikely]] {
+    if (object.noSideEffectMayHaveNonIndexProperty(m_vm, Identifiers::toJSONAtom())) [[unlikely]] {
         // Getting the property value so we can cache it could cause side effects; instead return true without caching anything.
         return true;
     }
@@ -1518,9 +1519,9 @@ inline bool FastStringifier<CharType, bufferMode>::setGap(JSValue space)
     }
     if (space.isString()) {
         auto string = asString(space)->tryGetValue();
-        if (string.data.isNull() || !string.data.is8Bit()) [[unlikely]]
+        if (!string->get() || !string.data->is8Bit()) [[unlikely]]
             return false;
-        auto span = string.data.span8();
+        auto span = string.data->span8();
         unsigned count = std::min<unsigned>(span.size(), maxGapLength);
         memcpySpan(std::span { m_gap }.first(count), span.first(count));
         m_gapLength = count;
@@ -2359,6 +2360,10 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendUnpreparedObject(
         recordFailure("callable object"_s);
         return;
     }
+    if (object.type() != FinalObjectType && object.inherits<BigIntObject>()) [[unlikely]] {
+        recordFailure("BigInt object"_s);
+        return;
+    }
     auto& structure = *object.structure();
     if (structure.hasPolyProto()) [[unlikely]] {
         recordFailure("hasPolyProto"_s);
@@ -2425,16 +2430,14 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendUnpreparedObject(
                 // An enumerable toJSON needs no check.
                 // 1. If it is callable, appending its value below fails the fast path.
                 // 2. If it is not callable the spec serializes it as an ordinary property.
-                if (entry.key() == m_vm.propertyNames->toJSON) [[unlikely]] {
+                if (entry.key() == Identifiers::toJSONAtom()) [[unlikely]] {
                     recordFailure("object has non-enumerable toJSON"_s);
                     return false;
                 }
                 return true;
             }
-            if (entry.key()->isSymbol()) {
-                recordFailure("symbol"_s);
-                return false;
-            }
+            if (entry.key()->isSymbol())
+                return true;
         }
         auto& name = *entry.key();
 
@@ -2812,7 +2815,7 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendArray(JSArray& ar
                 return;
             }
             structure.forEachProperty(m_vm, [&](const PropertyTableEntry& entry) -> bool {
-                if (entry.key() == m_vm.propertyNames->toJSON) [[unlikely]] {
+                if (entry.key() == Identifiers::toJSONAtom()) [[unlikely]] {
                     recordFailure("array has toJSON"_s);
                     return false;
                 }
@@ -2862,6 +2865,13 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendArray(JSArray& ar
         closeArray();
         return;
     }
+    if (hasDouble(indexingType)) {
+        appendDoubleArray<hasGap>(array);
+        if (haveFailure()) [[unlikely]]
+            return;
+        closeArray();
+        return;
+    }
     const unsigned newLineAndIndent = hasGap == HasGap::Yes ? newLineAndIndentSize() : 0;
     for (unsigned i = 0, length = array.length(); i < length; ++i) {
         if (i || hasGap == HasGap::Yes) {
@@ -2906,7 +2916,7 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendDate(DateInstance
         return;
     }
     if (m_vm.aotState().realmWhoseDatesAreWrittenInPlace != &m_globalObject) [[unlikely]] {
-        if (!readOwnMember(*asObject(structure->storedPrototype()), m_vm.propertyNames->toISOString)) {
+        if (!readOwnMember(*asObject(structure->storedPrototype()), Identifiers::toISOStringAtom())) {
             recordFailure("date that may have its own toJSON"_s);
             return;
         }
@@ -2928,12 +2938,11 @@ bool FastStringifier<CharType, bufferMode>::datesHaveBuiltinToJSON(JSObject& dat
     if (m_datesHaveBuiltinToJSON != TriState::Indeterminate)
         return m_datesHaveBuiltinToJSON == TriState::True;
     bool result = true;
-    auto& names = *m_vm.propertyNames;
-    for (auto* name : { names.toJSON.impl(), names.toISOString.impl(), names.valueOf.impl(), names.toPrimitiveSymbol.impl() })
+    for (auto* name : { Identifiers::toJSONAtom().impl(), Identifiers::toISOStringAtom().impl(), Identifiers::valueOfAtom().impl(), Identifiers::toPrimitiveSymbol().impl() })
         result &= datePrototype.structure()->isImmutablePropertyForReader(name);
     // The prototype reifies a member on first read. The generic path reads these two for every date, in this order, and toISOString for a valid one.
     if (result && m_vm.aotState().realmWhoseDatesAreWrittenInPlace != &m_globalObject)
-        result = readOwnMember(datePrototype, names.toJSON) && readOwnMember(datePrototype, names.valueOf);
+        result = readOwnMember(datePrototype, Identifiers::toJSONAtom()) && readOwnMember(datePrototype, Identifiers::valueOfAtom());
     m_datesHaveBuiltinToJSON = triState(result);
     return result;
 }
@@ -3282,7 +3291,7 @@ bool FastStringifier<CharType, bufferMode>::mayCompiledObjectHaveToJSON(JSObject
 template<typename CharType, BufferMode bufferMode>
 bool FastStringifier<CharType, bufferMode>::mayHaveOwnOrInheritedToJSON(JSObject& object)
 {
-    if (AOT::PropertyWalk::hasOwnProperty(&object, m_vm.propertyNames->toJSON.impl()) != AOT::PropertyWalk::Presence::Absent)
+    if (AOT::PropertyWalk::hasOwnProperty(&object, Identifiers::toJSONAtom().impl()) != AOT::PropertyWalk::Presence::Absent)
         return true;
     JSValue prototype = object.structure()->storedPrototype();
     return prototype.isObject() && mayHaveToJSON(*asObject(prototype));
@@ -4164,6 +4173,56 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendInt32Array(JSArra
     }
 }
 
+template<typename CharType, BufferMode bufferMode>
+template<HasGap hasGap>
+NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendDoubleArray(JSArray& array)
+{
+    auto* butterfly = array.butterfly();
+    unsigned length = butterfly->publicLength();
+    if (length > butterfly->vectorLength()) [[unlikely]] {
+        recordFailure("!lengthBeyondVector"_s);
+        return;
+    }
+    auto data = butterfly->contiguousDouble();
+    const unsigned newLineAndIndent = hasGap == HasGap::Yes ? newLineAndIndentSize() : 0;
+    for (unsigned i = 0; i < length; ++i) {
+        double number = data.at(&array, i);
+        // A double array holds no NaN, so a NaN is a hole.
+        if (number != number) [[unlikely]] {
+            recordFailure("!canGetIndexQuickly"_s);
+            return;
+        }
+        if (!hasRemainingCapacity(1 + newLineAndIndent + numberToShortestStringBufferSize)) [[unlikely]] {
+            recordBufferFull();
+            return;
+        }
+        if (i)
+            buffer()[m_length++] = ',';
+        if constexpr (hasGap == HasGap::Yes)
+            appendNewLineAndIndentUnchecked();
+        if (!std::isfinite(number)) [[unlikely]] {
+            append('n', 'u', 'l', 'l');
+            continue;
+        }
+#if USE(BUN_JSC_ADDITIONS)
+        static_assert(maxInt32StringLength <= numberToShortestStringBufferSize);
+        if (auto int32Value = tryConvertToStrictInt32(number)) {
+            appendInt32(*int32Value);
+            continue;
+        }
+#endif
+        CharType* out = buffer() + m_length;
+        if constexpr (sizeof(CharType) == 1)
+            m_length += WTF::numberToShortestString(number, std::span<char, numberToShortestStringBufferSize> { std::bit_cast<char*>(out), numberToShortestStringBufferSize });
+        else {
+            std::array<char, numberToShortestStringBufferSize> temporary;
+            size_t formattedLength = WTF::numberToShortestString(number, temporary);
+            WTF::copyElements(std::span { reinterpret_cast<uint16_t*>(out), formattedLength }, byteCast<uint8_t>(std::span { temporary }).first(formattedLength));
+            m_length += formattedLength;
+        }
+    }
+}
+
 // The levels around the value count as those inside it. False with a failure: a static buffer counts none, so it takes no value that could pass the limit before the buffer is full.
 template<typename CharType, BufferMode bufferMode>
 ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::startBelow(unsigned levelsAround)
@@ -4284,7 +4343,7 @@ static NEVER_INLINE String stringifyBehindFastCases(JSGlobalObject& globalObject
     if (!value.isObject() || replacer.isObject() || space.isObject())
         RELEASE_AND_RETURN(scope, Stringifier::stringify(globalObject, value, replacer, space));
 
-    JSValue answer = Stringifier::toJSON(&globalObject, value, PropertyNameForFunctionCall { vm.propertyNames->emptyIdentifier.impl() });
+    JSValue answer = Stringifier::toJSON(&globalObject, value, PropertyNameForFunctionCall { Identifiers::emptyIdentifier().impl() });
     RETURN_IF_EXCEPTION(scope, { });
     if (answer != value && fastCasesWriteWithoutToJSON(answer) && std::bit_cast<uint8_t*>(currentStackPointer()) >= std::bit_cast<uint8_t*>(vm.softStackLimit())) {
         std::optional<FailureReason> failureReason;
@@ -4410,10 +4469,10 @@ private:
             return context;
         }
         JSObject* context = constructEmptyObject(m_globalObject);
-        context->putDirect(vm, vm.propertyNames->source, source);
+        context->putDirect(vm, Identifiers::sourceAtom(), source);
         if (Structure* structure = context->structure(); !structure->isDictionary()) {
             m_structureOfContext = structure;
-            m_offsetOfSource = context->getDirectOffset(vm, vm.propertyNames->source);
+            m_offsetOfSource = context->getDirectOffset(vm, Identifiers::sourceAtom());
         }
         return context;
     }
@@ -4529,7 +4588,7 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
             }
             case ArrayEndVisitMember: {
                 JSObject* array = asObject(markedStack.last());
-                JSValue filteredValue = callReviver(array, jsString(vm, String::number(indexStack.last())), outValue, outValueRange);
+                JSValue filteredValue = callReviver(array, jsString(vm, String::number(indexStack.last()).releaseImpl()), outValue, outValueRange);
                 RETURN_IF_EXCEPTION(scope, { });
                 if (filteredValue.isUndefined())
                     array->methodTable()->deletePropertyByIndex(array, m_globalObject, indexStack.last());
@@ -4604,7 +4663,7 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
             case ObjectEndVisitMember: {
                 JSObject* object = uncheckedDowncast<JSObject>(markedStack.last());
                 Identifier prop = propertyStack.last()[indexStack.last()];
-                JSValue filteredValue = callReviver(object, jsString(vm, prop.string()), outValue, outValueRange);
+                JSValue filteredValue = callReviver(object, jsString(vm, prop.string().impl()), outValue, outValueRange);
                 RETURN_IF_EXCEPTION(scope, { });
                 if (filteredValue.isUndefined())
                     JSCell::deleteProperty(object, m_globalObject, prop);
@@ -4652,7 +4711,7 @@ NEVER_INLINE JSValue Walker::walk(JSValue unfiltered)
         stateStack.removeLast();
     }
     JSObject* finalHolder = constructEmptyObject(m_globalObject);
-    finalHolder->putDirect(vm, vm.propertyNames->emptyIdentifier, outValue);
+    finalHolder->putDirect(vm, Identifiers::emptyIdentifier(), outValue);
     RELEASE_AND_RETURN(scope, callReviver(finalHolder, jsEmptyString(vm), outValue, outValueRange));
 }
 
@@ -4669,7 +4728,7 @@ static NEVER_INLINE JSValue jsonParseSlow(JSGlobalObject* globalObject, JSString
         EXCEPTION_ASSERT(!scope.exception() || !unfiltered);
         if (!unfiltered) {
             RETURN_IF_EXCEPTION(scope, { });
-            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
             return { };
         }
     } else {
@@ -4678,7 +4737,7 @@ static NEVER_INLINE JSValue jsonParseSlow(JSGlobalObject* globalObject, JSString
         EXCEPTION_ASSERT(!scope.exception() || !unfiltered);
         if (!unfiltered) {
             RETURN_IF_EXCEPTION(scope, { });
-            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
             return { };
         }
     }
@@ -4718,7 +4777,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncParse, (JSGlobalObject* globalObject, Call
         EXCEPTION_ASSERT(!scope.exception() || !unfiltered);
         if (!unfiltered) {
             RETURN_IF_EXCEPTION(scope, { });
-            return throwVMError(globalObject, scope, createSyntaxError(globalObject, jsonParser.getErrorMessage()));
+            return throwVMError(globalObject, scope, createSyntaxError(globalObject, jsonParser.getErrorMessage().impl()));
         }
         return JSValue::encode(unfiltered);
     }
@@ -4728,7 +4787,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncParse, (JSGlobalObject* globalObject, Call
     EXCEPTION_ASSERT(!scope.exception() || !unfiltered);
     if (!unfiltered) {
         RETURN_IF_EXCEPTION(scope, { });
-        return throwVMError(globalObject, scope, createSyntaxError(globalObject, jsonParser.getErrorMessage()));
+        return throwVMError(globalObject, scope, createSyntaxError(globalObject, jsonParser.getErrorMessage().impl()));
     }
     return JSValue::encode(unfiltered);
 }
@@ -4737,7 +4796,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncParse, (JSGlobalObject* globalObject, Call
 JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncStringify, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
     String result = stringify(*globalObject, callFrame->argument(0), callFrame->argument(1), callFrame->argument(2));
-    return result.isNull() ? encodedJSUndefined() : JSValue::encode(jsString(globalObject->vm(), WTF::move(result)));
+    return result.isNull() ? encodedJSUndefined() : JSValue::encode(jsString(globalObject->vm(), result.releaseImpl()));
 }
 
 JSValue JSONParse(JSGlobalObject* globalObject, StringView json)
@@ -4797,7 +4856,7 @@ JSValue JSONParseWithException(JSGlobalObject* globalObject, StringView json)
         JSValue result = jsonParser.tryLiteralParse();
         RETURN_IF_EXCEPTION(scope, { });
         if (!result)
-            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+            throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
         return result;
     }
 
@@ -4805,7 +4864,7 @@ JSValue JSONParseWithException(JSGlobalObject* globalObject, StringView json)
     JSValue result = jsonParser.tryLiteralParse();
     RETURN_IF_EXCEPTION(scope, { });
     if (!result)
-        throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+        throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
     return result;
 }
 
@@ -4848,13 +4907,13 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncRawJSON, (JSGlobalObject* globalObject, Ca
 
     char16_t firstCharacter = view->codeUnitAt(0);
     if (isJSONWhitespace(firstCharacter)) [[unlikely]] {
-        throwSyntaxError(globalObject, scope, makeString("JSON.rawJSON cannot accept string starting with '"_s, firstCharacter, "'"_s));
+        throwSyntaxError(globalObject, scope, makeString("JSON.rawJSON cannot accept string starting with '"_s, firstCharacter, "'"_s).impl());
         return { };
     }
 
     char16_t lastCharacter = view->codeUnitAt(view->length() - 1);
     if (isJSONWhitespace(lastCharacter)) [[unlikely]] {
-        throwSyntaxError(globalObject, scope, makeString("JSON.rawJSON cannot accept string ending with '"_s, lastCharacter, "'"_s));
+        throwSyntaxError(globalObject, scope, makeString("JSON.rawJSON cannot accept string ending with '"_s, lastCharacter, "'"_s).impl());
         return { };
     }
 
@@ -4865,7 +4924,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncRawJSON, (JSGlobalObject* globalObject, Ca
             result = jsonParser.tryLiteralParsePrimitiveValue();
             RETURN_IF_EXCEPTION(scope, { });
             if (!result) [[unlikely]] {
-                throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+                throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
                 return { };
             }
         } else {
@@ -4873,7 +4932,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonProtoFuncRawJSON, (JSGlobalObject* globalObject, Ca
             result = jsonParser.tryLiteralParsePrimitiveValue();
             RETURN_IF_EXCEPTION(scope, { });
             if (!result) [[unlikely]] {
-                throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage());
+                throwSyntaxError(globalObject, scope, jsonParser.getErrorMessage().impl());
                 return { };
             }
         }

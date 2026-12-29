@@ -159,7 +159,7 @@ void BackendDispatcher::dispatch(const String& message)
             return;
         }
 
-        auto methodString = methodValue->asString();
+        String methodString = methodValue->asString();
         if (!methodString) {
             reportProtocolError(InvalidRequest, "The type of 'method' property must be string"_s);
             sendPendingErrors();
@@ -254,13 +254,13 @@ static String errorMessageForRequest(std::optional<long> requestId, const Vector
 
         Ref<JSON::Object> error = JSON::Object::create();
         error->setInteger("code"_s, errorCodes[errorCode]);
-        error->setString("message"_s, errorMessage);
+        error->setString("message"_s, errorMessage.impl());
         payload->pushObject(WTF::move(error));
     }
 
     Ref<JSON::Object> topLevelError = JSON::Object::create();
     topLevelError->setInteger("code"_s, errorCodes[errorCode]);
-    topLevelError->setString("message"_s, errorMessage);
+    topLevelError->setString("message"_s, errorMessage.impl());
     topLevelError->setArray("data"_s, WTF::move(payload));
 
     Ref<JSON::Object> message = JSON::Object::create();
@@ -326,7 +326,7 @@ T BackendDispatcher::getPropertyValue(JSON::Object* params, const String& name, 
         return result;
     }
 
-    result = converter(findResult->value);
+    result = converter(protect(findResult->value).get());
 
     if (!result)
         reportProtocolError(BackendDispatcher::InvalidParams, makeString("Parameter '"_s, name, "' has wrong type. It must be '"_s, typeName, "'."_s));
@@ -356,7 +356,7 @@ std::optional<double> BackendDispatcher::getDouble(JSON::Object* params, const S
 String BackendDispatcher::getString(JSON::Object* params, const String& name, bool required)
 {
     // FIXME: <http://webkit.org/b/179847> simplify this when legacy InspectorObject symbols are no longer needed.
-    const String& (JSON::Value::*asString)() const = &JSON::Value::asString;
+    StringImpl* (JSON::Value::*asString)() const = &JSON::Value::asString;
     return getPropertyValue<String>(params, name, required, asString, "String"_s);
 }
 

@@ -116,9 +116,9 @@ static EncodedJSValue formateDateInstance(JSGlobalObject* globalObject, CallFram
         ? thisDateObj->gregorianDateTimeUTC(cache)
         : thisDateObj->gregorianDateTime(cache);
     if (!gregorianDateTime)
-        return JSValue::encode(jsNontrivialString(vm, String("Invalid Date"_s)));
+        return JSValue::encode(jsNontrivialString(vm, "Invalid Date"_s));
 
-    return JSValue::encode(jsNontrivialString(vm, formatDateTime(gregorianDateTime, format, asUTCVariant, cache)));
+    return JSValue::encode(jsNontrivialString(vm, formatDateTime(gregorianDateTime, format, asUTCVariant, cache).impl()));
 }
 
 
@@ -313,18 +313,16 @@ void DatePrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    Identifier toUTCStringName = Identifier::fromString(vm, "toUTCString"_s);
-    JSFunction* toUTCStringFunction = JSFunction::create(vm, globalObject, 0, toUTCStringName.string(), dateProtoFuncToUTCString, ImplementationVisibility::Public);
-    putDirectWithoutTransition(vm, toUTCStringName, toUTCStringFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    putDirectWithoutTransition(vm, Identifier::fromString(vm, "toGMTString"_s), toUTCStringFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* toUTCStringFunction = JSFunction::create(vm, globalObject, 0, Identifiers::toUTCStringAtom().string(), dateProtoFuncToUTCString, ImplementationVisibility::Public);
+    putDirectWithoutTransition(vm, Identifiers::toUTCStringAtom(), toUTCStringFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, Identifiers::toGMTStringAtom(), toUTCStringFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
 
     JSFunction* toPrimitiveFunction = JSFunction::create(vm, globalObject, 1, "[Symbol.toPrimitive]"_s, dateProtoFuncToPrimitiveSymbol, ImplementationVisibility::Public);
-    putDirectWithoutTransition(vm, vm.propertyNames->toPrimitiveSymbol, toPrimitiveFunction, PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::toPrimitiveSymbol(), toPrimitiveFunction, PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly);
 
     if (Options::useTemporal()) {
-        Identifier toTemporalInstantName = Identifier::fromString(vm, "toTemporalInstant"_s);
-        JSFunction* toTemporalInstantFunction = JSFunction::create(vm, globalObject, 0, toTemporalInstantName.string(), JSC_REGISTERED_HOST_FUNCTION(dateProtoFuncToTemporalInstant), ImplementationVisibility::Public);
-        putDirectWithoutTransition(vm, toTemporalInstantName, toTemporalInstantFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        JSFunction* toTemporalInstantFunction = JSFunction::create(vm, globalObject, 0, Identifiers::toTemporalInstantAtom().string(), JSC_REGISTERED_HOST_FUNCTION(dateProtoFuncToTemporalInstant), ImplementationVisibility::Public);
+        putDirectWithoutTransition(vm, Identifiers::toTemporalInstantAtom(), toTemporalInstantFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
     }
     // The constructor will be added later, after DateConstructor has been built.
 }
@@ -357,7 +355,7 @@ JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToISOString, (JSGlobalObject* globalObject
     if (!std::isfinite(timeValue))
         return throwVMError(globalObject, scope, createRangeError(globalObject, "Invalid Date"_s));
 
-    return JSValue::encode(jsNontrivialString(vm, makeISODateTimeString(timeValue)));
+    return JSValue::encode(jsNontrivialString(vm, makeISODateTimeString(timeValue).impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToDateString, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -928,7 +926,7 @@ JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToJSON, (JSGlobalObject* globalObject, Cal
     if (timeValue.isNumber() && !std::isfinite(timeValue.asNumber()))
         return JSValue::encode(jsNull());
 
-    JSValue toISOValue = object->get(globalObject, vm.propertyNames->toISOString);
+    JSValue toISOValue = object->get(globalObject, Identifiers::toISOStringAtom());
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     auto callData = JSC::getCallDataInline(toISOValue);
@@ -970,7 +968,7 @@ JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToLocaleString, (JSGlobalObject* globalObj
 
     double milli = thisDateObj->internalNumber();
     if (std::isnan(milli))
-        return JSValue::encode(jsNontrivialString(vm, String("Invalid Date"_s)));
+        return JSValue::encode(jsNontrivialString(vm, "Invalid Date"_s));
 
     JSValue locales = callFrame->argument(0);
     JSValue options = callFrame->argument(1);
@@ -996,7 +994,7 @@ JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToLocaleDateString, (JSGlobalObject* globa
 
     double milli = thisDateObj->internalNumber();
     if (std::isnan(milli))
-        return JSValue::encode(jsNontrivialString(vm, String("Invalid Date"_s)));
+        return JSValue::encode(jsNontrivialString(vm, "Invalid Date"_s));
 
     JSValue locales = callFrame->argument(0);
     JSValue options = callFrame->argument(1);
@@ -1022,7 +1020,7 @@ JSC_DEFINE_HOST_FUNCTION(dateProtoFuncToLocaleTimeString, (JSGlobalObject* globa
 
     double milli = thisDateObj->internalNumber();
     if (std::isnan(milli))
-        return JSValue::encode(jsNontrivialString(vm, String("Invalid Date"_s)));
+        return JSValue::encode(jsNontrivialString(vm, "Invalid Date"_s));
 
     JSValue locales = callFrame->argument(0);
     JSValue options = callFrame->argument(1);

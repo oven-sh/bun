@@ -30,17 +30,16 @@
 
 #include "CodeBlock.h"
 #include "DFGCommonData.h"
-#include "DFGDesiredIdentifiers.h"
 #include "DFGDesiredWatchpoints.h"
 #include "JSGlobalObject.h"
 
 namespace JSC::DFG {
 
-bool DesiredGlobalProperties::isStillValidOnMainThread(VM& vm, DesiredIdentifiers& identifiers)
+bool DesiredGlobalProperties::isStillValidOnMainThread(VM& vm, CodeBlock* codeBlock)
 {
     bool isStillValid = true;
     for (const auto& property : m_set) {
-        auto* uid = identifiers.at(property.identifierNumber());
+        auto* uid = codeBlock->identifier(property.identifierNumber()).impl();
         JSGlobalObject* globalObject = property.globalObject();
         {
             SymbolTable* symbolTable = globalObject->globalLexicalEnvironment()->symbolTable();
@@ -55,11 +54,11 @@ bool DesiredGlobalProperties::isStillValidOnMainThread(VM& vm, DesiredIdentifier
     return isStillValid;
 }
 
-bool DesiredGlobalProperties::reallyAdd(CodeBlock* codeBlock, DesiredIdentifiers& identifiers, WatchpointCollector& collector)
+bool DesiredGlobalProperties::reallyAdd(CodeBlock* codeBlock, WatchpointCollector& collector)
 {
     for (const auto& property : m_set) {
         bool result = collector.addWatchpoint([&](CodeBlockJettisoningWatchpoint& watchpoint) {
-            auto* uid = identifiers.at(property.identifierNumber());
+            auto* uid = codeBlock->identifier(property.identifierNumber()).impl();
             JSGlobalObject* globalObject = property.globalObject();
             {
                 ConcurrentJSLocker locker(codeBlock->m_lock);

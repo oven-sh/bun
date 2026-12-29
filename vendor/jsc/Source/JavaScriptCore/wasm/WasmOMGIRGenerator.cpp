@@ -31,6 +31,7 @@
 
 #include "AirArgInlines.h"
 #include "AirCode.h"
+#include "AirGenerationContext.h"
 #include "AirInstInlines.h"
 #include "AirOpcodeUtils.h"
 #include "AirReuseConditionFlags.h"
@@ -219,6 +220,7 @@ public:
     using WasmConstRefValue = Const64Value;
 
     static constexpr bool shouldFuseBranchCompare = false;
+    static constexpr bool allowsInPlaceStackUpdate = false;
     NODELETE static constexpr bool tierSupportsSIMD() { return true; }
     static constexpr bool validateFunctionBodySize = true;
 
@@ -309,7 +311,7 @@ public:
 
         NODELETE BlockType blockType() const { return controlBlockType; }
 
-        NODELETE const BlockSignature& signature() const { return m_signature; }
+        NODELETE const BlockSignature& signature() const LIFETIME_BOUND { return m_signature; }
 
         bool hasNonVoidresult() const { return m_signature.returnCount() > 0; }
 
@@ -493,7 +495,7 @@ public:
         return cell;
     }
 
-    NODELETE Value* pointerOfWasmRef(Value* ref)
+    NODELETE Value* pointerOfWasmRef(Value* ref LIFETIME_BOUND)
     {
         return ref;
     }
@@ -911,6 +913,7 @@ public:
 
     void dump(const ControlStack&, const Stack* expressionStack);
     NODELETE void setParser(FunctionParser<OMGIRGenerator>* parser) { m_parser = parser; };
+    NODELETE bool needsPerOpcodeHooks() const { return false; }
     ALWAYS_INLINE void willParseOpcode() { }
     ALWAYS_INLINE void willParseExtendedOpcode() { }
     ALWAYS_INLINE void didParseOpcode() { }
@@ -1527,7 +1530,7 @@ OMGIRGenerator::OMGIRGenerator(AbstractHeapRepository& heaps, CompilationContext
         }
     }
 
-    lazyInitialize(m_prologueGenerator, createSharedTask<B3::Air::PrologueGeneratorFunction>([=, this](CCallHelpers& jit, B3::Air::Code& code, B3::Air::GenerationContext& context) {
+    lazyInitialize(m_prologueGenerator, createSharedTask<B3::Air::PrologueGeneratorFunction>([=, this](CCallHelpers& jit, B3::Air::Code& code, B3::Air::GenerationContext& generationContext) {
         RELEASE_ASSERT(m_callee);
         AllowMacroScratchRegisterUsage allowScratch(jit);
 
@@ -1538,11 +1541,41 @@ OMGIRGenerator::OMGIRGenerator(AbstractHeapRepository& heaps, CompilationContext
             });
         }
 
-        code.emitDefaultPrologue(jit, context);
-        if (m_passedGlobal)
-            emitDirectEntry(jit, context);
-        if (!emitsShrinkWrappedFrame())
-            storeInstanceAndCallee(jit, wasmCallingConvention().prologueScratchGPRs[0]);
+        // Air sets up the frame where the function needs it, and finishFrameSetup() runs there.
+        if (emitsShrinkWrappedFrame()) {
+            if (m_passedGlobal)
+                emitDirectEntry(jit, generationContext);
+            return;
+        }
+
+        jit.emitFunctionPrologue();
+
+        storeInstanceAndCallee(jit, wasmCallingConvention().prologueScratchGPRs[0]);
+
+        ASSERT(m_proc.frameSize() == code.frameSize());
+        int32_t checkSize = 0;
+        bool needsOverflowCheck = false;
+        computeStackCheckSize(needsOverflowCheck, checkSize);
+        ASSERT(checkSize || !needsOverflowCheck);
+
+        // This allows leaf functions to not do stack checks if their frame size is within
+        // certain limits since their caller would have already done the check.
+        if (needsOverflowCheck) {
+            // As in FTL, check before writing anything below FP.
+            auto failure = jit.checkWasmStackOverflow(GPRInfo::wasmContextInstancePointer, CCallHelpers::TrustedImm32(checkSize), GPRInfo::callFrameRegister);
+            auto thunkGenerator = m_compilationMode == CompilationMode::OMGForOSREntryMode ? crashDueToOMGStackOverflowGenerator : throwStackOverflowFromWasmPrologueThunkGenerator;
+            CodeLocationLabel<JITThunkPtrTag> thunk(Thunks::singleton().stub(thunkGenerator).code());
+            // Wasm calls are performance sensitive. Jump to the stack overflow thunk in a late
+            // path, so that the failure jump as part the call is always a near jump.
+            generationContext.addLatePath(Origin(), [=](CCallHelpers& jit) {
+                failure.link(&jit);
+                jit.jumpThunk(thunk);
+            });
+        }
+
+        if (code.frameSize())
+            jit.subPtr(CCallHelpers::TrustedImm32(code.frameSize()), MacroAssembler::stackPointerRegister);
+        jit.emitSave(code.calleeSaveRegisterAtOffsetList());
     }));
     if (m_context.codeForImage && m_context.codeForImage->passedGlobal && emitsShrinkWrappedFrame()) {
         m_passedGlobal = m_proc.addVariable(Int32);
@@ -1557,41 +1590,6 @@ OMGIRGenerator::OMGIRGenerator(AbstractHeapRepository& heaps, CompilationContext
         m_proc.code().setStackCheckGenerator(createSharedTask<B3::Air::StackCheckGeneratorFunction>([this](CCallHelpers& jit, B3::Air::GenerationContext& context, const B3::Air::StackCheckSite& site) {
             finishFrameSetup(jit, context, site);
         }));
-    } else {
-        B3::PatchpointValue* stackOverflowCheck = m_currentBlock->appendNew<B3::PatchpointValue>(m_proc, Void, Origin());
-        stackOverflowCheck->appendSomeRegister(instanceValue());
-        stackOverflowCheck->appendSomeRegister(framePointer());
-        stackOverflowCheck->clobber(RegisterSet::macroClobberedGPRs());
-        stackOverflowCheck->numGPScratchRegisters = 0;
-        stackOverflowCheck->setGenerator([=, this] (CCallHelpers& jit, const B3::StackmapGenerationParams& params) {
-            ASSERT(m_proc.frameSize() == params.proc().frameSize());
-            int32_t checkSize = 0;
-            bool needsOverflowCheck = false;
-            computeStackCheckSize(needsOverflowCheck, checkSize);
-            ASSERT(checkSize || !needsOverflowCheck);
-
-            // This allows leaf functions to not do stack checks if their frame size is within
-            // certain limits since their caller would have already done the check.
-            if (needsOverflowCheck) {
-                AllowMacroScratchRegisterUsage allowScratch(jit);
-                GPRReg contextInstance = params[0].gpr();
-                GPRReg fp = params[1].gpr();
-                if (m_compilationMode == CompilationMode::OMGForOSREntryMode)
-                    jit.checkWasmStackOverflow(contextInstance, CCallHelpers::TrustedImm32(checkSize), fp).linkThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(crashDueToOMGStackOverflowGenerator).code()), &jit);
-                else {
-                    auto failure = jit.checkWasmStackOverflow(contextInstance, CCallHelpers::TrustedImm32(checkSize), fp);
-                    params.addLatePath(
-                        [=, this](CCallHelpers& jit) {
-                            failure.link(jit);
-                            int32_t stackSpace = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(RegisterSet::calleeSaveRegisters().numberOfSetRegisters() * sizeof(Register));
-                            ASSERT(static_cast<unsigned>(stackSpace) < Options::softReservedZoneSize());
-                            jit.addPtr(CCallHelpers::TrustedImm32(-stackSpace), GPRInfo::callFrameRegister, MacroAssembler::stackPointerRegister);
-                            jit.move(CCallHelpers::TrustedImm32(static_cast<uint32_t>(ExceptionType::StackOverflow)), GPRInfo::argumentGPR1);
-                            emitCallToThrowStub(jit);
-                        });
-                }
-            }
-        });
     }
 
     if (m_compilationMode == CompilationMode::OMGForOSREntryMode)
@@ -2038,19 +2036,16 @@ void OMGIRGenerator::finishFrameSetup(CCallHelpers& jit, B3::Air::GenerationCont
     m_stackOverflows->append(emitStackCheck(jit, site, checkSize));
     if (!isFirstCheck)
         return;
+    // Air only stores or pushes callee saves before the check, and code that runs without the frame writes none that the frame saves, so the stub finds the caller's values in them.
     context.addLatePath(Origin(), [this](CCallHelpers& jit) {
-        AllowMacroScratchRegisterUsage allowScratch(jit);
         m_stackOverflows->link(&jit);
-        B3::Air::Code& code = m_proc.code();
-        RegisterAtOffsetList saves = code.calleeSaveRegisterAtOffsetList();
-        int32_t stackSpace = WTF::roundUpToMultipleOf<stackAlignmentBytes()>(saves.registerCount() * sizeof(Register));
-        for (const RegisterAtOffset& save : saves)
-            RELEASE_ASSERT(save.offset() >= -stackSpace);
-        jit.addPtr(CCallHelpers::TrustedImm32(-stackSpace), GPRInfo::callFrameRegister, MacroAssembler::stackPointerRegister);
-        if (code.frameLayout().calleeSaveForm == B3::Air::CalleeSaveForm::Stored)
-            jit.emitSave(saves);
-        jit.move(CCallHelpers::TrustedImm32(static_cast<uint32_t>(ExceptionType::StackOverflow)), GPRInfo::argumentGPR1);
-        emitCallToThrowStub(jit);
+#if ENABLE(AOT)
+        if (m_context.codeForImage) {
+            m_context.codeForImage->recorder.jump({ AOT::SymbolSpace::WebAssembly, imageSymbolOf(ImageStub::ThrowStackOverflow) });
+            return;
+        }
+#endif
+        jit.jumpThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(throwStackOverflowFromWasmPrologueThunkGenerator).code()));
     });
 }
 
@@ -7346,6 +7341,7 @@ InliningNode* OMGIRGenerator::canInline(FunctionSpaceIndex functionIndexSpace, u
     if (result->depth() > 1 && !StackCheck(Thread::currentSingleton().stack(), StackBounds::DefaultReservedZone * 2).isSafeToRecurse())
         return nullptr;
 
+    ASSERT(!result->callee().isLazy());
     return result;
 }
 
@@ -8027,12 +8023,7 @@ auto OMGIRGenerator::origin() -> Origin
 
 static bool shouldDumpIRFor(uint32_t functionIndex)
 {
-    static LazyNeverDestroyed<FunctionAllowlist> dumpAllowlist;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* functionAllowlistFile = Options::wasmOMGFunctionsToDump();
-        dumpAllowlist.construct(functionAllowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> dumpAllowlist(Options::wasmOMGFunctionsToDump());
     return dumpAllowlist->shouldDumpWasmFunction(functionIndex);
 }
 
@@ -8050,7 +8041,7 @@ std::expected<std::unique_ptr<InternalFunction>, String> parseAndCompileOMG(Comp
         ionGraphFunction = JSON::Object::create();
         auto passes = JSON::Array::create();
         ionGraphPasses = passes.get();
-        ionGraphFunction->setString("name"_s, callee.nameWithHash());
+        ionGraphFunction->setString("name"_s, callee.nameWithHash().impl());
         ionGraphFunction->setString("tier"_s, "OMG"_s);
         ionGraphFunction->setBoolean("osr"_s, compilationMode == CompilationMode::OMGForOSREntryMode);
         ionGraphFunction->setArray("passes"_s, WTF::move(passes));

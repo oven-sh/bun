@@ -123,8 +123,8 @@ public:
     T* ptrAllowingHashTableEmptyValue() const
     {
         static_assert(
-            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T> || IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value,
-            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr. Please do not add new exceptions.");
+            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T>,
+            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr.");
 
         return !m_impl.isHashTableEmptyValue() ? static_cast<T*>(m_impl->template get<T>()) : nullptr;
     }
@@ -135,11 +135,8 @@ public:
     {
         static_assert(IsCompleteType<T>, "T must be a complete type (are you missing an #include?)");
         static_assert(
-            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T> || IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value,
-            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr. Please do not add new exceptions.");
-        static_assert(
-            !IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value || (!HasRefPtrMemberFunctions<T> && !HasCheckedPtrMemberFunctions<T>),
-            "IsDeprecatedWeakRefSmartPointerException specialization is no longer needed for this class, please remove it.");
+            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T>,
+            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr.");
 
         ASSERT_WITH_SECURITY_IMPLICATION(canSafelyBeUsed());
         return m_impl ? static_cast<T*>(m_impl->template get<T>()) : nullptr;
@@ -167,11 +164,8 @@ public:
     {
         static_assert(IsCompleteType<T>, "T must be a complete type (are you missing an #include?)");
         static_assert(
-            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T> || IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value,
-            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr. Please do not add new exceptions.");
-        static_assert(
-            !IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value || (!HasRefPtrMemberFunctions<T> && !HasCheckedPtrMemberFunctions<T>),
-            "IsDeprecatedWeakRefSmartPointerException specialization is no longer needed for this class, please remove it.");
+            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T>,
+            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr.");
 
         auto* result = get();
         RELEASE_ASSERT(result);
@@ -182,11 +176,8 @@ public:
     {
         static_assert(IsCompleteType<T>, "T must be a complete type (are you missing an #include?)");
         static_assert(
-            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T> || IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value,
-            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr. Please do not add new exceptions.");
-        static_assert(
-            !IsDeprecatedWeakRefSmartPointerException<std::remove_cv_t<T>>::value || (!HasRefPtrMemberFunctions<T> && !HasCheckedPtrMemberFunctions<T>),
-            "IsDeprecatedWeakRefSmartPointerException specialization is no longer needed for this class, please remove it.");
+            HasRefPtrMemberFunctions<T> || HasCheckedPtrMemberFunctions<T>,
+            "Classes that offer weak pointers should also offer RefPtr or CheckedPtr.");
 
         auto* result = get();
         RELEASE_ASSERT(result);

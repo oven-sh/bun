@@ -94,6 +94,10 @@ public:
     constexpr char operator[](size_t index) const { return m_charactersWithNullTerminator[index]; }
     constexpr char codeUnitAt(size_t index) const { return m_charactersWithNullTerminator[index]; }
 
+    // The atom conversion is explicit so that calls overloaded on both pointer types are not ambiguous.
+    operator RefPtr<StringImpl>() const;
+    explicit operator RefPtr<AtomStringImpl>() const;
+
 #ifdef __OBJC__
     // This function convert null strings to empty strings.
     WTF_EXPORT_PRIVATE RetainPtr<NSString> createNSString() const;

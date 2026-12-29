@@ -44,7 +44,7 @@ struct CPUState {
     static ASCIILiteral gprName(RegisterID id) { return MacroAssembler::gprName(id); }
     static ASCIILiteral sprName(SPRegisterID id) { return MacroAssembler::sprName(id); }
     static ASCIILiteral fprName(FPRegisterID id) { return MacroAssembler::fprName(id); }
-    inline UCPURegister& gpr(RegisterID);
+    inline UCPURegister& gpr(RegisterID) LIFETIME_BOUND;
     inline UCPURegister& spr(SPRegisterID);
     inline double& fpr(FPRegisterID);
 #if CPU(X86_64) || CPU(ARM64)
@@ -247,7 +247,7 @@ public:
     template<typename T> T fp() { return cpu.fp<T>(); }
     template<typename T> T sp() { return cpu.sp<T>(); }
 
-    Stack& stack()
+    Stack& stack() LIFETIME_BOUND
     {
         ASSERT(m_stack.isValid());
         return m_stack;

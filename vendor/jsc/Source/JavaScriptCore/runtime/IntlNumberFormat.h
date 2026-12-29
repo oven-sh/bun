@@ -98,7 +98,7 @@ public:
                 if (isNegativeZero(value))
                     m_value = ASCIICString { "-0"_s };
                 else
-                    m_value = makeLossyASCIICString(String::number(value));
+                    m_value = makeASCIICString(String::number(value));
                 break;
             }
             case NumberType::NaN:

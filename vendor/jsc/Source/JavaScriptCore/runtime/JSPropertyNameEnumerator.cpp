@@ -83,15 +83,16 @@ JSPropertyNameEnumerator::JSPropertyNameEnumerator(VM& vm, Structure* structure,
         m_flags |= JSPropertyNameEnumerator::GenericMode;
 }
 
-void JSPropertyNameEnumerator::finishCreation(VM& vm, RefPtr<PropertyNameArray>&& identifiers)
+void JSPropertyNameEnumerator::finishCreation(VM& vm, RefPtr<PropertyNameArray>&& identifiersMoveIn)
 {
+    const RefPtr identifiers = WTF::move(identifiersMoveIn);
     Base::finishCreation(vm);
 
     PropertyNameArray::PropertyNameVector& vector = identifiers->propertyNameVector();
     ASSERT(m_endGenericPropertyIndex == vector.size());
     for (unsigned i = 0; i < vector.size(); ++i) {
         const Identifier& identifier = vector[i];
-        m_propertyNames.get()[i].set(vm, this, jsString(vm, identifier.string()));
+        m_propertyNames.get()[i].set(vm, this, jsString(vm, identifier.string().impl()));
     }
 }
 

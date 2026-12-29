@@ -64,13 +64,13 @@ StringConstructor::StringConstructor(VM& vm, NativeExecutable* executable, JSGlo
 void StringConstructor::finishCreation(VM& vm, StringPrototype* stringPrototype)
 {
     Base::finishCreation(vm);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, stringPrototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), stringPrototype, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
 }
 
 StringConstructor* StringConstructor::create(VM& vm, Structure* structure, StringPrototype* stringPrototype)
 {
     JSGlobalObject* globalObject = structure->realm();
-    NativeExecutable* executable = vm.getHostFunction(callStringConstructor, ImplementationVisibility::Public, StringConstructorIntrinsic, constructWithStringConstructor, nullptr, 1, vm.propertyNames->String.string());
+    NativeExecutable* executable = vm.getHostFunction(callStringConstructor, ImplementationVisibility::Public, StringConstructorIntrinsic, constructWithStringConstructor, nullptr, 1, Identifiers::StringAtom().string());
     StringConstructor* constructor = new (NotNull, allocateCell<StringConstructor>(vm)) StringConstructor(vm, executable, globalObject, structure);
     constructor->finishCreation(vm, stringPrototype);
     return constructor;
@@ -184,7 +184,7 @@ JSC_DEFINE_HOST_FUNCTION(stringFromCodePoint, (JSGlobalObject* globalObject, Cal
         }
     }
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(builder).toString())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::move(builder).toString().releaseImpl())));
 }
 
 JSString* stringFromCodePoint(JSGlobalObject* globalObject, int32_t arg)
@@ -203,7 +203,7 @@ JSString* stringFromCodePoint(JSGlobalObject* globalObject, int32_t arg)
         return jsSingleCharacterString(vm, static_cast<char16_t>(codePoint));
 
     char16_t buffer[2] = { U16_LEAD(codePoint), U16_TRAIL(codePoint) };
-    return jsNontrivialString(vm, String({ buffer, 2 }));
+    return jsNontrivialString(vm, StringImpl::create({ buffer, 2 }));
 }
 
 // https://tc39.es/ecma262/#sec-string.raw
@@ -219,9 +219,9 @@ JSC_DEFINE_HOST_FUNCTION(stringRaw, (JSGlobalObject* globalObject, CallFrame* ca
     JSObject* cooked = templateValue.toObject(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue rawValue = cooked->getDirect(vm, vm.propertyNames->raw);
+    JSValue rawValue = cooked->getDirect(vm, Identifiers::rawAtom());
     if (!rawValue || rawValue.isGetterSetter() || rawValue.isCustomGetterSetter()) [[unlikely]] {
-        rawValue = cooked->get(globalObject, vm.propertyNames->raw);
+        rawValue = cooked->get(globalObject, Identifiers::rawAtom());
         RETURN_IF_EXCEPTION(scope, { });
     }
     if (rawValue.isUndefinedOrNull()) [[unlikely]]

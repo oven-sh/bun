@@ -256,6 +256,7 @@ class RehearsalOfRegExpTexts {
     WTF_MAKE_NONCOPYABLE(RehearsalOfRegExpTexts);
 public:
     RehearsalOfRegExpTexts(VM&, const Program&, const BodyIndexTable&, const ThinSummaries&);
+    ~RehearsalOfRegExpTexts();
 
     void run(std::span<const FunctionID> functionsThatCallRegExp);
     void storeTexts(ProgramFactTables&);
@@ -263,6 +264,8 @@ public:
 private:
     enum class StateOfModule : uint8_t { IsNotEntered, IsRunning, HasRun };
 
+    // ~MarkedVector() asserts that a list that grew was asked whether it had room for every value. The rehearsal goes on
+    // with what a list holds, so where it does not ask, it tells the list: overflowCheckNotNeeded().
     using Values = MarkedVector<JSValue, 8, RecordOverflow>;
 
     struct OpenRegion {
@@ -678,13 +681,13 @@ RehearsalOfRegExpTexts::RehearsalOfRegExpTexts(VM& vm, const Program& program, c
     realm->setEvalEnabled(false, "the rehearsal evaluates no text"_s);
     realm->setWebAssemblyEnabled(false, "the rehearsal compiles no module"_s);
     realm->weakRandom().setSeed(0);
-    asObject(realm->errorPrototype()->getDirect(vm, vm.propertyNames->constructor))->putDirect(vm, vm.propertyNames->stackTraceLimit, jsNumber(0));
+    asObject(realm->errorPrototype()->getDirect(vm, Identifiers::constructorAtom()))->putDirect(vm, Identifiers::stackTraceLimitAtom(), jsNumber(0));
 
     m_whatMarksWhatNobodyKnows.set(vm, constructEmptyObject(vm, realm->nullPrototypeObjectStructure()));
     m_markOfWhatNobodyKnows = Identifier::fromUid(PrivateName(PrivateName::PrivateSymbol, "unknown"_s));
     m_unknown.set(vm, constructEmptyObject(vm, realm->nullPrototypeObjectStructure()));
     m_unknown->putDirect(vm, m_markOfWhatNobodyKnows, m_whatMarksWhatNobodyKnows.get());
-    m_unknown->putDirect(vm, vm.propertyNames->toPrimitiveSymbol, JSNativeStdFunction::create(vm, realm, 0, String(), [](JSGlobalObject* realm, CallFrame*) {
+    m_unknown->putDirect(vm, Identifiers::toPrimitiveSymbol(), JSNativeStdFunction::create(vm, realm, 0, String(), [](JSGlobalObject* realm, CallFrame*) {
         VM& vm = realm->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
         return throwVMTypeError(realm, scope, "nobody knows the value"_s);
@@ -807,9 +810,21 @@ RehearsalOfRegExpTexts::RehearsalOfRegExpTexts(VM& vm, const Program& program, c
     auto payWhereEngineCalls = [&](JSObject* holder, const Identifier& name, ASCIILiteral token) {
         holder->putDirect(vm, name, inHandsOfProgram(inRealmByToken(token)), static_cast<unsigned>(PropertyAttribute::DontEnum));
     };
-    payWhereEngineCalls(realm->arrayPrototype(), vm.propertyNames->join, "ArrayPrototypeJoin"_s);
-    payWhereEngineCalls(realm->errorPrototype(), vm.propertyNames->toString, "ErrorPrototypeToString"_s);
-    payWhereEngineCalls(realm->regExpPrototype(), vm.propertyNames->toString, "RegExpPrototypeToString"_s);
+    payWhereEngineCalls(realm->arrayPrototype(), Identifiers::joinAtom(), "ArrayPrototypeJoin"_s);
+    payWhereEngineCalls(realm->errorPrototype(), Identifiers::toStringAtom(), "ErrorPrototypeToString"_s);
+    payWhereEngineCalls(realm->regExpPrototype(), Identifiers::toStringAtom(), "RegExpPrototypeToString"_s);
+}
+
+RehearsalOfRegExpTexts::~RehearsalOfRegExpTexts()
+{
+    m_wrappersMade.overflowCheckNotNeeded();
+    m_builtins.overflowCheckNotNeeded();
+    m_textsMade.overflowCheckNotNeeded();
+    m_variables.overflowCheckNotNeeded();
+    m_resultsOfModules.overflowCheckNotNeeded();
+    m_moduleObjects.overflowCheckNotNeeded();
+    m_namespaces.overflowCheckNotNeeded();
+    m_handlers.overflowCheckNotNeeded();
 }
 
 String RehearsalOfRegExpTexts::charactersOf(StringID id) const
@@ -822,7 +837,7 @@ String RehearsalOfRegExpTexts::charactersOf(StringID id) const
 JSValue RehearsalOfRegExpTexts::textOf(StringID id)
 {
     return m_textsMade[m_texts.ensure(id.index(), [&] {
-        m_textsMade.append(jsString(*m_vm, charactersOf(id)));
+        m_textsMade.append(jsString(*m_vm, charactersOf(id).releaseImpl()));
         return static_cast<uint32_t>(m_textsMade.size() - 1);
     }).iterator->value];
 }
@@ -1045,9 +1060,11 @@ JSValue RehearsalOfRegExpTexts::closureOf(FunctionID function, std::span<const J
             return JSValue::encode(unknown());
         Values captures;
         appendElementsOf(held, captures);
+        captures.overflowCheckNotNeeded();
         Values arguments;
         for (unsigned index = 0; index < frame->argumentCount(); ++index)
             arguments.append(frame->uncheckedArgument(index));
+        arguments.overflowCheckNotNeeded();
         JSValue given = enter(function, captures.span(), frame->thisValue(), frame->jsCallee(), jsUndefined(), arguments.span());
         if (!payAgainBehindCodeOfProgram(m_builtinThatRuns, frame->jsCallee())) {
             auto scope = DECLARE_THROW_SCOPE(*m_vm);
@@ -1085,15 +1102,15 @@ void RehearsalOfRegExpTexts::givePrototypeTo(JSValue closure)
 {
     VM& vm = *m_vm;
     FunctionID function = closureIn(closure).function;
-    if (!function || asObject(closure)->getDirect(vm, vm.propertyNames->prototype))
+    if (!function || asObject(closure)->getDirect(vm, Identifiers::prototypeAtom()))
         return;
     const Function& record = m_program.at(function);
     if (record.kind != FunctionKind::Plain || record.isCoroutine() || !record.hasBody())
         return;
     noteObjectMade();
     JSObject* prototype = constructEmptyObject(m_realm.get());
-    prototype->putDirect(vm, vm.propertyNames->constructor, closure, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    asObject(closure)->putDirect(vm, vm.propertyNames->prototype, prototype, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    prototype->putDirect(vm, Identifiers::constructorAtom(), closure, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    asObject(closure)->putDirect(vm, Identifiers::prototypeAtom(), prototype, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 JSValue RehearsalOfRegExpTexts::variable(VariableID id)
@@ -1197,7 +1214,7 @@ JSValue RehearsalOfRegExpTexts::prototypeFor(JSValue newTarget)
         return realm->objectPrototype();
     givePrototypeTo(newTarget);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*m_vm);
-    JSValue prototype = newTarget.get(realm, m_vm->propertyNames->prototype);
+    JSValue prototype = newTarget.get(realm, Identifiers::prototypeAtom());
     if (scope.exception())
         letGoOfWhatWasThrown(scope);
     else if (isKnown(prototype) && prototype.isObject())
@@ -1356,7 +1373,7 @@ JSValue RehearsalOfRegExpTexts::makeNumberThatNobodyKnows()
     noteObjectMade();
     JSObject* number = constructEmptyObject(vm, m_realm->nullPrototypeObjectStructure());
     number->putDirect(vm, m_markOfWhatNobodyKnows, m_whatMarksWhatNobodyKnows.get());
-    number->putDirect(vm, vm.propertyNames->toPrimitiveSymbol, m_unknown->getDirect(vm, vm.propertyNames->toPrimitiveSymbol));
+    number->putDirect(vm, Identifiers::toPrimitiveSymbol(), m_unknown->getDirect(vm, Identifiers::toPrimitiveSymbol()));
     return number;
 }
 
@@ -1420,9 +1437,9 @@ ALWAYS_INLINE JSValue RehearsalOfRegExpTexts::inHandsOfProgram(JSValue value)
     if (JSObject* made = m_wrappersOfOriginals.get(original))
         return made;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    JSValue name = original->get(realm, vm.propertyNames->name);
+    JSValue name = original->get(realm, Identifiers::nameAtom());
     letGoOfWhatWasThrown(scope);
-    JSValue length = original->get(realm, vm.propertyNames->length);
+    JSValue length = original->get(realm, Identifiers::lengthAtom());
     letGoOfWhatWasThrown(scope);
     String nameOfWrapper = name && name.isString() ? name.toWTFString(realm) : String();
     letGoOfWhatWasThrown(scope);
@@ -1449,7 +1466,7 @@ ALWAYS_INLINE JSValue RehearsalOfRegExpTexts::inHandsOfProgram(JSValue value)
     original->methodTable()->getOwnPropertyNames(original, realm, names, DontEnumPropertiesMode::Include);
     letGoOfWhatWasThrown(scope);
     for (const Identifier& name : names) {
-        if (name == vm.propertyNames->name || name == vm.propertyNames->length || parseIndex(name))
+        if (name == Identifiers::nameAtom() || name == Identifiers::lengthAtom() || parseIndex(name))
             continue;
         PropertySlot slot(original, PropertySlot::InternalMethodType::VMInquiry, &vm);
         bool isFound = original->methodTable()->getOwnPropertySlot(original, realm, name, slot);
@@ -1556,8 +1573,12 @@ JSValue RehearsalOfRegExpTexts::call(JSValue callee, JSValue thisValue, std::spa
         }
         if (!pay(price))
             return unknown();
-    } else if (!isOfProgram && !payForBuiltin(callee, thisValue, arguments, charactersHanded, ropesHanded))
-        return unknown();
+    } else if (!isOfProgram) {
+        bool isPaid = payForBuiltin(callee, thisValue, arguments, charactersHanded, ropesHanded);
+        ropesHanded.overflowCheckNotNeeded();
+        if (!isPaid)
+            return unknown();
+    }
     MarkedArgumentBuffer list;
     for (JSValue argument : arguments)
         list.append(argument);
@@ -1648,7 +1669,7 @@ std::optional<uint64_t> RehearsalOfRegExpTexts::elementsOfObjectHandedToBuiltin(
     }
     for (JSObject* holder = lengthIsRead ? object : nullptr; holder; holder = above(holder)) {
         auto* list = dynamicDowncast<JSArray>(holder);
-        if (JSValue length = list ? jsNumber(list->length()) : holder->getDirect(*m_vm, m_vm->propertyNames->length)) {
+        if (JSValue length = list ? jsNumber(list->length()) : holder->getDirect(*m_vm, Identifiers::lengthAtom())) {
             if (!length.isNumber() || !(length.asNumber() <= m_longestText))
                 return std::nullopt;
             return length.asNumber() > 0 ? static_cast<uint64_t>(length.asNumber()) : 0;
@@ -1793,7 +1814,7 @@ bool RehearsalOfRegExpTexts::takeRawOf(JSValue value, OptionSet<GrowthOfWork> wo
     for (JSObject* holder = object; holder; holder = holder->getPrototypeDirect().getObject()) {
         if (holder->inherits<ProxyObject>())
             return false;
-        JSValue raw = holder->getDirect(*m_vm, m_vm->propertyNames->raw);
+        JSValue raw = holder->getDirect(*m_vm, Identifiers::rawAtom());
         if (!raw)
             continue;
         if (raw.isGetterSetter() || raw.isCustomGetterSetter())
@@ -1933,9 +1954,9 @@ bool RehearsalOfRegExpTexts::wouldMakeMoreThanAnybodyKeeps(OptionSet<GrowthOfWor
     uint64_t length = asString(thisValue)->length();
     uint64_t wholes = 0;
     uint64_t parts = 0;
-    String laid = asString(arguments[1])->value(realm);
-    String subject = asString(thisValue)->value(realm);
-    String sought = arguments[0].isString() ? String(asString(arguments[0])->value(realm)) : String();
+    String laid { asString(arguments[1])->value(realm)->get() };
+    String subject { asString(thisValue)->value(realm)->get() };
+    String sought = arguments[0].isString() ? String(asString(arguments[0])->value(realm)->get()) : String();
     if (hasThrown(scope))
         return true;
     for (unsigned index = 0; index + 1 < laid.length(); ++index) {
@@ -2019,7 +2040,9 @@ bool RehearsalOfRegExpTexts::payAgainBehindCodeOfProgram(const BuiltinThatRuns* 
         return true;
     uint64_t charactersHanded = 0;
     Values ropesHanded;
-    return payForBuiltin(builtin->callee, builtin->thisValue, builtin->arguments, charactersHanded, ropesHanded);
+    bool isPaid = payForBuiltin(builtin->callee, builtin->thisValue, builtin->arguments, charactersHanded, ropesHanded);
+    ropesHanded.overflowCheckNotNeeded();
+    return isPaid;
 }
 
 void RehearsalOfRegExpTexts::payForPlacesMadeOutOfCharacters(uint64_t places, uint64_t characters)
@@ -2106,6 +2129,7 @@ JSValue RehearsalOfRegExpTexts::construct(JSValue callee, JSValue newTarget, std
             return unknown();
         Values captures;
         appendElementsOf(closure.captures, captures);
+        captures.overflowCheckNotNeeded();
         switch (m_program.at(function).kind) {
         case FunctionKind::BaseConstructor:
         case FunctionKind::DerivedConstructor:
@@ -2132,7 +2156,11 @@ JSValue RehearsalOfRegExpTexts::construct(JSValue callee, JSValue newTarget, std
 
     uint64_t charactersHanded = 0;
     Values ropesHanded;
-    if (workOf(callee).isEmpty() || !payForBuiltin(callee, newTarget, arguments, charactersHanded, ropesHanded))
+    if (workOf(callee).isEmpty())
+        return unknown();
+    bool isPaid = payForBuiltin(callee, newTarget, arguments, charactersHanded, ropesHanded);
+    ropesHanded.overflowCheckNotNeeded();
+    if (!isPaid)
         return unknown();
     MarkedArgumentBuffer list;
     for (JSValue argument : arguments)
@@ -2192,6 +2220,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         Values values;
         for (ValueID id : ids)
             values.append(operand(id));
+        values.overflowCheckNotNeeded();
         return values;
     };
     auto number = [&](JSValue of) {
@@ -2393,7 +2422,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
             if (!append(cooked, part.cooked ? textOf(part.cooked) : jsUndefined()) || !append(raw, textOf(part.raw)))
                 return unknown();
         }
-        cooked->putDirect(vm, vm.propertyNames->raw, raw);
+        cooked->putDirect(vm, Identifiers::rawAtom(), raw);
         return cooked;
     }
 
@@ -2403,7 +2432,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         Identifier name = nameOf(read.key());
         if (!isKnown(object) || object.isUndefinedOrNull() || name.isNull())
             return unknown();
-        if (name == vm.propertyNames->prototype)
+        if (name == Identifiers::prototypeAtom())
             givePrototypeTo(object);
         JSValue found = settle(readProperty(object, name));
         if (found.isUndefined() && isGlobalObject(object))
@@ -2724,7 +2753,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
             if (scope.exception() || builder.length() > m_longestText)
                 return settle({ });
         }
-        JSValue joined = jsString(vm, builder.toString());
+        JSValue joined = jsString(vm, builder.toString().impl());
         noteTextMade(joined);
         return settle(joined);
     }
@@ -2740,14 +2769,18 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
     case Opcode::CallList: {
         auto written = value.as<Opcode::CallList>();
         Values arguments;
-        if (!appendElementsOf(operand(written.listOperand()), arguments))
+        bool isAppended = appendElementsOf(operand(written.listOperand()), arguments);
+        arguments.overflowCheckNotNeeded();
+        if (!isAppended)
             return unknown();
         return settle(call(operand(written.calleeOperand()), operand(written.thisValueOperand()), arguments.span()));
     }
     case Opcode::ConstructList: {
         auto written = value.as<Opcode::ConstructList>();
         Values arguments;
-        if (!appendElementsOf(operand(written.listOperand()), arguments))
+        bool isAppended = appendElementsOf(operand(written.listOperand()), arguments);
+        arguments.overflowCheckNotNeeded();
+        if (!isAppended)
             return unknown();
         return settle(construct(operand(written.calleeOperand()), operand(written.newTargetOperand()), arguments.span()));
     }
@@ -2763,7 +2796,9 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         Values all;
         for (size_t index = 0; index < parameters.size() && index < count.asNumber(); ++index)
             all.append(operand(parameters[index]));
-        if (!appendElementsOf(rest, all))
+        bool isAppended = appendElementsOf(rest, all);
+        all.overflowCheckNotNeeded();
+        if (!isAppended)
             return unknown();
         return settle(listOf(all.span()));
     }
@@ -2788,7 +2823,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
             return jsNull();
         if (!isKnown(heritage) || !heritage.isObject())
             return unknown();
-        return settle(heritage.get(realm, vm.propertyNames->prototype));
+        return settle(heritage.get(realm, Identifiers::prototypeAtom()));
     }
     case Opcode::NewClass: {
         auto written = value.as<Opcode::NewClass>();
@@ -2798,15 +2833,15 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         noteObjectMade();
         JSValue parent = written.prototypeParentOperand() ? operand(written.prototypeParentOperand()) : JSValue(realm->objectPrototype());
         JSObject* prototype = isKnown(parent) && parent.isObject() ? constructEmptyObject(realm, asObject(parent)) : parent.isNull() ? constructEmptyObject(vm, realm->nullPrototypeObjectStructure()) : constructEmptyObject(realm);
-        prototype->putDirect(vm, vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
-        asObject(constructor)->putDirect(vm, vm.propertyNames->prototype, prototype, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        prototype->putDirect(vm, Identifiers::constructorAtom(), constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        asObject(constructor)->putDirect(vm, Identifiers::prototypeAtom(), prototype, static_cast<unsigned>(PropertyAttribute::DontEnum));
         if (JSValue heritage = operand(written.heritageOperand()); written.heritageOperand() && isKnown(heritage) && heritage.isObject() && payForHoldersPassed(heritage))
             asObject(constructor)->setPrototype(vm, realm, heritage);
         return settle(constructor);
     }
     case Opcode::GetClassPrototype: {
         JSValue classObject = operand(value.operand(0));
-        return isKnown(classObject) && classObject.isObject() ? settle(classObject.get(realm, vm.propertyNames->prototype)) : unknown();
+        return isKnown(classObject) && classObject.isObject() ? settle(classObject.get(realm, Identifiers::prototypeAtom())) : unknown();
     }
     case Opcode::DefineMethod: {
         auto definition = value.as<Opcode::DefineMethod>();
@@ -2814,7 +2849,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         if (!isKnown(target) || !target.isObject())
             return { };
         if (definition.side() == ClassSide::Prototype)
-            target = settle(target.get(realm, vm.propertyNames->prototype));
+            target = settle(target.get(realm, Identifiers::prototypeAtom()));
         Identifier name;
         if (definition.key())
             name = nameOf(definition.key());
@@ -2834,7 +2869,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
         auto read = value.as<Opcode::GetSuperBase>();
         JSValue home = operand(read.homeOperand());
         if (isKnown(home) && home.isObject() && read.homeKind() == HomeObjectKind::ClassPrototype)
-            home = home.get(realm, vm.propertyNames->prototype);
+            home = home.get(realm, Identifiers::prototypeAtom());
         if (scope.exception() || !isKnown(home) || !home.isObject())
             return settle({ });
         return settle(asObject(home)->getPrototype(realm));
@@ -2863,7 +2898,9 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
     case Opcode::SuperConstructList: {
         auto written = value.as<Opcode::SuperConstructList>();
         Values arguments;
-        if (!appendElementsOf(operand(written.listOperand()), arguments))
+        bool isAppended = appendElementsOf(operand(written.listOperand()), arguments);
+        arguments.overflowCheckNotNeeded();
+        if (!isAppended)
             return unknown();
         return settle(construct(operand(written.parentOperand()), operand(written.newTargetOperand()), arguments.span()));
     }
@@ -2907,7 +2944,7 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
             if (scope.exception())
                 return settle({ });
             for (const Identifier& name : names) {
-                if (!append(state, jsString(vm, name.string())))
+                if (!append(state, jsString(vm, name.string().impl())))
                     return unknown();
             }
         }
@@ -3004,6 +3041,7 @@ bool RehearsalOfRegExpTexts::takeEdge(Activation& activation, const BodyTerminat
     Values passed;
     for (ValueID argument : arguments)
         passed.append(at(activation, argument));
+    passed.overflowCheckNotNeeded();
     auto isSame = [&](JSValue held, JSValue brought) {
         return held == brought || (held.isString() && brought.isString() && areStrictlyEqual(held, brought));
     };
@@ -3165,6 +3203,7 @@ BlockID RehearsalOfRegExpTexts::goEachWayFrom(Activation& activation, BodyBlock 
     Values arrivals;
     for (size_t arrival = closed.firstArrival; arrival < activation.arrivals.size(); ++arrival)
         arrivals.append(activation.arrivals[arrival]);
+    arrivals.overflowCheckNotNeeded();
     while (activation.arrivals.size() > closed.firstArrival)
         activation.arrivals.removeLast();
     if (!closed.numberOfArrivals)
@@ -3196,6 +3235,7 @@ BlockID RehearsalOfRegExpTexts::goEachWayFrom(Activation& activation, BodyBlock 
         agreed.append(known && !differsHere ? known : unknown());
         differ |= differsHere;
     }
+    agreed.overflowCheckNotNeeded();
     auto bring = [&](uint32_t arrival) {
         for (uint32_t index = 0; index < numberBrought; ++index) {
             JSValue brought = arrivals[arrival * numberBrought + index];
@@ -3291,7 +3331,7 @@ void RehearsalOfRegExpTexts::runFrom(Activation& activation, BlockID current, JS
                 }
             } else if (terminator.kind() == TerminatorKind::SwitchString && subject.isString()) {
                 auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*m_vm);
-                String text = asString(subject)->value(realm);
+                String text { asString(subject)->value(realm)->get() };
                 bool isRead = !hasThrown(scope);
                 Vector<char16_t> buffer;
                 for (StringID written : terminator.as<TerminatorKind::SwitchString>().strings()) {
@@ -3346,6 +3386,8 @@ JSValue RehearsalOfRegExpTexts::enterWithEntryParameters(FunctionID function, st
     for (uint32_t parameter = 0; parameter < entry.numberOfParameters(); ++parameter)
         activation.values[entry.parameter(parameter).index()] = parameter < entryParameters.size() ? inHandsOfProgram(entryParameters[parameter]) : unknown();
     JSValue result = runBlocks(activation);
+    activation.values.overflowCheckNotNeeded();
+    activation.arrivals.overflowCheckNotNeeded();
     const Function& record = m_program.at(function);
     if (!record.has(FunctionFlags::IsAsync) || record.has(FunctionFlags::IsGenerator) || !isKnown(result))
         return result;
@@ -3405,6 +3447,7 @@ JSValue RehearsalOfRegExpTexts::enter(FunctionID function, std::span<const JSVal
             break;
         }
     }
+    entryParameters.overflowCheckNotNeeded();
     return enterWithEntryParameters(function, entryParameters.span());
 }
 
@@ -3461,9 +3504,11 @@ void RehearsalOfRegExpTexts::run(std::span<const FunctionID> functionsThatCallRe
         StartThatDrawsOnModule start(*this, m_program.at(handler.function).module, operationsFromOneStart);
         Values captures;
         appendElementsOf(handler.captures, captures);
+        captures.overflowCheckNotNeeded();
         Values arguments;
         for (unsigned parameter = m_program.at(handler.function).numberOfPositionalParameters(); parameter--;)
             arguments.append(unknown());
+        arguments.overflowCheckNotNeeded();
         enter(handler.function, captures.span(), unknown(), m_handlers[index], jsUndefined(), arguments.span());
     }
 

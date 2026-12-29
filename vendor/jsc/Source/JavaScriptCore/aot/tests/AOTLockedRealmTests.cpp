@@ -494,20 +494,20 @@ void checkAlwaysLockedMembers(Realms& realms)
     VM& vm = realms.vm();
     Structure* global = realms.locked()->structure();
     AOT_TEST_CHECK(global->isImmutableProperty(Identifier::fromString(vm, "Symbol"_s).impl()));
-    AOT_TEST_CHECK(global->isImmutableProperty(vm.propertyNames->globalThis.impl()));
+    AOT_TEST_CHECK(global->isImmutableProperty(Identifiers::globalThisAtom().impl()));
     AOT_TEST_CHECK(!global->isImmutableProperty(Identifier::fromString(vm, "WeakRef"_s).impl()));
     AOT_TEST_CHECK(!global->isImmutableProperty(Identifier::fromString(vm, "nameNobodyHas"_s).impl()));
     AOT_TEST_CHECK(!global->hasImmutableProperties() && !global->hasImmutableIndexedProperties() && global->isStructureExtensible());
     for (ASCIILiteral source : constructorsWithLockedMembers) {
         Structure* constructor = realms.object(realms.locked(), source)->structure();
-        AOT_TEST_CHECK_FOR_SOURCE(constructor->isImmutableProperty(vm.propertyNames->speciesSymbol.impl()), source);
-        AOT_TEST_CHECK_FOR_SOURCE(constructor->isImmutableProperty(vm.propertyNames->name.impl()) && constructor->isImmutableProperty(vm.propertyNames->iteratorSymbol.impl()), source);
+        AOT_TEST_CHECK_FOR_SOURCE(constructor->isImmutableProperty(Identifiers::speciesSymbol().impl()), source);
+        AOT_TEST_CHECK_FOR_SOURCE(constructor->isImmutableProperty(Identifiers::nameAtom().impl()) && constructor->isImmutableProperty(Identifiers::iteratorSymbol().impl()), source);
         AOT_TEST_CHECK_FOR_SOURCE(!constructor->hasImmutableProperties() && constructor->hasImmutablePrototype() && !constructor->hasImmutableIndexedProperties(), source);
         AOT_TEST_CHECK_FOR_SOURCE(constructor->isStructureExtensible(), source);
         AOT_TEST_CHECK_FOR_SOURCE(!realms.object(realms.plain(), source)->structure()->mayHaveImmutableProperties(), source);
     }
-    AOT_TEST_CHECK(realms.object(realms.locked(), "Array"_s)->structure()->isImmutableProperty(vm.propertyNames->from.impl()));
-    AOT_TEST_CHECK(!realms.object(realms.locked(), "Date"_s)->structure()->isImmutableProperty(vm.propertyNames->now.impl()));
+    AOT_TEST_CHECK(realms.object(realms.locked(), "Array"_s)->structure()->isImmutableProperty(Identifiers::fromAtom().impl()));
+    AOT_TEST_CHECK(!realms.object(realms.locked(), "Date"_s)->structure()->isImmutableProperty(Identifiers::nowAtom().impl()));
     AOT_TEST_CHECK(!realms.plain()->structure()->mayHaveImmutableProperties());
 }
 
@@ -993,7 +993,7 @@ static void testStartUpWatchesNoObjectBeforeItIsLocked(LoadedProgram& program)
     AOT_TEST_CHECK(realm->objectPrototype()->structure()->hasImmutableProperties() && !realm->objectPrototype()->structure()->transitionWatchpointSet().isBeingWatched());
     AOT_TEST_CHECK(realm->objectPrototypeChainIsSaneWatchpointSet().isStillValid() && realm->regExpPrimordialPropertiesWatchpointSet().isStillValid() && realm->promiseThenWatchpointSet().isStillValid());
     Structure* structureOfArrayPrototype = realm->arrayPrototype()->structure();
-    for (const Identifier& watched : { vm.propertyNames->join, vm.propertyNames->iteratorSymbol, vm.propertyNames->constructor }) {
+    for (const Identifier& watched : { Identifiers::joinAtom(), Identifiers::iteratorSymbol(), Identifiers::constructorAtom() }) {
         WatchpointSet* replacements = structureOfArrayPrototype->propertyReplacementWatchpointSet(structureOfArrayPrototype->get(vm, watched));
         AOT_TEST_CHECK(replacements && replacements->isBeingWatched());
     }
@@ -1023,15 +1023,15 @@ static void testClassCreatedForAnInstanceIsLocked(LoadedProgram& program)
     Structure* structure = realm->typedArrayStructure(TypeUint8, false);
     AOT_TEST_CHECK(structure->isPristine());
     JSObject* prototype = structure->storedPrototypeObject();
-    AOT_TEST_CHECK(prototype->structure()->hasImmutablePrototype() && prototype->structure()->isImmutableProperty(vm.propertyNames->constructor.impl()));
-    JSObject* constructor = findExistingObject(prototype, vm.propertyNames->constructor.impl());
-    AOT_TEST_CHECK(constructor && constructor->structure()->isImmutableProperty(vm.propertyNames->name.impl()) && constructor->structure()->hasImmutablePrototype());
+    AOT_TEST_CHECK(prototype->structure()->hasImmutablePrototype() && prototype->structure()->isImmutableProperty(Identifiers::constructorAtom().impl()));
+    JSObject* constructor = findExistingObject(prototype, Identifiers::constructorAtom().impl());
+    AOT_TEST_CHECK(constructor && constructor->structure()->isImmutableProperty(Identifiers::nameAtom().impl()) && constructor->structure()->hasImmutablePrototype());
 
     JSObject* sharedPrototype = prototype->getPrototypeDirect().getObject();
-    AOT_TEST_CHECK(sharedPrototype->structure()->isImmutableProperty(vm.propertyNames->set.impl()) && sharedPrototype->structure()->hasImmutablePrototype());
+    AOT_TEST_CHECK(sharedPrototype->structure()->isImmutableProperty(Identifiers::setAtom().impl()) && sharedPrototype->structure()->hasImmutablePrototype());
     JSObject* sharedConstructor = constructor->getPrototypeDirect().getObject();
-    AOT_TEST_CHECK(sharedConstructor->structure()->isImmutableProperty(vm.propertyNames->from.impl()));
-    AOT_TEST_CHECK(findExistingObject(sharedPrototype, vm.propertyNames->constructor.impl()) == sharedConstructor);
+    AOT_TEST_CHECK(sharedConstructor->structure()->isImmutableProperty(Identifiers::fromAtom().impl()));
+    AOT_TEST_CHECK(findExistingObject(sharedPrototype, Identifiers::constructorAtom().impl()) == sharedConstructor);
 
     AOT_TEST_CHECK(!findExistingObject(realm, Identifier::fromString(vm, "Uint8Array"_s).impl()));
     AOT_TEST_CHECK(realms.object(realm, "Uint8Array"_s) == constructor);
@@ -1056,15 +1056,14 @@ static void testObjectCreatedAtFirstReadIsLocked(LoadedProgram& program)
 static void testClassBehindReplacedNameIsLocked(LoadedProgram& program)
 {
     Realms& realms = program.realms();
-    VM& vm = realms.vm();
     JSGlobalObject* realm = program.realm();
     AOT_TEST_CHECK(realms.evaluate(realm, "(WeakMap = 1, WeakMap === 1)"_s) == jsBoolean(true));
 
     auto found = findInRealm(realm, BuiltinCellKey::object(Builtins::WeakMap));
     AOT_TEST_CHECK(found && realm->weakMapStructureConcurrently());
     JSObject* prototype = realm->weakMapStructureConcurrently()->storedPrototypeObject();
-    AOT_TEST_CHECK(*found == findExistingObject(prototype, vm.propertyNames->constructor.impl()));
-    AOT_TEST_CHECK(prototype->structure()->isImmutableProperty(vm.propertyNames->get.impl()) && (*found)->structure()->isImmutableProperty(vm.propertyNames->name.impl()));
+    AOT_TEST_CHECK(*found == findExistingObject(prototype, Identifiers::constructorAtom().impl()));
+    AOT_TEST_CHECK(prototype->structure()->isImmutableProperty(Identifiers::getAtom().impl()) && (*found)->structure()->isImmutableProperty(Identifiers::nameAtom().impl()));
     AOT_TEST_CHECK(realm->weakMapStructureConcurrently()->isPristine());
     AOT_TEST_CHECK(realms.evaluate(realm, "WeakMap === 1"_s) == jsBoolean(true));
 }

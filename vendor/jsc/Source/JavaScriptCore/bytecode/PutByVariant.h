@@ -73,30 +73,30 @@ public:
     bool isSet() const { return kind() != NotSet; }
     bool operator!() const { return !isSet(); }
     
-    const StructureSet& structure() const
+    const StructureSet& structure() const LIFETIME_BOUND
     {
         ASSERT(kind() == Replace || kind() == Setter || kind() == Proxy || kind() == CustomAccessorSetter);
         return m_oldStructure;
     }
     
-    const StructureSet& oldStructure() const
+    const StructureSet& oldStructure() const LIFETIME_BOUND
     {
         ASSERT(kind() == Transition || kind() == Replace || kind() == Setter || kind() == CustomAccessorSetter || kind() == Proxy);
         return m_oldStructure;
     }
     
-    const StructureSet& structureSet() const
+    const StructureSet& structureSet() const LIFETIME_BOUND
     {
         return oldStructure();
     }
     
-    StructureSet& oldStructure()
+    StructureSet& oldStructure() LIFETIME_BOUND
     {
         ASSERT(kind() == Transition || kind() == Replace || kind() == Setter || kind() == CustomAccessorSetter || kind() == Proxy);
         return m_oldStructure;
     }
     
-    StructureSet& structureSet()
+    StructureSet& structureSet() LIFETIME_BOUND
     {
         return oldStructure();
     }

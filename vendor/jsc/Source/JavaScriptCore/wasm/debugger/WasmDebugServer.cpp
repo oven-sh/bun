@@ -465,6 +465,14 @@ void DebugServer::trackInstance(JSWebAssemblyInstance* instance)
         m_executionHandler->notifyDebuggerOfNewInstance(instance->vm());
 }
 
+void DebugServer::notifyVMDestruction(VM& vm)
+{
+    if (!m_moduleManager)
+        return;
+    m_moduleManager->unregisterInstancesOf(vm);
+    m_executionHandler->notifyVMDestruction(&vm);
+}
+
 bool DebugServer::isConnected() const
 {
     if (!isInService())

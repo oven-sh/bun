@@ -264,7 +264,7 @@ public:
             if (frameIndex++ != requestedFrameIndex)
                 return IterationStatus::Continue;
 
-            addProperty(vm, "name"_s, jsString(vm, visitor->functionName()));
+            addProperty(vm, "name"_s, jsString(vm, visitor->functionName().impl()));
 
             if (visitor->callee().isCell())
                 addProperty(vm, "callee"_s, visitor->callee().asCell());
@@ -713,9 +713,8 @@ IGNORE_WARNINGS_END
     static bool getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
     {
         DollarVMAssertScope assertScope;
-        VM& vm = globalObject->vm();
         RuntimeArray* thisObject = uncheckedDowncast<RuntimeArray>(object);
-        if (propertyName == vm.propertyNames->length) {
+        if (propertyName == Identifiers::lengthAtom()) {
             slot.setCacheableCustom(thisObject, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum, runtimeArrayLengthGetter);
             return true;
         }
@@ -2040,7 +2039,7 @@ public:
         return Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
     }
 
-    NODELETE Wasm::StreamingParser& streamingParser() { return m_streamingParser; }
+    NODELETE Wasm::StreamingParser& streamingParser() LIFETIME_BOUND { return m_streamingParser; }
 
     void finishCreation(VM& vm)
     {
@@ -2126,7 +2125,7 @@ public:
         return Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
     }
 
-    NODELETE Wasm::StreamingCompiler& streamingCompiler() { return m_streamingCompiler.get(); }
+    NODELETE Wasm::StreamingCompiler& streamingCompiler() LIFETIME_BOUND { return m_streamingCompiler.get(); }
 
     NODELETE JSPromise* promise() const { return m_promise.get(); }
 
@@ -2316,6 +2315,9 @@ static JSC_DECLARE_HOST_FUNCTION(functionCreateCustomTestGetterSetter);
 static JSC_DECLARE_HOST_FUNCTION(functionCreateCustomTestGetterSetterWithSharedStructure);
 static JSC_DECLARE_HOST_FUNCTION(functionInstallPropertyInlineCacheClearingWatchpointWithDeadOwner);
 static JSC_DECLARE_HOST_FUNCTION(functionDeltaBetweenButterflies);
+static JSC_DECLARE_HOST_FUNCTION(functionMaxPropertyOffset);
+static JSC_DECLARE_HOST_FUNCTION(functionPropertyOffsetByteDisplacement);
+static JSC_DECLARE_HOST_FUNCTION(functionAssertPropertyOffsetBoundIsEnforced);
 static JSC_DECLARE_HOST_FUNCTION(functionCurrentCPUTime);
 static JSC_DECLARE_HOST_FUNCTION(functionTotalGCTime);
 static JSC_DECLARE_HOST_FUNCTION(functionHelperThreadPoolStatistics);
@@ -2350,12 +2352,15 @@ static JSC_DECLARE_HOST_FUNCTION(functionUninstantiatedFunctionDeclarations);
 static JSC_DECLARE_HOST_FUNCTION(functionUseJIT);
 static JSC_DECLARE_HOST_FUNCTION(functionUseDFGJIT);
 static JSC_DECLARE_HOST_FUNCTION(functionUseFTLJIT);
+static JSC_DECLARE_HOST_FUNCTION(functionUseRegExpJIT);
+static JSC_DECLARE_HOST_FUNCTION(functionUseOMGJIT);
 static JSC_DECLARE_HOST_FUNCTION(functionFunctionsSignReturnAddress);
 static JSC_DECLARE_HOST_FUNCTION(functionReturnAddressOfCallerIsSigned);
 static JSC_DECLARE_HOST_FUNCTION(functionCorruptSignatureOfReturnAddressOfCaller);
 static JSC_DECLARE_HOST_FUNCTION(functionIsGigacageEnabled);
 static JSC_DECLARE_HOST_FUNCTION(functionToCacheableDictionary);
 static JSC_DECLARE_HOST_FUNCTION(functionToUncacheableDictionary);
+static JSC_DECLARE_HOST_FUNCTION(functionMakeGetterSetterSummaryBitStale);
 static JSC_DECLARE_HOST_FUNCTION(functionIsPrivateSymbol);
 static JSC_DECLARE_HOST_FUNCTION(functionIsDefinitelyAtomString);
 static JSC_DECLARE_HOST_FUNCTION(functionIsAtomString);
@@ -2393,6 +2398,7 @@ static JSC_DECLARE_HOST_FUNCTION(functionWeakBlockCount);
 #if USE(BUN_JSC_ADDITIONS)
 static JSC_DECLARE_HOST_FUNCTION(functionAsyncContext);
 static JSC_DECLARE_HOST_FUNCTION(functionSetAsyncContext);
+static JSC_DECLARE_HOST_FUNCTION(functionHasFilledSetsOfBuiltinNames);
 #endif
 #if ENABLE(FFI)
 static JSC_DECLARE_HOST_FUNCTION(functionFFIFunction);
@@ -3382,7 +3388,7 @@ JSC_DEFINE_HOST_FUNCTION(functionVMTaintedState, (JSGlobalObject* globalObject, 
     VM& vm = globalObject->vm();
 
     auto sourceTaintedOrigin = sourceTaintedOriginFromStack(vm, callFrame).first;
-    return JSValue::encode(jsString(vm, sourceTaintedOriginToString(sourceTaintedOrigin)));
+    return JSValue::encode(jsString(vm, sourceTaintedOriginToString(sourceTaintedOrigin).impl()));
 }
 
 // Make the globalObject have a bad time. Does nothing if the object is not a JSGlobalObject.
@@ -3997,14 +4003,14 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateBuiltin, (JSGlobalObject* globalObject, C
 
     ImplementationVisibility visibility = ImplementationVisibility::Public;
     if (callFrame->argumentCount() >= 2 && callFrame->argument(1).isString()) {
-        String visibilityString = asString(callFrame->argument(1))->value(globalObject);
+        String visibilityString { asString(callFrame->argument(1))->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
         if (visibilityString == "private"_s)
             visibility = ImplementationVisibility::Private;
     }
 
-    SourceCode source = makeSource(WTF::move(functionText), { }, SourceTaintedOrigin::Untainted);
-    JSFunction* func = JSFunction::create(vm, globalObject, createBuiltinExecutable(vm, source, Identifier::fromString(vm, "foo"_s), visibility, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None)->link(vm, nullptr, source), globalObject);
+    SourceCode source = makeSource(functionText->get(), { }, SourceTaintedOrigin::Untainted);
+    JSFunction* func = JSFunction::create(vm, globalObject, createBuiltinExecutable(vm, source, Identifier::fromString(vm, "foo"_s), visibility, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None)->link(vm, nullptr, source, nullptr), globalObject);
 
     return JSValue::encode(func);
 }
@@ -4021,7 +4027,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRunTaintedString, (JSGlobalObject* globalObject
     auto functionText = asString(callFrame->argument(0))->value(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
-    SourceCode source = makeSource(functionText, { }, SourceTaintedOrigin::KnownTainted);
+    SourceCode source = makeSource(functionText->get(), { }, SourceTaintedOrigin::KnownTainted);
     NakedPtr<Exception> error;
     JSValue result = evaluate(globalObject, source, JSValue(), error);
 
@@ -4043,7 +4049,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGetPrivateProperty, (JSGlobalObject* globalObje
     auto str = asString(callFrame->argument(1))->value(globalObject);
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
-    SymbolImpl* symbol = vm.propertyNames->builtinNames().lookUpPrivateName(str);
+    SymbolImpl* symbol = vm.lookUpPrivateName(str->get());
     if (!symbol)
         return throwVMError(globalObject, scope, "Unknown private name."_s);
 
@@ -4432,7 +4438,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDecommittedMarkedBlockPagePoison, (JSGlobalObje
 #endif
         }
     });
-    return JSValue::encode(jsNontrivialString(vm, String(result)));
+    return JSValue::encode(jsNontrivialString(vm, String(result).impl()));
 }
 
 #if USE(BUN_JSC_ADDITIONS)
@@ -4460,7 +4466,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEvacuateAuxiliaryBlocks, (JSGlobalObject* globa
 
     JSObject* result = constructEmptyObject(globalObject);
     if (evacuation.skipped)
-        result->putDirect(vm, Identifier::fromString(vm, "skipped"_s), jsNontrivialString(vm, String(evacuation.skipped)));
+        result->putDirect(vm, Identifier::fromString(vm, "skipped"_s), jsNontrivialString(vm, String(evacuation.skipped).impl()));
     result->putDirect(vm, Identifier::fromString(vm, "candidateBlocks"_s), jsNumber(evacuation.candidateBlocks));
     result->putDirect(vm, Identifier::fromString(vm, "evacuatedBlocks"_s), jsNumber(evacuation.evacuatedBlocks));
     result->putDirect(vm, Identifier::fromString(vm, "movedCells"_s), jsNumber(evacuation.movedCells));
@@ -4573,6 +4579,13 @@ JSC_DEFINE_HOST_FUNCTION(functionSetAsyncContext, (JSGlobalObject* globalObject,
     globalObject->vm().setAsyncContextTrackingEnabled();
     globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, callFrame->argument(0));
     return JSValue::encode(jsUndefined());
+}
+
+// Whether a name of a builtin was looked up since the process began: BuiltinNames fills its set and its map at the first lookup.
+JSC_DEFINE_HOST_FUNCTION(functionHasFilledSetsOfBuiltinNames, (JSGlobalObject*, CallFrame*))
+{
+    DollarVMAssertScope assertScope;
+    return JSValue::encode(jsBoolean(BuiltinNames::singleton().hasFilledSets()));
 }
 #endif
 
@@ -4729,6 +4742,34 @@ JSC_DEFINE_HOST_FUNCTION(functionDeltaBetweenButterflies, (JSGlobalObject*, Call
     if (delta > std::numeric_limits<int32_t>::max())
         return JSValue::encode(jsNumber(PNaN));
     return JSValue::encode(jsNumber(static_cast<int32_t>(delta)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionMaxPropertyOffset, (JSGlobalObject*, CallFrame*))
+{
+    DollarVMAssertScope assertScope;
+    return JSValue::encode(jsNumber(maxPropertyOffset));
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionPropertyOffsetByteDisplacement, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    DollarVMAssertScope assertScope;
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    int32_t offset = callFrame->argument(0).toInt32(globalObject);
+    RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    if (offset < 0)
+        return JSValue::encode(jsNumber(PNaN));
+    return JSValue::encode(jsNumber(static_cast<double>(byteOffsetRelativeToBase(offset))));
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionAssertPropertyOffsetBoundIsEnforced, (JSGlobalObject* globalObject, CallFrame*))
+{
+    DollarVMAssertScope assertScope;
+    VM& vm = globalObject->vm();
+    // Expected to crash.
+    Structure* structure = JSFinalObject::createStructure(vm, globalObject, jsNull(), JSFinalObject::defaultInlineCapacity);
+    structure->setMaxOffset(vm, maxPropertyOffset + 1);
+    return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionCurrentCPUTime, (JSGlobalObject*, CallFrame*))
@@ -4928,7 +4969,7 @@ JSC_DEFINE_HOST_FUNCTION(functionMake16BitStringIfPossible, (JSGlobalObject* glo
     String string = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
     string.convertTo16Bit();
-    return JSValue::encode(jsString(vm, WTF::move(string)));
+    return JSValue::encode(jsString(vm, string.releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionGetStructureTransitionList, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -4957,7 +4998,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGetStructureTransitionList, (JSGlobalObject* gl
         result->push(globalObject, JSValue(structure->maxOffset()));
         RETURN_IF_EXCEPTION(scope, { });
         if (structure->transitionPropertyName())
-            result->push(globalObject, jsString(vm, String(*structure->transitionPropertyName())));
+            result->push(globalObject, jsString(vm, String(*structure->transitionPropertyName()).releaseImpl()));
         else
             result->push(globalObject, jsNull());
         RETURN_IF_EXCEPTION(scope, { });
@@ -5035,12 +5076,12 @@ JSC_DEFINE_HOST_FUNCTION(functionSetUserPreferredLanguages, (JSGlobalObject* glo
     if (!array)
         return throwVMTypeError(globalObject, scope, "Expected first argument to be an array"_s);
 
-    Vector<String> languages;
+    Vector<RefPtr<StringImpl>> languages;
     unsigned length = array->length();
     for (unsigned i = 0; i < length; i++) {
         String language = array->get(globalObject, i).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
-        languages.append(language);
+        languages.append(language.releaseImpl());
     }
 
     overrideUserPreferredLanguages(languages);
@@ -5080,7 +5121,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSetHostTimeZone, (JSGlobalObject* globalObject,
     String tz { callFrame->argument(0).toWTFString(globalObject) };
     RETURN_IF_EXCEPTION(scope, { });
 
-    return JSValue::encode(jsBoolean(WTF::setHostTimeZoneForTesting(tz)));
+    return JSValue::encode(jsBoolean(WTF::setHostTimeZoneForTesting(tz.impl())));
 }
 
 // Usage: $vm.overrideDateNow(819331200000)
@@ -5179,6 +5220,22 @@ JSC_DEFINE_HOST_FUNCTION(functionUseFTLJIT, (JSGlobalObject*, CallFrame*))
     return JSValue::encode(jsBoolean(Options::useFTLJIT()));
 }
 
+// Returns true if RegExp JIT is enabled.
+// Usage: $vm.useRegExpJIT()
+JSC_DEFINE_HOST_FUNCTION(functionUseRegExpJIT, (JSGlobalObject*, CallFrame*))
+{
+    DollarVMAssertScope assertScope;
+    return JSValue::encode(jsBoolean(Options::useRegExpJIT()));
+}
+
+// Returns true if OMG JIT is enabled.
+// Usage: $vm.useOMGJIT()
+JSC_DEFINE_HOST_FUNCTION(functionUseOMGJIT, (JSGlobalObject*, CallFrame*))
+{
+    DollarVMAssertScope assertScope;
+    return JSValue::encode(jsBoolean(Options::useOMGJIT()));
+}
+
 // Returns true with ENABLE(RETURN_ADDRESS_SIGNING) on a processor that has pointer authentication.
 // Usage: $vm.functionsSignReturnAddress()
 JSC_DEFINE_HOST_FUNCTION(functionFunctionsSignReturnAddress, (JSGlobalObject*, CallFrame*))
@@ -5259,6 +5316,24 @@ JSC_DEFINE_HOST_FUNCTION(functionToUncacheableDictionary, (JSGlobalObject* globa
     return JSValue::encode(object);
 }
 
+JSC_DEFINE_HOST_FUNCTION(functionMakeGetterSetterSummaryBitStale, (JSGlobalObject* globalObject, CallFrame* callFrame))
+{
+    DollarVMAssertScope assertScope;
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSObject* object = dynamicDowncast<JSObject>(callFrame->argument(0));
+    if (!object)
+        return throwVMTypeError(globalObject, scope, "Expected first argument to be an object"_s);
+
+    // Clears the getter/setter summary bit while leaving the property-table entries alone, which is the
+    // state a compiler thread can observe for a structure published before the bit was stored.
+    Structure* structure = object->structure();
+    structure->setHasAnyKindOfGetterSetterProperties(false);
+    structure->setHasReadOnlyOrGetterSetterPropertiesExcludingProto(false);
+    return JSValue::encode(object);
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionIsPrivateSymbol, (JSGlobalObject*, CallFrame* callFrame))
 {
     DollarVMAssertScope assertScope;
@@ -5301,7 +5376,7 @@ JSC_DEFINE_HOST_FUNCTION(functionAOTBuiltinMismatches, (JSGlobalObject* globalOb
     JSArray* result = constructEmptyArray(globalObject, nullptr);
     RETURN_IF_EXCEPTION(scope, { });
     for (auto& mismatch : AOT::BuiltinTable::singleton().mismatches(globalObject)) {
-        result->push(globalObject, jsString(vm, mismatch));
+        result->push(globalObject, jsString(vm, mismatch.impl()));
         RETURN_IF_EXCEPTION(scope, { });
     }
     return JSValue::encode(result);
@@ -5345,7 +5420,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEvaluateWithScopeExtension, (JSGlobalObject* gl
     if (!scriptValue.isString())
         return throwVMTypeError(globalObject, scope, "Expected first argument to be a string"_s);
 
-    String program = asString(scriptValue)->value(globalObject);
+    String program { asString(scriptValue)->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, { });
 
     SourceCode source = makeSource(WTF::move(program), callFrame->callerSourceOrigin(vm), SourceTaintedOrigin::Untainted);
@@ -5715,7 +5790,7 @@ static void* dollarVMTestHookBefore(JSGlobalObject* globalObject, CallFrame* cal
         JSValue logValue = owner->get(globalObject, Identifier::fromString(vm, "hookLog"_s));
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (auto* log = dynamicDowncast<JSArray>(logValue)) {
-            log->push(globalObject, jsString(vm, makeString("before:"_s, token)));
+            log->push(globalObject, jsString(vm, makeString("before:"_s, token).releaseImpl()));
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
     }
@@ -5732,7 +5807,7 @@ static void dollarVMTestHookAfter(JSGlobalObject* globalObject, CallFrame* callF
             return;
         }
         if (auto* log = dynamicDowncast<JSArray>(logValue)) {
-            log->push(globalObject, jsString(vm, makeString("after:"_s, reinterpret_cast<uintptr_t>(token))));
+            log->push(globalObject, jsString(vm, makeString("after:"_s, reinterpret_cast<uintptr_t>(token)).releaseImpl()));
             if (scope.exception())
                 scope.clearException();
         }
@@ -5881,7 +5956,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFIFixture, (JSGlobalObject* globalObject, Call
             return JSValue::encode(jsNumber(static_cast<double>(reinterpret_cast<uintptr_t>(entry.address))));
     }
 
-    return throwVMTypeError(globalObject, scope, makeString("Unknown FFI fixture '"_s, name, "'"_s));
+    return throwVMTypeError(globalObject, scope, makeString("Unknown FFI fixture '"_s, name, "'"_s).impl());
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionFFIFixtures, (JSGlobalObject* globalObject, CallFrame*))
@@ -5893,7 +5968,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFIFixtures, (JSGlobalObject* globalObject, Cal
     JSArray* result = constructEmptyArray(globalObject, nullptr);
     RETURN_IF_EXCEPTION(scope, { });
     for (auto& entry : ffiTestFixtures()) {
-        result->push(globalObject, jsString(vm, String::fromUTF8(entry.name)));
+        result->push(globalObject, jsString(vm, String::fromUTF8(entry.name).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, { });
     }
     return JSValue::encode(result);
@@ -5909,7 +5984,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFISignatureString, (JSGlobalObject* globalObje
     RETURN_IF_EXCEPTION(scope, { });
     RELEASE_ASSERT(signature); // FFI::signatureFromJS throws on every failure.
 
-    return JSValue::encode(jsString(vm, signature->toString()));
+    return JSValue::encode(jsString(vm, signature->toString().releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionFFIRead, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -5927,7 +6002,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFIRead, (JSGlobalObject* globalObject, CallFra
     RETURN_IF_EXCEPTION(scope, { });
     ASSERT(type);
     if (!dollarVMFFIIsRawMemoryType(*type))
-        return throwVMTypeError(globalObject, scope, makeString("$vm.ffiRead: unsupported type "_s, FFI::name(*type)));
+        return throwVMTypeError(globalObject, scope, makeString("$vm.ffiRead: unsupported type "_s, FFI::name(*type)).impl());
 
     uint64_t slot = dollarVMFFILoadSlot(*type, address);
     RELEASE_AND_RETURN(scope, JSValue::encode(FFI::jsValueFromSlot(globalObject, globalObject->ffiContext(), *type, slot)));
@@ -5948,7 +6023,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFIWrite, (JSGlobalObject* globalObject, CallFr
     RETURN_IF_EXCEPTION(scope, { });
     ASSERT(type);
     if (!dollarVMFFIIsRawMemoryType(*type))
-        return throwVMTypeError(globalObject, scope, makeString("$vm.ffiWrite: unsupported type "_s, FFI::name(*type)));
+        return throwVMTypeError(globalObject, scope, makeString("$vm.ffiWrite: unsupported type "_s, FFI::name(*type)).impl());
 
     uint64_t slot = 0;
     FFI::writeSlotFromJSValue(globalObject, globalObject->ffiContext(), *type, callFrame->argument(2), slot, nullptr);
@@ -5969,7 +6044,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFFICString, (JSGlobalObject* globalObject, Call
     if (!address)
         return JSValue::encode(jsNull());
 
-    return JSValue::encode(jsString(vm, String::fromUTF8(static_cast<const char*>(address))));
+    return JSValue::encode(jsString(vm, String::fromUTF8(static_cast<const char*>(address)).releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionFFICompileCounts, (JSGlobalObject* globalObject, CallFrame*))
@@ -6493,6 +6568,9 @@ void JSDollarVM::finishCreation(VM& vm)
     addFunction(vm, allowIfNotFuzz, "installPropertyInlineCacheClearingWatchpointWithDeadOwner"_s, functionInstallPropertyInlineCacheClearingWatchpointWithDeadOwner, 3);
 
     addFunction(vm, allowIfNotFuzz, "deltaBetweenButterflies"_s, functionDeltaBetweenButterflies, 2);
+    addFunction(vm, alwaysAllow, "maxPropertyOffset"_s, functionMaxPropertyOffset, 0);
+    addFunction(vm, alwaysAllow, "propertyOffsetByteDisplacement"_s, functionPropertyOffsetByteDisplacement, 1);
+    addFunction(vm, allowIfNotFuzz, "assertPropertyOffsetBoundIsEnforced"_s, functionAssertPropertyOffsetBoundIsEnforced, 0);
     
     addFunction(vm, alwaysAllow, "currentCPUTime"_s, functionCurrentCPUTime, 0);
     addFunction(vm, alwaysAllow, "totalGCTime"_s, functionTotalGCTime, 0);
@@ -6534,6 +6612,8 @@ void JSDollarVM::finishCreation(VM& vm)
     addFunction(vm, alwaysAllow, "useJIT"_s, functionUseJIT, 0);
     addFunction(vm, alwaysAllow, "useDFGJIT"_s, functionUseDFGJIT, 0);
     addFunction(vm, alwaysAllow, "useFTLJIT"_s, functionUseFTLJIT, 0);
+    addFunction(vm, alwaysAllow, "useRegExpJIT"_s, functionUseRegExpJIT, 0);
+    addFunction(vm, alwaysAllow, "useOMGJIT"_s, functionUseOMGJIT, 0);
     addFunction(vm, alwaysAllow, "functionsSignReturnAddress"_s, functionFunctionsSignReturnAddress, 0);
     addFunction(vm, alwaysAllow, "returnAddressOfCallerIsSigned"_s, functionReturnAddressOfCallerIsSigned, 0);
     addFunction(vm, allowIfNotFuzz, "corruptSignatureOfReturnAddressOfCaller"_s, functionCorruptSignatureOfReturnAddressOfCaller, 0);
@@ -6541,6 +6621,7 @@ void JSDollarVM::finishCreation(VM& vm)
 
     addFunction(vm, allowIfNotFuzz, "toCacheableDictionary"_s, functionToCacheableDictionary, 1);
     addFunction(vm, allowIfNotFuzz, "toUncacheableDictionary"_s, functionToUncacheableDictionary, 1);
+    addFunction(vm, allowIfNotFuzz, "makeGetterSetterSummaryBitStale"_s, functionMakeGetterSetterSummaryBitStale, 1);
 
     addFunction(vm, allowIfNotFuzz, "isPrivateSymbol"_s, functionIsPrivateSymbol, 1);
     addFunction(vm, allowIfNotFuzz, "isDefinitelyAtomString"_s, functionIsDefinitelyAtomString, 1);
@@ -6590,6 +6671,7 @@ void JSDollarVM::finishCreation(VM& vm)
 #if USE(BUN_JSC_ADDITIONS)
     addFunction(vm, alwaysAllow, "asyncContext"_s, functionAsyncContext, 0);
     addFunction(vm, alwaysAllow, "setAsyncContext"_s, functionSetAsyncContext, 1);
+    addFunction(vm, alwaysAllow, "hasFilledSetsOfBuiltinNames"_s, functionHasFilledSetsOfBuiltinNames, 0);
 #endif
 #if ENABLE(FFI)
     addFunction(vm, allowIfNotFuzz, "ffiFunction"_s, functionFFIFunction, 4);
@@ -6654,17 +6736,17 @@ SUPPRESS_ASAN void JSGlobalObject::exposeDollarVM(VM& vm)
 {
     RELEASE_ASSERT(g_jscConfig.restrictedOptionsEnabled && Options::useDollarVM());
     PropertySlot slot(this, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    if (getOwnPropertySlot(this, this, vm.propertyNames->builtinNames().dollarVMPrivateName(), slot))
+    if (getOwnPropertySlot(this, this, Identifiers::dollarVMPrivateName(), slot))
         return;
 
     JSDollarVM* dollarVM = JSDollarVM::create(vm, JSDollarVM::createStructure(vm, this, m_objectPrototype.get()));
 
     GlobalPropertyInfo extraStaticGlobals[] = {
-        GlobalPropertyInfo(vm.propertyNames->builtinNames().dollarVMPrivateName(), dollarVM, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly),
+        GlobalPropertyInfo(Identifiers::dollarVMPrivateName(), dollarVM, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly),
     };
     addStaticGlobals(extraStaticGlobals);
 
-    putDirect(vm, Identifier::fromString(vm, "$vm"_s), dollarVM, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirect(vm, Identifiers::dollarVMAtom(), dollarVM, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 } // namespace JSC

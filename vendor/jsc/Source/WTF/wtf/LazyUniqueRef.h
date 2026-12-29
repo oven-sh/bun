@@ -33,7 +33,7 @@
 namespace WTF {
 
 template<typename OwnerType, typename T>
-class LazyUniqueRef {
+class WTF_OWNER_TYPE LazyUniqueRef {
     WTF_MAKE_NONCOPYABLE(LazyUniqueRef);
     WTF_MAKE_NONMOVABLE(LazyUniqueRef);
 public:

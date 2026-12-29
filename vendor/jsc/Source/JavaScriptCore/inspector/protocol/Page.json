@@ -266,7 +266,7 @@
         {
             "name": "setShowRulers",
             "description": "Requests that backend draw rulers in the inspector overlay",
-            "targetTypes": ["page"],
+            "targetTypes": ["page", "web-page"],
             "parameters": [
                 { "name": "result", "type": "boolean", "description": "True for showing rulers" }
             ]
@@ -367,10 +367,27 @@
             ]
         },
         {
+            "name": "frameAttached",
+            "description": "Fired when a frame has been created and attached to its parent, before a load commits in it.",
+            "parameters": [
+                { "name": "frameId", "$ref": "Network.FrameId", "description": "Id of the frame that has been attached." },
+                { "name": "parentFrameId", "$ref": "Network.FrameId", "optional": true, "description": "Id of the parent frame. The main frame has none." }
+            ]
+        },
+        {
             "name": "frameDetached",
             "description": "Fired when frame has been detached from its parent.",
             "parameters": [
                 { "name": "frameId", "$ref": "Network.FrameId", "description": "Id of the frame that has been detached." }
+            ]
+        },
+        {
+            "name": "navigatedWithinDocument",
+            "description": "Fired when a frame has changed its URL without loading a new document, for example through the History API, the Navigation API or a fragment navigation.",
+            "parameters": [
+                { "name": "frameId", "$ref": "Network.FrameId", "description": "Id of the frame that has navigated." },
+                { "name": "url", "type": "string", "description": "The new URL of the frame." },
+                { "name": "baseURL", "type": "string", "optional": true, "description": "Base URL that the document of the frame uses for URL completion after the navigation." }
             ]
         },
         {

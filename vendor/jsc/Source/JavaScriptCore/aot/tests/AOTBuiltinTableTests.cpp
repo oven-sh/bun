@@ -115,7 +115,7 @@ static void testNamesOfKeys()
     AOT_TEST_CHECK(!table().nameOf(*vm, Identifier::fromString(*vm, String(std::span<const char16_t> { otherWideText })).impl()));
 
     AOT_TEST_CHECK(!table().nameOf(*vm, SymbolImpl::create(*String("iterator"_s).impl()).ptr()));
-    AOT_TEST_CHECK(!table().nameOf(*vm, protect(vm->symbolRegistry())->symbolForKey("registered by the program"_s).ptr()));
+    AOT_TEST_CHECK(!table().nameOf(*vm, SymbolRegistry::symbolForKey(*String("registered by the program"_s).impl()).ptr()));
     vm = nullptr;
 }
 

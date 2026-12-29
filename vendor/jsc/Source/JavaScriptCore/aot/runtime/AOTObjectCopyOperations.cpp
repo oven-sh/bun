@@ -140,7 +140,7 @@ static bool tryCollectProperties(VM& vm, JSObject* source, const ExcludedKeys& e
         auto walkResult = PropertyWalk::forEachOwnPropertyAsCreatedInline(vm, source, [&](const PropertyWalk::OwnProperty& property) {
             if ((property.attributes & PropertyAttribute::DontEnum) || excluded.contains(property.name))
                 return IterationStatus::Continue;
-            if (property.name == vm.propertyNames->underscoreProto.impl())
+            if (property.name == Identifiers::underscoreProtoAtom().impl())
                 return IterationStatus::Done;
             names.append(property.name);
             values.appendWithCrashOnOverflow(property.value);
@@ -191,7 +191,7 @@ static bool tryAssignCollectedProperties(JSGlobalObject* globalObject, VM& vm, O
     if (names.size() < minNumberOfNames || names.size() > static_cast<size_t>(Structure::s_maxTransitionLength))
         return false;
     for (UniquedStringImpl* name : names) {
-        if (parseIndex(PropertyName(name)) || name == vm.propertyNames->underscoreProto.impl())
+        if (parseIndex(PropertyName(name)) || name == Identifiers::underscoreProtoAtom().impl())
             return false;
     }
     JSFinalObject* collected = constructEmptyObject(vm, globalObject->objectStructureForObjectConstructor());
@@ -224,9 +224,9 @@ static bool tryCopyPropertiesExcluding(JSGlobalObject* globalObject, VM& vm, JSO
 namespace {
 
 struct CopiedProperties {
-    bool tryAppend(VM& vm, UniquedStringImpl* name, JSValue value)
+    bool tryAppend(UniquedStringImpl* name, JSValue value)
     {
-        if (name == vm.propertyNames->underscoreProto.impl())
+        if (name == Identifiers::underscoreProtoAtom().impl())
             return false;
         names.append(name);
         values.appendWithCrashOnOverflow(value);
@@ -284,7 +284,7 @@ static bool tryCopyDataProperties(VM& vm, JSObject* target, JSObject* source)
     sourceStructure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
         if ((entry.attributes() & PropertyAttribute::DontEnum) || PropertyName(entry.key()).isPrivateName())
             return true;
-        canCopy = !(entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue) && copied.tryAppend(vm, entry.key(), source->getDirect(entry.offset()));
+        canCopy = !(entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue) && copied.tryAppend(entry.key(), source->getDirect(entry.offset()));
         return canCopy;
     });
     return canCopy && tryStoreCopiedProperties(vm, target, copied);
@@ -299,7 +299,7 @@ static bool tryCopyRecordDataProperties(VM& vm, JSObject* target, JSObject* obje
     CopiedProperties copied;
     bool canCopy = true;
     bool hasOnlyFields = record->forEachFieldAsProperty([&](UniquedStringImpl& name, JSValue value) {
-        canCopy = copied.tryAppend(vm, &name, value);
+        canCopy = copied.tryAppend(&name, value);
         return canCopy;
     }, Object::SymbolKeys::Include);
     return hasOnlyFields && canCopy && tryStoreCopiedProperties(vm, target, copied);
@@ -326,7 +326,7 @@ static NEVER_INLINE void defineCollectedProperties(JSGlobalObject* globalObject,
     bool hasIndex = std::ranges::any_of(copiedNames, [](UniquedStringImpl* name) {
         return !!parseIndex(PropertyName(name));
     });
-    if (!record && !hasIndex && takesPlainPropertiesDirectly(target->structure()) && !copiedNames.contains(vm.propertyNames->underscoreProto.impl()) && tryStoreCopiedProperties(vm, target, copiedNames, copiedValues))
+    if (!record && !hasIndex && takesPlainPropertiesDirectly(target->structure()) && !copiedNames.contains(Identifiers::underscoreProtoAtom().impl()) && tryStoreCopiedProperties(vm, target, copiedNames, copiedValues))
         return;
     if (record && !hasIndex && !(record->orderWord() & orderWordIntegrityBits)) {
         definePropertiesInOrder(vm, *record, copiedNames.mutableSpan(), { copiedValues.data(), copiedValues.size() });
@@ -353,7 +353,7 @@ static NEVER_INLINE bool tryCopyCallingGetters(JSGlobalObject* globalObject, VM&
     RETURN_IF_EXCEPTION(scope, false);
     if (result != PropertyWalk::Result::Completed)
         return false;
-    if (!isCompiledObject(target) && takesPlainPropertiesDirectly(target->structure()) && !names.contains(vm.propertyNames->underscoreProto.impl()) && tryStoreCopiedProperties(vm, target, names, values))
+    if (!isCompiledObject(target) && takesPlainPropertiesDirectly(target->structure()) && !names.contains(Identifiers::underscoreProtoAtom().impl()) && tryStoreCopiedProperties(vm, target, names, values))
         return true;
     RELEASE_AND_RETURN(scope, (defineCollectedProperties(globalObject, vm, target, compiledObjectOrNull(target), names, values), true));
 }
@@ -371,7 +371,7 @@ static NEVER_INLINE bool tryCopyNamesThenElements(Instance* instance, JSGlobalOb
         auto walked = PropertyWalk::forEachOwnPropertyAsCreatedInline(vm, from, [&](const PropertyWalk::OwnProperty& property) {
             if ((property.attributes & PropertyAttribute::DontEnum) || PropertyName(property.name).isPrivateName())
                 return IterationStatus::Continue;
-            if (property.name == vm.propertyNames->underscoreProto.impl())
+            if (property.name == Identifiers::underscoreProtoAtom().impl())
                 return IterationStatus::Done;
             names.append(property.name);
             values.appendWithCrashOnOverflow(property.value);
@@ -679,7 +679,7 @@ static bool hasNoGetterAndNoProto(JSObject* ordinary)
         && !ordinary->canHaveExistingOwnIndexedGetterSetterProperties() && !ordinary->hasNonReifiedStaticProperties();
 }
 
-static bool isAssignedAsCopied(VM& vm, JSGlobalObject* globalObject, JSValue source)
+static bool isAssignedAsCopied(JSGlobalObject* globalObject, JSValue source)
 {
     Structure* above = globalObject->objectPrototype()->structure();
     if (above->hasReadOnlyOrGetterSetterPropertiesExcludingProto() || above->mayInterceptIndexedAccesses())
@@ -692,7 +692,7 @@ static bool isAssignedAsCopied(VM& vm, JSGlobalObject* globalObject, JSValue sou
     Object* compiled = compiledObjectOrNull(source);
     if (!compiled)
         return hasNoGetterAndNoProto(asObject(source));
-    if (std::ranges::any_of(compiled->layout().fields(), &FieldData::isAccessor) || PropertyWalk::hasOwnProperty(compiled, vm.propertyNames->underscoreProto.impl()) != PropertyWalk::Presence::Absent)
+    if (std::ranges::any_of(compiled->layout().fields(), &FieldData::isAccessor) || PropertyWalk::hasOwnProperty(compiled, Identifiers::underscoreProtoAtom().impl()) != PropertyWalk::Presence::Absent)
         return false;
     JSObject* extra = compiled->extraProperties();
     return !extra || hasNoGetterAndNoProto(extra);
@@ -737,7 +737,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTAssignToNewObject, JSCell*, (Instance* inst
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTAssignToNewObject);
     JSValue source = JSValue::decode(encodedSource);
-    JSObject* made = isAssignedAsCopied(vm, globalObject, source) ? copyObject(instance, globalObject, vm, source, excludedRun, count, excludedKeys) : assignToNewObject(globalObject, vm, source);
+    JSObject* made = isAssignedAsCopied(globalObject, source) ? copyObject(instance, globalObject, vm, source, excludedRun, count, excludedKeys) : assignToNewObject(globalObject, vm, source);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     OPERATION_RETURN(scope, made);
 }

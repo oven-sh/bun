@@ -539,8 +539,8 @@ inline WTFLogChannel& disabledLogChannel()
 #define ASSERT_WITH_SECURITY_IMPLICATION_DISABLED 0
 #endif /* ASSERT_ENABLED */
 
-/* Logging and assertion macros convert their arguments with LOG_PRINTF_TYPE() so that a call site
-   can hand them a CString directly. This header is also included from C and Objective-C files,
+/* Logging and assertion macros convert their arguments with PRINTF_TYPE() so that a call site
+   can hand them a string or a CString directly. This header is also included from C and Objective-C files,
    where that C++ helper does not exist and the arguments have to go through unchanged.
 
    The conversion lives here rather than next to the SAFE_PRINTF() family in wtf/StdLibExtras.h,
@@ -595,28 +595,43 @@ template<typename T> requires (std::is_pointer_v<T>) inline T CLANG_POINTER_CONV
 // only tells it the call is harmless, which leaves a CF or NS pointer the call site had already made
 // safe, as in someFormatMacro("%@", string.createCFString().get()), looking like it originates from
 // the conversion call once the macro wraps it, and so reported as unretained.
-template<typename T> concept LogPrintfConvertibleType = !std::is_scalar_v<std::decay_t<T>>
+template<typename T> concept PrintfConvertibleType = !std::is_scalar_v<std::decay_t<T>>
     && requires (T&& argument) { safePrintfType(std::forward<T>(argument)); };
 
-template<typename T> requires (std::is_scalar_v<T>) inline T CLANG_POINTER_CONVERSION logPrintfType(T argument) { return argument; }
-template<LogPrintfConvertibleType T> NODELETE inline decltype(auto) logPrintfType(T&& argument) { return safePrintfType(std::forward<T>(argument)); }
-template<typename T> requires (!std::is_scalar_v<std::decay_t<T>> && !LogPrintfConvertibleType<T>)
-NODELETE inline T logPrintfType(T argument) { return argument; }
+template<typename T> requires (std::is_scalar_v<T>) inline T CLANG_POINTER_CONVERSION printfType(T argument) { return argument; }
+template<PrintfConvertibleType T> NODELETE inline decltype(auto) printfType(T&& argument) { return safePrintfType(std::forward<T>(argument)); }
+template<typename T> requires (!std::is_scalar_v<std::decay_t<T>> && !PrintfConvertibleType<T>)
+NODELETE inline T printfType(T argument) { return argument; }
+
+// Before safePrintfType() or printfType() sees an argument, printfStorage() turns a string into a
+// UTF8CString. That temporary lasts until the end of the full expression, so the pointer taken from it
+// stays valid for the call. Everything else passes through as is. The overloads for strings are next to
+// makeUTF8CString() in wtf/text/StringView.h and wtf/text/StringImplFunctions.h, which
+// wtf/text/WTFString.h includes. They win over the pass-through below by being non-template functions
+// or more constrained templates.
+template<typename T> concept PrintfStorageScalar = std::is_scalar_v<T>;
+template<typename T> concept PrintfStorageObject = !std::is_scalar_v<std::decay_t<T>>;
+
+template<PrintfStorageScalar T> inline T CLANG_POINTER_CONVERSION printfStorage(T argument) { return argument; }
+template<PrintfStorageObject T> NODELETE inline const T& printfStorage(const T& argument LIFETIME_BOUND) { return argument; }
 
 } // namespace WTF
 
 // SAFE_PRINTF_TYPE() is what the SAFE_PRINTF() family in wtf/StdLibExtras.h converts its arguments
-// with: it rejects char* but accepts known null terminated string types, like ASCIILiteral and
-// CString. A type can overload 'safePrintfType' to advertise conversion to a null terminated string.
+// with: it rejects char* but accepts strings, which it converts to UTF-8, and known null terminated
+// string types, like ASCIILiteral and CString. A type can overload 'safePrintfType' to advertise
+// conversion to a null terminated string.
 
 // We do this as a macro so that we still get compile-time checking that our
 // arguments match our format string.
 
-#define SAFE_PRINTF_TYPE(...) WTF_FOR_EACH(WTF::safePrintfType, __VA_ARGS__)
+#define WTF_SAFE_PRINTF_ARGUMENT(argument) WTF::safePrintfType(WTF::printfStorage(argument))
+#define SAFE_PRINTF_TYPE(...) WTF_FOR_EACH(WTF_SAFE_PRINTF_ARGUMENT, __VA_ARGS__)
 
-#define LOG_PRINTF_TYPE(...) WTF_FOR_EACH(WTF::logPrintfType, __VA_ARGS__)
+#define WTF_PRINTF_ARGUMENT(argument) WTF::printfType(WTF::printfStorage(argument))
+#define PRINTF_TYPE(...) WTF_FOR_EACH(WTF_PRINTF_ARGUMENT, __VA_ARGS__)
 
-#define WTF_LOG_PRINTF_ARGS(...) __VA_OPT__(, LOG_PRINTF_TYPE(__VA_ARGS__))
+#define WTF_LOG_PRINTF_ARGS(...) __VA_OPT__(, PRINTF_TYPE(__VA_ARGS__))
 #else
 #define WTF_LOG_PRINTF_ARGS(...) __VA_OPT__(, __VA_ARGS__)
 #endif
@@ -785,7 +800,7 @@ static constexpr bool unreachableForValue = false;
         if (LOG_CHANNEL(channel).state != logChannelStateOff) { \
             WTF::TextStream stream(WTF::TextStream::LineMode::SingleLine); \
             commands; \
-            LOG(channel, "%s", makeUTF8CString(stream.release())); \
+            LOG(channel, "%s", stream.release()); \
         } \
     } while (0)
 #endif
@@ -983,13 +998,13 @@ inline const char* wtfLogPriorityName(int priority)
 #define ALWAYS_LOG_WITH_STREAM(commands) do { \
         WTF::TextStream stream(WTF::TextStream::LineMode::SingleLine); \
         commands; \
-        SAFE_WTFLOGALWAYS("%s", makeUTF8CString(stream.release())); \
+        SAFE_WTFLOGALWAYS("%s", stream.release()); \
     } while (0)
 
 #define WTF_ALWAYS_LOG(commands) do { \
         WTF::TextStream stream(WTF::TextStream::LineMode::SingleLine); \
         stream << commands; \
-        SAFE_WTFLOGALWAYS("%s", makeUTF8CString(stream.release())); \
+        SAFE_WTFLOGALWAYS("%s", stream.release()); \
     } while (0)
 
 /* RELEASE_ASSERT */

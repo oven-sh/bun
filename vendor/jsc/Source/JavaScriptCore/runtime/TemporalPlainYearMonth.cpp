@@ -136,14 +136,14 @@ TemporalPlainYearMonth* TemporalPlainYearMonth::from(JSGlobalObject* globalObjec
 
     // Steps 2-3 reordered: String check first, Object check second. A value can't be both a String and
     // an Object, so the reorder is unobservable.
-    auto string = item.getString(globalObject);
+    String string = item.getString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
     if (!string.isNull()) {
         // Step 4: result = ? ParseISODateTime(item, « TemporalYearMonthString »).
         auto dateTime = ISO8601::parseISODateTime(string, ISO8601::TemporalProduction::YearMonth);
         if (!dateTime) [[unlikely]] {
             String message = tryMakeString("Temporal.PlainYearMonth.from: invalid year-month string "_s, string);
-            throwRangeError(globalObject, scope, message.isNull() ? "Temporal.PlainYearMonth.from: invalid year-month string"_s : message);
+            throwRangeError(globalObject, scope, (message.isNull() ? "Temporal.PlainYearMonth.from: invalid year-month string"_s : message).impl());
             return { };
         }
         auto [plainDateOpt, plainTimeOptional, timeZoneOptional, calendarOptional, matched, isShortForm] = WTF::move(*dateTime);
@@ -175,7 +175,7 @@ TemporalPlainYearMonth* TemporalPlainYearMonth::from(JSGlobalObject* globalObjec
 
         auto resolved = TemporalCore::plainYearMonthFromISODate(calendarId, plainDate);
         if (!resolved) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(resolved.error().message));
+            throwRangeError(globalObject, scope, resolved.error().message.impl());
             return { };
         }
         RELEASE_AND_RETURN(scope, createTemporalYearMonth(globalObject, WTF::move(resolved->isoDate), resolved->calendarId));
@@ -228,9 +228,9 @@ TemporalPlainYearMonth* TemporalPlainYearMonth::from(JSGlobalObject* globalObjec
         auto resolved = TemporalCore::yearMonthFromFields(calendarId, fields, overflow);
         if (!resolved) [[unlikely]] {
             if (resolved.error().kind == TemporalErrorKind::TypeError)
-                throwTypeError(globalObject, scope, String(resolved.error().message));
+                throwTypeError(globalObject, scope, resolved.error().message.impl());
             else
-                throwRangeError(globalObject, scope, String(resolved.error().message));
+                throwRangeError(globalObject, scope, resolved.error().message.impl());
             return { };
         }
 

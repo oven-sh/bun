@@ -121,6 +121,7 @@ public:
     static constexpr ptrdiff_t frameRegisterCountOffset() { return OBJECT_OFFSETOF(CommonData, frameRegisterCount); }
     
     void clearWatchpoints();
+    void clearDirectCallLinkInfos();
 
     RefPtr<InlineCallFrameSet> inlineCallFrames;
     Ref<CodeOriginPool> codeOrigins;

@@ -201,7 +201,7 @@ inline ThreadLikeAssertion ThreadLike::createThreadLikeAssertion(uint32_t uid)
 // marked as held for the remainder of the scope and the subsequent Locker is reported as acquiring
 // a lock that is already held.
 template<typename LockType>
-inline void assertIsOwnerThread(const LockType& lock, const ThreadLikeAssertion& ownerThread) WTF_ASSERTS_ACQUIRED_SHARED_LOCK(lock)
+NODELETE SUPPRESS_NODELETE inline void assertIsOwnerThread(const LockType& lock, const ThreadLikeAssertion& ownerThread) WTF_ASSERTS_ACQUIRED_SHARED_LOCK(lock)
 {
     UNUSED_PARAM(lock);
     assertIsCurrent(ownerThread);

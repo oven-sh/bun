@@ -99,7 +99,7 @@ public:
         return *std::bit_cast<Global*>(std::bit_cast<uint8_t*>(&value) - offsetOfValue());
     }
 
-    Value* valuePointer() { return &m_value; }
+    Value* valuePointer() LIFETIME_BOUND { return &m_value; }
 
 private:
     Global(Wasm::Type type, Wasm::Mutability mutability, uint64_t initialValue)

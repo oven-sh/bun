@@ -56,6 +56,7 @@ public:
             .wasmModules = &m_sideChannels.wasmModules,
             .wasmMemoryHandles = &m_sideChannels.wasmMemoryHandles,
 #endif
+            .sharedStrings = &m_sideChannels.sharedStrings,
         };
     }
 

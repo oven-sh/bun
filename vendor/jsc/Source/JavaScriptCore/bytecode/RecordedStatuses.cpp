@@ -139,16 +139,33 @@ void RecordedStatuses::reconcileWeakReferencesWithoutDeleting(VM& vm)
     forEachVector(reconcile);
 }
 
+template<typename Pair>
+static bool shouldRemoveStatus(VM& vm, const Pair& pair)
+{
+    return !*pair.second || !pair.second->isStillLive(vm);
+}
+
 void RecordedStatuses::reconcileWeakReferences(VM& vm)
 {
     auto reconcile = [&] (auto& vector) {
         vector.removeAllMatching(
             [&] (auto& pair) -> bool {
-                return !*pair.second || !pair.second->isStillLive(vm);
+                return shouldRemoveStatus(vm, pair);
             });
         vector.shrinkToFit();
     };
     forEachVector(reconcile);
+}
+
+bool RecordedStatuses::hasStatusToRemove(VM& vm) const
+{
+    bool result = false;
+    forEachVector([&](const auto& vector) {
+        result = result || std::ranges::any_of(vector, [&](const auto& pair) {
+            return shouldRemoveStatus(vm, pair);
+        });
+    });
+    return result;
 }
 
 void RecordedStatuses::shrinkToFit()

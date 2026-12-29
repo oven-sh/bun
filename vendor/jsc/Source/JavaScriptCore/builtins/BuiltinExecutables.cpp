@@ -301,7 +301,7 @@ void BuiltinExecutables::clear()
     std::ranges::fill(m_unlinkedExecutables, nullptr);
 }
 
-#define DEFINE_BUILTIN_EXECUTABLES(name, functionName, overrideName, length) \
+#define DEFINE_BUILTIN_EXECUTABLES(name, functionName, executableName, length) \
 SourceCode BuiltinExecutables::name##Source() \
 {\
     int start = s_JSCBuiltinSourceStarts[static_cast<unsigned>(BuiltinCodeIndex::name)];\
@@ -311,12 +311,8 @@ SourceCode BuiltinExecutables::name##Source() \
 UnlinkedFunctionExecutable* BuiltinExecutables::name##Executable() \
 {\
     unsigned index = static_cast<unsigned>(BuiltinCodeIndex::name);\
-    if (!m_unlinkedExecutables[index]) {\
-        Identifier executableName = m_vm.propertyNames->builtinNames().functionName##PublicName();\
-        if (overrideName)\
-            executableName = Identifier::fromString(m_vm, overrideName);\
-        m_unlinkedExecutables[index] = createBuiltinExecutable(name##Source(), s_JSCBuiltinSourceMetadata[index], executableName, s_##name##ImplementationVisibility, s_##name##ConstructorKind, s_##name##ConstructAbility, s_##name##InlineAttribute);\
-    }\
+    if (!m_unlinkedExecutables[index])\
+        m_unlinkedExecutables[index] = createBuiltinExecutable(name##Source(), s_JSCBuiltinSourceMetadata[index], BuiltinNames::singleton().executableName(), s_##name##ImplementationVisibility, s_##name##ConstructorKind, s_##name##ConstructAbility, s_##name##InlineAttribute);\
     return m_unlinkedExecutables[index];\
 }
 JSC_FOREACH_BUILTIN_CODE(DEFINE_BUILTIN_EXECUTABLES)
@@ -348,7 +344,7 @@ FunctionExecutable* BuiltinExecutables::linkFromText(BuiltinCodeIndex index, Int
 {
     int start = s_JSCBuiltinSourceStarts[static_cast<unsigned>(index)];
     int length = s_JSCBuiltinSourceMetadata[static_cast<unsigned>(index)].sourceLength;
-    return executableFor(index)->link(m_vm, nullptr, SourceCode { m_combinedSourceProvider.copyRef(), start, start + length }, std::nullopt, intrinsic);
+    return executableFor(index)->link(m_vm, nullptr, SourceCode { m_combinedSourceProvider.copyRef(), start, start + length }, nullptr, std::nullopt, intrinsic);
 }
 
 BuiltinCode BuiltinExecutables::codeFor(BuiltinCodeIndex index, Intrinsic intrinsic)

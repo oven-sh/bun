@@ -31,6 +31,7 @@ import string
 from string import Template
 
 from builtins_generator import BuiltinsGenerator
+from builtins_model import ParseException
 from builtins_templates import BuiltinsGeneratorTemplates as Templates
 
 
@@ -39,6 +40,20 @@ def get_var_name(function):
     if function.is_constructor:
         return var_name[:1].lower() + var_name[1:] + 'Constructor'
     return var_name
+
+
+def get_overridden_name_accessor(function):
+    if function.overridden_name == "ASCIILiteral()":
+        return None
+    match = re.fullmatch(r'"(.*)"_s', function.overridden_name)
+    words = re.findall(r'[A-Za-z0-9]+', match.group(1)) if match else []
+    if not words or words[0][0].isdigit():
+        raise ParseException("Cannot derive an identifier from overridden name %s of %s." % (function.overridden_name, function.function_name))
+    return words[0][:1].lower() + words[0][1:] + ''.join(word[:1].upper() + word[1:] for word in words[1:]) + 'OverriddenName'
+
+
+def get_executable_name_accessor(function):
+    return get_overridden_name_accessor(function) or function.function_name + 'PublicName'
 
 log = logging.getLogger('global')
 
@@ -68,6 +83,7 @@ class BuiltinsCombinedHeaderGenerator(BuiltinsGenerator):
             sections.append(self.generate_section_for_object(object))
         sections.append(self.generate_section_for_code_table_macro())
         sections.append(self.generate_section_for_code_name_macro())
+        sections.append(self.generate_section_for_overridden_name_macro())
         sections.append(self.generate_section_for_global_private_code_name_macro())
         sections.append(Template(Templates.CombinedHeaderStaticMacros).substitute(args))
         sections.append(Template(Templates.NamespaceBottom).substitute(args))
@@ -139,11 +155,31 @@ extern constinit const JSC::InlineAttribute s_%(codeName)sInlineAttribute;""" % 
         for function in self.model().all_functions():
             function_args = {
                 'funcName': function.function_name,
-                'overriddenName': function.overridden_name,
+                'executableName': get_executable_name_accessor(function),
                 'codeName': BuiltinsGenerator.mangledNameForFunction(function) + 'Code',
             }
 
-            lines.append("    macro(%(codeName)s, %(funcName)s, %(overriddenName)s, s_%(codeName)sLength) \\" % function_args)
+            lines.append("    macro(%(codeName)s, %(funcName)s, %(executableName)s, s_%(codeName)sLength) \\" % function_args)
+        return '\n'.join(lines)
+
+    def generate_section_for_overridden_name_macro(self):
+        args = {
+            'macroPrefix': self.model().framework.setting('macro_prefix'),
+        }
+
+        overridden_names = {}
+        for function in self.model().all_functions():
+            accessor = get_overridden_name_accessor(function)
+            if not accessor:
+                continue
+            if overridden_names.get(accessor, function.overridden_name) != function.overridden_name:
+                raise ParseException("Overridden names %s and %s map to the same accessor %s." % (overridden_names[accessor], function.overridden_name, accessor))
+            overridden_names[accessor] = function.overridden_name
+
+        lines = []
+        lines.append("#define %(macroPrefix)s_FOREACH_BUILTIN_OVERRIDDEN_NAME(macro) \\" % args)
+        for accessor in sorted(overridden_names):
+            lines.append("    macro(%s, %s) \\" % (accessor, overridden_names[accessor]))
         return '\n'.join(lines)
 
     def generate_section_for_code_name_macro(self):

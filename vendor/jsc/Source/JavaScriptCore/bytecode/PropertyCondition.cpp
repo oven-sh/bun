@@ -168,7 +168,7 @@ bool PropertyCondition::isStillValidAssumingImpurePropertyWatchpoint(
             return false;
         }
         
-        if (structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->vm(), structure->typeInfo().type(), uid())) {
+        if (structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->typeInfo().type(), uid())) {
             dataLogLnIf(PropertyConditionInternal::verbose, "Invalid because its put() override may treat ", uid(), " property as special non-structure one.");
             return false;
         }

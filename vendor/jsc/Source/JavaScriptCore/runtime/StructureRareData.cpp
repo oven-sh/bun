@@ -139,19 +139,19 @@ void StructureRareData::cacheSpecialPropertySlow(JSGlobalObject* globalObject, V
     UniquedStringImpl* uid = nullptr;
     switch (key) {
     case CachedSpecialPropertyKey::ToStringTag:
-        uid = vm.propertyNames->toStringTagSymbol.impl();
+        uid = Identifiers::toStringTagSymbol().impl();
         break;
     case CachedSpecialPropertyKey::ToString:
-        uid = vm.propertyNames->toString.impl();
+        uid = Identifiers::toStringAtom().impl();
         break;
     case CachedSpecialPropertyKey::ValueOf:
-        uid = vm.propertyNames->valueOf.impl();
+        uid = Identifiers::valueOfAtom().impl();
         break;
     case CachedSpecialPropertyKey::ToPrimitive:
-        uid = vm.propertyNames->toPrimitiveSymbol.impl();
+        uid = Identifiers::toPrimitiveSymbol().impl();
         break;
     case CachedSpecialPropertyKey::ToJSON:
-        uid = vm.propertyNames->toJSON.impl();
+        uid = Identifiers::toJSONAtom().impl();
         break;
     }
 
@@ -309,19 +309,19 @@ bool CachedSpecialPropertyAdaptiveInferredPropertyValueWatchpoint::isValid() con
     return !m_structureRareData->isPendingDestruction();
 }
 
-void CachedSpecialPropertyAdaptiveInferredPropertyValueWatchpoint::handleFire(VM& vm, const FireDetail&)
+void CachedSpecialPropertyAdaptiveInferredPropertyValueWatchpoint::handleFire(VM&, const FireDetail&)
 {
     CachedSpecialPropertyKey key = CachedSpecialPropertyKey::ToStringTag;
-    if (this->key().uid() == vm.propertyNames->toStringTagSymbol.impl())
+    if (this->key().uid() == Identifiers::toStringTagSymbol().impl())
         key = CachedSpecialPropertyKey::ToStringTag;
-    else if (this->key().uid() == vm.propertyNames->toString.impl())
+    else if (this->key().uid() == Identifiers::toStringAtom().impl())
         key = CachedSpecialPropertyKey::ToString;
-    else if (this->key().uid() == vm.propertyNames->valueOf.impl())
+    else if (this->key().uid() == Identifiers::valueOfAtom().impl())
         key = CachedSpecialPropertyKey::ValueOf;
-    else if (this->key().uid() == vm.propertyNames->toJSON.impl())
+    else if (this->key().uid() == Identifiers::toJSONAtom().impl())
         key = CachedSpecialPropertyKey::ToJSON;
     else {
-        ASSERT(this->key().uid() == vm.propertyNames->toPrimitiveSymbol.impl());
+        ASSERT(this->key().uid() == Identifiers::toPrimitiveSymbol().impl());
         key = CachedSpecialPropertyKey::ToPrimitive;
     }
     m_structureRareData->clearCachedSpecialProperty(key);

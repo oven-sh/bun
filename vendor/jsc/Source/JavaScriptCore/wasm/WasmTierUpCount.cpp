@@ -35,9 +35,31 @@ namespace JSC::Wasm {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(TierUpCount);
 
-TierUpCount::TierUpCount()
+TierUpCount::TierUpCount(size_t functionSize)
 {
-    setNewThreshold(Options::thresholdForOMGOptimizeAfterWarmUp());
+    // Large functions cost more to compile in OMG and their call profiles take longer to mature,
+    // so BBQ->OMG thresholds scale sublinearly with bytecode size above the reference size.
+    //
+    // Formula:
+    //   scale     = clamp(max(1, (functionSize / reference) ^ exponent), 1, maxFactor)
+    //   threshold = round(baseThreshold * scale)
+    //
+    // Defaults (baseThreshold = 25000, reference = 128 B, exponent = 0.375, maxFactor = 16):
+    //
+    //   functionSize |  scale | threshold
+    //   -------------+--------+----------
+    //          128 B |  1.00x |     25000
+    //          256 B |  1.30x |     32421
+    //          512 B |  1.68x |     42045
+    //         1024 B |  2.18x |     54525
+    //         4096 B |  3.67x |     91700
+    //        16384 B |  6.17x |    154221
+    //        65536 B | 10.37x |    259368
+    //       262144 B | 16.00x |    400000  (cap)
+    double scale = wasmPowerLawScale(static_cast<double>(functionSize), Options::wasmOMGThresholdFunctionSizeReference(), Options::wasmOMGThresholdFunctionSizeExponent());
+    float maxFactor = clampTo<float>(Options::wasmOMGThresholdMaximumFunctionSizeFactor(), 1.0f);
+    m_thresholdScale = clampTo<float>(scale, 1.0f, maxFactor);
+    setNewThreshold(scaledThreshold(Options::thresholdForOMGOptimizeAfterWarmUp()));
     m_compilationStatusForOMG.fill(CompilationStatus::NotCompiled);
     m_compilationStatusForOMGForOSREntry.fill(CompilationStatus::NotCompiled);
 }

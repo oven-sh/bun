@@ -323,11 +323,11 @@ RefPtr<AccessCase> AccessCase::fromPropertyInlineCache(
 
     case CacheType::ArrayLength:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::create(vm, owner, AccessCase::ArrayLength, CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->length.impl()));
+        return AccessCase::create(vm, owner, AccessCase::ArrayLength, CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lengthAtom().impl()));
 
     case CacheType::StringLength:
         RELEASE_ASSERT(hasConstantIdentifier(propertyCache.accessType));
-        return AccessCase::create(vm, owner, AccessCase::StringLength, CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->length.impl()));
+        return AccessCase::create(vm, owner, AccessCase::StringLength, CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lengthAtom().impl()));
 
     default:
         return nullptr;

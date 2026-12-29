@@ -408,6 +408,13 @@
             "parameters": [
                 { "name": "context", "$ref": "ExecutionContextDescription", "description": "A newly created execution context." }
             ]
+        },
+        {
+            "name": "executionContextDestroyed",
+            "description": "Issued when an execution context's window proxy is destroyed, for example when an isolated world is cleared.",
+            "parameters": [
+                { "name": "executionContextId", "$ref": "ExecutionContextId", "description": "Id of the destroyed context." }
+            ]
         }
     ]
 }

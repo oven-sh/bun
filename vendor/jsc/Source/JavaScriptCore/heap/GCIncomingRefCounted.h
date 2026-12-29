@@ -27,6 +27,7 @@
 
 #include <wtf/DeferrableRefCounted.h>
 #include <wtf/Forward.h>
+#include <wtf/StdLibExtras.h>
 
 namespace JSC {
 
@@ -77,14 +78,13 @@ public:
     // Call GCIncomingRefCountedSet::addReference() instead.
     bool addIncomingReference(JSCell*);
     
-    // A filter function returns true if we wish to keep the incoming
-    // reference, and false if we don't. This may delete the object,
-    // and if it does so, this returns true. In general, you don't want
-    // to use this with a filter function that can return false unless
-    // you're also walking the GC's list.
-    template<typename FilterFunctionType>
-    bool filterIncomingReferences(NOESCAPE const FilterFunctionType&);
-    
+    // Drops each incoming reference for which the filter returns false. Returns true if
+    // none remain: the object then leaves the GC's custody, and if its refcount is zero
+    // it is passed to destroyFunction. A caller whose filter can return false must be
+    // walking the GC's list and remove the object from it when this returns true, or the
+    // list is left pointing at a freed or untracked object.
+    bool filterIncomingReferences(NOESCAPE const Invocable<bool(JSCell*)> auto& filterFunction, NOESCAPE const Invocable<void(T*)> auto& destroyFunction);
+
 private:
     template<typename> friend class GCIncomingRefCountedSet;
 

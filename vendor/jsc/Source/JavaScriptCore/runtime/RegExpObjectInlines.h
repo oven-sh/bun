@@ -482,7 +482,7 @@ ALWAYS_INLINE JSValue collectGlobalAtomMatches(JSGlobalObject* globalObject, JSS
     if (!numberOfMatches)
         return jsNull();
 
-    auto* array = createPatternFilledArray(globalObject, jsString(vm, pattern), numberOfMatches);
+    auto* array = createPatternFilledArray(globalObject, jsString(vm, pattern.impl()), numberOfMatches);
     RETURN_IF_EXCEPTION(scope, { });
 
     scope.release();

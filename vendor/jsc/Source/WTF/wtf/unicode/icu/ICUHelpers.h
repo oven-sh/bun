@@ -69,7 +69,7 @@ constexpr bool isICUMemoryAllocationError(UErrorCode errorCode)
 
 namespace CallBufferProducingFunction {
 
-template<typename CharacterType, size_t inlineCapacity, typename ...ArgumentTypes> auto& findVector(Vector<CharacterType, inlineCapacity>& buffer, ArgumentTypes&&...)
+template<typename CharacterType, size_t inlineCapacity, typename ...ArgumentTypes> auto& findVector(Vector<CharacterType, inlineCapacity>& buffer LIFETIME_BOUND, ArgumentTypes&&...)
 {
     return buffer;
 }

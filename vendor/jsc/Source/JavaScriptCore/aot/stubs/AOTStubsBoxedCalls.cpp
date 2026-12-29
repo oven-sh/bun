@@ -551,7 +551,7 @@ static void emitStringTrim(StubAssembler& jit, GPRReg scratch, JumpList& callsHo
     };
     jit.loadPtr(Address(thisGPR, JSString::offsetOfValue()), characters);
     Jump isRope = jit.branchIfRopeStringImpl(characters);
-    mayChange.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    mayChange.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load32(Address(characters, StringImpl::lengthMemoryOffset()), length);
     mayChange.append(jit.branchTest32(CCallHelpers::Zero, length));
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
@@ -691,7 +691,7 @@ static void emitArraySearch(StubAssembler& jit, GPRReg scratch, JumpList& callsH
     seeksText.link(&jit);
     JumpList hasNoAtom;
     hasNoAtom.append(jit.branchIfRopeStringImpl(searchedText));
-    hasNoAtom.append(jit.branchTest32(CCallHelpers::Zero, Address(searchedText, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom())));
+    hasNoAtom.append(jit.branchTest32(CCallHelpers::Zero, Address(searchedText, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsAtom())));
     Label seeksAtom = jit.label();
     searchForAtom(jit, { searchedText, cursor, end, element, text }, isFound, isAtEnd);
     Label seeksByCharacters = jit.label();
@@ -723,8 +723,8 @@ static void emitArraySearch(StubAssembler& jit, GPRReg scratch, JumpList& callsH
     isFound.append(jit.branchPtr(CCallHelpers::Equal, text, searchedText));
     seeksTextThatIsRope.append(jit.branchIfRopeStringImpl(searchedText));
     JumpList differs;
-    jit.load32(Address(text, StringImpl::flagsOffset()), element);
-    jit.and32(Address(searchedText, StringImpl::flagsOffset()), element);
+    jit.load32(Address(text, StringImpl::hashAndFlagsOffset()), element);
+    jit.and32(Address(searchedText, StringImpl::hashAndFlagsOffset()), element);
     jit.branchTest32(CCallHelpers::NonZero, element, TrustedImm32(flagsOfUniqueTexts)).linkTo(passOver, &jit);
     jit.move(element, flags);
     branchIfCharactersDiffer(jit, { text, searchedText, searchedLength, flags, element }, differs, callsHostFunction);
@@ -809,7 +809,7 @@ static void emitArraySearch(StubAssembler& jit, GPRReg scratch, JumpList& callsH
     namedIsRope.link(&jit);
     loadSubstringCharacters(jit, searched, searchedText, text, searchedLength, hasNoName);
     hasCharacters.link(&jit);
-    hasNoName.append(jit.branchTest32(CCallHelpers::Zero, Address(searchedText, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    hasNoName.append(jit.branchTest32(CCallHelpers::Zero, Address(searchedText, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     findNameOfText(jit, text, searchedLength, element, cursor, searchedText, hasNoName);
     jit.loadPtr(Address(thisGPR, JSObject::butterflyOffset()), cursor);
     jit.jump().linkTo(seeksAtom, &jit);
@@ -1714,8 +1714,8 @@ static void emitStringIncludes(StubAssembler& jit, GPRReg scratch, JumpList& cal
     Jump isLongerThanString = jit.branch32(CCallHelpers::Above, length, lastPlace);
     jit.sub32(length, lastPlace);
     needsOperation.append(jit.branch32(CCallHelpers::AboveOrEqual, lastPlace, TrustedImm32(maxPlacesSearchedInStub)));
-    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(place, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
-    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(soughtCharacters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(place, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(soughtCharacters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(place, StringImpl::dataOffset()), place);
     jit.loadPtr(Address(soughtCharacters, StringImpl::dataOffset()), soughtCharacters);
     jit.addPtr(place, lastPlace);
@@ -2751,7 +2751,7 @@ void generateStringIndexOf(StubAssembler& jit)
     RELEASE_ASSERT(noOverlap(string, sought, characters, length, codeUnit, index, unit));
     JumpList needsOperation;
     auto is16Bit = [&](GPRReg impl) {
-        return jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+        return jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     };
     jit.loadPtr(Address(sought, JSString::offsetOfValue()), codeUnit);
     needsOperation.append(jit.branchIfRopeStringImpl(codeUnit));

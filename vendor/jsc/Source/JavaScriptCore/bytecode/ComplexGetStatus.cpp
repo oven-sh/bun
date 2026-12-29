@@ -31,7 +31,7 @@
 namespace JSC {
 
 ComplexGetStatus ComplexGetStatus::computeFor(
-    Structure* headStructure, const ObjectPropertyConditionSet& conditionSet, UniquedStringImpl* uid)
+    Structure* headStructure, const ObjectPropertyConditionSet& conditionSet, UniquedStringImpl* uid, bool isPrivate)
 {
     // FIXME: We should assert that we never see a structure that
     // getOwnPropertySlotIsImpure() but for which we don't
@@ -40,8 +40,9 @@ ComplexGetStatus ComplexGetStatus::computeFor(
     // https://bugs.webkit.org/show_bug.cgi?id=131810
     
     ASSERT(conditionSet.isValid());
+    ASSERT(!isPrivate || conditionSet.isEmpty());
     
-    if (headStructure->takesSlowPathInDFGForImpureProperty())
+    if (!isPrivate && headStructure->takesSlowPathInDFGForImpureProperty())
         return takesSlowPath();
     
     ComplexGetStatus result;
@@ -68,7 +69,7 @@ ComplexGetStatus ComplexGetStatus::computeFor(
     } else
         result.m_offset = headStructure->getConcurrently(uid, result.m_attributes);
     
-    if (!isValidOffset(result.m_offset))
+    if (!isPrivate && !isValidOffset(result.m_offset))
         return takesSlowPath();
     
     return result;

@@ -130,9 +130,7 @@ static_assert(sizeOfLongBody < reachOfNearCall && numberOfLongBodies * sizeOfLon
 
 static Vector<uint8_t> copyBytes(const TestImage& image)
 {
-    Vector<uint8_t> bytes(image.bytes.span());
-    relocateImage(bytes.mutableSpan(), 0);
-    return bytes;
+    return Vector<uint8_t>(image.bytes.span());
 }
 
 template<typename BuildBytes>
@@ -782,7 +780,7 @@ static void copyHeaderMembers(ImageHeader& copy, const ImageHeader& header)
     copy.size = header.size;
     copy.codeOffset = header.codeOffset;
     copy.codeSize = header.codeSize;
-    copy.address = header.address;
+    copy.unused = header.unused;
     copy.executableSize = header.executableSize;
     copy.formatVersion = header.formatVersion;
     copy.options = header.options;

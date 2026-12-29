@@ -27,7 +27,7 @@
 
 #include "ArrayConstructor.h"
 #include "ArrayPrototype.h"
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "Error.h"
 #include "ExceptionHelpers.h"
 #include "GetVM.h"
@@ -47,7 +47,7 @@ enum class SpeciesConstructResult : uint8_t {
     CreatedObject
 };
 
-ALWAYS_INLINE bool arraySpeciesWatchpointIsValid(VM& vm, JSObject* thisObject)
+ALWAYS_INLINE bool arraySpeciesWatchpointIsValid(VM&, JSObject* thisObject)
 {
     JSGlobalObject* globalObject = thisObject->realmMayBeNull();
     if (!globalObject)
@@ -64,10 +64,34 @@ ALWAYS_INLINE bool arraySpeciesWatchpointIsValid(VM& vm, JSObject* thisObject)
     if (!thisObject->hasCustomProperties())
         return true;
 
-    return !thisObject->hasDirectProperty(globalObject, vm.propertyNames->constructor);
+    return !thisObject->hasDirectProperty(globalObject, Identifiers::constructorAtom());
 }
 
-ALWAYS_INLINE bool arrayMissingIsConcatSpreadable(VM& vm, JSObject* thisObject)
+ALWAYS_INLINE int32_t arrayIndexOfAtomString(JSGlobalObject* globalObject, VM& vm, const WriteBarrier<Unknown>* data, uint32_t length, JSString* searchString, uint32_t index)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    ASSERT(!searchString->isRope() && searchString->getValueImpl()->isAtom());
+    RefPtr impl = searchString->getValueImpl();
+    for (; index < length; ++index) {
+        JSValue value = data[index].get();
+        if (!value || !value.isString())
+            continue;
+        JSString* string = asString(value);
+        if (string->isDefinitelyAtom()) {
+            if (isSameImpl(string->getValueImpl(), impl))
+                return index;
+            continue;
+        }
+        bool isEqual = string == searchString || string->equal(globalObject, searchString);
+        RETURN_IF_EXCEPTION(scope, { });
+        if (isEqual)
+            return index;
+    }
+    return -1;
+}
+
+ALWAYS_INLINE bool arrayMissingIsConcatSpreadable(VM&, JSObject* thisObject)
 {
     JSGlobalObject* globalObject = thisObject->realmMayBeNull();
     if (!globalObject)
@@ -88,7 +112,7 @@ ALWAYS_INLINE bool arrayMissingIsConcatSpreadable(VM& vm, JSObject* thisObject)
     if (!thisObject->hasCustomProperties())
         return true;
 
-    return !thisObject->hasDirectProperty(globalObject, vm.propertyNames->isConcatSpreadableSymbol);
+    return !thisObject->hasDirectProperty(globalObject, Identifiers::isConcatSpreadableSymbol());
 }
 
 ALWAYS_INLINE std::pair<SpeciesConstructResult, JSObject*> speciesConstructArray(JSGlobalObject* globalObject, JSObject* thisObject, uint64_t length)
@@ -110,7 +134,7 @@ ALWAYS_INLINE std::pair<SpeciesConstructResult, JSObject*> speciesConstructArray
         if (isValid) [[likely]]
             return std::pair { SpeciesConstructResult::FastPath, nullptr };
 
-        constructor = thisObject->get(globalObject, vm.propertyNames->constructor);
+        constructor = thisObject->get(globalObject, Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, exceptionResult);
 
         if (constructor == globalObject->arrayConstructor() && globalObject->arraySpeciesWatchpointSet().state() == IsWatched)
@@ -124,7 +148,7 @@ ALWAYS_INLINE std::pair<SpeciesConstructResult, JSObject*> speciesConstructArray
                 return std::pair { SpeciesConstructResult::FastPath, nullptr };
         }
         if (constructor.isObject()) {
-            constructor = constructor.get(globalObject, vm.propertyNames->speciesSymbol);
+            constructor = constructor.get(globalObject, Identifiers::speciesSymbol());
             RETURN_IF_EXCEPTION(scope, exceptionResult);
             if (constructor.isNull())
                 return std::pair { SpeciesConstructResult::FastPath, nullptr };
@@ -155,8 +179,9 @@ ALWAYS_INLINE void setLength(JSGlobalObject* globalObject, VM& vm, JSObject* obj
             return;
         }
         JSArray* array = uncheckedDowncast<JSArray>(obj);
-        // An array with ArrayStorage or with elements frozen in place can have a read-only length, whose unchanged assignment must still throw.
-        if (!hasAnyArrayStorage(array->indexingType()) && array->length() == value && !(isCopyOnWrite(array->indexingMode()) && array->structure()->hasFrozenElementsInPlace()))
+        // Only ArrayStorage and frozen copy-on-write arrays can hold a read-only length, whose unchanged
+        // assignment must still throw.
+        if (!hasAnyArrayStorage(array->indexingType()) && !array->hasFrozenCopyOnWriteButterfly() && array->length() == value && !(isCopyOnWrite(array->indexingMode()) && array->structure()->hasFrozenElementsInPlace()))
             return;
         scope.release();
         array->setLength(globalObject, static_cast<uint32_t>(value), throwException);
@@ -164,7 +189,7 @@ ALWAYS_INLINE void setLength(JSGlobalObject* globalObject, VM& vm, JSObject* obj
     }
     scope.release();
     PutPropertySlot slot(obj, throwException);
-    obj->methodTable()->put(obj, globalObject, vm.propertyNames->length, jsNumber(value), slot);
+    obj->methodTable()->put(obj, globalObject, Identifiers::lengthAtom(), jsNumber(value), slot);
 }
 
 // The shift/unshift function implement the shift/unshift behaviour required
@@ -377,6 +402,7 @@ ALWAYS_INLINE JSString* fastArrayJoin(JSGlobalObject* globalObject, JSObject* th
         if (length > originalLength) [[unlikely]]
             break;
         auto data = butterfly.contiguous().data();
+        StructureID originalStructureID = thisObject->structureID();
         bool holesKnownToBeOK = false;
 
         JSExactLengthJoiner exactLengthJoiner(separator);
@@ -391,7 +417,7 @@ ALWAYS_INLINE JSString* fastArrayJoin(JSGlobalObject* globalObject, JSObject* th
                 if (!withoutSideEffect) {
                     genericCase = true;
                     holesKnownToBeOK = false;
-                    if (thisObject->butterfly() == &butterfly && originalLength == butterfly.publicLength()) [[likely]]
+                    if (thisObject->structureID() == originalStructureID && thisObject->butterfly() == &butterfly && originalLength == butterfly.publicLength()) [[likely]]
                         continue;
                     ++i;
                     goto generalCase;

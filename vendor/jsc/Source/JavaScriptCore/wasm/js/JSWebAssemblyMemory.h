@@ -89,8 +89,6 @@ private:
     RefPtr<ArrayBuffer> m_buffer;
     // How much of the memory has been reported to the collector.
     size_t m_reportedBytes { 0 };
-    // For the collector. Set once, by adopt(); owned by m_memory.
-    Wasm::Memory* m_adoptedMemory { nullptr };
 };
 
 } // namespace JSC

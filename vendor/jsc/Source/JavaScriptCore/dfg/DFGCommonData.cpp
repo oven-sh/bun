@@ -47,11 +47,7 @@ void CommonData::shrinkToFit()
 static Lock pcCodeBlockMapLock;
 inline HashMap<void*, CodeBlock*>& pcCodeBlockMap() WTF_REQUIRES_LOCK(pcCodeBlockMapLock)
 {
-    static LazyNeverDestroyed<HashMap<void*, CodeBlock*>> pcCodeBlockMap;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        pcCodeBlockMap.construct();
-    });
+    static NeverDestroyed<HashMap<void*, CodeBlock*>> pcCodeBlockMap;
     return pcCodeBlockMap;
 }
 
@@ -176,6 +172,14 @@ void CommonData::clearWatchpoints()
     m_watchpoints = FixedVector<CodeBlockJettisoningWatchpoint>();
     m_adaptiveStructureWatchpoints = FixedVector<AdaptiveStructureWatchpoint>();
     m_adaptiveInferredPropertyValueWatchpoints = FixedVector<AdaptiveInferredPropertyValueWatchpoint>();
+}
+
+void CommonData::clearDirectCallLinkInfos()
+{
+    for (auto* callLinkInfo : m_directCallLinkInfos) {
+        callLinkInfo->unlinkWithoutRepatching();
+        callLinkInfo->clearOwner();
+    }
 }
 
 } // namespace JSC::DFG

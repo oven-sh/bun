@@ -27,13 +27,13 @@
 
 namespace JSC {
 
-Ref<AtomStringImpl> Identifier::add8(VM& vm, std::span<const char16_t> s)
+Ref<AtomStringImpl> Identifier::add8(std::span<const char16_t> s)
 {
     if (s.size() == 1) {
         char16_t c = s.front();
         ASSERT(isLatin1(c));
         if (canUseSingleCharacterString(c))
-            return vm.smallStrings.singleCharacterStringRep(c);
+            return *WTF::AtomStrings::singleCharacterAtom(static_cast<Latin1Character>(c)).impl();
     }
     if (s.empty())
         return *static_cast<AtomStringImpl*>(StringImpl::empty());
@@ -42,17 +42,17 @@ Ref<AtomStringImpl> Identifier::add8(VM& vm, std::span<const char16_t> s)
 
 Identifier Identifier::from(VM& vm, unsigned value)
 {
-    return Identifier(vm, vm.numericStrings.add(value));
+    return Identifier(vm.numericStrings.add(value));
 }
 
 Identifier Identifier::from(VM& vm, int value)
 {
-    return Identifier(vm, vm.numericStrings.add(value));
+    return Identifier(vm.numericStrings.add(value));
 }
 
 Identifier Identifier::from(VM& vm, double value)
 {
-    return Identifier(vm, vm.numericStrings.add(value));
+    return Identifier(vm.numericStrings.add(value));
 }
 
 void Identifier::dump(PrintStream& out) const
@@ -67,22 +67,5 @@ void Identifier::dump(PrintStream& out) const
     } else
         out.print("<null identifier>");
 }
-
-#ifndef NDEBUG
-
-void Identifier::checkCurrentAtomStringTable(VM& vm)
-{
-    // Check the identifier table accessible through the threadspecific matches the
-    // vm's identifier table.
-    ASSERT_UNUSED(vm, vm.atomStringTable() == Thread::currentSingleton().atomStringTable());
-}
-
-#else
-
-// These only exists so that our exports are the same for debug and release builds.
-// This would be an RELEASE_ASSERT_NOT_REACHED(), but we're in NDEBUG only code here!
-NO_RETURN_DUE_TO_CRASH void Identifier::checkCurrentAtomStringTable(VM&) { CRASH(); }
-
-#endif
 
 } // namespace JSC

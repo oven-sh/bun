@@ -294,7 +294,7 @@ static JSCellButterfly* bindStar(VM& vm, State& state, JSGlobalObject* realm, St
     JSCellButterfly* bindings = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, static_cast<unsigned>(2 * (entriesOfSource.size() + bindingsOfSource.size())));
 
     unsigned end = 0;
-    UniquedStringImpl* defaultName = vm.propertyNames->defaultKeyword.impl();
+    UniquedStringImpl* defaultName = Identifiers::defaultAtom().impl();
     auto isReExported = [&](UniquedStringImpl* name) {
         return name != defaultName && !namesOfTarget.contains(name);
     };
@@ -509,7 +509,7 @@ static BindingOfStars findBindingOfStar(VM& vm, State& state, Star star, Uniqued
 
 static bool starBindsName(VM& vm, State& state, Star star, UniquedStringImpl* name)
 {
-    return name != vm.propertyNames->defaultKeyword.impl() && findBindingOfStar(vm, state, star, name).field;
+    return name != Identifiers::defaultAtom().impl() && findBindingOfStar(vm, state, star, name).field;
 }
 
 static BindingOfStars findBindingOfStars(VM& vm, State& state, Star last, const LayoutData& layoutOfTarget, UniquedStringImpl* name)
@@ -564,9 +564,9 @@ static bool descriptorsHaveOnlyOwnMembers(JSGlobalObject* realm)
     return realm->propertyDescriptorFastPathWatchpointSet().isStillValid() && realm->objectPrototypeChainIsSane();
 }
 
-static std::optional<bool> sourceOfStarIsMarkedAsESModule(VM& vm, JSGlobalObject* realm, const Object& source)
+static std::optional<bool> sourceOfStarIsMarkedAsESModule(JSGlobalObject* realm, const Object& source)
 {
-    const FieldData* mark = source.fieldNamed(source.state(), vm.propertyNames->__esModule);
+    const FieldData* mark = source.fieldNamed(source.state(), Identifiers::__esModuleAtom());
     if (!mark || mark->isAccessor() || mark->slot.representation() == SlotRepresentation::DeferredClosure)
         return std::nullopt;
     JSValue value = source.read(*mark);
@@ -588,7 +588,7 @@ bool tryAddPendingStar(VM& vm, Object& target, Object& source, FunctionID getter
     if (InternalFieldTuple* pendingStarsOfSource = pendingStarsOf(source)) {
         lastStarOfSource = Star::lastOf(pendingStarsOfSource);
         if (rule & starRuleReusesDescriptors) {
-            std::optional<bool> isMarked = sourceOfStarIsMarkedAsESModule(vm, realm, source);
+            std::optional<bool> isMarked = sourceOfStarIsMarkedAsESModule(realm, source);
             if (!isMarked)
                 return false;
             if (*isMarked)
@@ -679,7 +679,7 @@ JSCellButterfly* snapshotOfPendingStars(VM& vm, const Object& target)
 
 JSValue valueInSnapshotOfPendingStars(VM& vm, const Object& target, JSCellButterfly* snapshot, UniquedStringImpl* name)
 {
-    if (name->isSymbol() || name == vm.propertyNames->defaultKeyword.impl())
+    if (name->isSymbol() || name == Identifiers::defaultAtom().impl())
         return { };
     DeferGCForAWhile deferGC(vm);
     Star last = Star::fromRecord(snapshot->get(lastStarInSnapshot));
@@ -720,7 +720,7 @@ static void listNamesOfStarsWhoseSourcesAreListed(VM& vm, State& state, Star las
     PropertyTable* names = lastListed ? lastListed.namesOfStars() : PropertyTable::create(vm, 0);
     ASSERT(!lastListed || names->size() == lastListed.numberOfNamesUpToHere());
     RuntimeLayoutTable& layouts = state.objects->layouts;
-    UniquedStringImpl* defaultName = vm.propertyNames->defaultKeyword.impl();
+    UniquedStringImpl* defaultName = Identifiers::defaultAtom().impl();
     for (Star star : starsToList | std::views::reverse) {
         forEachNameOfSourceOfStar(vm, state, star, [&](UniquedStringImpl* name) {
             if (name == defaultName)
@@ -801,7 +801,7 @@ std::optional<Object*> sourceOfPendingBinding(VM& vm, const Object& target, Uniq
     if (!searchesLeft)
         return std::nullopt;
     pendingStars->putInternalField(vm, searchesLeftField, jsNumber(searchesLeft - 1));
-    if (name == vm.propertyNames->defaultKeyword.impl())
+    if (name == Identifiers::defaultAtom().impl())
         return nullptr;
     return findBindingOfStars(vm, target.state(), last, target.layout(), name).holderOfField;
 }
@@ -1003,7 +1003,7 @@ Object::ExtraPropertyStoreResult Object::tryStoreExtraProperty(VM& vm, PropertyN
     JSObject* extra = extraProperties();
     ASSERT(!flags.contains(ExtraPropertyStoreFlag::IsKnownToBeAbsent) || !extra || !isValidOffset(extra->structure()->get(vm, name)));
     PropertyOffset offset = extra && !flags.contains(ExtraPropertyStoreFlag::IsKnownToBeAbsent) ? extra->structure()->get(vm, name, attributes) : invalidOffset;
-    if (!isValidOffset(offset) && !isMadeAtRunTime && (parseIndex(name) || name.isPrivateName() || name == vm.propertyNames->underscoreProto))
+    if (!isValidOffset(offset) && !isMadeAtRunTime && (parseIndex(name) || name.isPrivateName() || name == Identifiers::underscoreProtoAtom()))
         return { };
     if (isValidOffset(offset)) {
         if (attributes & (PropertyAttribute::ReadOnly | PropertyAttribute::AccessorOrCustomAccessorOrValue) || (isDefinition && attributes))

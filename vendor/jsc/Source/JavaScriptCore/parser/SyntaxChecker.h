@@ -68,8 +68,7 @@ public:
         SyntaxChecker* m_context;
     };
     
-    SyntaxChecker(VM& vm, void*)
-        : m_vm(vm)
+    SyntaxChecker(VM&, void*)
     {
     }
 
@@ -227,7 +226,7 @@ public:
     {
         bool needsSuperBinding = superBinding == SuperBinding::Needed;
         bool isClassProperty = tag != ClassElementTag::No;
-        return Property(type, PropertyNode::isUnderscoreProtoSetter(m_vm, name, type, needsSuperBinding, isClassProperty));
+        return Property(type, PropertyNode::isUnderscoreProtoSetter(name, type, needsSuperBinding, isClassProperty));
     }
     Property createProperty(int, PropertyNode::Type type, SuperBinding, ClassElementTag)
     {
@@ -456,7 +455,6 @@ public:
     bool hasArgumentsFeature() const { return true; }
 
 private:
-    VM& m_vm;
     int m_topBinaryExpr;
     int m_topUnaryToken;
 };

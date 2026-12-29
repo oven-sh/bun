@@ -507,6 +507,19 @@ sub enableTestOrNot {
     return $state;
 }
 
+sub glibWebKitVersion()
+{
+    my $optionsFile = File::Spec->catfile(sourceDir(), "Source", "cmake", isGtk() ? "OptionsGTK.cmake" : "OptionsWPE.cmake");
+    open(my $handle, '<', $optionsFile) or die "Failed to open $optionsFile: $!";
+    while (my $line = <$handle>) {
+        if ($line =~ /SET_PROJECT_VERSION\((\d+)\s+(\d+)\s+\d+\)/) {
+            close($handle);
+            return { major => $1, minor => $2, subminor => 0 };
+        }
+    }
+    die "No SET_PROJECT_VERSION in $optionsFile";
+}
+
 sub computeFullConfiguration()
 {
     my $platform;
@@ -528,17 +541,10 @@ sub computeFullConfiguration()
     } elsif (index(xcodeSDKPlatformName(), "appletv") != -1) {
         $platform = 'tvos';
         die "No tvOS version specified" if !$version;
-    } elsif (isGtk()) {
-        $platform = 'GTK';
+    } elsif (isGtk() || isWPE()) {
+        $platform = isGtk() ? 'GTK' : 'WPE';
         if (!$version) {
-            chomp($version = `uname -r`);
-            $version = splitVersionString($version);
-        }
-    } elsif (isWPE()) {
-        $platform = 'WPE';
-        if (!$version) {
-            chomp($version = `uname -r`);
-            $version = splitVersionString($version);
+            $version = glibWebKitVersion();
         }
     } elsif (isAnyWindows()) {
         $platform = 'win';

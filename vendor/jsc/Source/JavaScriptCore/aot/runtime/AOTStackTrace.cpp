@@ -92,7 +92,7 @@ static bool isWrittenInJavaScript(BuiltinID builtin)
 static JSFunction* findPrivateGlobalFunction(VM& vm, std::span<const Latin1Character> name)
 {
     const auto& instances = vm.aotState().instances;
-    PrivateSymbolImpl* uid = vm.propertyNames->builtinNames().lookUpPrivateName(name);
+    PrivateSymbolImpl* uid = vm.lookUpPrivateName(name);
     if (!uid || instances.isEmpty())
         return nullptr;
     JSGlobalObject* realm = instances.last()->globalObject;

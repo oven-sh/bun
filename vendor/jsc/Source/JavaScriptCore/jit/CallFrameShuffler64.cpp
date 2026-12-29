@@ -85,10 +85,9 @@ void CallFrameShuffler::emitBox(CachedRecovery& cachedRecovery)
                 cachedRecovery.recovery().gpr(),
                 cachedRecovery.recovery().gpr());
             m_lockedRegisters.add(cachedRecovery.recovery().gpr(), IgnoreVectors);
-            if (tryAcquireNumberTagRegister())
+            if (!isARM64() && tryAcquireNumberTagRegister())
                 m_jit.or64(m_numberTagRegister, cachedRecovery.recovery().gpr());
             else {
-                // We have to do this the hard way
                 m_jit.or64(MacroAssembler::TrustedImm64(JSValue::NumberTag),
                     cachedRecovery.recovery().gpr());
             }

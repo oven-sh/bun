@@ -3888,6 +3888,202 @@ void testInt52RoundTripBinary()
     }
 }
 
+void testInt52RoundTripTree()
+{
+    auto toInt52 = [](Procedure& proc, BasicBlock* root, Value* value) {
+        return root->appendNew<Value>(proc, Shl, Origin(), root->appendNew<Value>(proc, SExt32, Origin(), value), root->appendNew<Const32Value>(proc, Origin(), 12));
+    };
+
+    auto assertNoInt52RoundTripOps = [](Value* rootValue) {
+        Vector<Value*, 16> worklist;
+        worklist.append(rootValue);
+        while (!worklist.isEmpty()) {
+            Value* current = worklist.takeLast();
+            CHECK(current->opcode() != SShr);
+            CHECK(current->opcode() != Shl);
+            CHECK(current->opcode() != SExt32);
+            if (current->opcode() == Trunc)
+                CHECK_EQ(current->child(0)->opcode(), ArgumentReg);
+            for (Value* child : current->children())
+                worklist.append(child);
+        }
+    };
+
+    constexpr int64_t constant1 = 0xfd7046c5000LL;
+    const int64_t alignedConstants[] = {
+        -0x13579bdf000LL,
+        -4096LL,
+        std::numeric_limits<int64_t>::min(),
+        static_cast<int64_t>(0x123456789abcd000ULL),
+    };
+    for (int64_t constant2 : alignedConstants) {
+        auto buildDepth4 = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52Constant1 = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* int52Constant2 = root->appendNew<Const64Value>(proc, Origin(), constant2);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* d3 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant2, d2);
+            Value* d4 = root->appendNew<Value>(proc, Add, Origin(), d3, int52A);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d4, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDepth4(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->opcode(), Return);
+        CHECK(irProc[0]->last()->child(0)->type() == Int32);
+        assertNoInt52RoundTripOps(irProc[0]->last()->child(0));
+
+        Procedure proc;
+        buildDepth4(proc);
+        auto code = compileProc(proc);
+        for (auto lhs : int32Operands()) {
+            for (auto rhs : int32Operands()) {
+                uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(lhs.value)) << 12;
+                uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(rhs.value)) << 12;
+                uint64_t c1 = static_cast<uint64_t>(constant1);
+                uint64_t c2 = static_cast<uint64_t>(constant2);
+                int64_t expected = static_cast<int64_t>((c2 - ((c1 - a) + b)) + a) >> 12;
+                CHECK_EQ(invoke<int32_t>(*code, lhs.value, rhs.value), static_cast<int32_t>(expected));
+            }
+        }
+    }
+
+    {
+        auto buildDag = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52C = toInt52(proc, root, arguments[2]);
+            Value* int52Constant = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* shared = root->appendNew<Value>(proc, Add, Origin(), int52A, int52B);
+            Value* left = root->appendNew<Value>(proc, Sub, Origin(), int52Constant, shared);
+            Value* right = root->appendNew<Value>(proc, Sub, Origin(), int52C, shared);
+            Value* top = root->appendNew<Value>(proc, Add, Origin(), left, right);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), top, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDag(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        Value* reduced = irProc[0]->last()->child(0);
+        CHECK(reduced->type() == Int32);
+        assertNoInt52RoundTripOps(reduced);
+        CHECK_EQ(reduced->opcode(), Add);
+        CHECK_EQ(reduced->child(0)->opcode(), Sub);
+        CHECK_EQ(reduced->child(1)->opcode(), Sub);
+        CHECK_EQ(reduced->child(0)->child(1), reduced->child(1)->child(1));
+
+        Procedure proc;
+        buildDag(proc);
+        auto code = compileProc(proc);
+        for (auto aOp : int32Operands()) {
+            for (auto bOp : int32Operands()) {
+                for (auto cOp : int32Operands()) {
+                    uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(aOp.value)) << 12;
+                    uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(bOp.value)) << 12;
+                    uint64_t c = static_cast<uint64_t>(static_cast<int64_t>(cOp.value)) << 12;
+                    uint64_t c1 = static_cast<uint64_t>(constant1);
+                    uint64_t shared = a + b;
+                    int64_t expected = static_cast<int64_t>((c1 - shared) + (c - shared)) >> 12;
+                    CHECK_EQ(invoke<int32_t>(*code, aOp.value, bOp.value, cOp.value), static_cast<int32_t>(expected));
+                }
+            }
+        }
+    }
+
+    {
+        constexpr int64_t unalignedConstant = constant1 | 0x800;
+        auto buildUnaligned = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* badConst = root->appendNew<Const64Value>(proc, Origin(), unalignedConstant);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), badConst, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d2, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildUnaligned(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->child(0)->opcode(), Trunc);
+        CHECK_EQ(irProc[0]->last()->child(0)->child(0)->opcode(), SShr);
+
+        Procedure proc;
+        buildUnaligned(proc);
+        auto code = compileProc(proc);
+        for (auto lhs : int32Operands()) {
+            for (auto rhs : int32Operands()) {
+                uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(lhs.value)) << 12;
+                uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(rhs.value)) << 12;
+                int64_t expected = static_cast<int64_t>((static_cast<uint64_t>(unalignedConstant) - a) + b) >> 12;
+                CHECK_EQ(invoke<int32_t>(*code, lhs.value, rhs.value), static_cast<int32_t>(expected));
+            }
+        }
+    }
+
+    {
+        constexpr int64_t constant2 = -0x13579bdf000LL;
+        auto buildDepth5 = [&](Procedure& proc) {
+            BasicBlock* root = proc.addBlock();
+            auto arguments = cCallArgumentValues<int32_t, int32_t, int32_t>(proc, root);
+            Value* int52A = toInt52(proc, root, arguments[0]);
+            Value* int52B = toInt52(proc, root, arguments[1]);
+            Value* int52C = toInt52(proc, root, arguments[2]);
+            Value* int52Constant1 = root->appendNew<Const64Value>(proc, Origin(), constant1);
+            Value* int52Constant2 = root->appendNew<Const64Value>(proc, Origin(), constant2);
+            Value* d1 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, int52A);
+            Value* d2 = root->appendNew<Value>(proc, Add, Origin(), d1, int52B);
+            Value* d3 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant2, d2);
+            Value* d4 = root->appendNew<Value>(proc, Add, Origin(), d3, int52C);
+            Value* d5 = root->appendNew<Value>(proc, Sub, Origin(), int52Constant1, d4);
+            Value* result = root->appendNew<Value>(proc, Trunc, Origin(), root->appendNew<Value>(proc, SShr, Origin(), d5, root->appendNew<Const32Value>(proc, Origin(), 12)));
+            root->appendNew<Value>(proc, Return, Origin(), result);
+        };
+
+        Procedure irProc;
+        buildDepth5(irProc);
+        irProc.resetReachability();
+        reduceStrength(irProc);
+        validate(irProc);
+        CHECK_EQ(irProc[0]->last()->child(0)->opcode(), Trunc);
+        CHECK_EQ(irProc[0]->last()->child(0)->child(0)->opcode(), SShr);
+
+        Procedure proc;
+        buildDepth5(proc);
+        auto code = compileProc(proc);
+        for (auto aOp : int32Operands()) {
+            for (auto bOp : int32Operands()) {
+                for (auto cOp : int32Operands()) {
+                    uint64_t a = static_cast<uint64_t>(static_cast<int64_t>(aOp.value)) << 12;
+                    uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(bOp.value)) << 12;
+                    uint64_t c = static_cast<uint64_t>(static_cast<int64_t>(cOp.value)) << 12;
+                    uint64_t c1 = static_cast<uint64_t>(constant1);
+                    uint64_t c2 = static_cast<uint64_t>(constant2);
+                    int64_t expected = static_cast<int64_t>(c1 - ((c2 - ((c1 - a) + b)) + c)) >> 12;
+                    CHECK_EQ(invoke<int32_t>(*code, aOp.value, bOp.value, cOp.value), static_cast<int32_t>(expected));
+                }
+            }
+        }
+    }
+}
+
 // Test that Trunc(SShr(Add(@a, unaligned-constant), $12)) produces the correct
 // result when the constant is not 12-bit aligned. This pattern arises from
 // WebAssembly's i32.wrap_i64(i64.shr_s(i64.add(@a, C), 12)) with arbitrary

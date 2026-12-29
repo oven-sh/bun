@@ -43,7 +43,7 @@ namespace JSC {
 class PerfLog {
     WTF_MAKE_TZONE_ALLOCATED(PerfLog);
     WTF_MAKE_NONCOPYABLE(PerfLog);
-    friend class LazyNeverDestroyed<PerfLog>;
+    friend class NeverDestroyed<PerfLog>;
 public:
     static void log(const UTF8CString& name, MacroAssemblerCodeRef<LinkBufferPtrTag>, std::unique_ptr<IRDumpDebugInfo>&& = nullptr, std::unique_ptr<SourceCodeDumpDebugInfo>&& = nullptr);
 

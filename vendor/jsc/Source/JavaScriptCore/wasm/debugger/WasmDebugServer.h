@@ -103,6 +103,7 @@ public:
 #endif
 
     void trackInstance(JSWebAssemblyInstance*);
+    void notifyVMDestruction(VM&);
 
     void setPort(uint64_t port) { m_port = port; }
 

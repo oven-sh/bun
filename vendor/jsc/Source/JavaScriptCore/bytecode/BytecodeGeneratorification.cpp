@@ -118,14 +118,14 @@ public:
 
     void run();
 
-    NODELETE BytecodeGraph& graph() { return m_graph; }
+    NODELETE BytecodeGraph& graph() LIFETIME_BOUND { return m_graph; }
 
-    NODELETE const Yields& yields() const
+    NODELETE const Yields& yields() const LIFETIME_BOUND
     {
         return m_yields;
     }
 
-    NODELETE Yields& yields()
+    NODELETE Yields& yields() LIFETIME_BOUND
     {
         return m_yields;
     }

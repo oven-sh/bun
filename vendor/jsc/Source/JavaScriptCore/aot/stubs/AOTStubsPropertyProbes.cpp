@@ -18,7 +18,6 @@
 #include "AOTPropertyCachesFront.h"
 #include "AOTRuntimeTable.h"
 #include "AOTStubsBarriers.h"
-#include "AOTStubsConstants.h"
 #include "AOTStubsField.h"
 #include "AOTStubsKeyed.h"
 #include "AOTStubsPropertyExtraProperties.h"
@@ -1773,54 +1772,15 @@ void loadProgramSymbol(StubAssembler& jit, GPRReg identifierNumber, GPRReg uid, 
 
 void loadIdentifier(StubAssembler& jit, GPRReg identifierNumber, GPRReg uid, JumpList& isNotCreated)
 {
-    static_assert(sizeof(UniquedStringImpl) == 3u << CCallHelpers::TimesEight);
-    std::optional<OwnedScratchRegister> ownedScratch;
-    ownedScratch.emplace(jit);
-    const GPRReg scratch = ownedScratch->gpr();
-    RELEASE_ASSERT(noOverlap(identifierNumber, uid, scratch, instanceGPR));
-    JumpList isAtomOfImage;
-    if (jit.options().isPositionIndependent) {
-        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.lazyStringHeaderOffsets)), scratch);
-        jit.load32(BaseIndex(scratch, identifierNumber, CCallHelpers::TimesFour), uid);
-        ownedScratch.reset();
-        isAtomOfImage.append(jit.branchTest32(CCallHelpers::NonZero, uid));
-
-        std::array<GPRReg, 3> spare;
-        size_t numberOfSpares = 0;
-        for (StubRegister candidate : { StubRegister::T10, StubRegister::T11, StubRegister::T12, StubRegister::T13, StubRegister::T14 }) {
-            if (numberOfSpares < spare.size() && noOverlap(gprOf(candidate), identifierNumber, uid, scratch))
-                spare[numberOfSpares++] = gprOf(candidate);
-        }
-        RELEASE_ASSERT(numberOfSpares == spare.size());
-        jit.preserving(spare, [&] {
-            const auto [record, lazyHeaders, word] = spare;
-            JumpList cannot;
-            jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.headers)), lazyHeaders);
-            createLazyHeader(jit, { identifierNumber, record, uid, lazyHeaders, word }, 0, cannot);
-            Jump isCreated = jit.jump();
-            cannot.link(&jit);
-            jit.move(TrustedImm32(0), uid);
-            isCreated.link(&jit);
-        });
-        isAtomOfImage.append(jit.branchTest32(CCallHelpers::NonZero, uid));
-    } else {
-        jit.getEffectiveAddress(BaseIndex(identifierNumber, identifierNumber, CCallHelpers::TimesTwo), uid);
-        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.programIdentifiers)), scratch);
-        jit.getEffectiveAddress(BaseIndex(scratch, uid, CCallHelpers::TimesEight), uid);
-        ownedScratch.reset();
-        isAtomOfImage.append(jit.branchTest32(CCallHelpers::NonZero, Address(uid, StringImpl::lengthMemoryOffset())));
-    }
-
+    static_assert(sizeof(IdentifierSlot) == 1u << CCallHelpers::TimesEight);
+    RELEASE_ASSERT(noOverlap(identifierNumber, uid, instanceGPR));
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierSlots)), uid);
+    jit.loadPtr(BaseIndex(uid, identifierNumber, CCallHelpers::TimesEight), uid);
+    Jump isFilled = jit.branchTestPtr(CCallHelpers::NonZero, uid);
+    // The slot of a private name of a class or of a created symbol stays empty: such a name is of one VM or realm, whose table of symbols has it.
+    // Any other name is in no such table, so the caller leaves to C++ with the number, and the slot is filled there.
     loadProgramSymbol(jit, identifierNumber, uid, isNotCreated);
-    if (jit.options().isPositionIndependent) {
-        Jump isSymbol = jit.jump();
-
-        isAtomOfImage.link(&jit);
-        jit.add64(Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.headers)), uid);
-        isSymbol.link(&jit);
-    } else {
-        isAtomOfImage.link(&jit);
-    }
+    isFilled.link(&jit);
 }
 
 void findHashedSlot(StubAssembler& jit, SlotAccess access, const HashedProbeRegisters& r, JumpList& miss)

@@ -40,10 +40,10 @@ public:
 
     ~BulkMemoryValue() final;
 
-    const HeapRange& readRange() const { return m_readRange; }
+    const HeapRange& readRange() const LIFETIME_BOUND { return m_readRange; }
     void setReadRange(const HeapRange& range) { m_readRange = range; }
 
-    const HeapRange& writeRange() const { return m_writeRange; }
+    const HeapRange& writeRange() const LIFETIME_BOUND { return m_writeRange; }
     void setWriteRange(const HeapRange& range) { m_writeRange = range; }
 
     // A GC safe MemoryMove or MemoryFill64 writes whole, 8-byte aligned words, so a concurrent

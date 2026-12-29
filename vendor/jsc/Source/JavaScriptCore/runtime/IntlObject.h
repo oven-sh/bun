@@ -157,9 +157,9 @@ FOR_EACH_CACHED_CALENDAR_ID(DECLARE_CALENDAR_ID)
 JS_EXPORT_PRIVATE std::optional<TimeZoneID> intlResolveTimeZoneID(StringView);
 
 // Same lookup as intlResolveTimeZoneID, but additionally returns the
-// case-normalized accepted identifier (the [[Identifier]] in spec terms — for
+// case-normalized accepted identifier (the [[Identifier]] in spec terms -- for
 // Backward links such as "Asia/Calcutta" this is "Asia/Calcutta", not the
-// primary "Asia/Kolkata"). The identifier is an immortal static string.
+// primary "Asia/Kolkata").
 struct AvailableNamedTimeZone {
     TimeZoneID id;
     String identifier;
@@ -180,7 +180,7 @@ String intlStringOption(JSGlobalObject*, JSObject* options, PropertyName, std::i
 unsigned intlNumberOption(JSGlobalObject*, JSObject* options, PropertyName, unsigned minimum, unsigned maximum, unsigned fallback);
 unsigned intlDefaultNumberOption(JSGlobalObject*, JSValue, PropertyName, unsigned minimum, unsigned maximum, unsigned fallback);
 Vector<char, 32> localeIDBufferForLanguageTagWithNullTerminator(const ASCIICString&);
-String languageTagForLocaleID(const char*, bool isImmortal = false);
+String languageTagForLocaleID(const char*);
 Vector<String> canonicalizeLocaleList(JSGlobalObject*, JSValue locales);
 
 using ResolveLocaleOptions = std::array<std::optional<String>, numberOfRelevantExtensionKeys>;

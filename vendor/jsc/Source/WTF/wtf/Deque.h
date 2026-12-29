@@ -43,7 +43,7 @@ template<typename T, size_t inlineCapacity> class DequeIteratorBase;
 template<typename T, size_t inlineCapacity> class DequeIterator;
 template<typename T, size_t inlineCapacity> class DequeConstIterator;
 
-template<typename T, size_t inlineCapacity> class Deque final {
+template<typename T, size_t inlineCapacity> class WTF_OWNER_TYPE Deque final {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Deque);
 public:
     typedef T ValueType;
@@ -79,12 +79,12 @@ public:
     
     template<typename U> bool contains(const U&) const;
 
-    T& first() LIFETIME_BOUND { return m_buffer.capacitySpan()[m_start]; }
-    const T& first() const LIFETIME_BOUND { return m_buffer.capacitySpan()[m_start]; }
+    T& first() LIFETIME_BOUND { RELEASE_ASSERT(!isEmpty()); return m_buffer.capacitySpan()[m_start]; }
+    const T& first() const LIFETIME_BOUND { RELEASE_ASSERT(!isEmpty()); return m_buffer.capacitySpan()[m_start]; }
     T takeFirst();
 
-    T& last() LIFETIME_BOUND { return m_buffer.capacitySpan()[(m_end - 1) & m_capacityMask]; }
-    const T& last() const LIFETIME_BOUND { return m_buffer.capacitySpan()[(m_end - 1) & m_capacityMask]; }
+    T& last() LIFETIME_BOUND { RELEASE_ASSERT(!isEmpty()); return m_buffer.capacitySpan()[(m_end - 1) & m_capacityMask]; }
+    const T& last() const LIFETIME_BOUND { RELEASE_ASSERT(!isEmpty()); return m_buffer.capacitySpan()[(m_end - 1) & m_capacityMask]; }
     T takeLast();
 
     void append(T&& value) { append<T>(std::forward<T>(value)); }

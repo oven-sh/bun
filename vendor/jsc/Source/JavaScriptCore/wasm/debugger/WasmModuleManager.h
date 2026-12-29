@@ -57,6 +57,7 @@ public:
     ~ModuleManager() = default;
 
     void registerInstance(JSWebAssemblyInstance*);
+    void unregisterInstancesOf(VM&);
     JSWebAssemblyInstance* jsInstance(uint32_t instanceId);
     uint32_t nextInstanceId() const;
 
@@ -76,13 +77,14 @@ private:
 
     // Drops entries whose instance has been collected, flagging the library removal for LLDB.
     void sweepDeadInstances() WTF_REQUIRES_LOCK(m_lock);
+    void forgetInstance(uint32_t instanceId) WTF_REQUIRES_LOCK(m_lock);
     // Amortized cleanup mechanism (matches ThreadSafeWeakHashSet behavior).
     void amortizedCleanupIfNeeded() WTF_REQUIRES_LOCK(m_lock);
 
     mutable Lock m_lock;
     IdToInstance m_instanceIdToInstance WTF_GUARDED_BY_LOCK(m_lock);
     InstanceIdSet m_unnotifiedInstanceIds WTF_GUARDED_BY_LOCK(m_lock); // Instance IDs not yet seen by LLDB; cleared by notifyLibraryRequeryComplete() after each qXfer:libraries:read reply
-    Vector<uint32_t> m_collectedInstanceIds WTF_GUARDED_BY_LOCK(m_lock); // Swept instance IDs awaiting takeCollectedInstanceIds()
+    Vector<uint32_t> m_collectedInstanceIds WTF_GUARDED_BY_LOCK(m_lock); // IDs of swept instances, and of instances whose VM is being destroyed, awaiting takeCollectedInstanceIds()
     bool m_hasPendingLibraryRemovals WTF_GUARDED_BY_LOCK(m_lock) { false }; // True when an instance went away but LLDB hasn't been notified yet
 
     uint32_t m_nextInstanceId WTF_GUARDED_BY_LOCK(m_lock) { 0 };

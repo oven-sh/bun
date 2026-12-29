@@ -272,7 +272,7 @@ public:
         makeHeapTopForTupleNode(edge.node(), index);
     }
 
-    Operands<AbstractValue>& variablesForDebugging();
+    Operands<AbstractValue>& variablesForDebugging() LIFETIME_BOUND;
 
     unsigned size() const { return m_variables.size(); }
     unsigned numberOfArguments() const { return m_variables.numberOfArguments(); }

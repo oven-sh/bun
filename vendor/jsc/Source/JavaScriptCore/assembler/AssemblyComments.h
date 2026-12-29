@@ -109,7 +109,7 @@ public:
         if (it2 == map.end())
             return { };
 
-        return { it2->value.isolatedCopy() };
+        return { it2->value };
     }
 
     AssemblyCommentRegistry() = default;

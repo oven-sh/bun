@@ -95,15 +95,15 @@ void JSAPIGlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globa
 
 static std::expected<URL, String> computeValidImportSpecifier(const URL& base, const String& specifier)
 {
-    URL absoluteURL(specifier);
+    URL absoluteURL(specifier.impl());
     if (absoluteURL.isValid())
         return absoluteURL;
 
     if (!specifier.startsWith('/') && !specifier.startsWith("./"_s) && !specifier.startsWith("../"_s))
-        return makeUnexpected(makeString("Module specifier: "_s, specifier, " does not start with \"/\", \"./\", or \"../\". Referenced from: "_s, base.string()));
+        return makeUnexpected(makeString("Module specifier: "_s, specifier, " does not start with \"/\", \"./\", or \"../\". Referenced from: "_s, protect(base.string())));
 
     if (specifier.startsWith('/')) {
-        absoluteURL = URL(URL("file://"_s), specifier);
+        absoluteURL = URL(URL("file://"_s), specifier.impl());
         if (absoluteURL.isValid())
             return absoluteURL;
     }
@@ -112,12 +112,12 @@ static std::expected<URL, String> computeValidImportSpecifier(const URL& base, c
         return makeUnexpected("Could not determine the base URL for loading."_s);
 
     if (!base.isValid())
-        return makeUnexpected(makeString("Referrering script's url is not valid: "_s, base.string()));
+        return makeUnexpected(makeString("Referrering script's url is not valid: "_s, protect(base.string())));
 
-    absoluteURL = URL(base, specifier);
+    absoluteURL = URL(base, specifier.impl());
     if (absoluteURL.isValid())
         return absoluteURL;
-    return makeUnexpected(makeString("Could not form valid URL from identifier and base. Tried:"_s, absoluteURL.string()));
+    return makeUnexpected(makeString("Could not form valid URL from identifier and base. Tried:"_s, protect(absoluteURL.string())));
 }
 
 Identifier JSAPIGlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSModuleLoader*, JSValue key, JSValue referrer, RefPtr<ScriptFetcher>, bool)
@@ -131,18 +131,18 @@ Identifier JSAPIGlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, 
 
     URL base;
     if (JSString* referrerString = dynamicDowncast<JSString>(referrer)) {
-        String value = referrerString->value(globalObject);
+        auto value = referrerString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
         // It can be invalid URL because dynamic-import will be resolved with caller's source origin (this becomes referrer), and it can be non valid URL.
         // But this is handled well in computeValidImportSpecifier.
-        base = URL { { }, value };
+        base = URL { { }, value->get() };
     }
 
     auto result = computeValidImportSpecifier(base, name);
     if (result)
-        return Identifier::fromString(vm, result.value().string());
+        return Identifier::fromString(vm, String { result.value().string() });
 
-    throwVMError(globalObject, scope, createError(globalObject, result.error()));
+    throwVMError(globalObject, scope, createError(globalObject, result.error().impl()));
     return { };
 }
 
@@ -161,7 +161,7 @@ JSPromise* JSAPIGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObj
     Identifier originURL;
     if (const String& originString = sourceOrigin.string(); !originString.isNull())
         originURL = Identifier::fromString(vm, originString);
-    auto result = importModule(globalObject, Identifier::fromString(vm, specifier), originURL, WTF::move(fetchParams), nullptr, phase);
+    auto result = importModule(globalObject, Identifier::fromString(vm, String { specifier->get() }), originURL, WTF::move(fetchParams), nullptr, phase);
     RETURN_IF_EXCEPTION(scope, reject(scope));
     return result;
 }
@@ -192,7 +192,7 @@ JSPromise* JSAPIGlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject, JS
         id script = valueToObject(context, toRef(globalObject, callFrame->argument(0)));
 
         auto rejectPromise = [&] (String message) {
-            promise->reject(vm, createTypeError(globalObject, message));
+            promise->reject(vm, createTypeError(globalObject, message.impl()));
             return encodedJSUndefined();
         };
 
@@ -236,10 +236,10 @@ JSObject* JSAPIGlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     JSObject* metaProperties = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    metaProperties->putDirect(vm, Identifier::fromString(vm, "filename"_s), key);
+    metaProperties->putDirect(vm, Identifiers::filenameAtom(), key);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    metaProperties->putDirect(vm, JSC::Identifier::fromString(vm, "url"_s), key);
+    metaProperties->putDirect(vm, JSC::Identifiers::urlAtom(), key);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     return metaProperties;

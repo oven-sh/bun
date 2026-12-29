@@ -33,7 +33,6 @@ static_assert(std::is_same_v<decltype(Wire::TargetOptions::featuresRetainedByNam
 
 static_assert(numberOfEnumerators<Architecture> <= 256);
 static_assert(numberOfEnumerators<ReferenceWidth> <= 256);
-static_assert(numberOfEnumerators<ImageForm> <= 256);
 
 static_assert(CompileAction { } == CompileAction::Compile);
 static_assert(ReferenceWidth { } == ReferenceWidth::Wide);
@@ -48,7 +47,7 @@ static constexpr bool hasOnlyKnownFeatures(uint64_t features)
 
 bool RecordedOptions::isCompatibleWithProcess() const
 {
-    if (architecture != static_cast<uint8_t>(hostArchitecture()) || form() != imageFormOfThisRuntime())
+    if (architecture != static_cast<uint8_t>(hostArchitecture()))
         return false;
     if (!hasOnlyKnownFeatures(targetFeatures))
         return false;
@@ -141,9 +140,11 @@ private:
         options.recorded.architecture = static_cast<uint8_t>(architecture);
         options.recorded.targetFeatures = features;
         options.recorded.referenceWidth = static_cast<uint8_t>(target.referenceWidth);
-        options.recorded.imageForm = static_cast<uint8_t>(target.imageForm);
-        if (target.reserved)
-            reportInvalid(target.reserved);
+        // By reference: reportInvalid() names a word by its place in the options.
+        for (const uint32_t& word : target.reserved) {
+            if (word)
+                reportInvalid(word);
+        }
     }
 
     void readChecks(CompileOptions& options)
@@ -235,7 +236,6 @@ Wire::CompileOptions makeDefaultCompileOptions()
     options.threadCount = std::clamp<unsigned>(WTF::numberOfProcessorCores(), 1, std::min<unsigned>(Limits::maxWorkers, mostUsefulThreads));
     options.target.architecture = hostArchitecture();
     options.target.features = CPUFeatureSet::buildTarget().bits();
-    options.target.imageForm = imageFormOfThisRuntime();
     options.sizeClassProgression = Options::sizeClassProgressionForCompiledCode;
     return options;
 }

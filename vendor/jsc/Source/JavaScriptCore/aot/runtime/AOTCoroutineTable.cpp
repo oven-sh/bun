@@ -443,7 +443,7 @@ Structure* CoroutineTable::structureOfGeneratorsOfLibrary(VM& vm, bool isAsync)
         return nullptr;
     JSObject* holder = isAsync ? static_cast<JSObject*>(realm->asyncGeneratorFunctionPrototype()) : realm->generatorFunctionPrototype();
     auto isPrototypeOfStructure = [&](JSValue held) { return held == structure->storedPrototype(); };
-    auto watch = PropertyValueWatchpoint::tryWatch(vm, holder, vm.propertyNames->prototype.impl(), isPrototypeOfStructure, [](PropertyValueWatchpoint& fired) {
+    auto watch = PropertyValueWatchpoint::tryWatch(vm, holder, Identifiers::prototypeAtom().impl(), isPrototypeOfStructure, [](PropertyValueWatchpoint& fired) {
         fired.owner<Instance>().coroutines.structureIDsOfGeneratorsOfLibrary[fired.number()] = 0;
     }, &m_instance, isAsync);
     if (!watch)

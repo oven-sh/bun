@@ -31,6 +31,7 @@
 #include "AOTGlobalBindings.h"
 #include "AOTHeapCacheRegistry.h"
 #include "AOTHeapHooks.h"
+#include "AOTIdentifierTable.h"
 #include "AOTImage.h"
 #include "AOTImageLoading.h"
 #include "AOTMembersLeftOut.h"
@@ -243,7 +244,7 @@ static void fillStubReturnAddresses(Instance& instance, const Image& image)
     }
 }
 
-static void fillImageWords(Instance& instance, VM& vm, const Image& image, ProgramIdentifiers& identifiers)
+static void fillImageWords(Instance& instance, const Image& image, ProgramIdentifiers& identifiers)
 {
     ImageWords& words = instance.image;
     words.code = image.code().data();
@@ -263,14 +264,22 @@ static void fillImageWords(Instance& instance, VM& vm, const Image& image, Progr
     words.regExpCode = image.regExpCode().data();
     words.functionSteps = image.functionStarts().steps();
     words.functionStartGroups = image.functionStarts().groups();
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     words.stringRecords = image.text().stringRecords().data();
     words.lazyStringHeaderOffsets = image.text().lazyHeaderOffsets();
-    instance.lazyStrings = { image.text().lazyHeaders(), image.text().lazyHeadersCapacity() };
-#else
-    words.programIdentifiers = vm.aotState().identifiers->identifiers();
-    words.sizeOfProgramIdentifiers = static_cast<uint64_t>(vm.aotState().identifiers->count()) * sizeof(UniquedStringImpl);
-#endif
+    instance.lazyStrings = { image.text().lazyHeaders(), 0 };
+    words.identifierSlots = image.text().identifierSlots();
+    IdentifierTable identifiersByHash(image.programTables().identifiersByHash());
+    if (identifiersByHash.isEmpty())
+        identifiersByHash = IdentifierTable(IdentifierTable::wordsOfEmptyTable());
+    const IdentifierTable::Header& header = identifiersByHash.header();
+    words.identifierProbe = {
+        .slots = identifiersByHash.slots().data(),
+        .displacements = identifiersByHash.displacements().data(),
+        .numberOfSlots = header.numberOfSlots,
+        .bucketMask = header.numberOfBuckets - 1,
+        .numberMask = (uint64_t { 1 } << header.numberBits) - 1,
+        .entryPerHashUnit = uint64_t { 1 } << header.numberBits,
+    };
     static_assert(sizeof(ImageStringWord) == sizeof(uint32_t));
     words.endOfIdentifiers = image.header().numbers.endOfIdentifiers;
     words.stringWords = std::bit_cast<const uint32_t*>(std::bit_cast<uintptr_t>(image.section<uint32_t>(ImageSection::Strings).data()) - words.endOfIdentifiers * sizeof(uint32_t));
@@ -461,7 +470,7 @@ Instance* reserveInstance(JSGlobalObject* realm)
     Instance* instance = reserveMemory(*vmState.pages, image);
     instance->program = &image;
     fillHeaderAndPrefix(*instance, vm, realm);
-    fillImageWords(*instance, vm, image, *identifiers);
+    fillImageWords(*instance, image, *identifiers);
     fillMethodTable(*instance, image);
     instance->siteAnswers()[0] = SiteAnswers::forPlacesWithout();
     instance->propertyCaches.firstWordOfWideAnswers = InstanceLayout::bytesReservedForSiteAnswers / sizeof(uint64_t);
@@ -1085,7 +1094,7 @@ void VMState::attachImage(VM& vm)
     size_t sizeOfPages = sizeOfPagesAtStart(*image);
     size_t sizeOfRegExpMatchOutput = 2 * (maxGroupsInRegExpMatchOutput + 1);
     sizeOfRegExpMatchOutput = std::max<size_t>(sizeOfRegExpMatchOutput, image->header().counts.maxRegExpOutputSize);
-    RELEASE_ASSERT(vm.structureStructure && !vm.structureRareDataStructure);
+    RELEASE_ASSERT(vm.structureStructure);
 
     structureIDBase = JSC::structureIDBase();
     vm.updateSoftReservedZoneSize(Options::softReservedZoneSize() + BuiltinCells::stackKeptFromProgram);
@@ -1459,13 +1468,29 @@ static std::pair<uint8_t*, size_t> takePagesOfThread() { return { }; }
 #endif
 #endif
 
+static void keepSmallPages(void* pages, size_t bytes)
+{
+#if OS(LINUX)
+    while (madvise(pages, bytes, MADV_NOHUGEPAGE) == -1 && errno == EAGAIN) { }
+#else
+    UNUSED_PARAM(pages);
+    UNUSED_PARAM(bytes);
+#endif
+}
+
+// The pages are written a few words at a time. Where the system gives huge pages to every mapping, the first write to one
+// would take 2 MiB of memory.
 void* tryReserveGuardedPages(size_t bytes, OSAllocator::Usage usage)
 {
+    void* pages = nullptr;
 #if ENABLE(AOT_GUARDED_PAGES) && OS(LINUX) && CPU(ADDRESS64)
-    if (void* pages = tryReserveGuardedPagesAtRandomAddress(bytes, usage))
-        return pages;
+    pages = tryReserveGuardedPagesAtRandomAddress(bytes, usage);
 #endif
-    return OSAllocator::tryReserveAndCommit(bytes, usage, nullptr, true, false, false, guardPagesOnEachEnd);
+    if (!pages)
+        pages = OSAllocator::tryReserveAndCommit(bytes, usage, nullptr, true, false, false, guardPagesOnEachEnd);
+    if (pages)
+        keepSmallPages(pages, bytes);
+    return pages;
 }
 
 void* reserveGuardedPages(size_t bytes, OSAllocator::Usage usage)
@@ -1478,16 +1503,6 @@ void* reserveGuardedPages(size_t bytes, OSAllocator::Usage usage)
 void releaseGuardedPages(void* pages, size_t bytes)
 {
     OSAllocator::releaseDecommitted(pages, bytes, guardPagesOnEachEnd);
-}
-
-static void keepSmallPages(void* pages, size_t bytes)
-{
-#if OS(LINUX)
-    while (madvise(pages, bytes, MADV_NOHUGEPAGE) == -1 && errno == EAGAIN) { }
-#else
-    UNUSED_PARAM(pages);
-    UNUSED_PARAM(bytes);
-#endif
 }
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(PagesOfVM);
@@ -1529,10 +1544,7 @@ void* PagesOfVM::tryAllocate(size_t bytes)
     bytes = roundUpToMultipleOf(pageSize(), bytes);
     if (bytes <= m_size - m_used)
         return m_start + std::exchange(m_used, m_used + bytes);
-    void* pages = tryReserveGuardedPages(bytes);
-    if (pages)
-        keepSmallPages(pages, bytes);
-    return pages;
+    return tryReserveGuardedPages(bytes);
 }
 
 void* PagesOfVM::allocate(size_t bytes)
@@ -1540,9 +1552,7 @@ void* PagesOfVM::allocate(size_t bytes)
     bytes = roundUpToMultipleOf(pageSize(), bytes);
     if (bytes <= m_size - m_used)
         return m_start + std::exchange(m_used, m_used + bytes);
-    void* pages = reserveGuardedPages(bytes);
-    keepSmallPages(pages, bytes);
-    return pages;
+    return reserveGuardedPages(bytes);
 }
 
 void PagesOfVM::release(void* pages, size_t bytes)

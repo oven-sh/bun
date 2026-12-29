@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "JSGlobalObject.h"
 #include "JSObjectInlines.h"
 #include "RegExpObject.h"
@@ -29,7 +29,7 @@
 
 namespace JSC {
 
-ALWAYS_INLINE bool regExpExecWatchpointIsValid(VM& vm, JSGlobalObject* globalObject, JSObject* thisObject)
+ALWAYS_INLINE bool regExpExecWatchpointIsValid(VM&, JSGlobalObject* globalObject, JSObject* thisObject)
 {
     RegExpPrototype* regExpPrototype = globalObject->regExpPrototype();
 
@@ -43,7 +43,7 @@ ALWAYS_INLINE bool regExpExecWatchpointIsValid(VM& vm, JSGlobalObject* globalObj
     if (!thisObject->hasCustomProperties())
         return true;
 
-    return !thisObject->hasDirectProperty(globalObject, vm.propertyNames->exec);
+    return !thisObject->hasDirectProperty(globalObject, Identifiers::execAtom());
 }
 
 inline Structure* RegExpPrototype::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)

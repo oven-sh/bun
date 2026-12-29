@@ -298,7 +298,7 @@ bool mayHaveLazyProperty(VM& vm, JSCell* cell, UniquedStringImpl* uid, LookupPos
 {
     if (cell->type() == ErrorInstanceType)
         return ErrorInstance::isLazilyMaterialized(vm, uid);
-    if (uid == vm.propertyNames->length || uid == vm.propertyNames->name || uid == vm.propertyNames->prototype)
+    if (uid == Identifiers::lengthAtom() || uid == Identifiers::nameAtom() || uid == Identifiers::prototypeAtom())
         return true;
     if (isSlimClosureType(cell->type()))
         return position == LookupPosition::PrototypeChain;
@@ -307,7 +307,7 @@ bool mayHaveLazyProperty(VM& vm, JSCell* cell, UniquedStringImpl* uid, LookupPos
     auto* closure = uncheckedDowncast<Closure>(cell);
     if (!closure->kind().isConstructor)
         return false;
-    return !closure->classData() || !closure->getDirect(vm, vm.propertyNames->prototype) || closure->canHoldStaticFieldInVariable(uid);
+    return !closure->classData() || !closure->getDirect(vm, Identifiers::prototypeAtom()) || closure->canHoldStaticFieldInVariable(uid);
 }
 
 static JSC_DECLARE_CUSTOM_GETTER(closurePrototypeProperty);
@@ -347,7 +347,7 @@ bool Closure::isLazyClassObject() const
 bool Closure::isLazyClassObjectOf(const LayoutData& layout) const
 {
     const LayoutData* classLayout = &layout;
-    if (!classLayout->createsClassObjectOnMutation || getDirect(vm(), vm().propertyNames->prototype))
+    if (!classLayout->createsClassObjectOnMutation || getDirect(vm(), Identifiers::prototypeAtom()))
         return false;
     const ClassTable& classes = state().objects->classes;
     return classLayout->createsClassObjectOnMutation && (classLayout->createsPrototypeBeforeClassObject || classes.classPrototypeIfExists(*classLayout) || classes.prototypeAwaitsFirstTouch(*classLayout));
@@ -419,11 +419,11 @@ void Closure::initializeClassObject(VM& vm, JSObject* parent, JSObject* prototyp
         if (butterfly())
             nukeStructureAndSetButterfly(vm, structureID(), nullptr);
         setStructure(vm, own);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         return;
     }
 
-    ASSERT(shared->transitionPropertyName() == vm.propertyNames->prototype.impl());
+    ASSERT(shared->transitionPropertyName() == Identifiers::prototypeAtom().impl());
     bool wasPrototype = mayBePrototype();
     nukeStructureAndSetButterfly(vm, structureID(), Butterfly::create(vm, this, shared));
     setStructure(vm, shared);
@@ -434,19 +434,19 @@ void Closure::initializeClassObject(VM& vm, JSObject* parent, JSObject* prototyp
 
 JSValue Closure::prototypeProperty(VM& vm)
 {
-    if (JSValue stored = getDirect(vm, vm.propertyNames->prototype))
+    if (JSValue stored = getDirect(vm, Identifiers::prototypeAtom()))
         return stored;
     if (isLazyClassObject())
         return state().objects->classes.classPrototype(vm, *classData());
     ensurePrototypeProperty(vm);
-    return getDirect(vm, vm.propertyNames->prototype);
+    return getDirect(vm, Identifiers::prototypeAtom());
 }
 
 static JSObject* createPrototypeObjectOfFunction(VM& vm, JSGlobalObject* globalObject, JSObject* function)
 {
     PropertyOffset offset;
     Structure* structure = Structure::becomePrototypeTransition(vm, globalObject->objectStructureForObjectConstructor());
-    structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->constructor, static_cast<unsigned>(PropertyAttribute::DontEnum), offset);
+    structure = Structure::addPropertyTransition(vm, structure, Identifiers::constructorAtom(), static_cast<unsigned>(PropertyAttribute::DontEnum), offset);
     JSObject* prototype = constructEmptyObject(vm, structure);
     prototype->putDirectOffset(vm, offset, function);
     countEvent(vm, RuntimeCounterID::PrototypeObjectsOfFunctionsCreated);
@@ -455,10 +455,10 @@ static JSObject* createPrototypeObjectOfFunction(VM& vm, JSGlobalObject* globalO
 
 bool Closure::ensurePrototypeProperty(VM& vm)
 {
-    if (getDirect(vm, vm.propertyNames->prototype))
+    if (getDirect(vm, Identifiers::prototypeAtom()))
         return true;
     ensureClassObject(vm);
-    if (getDirect(vm, vm.propertyNames->prototype))
+    if (getDirect(vm, Identifiers::prototypeAtom()))
         return true;
     if (kind().isConstructor || !FunctionTables::hasPrototypePropertyAtCreation(kind()))
         return false;
@@ -471,7 +471,7 @@ bool Closure::ensurePrototypeProperty(VM& vm)
         prototype = constructEmptyObject(globalObject, kind().isAsync ? static_cast<JSObject*>(globalObject->asyncGeneratorPrototype()) : globalObject->generatorPrototype());
     else
         prototype = createPrototypeObjectOfFunction(vm, globalObject, this);
-    putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    putDirect(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
     state().objects->classes.didCreatePrototypePropertyOf(this);
     state().objects->closures.didGivePrototypePropertyTo(vm, this);
     return true;
@@ -481,11 +481,11 @@ bool Closure::tryCreatePrototypeProperty(VM& vm, JSValue value)
 {
     if (classData() || kind().isConstructor || kind().isGenerator || !FunctionTables::hasPrototypePropertyAtCreation(kind()))
         return false;
-    if (!structure()->isStructureExtensible() || getDirect(vm, vm.propertyNames->prototype) || !state().objects->classes.definesNoClassOf(state().objects->classes.functionOfOwnClosure(*this)))
+    if (!structure()->isStructureExtensible() || getDirect(vm, Identifiers::prototypeAtom()) || !state().objects->classes.definesNoClassOf(state().objects->classes.functionOfOwnClosure(*this)))
         return false;
     if (FunctionRareData* rareData = this->rareData())
         rareData->clear("Store to prototype property of a function");
-    putDirect(vm, vm.propertyNames->prototype, value, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    putDirect(vm, Identifiers::prototypeAtom(), value, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
     state().objects->closures.didGivePrototypePropertyTo(vm, this);
     return true;
 }
@@ -495,22 +495,21 @@ void Closure::setPrototypeProperty(VM& vm, JSObject* prototype, unsigned attribu
     RELEASE_ASSERT(!kind().isConstructor);
     if (FunctionRareData* rareData = this->rareData())
         rareData->clear("Store to prototype property of a function");
-    putDirect(vm, vm.propertyNames->prototype, prototype, attributes);
+    putDirect(vm, Identifiers::prototypeAtom(), prototype, attributes);
 }
 
 void Closure::setNameProperty(VM& vm, JSString* name, unsigned attributes)
 {
     ensureClassObject(vm);
-    putDirect(vm, vm.propertyNames->name, name, attributes);
+    putDirect(vm, Identifiers::nameAtom(), name, attributes);
     FunctionRareData* rareData = ensureRareData(vm);
     rareData->setHasReifiedName();
     rareData->setHasModifiedNameForBoundOrNonHostFunction();
 }
 
-static bool canDefineStaticMemberWithoutTransition(VM& vm, Closure& classObject, PropertyName key)
+static bool canDefineStaticMemberWithoutTransition(Closure& classObject, PropertyName key)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    if (key == names.prototype || key == names.name || key == names.length)
+    if (key == Identifiers::prototypeAtom() || key == Identifiers::nameAtom() || key == Identifiers::lengthAtom())
         return false;
     return !classObject.isLazyClassObject();
 }
@@ -537,7 +536,7 @@ bool tryDefineClassMemberWithoutTransition(JSGlobalObject* globalObject, Closure
     if (parseIndex(key))
         return false;
     bool isStatic = holder == &classObject;
-    if (isStatic ? !canDefineStaticMemberWithoutTransition(vm, classObject, key) : holder->type() != FinalObjectType)
+    if (isStatic ? !canDefineStaticMemberWithoutTransition(classObject, key) : holder->type() != FinalObjectType)
         return false;
 
     Structure* structure = holder->structure();
@@ -578,7 +577,7 @@ void Closure::getOwnSpecialPropertyNames(JSObject* object, JSGlobalObject* globa
     closure->ensureClassObject(vm);
     Base::getOwnSpecialPropertyNames(object, globalObject, names, mode);
     if (mode == DontEnumPropertiesMode::Include && FunctionTables::hasPrototypePropertyAtCreation(closure->kind()) && closure->ensurePrototypeProperty(vm))
-        names.add(vm.propertyNames->prototype);
+        names.add(Identifiers::prototypeAtom());
 }
 
 [[noreturn]] static void crashOnFalseProofOfClosure(uint32_t closureNumber, ASCIILiteral mutation)
@@ -628,8 +627,7 @@ bool closureAdmitsName(VM& vm, const JSCell* closure, UniquedStringImpl* uid)
     std::optional<uint32_t> number = numberOfClosureHeldToListedNames(vm, closure);
     if (!number)
         return true;
-    const CommonIdentifiers& names = *vm.propertyNames;
-    if (uid == names.name.impl() || uid == names.length.impl() || uid == names.prototype.impl() || uid == names.arguments.impl() || uid == names.caller.impl())
+    if (uid == Identifiers::nameAtom().impl() || uid == Identifiers::lengthAtom().impl() || uid == Identifiers::prototypeAtom().impl() || uid == Identifiers::argumentsAtom().impl() || uid == Identifiers::callerAtom().impl())
         return true;
     if (uid->isSymbol() && static_cast<SymbolImpl*>(uid)->isPrivate())
         return true;
@@ -670,9 +668,9 @@ static void didChangePrototypeProperty(Closure* closure)
         rareData->clear("Store to prototype property of a function");
     ClassTable& classes = closure->state().objects->classes;
     if (const LayoutData* constructed = classes.classConstructedBy(classes.functionOfOwnClosure(*closure))) {
-        classes.didChangeMember(*constructed, ClassSide::Static, vm.propertyNames->prototype.impl());
+        classes.didChangeMember(*constructed, ClassSide::Static, Identifiers::prototypeAtom().impl());
         JSObject* prototypeOfClass = classes.isDefinedByClass(*constructed) ? nullptr : classes.classPrototypeIfExists(*constructed);
-        if (prototypeOfClass && closure->getDirect(vm, vm.propertyNames->prototype) != JSValue(prototypeOfClass)) {
+        if (prototypeOfClass && closure->getDirect(vm, Identifiers::prototypeAtom()) != JSValue(prototypeOfClass)) {
             holdClosureToItsPrototypeProperty(vm, *closure, *constructed);
             classes.disarmMemberGuards(*constructed);
         }
@@ -683,17 +681,17 @@ static constexpr unsigned initialAttributesOfName = PropertyAttribute::DontEnum 
 
 static bool tryDefineInitialName(VM& vm, Closure& closure, PropertyName name, const PropertyDescriptor& descriptor)
 {
-    if (name != vm.propertyNames->name || closure.classData() || descriptor.isAccessorDescriptor() || !descriptor.value() || !descriptor.value().isString())
+    if (name != Identifiers::nameAtom() || closure.classData() || descriptor.isAccessorDescriptor() || !descriptor.value() || !descriptor.value().isString())
         return false;
     FunctionRareData* rareData = closure.rareData();
-    if ((rareData && rareData->hasReifiedName()) || uncheckedDowncast<NativeExecutable>(closure.executable())->isNamedAsBound() || closure.getDirect(vm, vm.propertyNames->name))
+    if ((rareData && rareData->hasReifiedName()) || uncheckedDowncast<NativeExecutable>(closure.executable())->isNamedAsBound() || closure.getDirect(vm, Identifiers::nameAtom()))
         return false;
     unsigned overriddenAttributes = (descriptor.writablePresent() ? PropertyAttribute::ReadOnly : PropertyAttribute::None) | (descriptor.enumerablePresent() ? PropertyAttribute::DontEnum : PropertyAttribute::None) | (descriptor.configurablePresent() ? PropertyAttribute::DontDelete : PropertyAttribute::None);
     unsigned attributes = (descriptor.attributes() & overriddenAttributes) | (initialAttributesOfName & ~overriddenAttributes);
     if (attributes == initialAttributesOfName && !closure.kind().hasInitialNamePrefix()) {
         auto defined = asString(descriptor.value())->tryGetValue();
         auto initial = initialNamePropertyString(vm, closure.state(), closure.function())->tryGetValue();
-        if (!defined->isNull() && !initial->isNull() && defined.data == initial.data)
+        if (defined->get() && initial->get() && equal(defined.data, initial.data))
             return true;
     }
     Structure* structure = closure.structure();
@@ -712,7 +710,7 @@ static bool reifyWrittenName(VM& vm, Closure& closure)
     JSString* name = initialNamePropertyString(vm, closure.state(), closure.function());
     closure.ensureRareData(vm)->setHasReifiedName();
     AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-    closure.putDirect(vm, vm.propertyNames->name, name, initialAttributesOfName);
+    closure.putDirect(vm, Identifiers::nameAtom(), name, initialAttributesOfName);
     return true;
 }
 
@@ -731,16 +729,16 @@ bool Closure::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject,
         }
     }
     if (isLazyClassObject) {
-        if (propertyName != vm.propertyNames->prototype && propertyName != vm.propertyNames->name && propertyName != vm.propertyNames->length && !closure->state().objects->classes.hasStaticMethodNamed(*closure->classData(), propertyName.uid()))
+        if (propertyName != Identifiers::prototypeAtom() && propertyName != Identifiers::nameAtom() && propertyName != Identifiers::lengthAtom() && !closure->state().objects->classes.hasStaticMethodNamed(*closure->classData(), propertyName.uid()))
             return false;
         closure->ensureStaticMethods(vm);
         if (JSObject::getOwnPropertySlot(object, globalObject, propertyName, slot))
             return true;
     }
-    if (propertyName == vm.propertyNames->prototype)
+    if (propertyName == Identifiers::prototypeAtom())
         return closure->ensurePrototypeProperty(vm) && JSObject::getOwnPropertySlot(object, globalObject, propertyName, slot);
-    bool isLength = propertyName == vm.propertyNames->length;
-    bool isName = propertyName == vm.propertyNames->name;
+    bool isLength = propertyName == Identifiers::lengthAtom();
+    bool isName = propertyName == Identifiers::nameAtom();
     if ((isLength || (isName && !closure->kind().hasInitialNamePrefix())) && closure->hasStructureOfNewClosure(vm)) {
         JSValue value = isLength ? jsNumber(functionLengthOf(closure->function())) : JSValue(initialNamePropertyString(vm, closure->state(), closure->function()));
         slot.setValue(closure, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum, value);
@@ -766,12 +764,11 @@ bool Closure::mayHoldOwnProperties(VM& vm, std::span<UniquedStringImpl* const> n
     });
 }
 
-bool Closure::isNameThatBuiltinFunctionsRefuse(VM& vm, UniquedStringImpl* uid)
+bool Closure::isNameThatBuiltinFunctionsRefuse(VM&, UniquedStringImpl* uid)
 {
     if (uid->isSymbol())
-        return uid == vm.propertyNames->hasInstanceSymbol.impl();
-    auto& names = vm.propertyNames->builtinNames();
-    return uid == vm.propertyNames->bind.impl() || uid == names.callPublicName().impl() || uid == names.applyPublicName().impl();
+        return uid == Identifiers::hasInstanceSymbol().impl();
+    return uid == Identifiers::bindAtom().impl() || uid == Identifiers::callAtom().impl() || uid == Identifiers::applyAtom().impl();
 }
 
 bool Closure::refusesOwnProperty(VM& vm, PropertyName name) const
@@ -789,8 +786,7 @@ static bool canPutDirectly(VM& vm, Closure& closure, PropertyName name, const Pu
     JSObject* above = closure.getPrototypeDirect().getObject();
     if (!above || (above->type() != CompiledClosureType && !isCompiledObject(above)) || slot.thisValue() != JSValue(&closure))
         return false;
-    const CommonIdentifiers& names = *vm.propertyNames;
-    if (name == names.prototype || name == names.name || name == names.length)
+    if (name == Identifiers::prototypeAtom() || name == Identifiers::nameAtom() || name == Identifiers::lengthAtom())
         return false;
     Structure* structure = closure.structure();
     if (structure->isImmutableProperty(name.uid()) || structure->hasFrozenElementsInPlace() || structure->hasNonReifiedStaticProperties())
@@ -842,10 +838,10 @@ bool Closure::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName name,
     if (slot.thisValue() == JSValue(closure) && closure->refusesOwnProperty(vm, name) && !closure->structure()->isImmutablePropertyForReader(name.uid())) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(vm);
         slot.disableCaching();
-        bool isTold = slot.isStrictMode() || (slot.context() != PutPropertySlot::ReflectSet && name != vm.propertyNames->hasInstanceSymbol);
-        return typeError(globalObject, scope, isTold, assignmentToNameThatBuiltinFunctionInheritsMessage(name.uid()));
+        bool isTold = slot.isStrictMode() || (slot.context() != PutPropertySlot::ReflectSet && name != Identifiers::hasInstanceSymbol());
+        return typeError(globalObject, scope, isTold, assignmentToNameThatBuiltinFunctionInheritsMessage(name.uid()).impl());
     }
-    if (name == vm.propertyNames->prototype && slot.thisValue() == JSValue(closure) && closure->tryCreatePrototypeProperty(vm, value)) {
+    if (name == Identifiers::prototypeAtom() && slot.thisValue() == JSValue(closure) && closure->tryCreatePrototypeProperty(vm, value)) {
         slot.disableCaching();
         return true;
     }
@@ -863,7 +859,7 @@ bool Closure::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName name,
         return true;
     Structure* structureBefore = closure->structure();
     closure->ensureClassObject(vm);
-    if (name == vm.propertyNames->prototype)
+    if (name == Identifiers::prototypeAtom())
         closure->ensurePrototypeProperty(vm);
     bool result = canPutDirectly(vm, *closure, name, slot) ? closure->putInlineFast(globalObject, name, value, slot) : Base::put(cell, globalObject, name, value, slot);
     if (slot.thisValue() == JSValue(closure))
@@ -882,7 +878,7 @@ bool Closure::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName name,
         slot.disableCaching();
     if (slot.type() == PutPropertySlot::NewProperty && isNameThatBuiltinFunctionsRefuse(vm, name.uid()))
         slot.disableCaching();
-    if (name == vm.propertyNames->prototype) [[unlikely]] {
+    if (name == Identifiers::prototypeAtom()) [[unlikely]] {
         slot.disableCaching();
         didChangePrototypeProperty(closure);
     }
@@ -920,7 +916,7 @@ bool Closure::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, 
     Closure* closure = uncheckedDowncast<Closure>(object);
     const bool isClosedName = closure->refusesOwnProperty(vm, name);
     if (isClosedName && !closure->structure()->isImmutablePropertyForReader(name.uid()) && !RuntimeHooks::definesInheritedValue(closure, name, descriptor)) [[unlikely]]
-        return typeError(globalObject, scope, shouldThrow, assignmentToNameThatBuiltinFunctionInheritsMessage(name.uid()));
+        return typeError(globalObject, scope, shouldThrow, assignmentToNameThatBuiltinFunctionInheritsMessage(name.uid()).impl());
     if (tryDefineInitialName(vm, *closure, name, descriptor))
         return true;
     ClassTable& classes = closure->state().objects->classes;
@@ -930,7 +926,7 @@ bool Closure::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, 
     closure->ensureClassObject(vm);
     if (isClosedName) [[unlikely]]
         RuntimeHooks::closeNamesOfFunction(vm, closure, name);
-    if (name == vm.propertyNames->prototype)
+    if (name == Identifiers::prototypeAtom())
         closure->ensurePrototypeProperty(vm);
     bool result = Base::defineOwnProperty(object, globalObject, name, descriptor, shouldThrow);
     if (Exception* exception = scope.exception(); exception && !vm.isTerminationException(exception)) [[unlikely]]
@@ -940,7 +936,7 @@ bool Closure::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, 
         classes.holdMemberToProof(vm, *classLayout, ClassSide::Static, closure, name.uid());
         classes.didChangeMember(*classLayout, ClassSide::Static, name.uid());
     }
-    if (name == vm.propertyNames->prototype) [[unlikely]]
+    if (name == Identifiers::prototypeAtom()) [[unlikely]]
         didChangePrototypeProperty(closure);
     return result;
 }
@@ -951,7 +947,7 @@ bool Closure::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, Propert
     Closure* closure = uncheckedDowncast<Closure>(cell);
     const LayoutData* classLayout = closure->classData();
     closure->ensureClassObject(vm);
-    if (name == vm.propertyNames->prototype)
+    if (name == Identifiers::prototypeAtom())
         closure->ensurePrototypeProperty(vm);
     bool result = Base::deleteProperty(cell, globalObject, name, slot);
     if (result && classLayout) {
@@ -959,7 +955,7 @@ bool Closure::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, Propert
         classes.holdMemberToProof(vm, *classLayout, ClassSide::Static, closure, name.uid());
         classes.didChangeMember(*classLayout, ClassSide::Static, name.uid());
     }
-    if (name == vm.propertyNames->prototype) [[unlikely]]
+    if (name == Identifiers::prototypeAtom()) [[unlikely]]
         didChangePrototypeProperty(closure);
     return result;
 }
@@ -988,7 +984,7 @@ bool Closure::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSVal
     Closure* closure = uncheckedDowncast<Closure>(object);
     if (object->getPrototypeDirect() != prototype && closure->isBuiltinFunction()) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(vm);
-        return typeError(globalObject, scope, shouldThrow, prototypeChangeOfLockedBuiltinMessage("a built-in function"_s));
+        return typeError(globalObject, scope, shouldThrow, prototypeChangeOfLockedBuiltinMessage("a built-in function"_s).impl());
     }
     closure->ensureClassObject(vm);
     const LayoutData* classLayout = closure->classData();
@@ -1175,7 +1171,7 @@ ReifiedSlimClosure* SlimClosure::reify(VM& vm, PrototypeObject prototypeObject)
     static_assert(numberOfInitialProperties == initialOutOfLineCapacity);
     Structure* withProperties = fillInitialProperties(vm, values);
     if (values[3] && prototypeObject == PrototypeObject::MadeNow) {
-        withProperties = Structure::attributeChangeTransition(vm, withProperties, vm.propertyNames->prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+        withProperties = Structure::attributeChangeTransition(vm, withProperties, Identifiers::prototypeAtom(), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
         values[3] = createPrototypeObjectOfFunction(vm, state().instance.globalObject, this);
     }
     return becomeReified(vm, withProperties, values);
@@ -1198,8 +1194,8 @@ JSC_DEFINE_CUSTOM_GETTER(createPrototypeProperty, (JSGlobalObject*, EncodedJSVal
     VM& vm = closure->vm();
     JSObject* prototype = createPrototypeObjectOfFunction(vm, closure->structure()->realm(), closure);
     unsigned attributes = 0;
-    closure->getDirect(vm, vm.propertyNames->prototype, attributes);
-    closure->putDirect(vm, vm.propertyNames->prototype, prototype, attributes & ~PropertyAttribute::CustomValue);
+    closure->getDirect(vm, Identifiers::prototypeAtom(), attributes);
+    closure->putDirect(vm, Identifiers::prototypeAtom(), prototype, attributes & ~PropertyAttribute::CustomValue);
     return JSValue::encode(prototype);
 }
 
@@ -1207,15 +1203,15 @@ bool SlimClosure::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObj
 {
     VM& vm = globalObject->vm();
     SlimClosure* closure = uncheckedDowncast<SlimClosure>(object);
-    if (name == vm.propertyNames->length) {
+    if (name == Identifiers::lengthAtom()) {
         slot.setValue(object, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum, jsNumber(functionLengthOf(closure->function())));
         return true;
     }
-    if (name == vm.propertyNames->name) {
+    if (name == Identifiers::nameAtom()) {
         slot.setValue(object, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum, initialNamePropertyString(vm, closure->state(), closure->function()));
         return true;
     }
-    if (name != vm.propertyNames->prototype || !FunctionTables::hasPrototypePropertyAtCreation(closure->kind()))
+    if (name != Identifiers::prototypeAtom() || !FunctionTables::hasPrototypePropertyAtCreation(closure->kind()))
         return false;
     closure->reify(vm, PrototypeObject::MadeNow);
     return JSObject::getOwnPropertySlot(object, globalObject, name, slot);
@@ -1250,7 +1246,7 @@ bool ReifiedSlimClosure::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     bool result = Base::put(cell, globalObject, name, value, slot);
     if (slot.thisValue() == JSValue(cell))
         holdClosureToLackingNameSlowCase(vm, cell, name.uid());
-    if (name == vm.propertyNames->prototype) [[unlikely]]
+    if (name == Identifiers::prototypeAtom()) [[unlikely]]
         slot.disableCaching();
     return result;
 }
@@ -1291,10 +1287,9 @@ bool ReifiedSlimClosure::setPrototype(JSObject* object, JSGlobalObject* globalOb
     return result;
 }
 
-bool ReifiedSlimClosure::hasOrdinaryDefineOwnProperty(VM& vm, PropertyName name)
+bool ReifiedSlimClosure::hasOrdinaryDefineOwnProperty(VM&, PropertyName name)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    return name != names.prototype && name != names.name && name != names.length;
+    return name != Identifiers::prototypeAtom() && name != Identifiers::nameAtom() && name != Identifiers::lengthAtom();
 }
 
 bool SlimClosure::preventExtensions(JSObject* object, JSGlobalObject* globalObject)

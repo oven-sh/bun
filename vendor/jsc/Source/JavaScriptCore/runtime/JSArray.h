@@ -187,6 +187,11 @@ public:
 
     inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue, IndexingType);
 
+    // Stores at index == length past the end of an Int32, Double, or Contiguous vector without
+    // changing the structure. Returns false, having changed nothing, when that is not possible.
+    template<typename StoreFunctor>
+    bool tryAppendBeyondVectorLengthWithoutStructureChange(VM&, int32_t index, const StoreFunctor&);
+
 protected:
 #if ASSERT_ENABLED
     void finishCreation(VM& vm)
@@ -205,6 +210,8 @@ protected:
 private:
     bool isLengthWritable()
     {
+        if (hasFrozenCopyOnWriteButterfly())
+            return false;
         ArrayStorage* storage = arrayStorageOrNull();
         if (!storage)
             return !(isCopyOnWrite(indexingMode()) && structure()->hasFrozenElementsInPlace());

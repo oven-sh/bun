@@ -26,6 +26,7 @@
 #pragma once
 
 #include "Structure.h"
+#include <wtf/Atomics.h>
 #include <wtf/OptionSet.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -209,7 +210,14 @@ enum class ArrayProfileFlag : uint32_t {
     MayBeResizableOrGrowableSharedTypedArray = 1 << 5,
     DidPerformFirstRunPruning = 1 << 6,
     MayBeRegExpMatchesArray = 1 << 7,
-    SpeculationFailedOnArrayStorage = 1 << 8,
+    MayBeFrozenCopyOnWrite = 1 << 8,
+    SpeculationFailedOnArrayStorage = 1 << 9,
+    SpeculationFailedOnFrozenCopyOnWrite = 1 << 10,
+    // The copy-on-write shapes of the arrays that can still be made writable: a literal before the first store into it.
+    // A frozen array has a copy-on-write mode too, so m_observedArrayModes alone does not say whose it was.
+    MayBeExtensibleCopyOnWriteInt32 = 1 << 11,
+    MayBeExtensibleCopyOnWriteDouble = 1 << 12,
+    MayBeExtensibleCopyOnWriteContiguous = 1 << 13,
 };
 
 class ArrayProfile {
@@ -262,7 +270,20 @@ public:
     bool usesOriginalArrayStructures() const { return !m_arrayProfileFlags.contains(ArrayProfileFlag::UsesNonOriginalArrayStructures); }
 
     bool mayBeRegExpMatchesArray() const { return m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeRegExpMatchesArray); }
+    bool mayBeFrozenCopyOnWrite() const { return m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeFrozenCopyOnWrite); }
     bool speculationFailedOnArrayStorage() const { return m_arrayProfileFlags.contains(ArrayProfileFlag::SpeculationFailedOnArrayStorage); }
+    bool speculationFailedOnFrozenCopyOnWrite() const { return m_arrayProfileFlags.contains(ArrayProfileFlag::SpeculationFailedOnFrozenCopyOnWrite); }
+    ArrayModes observedExtensibleCopyOnWriteArrayModes() const
+    {
+        ArrayModes modes = 0;
+        if (m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeExtensibleCopyOnWriteInt32))
+            modes |= CopyOnWriteArrayWithInt32ArrayMode;
+        if (m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeExtensibleCopyOnWriteDouble))
+            modes |= CopyOnWriteArrayWithDoubleArrayMode;
+        if (m_arrayProfileFlags.contains(ArrayProfileFlag::MayBeExtensibleCopyOnWriteContiguous))
+            modes |= CopyOnWriteArrayWithContiguousArrayMode;
+        return modes;
+    }
 
     UTF8CString briefDescription(CodeBlock*);
     UTF8CString briefDescriptionWithoutUpdating();
@@ -285,19 +306,16 @@ public:
 
     void update(ArrayProfile& arrayProfile)
     {
-        ArrayModes newModes = arrayProfile.m_observedArrayModes | m_observedArrayModes;
-        m_observedArrayModes = newModes;
-        arrayProfile.m_observedArrayModes = newModes;
+        arrayProfile.m_observedArrayModes |= WTF::atomicExchangeOrIfNeeded<MemoryOrder::Relaxed>(&m_observedArrayModes, arrayProfile.m_observedArrayModes);
 
-        arrayProfile.m_arrayProfileFlags.add(m_arrayProfileFlags);
-        auto unlinkedArrayProfileFlags = arrayProfile.m_arrayProfileFlags;
-        unlinkedArrayProfileFlags.remove(ArrayProfileFlag::DidPerformFirstRunPruning); // We do not propagate DidPerformFirstRunPruning.
-        m_arrayProfileFlags = unlinkedArrayProfileFlags;
+        auto flagsToPropagate = arrayProfile.m_arrayProfileFlags;
+        flagsToPropagate.remove(ArrayProfileFlag::DidPerformFirstRunPruning);
+        arrayProfile.m_arrayProfileFlags.add(OptionSet<ArrayProfileFlag>::fromRaw(WTF::atomicExchangeOrIfNeeded<MemoryOrder::Relaxed>(&m_arrayProfileFlags, flagsToPropagate.toRaw())));
     }
 
 private:
     ArrayModes m_observedArrayModes { 0 };
-    OptionSet<ArrayProfileFlag> m_arrayProfileFlags { };
+    OptionSet<ArrayProfileFlag>::StorageType m_arrayProfileFlags { 0 };
 };
 static_assert(sizeof(UnlinkedArrayProfile) <= 8);
 

@@ -168,20 +168,29 @@ void PolymorphicAccessJITStubRoutine::addedToSharedJITStubSet()
 
 bool PolymorphicAccessJITStubRoutine::reconcileWeakReferencesAtGCEndImpl(VM& vm)
 {
-    bool isValid = true;
-    for (StructureID weakReference : m_weakStructures)
-        isValid &= vm.heap.isMarked(weakReference.decode());
+    return !hasDeadWeakReferenceAtGCEndImpl(vm);
+}
+
+bool PolymorphicAccessJITStubRoutine::hasDeadWeakReferenceAtGCEndImpl(VM& vm) const
+{
+    for (StructureID weakReference : m_weakStructures) {
+        if (!vm.heap.isMarked(weakReference.decode()))
+            return true;
+    }
     // These watchpoints stay armed for as long as the routine lives and dereference their key when they fire.
     for (auto* watchpoint : m_watchpoints) {
-        isValid &= WTF::switchOn(*watchpoint, [&](auto& watchpoint) {
+        bool isStillLive = WTF::switchOn(*watchpoint, [&](auto& watchpoint) {
             const ObjectPropertyCondition& key = watchpoint.key();
             return !key || key.isStillLive(vm);
         });
+        if (!isStillLive)
+            return true;
     }
-    for (auto& accessCase : m_cases)
-        isValid &= accessCase->isStillLive(vm);
-    isValid &= Base::reconcileWeakReferencesAtGCEndImpl(vm);
-    return isValid;
+    for (auto& accessCase : m_cases) {
+        if (!accessCase->isStillLive(vm))
+            return true;
+    }
+    return Base::hasDeadWeakReferenceAtGCEndImpl(vm);
 }
 
 MarkingGCAwareJITStubRoutine::MarkingGCAwareJITStubRoutine(
@@ -224,6 +233,15 @@ bool MarkingGCAwareJITStubRoutine::reconcileWeakReferencesAtGCEndImpl(VM& vm)
     return Base::reconcileWeakReferencesAtGCEndImpl(vm);
 }
 
+bool MarkingGCAwareJITStubRoutine::hasDeadWeakReferenceAtGCEndImpl(VM& vm) const
+{
+    for (auto& callLinkInfo : m_callLinkInfos) {
+        if (callLinkInfo && callLinkInfo->hasDeadWeakReferenceAtGCEnd(vm))
+            return true;
+    }
+    return Base::hasDeadWeakReferenceAtGCEndImpl(vm);
+}
+
 CallLinkInfo* MarkingGCAwareJITStubRoutine::callLinkInfoAtImpl(const ConcurrentJSLocker&, unsigned index)
 {
     if (index < m_callLinkInfos.size())
@@ -241,6 +259,7 @@ GCAwareJITStubRoutineWithExceptionHandler::GCAwareJITStubRoutineWithExceptionHan
     , m_exceptionHandlerCallSiteIndex(exceptionHandlerCallSiteIndex)
 {
     RELEASE_ASSERT(m_codeBlockWithExceptionHandler);
+    ASSERT(m_codeBlockWithExceptionHandler == owner);
     ASSERT(!!m_codeBlockWithExceptionHandler->handlerForIndex(exceptionHandlerCallSiteIndex.bits()));
 }
 
@@ -251,28 +270,13 @@ GCAwareJITStubRoutineWithExceptionHandler::~GCAwareJITStubRoutineWithExceptionHa
     // This means that CallSiteIndex can be reserved correctly so long as the code owned by GCAwareJITStubRoutineWithExceptionHandler is on the stack.
     // This is important since CallSite can be queried so long as this code is on the stack: StackVisitor can retreive CallSiteIndex from the stack.
     vm().heap.assertIsExclusiveAccessHolderOrConductorWithWorldStopped();
-#if USE(BUN_JSC_ADDITIONS)
-    // The handler stays in the CodeBlock's table until this routine is destroyed, as the CallSiteIndex stays reserved.
-    if (m_codeBlockWithExceptionHandler && !m_ownerIsDead)
+    // aboutToDie() does not reach a stub that the IC has dropped, so a non-null CodeBlock may already be destroyed.
+    if (m_codeBlockWithExceptionHandler && !ownerIsDead())
         m_codeBlockWithExceptionHandler->removeExceptionHandlerForCallSite(m_exceptionHandlerCallSiteIndex);
-#endif
     if (m_codeOriginPool)
         m_codeOriginPool->removeDisposableCallSiteIndex(m_exceptionHandlerCallSiteIndex);
 #endif
 }
-
-void GCAwareJITStubRoutineWithExceptionHandler::observeZeroRefCountImpl()
-{
-#if ENABLE(DFG_JIT) && !USE(BUN_JSC_ADDITIONS)
-    if (m_codeBlockWithExceptionHandler) {
-        m_codeBlockWithExceptionHandler->removeExceptionHandlerForCallSite(m_exceptionHandlerCallSiteIndex);
-        m_codeBlockWithExceptionHandler = nullptr;
-    }
-#endif
-
-    Base::observeZeroRefCountImpl();
-}
-
 
 Ref<PolymorphicAccessJITStubRoutine> createICJITStubRoutine(
     const MacroAssemblerCodeRef<JITStubRoutinePtrTag>& code,

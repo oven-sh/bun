@@ -18,6 +18,7 @@
 #include "AOTModuleHost.h"
 #include "AOTOpcode.h"
 #include "AOTOperationCallScope.h"
+#include "AOTProgramIdentifiers.h"
 #include "AOTRuntimeReporter.h"
 #include "AOTRuntimeTable.h"
 #include "AOTSchemaOperations.h"
@@ -291,11 +292,11 @@ static void checkUnmappedArguments(LoadedProgram& program, uint32_t count)
 
     auto* arguments = dynamicDowncast<ClonedArguments>(callFromNativeCode(program, operationAOTCreateUnmappedArguments, count, rest, parameters));
     AOT_TEST_CHECK(arguments);
-    AOT_TEST_CHECK(arguments->get(realm, vm.propertyNames->length) == jsNumber(count));
+    AOT_TEST_CHECK(arguments->get(realm, Identifiers::lengthAtom()) == jsNumber(count));
     for (uint32_t i = 0; i < count; ++i)
         AOT_TEST_CHECK(arguments->get(realm, i) == jsNumber(firstArgument + static_cast<int32_t>(i)));
     AOT_TEST_CHECK(arguments->get(realm, count).isUndefined());
-    AOT_TEST_CHECK(arguments->get(realm, vm.propertyNames->iteratorSymbol) == JSValue(realm->arrayProtoValuesFunction()));
+    AOT_TEST_CHECK(arguments->get(realm, Identifiers::iteratorSymbol()) == JSValue(realm->arrayProtoValuesFunction()));
     AOT_TEST_CHECK(!scope.exception());
 }
 
@@ -307,12 +308,12 @@ static void checkUnmappedArgumentsFromRest(LoadedProgram& program, JSArray* rest
     uint32_t count = static_cast<uint32_t>(expected.size());
     auto* arguments = dynamicDowncast<ClonedArguments>(callFromNativeCode(program, operationAOTCreateUnmappedArguments, count, rest, static_cast<const EncodedJSValue*>(nullptr)));
     AOT_TEST_CHECK(arguments);
-    AOT_TEST_CHECK(arguments->get(realm, vm.propertyNames->length) == jsNumber(count));
+    AOT_TEST_CHECK(arguments->get(realm, Identifiers::lengthAtom()) == jsNumber(count));
     for (uint32_t i = 0; i < count; ++i)
         AOT_TEST_CHECK(arguments->get(realm, i) == expected[i]);
     AOT_TEST_CHECK(!scope.exception());
 
-    arguments->get(realm, vm.propertyNames->callee);
+    arguments->get(realm, Identifiers::calleeAtom());
     AOT_TEST_CHECK(scope.exception());
     scope.clearException();
 }
@@ -542,7 +543,7 @@ static void checkTextThatIsAddedToGrowsInBuffer(LoadedProgram& program)
     AOT_TEST_CHECK(charactersOf(text) == repeated("ab"_s, numberOfPieces));
 
     for (unsigned timesOfMinLength : { 10u, 100u }) {
-        JSString* longPiece = jsNontrivialString(vm, repeated("0123456789"_s, timesOfMinLength * minLengthOfGrowingText));
+        JSString* longPiece = jsNontrivialString(vm, repeated("0123456789"_s, timesOfMinLength * minLengthOfGrowingText).releaseImpl());
         JSString* longText = piece;
         for (unsigned additions = 0; additions < minAdditionsToGrowingText; ++additions) {
             longText = joinFromNativeCode(program, longText, additions == 1 ? longPiece : piece);
@@ -552,7 +553,7 @@ static void checkTextThatIsAddedToGrowsInBuffer(LoadedProgram& program)
         JSString* longer = joinFromNativeCode(program, longText, piece);
         AOT_TEST_CHECK(canGrowInPlace(instance, longer) == additionsAreShort && longer->length() == longText->length() + piece->length());
     }
-    JSString* sharedPiece = jsNontrivialString(vm, repeated("0123456789"_s, 100 * minLengthOfGrowingText));
+    JSString* sharedPiece = jsNontrivialString(vm, repeated("0123456789"_s, 100 * minLengthOfGrowingText).releaseImpl());
     JSString* textOfLongPieces = text;
     for (unsigned additions = 0; additions < 4; ++additions)
         textOfLongPieces = joinFromNativeCode(program, textOfLongPieces, sharedPiece);
@@ -574,7 +575,7 @@ static void checkTextThatIsAddedToGrowsInBuffer(LoadedProgram& program)
 
     const char16_t wideCharacters[] = { 0x20ac, 0x20ac };
     String wide { std::span<const char16_t> { wideCharacters } };
-    JSString* widened = joinFromNativeCode(program, lengthened, jsNontrivialString(vm, wide));
+    JSString* widened = joinFromNativeCode(program, lengthened, jsNontrivialString(vm, wide.impl()));
     AOT_TEST_CHECK(!widened->is8Bit() && canGrowInPlace(instance, widened));
     JSString* longer = joinFromNativeCode(program, widened, piece);
     AOT_TEST_CHECK(uncheckedDowncast<JSRopeString>(longer)->substringBase() == uncheckedDowncast<JSRopeString>(widened)->substringBase());
@@ -594,7 +595,7 @@ static void checkTextThatIsAddedToGrowsInBuffer(LoadedProgram& program)
     AOT_TEST_CHECK(uncheckedDowncast<JSRopeString>(written)->substringBase() == uncheckedDowncast<JSRopeString>(inBuffer)->substringBase());
     AOT_TEST_CHECK(charactersOf(written) == makeString(expected, "ab"_s) && charactersOf(belowRopes) == expected);
 
-    AOT_TEST_CHECK(longer->value(program.realm()).data == charactersOf(joinFromNativeCode(program, widened, piece)) && !longer->isRope());
+    AOT_TEST_CHECK(equal(longer->value(program.realm()), charactersOf(joinFromNativeCode(program, widened, piece)).impl()) && !longer->isRope());
 
     constexpr unsigned numberOfPiecesBetweenCollections = 100000;
     constexpr size_t maxNumberOfCellsLeft = 100;
@@ -614,7 +615,7 @@ static void checkLongStringSharesBuffer(LoadedProgram& program)
     Instance& instance = program.instance();
     JSGlobalObject* realm = program.realm();
     constexpr unsigned tensPerPiece = 1;
-    JSString* piece = jsNontrivialString(vm, repeated("0123456789"_s, tensPerPiece));
+    JSString* piece = jsNontrivialString(vm, repeated("0123456789"_s, tensPerPiece).releaseImpl());
     unsigned numberOfPieces = 1;
     JSString* text = piece;
     auto grow = [&](unsigned length) {
@@ -634,7 +635,7 @@ static void checkLongStringSharesBuffer(LoadedProgram& program)
     JSString* pieceOfRopes = jsString(realm, jsNontrivialString(vm, "ab"_s), jsString(realm, jsNontrivialString(vm, "cd"_s), jsNontrivialString(vm, "ef"_s)));
     JSString* first = jsString(realm, jsString(realm, text, pieceOfRopes), jsNontrivialString(vm, "first"_s));
     JSString* second = jsString(realm, text, jsNontrivialString(vm, "second"_s));
-    JSString* tooLong = jsString(realm, text, jsNontrivialString(vm, repeated("0123456789"_s, 4 * minLengthSharedWithBuffer)));
+    JSString* tooLong = jsString(realm, text, jsNontrivialString(vm, repeated("0123456789"_s, 4 * minLengthSharedWithBuffer).releaseImpl()));
     AOT_TEST_CHECK(first->isNonSubstringRope() && second->isNonSubstringRope() && tooLong->isNonSubstringRope());
     AOT_TEST_CHECK(!tryResolveLongText(instance, text) && !tryResolveLongText(instance, tooLong) && tooLong->isRope());
 
@@ -644,7 +645,7 @@ static void checkLongStringSharesBuffer(LoadedProgram& program)
     AOT_TEST_CHECK(charactersOf(first) == makeString(expected, "abcdeffirst"_s));
     AOT_TEST_CHECK(!canGrowInPlace(instance, text) && charactersOf(text) == expected);
 
-    AOT_TEST_CHECK(!tryResolveLongText(instance, second) && second->value(realm).data == makeString(expected, "second"_s));
+    AOT_TEST_CHECK(!tryResolveLongText(instance, second) && equal(second->value(realm), makeString(expected, "second"_s).impl()));
     AOT_TEST_CHECK(charactersOf(first) == makeString(expected, "abcdeffirst"_s));
     JSString* longer = joinFromNativeCode(program, text, jsNontrivialString(vm, "third"_s));
     AOT_TEST_CHECK(charactersOf(longer) == makeString(expected, "third"_s) && charactersOf(first) == makeString(expected, "abcdeffirst"_s));
@@ -652,7 +653,7 @@ static void checkLongStringSharesBuffer(LoadedProgram& program)
     first = jsString(realm, first, jsNontrivialString(vm, "more"_s));
     AOT_TEST_CHECK(!tryResolveLongText(instance, first) && charactersOf(first) == makeString(expected, "abcdeffirstmore"_s));
     vm.heap.collectNow(Sync, CollectionScope::Full);
-    AOT_TEST_CHECK(first->value(realm).data == makeString(expected, "abcdeffirstmore"_s) && charactersOf(longer) == makeString(expected, "third"_s));
+    AOT_TEST_CHECK(equal(first->value(realm), makeString(expected, "abcdeffirstmore"_s).impl()) && charactersOf(longer) == makeString(expected, "third"_s));
 }
 
 static String copyIn16Bits(const String& text)
@@ -679,12 +680,12 @@ static void checkGrowingTextTakesPartsWhoseCharactersHaveChangedWidth(LoadedProg
         return text.toString().left(length);
     };
     auto makeNarrow = [&](unsigned length) {
-        JSString* string = jsNontrivialString(vm, nextText(length));
+        JSString* string = jsNontrivialString(vm, nextText(length).releaseImpl());
         AOT_TEST_CHECK(string->is8Bit() && !string->isRope());
         return string;
     };
     auto makeWide = [&](unsigned length) {
-        JSString* string = jsNontrivialString(vm, copyIn16Bits(nextText(length)));
+        JSString* string = jsNontrivialString(vm, copyIn16Bits(nextText(length)).releaseImpl());
         AOT_TEST_CHECK(!string->is8Bit() && !string->isRope());
         return string;
     };
@@ -779,7 +780,7 @@ static void checkGrowingTextTakesPartsWhoseCharactersHaveChangedWidth(LoadedProg
 
     {
         const char16_t beyondLatin1[] = { 0x2713, 0x2713 };
-        text = joinFromNativeCode(program, text, jsNontrivialString(vm, String { std::span<const char16_t> { beyondLatin1 } }));
+        text = joinFromNativeCode(program, text, jsNontrivialString(vm, String { std::span<const char16_t> { beyondLatin1 } }.releaseImpl()));
         buffer = bufferOf(text);
         expected = charactersOf(text);
         AOT_TEST_CHECK(!text->is8Bit());
@@ -1042,14 +1043,25 @@ static void checkCallsAreNotCounted(LoadedProgram& program)
     AOT_TEST_CHECK(add == &operationAOTValueAdd);
 }
 
-static void checkVMWithoutImageCounts(LoadedProgram&)
+static void checkVMWithoutImageCounts(LoadedProgram& program)
 {
-    Thread::create("VM without an image"_s, [] {
+    const ImageText& imageText = Image::current()->text();
+    uint32_t number = 0;
+    while (number < imageText.numberOfIdentifiers() && !imageText.hasCharacters(number))
+        ++number;
+    AOT_TEST_CHECK(number < imageText.numberOfIdentifiers());
+    // The thread cannot ask the image, so the slot of the name is filled here first. An atom first made on the thread would die there with the thread's Identifier.
+    UniquedStringImpl* uid = program.vm().aotState().identifiers->uid(number);
+    AOT_TEST_CHECK(uid && imageText.tryGetUid(number) == uid);
+    String text = imageText.recordView(number).toString();
+    Thread::create("VM without an image"_s, [uid, text] {
         Image::disableOnThisThread();
         RefPtr<VM> vm = VM::create();
         JSLockHolder locker(*vm);
         const RuntimeCounts* counts = vm->aotState().counts.get();
         AOT_TEST_CHECK(!vm->hasCompiledCode() && counts);
+        Identifier name = Identifier::fromString(*vm, text);
+        AOT_TEST_CHECK(name.impl() == uid);
         JSGlobalObject* realm = JSGlobalObject::create(*vm, JSGlobalObject::createStructure(*vm, jsNull()));
         uint64_t functions = counts->valueOf(RuntimeCounterID::InterpretedFunctionCode);
         NakedPtr<Exception> exception;
@@ -1077,7 +1089,7 @@ static void testStaticStringsInReplaceCache()
     AOT_TEST_CHECK(!cache.get(counted, regExp));
     cache.set(held, regExp, nullptr, MatchResult(1, 2), { });
     auto* entry = cache.get(held, regExp);
-    AOT_TEST_CHECK(entry && entry->m_subject == held.impl() && entry->m_matchResult.start == 1 && entry->m_matchResult.end == 2);
+    AOT_TEST_CHECK(entry && isSameImpl(entry->m_subject, held.impl()) && entry->m_matchResult.start == 1 && entry->m_matchResult.end == 2);
     AOT_TEST_CHECK(!cache.get(held, otherRegExp));
     AOT_TEST_CHECK(!cache.get(equal, regExp));
     AOT_TEST_CHECK(!cache.get(counted, regExp));
@@ -1086,7 +1098,7 @@ static void testStaticStringsInReplaceCache()
 
 static String textOfCounts(const String& path)
 {
-    auto bytes = FileSystem::readEntireFile(path);
+    auto bytes = FileSystem::readEntireFile(path.impl());
     return bytes ? String::fromUTF8(bytes->span()) : String();
 }
 
@@ -1152,7 +1164,7 @@ static void countsPathNamesProcess()
         runWithLoadedProgram(countsPathNamesProcessTest, programText, [](LoadedProgram&) { });
         String written = makeStringByReplacingAll(String::fromUTF8(byteCast<char>(Options::aotCountsPath())), "%p"_s, String::number(getCurrentProcessID()));
         AOT_TEST_CHECK(numberOfLinesThatEndWith(textOfCounts(written), "\tcounter:InterpretedFunctionCode"_s) == 1);
-        AOT_TEST_CHECK(FileSystem::deleteFile(written));
+        AOT_TEST_CHECK(FileSystem::deleteFile(written.impl()));
         return;
     }
     AOT_TEST_CHECK(runChildThatCounts(countsPathNamesProcessTest, ".%p"_s).isEmpty());

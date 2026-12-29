@@ -70,17 +70,14 @@ inline void emitVerifySubjectRead(CCallHelpers& jit, AddressType address, unsign
 }
 
 #if ENABLE(YARR_JIT_BACKREFERENCES_FOR_16BIT_EXPRS)
-// Since the generator areCanonicallyEquivalentThunkGenerator() needs to be static,
-// we set the incoming argument registers to the thunk here and ASSERT at runtime
-// that they match.
+// SharedRoutine::CanonicalEquivalence takes its two characters in these registers, as the thunks of
+// YarrJIT.cpp do. YarrJIT.cpp compiled for an image (YARR_FOR_IMAGE) asserts that they match its own.
 #if CPU(ARM64)
 static constexpr GPRReg areCanonicallyEquivalentCharArgReg = ARM64Registers::x6;
 static constexpr GPRReg areCanonicallyEquivalentPattCharArgReg = ARM64Registers::x7;
-static constexpr GPRReg areCanonicallyEquivalentCanonicalModeArgReg = ARM64Registers::x10;
 #elif CPU(X86_64)
 static constexpr GPRReg areCanonicallyEquivalentCharArgReg = X86Registers::eax;
 static constexpr GPRReg areCanonicallyEquivalentPattCharArgReg = X86Registers::r9;
-static constexpr GPRReg areCanonicallyEquivalentCanonicalModeArgReg = X86Registers::r13;
 
 // The thunk code assumes that we return the result to areCanonicallyEquivalentCharArgReg.
 static_assert(areCanonicallyEquivalentCharArgReg == GPRInfo::returnValueGPR);
@@ -173,7 +170,7 @@ struct SharedRoutine {
     };
 
     struct CanonicalEquivalence {
-        CanonicalMode mode;
+        bool isUnicode;
 
         friend bool operator==(const CanonicalEquivalence&, const CanonicalEquivalence&) = default;
     };

@@ -361,7 +361,7 @@ GlobalVariableID SymbolTable::uniqueIDForOffset(const ConcurrentJSLocker& locker
     if (iter == end)
         return TypeProfilerNoGlobalIDExists;
 
-    return uniqueIDForVariable(locker, iter->value.get(), vm);
+    return uniqueIDForVariable(locker, protect(iter->value).get(), vm);
 }
 
 RefPtr<TypeSet> SymbolTable::globalTypeSetForOffset(const ConcurrentJSLocker& locker, VarOffset offset, VM& vm)
@@ -375,7 +375,7 @@ RefPtr<TypeSet> SymbolTable::globalTypeSetForOffset(const ConcurrentJSLocker& lo
     if (iter == end)
         return nullptr;
 
-    return globalTypeSetForVariable(locker, iter->value.get(), vm);
+    return globalTypeSetForVariable(locker, protect(iter->value).get(), vm);
 }
 
 RefPtr<TypeSet> SymbolTable::globalTypeSetForVariable(const ConcurrentJSLocker& locker, UniquedStringImpl* key, VM& vm)
@@ -424,7 +424,6 @@ void SymbolTable::materializeCachedEntries()
     // the mutator is running itself (heap snapshot analysis). See hasCachedEntriesPending(). No GC allocation.
     if (isCompilationThread() || vm.heap.currentThreadIsDoingGCWork()) [[unlikely]]
         return;
-    ASSERT(Thread::currentSingleton().atomStringTable() == vm.atomStringTable());
     RefPtr<Decoder> decoder = std::exchange(m_cachedEntriesDecoder, nullptr);
     const CachedSymbolTable* record = std::exchange(m_cachedEntries, nullptr);
     decodeSymbolTableEntries(*decoder, *record, *this, m_cachedEntriesScopePartOnly);

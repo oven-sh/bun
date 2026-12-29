@@ -83,7 +83,7 @@ constexpr uint64_t operationTestInt64s[] = {
     0, 1, 0xffffffffffffffff, 4096, 0x123456789abcdef0, 0x8000000000000000,
     4095, 0xfffffffffffff000, 0x7fffffff, 0x80000000, 0xff00ff00ff00ff00, 0xffffffff80000000,
     2, 3, 10, 63, 64, 255, 65535, 0x00fff000, 0xffffffff, 0x100000000, 0x100000001, 0x123456789, 0xffffffff7fffffff,
-    0x7fffffffffffffff, 0x8000000000000001, 0xfffffffffffffff5, 0xfffffffffffffff9, 0xfffe000000000000, 0xfffe000000000002, 0x0002000000000000,
+    0x7fffffffffffffff, 0x8000000000000001, 0xfffffffffffffff5, 0xfffffffffffffff9, 0xfffe000000000000, 0xfffe000000000003, 0x0002000000000000,
 };
 
 constexpr double operationTestDoubles[] = {

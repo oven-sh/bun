@@ -52,7 +52,6 @@ namespace WTF {
 // Common byte-buffer specializations, named so they can be referenced from Swift.
 using SpanUInt8 = std::span<const uint8_t>;
 using MutableSpanUInt8 = std::span<uint8_t>;
-using VectorUInt8 = Vector<uint8_t>;
 
 // EscapableByteSpan is a stack-only control block over a span of bytes owned elsewhere
 // (typically a Vector on the C++ stack). It lets Swift borrow C++ bytes with no copy
@@ -79,7 +78,7 @@ using VectorUInt8 = Vector<uint8_t>;
 class SWIFT_SELF_CONTAINED EscapableByteSpan {
     WTF_FORBID_HEAP_ALLOCATION;
 public:
-    explicit EscapableByteSpan(SpanUInt8 bytes LIFETIME_BOUND)
+    explicit EscapableByteSpan(SpanUInt8 bytes LIFETIME_BOUND_EXCEPT_FOR_SWIFT)
         : m_span(bytes)
         , m_state(InPlaceType<Count>)
     {
@@ -88,7 +87,7 @@ public:
 
     // Swift will make copies of this. Each copy sets m_state.RootRef to
     // the root copy which is maintaining the count.
-    EscapableByteSpan(NOESCAPE const EscapableByteSpan& other LIFETIME_BOUND)
+    EscapableByteSpan(NOESCAPE const EscapableByteSpan& other LIFETIME_BOUND_EXCEPT_FOR_SWIFT)
         : m_span(other.m_span)
         , m_state(InPlaceType<RootRef>, rootOf(other))
     {

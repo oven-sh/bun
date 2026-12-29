@@ -25,9 +25,16 @@
 
 #pragma once
 
+#include "JSCConfig.h"
 #include "SourceCode.h"
+#include "SourceProfilerTypes.h"
+#include <span>
 
-namespace JSC::SourceProfiler {
+namespace JSC {
+
+class JSGlobalObject;
+
+namespace SourceProfiler {
 
 // Do not change the order of the enums in Type. If we have new types to add,
 // just append at the end.
@@ -49,7 +56,8 @@ enum class CharacterSize {
 // bump the majorVersion. If we're just appending new fields to the current shape
 // of Payload, then just bump the minorVersion.
 constexpr unsigned majorVersion = 1;
-constexpr unsigned minorVersion = 0;
+constexpr unsigned minorVersion = 1;
+constexpr Version currentVersion { majorVersion, minorVersion };
 
 struct Payload {
     unsigned majorVersion;
@@ -60,12 +68,32 @@ struct Payload {
     const void* urlStr;
     size_t urlLength;
     CharacterSize urlCharSize;
+    // Added in version 1.1.
+    JSGlobalObject* globalObject;
+    const SourceCode* sourceCode;
 };
 
-using ProfilerHook = void (*)(Type, const Payload* payload);
+// Deprecated: use setHandler(). This must keep its name for old clients.
+extern JS_EXPORT_PRIVATE ProfilerHandler g_profilerHook;
 
-extern JS_EXPORT_PRIVATE ProfilerHook g_profilerHook;
+JS_EXPORT_PRIVATE bool setHandler(ProfilerHandler, Version requiredVersion = currentVersion);
+JS_EXPORT_PRIVATE bool clearHandler();
 
-void profile(Type, const SourceCode&);
+struct SupportedVersions {
+    JS_EXPORT_PRIVATE bool supports(Version) const;
 
-} // namespace JSC::SourceProfiler
+    std::span<const Version> versions; // Sorted from min to max.
+};
+JS_EXPORT_PRIVATE const SupportedVersions& supportedVersions();
+
+void finalize();
+
+inline bool isActive()
+{
+    return !!g_jscConfig.sourceProfiler.handler;
+}
+
+void profile(Type, JSGlobalObject*, const SourceCode&);
+
+} // namespace SourceProfiler
+} // namespace JSC

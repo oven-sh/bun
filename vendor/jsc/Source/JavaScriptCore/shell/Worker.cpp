@@ -105,8 +105,8 @@ JSFunction* createWorkerConstructor(VM& vm, JSGlobalObject* globalObject)
     JSObject* prototype = constructEmptyObject(globalObject);
     prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "postMessage"_s), 1, functionWorkerPostMessage, ImplementationVisibility::Public, NoIntrinsic, dontEnum);
     prototype->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "terminate"_s), 0, functionWorkerTerminate, ImplementationVisibility::Public, NoIntrinsic, dontEnum);
-    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, dontEnum);
-    constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    prototype->putDirect(vm, Identifiers::constructorAtom(), constructor, dontEnum);
+    constructor->putDirect(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     return constructor;
 }
 
@@ -161,11 +161,11 @@ JSC_DEFINE_HOST_FUNCTION(functionConstructWorker, (JSGlobalObject* globalObject,
     else
         script.script = ScriptPath { WTF::move(scriptArgument) };
 
-    JSValue prototype = asObject(callFrame->newTarget())->get(globalObject, vm.propertyNames->prototype);
+    JSValue prototype = asObject(callFrame->newTarget())->get(globalObject, Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!prototype.isObject()) {
         // GetPrototypeFromConstructor falls back to the intrinsic Worker.prototype, not Object.prototype.
-        prototype = asObject(callFrame->jsCallee())->get(globalObject, vm.propertyNames->prototype);
+        prototype = asObject(callFrame->jsCallee())->get(globalObject, Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, { });
     }
 
@@ -198,14 +198,14 @@ static JSValue transferListFromPostMessageArgument(JSGlobalObject* globalObject,
         return { };
     }
 
-    JSValue iteratorMethod = options->get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue iteratorMethod = options->get(globalObject, Identifiers::iteratorSymbol());
     RETURN_IF_EXCEPTION(scope, { });
     // serializeMessage() looks Symbol.iterator up a second time, so an accessor installed there
     // runs twice. WebIDL bindings reuse the method found here.
     if (!iteratorMethod.isUndefinedOrNull())
         return value;
 
-    RELEASE_AND_RETURN(scope, options->get(globalObject, Identifier::fromString(vm, "transfer"_s)));
+    RELEASE_AND_RETURN(scope, options->get(globalObject, Identifiers::transferAtom()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionWorkerPostMessage, (JSGlobalObject* globalObject, CallFrame* callFrame))

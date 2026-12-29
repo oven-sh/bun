@@ -152,9 +152,9 @@ class ObjCFrontendDispatcherImplementationGenerator(ObjCGenerator):
             safe_var_name = '(*%s)' % var_name if parameter.is_optional else var_name
             export_expression = self.objc_protocol_export_expression_for_variable(parameter.type, safe_var_name)
             if not parameter.is_optional:
-                lines.append('    protocol_paramsObject->%s("%s"_s, %s);' % (keyed_set_method, parameter.parameter_name, export_expression))
+                lines.append('    protocol_paramsObject->%s("%s"_s, %s);' % (keyed_set_method, parameter.parameter_name, ObjCGenerator.objc_setter_argument(keyed_set_method, export_expression)))
             else:
                 lines.append('    if (%s)' % (parameter.parameter_name))
-                lines.append('        protocol_paramsObject->%s("%s"_s, %s);' % (keyed_set_method, parameter.parameter_name, export_expression))
+                lines.append('        protocol_paramsObject->%s("%s"_s, %s);' % (keyed_set_method, parameter.parameter_name, ObjCGenerator.objc_setter_argument(keyed_set_method, export_expression)))
         lines.append('    protocol_jsonMessage->setObject("params"_s, WTF::move(protocol_paramsObject));')
         return lines

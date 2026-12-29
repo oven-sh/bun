@@ -276,7 +276,7 @@ JSC_DEFINE_JIT_OPERATION(operationThrowRemoteFunctionException, EncodedJSValue, 
     }
 
     if (exceptionString.length())
-        OPERATION_RETURN(scope, throwVMTypeError(globalObject, scope, exceptionString));
+        OPERATION_RETURN(scope, throwVMTypeError(globalObject, scope, exceptionString.impl()));
 
     OPERATION_RETURN(scope, throwVMTypeError(globalObject, scope));
 }
@@ -932,7 +932,7 @@ static ALWAYS_INLINE JSValue inByValMegamorphic(JSGlobalObject* globalObject, VM
     UniquedStringImpl* uid = const_cast<UniquedStringImpl*>(propertyName.data);
 
     JSObject* baseObject = asObject(baseValue);
-    if (!canUseMegamorphicInById(vm, uid)) [[unlikely]] {
+    if (!canUseMegamorphicInById(uid)) [[unlikely]] {
         dataLogLnIf(verbose, " ", __LINE__);
         if (propertyCache && propertyCache->considerRepatchingCacheMegamorphic(vm)) {
             repatchInBySlowPathCall(callFrame->codeBlock(), *propertyCache, InByKind::ByVal);
@@ -1118,12 +1118,14 @@ JSC_DEFINE_JIT_OPERATION(operationHasPrivateNameMegamorphic, EncodedJSValue, (En
 
     bool found = baseObject->hasPrivateField(globalObject, uid);
     Structure* structure = baseObject->structure();
-    if (!structure->propertyAccessesAreCacheable()) [[unlikely]] {
+    if (structure->isCompiledStructure()) [[unlikely]] {
+        // The Structure of a compiled object does not say whether it has a private field (JSObject::hasPrivateField): it gets one without a transition.
         if (propertyCache->considerRepatchingCacheMegamorphic(vm))
             repatchInBySlowPathCall(callFrame->codeBlock(), *propertyCache, InByKind::PrivateName);
-    } else if (found)
-        vm.megamorphicCache()->initAsHasHit(structure->id(), uid);
-    else if (!structure->isDictionary()) // A dictionary can gain the private name without changing its Structure.
+    } else if (found) {
+        if (!structure->isUncacheableDictionary()) [[likely]]
+            vm.megamorphicCache()->initAsHasHit(structure->id(), uid);
+    } else if (!structure->isDictionary()) // A dictionary can gain the private name without changing its Structure.
         vm.megamorphicCache()->initAsHasMiss(structure->id(), uid);
 
     OPERATION_RETURN(scope, JSValue::encode(jsBoolean(found)));
@@ -1365,7 +1367,7 @@ JSC_DEFINE_JIT_OPERATION(operationPutByMegamorphicReallocating, void, (VM* vmPoi
 
     Structure* oldStructure = WTF::opaque(baseObject->structure());
     Structure* newStructure = WTF::opaque(entry->m_newStructureID.decode());
-    PropertyOffset offset = entry->m_offset;
+    PropertyOffset offset = entry->offset();
 
     ASSERT(oldStructure == entry->m_oldStructureID.decode());
     Butterfly* newButterfly = baseObject->allocateMoreOutOfLineStorage(vm, oldStructure->outOfLineCapacity(), newStructure->outOfLineCapacity());
@@ -1831,7 +1833,7 @@ static ALWAYS_INLINE void putByValOptimize(JSGlobalObject* globalObject, CodeBlo
                 if (subscript.isSymbol() || !parseIndex(*propertyName.data))
                     identifier = CacheableIdentifier::createFromCell(subscript.asCell());
             } else {
-                identifier = nonStringPrimitiveKeyForSubscript(vm, subscript);
+                identifier = nonStringPrimitiveKeyForSubscript(subscript);
                 isNonStringPrimitiveKey = !!identifier;
             }
 
@@ -1917,7 +1919,7 @@ static ALWAYS_INLINE void directPutByValOptimize(JSGlobalObject* globalObject, C
             if (subscript.isSymbol() || !parseIndex(*propertyName.data))
                 identifier = CacheableIdentifier::createFromCell(subscript.asCell());
         } else {
-            identifier = nonStringPrimitiveKeyForSubscript(vm, subscript);
+            identifier = nonStringPrimitiveKeyForSubscript(subscript);
             isNonStringPrimitiveKey = !!identifier;
         }
 
@@ -2106,7 +2108,7 @@ ALWAYS_INLINE static void putByValMegamorphic(JSGlobalObject* globalObject, VM& 
 
     PutPropertySlot slot(baseValue, isStrict);
 
-    if (!canUseMegamorphicPutById(vm, uid)) [[unlikely]] {
+    if (!canUseMegamorphicPutById(uid)) [[unlikely]] {
         if (propertyCache && propertyCache->considerRepatchingCacheMegamorphic(vm))
             repatchPutBySlowPathCall(callFrame->codeBlock(), *propertyCache, kind);
         scope.release();
@@ -3214,7 +3216,7 @@ JSC_DEFINE_JIT_OPERATION(operationOptimize, UGPRPair, (VM* vmPointer, uint32_t b
             OPERATION_RETURN(scope, encodeResult(nullptr, nullptr));
         }
 
-        if (!codeBlock->shouldOptimizeNowFromBaseline()) {
+        if (!codeBlock->shouldOptimizeNowFromBaseline(bytecodeIndex)) {
             dataLogLnIf(Options::verboseOSR(),
                 "Delaying optimization for ", *codeBlock,
                 " because of insufficient profiling.");
@@ -3241,8 +3243,10 @@ JSC_DEFINE_JIT_OPERATION(operationOptimize, UGPRPair, (VM* vmPointer, uint32_t b
         CompilationResult result = DFG::compile(
             vm, replacementCodeBlock, nullptr, Options::forceUnlinkedDFG() ? JITCompilationMode::UnlinkedDFG : JITCompilationMode::DFG, bytecodeIndex,
             WTF::move(mustHandleValues), JITToDFGDeferredCompilationCallback::create());
-        
+
         if (result != CompilationResult::CompilationSuccessful) {
+            if (result == CompilationResult::CompilationDeferred)
+                codeBlock->setOptimizationThresholdBasedOnCompilationResult(result);
             CODEBLOCK_LOG_EVENT(codeBlock, "delayOptimizeToDFG", ("compilation failed"));
             OPERATION_RETURN(scope, encodeResult(nullptr, nullptr));
         }
@@ -3702,7 +3706,7 @@ JSC_DEFINE_JIT_OPERATION(operationGetByValOptimize, EncodedJSValue, (EncodedJSVa
                 if (subscript.isSymbol() || !parseIndex(*propertyName.data))
                     identifier = CacheableIdentifier::createFromCell(subscript.asCell());
             } else {
-                identifier = nonStringPrimitiveKeyForSubscript(vm, subscript);
+                identifier = nonStringPrimitiveKeyForSubscript(subscript);
                 isNonStringPrimitiveKey = !!identifier;
             }
 
@@ -3811,7 +3815,7 @@ static ALWAYS_INLINE JSValue getByValMegamorphic(JSGlobalObject* globalObject, V
     auto propertyName = CacheableIdentifier::getCacheableIdentifier(subscript.asCell());
     UniquedStringImpl* uid = const_cast<UniquedStringImpl*>(propertyName.data);
 
-    if (!canUseMegamorphicGetByIdExcludingIndex(vm, uid)) [[unlikely]] {
+    if (!canUseMegamorphicGetByIdExcludingIndex(uid)) [[unlikely]] {
         if (propertyCache && propertyCache->considerRepatchingCacheMegamorphic(vm))
             repatchGetBySlowPathCall(callFrame->codeBlock(), *propertyCache, kind);
         if (kind == GetByKind::ByVal)
@@ -3985,7 +3989,7 @@ JSC_DEFINE_JIT_OPERATION(operationGetByValWithThisOptimize, EncodedJSValue, (Enc
                 if (subscript.isSymbol() || !parseIndex(*propertyName.data))
                     identifier = CacheableIdentifier::createFromCell(subscript.asCell());
             } else {
-                identifier = nonStringPrimitiveKeyForSubscript(vm, subscript);
+                identifier = nonStringPrimitiveKeyForSubscript(subscript);
                 isNonStringPrimitiveKey = !!identifier;
             }
 
@@ -4121,7 +4125,7 @@ static ALWAYS_INLINE JSValue getPrivateNameMegamorphic(JSGlobalObject* globalObj
     RETURN_IF_EXCEPTION(scope, { });
 
     ASSERT(slot.slotBase() == baseObject);
-    if (baseObject->structure()->propertyAccessesAreCacheable() && slot.isCacheableValue() && slot.cachedOffset() <= MegamorphicCache::maxOffset) [[likely]]
+    if (!baseObject->structure()->isUncacheableDictionary() && slot.isCacheableValue() && slot.cachedOffset() <= MegamorphicCache::maxOffset) [[likely]]
         vm.megamorphicCache()->initAsHit(baseObject->structureID(), uid, baseObject, slot.cachedOffset(), /* ownProperty */ true);
 
     RELEASE_AND_RETURN(scope, slot.getValue(globalObject, identifier));
@@ -4706,7 +4710,7 @@ JSC_DEFINE_JIT_OPERATION(operationResolveRope, StringImpl*, (JSGlobalObject* glo
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    OPERATION_RETURN(scope, string->value(globalObject)->impl());
+    OPERATION_RETURN(scope, string->value(globalObject)->get());
 }
 
 JSC_DEFINE_JIT_OPERATION(operationResolveRopeString, JSString*, (JSGlobalObject* globalObject, JSRopeString* string))
@@ -4752,7 +4756,7 @@ JSC_DEFINE_JIT_OPERATION(operationSwitchStringWithUnknownKeyType, char*, (JSGlob
             auto value = string->value(globalObject);
             OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-            result = linkedTable.ctiForValue(unlinkedTable, value.data.impl()).taggedPtr();
+            result = linkedTable.ctiForValue(unlinkedTable, value->get()).taggedPtr();
         }
     } else
         result = linkedTable.ctiDefault().taggedPtr();

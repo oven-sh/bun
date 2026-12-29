@@ -162,6 +162,7 @@ public:
     NODELETE size_t capacity();
 
     HeapVersion markingVersion() const { return m_markingVersion; }
+    const HeapVersion* addressOfMarkingVersion() const LIFETIME_BOUND { return &m_markingVersion; }
     HeapVersion newlyAllocatedVersion() const { return m_newlyAllocatedVersion; }
     HeapVersion edenVersion() const { return m_edenVersion; }
 

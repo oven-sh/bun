@@ -78,7 +78,7 @@ ALWAYS_INLINE void JIT::emitLoadCharacterString(RegisterID src, RegisterID dst, 
     failures.append(branch32(NotEqual, MacroAssembler::Address(dst, StringImpl::lengthMemoryOffset()), TrustedImm32(1)));
     loadPtr(MacroAssembler::Address(dst, StringImpl::dataOffset()), regT1);
 
-    auto is16Bit = branchTest32(Zero, Address(dst, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is16Bit = branchTest64(Zero, Address(dst, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     load8(MacroAssembler::Address(regT1, 0), dst);
     auto done = jump();
     is16Bit.link(this);
@@ -378,7 +378,7 @@ ALWAYS_INLINE void JIT::emitLoadVirtualRegister(VirtualRegister src, GPRReg dst)
 {
     if (src.isConstant()) {
         if (m_profiledCodeBlock->isConstantOwnedByUnlinkedCodeBlock(src))
-            moveValue(m_unlinkedCodeBlock->getConstant(src), dst);
+            moveValue(m_unlinkedCodeBlock->getConstant(src), dst, HaveTagRegisters);
         else
             loadCodeBlockConstant(src, dst);
         return;

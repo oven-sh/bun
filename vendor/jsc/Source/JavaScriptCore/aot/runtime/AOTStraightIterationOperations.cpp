@@ -86,7 +86,7 @@ static void closeStraightIterationUnlessDone(JSGlobalObject* globalObject, Saved
     if (wasDone)
         return;
     JSValue iterator = readWordOfStraightState(state, WordOfStraightIteration::Iterator);
-    JSValue method = iterator.get(globalObject, vm.propertyNames->returnKeyword);
+    JSValue method = iterator.get(globalObject, Identifiers::returnAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (method.isUndefinedOrNull())
         return;
@@ -146,7 +146,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTOpenIteration, JSCell*, (Instance* instance
         throwException(globalObject, scope, createIterationOfNullishError(globalObject, iterable));
         OPERATION_RETURN(scope, nullptr);
     }
-    JSValue method = iterable.get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue method = iterable.get(globalObject, Identifiers::iteratorSymbol());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     if (!method.isCallable()) [[unlikely]] {
         throwTypeError(globalObject, scope, getIteratorErrorMessage(validateIterable(vm, iterable, jsUndefined()), iterable));
@@ -158,7 +158,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTOpenIteration, JSCell*, (Instance* instance
         throwException(globalObject, scope, createRuntimeError(globalObject, Typed::RuntimeErrorKind::IteratorNotObject, nullptr));
         OPERATION_RETURN(scope, nullptr);
     }
-    JSValue next = asObject(iterator)->get(globalObject, vm.propertyNames->next);
+    JSValue next = asObject(iterator)->get(globalObject, Identifiers::nextAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     StepperOfStraightIteration stepper = stepperOfStraightIteration(*instance, asObject(iterator), next);
     SavedFrame* state = SavedFrame::createHeapFrame(vm, *instance, numberOfWordsOfStraightIteration, nullptr);
@@ -193,11 +193,11 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStepIteration, UGPRPair, (Instance* instanc
             throwException(globalObject, scope, createRuntimeError(globalObject, Typed::RuntimeErrorKind::IteratorResultNotObject, nullptr));
             OPERATION_RETURN(scope, makeUGPRPair(0, 0));
         }
-        JSValue done = asObject(result)->get(globalObject, vm.propertyNames->done);
+        JSValue done = asObject(result)->get(globalObject, Identifiers::doneAtom());
         OPERATION_RETURN_IF_EXCEPTION(scope, makeUGPRPair(0, 0));
         if (done.toBoolean(globalObject))
             OPERATION_RETURN(scope, resultOfStraightStep(true, jsUndefined()));
-        value = asObject(result)->get(globalObject, vm.propertyNames->value);
+        value = asObject(result)->get(globalObject, Identifiers::valueAtom());
     }
     OPERATION_RETURN_IF_EXCEPTION(scope, makeUGPRPair(0, 0));
     storeWordOfStraightState(state, WordOfStraightIteration::IsDone, jsBoolean(false));
@@ -212,11 +212,11 @@ JSC_DEFINE_JIT_OPERATION(operationAOTOpenDelegation, JSCell*, (Instance* instanc
         throwException(globalObject, scope, createIterationOfNullishError(globalObject, iterable));
         OPERATION_RETURN(scope, nullptr);
     }
-    JSValue method = iterable.get(globalObject, vm.propertyNames->iteratorSymbol);
+    JSValue method = iterable.get(globalObject, Identifiers::iteratorSymbol());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     JSValue iterator = callMethodOfStraightIteration(globalObject, method, iterable);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    JSValue next = iterator.get(globalObject, vm.propertyNames->next);
+    JSValue next = iterator.get(globalObject, Identifiers::nextAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     if (!iterator.isObject()) [[unlikely]] {
         callMethodOfStraightIteration(globalObject, next, iterator);
@@ -243,7 +243,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStepDelegation, UGPRPair, (Instance* instan
     auto mode = static_cast<Typed::ResumeMode>(encodedMode);
     JSValue method = readWordOfStraightState(state, WordOfStraightIteration::Next);
     if (mode != Typed::ResumeMode::Next) {
-        method = iterator.get(globalObject, mode == Typed::ResumeMode::Throw ? vm.propertyNames->throwKeyword : vm.propertyNames->returnKeyword);
+        method = iterator.get(globalObject, mode == Typed::ResumeMode::Throw ? Identifiers::throwAtom() : Identifiers::returnAtom());
         OPERATION_RETURN_IF_EXCEPTION(scope, makeUGPRPair(0, 0));
         if (method.isUndefinedOrNull()) {
             if (mode == Typed::ResumeMode::Return)
@@ -268,10 +268,10 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStepDelegation, UGPRPair, (Instance* instan
         throwException(globalObject, scope, createRuntimeError(globalObject, Typed::RuntimeErrorKind::IteratorResultNotObject, nullptr));
         OPERATION_RETURN(scope, makeUGPRPair(0, 0));
     }
-    JSValue done = asObject(result)->get(globalObject, vm.propertyNames->done);
+    JSValue done = asObject(result)->get(globalObject, Identifiers::doneAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, makeUGPRPair(0, 0));
     bool isDone = done.toBoolean(globalObject);
-    JSValue value = asObject(result)->get(globalObject, vm.propertyNames->value);
+    JSValue value = asObject(result)->get(globalObject, Identifiers::valueAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, makeUGPRPair(0, 0));
     OPERATION_RETURN(scope, resultOfStraightStep(isDone, value));
 }

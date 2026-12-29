@@ -217,7 +217,7 @@ void RunLoop::unregisterTimer(TimerBase& timer)
     m_registeredTimers.remove(&timer);
 }
 
-String RunLoop::listActiveTimersForLogging() const
+RefPtr<StringImpl> RunLoop::listActiveTimersForLogging() const
 {
     Vector<ASCIILiteral> timers;
     {
@@ -227,7 +227,7 @@ String RunLoop::listActiveTimersForLogging() const
     }
 
     if (timers.isEmpty())
-        return "{ }"_s;
+        return "{ }"_si;
 
     StringBuilder builder;
     builder.append("{ "_s);
@@ -237,7 +237,7 @@ String RunLoop::listActiveTimersForLogging() const
     }
     builder.append(timers.last());
     builder.append(" }"_s);
-    return builder.toString();
+    return builder.toString().impl();
 }
 
 void callOnRunLoop(RunLoop& runLoop, Function<void()>&& function)

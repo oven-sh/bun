@@ -115,7 +115,7 @@ void IntlPluralRules::initializePluralRules(JSGlobalObject* globalObject, JSValu
     RETURN_IF_EXCEPTION(scope, void());
 
     ResolveLocaleOptions localeOptions;
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
     const auto& availableLocales = intlPluralRulesAvailableLocales();
@@ -126,13 +126,13 @@ void IntlPluralRules::initializePluralRules(JSGlobalObject* globalObject, JSValu
         return;
     }
 
-    m_type = intlOption<Type>(globalObject, options, vm.propertyNames->type, { { "cardinal"_s, Type::Cardinal }, { "ordinal"_s, Type::Ordinal } }, "type must be \"cardinal\" or \"ordinal\""_s, Type::Cardinal);
+    m_type = intlOption<Type>(globalObject, options, Identifiers::typeAtom(), { { "cardinal"_s, Type::Cardinal }, { "ordinal"_s, Type::Ordinal } }, "type must be \"cardinal\" or \"ordinal\""_s, Type::Cardinal);
     RETURN_IF_EXCEPTION(scope, void());
 
-    m_notation = intlOption<IntlNotation>(globalObject, options, Identifier::fromString(vm, "notation"_s), { { "standard"_s, IntlNotation::Standard }, { "scientific"_s, IntlNotation::Scientific }, { "engineering"_s, IntlNotation::Engineering }, { "compact"_s, IntlNotation::Compact } }, "notation must be either \"standard\", \"scientific\", \"engineering\", or \"compact\""_s, IntlNotation::Standard);
+    m_notation = intlOption<IntlNotation>(globalObject, options, Identifiers::notationAtom(), { { "standard"_s, IntlNotation::Standard }, { "scientific"_s, IntlNotation::Scientific }, { "engineering"_s, IntlNotation::Engineering }, { "compact"_s, IntlNotation::Compact } }, "notation must be either \"standard\", \"scientific\", \"engineering\", or \"compact\""_s, IntlNotation::Standard);
     RETURN_IF_EXCEPTION(scope, void());
 
-    CompactDisplay compactDisplay = intlOption<CompactDisplay>(globalObject, options, Identifier::fromString(vm, "compactDisplay"_s), { { "short"_s, CompactDisplay::Short }, { "long"_s, CompactDisplay::Long } }, "compactDisplay must be either \"short\" or \"long\""_s, CompactDisplay::Short);
+    CompactDisplay compactDisplay = intlOption<CompactDisplay>(globalObject, options, Identifiers::compactDisplayAtom(), { { "short"_s, CompactDisplay::Short }, { "long"_s, CompactDisplay::Long } }, "compactDisplay must be either \"short\" or \"long\""_s, CompactDisplay::Short);
     RETURN_IF_EXCEPTION(scope, void());
 
     if (m_notation == IntlNotation::Compact)
@@ -141,7 +141,7 @@ void IntlPluralRules::initializePluralRules(JSGlobalObject* globalObject, JSValu
     setNumberFormatDigitOptions(globalObject, this, options, 0, 3, m_notation);
     RETURN_IF_EXCEPTION(scope, void());
 
-    auto locale = makeLossyASCIICString(m_locale);
+    auto locale = makeASCIICString(m_locale);
     UErrorCode status = U_ZERO_ERROR;
 
     StringBuilder skeletonBuilder;
@@ -186,27 +186,27 @@ JSObject* IntlPluralRules::resolvedOptions(JSGlobalObject* globalObject) const
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsNontrivialString(vm, m_locale));
-    options->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, m_type == Type::Ordinal ? "ordinal"_s : "cardinal"_s));
-    options->putDirect(vm, Identifier::fromString(vm, "notation"_s), jsNontrivialString(vm, IntlNumberFormat::notationString(m_notation)));
+    options->putDirect(vm, Identifiers::localeAtom(), jsNontrivialString(vm, m_locale.impl()));
+    options->putDirect(vm, Identifiers::typeAtom(), jsNontrivialString(vm, m_type == Type::Ordinal ? "ordinal"_s : "cardinal"_s));
+    options->putDirect(vm, Identifiers::notationAtom(), jsNontrivialString(vm, IntlNumberFormat::notationString(m_notation)));
     if (m_notation == IntlNotation::Compact)
-        options->putDirect(vm, Identifier::fromString(vm, "compactDisplay"_s), jsNontrivialString(vm, IntlNumberFormat::compactDisplayString(m_compactDisplay)));
-    options->putDirect(vm, vm.propertyNames->minimumIntegerDigits, jsNumber(m_minimumIntegerDigits));
+        options->putDirect(vm, Identifiers::compactDisplayAtom(), jsNontrivialString(vm, IntlNumberFormat::compactDisplayString(m_compactDisplay)));
+    options->putDirect(vm, Identifiers::minimumIntegerDigitsAtom(), jsNumber(m_minimumIntegerDigits));
     switch (m_roundingType) {
     case IntlRoundingType::FractionDigits:
-        options->putDirect(vm, vm.propertyNames->minimumFractionDigits, jsNumber(m_minimumFractionDigits));
-        options->putDirect(vm, vm.propertyNames->maximumFractionDigits, jsNumber(m_maximumFractionDigits));
+        options->putDirect(vm, Identifiers::minimumFractionDigitsAtom(), jsNumber(m_minimumFractionDigits));
+        options->putDirect(vm, Identifiers::maximumFractionDigitsAtom(), jsNumber(m_maximumFractionDigits));
         break;
     case IntlRoundingType::SignificantDigits:
-        options->putDirect(vm, vm.propertyNames->minimumSignificantDigits, jsNumber(m_minimumSignificantDigits));
-        options->putDirect(vm, vm.propertyNames->maximumSignificantDigits, jsNumber(m_maximumSignificantDigits));
+        options->putDirect(vm, Identifiers::minimumSignificantDigitsAtom(), jsNumber(m_minimumSignificantDigits));
+        options->putDirect(vm, Identifiers::maximumSignificantDigitsAtom(), jsNumber(m_maximumSignificantDigits));
         break;
     case IntlRoundingType::MorePrecision:
     case IntlRoundingType::LessPrecision:
-        options->putDirect(vm, vm.propertyNames->minimumFractionDigits, jsNumber(m_minimumFractionDigits));
-        options->putDirect(vm, vm.propertyNames->maximumFractionDigits, jsNumber(m_maximumFractionDigits));
-        options->putDirect(vm, vm.propertyNames->minimumSignificantDigits, jsNumber(m_minimumSignificantDigits));
-        options->putDirect(vm, vm.propertyNames->maximumSignificantDigits, jsNumber(m_maximumSignificantDigits));
+        options->putDirect(vm, Identifiers::minimumFractionDigitsAtom(), jsNumber(m_minimumFractionDigits));
+        options->putDirect(vm, Identifiers::maximumFractionDigitsAtom(), jsNumber(m_maximumFractionDigits));
+        options->putDirect(vm, Identifiers::minimumSignificantDigitsAtom(), jsNumber(m_minimumSignificantDigits));
+        options->putDirect(vm, Identifiers::maximumSignificantDigitsAtom(), jsNumber(m_maximumSignificantDigits));
         break;
     }
 
@@ -238,16 +238,16 @@ JSObject* IntlPluralRules::resolvedOptions(JSGlobalObject* globalObject) const
     for (auto candidate : candidates) {
         auto iter = categoriesSet.find(candidate);
         if (iter != categoriesSet.end()) {
-            categories->putDirectIndex(globalObject, index++, jsNontrivialString(vm, *iter));
+            categories->putDirectIndex(globalObject, index++, jsNontrivialString(vm, iter->impl()));
             RETURN_IF_EXCEPTION(scope, { });
         }
     }
 
-    options->putDirect(vm, vm.propertyNames->pluralCategories, categories);
-    options->putDirect(vm, vm.propertyNames->roundingIncrement, jsNumber(m_roundingIncrement));
-    options->putDirect(vm, vm.propertyNames->roundingMode, jsNontrivialString(vm, IntlNumberFormat::roundingModeString(m_roundingMode)));
-    options->putDirect(vm, vm.propertyNames->roundingPriority, jsNontrivialString(vm, IntlNumberFormat::roundingPriorityString(m_roundingType)));
-    options->putDirect(vm, vm.propertyNames->trailingZeroDisplay, jsNontrivialString(vm, IntlNumberFormat::trailingZeroDisplayString(m_trailingZeroDisplay)));
+    options->putDirect(vm, Identifiers::pluralCategoriesAtom(), categories);
+    options->putDirect(vm, Identifiers::roundingIncrementAtom(), jsNumber(m_roundingIncrement));
+    options->putDirect(vm, Identifiers::roundingModeAtom(), jsNontrivialString(vm, IntlNumberFormat::roundingModeString(m_roundingMode)));
+    options->putDirect(vm, Identifiers::roundingPriorityAtom(), jsNontrivialString(vm, IntlNumberFormat::roundingPriorityString(m_roundingType)));
+    options->putDirect(vm, Identifiers::trailingZeroDisplayAtom(), jsNontrivialString(vm, IntlNumberFormat::trailingZeroDisplayString(m_trailingZeroDisplay)));
 
     return options;
 }
@@ -275,7 +275,7 @@ JSValue IntlPluralRules::select(JSGlobalObject* globalObject, double targetValue
     status = callBufferProducingFunction(uplrules_selectFormatted, m_pluralRules.get(), formattedNumber.get(), buffer);
     if (U_FAILURE(status))
         return throwTypeError(globalObject, scope, "failed to select plural value"_s);
-    return jsString(vm, String(WTF::move(buffer)));
+    return jsString(vm, String(WTF::move(buffer)).releaseImpl());
 }
 
 
@@ -304,7 +304,7 @@ JSValue IntlPluralRules::select(JSGlobalObject* globalObject, IntlMathematicalVa
     status = callBufferProducingFunction(uplrules_selectFormatted, m_pluralRules.get(), formattedNumber.get(), buffer);
     if (U_FAILURE(status))
         return throwTypeError(globalObject, scope, "failed to select plural value"_s);
-    return jsString(vm, String(WTF::move(buffer)));
+    return jsString(vm, String(WTF::move(buffer)).releaseImpl());
 }
 
 JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, double start, double end) const
@@ -330,7 +330,7 @@ JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, double start,
     status = callBufferProducingFunction(uplrules_selectForRange, m_pluralRules.get(), range.get(), buffer);
     if (U_FAILURE(status))
         return throwTypeError(globalObject, scope, "failed to select plural value"_s);
-    return jsString(vm, String(WTF::move(buffer)));
+    return jsString(vm, String(WTF::move(buffer)).releaseImpl());
 }
 
 JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, IntlMathematicalValue&& start, IntlMathematicalValue&& end) const
@@ -362,7 +362,7 @@ JSValue IntlPluralRules::selectRange(JSGlobalObject* globalObject, IntlMathemati
     status = callBufferProducingFunction(uplrules_selectForRange, m_pluralRules.get(), range.get(), buffer);
     if (U_FAILURE(status))
         return throwTypeError(globalObject, scope, "failed to select plural value"_s);
-    return jsString(vm, String(WTF::move(buffer)));
+    return jsString(vm, String(WTF::move(buffer)).releaseImpl());
 }
 
 } // namespace JSC

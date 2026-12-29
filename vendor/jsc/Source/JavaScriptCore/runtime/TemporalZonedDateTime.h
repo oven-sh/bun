@@ -59,7 +59,7 @@ public:
     DECLARE_INFO;
 
     ISO8601::ExactTime exactTime() const { return m_exactTime; }
-    const TimeZone& timeZone() const { return m_timeZone; }
+    const TimeZone& timeZone() const LIFETIME_BOUND { return m_timeZone; }
     String timeZoneId() const { return m_timeZone.toString(); }
     String calendarId() const { return TemporalCore::calendarIDToString(m_calendarID).toString(); }
     CalendarID calendarID() const { return m_calendarID; }

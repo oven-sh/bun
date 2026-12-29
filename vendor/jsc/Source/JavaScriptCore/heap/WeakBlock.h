@@ -56,7 +56,8 @@ class WTF_CAPABILITY("weak block lock") WeakBlockLock { };
 // return its slot in constant time without knowing anything about its WeakSet.
 //
 // Only the mutator allocates slots. It's valid to sweep/finalize on a background thread as long as
-// that finalizer clears other WeakImpls only with clearConcurrently().
+// that finalizer clears other WeakImpls only with clearConcurrently(). The conductor and the marking
+// helpers may also clear() while the world is stopped after marking ends; see assertCanClear().
 class WeakBlock : public DoublyLinkedListNode<WeakBlock> {
 public:
     friend class WTF::DoublyLinkedListNode<WeakBlock>;
@@ -144,8 +145,10 @@ private:
 
 #if ASSERT_ENABLED
     void assertAtomStatesAreConsistent(bool blockIsVisibleToOtherThreads = true) WTF_REQUIRES_CAPABILITY(m_weakBlockLock);
+    JS_EXPORT_PRIVATE void assertCanClear() const;
 #else
     void assertAtomStatesAreConsistent(bool = true) WTF_REQUIRES_CAPABILITY(m_weakBlockLock) { }
+    ALWAYS_INLINE void assertCanClear() const { }
 #endif
 
     // The header's weak atoms are never allocated, so their bits in m_reapedAtoms hold the Ownership.
@@ -326,8 +329,10 @@ inline WeakImpl::State WeakImpl::setDeallocated()
 
 SUPPRESS_NODELETE inline void WeakImpl::clear()
 {
+    WeakBlock* block = WeakBlock::blockFor(this);
+    block->assertCanClear();
     State previousState = setDeallocated();
-    WeakBlock::blockFor(this)->deallocate(this, previousState);
+    block->deallocate(this, previousState);
 }
 
 } // namespace JSC

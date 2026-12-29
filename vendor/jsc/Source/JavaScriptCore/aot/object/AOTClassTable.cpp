@@ -321,7 +321,7 @@ Structure* ClassTable::classObjectStructureInheritingFrom(VM& vm, JSObject* pare
         bool hasNoParentClass = parent == m_state.instance.globalObject->functionPrototype();
         Structure* withoutProperties = hasNoParentClass ? m_state.objects->closures.closureStructure(vm, classObjectClosureStructure) : lazyClassObjectStructureInheritingFrom(vm, parent);
         PropertyOffset offset;
-        structure = Structure::addPropertyTransition(vm, withoutProperties, vm.propertyNames->prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly, offset);
+        structure = Structure::addPropertyTransition(vm, withoutProperties, Identifiers::prototypeAtom(), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly, offset);
         m_classObjectStructures.set(parent, structure);
         m_state.immortalCells->add(structure);
     }
@@ -516,7 +516,7 @@ bool ClassTable::structureTellsInstancesOf(const LayoutData& classLayout, JSCell
     if (!membersAbove.canBeToldByStructure)
         return false;
     unsigned attributesOfIterator = 0;
-    std::optional<PropertyOffset> iterator = structure->getWithoutMaterializing(m_state.instance.vm->propertyNames->iteratorSymbol.impl(), attributesOfIterator);
+    std::optional<PropertyOffset> iterator = structure->getWithoutMaterializing(Identifiers::iteratorSymbol().impl(), attributesOfIterator);
     if (!iterator || isValidOffset(*iterator))
         return false;
     if (isArray) {
@@ -615,7 +615,7 @@ JSObject* ClassTable::classPrototype(VM& vm, const LayoutData& classLayout)
             return defineClassOfConstructorFunction(vm, classLayout);
         FunctionID constructor(classLayout.classData().classConstructor);
         JSCell* registered = constructor && functionKindData(constructor).isConstructor ? m_state.objects->closures.closureIfCreated(constructor) : nullptr;
-        JSValue prototype = registered ? asObject(registered)->getDirect(vm, vm.propertyNames->prototype) : JSValue();
+        JSValue prototype = registered ? asObject(registered)->getDirect(vm, Identifiers::prototypeAtom()) : JSValue();
         return prototype && prototype.isObject() ? asObject(prototype) : nullptr;
     }
     if (classLayout.evaluation() != EvaluationState::ProvenOnce)
@@ -887,7 +887,7 @@ std::optional<JSObject*> ClassTable::findDeclaredMethod(VM& vm, const LayoutData
     auto member = findOwnDeclaredMember(*this, classLayout, keyOf(m_state, name));
     if (!member || member->isAccessor())
         return std::nullopt;
-    if (!member->method && name != vm.propertyNames->constructor.impl())
+    if (!member->method && name != Identifiers::constructorAtom().impl())
         return static_cast<JSObject*>(nullptr);
     return closureObject(vm, m_state, FunctionID(member->method ? member->method->function : classLayout.classData().classConstructor));
 }
@@ -922,7 +922,7 @@ std::optional<ClassTable::LazyPrototypeLookupResult> ClassTable::findFromLazyPro
             return std::nullopt;
         return LazyPrototypeLookupResult { location, nullptr };
     };
-    if (name == vm.propertyNames->underscoreProto.impl() || parseIndex(PropertyName(name)))
+    if (name == Identifiers::underscoreProtoAtom().impl() || parseIndex(PropertyName(name)))
         return std::nullopt;
     for (; prototype && prototype->classInfo() == ClassPrototype::info() && !prototype->butterfly(); prototype = prototype->getPrototypeDirect().getObject()) {
         if (Instance* owner = Instance::owning(prototype); owner != &m_state.instance) [[unlikely]]
@@ -935,7 +935,7 @@ std::optional<ClassTable::LazyPrototypeLookupResult> ClassTable::findFromLazyPro
             return resultAt(declaredMemberLocation(vm, FunctionID(member->method->function), nullptr, creation));
         if (member->isAccessor())
             return resultAt(declaredMemberLocation(vm, keyOfDeclaredAccessor(*member), &*member, creation));
-        if (name == vm.propertyNames->constructor.impl())
+        if (name == Identifiers::constructorAtom().impl())
             return resultAt(declaredMemberLocation(vm, FunctionID(classLayout.classData().classConstructor), nullptr, creation));
     }
     if (prototype && (prototype->classInfo() == ClassPrototype::info() || compiledLayoutOrNull(prototype->structure())))
@@ -1086,7 +1086,7 @@ void ClassDefinition::EarlyStores::takeFrom(JSGlobalObject* globalObject, JSObje
     VM& vm = globalObject->vm();
     object->structure()->forEachProperty(vm, [&](const PropertyTableEntry& entry) {
         keysAndAttributes.append({ entry.key(), entry.attributes() });
-        values.append(object->getDirect(entry.offset()));
+        values.appendWithCrashOnOverflow(object->getDirect(entry.offset()));
         return true;
     });
     PropertyNameArrayBuilder indices(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
@@ -1096,7 +1096,7 @@ void ClassDefinition::EarlyStores::takeFrom(JSGlobalObject* globalObject, JSObje
         bool isPresent = JSObject::getOwnPropertySlotByIndex(object, globalObject, *parseIndex(key), slot);
         RELEASE_ASSERT(isPresent);
         keysAndAttributes.append({ key.impl(), slot.attributes() });
-        values.append(slot.isAccessor() ? JSValue(slot.getterSetter()) : slot.getValue(globalObject, key));
+        values.appendWithCrashOnOverflow(slot.isAccessor() ? JSValue(slot.getterSetter()) : slot.getValue(globalObject, key));
     }
 }
 
@@ -1147,7 +1147,7 @@ void ClassDefinition::run(JSValue heritage, JSValue prototypeParent)
 {
     auto scope = DECLARE_THROW_SCOPE(m_vm);
     ASSERT(m_requestedPart == ClassPart::Everything || m_classLayout.createsMembersLazily);
-    ASSERT(!createsClassObject() || !m_classObject->getDirect(m_vm, m_vm.propertyNames->prototype));
+    ASSERT(!createsClassObject() || !m_classObject->getDirect(m_vm, Identifiers::prototypeAtom()));
     RELEASE_ASSERT(hasMemberEnvironment(*m_classObject, m_classLayout));
 
     if (resolveParents(heritage, prototypeParent) == ParentResolution::BaseNotDefined)
@@ -1294,8 +1294,8 @@ void ClassDefinition::prepareObjects()
         if (Butterfly* storage = allocateOutOfLineStorageOfClassHolder(m_vm, m_shared.classObjectStructure))
             m_classObject->nukeStructureAndSetButterfly(m_vm, m_classObject->structureID(), storage);
         m_classObject->setStructure(m_vm, m_shared.classObjectStructure);
-        storeShared(m_classObject, m_vm.propertyNames->prototype.impl(), m_prototype);
-        storeShared(m_prototype, m_vm.propertyNames->constructor.impl(), m_classObject);
+        storeShared(m_classObject, Identifiers::prototypeAtom().impl(), m_prototype);
+        storeShared(m_prototype, Identifiers::constructorAtom().impl(), m_classObject);
         return;
     }
     if (createsClassObject()) {
@@ -1313,7 +1313,7 @@ void ClassDefinition::prepareObjects()
         uncheckedDowncast<ClassPrototype>(m_prototype)->convertToOrdinaryObject(m_vm, ordinaryStructure);
     }
     if (createsPrototypeMembers())
-        m_prototype->putDirectWithoutTransition(m_vm, m_vm.propertyNames->constructor, m_classObject, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        m_prototype->putDirectWithoutTransition(m_vm, Identifiers::constructorAtom(), m_classObject, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 void ClassDefinition::defineMembers(JSObject* target, std::span<const MethodData> methods)
@@ -1345,7 +1345,7 @@ void ClassDefinition::defineMember(JSObject* target, const MethodData& method, c
         return;
     }
     constexpr unsigned accessorAttributes = PropertyAttribute::Accessor | PropertyAttribute::DontEnum;
-    bool isLazyFunctionProperty = target == m_classObject && (key == m_vm.propertyNames->name || key == m_vm.propertyNames->length || key == m_vm.propertyNames->prototype);
+    bool isLazyFunctionProperty = target == m_classObject && (key == Identifiers::nameAtom() || key == Identifiers::lengthAtom() || key == Identifiers::prototypeAtom());
     bool isOrdinaryName = !isLazyFunctionProperty && !parseIndex(key);
     unsigned attributes = 0;
     PropertyOffset offset = isOrdinaryName ? target->structure()->get(m_vm, key, attributes) : invalidOffset;
@@ -1382,9 +1382,9 @@ void ClassDefinition::defineMember(JSObject* target, const MethodData& method, c
     descriptor.setConfigurable(true);
     JSObject::defineOwnProperty(target, m_globalObject, key, descriptor, true);
     RETURN_IF_EXCEPTION(scope, void());
-    if (target == m_classObject && key == m_vm.propertyNames->length)
+    if (target == m_classObject && key == Identifiers::lengthAtom())
         m_classObject->ensureRareData(m_vm)->setHasModifiedLengthForBoundOrNonHostFunction();
-    if (target == m_classObject && key == m_vm.propertyNames->name)
+    if (target == m_classObject && key == Identifiers::nameAtom())
         m_classObject->ensureRareData(m_vm)->setHasModifiedNameForBoundOrNonHostFunction();
 }
 
@@ -1443,7 +1443,7 @@ JSValue ClassTable::resolveHeritage(JSGlobalObject* globalObject, JSValue herita
     if (heritage.isNull())
         return jsNull();
     if (auto* classObject = heritage.isCell() ? dynamicDowncast<Closure>(heritage.asCell()) : nullptr; classObject && classObject->kind().isConstructor) {
-        if (JSValue prototype = classObject->getDirect(vm, vm.propertyNames->prototype))
+        if (JSValue prototype = classObject->getDirect(vm, Identifiers::prototypeAtom()))
             return prototype;
     }
     if (!heritage.isConstructor()) {
@@ -1454,7 +1454,7 @@ JSValue ClassTable::resolveHeritage(JSGlobalObject* globalObject, JSValue herita
         if (JSObject* prototype = classPrototype(vm, *classObject->classData()))
             return prototype;
     }
-    JSValue prototypeParent = asObject(heritage)->get(globalObject, vm.propertyNames->prototype);
+    JSValue prototypeParent = asObject(heritage)->get(globalObject, Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!prototypeParent.isObject() && !prototypeParent.isNull()) {
         throwTypeError(globalObject, scope, "The value of the superclass's prototype property is not an object or null."_s);
@@ -1475,9 +1475,9 @@ static void markFunctionPropertiesDeclaredAsFields(VM& vm, Closure* classObject,
 {
     for (const FieldData& field : classLayout.staticFields()) {
         const Identifier& key = identifiersOfRealm(vm, classObject->structure()->realm())->identifier(field.name);
-        if (key == vm.propertyNames->name)
+        if (key == Identifiers::nameAtom())
             classObject->ensureRareData(vm)->setHasModifiedNameForBoundOrNonHostFunction();
-        else if (key == vm.propertyNames->length)
+        else if (key == Identifiers::lengthAtom())
             classObject->ensureRareData(vm)->setHasModifiedLengthForBoundOrNonHostFunction();
     }
 }
@@ -1553,8 +1553,8 @@ bool ClassTable::tryDefineAgainWithKeptStructures(JSGlobalObject* globalObject, 
     ClassStructures kept = m_state.objects->caches->classStructures.find(classLayout.index, classObjectParent, parentOfPrototype.isCell() ? parentOfPrototype.asCell() : nullptr);
     if (!kept || kept.classObjectStructure->realm() != globalObject || kept.classObjectStructure->storedPrototype() != (classObjectParent ? JSValue(classObjectParent) : classObject->getPrototypeDirect()))
         return false;
-    PropertyOffset offsetOfPrototype = kept.classObjectStructure->get(vm, vm.propertyNames->prototype);
-    PropertyOffset offsetOfConstructor = kept.prototypeStructure->get(vm, vm.propertyNames->constructor);
+    PropertyOffset offsetOfPrototype = kept.classObjectStructure->get(vm, Identifiers::prototypeAtom());
+    PropertyOffset offsetOfConstructor = kept.prototypeStructure->get(vm, Identifiers::constructorAtom());
     RELEASE_ASSERT(isValidOffset(offsetOfPrototype) && isValidOffset(offsetOfConstructor));
 
     if (parentOfPrototype.isObject())
@@ -1631,7 +1631,7 @@ void ClassTable::defineClass(JSGlobalObject* globalObject, Closure* classObject,
         return;
     bool isProvenOnce = classLayout.evaluation() == EvaluationState::ProvenOnce;
     RELEASE_ASSERT(!isProvenOnce || !registered || registered == classObject);
-    if (isProvenOnce && (classObject->getDirect(vm, vm.propertyNames->prototype) || (!classLayout.createsPrototypeBeforeClassObject && (classPrototypeIfExists(classLayout) || prototypeAwaitsFirstTouch(classLayout)))))
+    if (isProvenOnce && (classObject->getDirect(vm, Identifiers::prototypeAtom()) || (!classLayout.createsPrototypeBeforeClassObject && (classPrototypeIfExists(classLayout) || prototypeAwaitsFirstTouch(classLayout)))))
         return;
     if (registered && registered != classObject) {
         if (!everyGuardHasEnded(classLayout))
@@ -1816,10 +1816,10 @@ std::optional<bool> ClassPrototype::tryGetDeclaredMember(VM& vm, PropertyName na
 bool ClassPrototype::hasMember(JSObject* object, PropertyName name)
 {
     UniquedStringImpl* uid = name.uid();
-    if (!uid || uid == object->vm().propertyNames->constructor.impl())
+    if (!uid || uid == Identifiers::constructorAtom().impl())
         return !!uid;
     auto* prototype = uncheckedDowncast<ClassPrototype>(object);
-    bool isThen = uid == object->vm().propertyNames->then.impl();
+    bool isThen = uid == Identifiers::thenAtom().impl();
     if (isThen && prototype->m_flags.contains(Flag::HasCheckedThen))
         return prototype->m_flags.contains(Flag::DeclaresThen);
     ClassTable& classes = stateOf(object).objects->classes;
@@ -1962,7 +1962,7 @@ bool tryCreate(Closure& classObject, UniquedStringImpl* uid, JSValue value)
         return false;
     ClassTable& classes = classObject.state().objects->classes;
     const LayoutData& classLayout = *classObject.classData();
-    if (uid == classObject.vm().propertyNames->displayName.impl() || classes.hasStaticMethodNamed(classLayout, uid))
+    if (uid == Identifiers::displayNameAtom().impl() || classes.hasStaticMethodNamed(classLayout, uid))
         return false;
     uint32_t index = static_cast<uint32_t>(field - classLayout.staticFields().data());
     uint32_t& end = classes.createdStaticFieldsEnd(classLayout);
@@ -1975,8 +1975,7 @@ bool tryCreate(Closure& classObject, UniquedStringImpl* uid, JSValue value)
 
 bool tryCreateByStore(VM& vm, Closure& classObject, PropertyName name, JSValue value)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    if (name == names.name || name == names.length || name == names.prototype || !findFieldCreatedInVariable(classObject, name.uid()))
+    if (name == Identifiers::nameAtom() || name == Identifiers::lengthAtom() || name == Identifiers::prototypeAtom() || !findFieldCreatedInVariable(classObject, name.uid()))
         return false;
     JSGlobalObject* globalObject = classObject.globalObject();
     JSObject* above = classObject.getPrototypeDirect().getObject();
@@ -1992,12 +1991,11 @@ bool tryCreateByStore(VM& vm, Closure& classObject, PropertyName name, JSValue v
 
 static void didPutFieldInPlaceOfFunctionProperty(VM& vm, Closure& classObject, UniquedStringImpl* uid)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    if (uid == names.name.impl()) {
+    if (uid == Identifiers::nameAtom().impl()) {
         FunctionRareData* rareData = classObject.ensureRareData(vm);
         rareData->setHasReifiedName();
         rareData->setHasModifiedNameForBoundOrNonHostFunction();
-    } else if (uid == names.length.impl()) {
+    } else if (uid == Identifiers::lengthAtom().impl()) {
         FunctionRareData* rareData = classObject.ensureRareData(vm);
         rareData->setHasReifiedLength();
         rareData->setHasModifiedLengthForBoundOrNonHostFunction();

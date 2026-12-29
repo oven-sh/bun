@@ -28,6 +28,7 @@
 #include "JSObjectInlines.h"
 #include "MarkedVector.h"
 #include "ObjectConstructor.h"
+#include "PropertyNameArray.h"
 #include "StructureArrayStorageInlines.h"
 #include "StructureCreateInlines.h"
 
@@ -58,6 +59,39 @@ ALWAYS_INLINE bool canPerformFastPropertyNameEnumerationForJSONStringifyWithSide
     if (structure->hasNonReifiedStaticProperties())
         return false;
     return true;
+}
+
+ALWAYS_INLINE void forEachEnumerableOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyNameMode propertyNameMode, NOESCAPE const Invocable<void(VM&, JSGlobalObject*, const Identifier&, JSValue)> auto& callback)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // We cannot use DontEnumPropertiesMode::Exclude: enumerability can change during the loop, and a Proxy would observe the extra [[GetOwnProperty]].
+    PropertyNameArrayBuilder propertyNames(vm, propertyNameMode, PrivateSymbolMode::Exclude);
+    object->methodTable()->getOwnPropertyNames(object, globalObject, propertyNames, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, void());
+
+    for (const auto& propertyName : propertyNames) {
+        ASSERT(!propertyName.isPrivateName());
+
+        PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+        bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+        RETURN_IF_EXCEPTION(scope, void());
+        if (!hasProperty)
+            continue;
+        if (slot.attributes() & PropertyAttribute::DontEnum)
+            continue;
+
+        JSValue value;
+        if (!slot.isTaintedByOpaqueObject()) [[likely]]
+            value = slot.getValue(globalObject, propertyName);
+        else
+            value = object->get(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, void());
+
+        callback(vm, globalObject, propertyName, value);
+        RETURN_IF_EXCEPTION(scope, void());
+    }
 }
 
 ALWAYS_INLINE void objectAssignIndexedPropertiesFast(JSGlobalObject* globalObject, JSObject* target, JSObject* source)
@@ -325,7 +359,7 @@ ALWAYS_INLINE bool objectAssignFast(JSGlobalObject* globalObject, JSFinalObject*
             auto result = AOT::PropertyWalk::forEachOwnPropertyAsCreatedAfterPreparingInline(globalObject, source, [&](const AOT::PropertyWalk::OwnProperty& property) {
                 if ((property.attributes & PropertyAttribute::DontEnum) || PropertyName(property.name).isPrivateName())
                     return IterationStatus::Continue;
-                if (property.name == vm.propertyNames->underscoreProto.impl())
+                if (property.name == Identifiers::underscoreProtoAtom().impl())
                     return IterationStatus::Done;
                 properties.append(property.name);
                 values.appendWithCrashOnOverflow(property.value);

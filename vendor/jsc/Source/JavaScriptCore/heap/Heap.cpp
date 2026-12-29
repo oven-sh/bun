@@ -130,6 +130,7 @@
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/ListDump.h>
 #include <wtf/MemoryFootprint.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/RAMSize.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
@@ -241,14 +242,8 @@ NODELETE constexpr bool measurePhaseTiming()
 
 HashMap<const char*, GCTypeMap<SimpleStats>>& timingStats()
 {
-    static HashMap<const char*, GCTypeMap<SimpleStats>>* result;
-    static std::once_flag once;
-    std::call_once(
-        once,
-        [] {
-            result = new HashMap<const char*, GCTypeMap<SimpleStats>>();
-        });
-    return *result;
+    static NeverDestroyed<HashMap<const char*, GCTypeMap<SimpleStats>>> result;
+    return result;
 }
 
 SimpleStats& timingStats(const char* name, CollectionScope scope)
@@ -809,6 +804,82 @@ void Heap::reconcileWeakReferencesInMarkedCells(CellSet& cellSet, CollectionScop
         });
 }
 
+void Heap::reconcileCodeBlockOwnDataInParallel()
+{
+    forEachCodeBlockSpace(
+        [&](auto& space) {
+            m_collector->runTaskInParallel(space.set.template forEachMarkedCellInParallel<SlotVisitor>(
+                [](SlotVisitor&, HeapCell* cell, HeapCell::Kind) {
+                    static_cast<CodeBlock*>(cell)->reconcileOwnDataAtGCEnd();
+                }));
+        });
+}
+
+// Nearly every live FunctionExecutable and SymbolTable has only live referents, so let the marking
+// helpers find the few that do not; reconcileWeakReferencesAtGCEnd() then visits only those serially.
+// An UnlinkedFunctionExecutable touches only itself and its bit in a cell set, so it is reconciled here entirely.
+void Heap::reconcileWeakReferencesInParallel()
+{
+    // FunctionExecutable requires all live instances to be processed, so iterate the whole space rather than a tracking set.
+    m_collector->runTaskInParallel(functionExecutableSpaceAndSet.space.forEachMarkedCellInParallel<SlotVisitor>(
+        [this](SlotVisitor&, HeapCell* cell, HeapCell::Kind) {
+            auto* executable = static_cast<FunctionExecutable*>(cell);
+            if (!executable->hasDeadWeakReferenceAtGCEnd(vm())) {
+                functionExecutableSpaceAndSet.outputConstraintsSet.remove(executable);
+                return;
+            }
+            Locker locker { m_cellsWithDeadWeakReferencesLock };
+            m_functionExecutablesWithDeadWeakReferences.append(executable);
+        }));
+    m_collector->runTaskInParallel(symbolTableSpace.forEachMarkedCellInParallel<SlotVisitor>(
+        [this](SlotVisitor&, HeapCell* cell, HeapCell::Kind) {
+            auto* symbolTable = static_cast<SymbolTable*>(cell);
+            if (!symbolTable->hasDeadWeakReferenceAtGCEnd(vm()))
+                return;
+            Locker locker { m_cellsWithDeadWeakReferencesLock };
+            m_symbolTablesWithDeadWeakReferences.append(symbolTable);
+        }));
+    CollectionScope collectionScope = this->collectionScope().value_or(CollectionScope::Full);
+    m_collector->runTaskInParallel(unlinkedFunctionExecutableSpaceAndSet.set.forEachMarkedCellInParallel<SlotVisitor>(
+        [this, collectionScope](SlotVisitor&, HeapCell* cell, HeapCell::Kind) {
+            static_cast<UnlinkedFunctionExecutable*>(cell)->reconcileWeakReferencesAtGCEnd(vm(), collectionScope);
+        }));
+}
+
+// Drop the old buffers of strings no stack refers to. No GCOwnedDataScope can be reading them, and every compiler
+// thread is suspended at a safepoint, so none holds one. A large batch is a long run of free() calls, so the
+// marking helpers share it.
+void Heap::destroyRetainedStringsInParallel()
+{
+    auto& strings = m_possiblyAccessedStringsFromConcurrentThreadsOrGCOwnedDataScope;
+    if (!strings.isEmpty()) {
+        std::atomic<size_t> nextIndex { 0 };
+        m_collector->runFunctionInParallel(
+            [&](SlotVisitor&) {
+                constexpr size_t chunkSize = 256;
+                size_t size = strings.size();
+                for (;;) {
+                    size_t begin = nextIndex.fetch_add(chunkSize, std::memory_order_relaxed);
+                    if (begin >= size)
+                        return;
+                    size_t end = std::min(begin + chunkSize, size);
+                    for (size_t i = begin; i < end; ++i) {
+                        auto& entry = strings[i];
+                        // Bun: an embedder's free function for an external string must not run on two threads at once, and
+                        // a substring can hold the last reference to an external string. The conductor drops both below.
+                        SUPPRESS_UNCOUNTED_LOCAL StringImpl* impl = entry.second.impl();
+                        if (impl && !impl->isExternal() && !impl->isSubString() && !m_stringsFoundOnStack.contains(entry.first))
+                            entry.second = String();
+                    }
+                }
+            });
+        strings.removeAllMatching([&](const auto& entry) {
+            return entry.second.isNull() || !m_stringsFoundOnStack.contains(entry.first);
+        });
+    }
+    m_stringsFoundOnStack.clear();
+}
+
 // Weak reference reconciliation: settle every untraced pointer against the liveness that
 // marking just established. Must run after marking, because isMarked() only means "dead"
 // once the closure is complete, and before sweeping, because a dying referent may still
@@ -822,11 +893,18 @@ void Heap::reconcileWeakReferencesAtGCEnd()
         AOT::HeapHooks::finalize(vm(), collectionScope);
 #endif
 
+    Vector<FunctionExecutable*> functionExecutables;
+    Vector<SymbolTable*> symbolTables;
+    {
+        Locker locker { m_cellsWithDeadWeakReferencesLock };
+        functionExecutables = std::exchange(m_functionExecutablesWithDeadWeakReferences, { });
+        symbolTables = std::exchange(m_symbolTablesWithDeadWeakReferences, { });
+    }
+
     {
         // Executables go before CodeBlock, since CodeBlock::reconcileWeakReferencesAtGCEnd looks at the owner executable's installed CodeBlock.
-
-        // FunctionExecutable requires all live instances to be processed, so iterate the whole space rather than a tracking set.
-        reconcileWeakReferencesInMarkedCells<FunctionExecutable>(functionExecutableSpaceAndSet.space, collectionScope);
+        for (auto* executable : functionExecutables)
+            executable->reconcileWeakReferencesAtGCEnd(vm(), collectionScope);
 
         reconcileWeakReferencesInMarkedCells<ProgramExecutable>(programExecutableSpaceAndSet.weakReconciliationSet, collectionScope);
         if (m_evalExecutableSpace)
@@ -835,10 +913,11 @@ void Heap::reconcileWeakReferencesAtGCEnd()
             reconcileWeakReferencesInMarkedCells<ModuleProgramExecutable>(m_moduleProgramExecutableSpace->weakReconciliationSet, collectionScope);
     }
 
-    reconcileWeakReferencesInMarkedCells<SymbolTable>(symbolTableSpace, collectionScope);
+    for (auto* symbolTable : symbolTables)
+        symbolTable->reconcileWeakReferencesAtGCEnd(vm(), collectionScope);
 
     forEachCodeBlockSpace(
-        [&] (auto& space) {
+        [&](auto& space) {
             this->reconcileWeakReferencesInMarkedCells<CodeBlock>(space.set, collectionScope);
         });
     if (collectionScope == CollectionScope::Full) {
@@ -853,7 +932,6 @@ void Heap::reconcileWeakReferencesAtGCEnd()
 #endif
     }
     reconcileWeakReferencesInMarkedCells<StructureRareData>(structureRareDataSpace, collectionScope);
-    reconcileWeakReferencesInMarkedCells<UnlinkedFunctionExecutable>(unlinkedFunctionExecutableSpaceAndSet.set, collectionScope);
     if (m_weakSetSpace)
         reconcileWeakReferencesInMarkedCells<JSWeakSet>(*m_weakSetSpace, collectionScope);
     if (m_weakMapSpace)
@@ -1091,20 +1169,12 @@ void Heap::pruneDeadReferences()
     if (m_didSkipMarkingInLastCollection)
         return;
 
-    // This doesn't necessarily run on this heap's mutator thread. Clear the atom string table so that
-    // destroying an atom string here fails whichever thread it runs on.
-    auto* previous = Thread::currentSingleton().setCurrentAtomStringTable(nullptr);
-    auto scopeExit = makeScopeExit([&] {
-        Thread::currentSingleton().setCurrentAtomStringTable(previous);
-    });
-
     if (vm().typeProfiler())
         vm().typeProfiler()->invalidateTypeSetCache(vm());
 
     cancelDeferredWorkIfNeeded();
     reapWeakHandles();
     reconcileWeakGCHashTables();
-    sweepArrayBuffers();
     snapshotUnswept();
     reconcileWeakReferencesAtGCEnd();
     removeDeadCompilerWorklistEntries();
@@ -2039,8 +2109,6 @@ void Heap::collect(Synchronousness synchronousness, GCRequest request)
     if (synchronousness == Async && m_collector->isSubsumedByQueuedRequest(request))
         return;
 
-    RELEASE_ASSERT(vm().atomStringTable() == Thread::currentSingleton().atomStringTable());
-
     stopIfNecessary();
 
     GCRequest::Ticket ticket = m_collector->requestCollection(*this, request);
@@ -2510,13 +2578,6 @@ void Heap::sweepAndClearCachesInEpilogue()
     if (JSONCache* cache = vm().jsonCacheIfUsed())
         cache->clearJSStrings();
 
-    // Drop the old buffers of strings no stack refers to. No GCOwnedDataScope can be reading them, and a
-    // compiler thread that read one has since stopped at a safepoint, so it no longer holds it.
-    m_possiblyAccessedStringsFromConcurrentThreadsOrGCOwnedDataScope.removeAllMatching([&](const auto& iter) {
-        return !m_stringsFoundOnStack.contains(iter.first);
-    });
-    m_stringsFoundOnStack.clear();
-
     vm().immutableButterflyToStringCache.clear();
 
     for (auto* observer : m_observers)
@@ -2635,7 +2696,7 @@ void Heap::willStartCollection(CollectionScope scope)
 
 void Heap::cancelDeferredWorkIfNeeded()
 {
-    vm().deferredWorkTimer->cancelPendingWork(vm());
+    WTF::protect(vm().deferredWorkTimer)->cancelPendingWork(vm());
 }
 
 void Heap::reapWeakHandles()
@@ -2663,9 +2724,18 @@ void Heap::reconcileWeakGCHashTables()
     });
 }
 
-void Heap::sweepArrayBuffers()
+void Heap::sweepArrayBuffersInParallel()
 {
-    m_arrayBuffers.sweep(vm(), collectionScope().value_or(CollectionScope::Full));
+    m_arrayBuffers.sweepInParallel(
+        vm(),
+        collectionScope().value_or(CollectionScope::Full),
+        [](ArrayBuffer* buffer) {
+            if (!buffer->canBeDeletedOnAnotherThread())
+                return false;
+            ASSERT(!buffer->refCount());
+            delete buffer;
+            return true;
+        });
 }
 
 void Heap::snapshotUnswept()

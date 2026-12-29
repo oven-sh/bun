@@ -266,7 +266,7 @@ TextStream& operator<<(TextStream& ts, const ObjectIdentifierGenericBase& identi
 
 TextStream& operator<<(TextStream& ts, const URL& url)
 {
-    ts << url.string();
+    ts << protect(url.string());
     return ts;
 }
 

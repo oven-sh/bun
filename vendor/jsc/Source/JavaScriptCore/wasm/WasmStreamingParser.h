@@ -32,7 +32,6 @@
 
 #include "WasmFormat.h"
 #include "WasmSections.h"
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/SHA1.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
@@ -44,6 +43,7 @@ struct FunctionData;
 struct ModuleInformation;
 
 enum class CompilerMode : uint8_t { FullCompile, Validation };
+enum class ValidationMode : uint8_t { Lazy, Eager };
 
 #if ENABLE(AOT)
 extern "C" void Bun__initializeSHA1(void* context);
@@ -108,7 +108,7 @@ public:
     State addImmutableBytes(std::span<const uint8_t>);
     State finalize();
 
-    String errorMessage() const { return crossThreadCopy(m_errorMessage); }
+    String errorMessage() const { return m_errorMessage; }
 
     void reportError() { moveToStateIfNotFailed(failOnState(State::FatalError)); }
 
@@ -121,14 +121,13 @@ private:
     State parseModuleHeader(Vector<uint8_t>&&);
     State parseSectionID(Vector<uint8_t>&&);
     NODELETE State parseSectionSize(uint32_t);
-    State parseSectionPayload(std::span<const uint8_t>);
+    State parseSectionPayload(std::span<const uint8_t>, SectionPayloadLifetime);
 
     State parseCodeSectionSize(uint32_t);
     State parseFunctionSize(uint32_t);
-    State parseFunctionPayload(Vector<uint8_t>&&);
+    State parseFunctionPayload(BorrowedOrOwnedBytes&&);
 
     std::optional<Vector<uint8_t>> consume(std::span<const uint8_t> bytes, size_t&, size_t);
-    std::optional<std::span<const uint8_t>> consumeInPlace(std::span<const uint8_t> bytes, size_t&, size_t);
     std::expected<uint32_t, State> consumeVarUInt32(std::span<const uint8_t> bytes, size_t&, IsEndOfStream);
 
     void moveToStateIfNotFailed(State);

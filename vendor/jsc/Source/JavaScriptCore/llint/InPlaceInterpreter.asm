@@ -228,7 +228,7 @@ end
 macro loadLEBWindow(cursor, window, terminators, slowPath)
     loadp Wasm::IPIntCallee::m_bytecodeEnd[ws0], window
     leap 6[cursor], terminators
-    bpa terminators, window, slowPath
+    bpaeq terminators, window, slowPath
     loadq -1[cursor], window
     move window, terminators
     notq terminators
@@ -412,8 +412,8 @@ macro skipLEB128(cursor, scratch)
     bbaeq scratch, 0x80, .loop
 end
 
-macro checkStackOverflow(callee, scratch)
-    loadi Wasm::IPIntCallee::m_maxFrameSizeInV128[callee], scratch
+macro checkStackOverflow(callee, data, scratch)
+    loadi Wasm::IPIntCallee::IPIntData::m_stackCheckSizeInV128[data], scratch
     mulp V128ISize, scratch
     subp cfr, scratch, scratch
 
@@ -425,7 +425,7 @@ end
     bpbeq JSWebAssemblyInstance::m_stackMirror + StackManager::Mirror::m_trapAwareSoftStackLimit[wasmInstance], scratch, .stackHeightOK
 
 .checkStack:
-    operationCallMayThrowPreservingVolatileRegisters(macro()
+    prologueCallMayThrowPreservingVolatileRegisters(macro()
         move scratch, a1
 if X86_64
         # On x86_64, callee parameter (ws0) gets clobbered by saveCallSiteIndex(). Reload from stack.
@@ -436,6 +436,7 @@ end
         move cfr, a3
         cCall4(_ipint_extern_check_stack_and_vm_traps)
     end)
+    loadp Wasm::IPIntCallee::m_data[callee], data
 
 .stackHeightOK:
 end
@@ -511,7 +512,7 @@ macro saveCallSiteIndex()
 if X86_64
     loadp UnboxedWasmCalleeStackSlot[cfr], ws0
 end
-    loadp Wasm::IPIntCallee::m_bytecode[ws0], t0
+    loadp Wasm::IPIntCallee::m_bytecodeStart[ws0], t0
     subp PC, t0, t0
     storei t0, CallSiteIndex[cfr]
 end
@@ -558,7 +559,7 @@ end
 # The throwing half of operationCallMayThrowImpl. It lives out of line, once per value of
 # sizeOfExtraRegistersPreserved, so that a handler calling an operation still fits in one
 # alignIPInt-sized dispatch slot.
-macro operationCallMayThrowExceptionTail(sizeOfExtraRegistersPreserved)
+macro operationCallMayThrowExceptionTail(sizeOfExtraRegistersPreserved, throwTrampoline)
     storei r0, ArgumentCountIncludingThis + LowWordOffset[cfr]
     if ARM64 or ARM64E
         move cfr, a1
@@ -568,16 +569,17 @@ macro operationCallMayThrowExceptionTail(sizeOfExtraRegistersPreserved)
     elsif X86_64
         addp sizeOfExtraRegistersPreserved + (2 * MachineRegisterSize), sp
     end
-    jmp _wasm_throw_from_slow_path_trampoline
+    jmp throwTrampoline
 end
 
 macro operationCallMayThrow(fn)
     operationCallMayThrowImpl(fn, _ipint_operation_call_exception)
 end
 
-macro operationCallMayThrowPreservingVolatileRegisters(fn)
+# For the prologue's stack and trap check. A throw from there zombifies the frame, which was never fully set up.
+macro prologueCallMayThrowPreservingVolatileRegisters(fn)
     preserveWasmVolatileRegisters()
-    operationCallMayThrowImpl(fn, _ipint_operation_call_exception_preserving_volatile_registers)
+    operationCallMayThrowImpl(fn, _ipint_prologue_call_exception_preserving_volatile_registers)
     restoreWasmVolatileRegisters()
 end
 
@@ -595,10 +597,12 @@ end
 end
 
 # OSR
-macro ipintPrologueOSR(increment)
+macro ipintPrologueOSR()
 if WEBASSEMBLY_BBQJIT
     loadp UnboxedWasmCalleeStackSlot[cfr], ws0
-    baddis increment, Wasm::IPIntCallee::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws0], .continue
+    loadp Wasm::IPIntCallee::m_data[ws0], ws0
+    loadi Wasm::IPIntCallee::IPIntData::m_tierUpPrologueIncrement[ws0], ws1
+    baddis ws1, Wasm::IPIntCallee::IPIntData::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws0], .continue
 
     preserveWasmArgumentRegisters()
 
@@ -632,16 +636,6 @@ if WEBASSEMBLY_BBQJIT
 end # WEBASSEMBLY_BBQJIT
 end
 
-macro ipintLoopOSRCheck(increment, tierUpLabel)
-if WEBASSEMBLY_BBQJIT
-    validateOpcodeConfig(ws0)
-    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
-    baddis increment, Wasm::IPIntCallee::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws0], .continue
-    jmp tierUpLabel
-.continue:
-end
-end
-
 # The tier-up half of the loop opcode. It lives out of line so that the opcode still fits in one
 # alignIPInt-sized dispatch slot; it either enters BBQ or falls through back into the interpreter.
 macro ipintLoopOSRTierUp()
@@ -673,10 +667,10 @@ if WEBASSEMBLY_BBQJIT
 end
 end
 
-macro ipintEpilogueOSR(increment)
+macro ipintEpilogueOSR(data)
 if WEBASSEMBLY_BBQJIT
-    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
-    baddis increment, Wasm::IPIntCallee::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws0], .continue
+    loadi Wasm::IPIntCallee::IPIntData::m_tierUpEpilogueIncrement[data], ws1
+    baddis ws1, Wasm::IPIntCallee::IPIntData::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[data], .continue
 
     move cfr, a1
     operationCall(macro() cCall2(_ipint_extern_epilogue_osr) end)
@@ -824,11 +818,6 @@ macro reloadMemoryRegistersFromInstance(instance, scratch1)
     loadp constexpr (JSWebAssemblyInstance::offsetOfCachedMemoryBaseSizePair(0))[instance], memoryBase
     loadp constexpr (JSWebAssemblyInstance::offsetOfCachedMemoryBaseSizePair(0) + sizeof(void*))[instance], boundsCheckingSize
     cagedPrimitiveMayBeNull(memoryBase, scratch1) # If boundsCheckingSize is 0, pointer can be a nullptr.
-end
-
-macro throwException(exception)
-    storei constexpr Wasm::ExceptionType::%exception%, ArgumentCountIncludingThis + LowWordOffset[cfr]
-    jmp _wasm_throw_from_slow_path_trampoline
 end
 
 ##############################
@@ -1079,12 +1068,15 @@ end
     restoreCallerPCAndCFR()
     ret
 
-    # We need to set our NativeCallee/instance here since haven't done it already and wasm_throw_from_slow_path_trampoline expects them.
 .stackOverflow:
-    getWebAssemblyFunctionAndSetNativeCalleeAndInstance(ws1, ws0)
-    throwException(StackOverflow)
+    # Throw as if from the JS caller: restore its callee saves, leaving the instance in the CodeBlock slot.
+    storep wasmInstance, CodeBlock[cfr]
+    restoreJSToWasmRegisters()
+    storei constexpr Wasm::ExceptionType::StackOverflow, ArgumentCountIncludingThis + LowWordOffset[cfr]
+    jmp _wasm_throw_from_prologue_trampoline
 
 .buildEntryFrameThrew:
+    # We need to set our NativeCallee/instance here since we haven't done it already and the unwinder expects them.
     getWebAssemblyFunctionAndSetNativeCalleeAndInstance(ws1, ws0)
 
 .unwind:
@@ -1286,7 +1278,7 @@ op(wasm_throw_from_slow_path_trampoline, macro ()
 
     move cfr, a0
     move wasmInstance, a1
-    # Slow paths and the throwException macro store the exception code in the ArgumentCountIncludingThis slot
+    # operationCallMayThrowExceptionTail and handleDebuggerTrapIfNeededAndThrowWasmTrap store the exception code in the ArgumentCountIncludingThis slot
     loadi ArgumentCountIncludingThis + LowWordOffset[cfr], a2
     storei 0, CallSiteIndex[cfr]
     cCall3(_slow_path_wasm_throw_exception)
@@ -1304,6 +1296,25 @@ op(wasm_unwind_from_slow_path_trampoline, macro()
     move wasmInstance, a1
     storei 0, CallSiteIndex[cfr]
     cCall3(_slow_path_wasm_unwind_exception)
+    jumpToException()
+end)
+
+# Like wasm_throw_from_slow_path_trampoline, but for a throw from a prologue: the frame is zombified and
+# unwinding starts at its caller. Expects the instance in the CodeBlock slot, the exception type in the
+# ArgumentCountIncludingThis slot, and the callee saves as Wasm::throwWasmToJSExceptionFromPrologue requires.
+op(wasm_throw_from_prologue_trampoline, macro ()
+    validateOpcodeConfig(t5)
+    # The frame is about to become a zombie, so nothing below cfr is live.
+    move cfr, sp
+    loadp CodeBlock[cfr], t5
+    loadp JSWebAssemblyInstance::m_vm[t5], t5
+    loadp VM::topEntryFrame[t5], t5
+    copyCalleeSavesToEntryFrameCalleeSavesBuffer(t5)
+
+    move cfr, a0
+    loadp CodeBlock[cfr], a1
+    loadi ArgumentCountIncludingThis + LowWordOffset[cfr], a2
+    cCall3(_slow_path_wasm_throw_exception_from_prologue)
     jumpToException()
 end)
 
@@ -1342,7 +1353,28 @@ if WEBASSEMBLY and (ARM64 or ARM64E or X86_64)
     unboxWasmCallee(ws0, ws1)
     storep ws0, UnboxedWasmCalleeStackSlot[cfr]
 
-ipintEntry()
+    # A plain load of m_data (release-stored on lazy init) is safe only if everything the
+    # interpreter reads is reached through IPIntData, due to address-dependency ordering.
+    loadp Wasm::IPIntCallee::m_data[ws0], ws1
+    btpz ws1, .ipint_data_lazy_initialize
+
+.ipint_data_loaded:
+    ipintEntry(ws1)
+
+.ipint_data_lazy_initialize:
+    validateOpcodeConfig(ws1)
+    preserveWasmArgumentRegisters()
+    move wasmInstance, a0
+    move cfr, a1
+    cCall2(_ipint_extern_lazy_initialize)
+    btpz r1, .ipint_lazy_init_failed
+    move r1, ws1 # move Wasm::IPIntCallee::m_data
+    restoreWasmArgumentRegisters()
+    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
+    jmp .ipint_data_loaded
+
+.ipint_lazy_init_failed:
+    jmp _wasm_unwind_from_slow_path_trampoline
 else
     break
 end
@@ -1350,24 +1382,20 @@ end)
 
 if WEBASSEMBLY and (ARM64 or ARM64E or X86_64)
 .ipint_entry_end_local:
-    loadp UnboxedWasmCalleeStackSlot[cfr], MC
-    loadp Wasm::IPIntCallee::m_localInitBytecode + VectorBufferOffset[MC], MC
-.ipint_entry_end_local_loop:
     argumINTInitializeDefaultLocals()
-    jmp .ipint_entry_end_local_loop
 
 .ipint_entry_finish_zero:
     argumINTFinish()
 
     loadp CodeBlock[cfr], wasmInstance
-    # OSR Check
-    ipintPrologueOSR(5)
+    ipintPrologueOSR()
     move cfr, a1
     operationCall(macro() cCall2(_ipint_extern_prepare_function_body) end)
     move r0, ws0
+    move r1, MC
 
-    loadp Wasm::IPIntCallee::m_bytecode[ws0], PC
-    loadp Wasm::IPIntCallee::m_metadata + VectorBufferOffset[ws0], MC
+    loadp Wasm::IPIntCallee::IPIntData::m_firstOpcode[MC], PC
+    addp constexpr (JSC::Wasm::IPIntCallee::IPIntData::offsetOfMetadata()), MC
 
     # Load memory
     ipintReloadMemory(t2)
@@ -1377,7 +1405,7 @@ if WEBASSEMBLY and (ARM64 or ARM64E or X86_64)
 .ipint_exit:
     restoreIPIntRegisters()
     restoreCallerPCAndCFR()
-    if ARM64E
+    if ARM64E and JIT_CAGE and not JIT_CAGE_RELAXATION
         leap _g_config, ws0
         jmp JSCConfigGateMapOffset + (constexpr Gate::returnFromLLInt) * PtrSize[ws0], NativeToJITGatePtrTag
     else
@@ -1403,14 +1431,15 @@ macro ipintCatchCommon()
     storep ws0, UnboxedWasmCalleeStackSlot[cfr]
 
     loadp CodeBlock[cfr], wasmInstance
-    loadp Wasm::IPIntCallee::m_bytecode[ws0], t1
+    loadp Wasm::IPIntCallee::m_bytecodeStart[ws0], t1
     addp t1, PC
-    loadp Wasm::IPIntCallee::m_metadata + VectorBufferOffset[ws0], t1
-    addp t1, MC
+    loadp Wasm::IPIntCallee::m_data[ws0], t1
+    leap constexpr (JSC::Wasm::IPIntCallee::IPIntData::offsetOfMetadata())[t1], t2
+    addp t2, MC
 
     # Recompute SP from catch metadata. [MC] contains localSizeToAlloc + stackValues.
     # Add rethrowSlots to get the total frame size below callee-save space.
-    loadi Wasm::IPIntCallee::m_numRethrowSlotsToAlloc[ws0], t1
+    loadi Wasm::IPIntCallee::IPIntData::m_numRethrowSlotsToAlloc[t1], t1
     loadi [MC], t0
     addp t1, t0
     mulp StackValueSize, t0
@@ -1802,7 +1831,7 @@ _enterWebAssemblySuspendingFunction:
     cCall3(_runWebAssemblySuspendingFunction)
     # A non-zero return value is the stack frame to teleport to, skipping the evacuated frames.
     # A zero return means we return normally, typically because an exception was thrown.
-    btiz r0, .enterWebAssemblySuspendingFunction_normal_return
+    btpz r0, .enterWebAssemblySuspendingFunction_normal_return
 
     # Teleport over the evacuated frames by returning from the frame in r0.
     # This is where we need the pushed pointer to the callee saves buffer in vm.topEntryFrame.
@@ -1812,7 +1841,7 @@ _enterWebAssemblySuspendingFunction:
     move r0, sp
     move 0, r0
     functionEpilogue()
-if ARM64E
+if ARM64E and JIT_CAGE and not JIT_CAGE_RELAXATION
     leap _g_config, ws0
     jmp JSCConfigGateMapOffset + (constexpr Gate::returnFromLLInt) * PtrSize[ws0], NativeToJITGatePtrTag
 else
@@ -1938,7 +1967,7 @@ end
     checkStackPointerAlignment(ws1, 0xbad0fff2)
     functionEpilogue()
     # return into Wasm Frame 0
-if ARM64E
+if ARM64E and JIT_CAGE and not JIT_CAGE_RELAXATION
     leap _g_config, ws0
     jmp JSCConfigGateMapOffset + (constexpr Gate::returnFromLLInt) * PtrSize[ws0], NativeToJITGatePtrTag
 else

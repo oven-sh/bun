@@ -151,8 +151,8 @@ static JSObject* createTypeErrorQuoting(JSGlobalObject* globalObject, JSValue va
     if (description.isNull() || message.isNull()) [[unlikely]]
         return createOutOfMemoryError(globalObject);
     if (expression.isNull())
-        return createTypeError(globalObject, message);
-    return createTypeError(globalObject, appender(message, expression, runtimeTypeForValue(value), ErrorInstance::SourceTextWhereErrorOccurred::FoundExactSource));
+        return createTypeError(globalObject, message.impl());
+    return createTypeError(globalObject, appender(message.impl(), expression, runtimeTypeForValue(value), ErrorInstance::SourceTextWhereErrorOccurred::FoundExactSource));
 }
 
 static JSObject* createNotAnObjectErrorQuoting(JSGlobalObject* globalObject, JSValue base, const String& description, const ScopedLambda<String()>& spell)
@@ -330,13 +330,13 @@ JSObject* createExternalModuleNotLoadedError(JSGlobalObject* globalObject, const
 static JSObject* withCode(JSGlobalObject* globalObject, JSObject* error, ASCIILiteral code)
 {
     VM& vm = globalObject->vm();
-    error->putDirect(vm, Identifier::fromString(vm, "code"_s), jsNontrivialString(vm, String(code)));
+    error->putDirect(vm, Identifier::fromString(vm, "code"_s), jsNontrivialString(vm, code));
     return error;
 }
 
 static JSObject* createErrorWithCode(JSGlobalObject* globalObject, const String& message, ASCIILiteral code)
 {
-    return withCode(globalObject, createError(globalObject, message), code);
+    return withCode(globalObject, createError(globalObject, message.impl()), code);
 }
 
 JSObject* createLoadByNameRefusedError(JSGlobalObject* globalObject, StringView name, ASCIILiteral code, IsCompiledFile isCompiledFile)
@@ -379,7 +379,7 @@ JSObject* createLoaderChangeError(JSGlobalObject* globalObject, LoaderChange cha
 {
     changed = clampedForErrorMessage(changed);
     if (change == LoaderChange::TakeOutOfRequireCache)
-        return createError(globalObject, makeString("Cannot delete '"_s, changed, "' from require.cache: the build saw no code that deletes it, so the module was compiled to load once. Write the path out where you delete it, in a file that the tests import: delete require.cache[require.resolve(\"./module\")]"_s));
+        return createError(globalObject, makeString("Cannot delete '"_s, changed, "' from require.cache: the build saw no code that deletes it, so the module was compiled to load once. Write the path out where you delete it, in a file that the tests import: delete require.cache[require.resolve(\"./module\")]"_s).impl());
     if (change == LoaderChange::StoreUnderNameOfModuleInRequireCache)
         return createError(globalObject, withAOTErrorNote(makeString("Cannot store an entry under '"_s, changed, "' in require.cache: the build saw no store under that key, so require(\""_s, changed, "\") always returns the compiled module. Write the key out where you store it, as in require.cache[\""_s, changed, "\"] = entry, or use mock.module() in a test."_s)));
     if (change == LoaderChange::EvaluateModuleAgain)
@@ -392,7 +392,7 @@ JSObject* createLoaderChangeError(JSGlobalObject* globalObject, LoaderChange cha
 
 JSObject* createEntryOfRequireCacheRefusedError(JSGlobalObject* globalObject, StringView path)
 {
-    return createError(globalObject, makeString("Cannot read the entry of '"_s, path, "' in require.cache: the build saw no code that reads the cache, so the module has no entry. Write the read out in a file that the tests import: require.cache[require.resolve(\"./module\")]"_s));
+    return createError(globalObject, makeString("Cannot read the entry of '"_s, path, "' in require.cache: the build saw no code that reads the cache, so the module has no entry. Write the read out in a file that the tests import: require.cache[require.resolve(\"./module\")]"_s).impl());
 }
 
 String moduleObjectRefusedMessage(StringView path)
@@ -412,12 +412,12 @@ JSObject* createModuleMissingAtBuildError(JSGlobalObject* globalObject, const St
 
 JSObject* createExportStatementFindsNothingError(JSGlobalObject* globalObject, const String& exportName, const String& specifier)
 {
-    return createSyntaxError(globalObject, makeString("export '"_s, exportName, "' not found in '"_s, specifier, "'"_s));
+    return createSyntaxError(globalObject, makeString("export '"_s, exportName, "' not found in '"_s, specifier, "'"_s).impl());
 }
 
 JSObject* createExportStatementFindsSeveralError(JSGlobalObject* globalObject, const String& exportName, const String& specifier)
 {
-    return createSyntaxError(globalObject, makeString("Cannot export '"_s, exportName, "' multiple times in '"_s, specifier, "'"_s));
+    return createSyntaxError(globalObject, makeString("Cannot export '"_s, exportName, "' multiple times in '"_s, specifier, "'"_s).impl());
 }
 
 JSObject* createSuperCallInDirectEvalError(JSGlobalObject* globalObject)

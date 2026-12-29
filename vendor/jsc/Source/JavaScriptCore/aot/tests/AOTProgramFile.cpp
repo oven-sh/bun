@@ -356,7 +356,7 @@ ProgramFile::Kind programKindOf(std::span<const uint8_t> bytes)
 static Program::OwnedBytes readInPieces(const String& path)
 {
     constexpr size_t bytesInPiece = 1 * GB;
-    FileSystem::FileHandle file = FileSystem::openFile(path, FileSystem::FileOpenMode::Read);
+    FileSystem::FileHandle file = FileSystem::openFile(path.impl(), FileSystem::FileOpenMode::Read);
     Program::OwnedBytes bytes = Program::OwnedBytes::malloc(file.size().value_or(0));
     for (std::span<uint8_t> rest = bytes.mutableSpan(); !rest.empty();) {
         uint64_t numberRead = file.read(rest.first(std::min(rest.size(), bytesInPiece))).value_or(0);
@@ -408,7 +408,7 @@ std::optional<ProgramFile> readProgramFile(const String& path, PrintStream& erro
         errors.println(path, " is neither a program nor UTF-8 text");
         return std::nullopt;
     }
-    WrittenOutText writtenOut = writeOut(WTF::move(file.text), FileSystem::parentPath(path));
+    WrittenOutText writtenOut = writeOut(WTF::move(file.text), FileSystem::parentPath(path.impl()));
     if (!writtenOut.error.isNull()) {
         errors.println(path, ":", writtenOut.errorLine, ": ", writtenOut.error);
         return std::nullopt;

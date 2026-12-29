@@ -77,6 +77,8 @@ struct ModuleHost {
     JSObject* (*requireExtensions)(JSGlobalObject*);
     JSObject* (*createAsyncModuleRequiredError)(JSGlobalObject*, const String& path);
     JSValue (*createLoadError)(JSGlobalObject*, const String& path);
+    // The error of a data file that the build could read and a load by name can't. Empty for any other module.
+    JSValue (*findErrorOfLoadByName)(JSGlobalObject*, ModuleID);
     void (*appendModuleChildren)(JSGlobalObject*, JSObject* module, JSObject* childOrNull);
     std::optional<ModuleID> (*findModuleWithAttributes)(JSGlobalObject*, const String& path, const ScriptFetchParameters&);
     JSCell* (*ensureResolveFunction)(JSGlobalObject*, JSObject* requirer, JSCell* cachedOrNull);

@@ -878,6 +878,8 @@ static bool isValidEvalBinding(const Program& program, const EvalScope& scope, c
         return !hasFunctions && !binding.name && hasValidStorage(program, binding);
     case EvalBindingKind::MappedArgument:
         return !hasFunctions && !binding.variable && binding.operand && binding.field && !binding.layout;
+    case EvalBindingKind::ImportedName:
+        return binding.name && binding.operand && binding.function && !binding.setter && !binding.variable && !binding.layout && !binding.field;
     case EvalBindingKind::This:
         return (binding.function || !binding.setter) && hasValidStorage(program, binding);
     case EvalBindingKind::Variable:

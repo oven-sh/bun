@@ -40,7 +40,7 @@ CLASSINFO_KEEP_ADDRESS_UNIQUE(WeakSetConstructor);
 void WeakSetConstructor::finishCreation(VM& vm, WeakSetPrototype* prototype)
 {
     Base::finishCreation(vm, 0, "WeakSet"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 static JSC_DECLARE_HOST_FUNCTION(callWeakSet);
@@ -72,7 +72,7 @@ JSC_DEFINE_HOST_FUNCTION(constructWeakSet, (JSGlobalObject* globalObject, CallFr
     if (iterable.isUndefinedOrNull())
         return JSValue::encode(weakSet);
 
-    JSValue adderFunction = weakSet->JSObject::get(globalObject, vm.propertyNames->add);
+    JSValue adderFunction = weakSet->JSObject::get(globalObject, Identifiers::addAtom());
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     auto adderFunctionCallData = JSC::getCallDataInline(adderFunction);

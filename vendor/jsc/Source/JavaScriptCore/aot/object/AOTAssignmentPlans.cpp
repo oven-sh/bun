@@ -296,7 +296,7 @@ void AssignmentPlanCache::fillPlanForCopyOfTwo(VM& vm, CopyOfTwoPlan& plan, JSGl
         if (!properties)
             return;
         for (const AssignedProperty& property : *properties) {
-            if (parseIndex(PropertyName(property.name)) || property.name == vm.propertyNames->underscoreProto.impl())
+            if (parseIndex(PropertyName(property.name)) || property.name == Identifiers::underscoreProtoAtom().impl())
                 return;
             if (size_t place = names.find(property.name); place != notFound) {
                 copied[place] = { property, index };
@@ -534,10 +534,9 @@ static bool slotHoldsIntegersBetween(SlotRepresentation representation, int64_t 
     return least >= -(1ll << (bits - 1)) && greatest < 1ll << (bits - 1);
 }
 
-static bool isReifiedLazilyOnFunctions(VM& vm, UniquedStringImpl* name)
+static bool isReifiedLazilyOnFunctions(UniquedStringImpl* name)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    return name == names.name.impl() || name == names.length.impl() || name == names.prototype.impl();
+    return name == Identifiers::nameAtom().impl() || name == Identifiers::lengthAtom().impl() || name == Identifiers::prototypeAtom().impl();
 }
 
 void AssignmentPlanCache::fillPlan(VM& vm, AssignmentPlan& plan, unsigned index, JSObject* target, JSObject* extraProperties, const AssignmentSource& source)
@@ -584,7 +583,7 @@ void AssignmentPlanCache::fillPlan(VM& vm, AssignmentPlan& plan, unsigned index,
                 if (attributes)
                     return;
             } else {
-                if (parseIndex(PropertyName(property.name)) || property.name == vm.propertyNames->underscoreProto.impl() || (isClosure && isReifiedLazilyOnFunctions(vm, property.name)))
+                if (parseIndex(PropertyName(property.name)) || property.name == Identifiers::underscoreProtoAtom().impl() || (isClosure && isReifiedLazilyOnFunctions(property.name)))
                     return;
                 ASSERT(!addedNames.contains(property.name));
                 addedNames.append(property.name);

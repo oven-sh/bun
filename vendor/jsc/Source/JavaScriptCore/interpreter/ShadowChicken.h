@@ -188,7 +188,7 @@ public:
     // JIT support.
     Packet* log() const { return m_log; }
     unsigned logSize() const { return m_logSize; }
-    Packet** addressOfLogCursor() { return &m_logCursor; }
+    Packet** addressOfLogCursor() LIFETIME_BOUND { return &m_logCursor; }
     Packet* logEnd() { return m_logEnd; }
     
     void dump(PrintStream&) const;

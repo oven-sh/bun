@@ -179,7 +179,7 @@ public:
         return equalsSlow(other);
     }
     
-    const RegisteredStructureSet& set() const
+    const RegisteredStructureSet& set() const LIFETIME_BOUND
     {
         ASSERT(!isTop());
         return m_set;

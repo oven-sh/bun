@@ -52,14 +52,15 @@
 #include <wtf/text/WTFString.h>
 #include <wtf/unicode/UTF8Conversion.h>
 
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
-
 namespace JSC::Wasm {
 
 namespace FailureHelper {
-// FIXME We should move this to makeString. It's in its own namespace to enable C++ Argument Dependent Lookup à la std::swap: user code can deblare its own "boxFailure" and the fail() helper will find it.
 template<typename T>
 inline String makeString(const T& failure) { return WTF::toString(failure); }
+
+// A name goes into the message whole: WTF::toString() would print it up to its first NUL.
+inline String makeString(const String& text) { return text; }
+inline String makeString(const AtomString& text) { return text.string(); }
 
 // So that a message is put together by the same code whatever its parts are.
 struct MessagePart {
@@ -94,51 +95,62 @@ public:
     typedef std::expected<void, ErrorType> PartialResult;
 
     std::span<const uint8_t> source() const { return m_source; }
-    size_t offset() const { return m_offset; }
+    bool hasAllocatorFailure() const { return m_hasAllocatorFailure; }
 
 protected:
     explicit ParserBase(std::span<const uint8_t>);
 
-    [[nodiscard]] bool consumeCharacter(char);
-    [[nodiscard]] bool consumeString(const char*);
-    [[nodiscard]] bool consumeUTF8String(Name&, size_t);
+    size_t offsetFromPC(std::span<const uint8_t> pc) const
+    {
+        ASSERT(pc.size() <= m_source.size());
+        ASSERT(std::to_address(pc.end()) == std::to_address(m_source.end()));
+        return m_source.size() - pc.size();
+    }
 
-    [[nodiscard]] bool parseVarUInt1(uint8_t&);
-    [[nodiscard]] bool parseInt7(int8_t&);
-    [[nodiscard]] bool peekInt7(int8_t&);
-    [[nodiscard]] bool parseUInt7(uint8_t&);
-    [[nodiscard]] bool peekUInt8(uint8_t&);
-    [[nodiscard]] bool parseUInt8(uint8_t&);
-    [[nodiscard]] bool parseUInt32(uint32_t&);
-    [[nodiscard]] bool parseUInt64(uint64_t&);
-    [[nodiscard]] bool parseImmByteArray16(v128_t&);
-    [[nodiscard]] bool parseVarUInt32(uint32_t&);
-    [[nodiscard]] bool peekVarUInt32(uint32_t&);
-    [[nodiscard]] bool parseVarUInt64(uint64_t&);
+    [[nodiscard]] bool consumeCharacter(std::span<const uint8_t>& pc, char) const;
+    [[nodiscard]] bool consumeString(std::span<const uint8_t>& pc, ASCIILiteral) const;
+    [[nodiscard]] bool consumeUTF8String(std::span<const uint8_t>& pc, String&, size_t) const;
+    [[nodiscard]] bool skipUTF8String(std::span<const uint8_t>& pc, size_t) const;
 
-    [[nodiscard]] bool parseVarInt32(int32_t&);
-    [[nodiscard]] bool parseVarInt64(int64_t&);
+    [[nodiscard]] bool parseVarUInt1(std::span<const uint8_t>& pc, uint8_t&) const;
+    [[nodiscard]] bool parseInt7(std::span<const uint8_t>& pc, int8_t&) const;
+    [[nodiscard]] bool peekInt7(std::span<const uint8_t> pc, int8_t&) const;
+    [[nodiscard]] bool parseUInt7(std::span<const uint8_t>& pc, uint8_t&) const;
+    [[nodiscard]] bool peekUInt8(std::span<const uint8_t> pc, uint8_t&) const;
+    [[nodiscard]] bool parseUInt8(std::span<const uint8_t>& pc, uint8_t&) const;
+    [[nodiscard]] bool parseUInt32(std::span<const uint8_t>& pc, uint32_t&) const;
+    [[nodiscard]] bool parseUInt64(std::span<const uint8_t>& pc, uint64_t&) const;
+    [[nodiscard]] bool parseImmByteArray16(std::span<const uint8_t>& pc, v128_t&) const;
+    [[nodiscard]] bool parseVarUInt32(std::span<const uint8_t>& pc, uint32_t&) const;
+    [[nodiscard]] bool peekVarUInt32(std::span<const uint8_t> pc, uint32_t&) const;
+    [[nodiscard]] bool parseVarUInt64(std::span<const uint8_t>& pc, uint64_t&) const;
 
-    [[nodiscard]] bool parseValueType(const ModuleInformation&, Type&);
-    [[nodiscard]] bool parseRefType(const ModuleInformation&, Type&);
-    [[nodiscard]] bool parseExternalKind(ExternalKind&);
-    [[nodiscard]] bool parseHeapType(const ModuleInformation&, int32_t&);
+    [[nodiscard]] bool parseVarInt32(std::span<const uint8_t>& pc, int32_t&) const;
+    [[nodiscard]] bool parseVarInt64(std::span<const uint8_t>& pc, int64_t&) const;
 
-    size_t m_offset = 0;
+    [[nodiscard]] bool parseValueType(std::span<const uint8_t>& pc, const ModuleInformation&, Type&) const;
+    [[nodiscard]] bool parseRefType(std::span<const uint8_t>& pc, const ModuleInformation&, Type&) const;
+    [[nodiscard]] bool parseExternalKind(std::span<const uint8_t>& pc, ExternalKind&) const;
+    [[nodiscard]] bool parseHeapType(std::span<const uint8_t>& pc, const ModuleInformation&, int32_t&) const;
+
+    mutable bool m_hasAllocatorFailure { false };
 
     template <typename ...Args>
-    [[nodiscard]] NEVER_INLINE UnexpectedResult fail(Args... args) const
+    [[nodiscard]] NEVER_INLINE UnexpectedResult fail(std::span<const uint8_t> pc, Args... args) const
     {
-        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module doesn't parse at byte "_s, m_offset, std::array<FailureHelper::MessagePart, sizeof...(args)> { FailureHelper::messagePart(args)... }));
+        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module doesn't parse at byte "_s, offsetFromPC(pc), std::array<FailureHelper::MessagePart, sizeof...(args)> { FailureHelper::messagePart(args)... }));
     }
+
 #define WASM_PARSER_FAIL_IF(condition, ...) do { \
     if (condition) [[unlikely]]                     \
         return fail(__VA_ARGS__);                \
     } while (0)
 
 #define WASM_ALLOCATOR_FAIL_IF(condition, ...) do { \
-    if (condition) [[unlikely]]                     \
-        return fail(__VA_ARGS__);                \
+    if (condition) [[unlikely]] { \
+        m_hasAllocatorFailure = true; \
+        return fail(__VA_ARGS__); \
+    } \
     } while (0)
 
 #define WASM_FAIL_IF_HELPER_FAILS(helper) do {                      \
@@ -148,6 +160,8 @@ protected:
     } while (0)
 
 private:
+    template<typename T> [[nodiscard]] bool parseVarInt(std::span<const uint8_t>& pc, T&) const;
+
     std::span<const uint8_t> m_source;
 
 protected:
@@ -164,6 +178,53 @@ public:
     explicit Parser(std::span<const uint8_t> span)
         : ParserBase { span }
     { }
+
+    size_t offset() const { return m_offset; }
+
+protected:
+    template<typename Func>
+    ALWAYS_INLINE bool withCursor(NOESCAPE const Func& func)
+    {
+        ASSERT(m_offset <= source().size());
+        auto pc = source().subspan(m_offset);
+        bool result = func(pc);
+        m_offset = offsetFromPC(pc);
+        return result;
+    }
+
+    [[nodiscard]] ALWAYS_INLINE bool consumeCharacter(char c) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::consumeCharacter(pc, c); }); }
+    [[nodiscard]] ALWAYS_INLINE bool consumeString(ASCIILiteral str) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::consumeString(pc, str); }); }
+    [[nodiscard]] ALWAYS_INLINE bool consumeUTF8String(String& result, size_t stringLength) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::consumeUTF8String(pc, result, stringLength); }); }
+    [[nodiscard]] ALWAYS_INLINE bool skipUTF8String(size_t stringLength) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::skipUTF8String(pc, stringLength); }); }
+
+    [[nodiscard]] ALWAYS_INLINE bool parseVarUInt1(uint8_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseVarUInt1(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseInt7(int8_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseInt7(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool peekInt7(int8_t& result) const { return ParserBase::peekInt7(source().subspan(m_offset), result); }
+    [[nodiscard]] ALWAYS_INLINE bool parseUInt7(uint8_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseUInt7(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool peekUInt8(uint8_t& result) const { return ParserBase::peekUInt8(source().subspan(m_offset), result); }
+    [[nodiscard]] ALWAYS_INLINE bool parseUInt8(uint8_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseUInt8(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseUInt32(uint32_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseUInt32(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseUInt64(uint64_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseUInt64(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseImmByteArray16(v128_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseImmByteArray16(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseVarUInt32(uint32_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseVarUInt32(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool peekVarUInt32(uint32_t& result) const { return ParserBase::peekVarUInt32(source().subspan(m_offset), result); }
+    [[nodiscard]] ALWAYS_INLINE bool parseVarUInt64(uint64_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseVarUInt64(pc, result); }); }
+
+    [[nodiscard]] ALWAYS_INLINE bool parseVarInt32(int32_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseVarInt32(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseVarInt64(int64_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseVarInt64(pc, result); }); }
+
+    [[nodiscard]] ALWAYS_INLINE bool parseValueType(const ModuleInformation& info, Type& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseValueType(pc, info, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseRefType(const ModuleInformation& info, Type& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseRefType(pc, info, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseExternalKind(ExternalKind& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseExternalKind(pc, result); }); }
+    [[nodiscard]] ALWAYS_INLINE bool parseHeapType(const ModuleInformation& info, int32_t& result) { return withCursor([&](std::span<const uint8_t>& pc) { return ParserBase::parseHeapType(pc, info, result); }); }
+
+    template <typename ...Args>
+    [[nodiscard]] NEVER_INLINE UnexpectedResult fail(Args... args) const
+    {
+        return ParserBase::fail(source().subspan(m_offset), args...);
+    }
+
+    size_t m_offset = 0;
 };
 
 ALWAYS_INLINE ParserBase::ParserBase(std::span<const uint8_t> source)
@@ -171,149 +232,210 @@ ALWAYS_INLINE ParserBase::ParserBase(std::span<const uint8_t> source)
 {
 }
 
-ALWAYS_INLINE bool ParserBase::consumeCharacter(char c)
+ALWAYS_INLINE bool ParserBase::consumeCharacter(std::span<const uint8_t>& pc, char c) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.empty())
         return false;
-    if (c == m_source[m_offset]) {
-        m_offset++;
+    if (c == pc[0]) {
+        pc = pc.subspan(1);
         return true;
     }
     return false;
 }
 
-ALWAYS_INLINE bool ParserBase::consumeString(const char* str)
+ALWAYS_INLINE bool ParserBase::consumeString(std::span<const uint8_t>& pc, ASCIILiteral str) const
 {
-    unsigned start = m_offset;
-    if (m_offset >= m_source.size())
+    auto start = pc;
+    if (pc.empty())
         return false;
-    for (size_t i = 0; str[i]; i++) {
-        if (!consumeCharacter(str[i])) {
-            m_offset = start;
+    for (char c : str.span()) {
+        if (!consumeCharacter(pc, c)) {
+            pc = start;
             return false;
         }
     }
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::consumeUTF8String(Name& result, size_t stringLength)
+ALWAYS_INLINE bool ParserBase::consumeUTF8String(std::span<const uint8_t>& pc, String& result, size_t stringLength) const
+{
+    if (!stringLength) {
+        result = emptyString();
+        return true;
+    }
+    if (pc.size() < stringLength)
+        return false;
+
+    auto string = byteCast<char8_t>(pc.first(stringLength));
+    auto checked = WTF::Unicode::checkUTF8(string);
+    if (checked.characters.size() != string.size())
+        return false;
+
+    if (checked.isAllASCII) {
+        std::span<Latin1Character> buffer;
+        RefPtr impl = StringImpl::tryCreateUninitialized(string.size(), buffer);
+        if (!impl)
+            return false;
+        memcpySpan(buffer, byteCast<Latin1Character>(string));
+        result = impl.releaseNonNull();
+    } else {
+        std::span<char16_t> buffer;
+        RefPtr impl = StringImpl::tryCreateUninitialized(checked.lengthUTF16, buffer);
+        if (!impl)
+            return false;
+        auto converted = WTF::Unicode::convert(string, buffer);
+        ASSERT_UNUSED(converted, converted.code == WTF::Unicode::ConversionResultCode::Success && converted.buffer.size() == checked.lengthUTF16);
+        result = impl.releaseNonNull();
+    }
+
+    pc = pc.subspan(string.size());
+    return true;
+}
+
+ALWAYS_INLINE bool ParserBase::skipUTF8String(std::span<const uint8_t>& pc, size_t stringLength) const
 {
     if (!stringLength)
         return true;
-    if (m_source.size() < stringLength || m_offset > m_source.size() - stringLength)
-        return false;
-    if (!result.tryReserveCapacity(stringLength))
+    if (pc.size() < stringLength)
         return false;
 
-    auto string = byteCast<char8_t>(m_source.subspan(m_offset, stringLength));
+    auto string = byteCast<char8_t>(pc.first(stringLength));
     if (auto checkResult = WTF::Unicode::checkUTF8WithoutUTF16Length(string); checkResult.size() != string.size())
         return false;
 
-    result.grow(string.size());
-    memcpySpan(result.mutableSpan().last(string.size()), string);
-    m_offset += string.size();
+    pc = pc.subspan(string.size());
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseVarUInt32(uint32_t& result)
+template<typename T>
+ALWAYS_INLINE bool ParserBase::parseVarInt(std::span<const uint8_t>& pc, T& result) const
 {
-    return WTF::LEBDecoder::decodeUInt32(m_source, m_offset, result);
-}
-
-ALWAYS_INLINE bool ParserBase::peekVarUInt32(uint32_t& result)
-{
-    SetForScope savedOffset(m_offset, m_offset);
-    return parseVarUInt32(result);
-}
-
-ALWAYS_INLINE bool ParserBase::parseVarUInt64(uint64_t& result)
-{
-    return WTF::LEBDecoder::decodeUInt64(m_source, m_offset, result);
-}
-
-ALWAYS_INLINE bool ParserBase::parseVarInt32(int32_t& result)
-{
-    return WTF::LEBDecoder::decodeInt32(m_source, m_offset, result);
-}
-
-ALWAYS_INLINE bool ParserBase::parseVarInt64(int64_t& result)
-{
-    return WTF::LEBDecoder::decodeInt64(m_source, m_offset, result);
-}
-
-ALWAYS_INLINE bool ParserBase::parseUInt32(uint32_t& result)
-{
-    if (m_source.size() < m_offset + 4)
+    auto remaining = pc;
+    if (remaining.empty()) [[unlikely]]
         return false;
-    memcpy(&result, m_source.data() + m_offset, sizeof(uint32_t)); // src can be unaligned
-    m_offset += 4;
+    uint8_t firstByte = remaining[0];
+    if (!(firstByte & 0x80)) [[likely]] {
+        if constexpr (std::is_signed_v<T>)
+            result = static_cast<int8_t>(firstByte << 1) >> 1;
+        else
+            result = firstByte;
+        pc = remaining.subspan(1);
+        return true;
+    }
+    std::pair<std::optional<T>, size_t> decoded;
+    if constexpr (std::is_signed_v<T>)
+        decoded = WTF::LEBDecoder::decodeIntMultiByte<T>(remaining, 0);
+    else
+        decoded = WTF::LEBDecoder::decodeUIntMultiByte<T>(remaining, 0);
+    auto [multiByteResult, bytesConsumed] = decoded;
+    pc = remaining.subspan(bytesConsumed);
+    if (!multiByteResult) [[unlikely]]
+        return false;
+    result = *multiByteResult;
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseUInt64(uint64_t& result)
+ALWAYS_INLINE bool ParserBase::parseVarUInt32(std::span<const uint8_t>& pc, uint32_t& result) const
 {
-    if (m_source.size() < m_offset + 8)
+    return parseVarInt(pc, result);
+}
+
+ALWAYS_INLINE bool ParserBase::peekVarUInt32(std::span<const uint8_t> pc, uint32_t& result) const
+{
+    return parseVarUInt32(pc, result);
+}
+
+ALWAYS_INLINE bool ParserBase::parseVarUInt64(std::span<const uint8_t>& pc, uint64_t& result) const
+{
+    return parseVarInt(pc, result);
+}
+
+ALWAYS_INLINE bool ParserBase::parseVarInt32(std::span<const uint8_t>& pc, int32_t& result) const
+{
+    return parseVarInt(pc, result);
+}
+
+ALWAYS_INLINE bool ParserBase::parseVarInt64(std::span<const uint8_t>& pc, int64_t& result) const
+{
+    return parseVarInt(pc, result);
+}
+
+ALWAYS_INLINE bool ParserBase::parseUInt32(std::span<const uint8_t>& pc, uint32_t& result) const
+{
+    if (pc.size() < sizeof(uint32_t))
         return false;
-    memcpy(&result, m_source.data() + m_offset, sizeof(uint64_t)); // src can be unaligned
-    m_offset += 8;
+    memcpySpan(asMutableByteSpan(result), pc.first<sizeof(uint32_t)>()); // src can be unaligned
+    pc = pc.subspan(sizeof(uint32_t));
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseImmByteArray16(v128_t& result)
+ALWAYS_INLINE bool ParserBase::parseUInt64(std::span<const uint8_t>& pc, uint64_t& result) const
 {
-    if (m_source.size() < m_offset + 16)
+    if (pc.size() < sizeof(uint64_t))
         return false;
-    std::copy_n(m_source.begin() + m_offset, 16, result.u8x16);
-    m_offset += 16;
+    memcpySpan(asMutableByteSpan(result), pc.first<sizeof(uint64_t)>()); // src can be unaligned
+    pc = pc.subspan(sizeof(uint64_t));
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::peekUInt8(uint8_t& result)
+ALWAYS_INLINE bool ParserBase::parseImmByteArray16(std::span<const uint8_t>& pc, v128_t& result) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.size() < 16)
         return false;
-    result = m_source[m_offset];
+    memcpySpan(std::span { result.u8x16 }, pc.first<16>());
+    pc = pc.subspan(16);
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseUInt8(uint8_t& result)
+ALWAYS_INLINE bool ParserBase::peekUInt8(std::span<const uint8_t> pc, uint8_t& result) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.empty())
         return false;
-    result = m_source[m_offset++];
+    result = pc[0];
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseInt7(int8_t& result)
+ALWAYS_INLINE bool ParserBase::parseUInt8(std::span<const uint8_t>& pc, uint8_t& result) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.empty())
         return false;
-    uint8_t v = m_source[m_offset++];
+    result = pc[0];
+    pc = pc.subspan(1);
+    return true;
+}
+
+ALWAYS_INLINE bool ParserBase::parseInt7(std::span<const uint8_t>& pc, int8_t& result) const
+{
+    if (pc.empty())
+        return false;
+    uint8_t v = pc[0];
+    pc = pc.subspan(1);
     result = (v & 0x40) ? std::bit_cast<int8_t>(uint8_t(v | 0x80)) : v;
     return !(v & 0x80);
 }
 
-ALWAYS_INLINE bool ParserBase::peekInt7(int8_t& result)
+ALWAYS_INLINE bool ParserBase::peekInt7(std::span<const uint8_t> pc, int8_t& result) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.empty())
         return false;
-    uint8_t v = m_source[m_offset];
+    uint8_t v = pc[0];
     result = (v & 0x40) ? std::bit_cast<int8_t>(uint8_t(v | 0x80)) : v;
     return !(v & 0x80);
 }
 
-ALWAYS_INLINE bool ParserBase::parseUInt7(uint8_t& result)
+ALWAYS_INLINE bool ParserBase::parseUInt7(std::span<const uint8_t>& pc, uint8_t& result) const
 {
-    if (m_offset >= m_source.size())
+    if (pc.empty())
         return false;
-    result = m_source[m_offset++];
+    result = pc[0];
+    pc = pc.subspan(1);
     return result < 0x80;
 }
 
-ALWAYS_INLINE bool ParserBase::parseVarUInt1(uint8_t& result)
+ALWAYS_INLINE bool ParserBase::parseVarUInt1(std::span<const uint8_t>& pc, uint8_t& result) const
 {
     uint32_t temp;
-    if (!parseVarUInt32(temp))
+    if (!parseVarUInt32(pc, temp))
         return false;
     if (temp > 1)
         return false;
@@ -321,10 +443,10 @@ ALWAYS_INLINE bool ParserBase::parseVarUInt1(uint8_t& result)
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseHeapType(const ModuleInformation& info, int32_t& result)
+ALWAYS_INLINE bool ParserBase::parseHeapType(std::span<const uint8_t>& pc, const ModuleInformation& info, int32_t& result) const
 {
     int32_t heapType;
-    if (!parseVarInt32(heapType))
+    if (!parseVarInt32(pc, heapType))
         return false;
 
     if (heapType < 0) {
@@ -342,10 +464,10 @@ ALWAYS_INLINE bool ParserBase::parseHeapType(const ModuleInformation& info, int3
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseValueType(const ModuleInformation& info, Type& result)
+ALWAYS_INLINE bool ParserBase::parseValueType(std::span<const uint8_t>& pc, const ModuleInformation& info, Type& result) const
 {
     int8_t kind;
-    if (!parseInt7(kind))
+    if (!parseInt7(pc, kind))
         return false;
     if (!isValidTypeKind(kind))
         return false;
@@ -357,7 +479,7 @@ ALWAYS_INLINE bool ParserBase::parseValueType(const ModuleInformation& info, Typ
         typeKind = TypeKind::RefNull;
     } else if (typeKind == TypeKind::Ref || typeKind == TypeKind::RefNull) {
         int32_t heapType;
-        if (!parseHeapType(info, heapType))
+        if (!parseHeapType(pc, info, heapType))
             return false;
         if (heapType < 0)
             typeIndex = typeIndexFromTypeKind(static_cast<TypeKind>(heapType));
@@ -384,16 +506,16 @@ ALWAYS_INLINE bool ParserBase::parseValueType(const ModuleInformation& info, Typ
     return true;
 }
 
-ALWAYS_INLINE bool ParserBase::parseRefType(const ModuleInformation& info, Type& result)
+ALWAYS_INLINE bool ParserBase::parseRefType(std::span<const uint8_t>& pc, const ModuleInformation& info, Type& result) const
 {
-    const bool parsed = parseValueType(info, result);
+    const bool parsed = parseValueType(pc, info, result);
     return parsed && isRefType(result);
 }
 
-ALWAYS_INLINE bool ParserBase::parseExternalKind(ExternalKind& result)
+ALWAYS_INLINE bool ParserBase::parseExternalKind(std::span<const uint8_t>& pc, ExternalKind& result) const
 {
     uint8_t value;
-    if (!parseUInt7(value))
+    if (!parseUInt7(pc, value))
         return false;
     if (!isValidExternalKind(value))
         return false;
@@ -422,7 +544,5 @@ ALWAYS_INLINE I64InitExpr makeI64InitExpr(uint8_t opcode, bool isExtendedConstan
 }
 
 } // namespace JSC::Wasm
-
-WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #endif // ENABLE(WEBASSEMBLY)

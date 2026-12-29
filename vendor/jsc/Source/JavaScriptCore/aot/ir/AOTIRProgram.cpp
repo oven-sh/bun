@@ -1272,7 +1272,12 @@ static bool isLibraryModule(const Program& program, const Module& module)
 
 bool requireAddsToRequireCache(const Program& program, ModuleID referrer, ModuleID target)
 {
-    if (!referrer || isLibraryModule(program, program.at(referrer)) || !isLibraryModule(program, program.at(target)))
+    return referrer && !isLibraryModule(program, program.at(referrer)) && requireListsInRequireCache(program, target);
+}
+
+bool requireListsInRequireCache(const Program& program, ModuleID target)
+{
+    if (!isLibraryModule(program, program.at(target)))
         return false;
     std::span<const uint8_t> name = program.string(program.at(target).path);
     return !spanHasPrefix(name, byteCast<uint8_t>("node:"_span)) && !equalSpans(name, byteCast<uint8_t>("bun"_span)) && !equalSpans(name, byteCast<uint8_t>("bun:test"_span));

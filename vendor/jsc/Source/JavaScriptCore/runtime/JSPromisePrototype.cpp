@@ -83,14 +83,14 @@ JSPromisePrototype::JSPromisePrototype(VM& vm, Structure* structure)
 void JSPromisePrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm);
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().thenPublicName(), globalObject->promiseProtoThenFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->catchKeyword, promiseProtoFuncCatch, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, PromisePrototypeCatchIntrinsic);
+    putDirectWithoutTransition(vm, Identifiers::thenAtom(), globalObject->promiseProtoThenFunction(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION(Identifiers::catchAtom(), promiseProtoFuncCatch, static_cast<unsigned>(PropertyAttribute::DontEnum), 1, ImplementationVisibility::Public, PromisePrototypeCatchIntrinsic);
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
 }
 
 void JSPromisePrototype::addOwnInternalSlots(VM& vm, JSGlobalObject* globalObject)
 {
-    putDirectWithoutTransition(vm, vm.propertyNames->builtinNames().thenPrivateName(), globalObject->promiseProtoThenFunction(), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::thenPrivateName(), globalObject->promiseProtoThenFunction(), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 bool promiseSpeciesWatchpointIsValid(VM& vm, JSPromise* thisObject)
@@ -111,7 +111,7 @@ bool promiseSpeciesWatchpointIsValid(VM& vm, JSPromise* thisObject)
     if (!thisObject->hasCustomProperties())
         return true;
 
-    return thisObject->getDirectOffset(vm, vm.propertyNames->constructor) == invalidOffset;
+    return thisObject->getDirectOffset(vm, Identifiers::constructorAtom()) == invalidOffset;
 }
 
 JSC_DEFINE_HOST_FUNCTION(promiseProtoFuncThen, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -142,7 +142,7 @@ JSC_DEFINE_HOST_FUNCTION(promiseProtoFuncCatch, (JSGlobalObject* globalObject, C
     if (auto* promise = dynamicDowncast<JSPromise>(thisValue); promise && promise->realm() == globalObject && promise->isThenFastAndNonObservable()) [[likely]]
         RELEASE_AND_RETURN(scope, JSValue::encode(promise->then(globalObject, jsUndefined(), onRejected)));
 
-    JSValue then = thisValue.get(globalObject, vm.propertyNames->then);
+    JSValue then = thisValue.get(globalObject, Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     auto thenCallData = getCallDataInline(then);
@@ -191,7 +191,7 @@ JSC_DEFINE_HOST_FUNCTION(promiseFinallyThenFinallyFunc, (JSGlobalObject* globalO
     auto* valueThunk = JSFunctionWithFields::create(vm, globalObject, thunkExecutable);
     valueThunk->setField(vm, JSFunctionWithFields::Field::ResolvingPromise, value);
 
-    JSValue then = resolvedPromise->get(globalObject, vm.propertyNames->then);
+    JSValue then = resolvedPromise->get(globalObject, Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, { });
     auto thenCallData = getCallDataInline(then);
     if (thenCallData.type == CallData::Type::None)
@@ -223,7 +223,7 @@ JSC_DEFINE_HOST_FUNCTION(promiseFinallyCatchFinallyFunc, (JSGlobalObject* global
     auto* thrower = JSFunctionWithFields::create(vm, globalObject, throwerExecutable);
     thrower->setField(vm, JSFunctionWithFields::Field::ResolvingPromise, reason);
 
-    JSValue then = resolvedPromise->get(globalObject, vm.propertyNames->then);
+    JSValue then = resolvedPromise->get(globalObject, Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, { });
     auto thenCallData = getCallDataInline(then);
     if (thenCallData.type == CallData::Type::None)
@@ -243,7 +243,7 @@ static EncodedJSValue promiseProtoFuncFinallySlow(JSGlobalObject* globalObject, 
     JSObject* constructor = promiseSpeciesConstructor(globalObject, asObject(thisValue));
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue then = thisValue.get(globalObject, vm.propertyNames->then);
+    JSValue then = thisValue.get(globalObject, Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     auto thenCallData = getCallDataInline(then);

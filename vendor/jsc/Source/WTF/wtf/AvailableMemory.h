@@ -30,6 +30,14 @@
 
 namespace WTF {
 
+#if PLATFORM(WATCHOS)
+inline constexpr size_t availableMemoryGuess = 120 * MB;
+#elif PLATFORM(APPLETV)
+inline constexpr size_t availableMemoryGuess = 840 * MB;
+#else
+inline constexpr size_t availableMemoryGuess = 1536 * MB;
+#endif
+
 WTF_EXPORT_PRIVATE size_t availableMemory();
 WTF_EXPORT_PRIVATE double percentAvailableMemoryInUse();
 

@@ -534,7 +534,7 @@ private:
 
     // InnerNode are at all depths != m_height.
     struct InnerNode : public NodeImpl<NodeRef, innerOrder> {
-        NodeRef& child(size_t index)
+        NodeRef& child(size_t index) LIFETIME_BOUND
         {
             ASSERT(index < innerOrder);
             return this->payloads[index];

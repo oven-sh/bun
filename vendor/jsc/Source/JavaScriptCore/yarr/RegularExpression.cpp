@@ -72,7 +72,7 @@ private:
 
         YarrPattern pattern(patternString, flags, m_constructionErrorCode);
         if (hasError(m_constructionErrorCode)) {
-            LOG_ERROR("RegularExpression: YARR compile failed with '%s'", errorMessage(m_constructionErrorCode).characters());
+            LOG_ERROR("RegularExpression: YARR compile failed with '%s'", errorMessage(m_constructionErrorCode));
             return nullptr;
         }
 

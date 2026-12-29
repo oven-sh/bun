@@ -170,7 +170,7 @@ static JSValue resolve(JSGlobalObject* globalObject, StringView path)
 
         auto component = components[i];
         if (component == "%TypedArray%"_s) {
-            JSValue int8Array = object->get(globalObject, Identifier::fromString(vm, "Int8Array"_s));
+            JSValue int8Array = object->get(globalObject, Identifiers::Int8ArrayAtom());
             RETURN_IF_EXCEPTION(scope, { });
             if (!int8Array.isObject())
                 return { };
@@ -178,7 +178,7 @@ static JSValue resolve(JSGlobalObject* globalObject, StringView path)
             continue;
         }
 
-        Identifier identifier = component == "@@toPrimitive"_s ? vm.propertyNames->toPrimitiveSymbol : Identifier::fromString(vm, component.toString());
+        Identifier identifier = component == "@@toPrimitive"_s ? Identifiers::toPrimitiveSymbol() : Identifier::fromString(vm, component.toString());
 
         if (isGetter && i == components.size() - 1) {
             PropertyDescriptor descriptor;

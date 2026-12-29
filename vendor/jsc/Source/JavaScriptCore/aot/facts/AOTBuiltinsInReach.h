@@ -8,6 +8,7 @@
 #if ENABLE(AOT)
 
 #include "AOTBitVector.h"
+#include "AOTBuiltinTable.h"
 #include "AOTFactRecords.h"
 #include <memory>
 #include <wtf/HashSet.h>
@@ -71,6 +72,13 @@ const BitVector& keysStoredWhatIsNoInt32In(const LooksAtBodies&);
 const FieldsOfNumbers& fieldsStoredNullishIn(const LooksAtBodies&);
 const FieldsOfNumbers& fieldsStoredBooleansAloneIn(const LooksAtBodies&);
 FieldsOfNumbers fieldsOfPositionsIn(const LooksAtBodies&);
+
+// A module takes a constructor from the realm, but a function like atob from whatever the global holds when the module is made.
+inline bool exportMayBeCopyOfGlobal(const BuiltinTable& builtins, BuiltinID member)
+{
+    BuiltinID canonical = builtins.canonicalID(member);
+    return canonical != member && builtins.at(canonical).kind != BuiltinKind::Constructor;
+}
 
 class BuiltinsInReach {
     WTF_MAKE_NONCOPYABLE(BuiltinsInReach);
@@ -185,6 +193,7 @@ public:
     bool mayHaveNameLaid(const NameOnHolder&) const;
     bool programMayLayName(const NameOnHolder&) const;
     bool mayStillBeTakenForConstant(BuiltinID member) const;
+    bool objectOfModuleMayChange(BuiltinID canonical) const;
 
 private:
     std::unique_ptr<FactTables> m_tables;

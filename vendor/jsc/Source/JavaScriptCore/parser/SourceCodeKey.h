@@ -46,6 +46,9 @@ public:
         DerivedContextType derivedContextType, EvalContextType evalContextType, bool isArrowFunctionContext,
         OptionSet<CodeGenerationMode> codeGenerationMode)
         : m_flags(
+#if USE(BUN_JSC_ADDITIONS)
+            (lexicallyScopedFeatures & TaintedByWithScopeLexicallyScopedFeature ? taintedByWithScope : 0) |
+#endif
             (static_cast<unsigned>(codeGenerationMode.toRaw()) << 6) |
             (static_cast<unsigned>(scriptMode) << 5) |
             (static_cast<unsigned>(isArrowFunctionContext) << 4) |
@@ -61,6 +64,15 @@ public:
 
     unsigned bits() { return m_flags; }
     JSParserScriptMode scriptMode() const { return static_cast<JSParserScriptMode>((m_flags >> 5) & 1); }
+
+    // Set for code with the with-scope taint (TaintedByWithScopeLexicallyScopedFeature). Such code may run inside a `with`
+    // scope, and a scope extension of the global object is one: a bare call whose callee is found on the scope's object
+    // gets that object as `this`. Code without the taint passes undefined, so the CodeCache keeps the two kinds apart.
+    // The key that a bytecode payload stores does not have the bit (CachedSourceCodeKey).
+    // It is the top bit, which no other field reaches: the highest of them, the CodeGenerationMode set, starts at bit 6.
+    static constexpr unsigned taintedByWithScope = 1u << 31;
+    static_assert(6 + 8 * sizeof(OptionSet<CodeGenerationMode>::StorageType) <= 31, "The CodeGenerationMode set must end below taintedByWithScope");
+    bool isTaintedByWithScope() const { return m_flags & taintedByWithScope; }
 
 private:
     unsigned m_flags { 0 };
@@ -97,6 +109,7 @@ public:
     unsigned hash() const { return m_hash; }
 
     JSParserScriptMode scriptMode() const { return m_flags.scriptMode(); }
+    bool isTaintedByWithScope() const { return m_flags.isTaintedByWithScope(); }
 
     const UnlinkedSourceCode& source() const LIFETIME_BOUND { return m_sourceCode; }
 

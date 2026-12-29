@@ -59,7 +59,7 @@ class JSC_CACHE_LINE_ALIGNED InlineCacheHandler : public RefCounted<InlineCacheH
     friend class InlineCacheHandlerWithJSCall;
 public:
     static Ref<InlineCacheHandler> create(Ref<InlineCacheHandler>&&, CodeBlock*, PropertyInlineCache&, Ref<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, unsigned callLinkInfoCount);
-    static Ref<InlineCacheHandler> createPreCompiled(Ref<InlineCacheHandler>&&, CodeBlock*, PropertyInlineCache&, Ref<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, AccessCase&, CacheType);
+    static Ref<InlineCacheHandler> createPreCompiled(Ref<InlineCacheHandler>&&, CodeBlock*, PropertyInlineCache&, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, AccessCase&, CacheType);
 
     ~InlineCacheHandler();
 
@@ -80,6 +80,7 @@ public:
 
     // If this returns false then we are requesting a reset of the owning PropertyInlineCache.
     bool reconcileWeakReferencesAtGCEnd(VM&);
+    bool hasDeadWeakReferenceAtGCEnd(VM&) const;
 
     void dump(PrintStream&) const;
 
@@ -88,7 +89,7 @@ public:
     void addOwner(CodeBlock*);
     void removeOwner(CodeBlock*);
 
-    PolymorphicAccessJITStubRoutine* stubRoutine() { return m_stubRoutine.get(); }
+    PolymorphicAccessJITStubRoutine* stubRoutine() LIFETIME_BOUND { return m_stubRoutine.get(); }
 
     InlineCacheHandler* next() const { return m_next.get(); }
     void setNext(RefPtr<InlineCacheHandler>&& next)
@@ -109,7 +110,7 @@ public:
     static constexpr ptrdiff_t offsetOfNext() { return OBJECT_OFFSETOF(InlineCacheHandler, m_next); }
     static constexpr ptrdiff_t offsetOfUid() { return OBJECT_OFFSETOF(InlineCacheHandler, m_uid); }
     static constexpr ptrdiff_t offsetOfStructureID() { return OBJECT_OFFSETOF(InlineCacheHandler, m_structureID); }
-    static constexpr ptrdiff_t offsetOfOffset() { return OBJECT_OFFSETOF(InlineCacheHandler, m_offset); }
+    static constexpr ptrdiff_t offsetOfEncodedOffset() { return OBJECT_OFFSETOF(InlineCacheHandler, m_encodedOffset); }
     static constexpr ptrdiff_t offsetOfNewStructureID() { return OBJECT_OFFSETOF(InlineCacheHandler, u.s2.m_newStructureID); }
     static constexpr ptrdiff_t offsetOfNewSize() { return OBJECT_OFFSETOF(InlineCacheHandler, u.s2.m_newSize); }
     static constexpr ptrdiff_t offsetOfOldSize() { return OBJECT_OFFSETOF(InlineCacheHandler, u.s2.m_oldSize); }
@@ -120,7 +121,8 @@ public:
     static constexpr ptrdiff_t offsetOfModuleVariableSlot() { return OBJECT_OFFSETOF(InlineCacheHandler, u.s3.m_moduleVariableSlot); }
 
     StructureID structureID() const { return m_structureID; }
-    PropertyOffset offset() const { return m_offset; }
+    int32_t encodedOffset() const { return m_encodedOffset; }
+    PropertyOffset offset() const { return m_encodedOffset ? propertyOffsetFromIndexRelativeToBase(m_encodedOffset) : invalidOffset; }
     JSCell* holder() const { return u.s1.m_holder; }
     size_t newSize() const { return u.s2.m_newSize; }
     size_t oldSize() const { return u.s2.m_oldSize; }
@@ -136,7 +138,7 @@ public:
 
 protected:
     InlineCacheHandler();
-    InlineCacheHandler(bool makesJSCalls, Ref<InlineCacheHandler>&&, Ref<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, CacheType);
+    InlineCacheHandler(bool makesJSCalls, Ref<InlineCacheHandler>&&, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, CacheType);
 
     static Ref<InlineCacheHandler> createSlowPath(VM&, AccessType);
 
@@ -146,7 +148,7 @@ protected:
     RefPtr<InlineCacheHandler> m_next;
     CodePtr<JITStubRoutinePtrTag> m_callTarget;
     CodePtr<JITStubRoutinePtrTag> m_jumpTarget;
-    PropertyOffset m_offset { invalidOffset };
+    int32_t m_encodedOffset { 0 };
     CacheType m_cacheType { CacheType::Unset };
     bool m_makesJSCalls { false };
     UniquedStringImpl* m_uid { nullptr };
@@ -186,7 +188,7 @@ public:
     static constexpr ptrdiff_t offsetOfCallLinkInfo() { return OBJECT_OFFSETOF(InlineCacheHandlerWithJSCall, m_callLinkInfo); }
 
 private:
-    InlineCacheHandlerWithJSCall(Ref<InlineCacheHandler>&&, Ref<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, CacheType);
+    InlineCacheHandlerWithJSCall(Ref<InlineCacheHandler>&&, CodePtr<JITStubRoutinePtrTag> callTarget, RefPtr<PolymorphicAccessJITStubRoutine>&&, std::unique_ptr<PropertyInlineCacheClearingWatchpoint>&&, CacheType);
 
     DataOnlyCallLinkInfo m_callLinkInfo;
 };

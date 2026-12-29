@@ -70,7 +70,7 @@ void generateStringEqualsLiteral(StubAssembler& jit)
 {
     static_assert(leafArgumentGPR(0) == gprOf(StubRegister::A0) && leafArgumentGPR(1) == gprOf(StubRegister::A1));
     static_assert(sizeof(ImageStringRecord) == sizeof(uint64_t) && !OBJECT_OFFSETOF(ImageStringRecord, rangeOrIndex) && sizeof(ImageStringWord) == sizeof(uint32_t));
-    static_assert(sizeof(ImageStringHeader) == 3 * sizeof(uint64_t) && sizeof(ImageStringWord) == sizeof(uint32_t));
+    static_assert(sizeof(IdentifierSlot) == 1u << CCallHelpers::TimesEight);
     const GPRReg subject = jit.operand(0);
     const GPRReg stringIndex = jit.immediate();
     const GPRReg result = jit.result();
@@ -91,7 +91,7 @@ void generateStringEqualsLiteral(StubAssembler& jit)
     jit.bindEntry(jit.key());
     jit.loadPtr(Address(subject, JSString::offsetOfValue()), fiber);
     Jump isRope = jit.branchIfRopeStringImpl(fiber);
-    Jump isSameImpl;
+    JumpList isSameImpl;
     const GPRReg number = header;
     auto loadNumberOfHeader = [&](JumpList& hasNone) {
         jit.zeroExtend32ToWord(stringIndex, number);
@@ -102,8 +102,7 @@ void generateStringEqualsLiteral(StubAssembler& jit)
         jit.and32(TrustedImm32(ImageString::hashMask), number);
         isIdentifier.link(&jit);
     };
-    loadNumberOfHeader(hasNoHeader);
-    if (jit.options().isPositionIndependent) {
+    auto compareLengthWithRecord = [&] {
         jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.stringRecords)), length);
         jit.load64(BaseIndex(length, number, CCallHelpers::TimesEight), length);
         hasNoHeader.append(jit.branchTest64(CCallHelpers::Zero, length));
@@ -117,29 +116,29 @@ void generateStringEqualsLiteral(StubAssembler& jit)
         jit.and32(TrustedImm32(ImageString::lengthMask), length);
         hasNoHeader.append(jit.branchTest32(CCallHelpers::Zero, length));
         isNotEqual.append(jit.branch32(CCallHelpers::NotEqual, Address(fiber, StringImpl::lengthMemoryOffset()), length));
-        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.lazyStringHeaderOffsets)), headers);
-        jit.load32(BaseIndex(headers, number, CCallHelpers::TimesFour), header);
-        jit.add64(Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.headers)), header);
-        isSameImpl = jit.branchPtr(CCallHelpers::Equal, fiber, header);
-        hasNoHeader.append(jit.jump());
-    } else {
-        jit.getEffectiveAddress(BaseIndex(number, number, CCallHelpers::TimesTwo), header);
-        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.programIdentifiers)), headers);
-        jit.getEffectiveAddress(BaseIndex(headers, header, CCallHelpers::TimesEight), header);
-        isSameImpl = jit.branchPtr(CCallHelpers::Equal, fiber, header);
-        jit.load32(Address(header, OBJECT_OFFSETOF(ImageStringHeader, length)), length);
-        hasNoHeader.append(jit.branchTest32(CCallHelpers::Zero, length));
-        isNotEqual.append(jit.branch32(CCallHelpers::NotEqual, Address(fiber, StringImpl::lengthMemoryOffset()), length));
-        jit.move(fiber, implArgument);
-        jit.callLeaf(Entry::operationAOTStringImplsAreEqual);
-        jit.returnToCaller();
-    }
+    };
+    loadNumberOfHeader(hasNoHeader);
+    // The word of a string can carry the number of an identifier, so the number is asked, not the index.
+    Jump isIdentifier = jit.branch32(CCallHelpers::Above, Address(instanceGPR, AOT_INSTANCE_OFFSET(image.endOfIdentifiers)), number);
+    compareLengthWithRecord();
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.lazyStringHeaderOffsets)), headers);
+    jit.load32(BaseIndex(headers, number, CCallHelpers::TimesFour), header);
+    jit.add64(Address(instanceGPR, AOT_INSTANCE_OFFSET(lazyStrings.headers)), header);
+    isSameImpl.append(jit.branchPtr(CCallHelpers::Equal, fiber, header));
+    hasNoHeader.append(jit.jump());
+
+    // A slot that does not hold the subject's string answers nothing: it is null until its name is asked for, and the subject need not be an atom.
+    isIdentifier.link(&jit);
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.identifierSlots)), headers);
+    jit.loadPtr(BaseIndex(headers, number, CCallHelpers::TimesEight), headers);
+    isSameImpl.append(jit.branchPtr(CCallHelpers::Equal, fiber, headers));
+    compareLengthWithRecord();
+    hasNoHeader.append(jit.jump());
 
     isSameImpl.link(&jit);
     returnResult(jit, TrustedImm32(1));
 
     isNotEqual.link(&jit);
-    Label answersNo = jit.label();
     returnResult(jit, TrustedImm32(0));
 
     hasNoHeader.link(&jit);
@@ -149,17 +148,6 @@ void generateStringEqualsLiteral(StubAssembler& jit)
     jit.returnToCaller();
 
     isRope.link(&jit);
-    if (!jit.options().isPositionIndependent) {
-        JumpList hasNoLength;
-        loadNumberOfHeader(hasNoLength);
-        jit.getEffectiveAddress(BaseIndex(number, number, CCallHelpers::TimesTwo), header);
-        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.programIdentifiers)), headers);
-        jit.getEffectiveAddress(BaseIndex(headers, header, CCallHelpers::TimesEight), header);
-        jit.load32(Address(header, OBJECT_OFFSETOF(ImageStringHeader, length)), length);
-        hasNoLength.append(jit.branchTest32(CCallHelpers::Zero, length));
-        jit.branch32(CCallHelpers::NotEqual, Address(subject, JSRopeString::offsetOfLength()), length).linkTo(answersNo, &jit);
-        hasNoLength.link(&jit);
-    }
     static_assert(leafArgumentGPR(2) == gprOf(StubRegister::A2));
     JumpList needsOperation;
     load8BitCharactersOfSubstring(jit, subject, fiber, length, needsOperation);
@@ -194,7 +182,7 @@ void generateStringEqualsCharacters(StubAssembler& jit)
     jit.loadPtr(Address(subject, JSString::offsetOfValue()), fiber);
     Jump isRope = jit.branchIfRopeStringImpl(fiber);
     isNotEqual.append(jit.branch32(CCallHelpers::NotEqual, Address(fiber, StringImpl::lengthMemoryOffset()), TrustedImm32(length)));
-    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), characters);
     Label hasCharacters = jit.label();
     jit.zeroExtend32ToWord(place, expected);
@@ -301,7 +289,7 @@ void generateStringEqualsLiteralOfLength(StubAssembler& jit)
     Jump hasLength = jit.branch32(CCallHelpers::Equal, Address(fiber, StringImpl::lengthMemoryOffset()), TrustedImm32(length));
     jit.returnFlagsConstant(false);
     hasLength.link(&jit);
-    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), characters);
     Label hasCharacters = jit.label();
     loadPackedCharacters(jit, length, characters, packed);
@@ -343,7 +331,7 @@ void generateStringEqualsLiteralOfLength(StubAssembler& jit)
         auto packPiece = [&] {
             jit.loadPtr(Address(fiber, JSString::offsetOfValue()), fiber);
             hasOtherPiece.append(jit.branchIfRopeStringImpl(fiber));
-            hasOtherPiece.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+            hasOtherPiece.append(jit.branchTest32(CCallHelpers::Zero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
             jit.load32(Address(fiber, StringImpl::lengthMemoryOffset()), count);
             jit.loadPtr(Address(fiber, StringImpl::dataOffset()), fiber);
             Jump isEmpty = jit.branchTest32(CCallHelpers::Zero, count);
@@ -417,7 +405,7 @@ void generateStringSwitchCase(StubAssembler& jit)
     jit.bindEntry(jit.key());
     jit.loadPtr(Address(subject, JSString::offsetOfValue()), characters);
     Jump isRope = jit.branchIfRopeStringImpl(characters);
-    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    needsOperation.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load32(Address(characters, StringImpl::lengthMemoryOffset()), length);
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
 
@@ -529,7 +517,7 @@ void generateNarrowCharactersOfString(StubAssembler& jit)
     jit.loadPtr(Address(string, JSString::offsetOfValue()), value);
     Jump isRope = jit.branchIfRopeStringImpl(value);
     jit.loadPtr(Address(value, StringImpl::dataOffset()), characters);
-    jit.load32(Address(value, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(value, StringImpl::hashAndFlagsOffset()), flags);
     jit.load32(Address(value, StringImpl::lengthMemoryOffset()), length);
     Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(StringImpl::flagIs8Bit()));
     jit.returnToCaller();

@@ -831,14 +831,14 @@ public:
 
         NODELETE unsigned implicitSlots() const;
 
-        NODELETE const Vector<Location, 2>& targetLocations() const;
+        NODELETE const Vector<Location, 2>& targetLocations() const LIFETIME_BOUND;
 
-        NODELETE const Vector<Location, 2>& argumentLocations() const;
+        NODELETE const Vector<Location, 2>& argumentLocations() const LIFETIME_BOUND;
 
-        NODELETE const Vector<Location, 2>& resultLocations() const;
+        NODELETE const Vector<Location, 2>& resultLocations() const LIFETIME_BOUND;
 
         NODELETE BlockType blockType() const;
-        NODELETE const BlockSignature& signature() const;
+        NODELETE const BlockSignature& signature() const LIFETIME_BOUND;
 
         FunctionArgCount branchTargetArity() const;
 
@@ -872,7 +872,7 @@ public:
 
         NODELETE void setLoopLabel(MacroAssembler::Label label);
 
-        NODELETE const MacroAssembler::Label& loopLabel() const;
+        NODELETE const MacroAssembler::Label& loopLabel() const LIFETIME_BOUND;
 
     private:
         friend class BBQJIT;
@@ -1054,6 +1054,7 @@ private:
 public:
     // Enable fused branch compare for all platforms
     static constexpr bool shouldFuseBranchCompare = true;
+    static constexpr bool allowsInPlaceStackUpdate = false;
 
     static constexpr bool tierSupportsSIMD() { return true; }
     static constexpr bool validateFunctionBodySize = true;
@@ -2028,9 +2029,10 @@ public:
     };
 
     NODELETE [[nodiscard]] BranchFoldResult tryFoldFusedBranchCompare(OpType, ExpressionType);
-    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location);
+    enum class FusedBranchSense : bool { IfFalse, IfTrue };
+    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, FusedBranchSense = FusedBranchSense::IfFalse);
     [[nodiscard]] BranchFoldResult tryFoldFusedBranchCompare(OpType, ExpressionType, ExpressionType);
-    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, ExpressionType, Location);
+    [[nodiscard]] Jump emitFusedBranchCompareBranch(OpType, ExpressionType, Location, ExpressionType, Location, FusedBranchSense = FusedBranchSense::IfFalse);
 
     [[nodiscard]] PartialResult addFusedBranchCompare(OpType, ControlType& target, ExpressionType, std::span<TypedExpression>);
     [[nodiscard]] PartialResult addFusedBranchCompare(OpType, ControlType& target, ExpressionType, ExpressionType, std::span<TypedExpression>);
@@ -2079,6 +2081,13 @@ public:
     [[nodiscard]] PartialResult addCallRef(unsigned, const RTT& expandedSignature, ArgumentList& args, ResultList& results, CallType = CallType::Call);
 
     [[nodiscard]] PartialResult addUnreachable();
+
+    NODELETE bool needsPerOpcodeHooks() const
+    {
+        if (m_pcToCodeOriginMapBuilder.didBuildMapping() || !!m_disassembler)
+            return true;
+        return shouldRunAssertionOnlyParserHooks();
+    }
 
     ALWAYS_INLINE void willParseOpcode();
 
@@ -2258,7 +2267,7 @@ private:
     void evacuateLocal(uint32_t localIndex);
     void assignToLocal(Value local, Value);
 
-    const RegisterBinding& bindingFor(JSC::Reg reg) { return reg.isGPR() ? m_gprAllocator.bindingFor(reg.gpr()) : m_fprAllocator.bindingFor(reg.fpr()); }
+    const RegisterBinding& bindingFor(JSC::Reg reg) LIFETIME_BOUND { return reg.isGPR() ? m_gprAllocator.bindingFor(reg.gpr()) : m_fprAllocator.bindingFor(reg.fpr()); }
     RegisterSet validGPRs() const { return m_gprAllocator.validRegisters(); }
     RegisterSet validFPRs() const { return m_fprAllocator.validRegisters(); }
 

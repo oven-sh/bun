@@ -26,8 +26,9 @@
 #include "config.h"
 #include "SmallStrings.h"
 
-#include "AOTEngineNames.h"
 #include "JSCJSValueInlines.h"
+#include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/AtomStrings.h>
 #include <wtf/text/StringImpl.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -50,33 +51,16 @@ void SmallStrings::initializeCommonStrings(VM& vm)
 
     for (unsigned i = 0; i < singleCharacterStringCount; ++i) {
         ASSERT(!m_singleCharacterStrings[i]);
-        m_singleCharacterStrings[i] = JSString::createHasOtherOwner(vm, AOT::atomOfCharacter(vm, static_cast<Latin1Character>(i)));
+        m_singleCharacterStrings[i] = JSString::createHasOtherOwner(vm, *WTF::AtomStrings::singleCharacterAtom(i).impl());
         ASSERT(m_needsToBeVisited);
     }
 
-#define JSC_COMMON_STRINGS_ATTRIBUTE_INITIALIZE(name) initialize(&vm, m_##name, #name ## _s);
+#define JSC_COMMON_STRINGS_ATTRIBUTE_INITIALIZE(name, atomName) initialize(&vm, m_##name, *WTF::AtomStrings::atomName##Atom().impl());
     JSC_COMMON_STRINGS_EACH_NAME(JSC_COMMON_STRINGS_ATTRIBUTE_INITIALIZE)
 #undef JSC_COMMON_STRINGS_ATTRIBUTE_INITIALIZE
-    initialize(&vm, m_objectStringStart, "[object "_s);
-    initialize(&vm, m_objectNullString, "[object Null]"_s);
-    initialize(&vm, m_objectUndefinedString, "[object Undefined]"_s);
-    initialize(&vm, m_objectObjectString, "[object Object]"_s);
-    initialize(&vm, m_objectArrayString, "[object Array]"_s);
-    initialize(&vm, m_objectFunctionString, "[object Function]"_s);
-    initialize(&vm, m_objectArgumentsString, "[object Arguments]"_s);
-    initialize(&vm, m_objectDateString, "[object Date]"_s);
-    initialize(&vm, m_objectRegExpString, "[object RegExp]"_s);
-    initialize(&vm, m_objectErrorString, "[object Error]"_s);
-    initialize(&vm, m_objectBooleanString, "[object Boolean]"_s);
-    initialize(&vm, m_objectNumberString, "[object Number]"_s);
-    initialize(&vm, m_objectStringString, "[object String]"_s);
-    initialize(&vm, m_boundPrefixString, "bound "_s);
-    initialize(&vm, m_notEqualString, "not-equal"_s);
-    initialize(&vm, m_timedOutString, "timed-out"_s);
-    initialize(&vm, m_okString, "ok"_s);
-    initialize(&vm, m_sentinelString, "$"_s);
-    initialize(&vm, m_fulfilledString, "fulfilled"_s);
-    initialize(&vm, m_rejectedString, "rejected"_s);
+#define JSC_OTHER_SMALL_STRINGS_INITIALIZE(name, atomName) initialize(&vm, m_##name, *WTF::AtomStrings::atomName##Atom().impl());
+    JSC_OTHER_SMALL_STRINGS_EACH_NAME(JSC_OTHER_SMALL_STRINGS_INITIALIZE)
+#undef JSC_OTHER_SMALL_STRINGS_INITIALIZE
 
     setIsInitialized(true);
 }
@@ -88,7 +72,7 @@ void SmallStrings::visitStrongReferences(Visitor& visitor)
     visitor.appendUnbarriered(m_emptyString);
     for (unsigned i = 0; i <= maxSingleCharacterString; ++i)
         visitor.appendUnbarriered(m_singleCharacterStrings[i]);
-#define JSC_COMMON_STRINGS_ATTRIBUTE_VISIT(name) visitor.appendUnbarriered(m_##name);
+#define JSC_COMMON_STRINGS_ATTRIBUTE_VISIT(name, atomName) visitor.appendUnbarriered(m_##name);
     JSC_COMMON_STRINGS_EACH_NAME(JSC_COMMON_STRINGS_ATTRIBUTE_VISIT)
 #undef JSC_COMMON_STRINGS_ATTRIBUTE_VISIT
     visitor.appendUnbarriered(m_objectStringStart);
@@ -120,22 +104,17 @@ SmallStrings::~SmallStrings() = default;
 
 Ref<AtomStringImpl> SmallStrings::singleCharacterStringRep(unsigned char character)
 {
-    if (m_isInitialized) [[likely]]
-        return *static_cast<AtomStringImpl*>(const_cast<StringImpl*>(m_singleCharacterStrings[character]->tryGetValueImpl()));
-    std::array<const Latin1Character, 1> string = { static_cast<Latin1Character>(character) };
-    return AtomStringImpl::add(string).releaseNonNull();
+    return *WTF::AtomStrings::singleCharacterAtom(character).impl();
 }
 
 AtomStringImpl* SmallStrings::existingSingleCharacterStringRep(unsigned char character)
 {
-    if (!m_isInitialized) [[unlikely]]
-        return nullptr;
-    return static_cast<AtomStringImpl*>(const_cast<StringImpl*>(m_singleCharacterStrings[character]->tryGetValueImpl()));
+    return WTF::AtomStrings::singleCharacterAtom(character).impl();
 }
 
-void SmallStrings::initialize(VM* vm, JSString*& string, ASCIILiteral value)
+void SmallStrings::initialize(VM* vm, JSString*& string, AtomStringImpl& value)
 {
-    string = JSString::create(*vm, AtomStringImpl::add(value));
+    string = JSString::createHasOtherOwner(*vm, value);
     ASSERT(m_needsToBeVisited);
 }
 

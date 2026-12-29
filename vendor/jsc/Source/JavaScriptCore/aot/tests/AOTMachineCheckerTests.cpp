@@ -217,7 +217,7 @@ static void checkerRefusesReadThatNoDefinitionDominates()
         if (readsAcrossArms) {
             StringPrintStream said;
             printFailure(said, procedure);
-            AOT_TEST_CHECK(said.toString().startsWith("MalformedProcedure, by the check in "_s) && said.toString().contains(" at AOTMachineValidate.cpp:"_s));
+            AOT_TEST_CHECK(startsWith(said.toString(), "MalformedProcedure, by the check in "_s) && contains(said.toString(), " at AOTMachineValidate.cpp:"_s));
         }
     }
 }

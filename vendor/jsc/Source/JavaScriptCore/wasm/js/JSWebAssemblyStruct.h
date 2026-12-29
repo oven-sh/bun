@@ -44,7 +44,7 @@ public:
     static_assert(StructureFlags == WebAssemblyGCObjectBase::StructureFlags, "WebAssemblyGCObjectBase must have the same StructureFlags as us");
 
     template<typename CellType, SubspaceAccess mode>
-    static CompleteSubspace* subspaceFor(VM& vm)
+    static CompleteSubspace* subspaceFor(VM& vm LIFETIME_BOUND)
     {
         return &vm.heap.cellSpace;
     }

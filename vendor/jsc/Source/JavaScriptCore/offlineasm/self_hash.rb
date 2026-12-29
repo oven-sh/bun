@@ -35,7 +35,7 @@ require "pathname"
 def dirHash(directory, regexp)
     directory = Pathname.new(directory)
     contents = ""
-    Dir.foreach(directory) {
+    Dir.entries(directory).sort.each {
         | entry |
         if entry =~ regexp
             contents += IO::read(directory + entry)

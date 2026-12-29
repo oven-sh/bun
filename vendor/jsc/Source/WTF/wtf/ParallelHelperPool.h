@@ -90,7 +90,7 @@ private:
     NODELETE bool hasClientWithTask() WTF_REQUIRES_LOCK(m_lock);
     NODELETE ParallelHelperClient* getClientWithTask() WTF_REQUIRES_LOCK(m_lock);
     
-    Box<Lock> m_lock; // AutomaticThread wants this in a box for safety.
+    const Box<Lock> m_lock; // AutomaticThread wants this in a box for safety.
     const Ref<AutomaticThreadCondition> m_workAvailableCondition;
     Condition m_workCompleteCondition;
 

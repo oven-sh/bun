@@ -53,7 +53,7 @@ Structure* JSRawJSONObject::createStructure(VM& vm, JSGlobalObject* globalObject
 {
     auto* structure = Structure::create(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
     structure->addPropertyWithoutTransition(
-        vm, vm.propertyNames->rawJSON, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete,
+        vm, Identifiers::rawJSONAtom(), PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete,
         [&] (const GCSafeConcurrentJSLocker&, PropertyOffset offset, PropertyOffset newMaxOffset) {
             RELEASE_ASSERT(offset == rawJSONObjectRawJSONPropertyOffset);
             structure->setMaxOffset(vm, newMaxOffset);
@@ -66,7 +66,7 @@ JSString* JSRawJSONObject::rawJSON(VM& vm)
 {
     if (!structure()->didTransition()) [[likely]]
         return uncheckedDowncast<JSString>(getDirect(rawJSONObjectRawJSONPropertyOffset));
-    return uncheckedDowncast<JSString>(getDirect(vm, vm.propertyNames->rawJSON));
+    return uncheckedDowncast<JSString>(getDirect(vm, Identifiers::rawJSONAtom()));
 }
 
 } // namespace JSC

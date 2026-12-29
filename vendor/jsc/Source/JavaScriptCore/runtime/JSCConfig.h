@@ -28,6 +28,7 @@
 #include "Gate.h"
 #include "OptionsList.h"
 #include "SecureARM64EHashPins.h"
+#include "SourceProfilerTypes.h"
 #include "StopTheWorldCallback.h"
 #include <wtf/PtrTag.h>
 #include <wtf/WTFConfig.h>
@@ -54,7 +55,7 @@ struct Config {
     // embedders that expose their own configuration surface; must be called before
     // JSC::initialize().
     NODELETE JS_EXPORT_PRIVATE static void disableEnvironmentOptions();
-    static void finalize() { WTF::Config::finalize(); }
+    JS_EXPORT_PRIVATE static void finalize();
 
     static void configureForTesting()
     {
@@ -119,6 +120,8 @@ struct Config {
 #if USE(BUN_JSC_ADDITIONS)
     StopTheWorldCallback JSC_CONFIG_METHOD(jsDebuggerStopTheWorld);
 #endif
+
+    SourceProfiler::Config sourceProfiler;
 
     static constexpr unsigned exceptionInstructionsSize = 64;
     struct {

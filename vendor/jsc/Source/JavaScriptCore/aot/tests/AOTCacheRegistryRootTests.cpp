@@ -216,7 +216,6 @@ static CellList rootsOfRunTime(LoadedProgram& program, std::initializer_list<JSC
 
 static void testNoTableRootsClosureGivenDisplayName(LoadedProgram& program)
 {
-    VM& vm = program.vm();
     bool hasSeenSlimClosures = false;
     bool hasSeenFullClosures = false;
     unsigned number = 0;
@@ -227,7 +226,7 @@ static void testNoTableRootsClosureGivenDisplayName(LoadedProgram& program)
             JSString* text = createTextToDrop(program, number++);
             JSObject* source = createSourceOfDisplayName(program, text);
             JSObject* closure = hasStructureOfItsOwn ? createClosureWithStructureOfItsOwn(program, function, source) : createClosureWithSharedStructure(program, function, source);
-            AOT_TEST_CHECK(closure->get(program.realm(), vm.propertyNames->displayName) == JSValue(text));
+            AOT_TEST_CHECK(closure->get(program.realm(), Identifiers::displayNameAtom()) == JSValue(text));
             fileReadOfDisplayName(program, closure);
             fillSiteWithReadOfDisplayName(program, closure);
 

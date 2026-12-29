@@ -38,6 +38,10 @@
 #include <wtf/SwiftBridging.h>
 #include <wtf/ThreadAssertions.h>
 
+#if defined(__swift__) && defined(__OBJC__)
+#include <wtf/cocoa/NSTypeTraits.h>
+#endif
+
 namespace WTF {
 
 template<typename> class CompletionHandler;
@@ -105,6 +109,12 @@ public:
     {
         static_assert(std::is_void_v<Out>, "Swift closures can only be used with completion handlers that return void.");
         static_assert(sizeof...(In) <= 1, "Swift closures can only be used with completion handlers that take at most one argument.");
+#ifdef __OBJC__
+        // Swift compiles C++ with ARC, which makes a raw Objective-C pointer argument __strong. The handler's callable
+        // then has a different base class from the one non-ARC Objective-C++ calls through, and calling it fails pointer
+        // authentication.
+        static_assert(!((IsNSType<std::remove_cvref_t<In>> && !std::is_class_v<std::remove_cvref_t<In>>) || ...), "Swift closures can't be used with completion handlers that take raw Objective-C pointers. Use RetainPtr, WeakObjCPtr or BlockPtr instead.");
+#endif
     }
 #endif
 

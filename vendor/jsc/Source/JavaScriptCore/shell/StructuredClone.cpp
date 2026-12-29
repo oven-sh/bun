@@ -68,7 +68,7 @@ RefPtr<Message> serializeMessage(JSGlobalObject* globalObject, JSValue value, JS
             auto scope = DECLARE_THROW_SCOPE(vm);
             RefPtr arrayBuffer = toPossiblySharedArrayBuffer(vm, value);
             if (!arrayBuffer) {
-                throwTypeError(globalObject, scope, makeString(apiName, " transfer list can only contain ArrayBuffers"_s));
+                throwTypeError(globalObject, scope, makeString(apiName, " transfer list can only contain ArrayBuffers"_s).impl());
                 return;
             }
             if (!visited.add(arrayBuffer.get()).isNewEntry) {

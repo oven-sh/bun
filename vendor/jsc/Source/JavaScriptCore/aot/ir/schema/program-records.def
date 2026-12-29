@@ -53,7 +53,7 @@ enum GlobalDeclarationStep { FindDuplicate CheckProperty Create }
 flags EvalScopeFlags { IsInFunction IsInArrowFunction IsInFieldInitializer IsInDerivedConstructor AllowsSuperProperty AllowsSuperCall AllowsNewTarget }
 enum EvalBindingKind {
     Variable Constant FunctionName This NewTarget HomeObject ClassObject Arguments PrivateName PrivateMethod PrivateAccessor WithObject EvalVariables
-    MappedArgument SimpleCatchParameter PrivateFunction PrivateAccessorPair
+    MappedArgument SimpleCatchParameter PrivateFunction PrivateAccessorPair ImportedName
 }
 record EvalBinding wire {
     name: String? kind: EvalBindingKind depth: UInt32 layout: Layout? field: UInt32? variable: Variable? operand: UInt32? function: UInt32?

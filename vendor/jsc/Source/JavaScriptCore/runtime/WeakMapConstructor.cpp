@@ -39,7 +39,7 @@ CLASSINFO_KEEP_ADDRESS_UNIQUE(WeakMapConstructor);
 void WeakMapConstructor::finishCreation(VM& vm, WeakMapPrototype* prototype)
 {
     Base::finishCreation(vm, 0, "WeakMap"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 static JSC_DECLARE_HOST_FUNCTION(callWeakMap);
@@ -71,7 +71,7 @@ JSC_DEFINE_HOST_FUNCTION(constructWeakMap, (JSGlobalObject* globalObject, CallFr
     if (iterable.isUndefinedOrNull())
         return JSValue::encode(weakMap);
 
-    JSValue adderFunction = weakMap->JSObject::get(globalObject, vm.propertyNames->set);
+    JSValue adderFunction = weakMap->JSObject::get(globalObject, Identifiers::setAtom());
     RETURN_IF_EXCEPTION(scope, encodedJSValue());
 
     auto adderFunctionCallData = JSC::getCallDataInline(adderFunction);

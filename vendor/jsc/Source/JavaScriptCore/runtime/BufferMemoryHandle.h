@@ -93,7 +93,7 @@ class BufferMemoryManager {
     WTF_MAKE_TZONE_ALLOCATED(BufferMemoryManager);
     WTF_MAKE_NONCOPYABLE(BufferMemoryManager);
 public:
-    friend class LazyNeverDestroyed<BufferMemoryManager>;
+    friend class NeverDestroyed<BufferMemoryManager>;
 
     BufferMemoryResult tryAllocateFastMemory();
     void freeFastMemory(void* basePtr);

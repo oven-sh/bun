@@ -876,7 +876,7 @@ NEVER_INLINE SlotVisitor::SharedDrainResult SlotVisitor::drainFromShared(SharedD
                     // - WebCore never releases access. But WebCore has a runloop. The runloop will check
                     //   if we reached termination.
                     // So, this tells the runloop that it's got things to do.
-                    m_collector.heap().m_stopIfNecessaryTimer->scheduleSoon();
+                    protect(m_collector.heap().m_stopIfNecessaryTimer)->scheduleSoon();
                 }
 
                 auto isReady = [&] () -> bool {

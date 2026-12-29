@@ -63,6 +63,10 @@ public:
 
     JS_EXPORT_PRIVATE static Ref<Breakpoint> create(BreakpointID, const String& condition = nullString(), ActionsVector&& = { }, bool autoContinue = false, size_t ignoreCount = 0);
 
+    JS_EXPORT_PRIVATE virtual ~Breakpoint();
+
+    virtual bool isSpecialBreakpoint() const { return false; }
+
     BreakpointID id() const { return m_id; }
 
     SourceID sourceID() const { return m_sourceID; }
@@ -85,9 +89,10 @@ public:
 
     bool shouldPause(Debugger&, JSGlobalObject*);
 
-private:
+protected:
     Breakpoint(BreakpointID, String condition = nullString(), ActionsVector&& = { }, bool autoContinue = false, size_t ignoreCount = 0);
 
+private:
     BreakpointID m_id { noBreakpointID };
 
     SourceID m_sourceID { noSourceID };

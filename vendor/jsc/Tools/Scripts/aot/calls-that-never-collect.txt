@@ -42,6 +42,7 @@ Vector<.*(appendSlowCase|expandCapacity)
 ^VMTraps::handleTraps$
 ^WTFCrashWithInfo$
 ^WTF::AtomStringImpl::lookUpSlowCase$
+^WTF::findExistingAmongThreads$
 ^WTF::HashTable<
 ^AOT::OperationValidationScope::close$
 ^AOT::repeatsPropertyAddition$

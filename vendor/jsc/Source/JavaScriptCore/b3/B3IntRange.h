@@ -126,6 +126,8 @@ public:
     int64_t LEGACY_NODELETE min() const { return m_min; }
     int64_t LEGACY_NODELETE max() const { return m_max; }
 
+    bool LEGACY_NODELETE contains(int64_t value) const { return m_min <= value && value <= m_max; }
+
     void dump(PrintStream& out) const
     {
         out.print("[", m_min, ",", m_max, "]");

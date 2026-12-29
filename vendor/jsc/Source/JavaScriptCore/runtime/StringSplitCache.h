@@ -117,12 +117,12 @@ public:
         s_imageStringMisses.store(misses - std::min(misses, imageStringMissesPerHit), std::memory_order_relaxed);
     }
 
-    JSCellButterfly* getForString(const String& subject, const String& separator);
+    JSCellButterfly* getForString(StringImpl* subject, StringImpl* separator);
     JSCellButterfly* getForKeys(StringImpl* subject, StringImpl* separator);
-    void setForString(const String& subject, const String& separator, JSCellButterfly*);
+    void setForString(StringImpl* subject, StringImpl* separator, JSCellButterfly*);
 
-    JSCellButterfly* getForRegExp(const String& subject, RegExp*, MatchResult& lastMatch);
-    void setForRegExp(const String& subject, RegExp*, JSCellButterfly*, MatchResult lastMatch);
+    JSCellButterfly* getForRegExp(StringImpl* subject, RegExp*, MatchResult& lastMatch);
+    void setForRegExp(StringImpl* subject, RegExp*, JSCellButterfly*, MatchResult lastMatch);
 
     void clear()
     {
@@ -137,6 +137,11 @@ private:
     static constexpr unsigned imageStringMissesPerHit = 4;
     static_assert(!(stringCacheSize & (stringCacheSize - 1)));
     static_assert(!(regExpCacheSize & (regExpCacheSize - 1)));
+
+    size_t stringEntryIndex(StringImpl* subject, StringImpl* separator) const
+    {
+        return pairIntHash(subject->hash(), separator->hash()) & (m_stringEntries.size() - 1);
+    }
 
     size_t regExpEntryIndex(StringImpl* subject, RegExp* regExp) const
     {

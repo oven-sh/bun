@@ -117,7 +117,7 @@ std::optional<ISO8601::ExactTime> bigIntValueToExactTime(JSGlobalObject* globalO
             TRY_CLEAR_EXCEPTION(scope, std::nullopt);
             argAsString = "The given number of"_s;
         }
-        throwRangeError(globalObject, scope, makeString(ellipsizeAt(100, argAsString), " epoch nanoseconds is outside of the supported range for "_s, typeName));
+        throwRangeError(globalObject, scope, makeString(ellipsizeAt(100, argAsString), " epoch nanoseconds is outside of the supported range for "_s, typeName).impl());
         return std::nullopt;
     }
     return exactTime;
@@ -149,13 +149,13 @@ TemporalInstant* TemporalInstant::toInstant(JSGlobalObject* globalObject, JSValu
         throwTypeError(globalObject, scope, "can only convert to Instant from object or string values"_s);
         return nullptr;
     }
-    String string = asString(itemValue)->value(globalObject);
+    String string { asString(itemValue)->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     // Step 3: Let parsed be ? ParseISODateTime(item, « TemporalInstantString »).
     auto parsedOpt = ISO8601::parseISODateTime(string, ISO8601::TemporalProduction::Instant);
     if (!parsedOpt) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.Instant string"_s));
+        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.Instant string"_s).impl());
         return nullptr;
     }
     auto [plainDateOpt, plainTimeOpt, timeZoneOpt, calendarOpt, matched, isShortForm] = WTF::move(*parsedOpt);
@@ -185,7 +185,7 @@ TemporalInstant* TemporalInstant::toInstant(JSGlobalObject* globalObject, JSValu
     // Steps 9 + 11: CheckISODaysRange + IsValidEpochNanoseconds collapsed.
     //   |dateDays| ≤ 10⁸ ↔ |epochNs| ≤ 8.64×10²¹ at the boundary; isValid() covers both.
     if (!exactTime.isValid()) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.Instant string"_s));
+        throwRangeError(globalObject, scope, makeString("'"_s, ellipsizeAt(100, string), "' is not a valid Temporal.Instant string"_s).impl());
         return nullptr;
     }
 
@@ -208,7 +208,7 @@ TemporalInstant* TemporalInstant::fromEpochMilliseconds(JSGlobalObject* globalOb
     //   NumberToBigInt's two effects (RangeError if !IsIntegralNumber, then ℤ-conversion) are
     //   inlined as isInteger() + the int64_t cast in fromEpochMilliseconds — no JSBigInt needed.
     if (!isInteger(epochMilliseconds)) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString(epochMilliseconds, " is not a valid integer number of epoch milliseconds"_s));
+        throwRangeError(globalObject, scope, makeString(epochMilliseconds, " is not a valid integer number of epoch milliseconds"_s).impl());
         return nullptr;
     }
 
@@ -217,7 +217,7 @@ TemporalInstant* TemporalInstant::fromEpochMilliseconds(JSGlobalObject* globalOb
 
     // Step 4: If IsValidEpochNanoseconds(epochNanoseconds) is false, throw a RangeError exception.
     if (!exactTime.isValid()) [[unlikely]] {
-        throwRangeError(globalObject, scope, makeString(exactTime.asString(), " epoch nanoseconds is outside of supported range for Temporal.Instant"_s));
+        throwRangeError(globalObject, scope, makeString(exactTime.asString(), " epoch nanoseconds is outside of supported range for Temporal.Instant"_s).impl());
         return nullptr;
     }
 

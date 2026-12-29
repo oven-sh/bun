@@ -72,11 +72,9 @@ static void zeroFill(void* base, size_t size)
 
 Ref<SharedTask<void(void*)>> ArrayBuffer::primitiveGigacageDestructor()
 {
-    static LazyNeverDestroyed<Ref<SharedTask<void(void*)>>> destructor;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        destructor.construct(createSharedTask<void(void*)>([] (void* p) { Gigacage::free(Gigacage::Primitive, p); }));
-    });
+    static NeverDestroyed<Ref<SharedTask<void(void*)>>> destructor(createSharedTask<void(void*)>([](void* p) {
+        Gigacage::free(Gigacage::Primitive, p);
+    }));
     return destructor.get().copyRef();
 }
 
@@ -151,6 +149,16 @@ static RefPtr<BufferMemoryHandle> tryAllocateResizableMemory(VM* vm, size_t size
     constexpr bool writable = false;
     OSAllocator::protect(slowMemory + initialBytes, maximumBytes - initialBytes, readable, writable);
     return adoptRef(*new BufferMemoryHandle(slowMemory, initialBytes, maximumBytes, PageCount::fromBytes(initialBytes), PageCount::fromBytes(maximumBytes), MemorySharingMode::Shared, MemoryMode::BoundsChecking));
+}
+
+ArrayBufferContents::ArrayBufferContents(void* data, size_t sizeInBytes, PrimitiveGigacageTag)
+    : m_data(data)
+    , m_sizeInBytes(sizeInBytes)
+    , m_maxByteLength(sizeInBytes)
+    , m_hasMaxByteLength(false)
+    , m_usesPrimitiveGigacageDestructor(true)
+{
+    RELEASE_ASSERT(m_sizeInBytes <= MAX_ARRAY_BUFFER_SIZE);
 }
 
 ArrayBufferContents::ArrayBufferContents(void* data, size_t sizeInBytes, std::optional<size_t> maxByteLength, ArrayBufferDestructorFunction&& destructor)
@@ -247,13 +255,16 @@ void ArrayBufferContents::tryAllocate(size_t numElements, unsigned elementByteSi
     RELEASE_ASSERT(m_sizeInBytes <= MAX_ARRAY_BUFFER_SIZE);
     m_maxByteLength = m_sizeInBytes;
     m_hasMaxByteLength = false;
-    m_destructor = ArrayBuffer::primitiveGigacageDestructor();
+    m_destructor = nullptr;
+    m_usesPrimitiveGigacageDestructor = true;
 }
 
 void ArrayBufferContents::makeShared()
 {
-    m_shared = SharedArrayBufferContents::create(mutableSpan(), maxByteLength(), m_memoryHandle, WTF::move(m_destructor), SharedArrayBufferContents::Mode::Default);
+    ArrayBufferDestructorFunction destructor = m_usesPrimitiveGigacageDestructor ? ArrayBuffer::primitiveGigacageDestructor() : WTF::move(m_destructor);
+    m_shared = SharedArrayBufferContents::create(mutableSpan(), maxByteLength(), m_memoryHandle, WTF::move(destructor), SharedArrayBufferContents::Mode::Default);
     m_destructor = nullptr;
+    m_usesPrimitiveGigacageDestructor = false;
 }
 
 SharedArrayBufferContents::~SharedArrayBufferContents()
@@ -288,6 +299,7 @@ void ArrayBufferContents::shareWith(ArrayBufferContents& other) const
     other.m_sizeInBytes = m_sizeInBytes;
     other.m_maxByteLength = m_maxByteLength;
     other.m_hasMaxByteLength = m_hasMaxByteLength;
+    other.m_usesPrimitiveGigacageDestructor = false;
     RELEASE_ASSERT(other.m_sizeInBytes <= MAX_ARRAY_BUFFER_SIZE);
     ASSERT(other.m_maxByteLength <= MAX_ARRAY_BUFFER_SIZE);
 }
@@ -339,14 +351,11 @@ Ref<ArrayBuffer> ArrayBuffer::create(ArrayBufferContents&& contents)
     return adoptRef(*new ArrayBuffer(WTF::move(contents)));
 }
 
-// FIXME: We cannot use this except if the memory comes from the cage.
-// Current this is only used from:
-// - JSGenericTypedArrayView<>::slowDownAndWasteMemory. But in that case, the memory should have already come
-//   from the cage.
+// The memory must come from Gigacage::tryMalloc(Gigacage::Primitive) since it is freed with Gigacage::free(Gigacage::Primitive).
 Ref<ArrayBuffer> ArrayBuffer::createAdopted(std::span<const uint8_t> data)
 {
-    ASSERT(!Gigacage::isEnabled() || (Gigacage::contains(data.data()) && Gigacage::contains(data.data() + data.size() - 1)));
-    return createFromBytes(data, ArrayBuffer::primitiveGigacageDestructor());
+    RELEASE_ASSERT_IMPLIES(Gigacage::isEnabled(), Gigacage::contains(data.data()) && Gigacage::contains(data.data() + data.size() - 1));
+    return create(ArrayBufferContents(const_cast<uint8_t*>(data.data()), data.size(), ArrayBufferContents::PrimitiveGigacageTag::Tag));
 }
 
 // FIXME: We cannot use this except if the memory comes from the cage.
@@ -847,7 +856,7 @@ std::optional<ArrayBufferContents> ArrayBufferContents::fromSpan(std::span<const
 
     memcpy(buffer, data.data(), data.size_bytes());
 
-    return ArrayBufferContents { buffer, data.size_bytes(), std::nullopt, ArrayBuffer::primitiveGigacageDestructor() };
+    return ArrayBufferContents { buffer, data.size_bytes(), ArrayBufferContents::PrimitiveGigacageTag::Tag };
 }
 
 void ArrayBufferContents::refreshAfterWasmMemoryGrow()

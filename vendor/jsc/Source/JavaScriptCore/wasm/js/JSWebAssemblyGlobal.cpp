@@ -78,13 +78,13 @@ JSObject* JSWebAssemblyGlobal::type(JSGlobalObject* globalObject)
 
     JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
 
-    result->putDirect(vm, Identifier::fromString(vm, "mutable"_s), jsBoolean(m_global->mutability() == Wasm::Mutable));
+    result->putDirect(vm, Identifiers::mutableAtom(), jsBoolean(m_global->mutability() == Wasm::Mutable));
 
     Wasm::Type valueType = m_global->type();
     JSString* valueString = typeToJSAPIString(vm, valueType);
     if (!valueString)
         return nullptr;
-    result->putDirect(vm, Identifier::fromString(vm, "value"_s), valueString);
+    result->putDirect(vm, Identifiers::valueAtom(), valueString);
 
     return result;
 }

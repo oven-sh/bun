@@ -302,7 +302,7 @@ static void emitGetByValAtIndexEntry(StubAssembler& jit, const ElementRegisters&
     notHandled.append(jit.branchIfRopeStringImpl(storage));
     jit.load32(Address(storage, StringImpl::lengthMemoryOffset()), length);
     notHandled.append(jit.branch64(CCallHelpers::AboveOrEqual, index, length));
-    notHandled.append(jit.branchTest32(CCallHelpers::Zero, Address(storage, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    notHandled.append(jit.branchTest32(CCallHelpers::Zero, Address(storage, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(storage, StringImpl::dataOffset()), storage);
     jit.load8(BaseIndex(storage, index, CCallHelpers::TimesOne), storage);
     jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(singleCharacterStrings)), length);
@@ -411,7 +411,7 @@ static void loadStringCharacterAndReturn(StubAssembler& jit, const ElementRegist
     Jump isRope = jit.branchIfRopeStringImpl(storage);
     jit.zeroExtend32ToWord(key, index);
     jit.branch32(CCallHelpers::AboveOrEqual, index, Address(storage, StringImpl::lengthMemoryOffset())).linkTo(isAbsent, &jit);
-    jit.load32(Address(storage, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(storage, StringImpl::hashAndFlagsOffset()), flags);
     jit.loadPtr(Address(storage, StringImpl::dataOffset()), storage);
     Label charactersReady = jit.label();
     Jump is16Bit = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(StringImpl::flagIs8Bit()));
@@ -432,7 +432,7 @@ static void loadStringCharacterAndReturn(StubAssembler& jit, const ElementRegist
     const GPRReg length = flags;
     loadSubstringCharacters(jit, base, impl, characters, length, slow);
     jit.branch32(CCallHelpers::AboveOrEqual, key, length).linkTo(isAbsent, &jit);
-    jit.load32(Address(impl, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(impl, StringImpl::hashAndFlagsOffset()), flags);
     jit.move(characters, storage);
     jit.zeroExtend32ToWord(key, index);
     jit.jump().linkTo(charactersReady, &jit);
@@ -1498,7 +1498,7 @@ static void readCharacterAndReturn(StubAssembler& jit, const ElementRegisters& r
     miss.append(jit.branchIfNotType(registers.base, StringType));
     jit.loadPtr(Address(registers.base, JSString::offsetOfValue()), impl);
     miss.append(jit.branchIfRopeStringImpl(impl));
-    miss.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    miss.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load32(Address(impl, StringImpl::lengthMemoryOffset()), length);
     miss.append(jit.branch64(CCallHelpers::AboveOrEqual, index, length));
     jit.loadPtr(Address(impl, StringImpl::dataOffset()), impl);

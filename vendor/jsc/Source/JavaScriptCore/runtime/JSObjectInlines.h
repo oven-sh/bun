@@ -222,9 +222,9 @@ ALWAYS_INLINE bool JSObject::canPerformFastPutInlineExcludingProto()
     ASSERT_NOT_REACHED();
 }
 
-ALWAYS_INLINE bool JSObject::canPerformFastPutInline(VM& vm, PropertyName propertyName)
+ALWAYS_INLINE bool JSObject::canPerformFastPutInline(VM&, PropertyName propertyName)
 {
-    if (propertyName == vm.propertyNames->underscoreProto) [[unlikely]]
+    if (propertyName == Identifiers::underscoreProtoAtom()) [[unlikely]]
         return false;
     return canPerformFastPutInlineExcludingProto();
 }
@@ -379,7 +379,7 @@ inline bool JSObject::noSideEffectMayHaveNonIndexProperty(VM& vm, PropertyName p
 {
     // This function only supports non-index PropertyNames.
     ASSERT(!parseIndex(propertyName));
-    ASSERT(propertyName != vm.propertyNames->length);
+    ASSERT(propertyName != Identifiers::lengthAtom());
     for (auto* object = this; object; object = object->getPrototypeDirect().getObject()) {
         auto inlineTypeFlags = object->inlineTypeFlags();
         if (TypeInfo::overridesGetOwnPropertySlot(inlineTypeFlags) && object->classInfo() != ArrayPrototype::info()) [[unlikely]]
@@ -612,6 +612,13 @@ ALWAYS_INLINE ASCIILiteral JSObject::putDirectInternal(VM& vm, PropertyName prop
             structure = structureID.decode();
         } else if (mode == PutModePut || !vm.allowLazyMaterializationOfImmutablePropertiesCount)
             return ReadonlyPropertyChangeError;
+    }
+    // A structure with a new property is not copy-on-write, and nothing else says that the elements of an array that JSObject::freeze()
+    // left in copy-on-write storage are read-only. They go to a frozen sparse map first (convertFrozenCopyOnWriteToArrayStorage()).
+    if (mode != PutModePut && hasFrozenCopyOnWriteButterfly()) [[unlikely]] {
+        ensureArrayStorage(vm);
+        structureID = this->structureID();
+        structure = structureID.decode();
     }
     if (structure->isDictionary()) {
         ASSERT(!isCopyOnWrite(indexingMode()));

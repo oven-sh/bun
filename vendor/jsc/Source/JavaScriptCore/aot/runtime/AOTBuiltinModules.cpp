@@ -134,7 +134,7 @@ JSValue evaluateEveryBuiltinModuleForTesting(JSGlobalObject* globalObject)
             scope.clearException();
             line = makeString(line, ' ', text);
         }
-        asked->push(globalObject, jsString(vm, line));
+        asked->push(globalObject, jsString(vm, line.releaseImpl()));
         scope.clearException();
     }
     return asked;

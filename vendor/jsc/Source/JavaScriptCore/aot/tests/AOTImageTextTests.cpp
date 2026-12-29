@@ -19,6 +19,7 @@
 #include "AOTVector.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,6 +28,7 @@
 #include <wtf/JSONValues.h>
 #include <wtf/MathExtras.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/RefPtr.h>
 #include <wtf/Threading.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/AtomStringImpl.h>
@@ -572,10 +574,12 @@ namespace {
 class ForgedImage {
 public:
     void setSection(ImageSection section, std::span<const uint8_t> bytes) { m_sections[static_cast<size_t>(section)] = Vector<uint8_t>(bytes); }
+    void setEndOfIdentifiers(uint32_t endOfIdentifiers) { m_endOfIdentifiers = endOfIdentifiers; }
     const Image& create();
 
 private:
     std::array<Vector<uint8_t>, numberOfImageSections> m_sections;
+    uint32_t m_endOfIdentifiers { 0 };
     AlignedBytes m_bytes;
     std::unique_ptr<Image> m_image;
 };
@@ -585,6 +589,7 @@ private:
 const Image& ForgedImage::create()
 {
     ImageHeader header { };
+    header.numbers.endOfIdentifiers = m_endOfIdentifiers;
     size_t size = sizeof(ImageHeader);
     for (unsigned section = 0; section < numberOfImageSections; ++section) {
         size = WTF::roundUpToMultipleOf<imageSectionAlignment>(size);
@@ -596,78 +601,154 @@ const Image& ForgedImage::create()
     for (unsigned section = 0; section < numberOfImageSections; ++section)
         memcpySpan(bytes.mutableSpan().subspan(header.sections[section].offset), m_sections[section].span());
     m_bytes = AlignedBytes(bytes.span());
-#if !ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    ImageSectionRange stringHeaders = header.sections[static_cast<size_t>(ImageSection::StringHeaders)];
-    for (ImageStringHeader& stringHeader : spanReinterpretCast<ImageStringHeader>(m_bytes.span().subspan(stringHeaders.offset, stringHeaders.size)))
-        stringHeader.characters += header.sections[static_cast<size_t>(ImageSection::Text)].offset;
-    relocateImage(m_bytes.span(), std::bit_cast<uintptr_t>(m_bytes.span().data()));
-#endif
     m_image = Image::create(std::as_const(m_bytes).span(), m_bytes.span().data());
     return *m_image;
 }
 
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
+static constexpr std::array<Latin1Character, 8> charactersOfForgedTexts { 'o', 'n', 'e', 't', 'w', 'o', 'x', 'y' };
+static constexpr std::array<char16_t, 2> wideCharactersOfForgedText { 0x3b1, 0x3b2 };
+static constexpr std::span<const Latin1Character> textOfForgedName = std::span(charactersOfForgedTexts).first(3);
+static constexpr std::span<const Latin1Character> textOfForgedListedString = std::span(charactersOfForgedTexts).subspan(3, 3);
+static constexpr size_t numberOfForgedRecords = 4;
+
+// Record 1 is a name, `one`. Records 2 and 3 are strings that are no names: `two`, whose place is listed, and a wide text.
+static void forgeNameAndTwoStrings(ForgedImage& forged)
+{
+    Vector<uint8_t> text;
+    text.append(asBytes(std::span(charactersOfForgedTexts)));
+    text.append(asBytes(std::span(wideCharactersOfForgedText)));
+    auto computeHash = [](auto span) { return StringHasher::computeHashAndMaskTop8Bits(span); };
+    auto rangeWord = [](uint32_t offset, size_t length) { return offset << ImageString::lengthBits | static_cast<uint32_t>(length); };
+    std::array<ImageStringRecord, numberOfForgedRecords> stringRecords { {
+        { },
+        ImageStringRecord::create(rangeWord(0, textOfForgedName.size()), computeHash(textOfForgedName), false),
+        ImageStringRecord::create(0u << ImageString::lengthBits, computeHash(textOfForgedListedString), false),
+        ImageStringRecord::create(rangeWord(charactersOfForgedTexts.size(), wideCharactersOfForgedText.size()), computeHash(std::span<const char16_t>(wideCharactersOfForgedText)), true),
+    } };
+    std::array<uint32_t, 1> listedStrings { rangeWord(3, textOfForgedListedString.size()) };
+    // Number 0 and the name. The section has a byte for each, filled up to a whole word, and a zero byte is the kind Text.
+    static constexpr uint32_t endOfIdentifiers = 2;
+    std::array<uint8_t, ImageOtherIdentifier::offsetFor(endOfIdentifiers)> kindsOfIdentifiers { };
+
+    forged.setSection(ImageSection::LongStrings, asBytes(std::span(listedStrings)));
+    forged.setSection(ImageSection::StringHeaders, asBytes(std::span(stringRecords)));
+    forged.setSection(ImageSection::Text, text.span());
+    forged.setSection(ImageSection::Identifiers, kindsOfIdentifiers);
+    forged.setEndOfIdentifiers(endOfIdentifiers);
+}
+
+// Every thread waits until all four have started, so that they ask at the same time. An entry is what one of them got.
+template<typename Ask>
+static auto askOnFourThreads(const Ask& ask)
+{
+    std::array<decltype(&ask()), 4> answers { };
+    std::atomic<unsigned> numberOfThreadsAtStart { 0 };
+    Vector<Ref<Thread>> threads;
+    for (auto& answer : answers) {
+        threads.append(Thread::create("image-text-tests"_s, [&] {
+            ++numberOfThreadsAtStart;
+            while (numberOfThreadsAtStart.load() < answers.size())
+                Thread::yield();
+            answer = &ask();
+        }));
+    }
+    for (Ref<Thread>& thread : threads)
+        thread->waitForCompletion();
+    return answers;
+}
+
 static void testHeadersAreCreatedAtFirstUse()
 {
-    static constexpr std::array<Latin1Character, 8> characters { 'o', 'n', 'e', 't', 'w', 'o', 'x', 'y' };
-    static constexpr std::array<char16_t, 2> wideCharacters { 0x3b1, 0x3b2 };
-    Vector<uint8_t> text;
-    text.append(asBytes(std::span(characters)));
-    text.append(asBytes(std::span(wideCharacters)));
-    auto computeHash = [](auto span) { return StringHasher::computeHashAndMaskTop8Bits(span); };
-    std::span<const Latin1Character> one = std::span(characters).first(3);
-    std::span<const Latin1Character> two = std::span(characters).subspan(3, 3);
-    auto rangeWord = [](uint32_t offset, size_t length) { return offset << ImageString::lengthBits | static_cast<uint32_t>(length); };
-    std::array<ImageStringRecord, 4> stringHeaders { {
-        { },
-        ImageStringRecord::create(rangeWord(0, one.size()), computeHash(one), false, true),
-        ImageStringRecord::create(0u << ImageString::lengthBits, computeHash(two), false, false),
-        ImageStringRecord::create(rangeWord(characters.size(), wideCharacters.size()), computeHash(std::span<const char16_t>(wideCharacters)), true, false),
-    } };
-    std::array<uint32_t, 1> listedStrings { rangeWord(3, two.size()) };
-
     ForgedImage forged;
-    forged.setSection(ImageSection::LongStrings, asBytes(std::span(listedStrings)));
-    forged.setSection(ImageSection::StringHeaders, asBytes(std::span(stringHeaders)));
-    forged.setSection(ImageSection::Text, text.span());
+    forgeNameAndTwoStrings(forged);
     const Image& image = forged.create();
     const ImageText& imageText = image.text();
 
-    AOT_TEST_CHECK(imageText.stringRecords().size() == stringHeaders.size() && imageText.lazyHeadersCapacity() == (stringHeaders.size() + 1) * sizeof(LazyStringHeader));
+    AOT_TEST_CHECK(imageText.stringRecords().size() == numberOfForgedRecords && imageText.lazyHeadersCapacity() == (numberOfForgedRecords + 1) * sizeof(LazyStringHeader));
     AOT_TEST_CHECK(imageText.lazyHeadersSize() == sizeof(LazyStringHeader));
-    for (uint32_t number = 0; number < stringHeaders.size(); ++number)
+    for (uint32_t number = 0; number < numberOfForgedRecords; ++number)
         AOT_TEST_CHECK(!imageText.tryGetLazyHeader(number) && !imageText.lazyHeaderOffsets()[number]);
     AOT_TEST_CHECK(imageText.recordView(0).isEmpty() && imageText.recordView(1) == "one"_s && imageText.recordView(2) == "two"_s);
-    AOT_TEST_CHECK(imageText.recordView(3) == StringView(std::span<const char16_t>(wideCharacters)));
+    AOT_TEST_CHECK(imageText.recordView(3) == StringView(std::span<const char16_t>(wideCharactersOfForgedText)));
     AOT_TEST_CHECK(imageText.lazyHeadersSize() == sizeof(LazyStringHeader));
 
     StringImpl& twoHeader = imageText.ensureLazyHeader(2);
-    StringImpl& wideHeader = imageText.ensureLazyHeader(3);
+    std::array<StringImpl*, 4> seen = askOnFourThreads([&]() -> StringImpl& { return imageText.ensureLazyHeader(3); });
+    StringImpl& wideHeader = *seen[0];
+    for (StringImpl* result : seen)
+        AOT_TEST_CHECK(result == &wideHeader);
     AOT_TEST_CHECK(std::bit_cast<uint8_t*>(&twoHeader) == imageText.lazyHeaders() + sizeof(LazyStringHeader) && std::bit_cast<uint8_t*>(&wideHeader) == imageText.lazyHeaders() + 2 * sizeof(LazyStringHeader));
     AOT_TEST_CHECK(imageText.lazyHeaderOffsets()[2] == sizeof(LazyStringHeader) && imageText.lazyHeaderOffsets()[3] == 2 * sizeof(LazyStringHeader) && !imageText.lazyHeaderOffsets()[1]);
     AOT_TEST_CHECK(&imageText.ensureLazyHeader(2) == &twoHeader && imageText.tryGetLazyHeader(2) == &twoHeader && !imageText.tryGetLazyHeader(1));
     AOT_TEST_CHECK(imageText.lazyHeadersSize() == 3 * sizeof(LazyStringHeader));
 
-    AOT_TEST_CHECK(twoHeader.isStatic() && !twoHeader.isAtom() && twoHeader.is8Bit() && StringView(twoHeader) == "two"_s && twoHeader.existingHash() == computeHash(two));
-    AOT_TEST_CHECK(wideHeader.isStatic() && !wideHeader.is8Bit() && StringView(wideHeader) == StringView(std::span<const char16_t>(wideCharacters)));
+    AOT_TEST_CHECK(twoHeader.isStatic() && !twoHeader.isAtom() && twoHeader.is8Bit() && StringView(twoHeader) == "two"_s && twoHeader.existingHash() == StringHasher::computeHashAndMaskTop8Bits(textOfForgedListedString));
+    AOT_TEST_CHECK(wideHeader.isStatic() && !wideHeader.isAtom() && !wideHeader.is8Bit() && StringView(wideHeader) == StringView(std::span<const char16_t>(wideCharactersOfForgedText)));
     AOT_TEST_CHECK(image.containsCharactersOf(twoHeader) && image.containsCharactersOf(wideHeader) && Image::isBackedByStaticData(twoHeader));
-    AOT_TEST_CHECK(imageText.lazyHeaderNumber(twoHeader) == 2u && imageText.lazyHeaderNumber(wideHeader) == 3u);
-    String other = String("two"_s);
-    AOT_TEST_CHECK(!imageText.lazyHeaderNumber(*other.impl()));
-
-    std::array<StringImpl*, 4> seen { };
-    Vector<Ref<Thread>> threads;
-    for (StringImpl*& result : seen) {
-        threads.append(Thread::create("image-text-tests"_s, [&imageText, &result] {
-            result = &imageText.ensureLazyHeader(1);
-        }));
-    }
-    for (Ref<Thread>& thread : threads)
-        thread->waitForCompletion();
-    for (StringImpl* result : seen)
-        AOT_TEST_CHECK(result == seen[0] && result->isAtom() && StringView(*result) == "one"_s);
-    AOT_TEST_CHECK(imageText.lazyHeadersSize() == 4 * sizeof(LazyStringHeader));
 }
+
+static void testSlotOfNameIsFilledOnce()
+{
+    RefPtr<AtomStringImpl> atom;
+    {
+        ForgedImage forged;
+        forgeNameAndTwoStrings(forged);
+        const Image& image = forged.create();
+        const ImageText& imageText = image.text();
+        AOT_TEST_CHECK(imageText.numberOfIdentifiers() == 2 && imageText.kindOfIdentifier(1) == PropertyKeyKind::Text && imageText.hasCharacters(1));
+        // The references of the atom are counted below: nothing else in the process may hold the atom of this text.
+        AOT_TEST_CHECK(!imageText.tryGetUid(1) && !AtomStringImpl::lookUp("one"_span8));
+
+        std::array<AtomStringImpl*, 4> seen = askOnFourThreads([&]() -> AtomStringImpl& { return imageText.atom(1); });
+        atom = seen[0];
+        for (AtomStringImpl* result : seen)
+            AOT_TEST_CHECK(result == atom.get());
+        AOT_TEST_CHECK(atom->isAtom() && !atom->isStatic() && StringView(*atom) == "one"_s);
+        AOT_TEST_CHECK(imageText.tryGetUid(1) == atom.get() && &imageText.atom(1) == atom.get() && AtomStringImpl::lookUp("one"_span8).get() == atom.get());
+        AOT_TEST_CHECK(!imageText.tryGetLazyHeader(1) && imageText.lazyHeadersSize() == sizeof(LazyStringHeader));
+        // The image is not published, so the atom has characters of its own. The slot's reference goes with the image.
+        AOT_TEST_CHECK(!image.containsCharactersOf(*atom) && !atom->hasOneRef());
+    }
+    AOT_TEST_CHECK(atom->hasOneRef() && StringView(*atom) == "one"_s);
+}
+
+#if OS(LINUX)
+// Whether the mapping that holds the address was advised to take no huge pages: "nh" among its VmFlags in /proc/self/smaps.
+static bool keepsSmallPages(const void* address)
+{
+    FILE* smaps = fopen("/proc/self/smaps", "r");
+    AOT_TEST_CHECK(smaps);
+    char line[512];
+    bool isInMapping = false;
+    bool result = false;
+    while (fgets(line, sizeof(line), smaps)) {
+        unsigned long begin = 0;
+        unsigned long end = 0;
+        if (sscanf(line, "%lx-%lx", &begin, &end) == 2) {
+            isInMapping = begin <= reinterpret_cast<uintptr_t>(address) && reinterpret_cast<uintptr_t>(address) < end;
+            continue;
+        }
+        if (isInMapping && !strncmp(line, "VmFlags:", 8)) {
+            result = strstr(line, " nh");
+            break;
+        }
+    }
+    fclose(smaps);
+    return result;
+}
+
+// An image reserves pages for its slots and for the headers of its strings, and writes a few words of them. Where the system
+// gives a huge page to every mapping, one such write would take 2 MiB of memory.
+static void testPagesOfSlotsAndHeadersKeepSmallPages()
+{
+    ForgedImage forged;
+    forgeNameAndTwoStrings(forged);
+    const ImageText& imageText = forged.create().text();
+    AOT_TEST_CHECK(keepsSmallPages(imageText.identifierSlots()));
+    AOT_TEST_CHECK(keepsSmallPages(imageText.lazyHeaderOffsets()));
+    AOT_TEST_CHECK(keepsSmallPages(imageText.lazyHeaders()));
+}
+#endif
 
 static void testImageHoldsNoAddress()
 {
@@ -686,17 +767,18 @@ static void testImageHoldsNoAddress()
     }
     AOT_TEST_CHECK(equalSpans(bytes, bytesOfCopy));
 }
-#endif
 
 std::span<const NativeTest> imageTextTests()
 {
     static constexpr NativeTest tests[] = {
         { "image/text/identifiers"_s, testIdentifiers },
         { "image/text/coded-texts"_s, testCodedTexts },
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
         { "image/text/headers-are-created-at-first-use"_s, testHeadersAreCreatedAtFirstUse },
-        { "image/text/image-holds-no-address"_s, testImageHoldsNoAddress },
+        { "image/text/slot-of-a-name-is-filled-once"_s, testSlotOfNameIsFilledOnce },
+#if OS(LINUX)
+        { "image/text/pages-of-slots-and-headers-keep-small-pages"_s, testPagesOfSlotsAndHeadersKeepSmallPages },
 #endif
+        { "image/text/image-holds-no-address"_s, testImageHoldsNoAddress },
         { "image/text/a-byte-beside-the-stored-strings-that-is-not-zero-is-found"_s, testByteBesideStoredStringsThatIsNotZeroIsFound },
         { "image/text/stored-strings-are-read-out-of-a-file"_s, testStoredStringsAreReadOutOfFile },
         { "image/text/stored-strings-of-another-format-are-refused-by-name"_s, testStoredStringsOfAnotherFormatAreRefusedByName },

@@ -68,7 +68,7 @@ UniqueRef<T> makeUniqueRefFromNonNullUniquePtr(std::unique_ptr<T>&& ptr)
 }
 
 template<typename T>
-class SWIFT_SELF_CONTAINED UniqueRef {
+class WTF_OWNER_TYPE SWIFT_SELF_CONTAINED UniqueRef {
 public:
     template <typename U>
     UniqueRef(UniqueRef<U>&& other)

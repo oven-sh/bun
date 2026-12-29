@@ -49,13 +49,15 @@ JSWebAssemblyMemory* JSWebAssemblyMemory::create(VM& vm, Structure* structure)
     return memory;
 }
     
-void JSWebAssemblyMemory::adopt(Ref<Wasm::Memory>&& memory)
+// FIXME: SUPPRESS_NODELETE shouldn't be necessary here. Nothing is destroyed; the checker just cannot see through
+// the compiler fence in Locker's unlock.
+SUPPRESS_NODELETE void JSWebAssemblyMemory::adopt(Ref<Wasm::Memory>&& memory)
 {
-    ASSERT(!m_adoptedMemory);
-    m_memory.swap(memory);
+    {
+        Locker locker { cellLock() };
+        m_memory.swap(memory);
+    }
     ASSERT(m_memory->refCount() == 1);
-    vm().mutatorFence();
-    m_adoptedMemory = m_memory.ptr();
 }
 
 Structure* JSWebAssemblyMemory::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)
@@ -280,15 +282,15 @@ JSObject* JSWebAssemblyMemory::type(JSGlobalObject* globalObject)
         result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
         JSValue maxValue = addressValueFromUint64(globalObject, maximum.pageCount(), addressType);
         RETURN_IF_EXCEPTION(throwScope, nullptr);
-        result->putDirect(vm, Identifier::fromString(vm, "maximum"_s), maxValue);
+        result->putDirect(vm, Identifiers::maximumAtom(), maxValue);
     } else
         result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
 
     JSValue minValue = addressValueFromUint64(globalObject, minimum.pageCount(), addressType);
     RETURN_IF_EXCEPTION(throwScope, nullptr);
-    result->putDirect(vm, Identifier::fromString(vm, "minimum"_s), minValue);
-    result->putDirect(vm, Identifier::fromString(vm, "shared"_s), jsBoolean(m_memory->sharingMode() == MemorySharingMode::Shared));
-    result->putDirect(vm, Identifier::fromString(vm, "address"_s), addressTypeString(vm, addressType));
+    result->putDirect(vm, Identifiers::minimumAtom(), minValue);
+    result->putDirect(vm, Identifiers::sharedAtom(), jsBoolean(m_memory->sharingMode() == MemorySharingMode::Shared));
+    result->putDirect(vm, Identifiers::addressAtom(), addressTypeString(vm, addressType));
 
     return result;
 }
@@ -343,8 +345,12 @@ void JSWebAssemblyMemory::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_bufferWrapper);
-    if (auto* memory = thisObject->m_adoptedMemory)
-        visitor.reportExtraMemoryVisited(memory->size());
+    size_t memorySize;
+    {
+        Locker locker { thisObject->cellLock() };
+        memorySize = thisObject->memory().size();
+    }
+    visitor.reportExtraMemoryVisited(memorySize);
 }
 
 DEFINE_VISIT_CHILDREN(JSWebAssemblyMemory);

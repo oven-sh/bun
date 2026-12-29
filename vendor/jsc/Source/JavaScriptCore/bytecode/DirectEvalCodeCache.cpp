@@ -36,9 +36,6 @@ DirectEvalCodeCache::~DirectEvalCodeCache() = default;
 
 void DirectEvalCodeCache::setSlow(JSGlobalObject* globalObject, JSCell* owner, const CacheLookupKey& cacheKey, DirectEvalExecutable* evalExecutable)
 {
-    if (!evalExecutable->allowDirectEvalCache())
-        return;
-
     Locker locker { m_lock };
     m_cacheMap.set(cacheKey, WriteBarrier<DirectEvalExecutable>(globalObject->vm(), owner, evalExecutable));
 }

@@ -70,7 +70,7 @@ void JSCell::analyzeHeap(JSCell*, HeapAnalyzer&)
 {
 }
 
-bool JSCell::getString(JSGlobalObject* globalObject, String& stringValue) const
+bool JSCell::getString(JSGlobalObject* globalObject, RefPtr<StringImpl>& stringValue) const
 {
     if (!isString())
         return false;
@@ -78,9 +78,11 @@ bool JSCell::getString(JSGlobalObject* globalObject, String& stringValue) const
     return true;
 }
 
-String JSCell::getString(JSGlobalObject* globalObject) const
+RefPtr<StringImpl> JSCell::getString(JSGlobalObject* globalObject) const
 {
-    return isString() ? static_cast<const JSString*>(this)->value(globalObject) : String();
+    if (!isString())
+        return nullptr;
+    return RefPtr<StringImpl> { static_cast<const JSString*>(this)->value(globalObject) };
 }
 
 JSObject* JSCell::getObject()

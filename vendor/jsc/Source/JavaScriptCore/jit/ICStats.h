@@ -124,8 +124,14 @@ static constexpr bool traceHandlerChains = false;
     macro(GetByIdCustomValueHandler) \
     macro(GetByIdGetterHandler) \
     macro(GetByIdMegamorphicGetterHandler) \
+    macro(GetByIdLoadMegamorphicHandler) \
     macro(GetByIdProxyObjectLoadHandler) \
     macro(GetByIdModuleNamespaceLoadHandler) \
+    macro(GetByIdArrayLengthHandler) \
+    macro(GetByIdStringLengthHandler) \
+    macro(GetByIdDirectArgumentsLengthHandler) \
+    macro(GetByIdScopedArgumentsLengthHandler) \
+    macro(GetByIdRegExpLastIndexLoadHandler) \
     /* PutById handlers */ \
     macro(PutByIdReplaceHandler) \
     macro(PutByIdTransitionHandler) \
@@ -134,9 +140,13 @@ static constexpr bool traceHandlerChains = false;
     macro(PutByIdCustomValueHandler) \
     macro(PutByIdStrictSetterHandler) \
     macro(PutByIdSloppySetterHandler) \
+    macro(PutByIdArrayLengthStoreHandler) \
+    macro(PutByIdRegExpLastIndexStoreHandler) \
+    macro(PutByIdStoreMegamorphicHandler) \
     /* InById handlers */ \
     macro(InByIdHitHandler) \
     macro(InByIdMissHandler) \
+    macro(InByIdMegamorphicHandler) \
     /* DeleteById handlers */ \
     macro(DeleteByIdDeleteHandler) \
     macro(DeleteByIdMissHandler) \
@@ -144,6 +154,7 @@ static constexpr bool traceHandlerChains = false;
     /* InstanceOf handlers */ \
     macro(InstanceOfHitHandler) \
     macro(InstanceOfMissHandler) \
+    macro(InstanceOfMegamorphicHandler) \
     /* GetByVal handlers */ \
     macro(GetByValLoadOwnPropertyHandler) \
     macro(GetByValLoadPrototypePropertyHandler) \
@@ -151,6 +162,9 @@ static constexpr bool traceHandlerChains = false;
     macro(GetByValCustomAccessorHandler) \
     macro(GetByValCustomValueHandler) \
     macro(GetByValGetterHandler) \
+    macro(GetByValIndexedLoadHandler) \
+    macro(GetByValIndexedProxyObjectLoadHandler) \
+    macro(GetByValIndexedMegamorphicLoadHandler) \
     /* PutByVal handlers */ \
     macro(PutByValReplaceHandler) \
     macro(PutByValTransitionHandler) \
@@ -159,13 +173,20 @@ static constexpr bool traceHandlerChains = false;
     macro(PutByValCustomValueHandler) \
     macro(PutByValStrictSetterHandler) \
     macro(PutByValSloppySetterHandler) \
+    macro(PutByValIndexedStoreHandler) \
+    macro(PutByValIndexedProxyObjectStoreHandler) \
+    macro(PutByValIndexedMegamorphicStoreHandler) \
     /* InByVal handlers */ \
     macro(InByValHitHandler) \
     macro(InByValMissHandler) \
+    macro(InByValIndexedInHandler) \
+    macro(InByValIndexedProxyObjectInHandler) \
+    macro(InByValIndexedMegamorphicInHandler) \
     /* DeleteByVal handlers */ \
     macro(DeleteByValDeleteHandler) \
     macro(DeleteByValMissHandler) \
     macro(DeleteByValNonConfigurableHandler) \
+    macro(DeleteByValIndexedDeleteHandler) \
     /* Other handlers */ \
     macro(CheckPrivateBrandHandler) \
     macro(SetPrivateBrandHandler) \

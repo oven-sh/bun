@@ -60,7 +60,7 @@ public:
 
     DECLARE_VISIT_CHILDREN;
 
-    const Wasm::Tag& tag() const { return m_tag.get(); }
+    const Wasm::Tag& tag() const LIFETIME_BOUND { return m_tag.get(); }
     const Payload& payload() const LIFETIME_BOUND { return m_payload; }
     JSValue getArg(JSGlobalObject*, unsigned) const;
 

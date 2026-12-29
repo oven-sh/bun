@@ -56,7 +56,7 @@ public:
     template<typename U>
     void set(VM&, JSCell*, U&&);
     
-    const T& get() const { return m_value; }
+    const T& get() const LIFETIME_BOUND { return m_value; }
     
     T* slot() LIFETIME_BOUND { return &m_value; }
     

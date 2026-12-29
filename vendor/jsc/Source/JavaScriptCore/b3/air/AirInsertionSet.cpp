@@ -39,7 +39,7 @@ void InsertionSet::insertInsts(size_t index, Vector<Inst>&& insts)
         insertInst(index, WTF::move(inst));
 }
 
-void InsertionSet::execute(BasicBlock* block)
+void InsertionSet::executeSlow(BasicBlock* block)
 {
     bubbleSort(m_insertions.mutableSpan());
     block->m_insts.reserveCapacity(block->m_insts.size() + m_insertions.size());

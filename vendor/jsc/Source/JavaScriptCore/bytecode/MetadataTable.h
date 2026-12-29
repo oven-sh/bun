@@ -290,9 +290,7 @@ inline void ValueProfileRef::computeUpdatedPredictionForExtraValue(JSValue& valu
 
 inline void UnlinkedValueProfile::update(ValueProfileRef& profile)
 {
-    SpeculatedType newType = profile.prediction() | m_prediction;
-    profile.mergePrediction(newType);
-    m_prediction = newType;
+    profile.mergePrediction(WTF::atomicExchangeOrIfNeeded<MemoryOrder::Relaxed>(&m_prediction, profile.prediction()));
 }
 
 } // namespace JSC

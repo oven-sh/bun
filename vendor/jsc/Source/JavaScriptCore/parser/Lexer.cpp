@@ -918,7 +918,7 @@ template<typename CharacterType> inline void Lexer<CharacterType>::recordUnicode
 }
 
 #if ASSERT_ENABLED
-bool isSafeBuiltinIdentifier(VM& vm, UniquedStringImpl* ident)
+bool isSafeBuiltinIdentifier(UniquedStringImpl* ident)
 {
     if (!ident)
         return true;
@@ -926,13 +926,13 @@ bool isSafeBuiltinIdentifier(VM& vm, UniquedStringImpl* ident)
      * be used as a safety net while implementing builtins.
      */
     // FIXME: How can a debug-only assertion be a safety net?
-    if (ident == vm.propertyNames->builtinNames().callPublicName().impl())
+    if (ident == Identifiers::callAtom().impl())
         return false;
-    if (ident == vm.propertyNames->builtinNames().applyPublicName().impl())
+    if (ident == Identifiers::applyAtom().impl())
         return false;
-    if (ident == vm.propertyNames->eval.impl())
+    if (ident == Identifiers::evalAtom().impl())
         return false;
-    if (ident == vm.propertyNames->Function.impl())
+    if (ident == Identifiers::FunctionAtom().impl())
         return false;
     return true;
 }
@@ -1011,14 +1011,14 @@ template <bool shouldCreateIdentifier> ALWAYS_INLINE JSTokenType Lexer<Latin1Cha
         const std::span<const Latin1Character> identifierSpan { identifierStart, static_cast<size_t>(currentSourcePtr() - identifierStart) };
         if (m_parsingBuiltinFunction && isBuiltinName) {
             if (isWellKnownSymbol)
-                SUPPRESS_UNCOUNTED_LOCAL ident = m_arena->makeIdentifier(m_vm, m_vm.propertyNames->builtinNames().lookUpWellKnownSymbol(identifierSpan));
+                SUPPRESS_UNCOUNTED_LOCAL ident = m_arena->makeIdentifier(m_vm, BuiltinNames::singleton().lookUpWellKnownSymbol(identifierSpan));
             else {
 #if ASSERT_ENABLED
-                    auto *symbol = m_vm.propertyNames->builtinNames().lookUpPrivateName(identifierSpan);
+                    auto *symbol = m_vm.lookUpPrivateName(identifierSpan);
                     ASSERT_WITH_MESSAGE(symbol, "Private symbol not found: %s", identifierSpan.data());
 #endif
 
-                SUPPRESS_UNCOUNTED_LOCAL ident = m_arena->makeIdentifier(m_vm, m_vm.propertyNames->builtinNames().lookUpPrivateName(identifierSpan));
+                SUPPRESS_UNCOUNTED_LOCAL ident = m_arena->makeIdentifier(m_vm, m_vm.lookUpPrivateName(identifierSpan));
             }
             if (!ident)
                 return INVALID_PRIVATE_NAME_ERRORTOK;
@@ -1026,7 +1026,7 @@ template <bool shouldCreateIdentifier> ALWAYS_INLINE JSTokenType Lexer<Latin1Cha
             SUPPRESS_UNCOUNTED_LOCAL ident = makeIdentifier(identifierSpan);
             if (m_parsingBuiltinFunction) {
 #if !USE(BUN_JSC_ADDITIONS)
-                if (!isSafeBuiltinIdentifier(m_vm, ident)) {
+                if (!isSafeBuiltinIdentifier(ident)) {
                     m_lexErrorMessage = makeString("The use of '"_s, StringView { ident }, "' is disallowed in builtin functions."_s);
                     return ERRORTOK;
                 }
@@ -2135,7 +2135,7 @@ NEVER_INLINE std::optional<JSTokenType> Lexer<T>::scanSingleLineComment(JSToken*
 }
 
 template <typename T>
-JSTokenType Lexer<T>::lexWithoutClearingLineTerminator(JSToken* tokenRecord, OptionSet<LexerFlags> lexerFlags, bool strictMode)
+JSTokenType Lexer<T>::lexSlow(JSToken* tokenRecord, OptionSet<LexerFlags> lexerFlags, bool strictMode)
 {
     JSTokenData* tokenData = &tokenRecord->m_data;
     ASSERT(!m_error);

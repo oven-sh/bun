@@ -41,7 +41,7 @@ class TypeMap {
 public:
     TypeMap() = default;
     
-    T& at(Type type)
+    T& at(Type type) LIFETIME_BOUND
     {
         switch (type.kind()) {
         case Void:
@@ -67,7 +67,7 @@ public:
         return std::bit_cast<TypeMap*>(this)->at(type);
     }
     
-    T& operator[](Type type)
+    T& operator[](Type type) LIFETIME_BOUND
     {
         return at(type);
     }

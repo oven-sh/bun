@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <wtf/DataLog.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/StringBuilder.h>
 
 namespace JSC { namespace AOT {
 
@@ -80,6 +81,32 @@ constexpr ASCIILiteral callsModuleWithGCTypes =
     "const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 94, 120, 1, 96, 1, 127, 1, 100, 0, 3, 2, 1, 1, 7, 13, 1, 9, 109, 97, 107, 101, 66, 121, 116, 101, 115, 0, 0, 10, 9, 1, 7, 0, 32, 0, 251, 7, 0, 11]);\n"
     "print(typeof new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.makeBytes(3));\n"_s;
 
+// Calls big, and then wide, at each of 257 heights above the deepest point of a recursion. The test puts the bytes in front.
+constexpr ASCIILiteral callsModuleWithLargeFrameNearStackLimit =
+    "const { big, wide } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\n"
+    "big();\n"
+    "wide();\n"
+    "function sweep(name, call) {\n"
+    "    const errors = new Array(257);\n"
+    "    let height = -1;\n"
+    "    function recurse() {\n"
+    "        try { recurse(); } catch (error) { if (!(error instanceof RangeError)) throw error; }\n"
+    "        if (++height >= errors.length) return;\n"
+    "        try { call(); } catch (error) { errors[height] = error; }\n"
+    "    }\n"
+    "    recurse();\n"
+    "    let overflows = 0, elsewhere = '';\n"
+    "    for (let k = 0; k < errors.length; ++k) {\n"
+    "        const error = errors[k];\n"
+    "        if (!error) continue;\n"
+    "        ++overflows;\n"
+    "        if (!(error instanceof RangeError) || !error.stack.startsWith('recurse@')) elsewhere += ' ' + k + ': ' + error.stack.split('\\n')[0] + ';';\n"
+    "    }\n"
+    "    print(name + ':', overflows ? 'some calls overflowed' : 'no call overflowed', elsewhere ? 'and these traces start elsewhere:' + elsewhere : 'and every trace starts at the caller');\n"
+    "}\n"
+    "sweep('big', big);\n"
+    "sweep('wide', wide);\n"_s;
+
 constexpr ASCIILiteral importsSource =
     "export const memory = new WebAssembly.Memory({ initial: 1 });\n"
     "export const result = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);\n"_s;
@@ -103,15 +130,15 @@ public:
     explicit ModuleFolder(String&& path)
         : m_path(WTF::move(path))
     {
-        AOT_TEST_CHECK(FileSystem::makeAllDirectories(m_path));
+        AOT_TEST_CHECK(FileSystem::makeAllDirectories(m_path.impl()));
     }
 
-    ~ModuleFolder() { FileSystem::deleteNonEmptyDirectory(m_path); }
+    ~ModuleFolder() { FileSystem::deleteNonEmptyDirectory(m_path.impl()); }
 
     String write(ASCIILiteral name, std::span<const uint8_t> contents) const
     {
         String path = FileSystem::pathByAppendingComponent(m_path, name);
-        AOT_TEST_CHECK(FileSystem::overwriteEntireFile(path, contents) == contents.size());
+        AOT_TEST_CHECK(FileSystem::overwriteEntireFile(path.impl(), contents) == contents.size());
         return path;
     }
 
@@ -155,7 +182,7 @@ static std::unique_ptr<CompileOutput> compileProgramWithModule(std::span<const u
     return output;
 }
 
-static ChildProcessResult runInShellWithTripwire(std::span<const uint8_t> moduleOfProgram, ASCIILiteral source)
+static ChildProcessResult runInShellWithTripwire(std::span<const uint8_t> moduleOfProgram, StringView source)
 {
     std::unique_ptr<CompileOutput> output = compileProgramWithModule(moduleOfProgram);
     TemporaryFile image(".image"_s, output->section(Wire::ResultSection::Image));
@@ -190,6 +217,54 @@ static void testTailCallsBetweenInstances()
     checkShellPrinted(runInShellWithTripwire(moduleWithTailCalls, makesTailCallsBetweenInstances), "10103 10101 103\n"_s);
 }
 
+// (func $sink (param i64 x 1000)) (func (export "big") (call $sink (i64.const 0) x 1000)) (func (export "wide") (param i32 x 1000))
+// The arguments make the frame of big larger than the stack that is left at the first heights, so its own check is what fails there.
+// A call of wide from JavaScript lays its 1000 arguments out in the frame of the wrapper that enters WebAssembly, so there it is the
+// check of the wrapper that fails: that frame has the function in its callee slot and the instance where a frame of JavaScript has
+// its code block.
+static Vector<uint8_t> moduleWithLargeFrame()
+{
+    static constexpr uint8_t upToParametersOfSink[] = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0xdc, 0x0f, 0x03, 0x60, 0xe8, 0x07,
+    };
+    static constexpr uint8_t upToParametersOfWide[] = {
+        0x00, 0x60, 0x00, 0x00, 0x60, 0xe8, 0x07,
+    };
+    static constexpr uint8_t upToArguments[] = {
+        0x00,
+        0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+        0x07, 0x0e, 0x02, 0x03, 0x62, 0x69, 0x67, 0x00, 0x01, 0x04, 0x77, 0x69, 0x64, 0x65, 0x00, 0x02,
+        0x0a, 0xdd, 0x0f, 0x03, 0x02, 0x00, 0x0b, 0xd4, 0x0f, 0x00,
+    };
+    static constexpr uint8_t argument[] = { 0x42, 0x00 };
+    static constexpr uint8_t behindArguments[] = { 0x10, 0x00, 0x0b, 0x02, 0x00, 0x0b };
+    constexpr size_t numberOfArguments = 1000;
+
+    Vector<uint8_t> module;
+    module.append(std::span<const uint8_t>(upToParametersOfSink));
+    module.insertFill(module.size(), 0x7e, numberOfArguments);
+    module.append(std::span<const uint8_t>(upToParametersOfWide));
+    module.insertFill(module.size(), 0x7f, numberOfArguments);
+    module.append(std::span<const uint8_t>(upToArguments));
+    for (size_t index = 0; index < numberOfArguments; ++index)
+        module.append(std::span<const uint8_t>(argument));
+    module.append(std::span<const uint8_t>(behindArguments));
+    return module;
+}
+
+// As for JavaScript, a frame whose stack check fails is not on the trace: the error is thrown at the call in the caller.
+static void testStackOverflowInPrologueStartsTraceAtCaller()
+{
+    Vector<uint8_t> module = moduleWithLargeFrame();
+    StringBuilder source;
+    source.append("const bytes = new Uint8Array(["_s);
+    for (uint8_t byte : module)
+        source.append(static_cast<unsigned>(byte), ',');
+    source.append("]);\n"_s, callsModuleWithLargeFrameNearStackLimit);
+    checkShellPrinted(runInShellWithTripwire(module.span(), source.toString()), "big: some calls overflowed and every trace starts at the caller\nwide: some calls overflowed and every trace starts at the caller\n"_s);
+}
+
 static void testImportedMemoryInShell()
 {
     std::unique_ptr<CompileOutput> output = compileProgramWithModule(importedMemoryModule);
@@ -217,6 +292,7 @@ std::span<const NativeTest> webAssemblyInstanceTests()
         { "webassembly-instance/tripwire-accepts-bytes-the-build-never-saw"_s, testTripwireAcceptsBytesTheBuildNeverSaw },
         { "webassembly-instance/module-of-program-runs-under-tripwire"_s, testModuleOfProgramRunsUnderTripwire },
         { "webassembly-instance/tail-calls-between-instances"_s, testTailCallsBetweenInstances },
+        { "webassembly-instance/stack-overflow-in-prologue-starts-trace-at-caller"_s, testStackOverflowInPrologueStartsTraceAtCaller },
     };
     return tests;
 #else

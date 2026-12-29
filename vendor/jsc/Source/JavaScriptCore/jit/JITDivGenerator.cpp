@@ -90,16 +90,8 @@ void JITDivGenerator::generateFastPath(CCallHelpers& jit)
         jit.divDouble(m_rightFPR, m_leftFPR);
     }
 
-    // Is the result actually an integer? The DFG JIT would really like to know. If it's
-    // not an integer, we set a bit. If this together with the slow case counter are below
-    // threshold then the DFG JIT will compile this division with a speculation that the
-    // remainder is zero.
-
-    // As well, there are cases where a double result here would cause an important field
-    // in the heap to sometimes have doubles in it, resulting in double predictions getting
-    // propagated to a use site where it might cause damage (such as the index to an array
-    // access). So if we are DFG compiling anything in the program, we want this code to
-    // ensure that it produces integers whenever possible.
+    // Convert exact integer quotients to Int32 so downstream profiles stay Int32 when possible,
+    // and record non-Int32 results in ArithProfile so DFG knows not to speculate Int32 division.
     
     CCallHelpers::JumpList notInt32;
     jit.branchConvertDoubleToInt32(m_leftFPR, m_scratchGPR, notInt32, m_scratchFPR);
@@ -116,7 +108,7 @@ void JITDivGenerator::generateFastPath(CCallHelpers& jit)
 
     notDoubleZero.link(&jit);
     if (m_arithProfile)
-        m_arithProfile->emitUnconditionalSet(jit, BinaryArithProfile::specialFastPathBit);
+        m_arithProfile->emitSetDouble(jit, m_scratchGPR);
     jit.boxDouble(m_leftFPR, m_result);
 }
 

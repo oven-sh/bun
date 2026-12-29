@@ -261,8 +261,8 @@ String StackFrame::sourceURL(VM& vm, AllowURLOverride allowOverride) const
             return processSourceURL(vm, *this, jsFrame.codeBlock->ownerExecutable()->sourceURL(), allowOverride);
         },
         [](const WasmFrameData& wasmFrame) -> String {
-            auto moduleName = wasmFrame.functionIndexOrName.moduleName();
-            if (moduleName.empty())
+            const auto& moduleName = wasmFrame.functionIndexOrName.moduleName();
+            if (moduleName.isEmpty())
                 return makeString("wasm-function["_s, wasmFrame.functionIndex, ']');
             return makeString(moduleName, ":wasm-function["_s, wasmFrame.functionIndex, ']');
         }
@@ -290,8 +290,8 @@ String StackFrame::sourceURLStripped(VM& vm) const
             return processSourceURL(vm, *this, jsFrame.codeBlock->ownerExecutable()->sourceURLStripped());
         },
         [](const WasmFrameData& wasmFrame) -> String {
-            auto moduleName = wasmFrame.functionIndexOrName.moduleName();
-            if (moduleName.empty())
+            const auto& moduleName = wasmFrame.functionIndexOrName.moduleName();
+            if (moduleName.isEmpty())
                 return makeString("wasm-function["_s, wasmFrame.functionIndex, ']');
             return makeString(moduleName, ":wasm-function["_s, wasmFrame.functionIndex, ']');
         }
@@ -340,7 +340,8 @@ String StackFrame::functionName(VM& vm) const
                 return "wasm-stub"_s;
             if (wasmFrame.functionIndexOrName.isIndex())
                 return WTF::toString(wasmFrame.functionIndexOrName.index());
-            return WTF::toString(wasmFrame.functionIndexOrName.name()->span());
+            const String& name = *wasmFrame.functionIndexOrName.name();
+            return name.isEmpty() ? emptyString() : name;
         }
 #if ENABLE(AOT)
         , [&vm](const CompiledFrameData& compiledFrame) -> String {

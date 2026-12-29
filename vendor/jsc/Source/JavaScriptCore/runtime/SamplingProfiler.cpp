@@ -1142,17 +1142,17 @@ String SamplingProfiler::StackFrame::nameFromCallee(VM& vm)
             if (slot.isValue()) {
                 JSValue nameValue = slot.getValue(globalObject, propertyName);
                 if (isJSString(nameValue))
-                    return asString(nameValue)->tryGetValue();
+                    return String { asString(nameValue)->tryGetValue()->get() };
             }
         }
         return String();
     };
 
-    String name = getPropertyIfPureOperation(vm.propertyNames->displayName);
+    String name = getPropertyIfPureOperation(Identifiers::displayNameAtom());
     if (!name.isEmpty())
         return name;
 
-    return getPropertyIfPureOperation(vm.propertyNames->name);
+    return getPropertyIfPureOperation(Identifiers::nameAtom());
 }
 
 String SamplingProfiler::StackFrame::displayName(VM& vm)
@@ -1472,8 +1472,8 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
 
         auto result = JSON::Object::create();
         result->setDouble("sourceID"_s, sourceID);
-        result->setString("name"_s, stackFrame.displayName(m_vm));
-        result->setString("location"_s, descriptionForLocation(stackFrame.semanticLocation, stackFrame.wasmCompilationMode, stackFrame.wasmOffset));
+        result->setString("name"_s, stackFrame.displayName(m_vm).impl());
+        result->setString("location"_s, descriptionForLocation(stackFrame.semanticLocation, stackFrame.wasmCompilationMode, stackFrame.wasmOffset).impl());
         LineColumn sourceMappedLineColumn = stackFrame.semanticLocation.lineColumn;
         if (provider) {
 #if USE(BUN_JSC_ADDITIONS)
@@ -1482,15 +1482,15 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
                 String remappedURL;
                 fn(m_vm, provider, sourceMappedLineColumn, remappedURL);
                 if (!remappedURL.isEmpty())
-                    result->setString("sourceURL"_s, remappedURL);
+                    result->setString("sourceURL"_s, remappedURL.impl());
             }
 #endif
         }
         if (stackFrame.isCompiledFrame())
-            result->setString("sourceURL"_s, stackFrame.url());
+            result->setString("sourceURL"_s, stackFrame.url().impl());
         result->setDouble("line"_s, sourceMappedLineColumn.line);
         result->setDouble("column"_s, sourceMappedLineColumn.column);
-        result->setString("category"_s, tierName(stackFrame));
+        result->setString("category"_s, tierName(stackFrame).impl());
         uint32_t flags = 0;
         if (stackFrame.frameType == SamplingProfiler::FrameType::Executable && stackFrame.executable) {
             if (auto* executable = dynamicDowncast<FunctionExecutable>(stackFrame.executable); executable && executable->isBuiltinFunction())
@@ -1500,8 +1500,8 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
 
         if (std::optional<std::pair<StackFrame::CodeLocation, CodeBlock*>> machineLocation = stackFrame.machineLocation) {
             auto inliner = JSON::Object::create();
-            inliner->setString("name"_s, String::fromUTF8(machineLocation->second->inferredName().span()));
-            inliner->setString("location"_s, descriptionForLocation(machineLocation->first, std::nullopt, BytecodeIndex()));
+            inliner->setString("name"_s, String::fromUTF8(machineLocation->second->inferredName().span()).releaseImpl());
+            inliner->setString("location"_s, descriptionForLocation(machineLocation->first, std::nullopt, BytecodeIndex()).impl());
             LineColumn sourceMappedLineColumn = machineLocation->first.lineColumn;
             if (provider) {
 #if USE(BUN_JSC_ADDITIONS)
@@ -1514,7 +1514,7 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
             }
             inliner->setDouble("line"_s, sourceMappedLineColumn.line);
             inliner->setDouble("column"_s, sourceMappedLineColumn.column);
-            inliner->setString("category"_s, tierName(stackFrame));
+            inliner->setString("category"_s, tierName(stackFrame).impl());
             result->setValue("inliner"_s, WTF::move(inliner));
         }
         return result;
@@ -1536,11 +1536,11 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
         auto result = JSON::Object::create();
         result->setDouble("sourceID"_s, provider.asID());
         if (!provider.sourceURL().isEmpty())
-            result->setString("url"_s, provider.sourceURL());
+            result->setString("url"_s, provider.sourceURL().impl());
         if (!provider.sourceURLDirective().isEmpty())
-            result->setString("sourceURL"_s, provider.sourceURLDirective());
+            result->setString("sourceURL"_s, provider.sourceURLDirective().impl());
         if (!provider.sourceMappingURLDirective().isEmpty())
-            result->setString("sourceMappingURL"_s, provider.sourceMappingURLDirective());
+            result->setString("sourceMappingURL"_s, provider.sourceMappingURLDirective().impl());
         return result;
     };
 
@@ -1571,7 +1571,7 @@ void SamplingProfiler::registerForReportAtExit()
     if (!profilesToReport) {
         profilesToReport = new HashSet<RefPtr<SamplingProfiler>>();
         atexit([]() {
-            for (const auto& profile : *profilesToReport)
+            for (RefPtr profile : *profilesToReport)
                 profile->reportDataToOptionFile();
         });
     }

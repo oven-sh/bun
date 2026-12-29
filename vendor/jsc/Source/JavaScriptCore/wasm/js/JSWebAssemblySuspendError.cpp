@@ -36,7 +36,7 @@ namespace JSC {
 JSObject* createJSWebAssemblySuspendError(JSGlobalObject* globalObject, VM& vm, const String& message)
 {
     ASSERT(!message.isEmpty());
-    return ErrorInstance::create(vm, globalObject->webAssemblySuspendErrorStructure(), message, JSValue(), defaultSourceAppender, TypeNothing, ErrorType::Error, true);
+    return ErrorInstance::create(vm, globalObject->webAssemblySuspendErrorStructure(), message.impl(), JSValue(), defaultSourceAppender, TypeNothing, ErrorType::Error, true);
 }
 
 } // namespace JSC

@@ -26,17 +26,17 @@ public:
         , m_path(pathSharedByTests(suffix, contents))
     {
         AOT_TEST_CHECK(!m_pathWithoutSuffix.isNull());
-        if (!m_path.isNull() && FileSystem::fileExists(m_path))
+        if (!m_path.isNull() && FileSystem::fileExists(m_path.impl()))
             return;
-        AOT_TEST_CHECK(FileSystem::overwriteEntireFile(m_ownPath, contents) == contents.size());
-        if (m_path.isNull() || !(FileSystem::hardLink(m_ownPath, m_path) || FileSystem::fileExists(m_path)))
+        AOT_TEST_CHECK(FileSystem::overwriteEntireFile(m_ownPath.impl(), contents) == contents.size());
+        if (m_path.isNull() || !(FileSystem::hardLink(m_ownPath.impl(), m_path.impl()) || FileSystem::fileExists(m_path.impl())))
             m_path = m_ownPath;
     }
 
     ~TemporaryFile()
     {
-        FileSystem::deleteFile(m_ownPath);
-        FileSystem::deleteFile(m_pathWithoutSuffix);
+        FileSystem::deleteFile(m_ownPath.impl());
+        FileSystem::deleteFile(m_pathWithoutSuffix.impl());
     }
 
     const String& path() const { return m_path; }

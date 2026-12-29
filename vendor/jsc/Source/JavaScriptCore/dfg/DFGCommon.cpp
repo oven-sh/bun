@@ -37,24 +37,14 @@ namespace JSC::DFG {
 
 FunctionAllowlist& ensureGlobalDFGAllowlist()
 {
-    static LazyNeverDestroyed<FunctionAllowlist> dfgAllowlist;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* functionAllowlistFile = Options::dfgAllowlist();
-        dfgAllowlist.construct(functionAllowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> dfgAllowlist(Options::dfgAllowlist());
     return dfgAllowlist;
 }
 
 #if ENABLE(FTL_JIT)
 FunctionAllowlist& ensureGlobalFTLAllowlist()
 {
-    static LazyNeverDestroyed<FunctionAllowlist> ftlAllowlist;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* functionAllowlistFile = Options::ftlAllowlist();
-        ftlAllowlist.construct(functionAllowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> ftlAllowlist(Options::ftlAllowlist());
     return ftlAllowlist;
 }
 #endif

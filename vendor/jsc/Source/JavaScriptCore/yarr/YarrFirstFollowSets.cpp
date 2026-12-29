@@ -46,12 +46,11 @@ static Outcome buildCharacterSpans(const YarrPattern& pattern, const PatternTerm
     constexpr char32_t lastCodePoint = 0x10ffff;
     if (term.type == PatternTerm::Type::PatternCharacter) {
         char32_t ch = term.patternCharacter;
-        CanonicalMode mode = pattern.eitherUnicode() ? CanonicalMode::Unicode : CanonicalMode::UCS2;
-        if (!term.ignoreCase() || isCanonicallyUnique(ch, mode)) {
+        if (!term.ignoreCase() || (pattern.eitherUnicode() ? isUnicodeCanonicallyUnique(ch) : (U_IS_BMP(ch) && isUCS2CanonicallyUnique(static_cast<char16_t>(ch))))) {
             spans.append({ ch, ch });
             return Outcome::Done;
         }
-        if (mode != CanonicalMode::UCS2 || !isASCIIAlpha(ch))
+        if (pattern.eitherUnicode() || !isASCIIAlpha(ch))
             return Outcome::GaveUp;
         spans.append({ toASCIIUpper(ch), toASCIIUpper(ch) });
         spans.append({ toASCIILower(ch), toASCIILower(ch) });

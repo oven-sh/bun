@@ -101,7 +101,7 @@ void ClosureTable::didGivePrototypePropertyTo(VM& vm, JSObject* closure)
         return;
     unsigned numberOfOtherProperties = 0;
     structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) {
-        numberOfOtherProperties += entry.key() != vm.propertyNames->prototype.impl();
+        numberOfOtherProperties += entry.key() != Identifiers::prototypeAtom().impl();
         return true;
     });
     if (numberOfOtherProperties)
@@ -156,9 +156,9 @@ Structure* ClosureTable::reifiedSlimClosureStructure(VM& vm, FunctionID function
         Structure* next = ReifiedSlimClosure::createStructure(vm, globalObject, prototype);
         std::pair<PropertyName, unsigned> properties[] = {
             { PropertyName(m_functionIndexPrivateName.get()), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete },
-            { vm.propertyNames->length, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum },
-            { vm.propertyNames->name, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum },
-            { vm.propertyNames->prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::CustomValue },
+            { Identifiers::lengthAtom(), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum },
+            { Identifiers::nameAtom(), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum },
+            { Identifiers::prototypeAtom(), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::CustomValue },
         };
         for (unsigned i = 0; i < 3u + hasPrototypeProperty; ++i) {
             PropertyOffset offset;

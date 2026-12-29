@@ -321,7 +321,7 @@ void DeferredWorkTimer::cancelPendingWork(VM& vm)
         if (ticket->isCancelled() || !isValid(ticket)) {
             // At this point, no one can visit or need the dependencies.
             // So, they are safe to clear here for better debugging and testing.
-            ticket->cancelAndClear();
+            protect(ticket)->cancelAndClear();
             needToFire = true;
 
             if (onCancelPendingWork) {

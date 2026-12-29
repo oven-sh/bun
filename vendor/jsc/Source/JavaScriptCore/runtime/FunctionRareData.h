@@ -87,7 +87,7 @@ public:
     }
 #endif
 
-    ObjectAllocationProfileWithPrototype* objectAllocationProfile()
+    ObjectAllocationProfileWithPrototype* objectAllocationProfile() LIFETIME_BOUND
     {
         return &m_objectAllocationProfile;
     }
@@ -95,7 +95,7 @@ public:
     Structure* objectAllocationStructure() { return m_objectAllocationProfile.structure(); }
     JSObject* objectAllocationPrototype() LIFETIME_BOUND { return m_objectAllocationProfile.prototype(); }
 
-    InlineWatchpointSet& allocationProfileWatchpointSet()
+    InlineWatchpointSet& allocationProfileWatchpointSet() LIFETIME_BOUND
     {
         return m_allocationProfileWatchpointSet;
     }

@@ -110,9 +110,9 @@ UUID::UUID()
 {
 }
 
-String UUID::toString() const
+RefPtr<StringImpl> UUID::toString() const
 {
-    return makeString(*this);
+    return makeString(*this).releaseImpl();
 }
 
 std::optional<UUID> UUID::parse(StringView value)
@@ -176,17 +176,17 @@ std::optional<UUID> UUID::parseVersion4(StringView value)
     return uuid;
 }
 
-String createVersion4UUIDString()
+RefPtr<StringImpl> createVersion4UUIDString()
 {
-    return makeString(UUID::createVersion4());
+    return makeString(UUID::createVersion4()).releaseImpl();
 }
 
-String createVersion4UUIDStringWeak()
+RefPtr<StringImpl> createVersion4UUIDStringWeak()
 {
-    return makeString(UUID::createVersion4Weak());
+    return makeString(UUID::createVersion4Weak()).releaseImpl();
 }
 
-String bootSessionUUIDString()
+RefPtr<StringImpl> bootSessionUUIDString()
 {
 // #if OS(DARWIN)
 //     static LazyNeverDestroyed<String> bootSessionUUID;
@@ -201,7 +201,7 @@ String bootSessionUUIDString()
 //     });
 //     return bootSessionUUID;
 // #else
-    return String();
+    return nullptr;
 // #endif
 }
 

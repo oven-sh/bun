@@ -105,7 +105,7 @@ Graph::Graph(VM& vm, Plan& plan)
         m_ionGraphFunction = JSON::Object::create();
         auto passes = JSON::Array::create();
         m_ionGraphPasses = passes.get();
-        m_ionGraphFunction->setString("name"_s, m_codeBlock->inferredNameWithHash());
+        m_ionGraphFunction->setString("name"_s, m_codeBlock->inferredNameWithHash().impl());
         m_ionGraphFunction->setString("tier"_s, m_plan.isFTL() ? "FTL"_s : "DFG"_s);
         m_ionGraphFunction->setBoolean("osr"_s, m_plan.mode() == JITCompilationMode::FTLForOSREntry);
         m_ionGraphFunction->setArray("passes"_s, WTF::move(passes));
@@ -478,7 +478,7 @@ bool Graph::terminalsAreValid()
 }
 
 NODELETE static BasicBlock* unboxLoopNode(const CPSCFG::Node& node) { return node.node(); }
-NODELETE static BasicBlock* unboxLoopNode(BasicBlock* block) { return block; }
+NODELETE static BasicBlock* unboxLoopNode(BasicBlock* block LIFETIME_BOUND) { return block; }
 
 void Graph::dumpBlockHeader(PrintStream& out, const char* prefixStr, BasicBlock* block, PhiNodeDumpMode phiNodeDumpMode, DumpContext* context)
 {
@@ -746,7 +746,9 @@ void Graph::handleSuccessor(Vector<BasicBlock*, 16>& worklist, BasicBlock* block
         worklist.append(successor);
     }
     
-    if (!successor->predecessors.contains(block))
+    // Each block is visited once, so several edges from one block to the same successor are
+    // appended back to back, and comparing with the last predecessor dedups them.
+    if (successor->predecessors.isEmpty() || successor->predecessors.last() != block)
         successor->predecessors.append(block);
 }
 
@@ -754,6 +756,8 @@ void Graph::determineReachability()
 {
     Vector<BasicBlock*, 16> worklist;
     for (BasicBlock* entrypoint : m_roots) {
+        if (entrypoint->isReachable)
+            continue;
         entrypoint->isReachable = true;
         worklist.append(entrypoint);
     }
@@ -1664,6 +1668,15 @@ std::optional<unsigned> Graph::tryGetConstantRegExpTestMinimumSize(Node* node)
     return minimumSize;
 }
 
+RegExpTestFilter Graph::regExpTestFilter(Node* regExpObject)
+{
+    for (auto position : { FirstCharacterFilterPosition::AtStart, FirstCharacterFilterPosition::AtLastIndex }) {
+        if (auto* bitmap = tryGetConstantRegExpFirstCharacterBitmap(regExpObject, position))
+            return { bitmap, position, std::nullopt };
+    }
+    return { nullptr, FirstCharacterFilterPosition::AtStart, tryGetConstantRegExpTestMinimumSize(regExpObject) };
+}
+
 const WTF::BitSet<256>* Graph::regExpFirstCharacterBitmap(RegExp* regExp, FirstCharacterFilterPosition position)
 {
     const WTF::BitSet<256>* bitmap = regExp->firstCharacterBitmap(position);
@@ -2165,7 +2178,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructureSet> Graph::tryWatchArr
                 && structure->storedPrototype() == realm->arrayPrototype()
                 && !structure->isDictionary()
                 && !structure->mayInterceptIndexedAccesses()
-                && structure->getConcurrently(m_vm.propertyNames->iteratorSymbol.impl()) == invalidOffset
+                && structure->getConcurrently(Identifiers::iteratorSymbol().impl()) == invalidOffset
                 && DFG::isWatchingAllArrayIteratorProtocolWatchpointsForAllocation(this, realm);
         });
 
@@ -2221,7 +2234,7 @@ std::pair<Graph::ProtocolWatchResult, RegisteredStructure> Graph::tryWatchSetIte
                 && structure->hasMonoProto()
                 && structure->storedPrototype() == originalSetStructure->storedPrototype()
                 && !structure->isDictionary()
-                && structure->getConcurrently(m_vm.propertyNames->iteratorSymbol.impl()) == invalidOffset;
+                && structure->getConcurrently(Identifiers::iteratorSymbol().impl()) == invalidOffset;
         });
 
         if (allGood)
@@ -2292,6 +2305,15 @@ const BoyerMooreHorspoolTable<uint8_t>* Graph::tryAddStringSearchTable8(const St
         return nullptr;
     if (string.length() < minPatternLength)
         return nullptr;
+#if USE(BUN_JSC_ADDITIONS)
+    // The table is this compilation's, and its thread can let go of it after the VM has ended. So the key is no string over
+    // the characters of somebody else, such as an addon's: the pattern is short, and such a string gets a copy.
+    if (!AtomStringImpl::ownsCharacters(*string.impl())) [[unlikely]] {
+        return m_stringSearchTable8.ensure(StringView(string).toString(), [&]() {
+            return makeUnique<BoyerMooreHorspoolTable<uint8_t>>(string);
+        }).iterator->value.get();
+    }
+#endif
     return m_stringSearchTable8.ensure(string, [&]() {
         return makeUnique<BoyerMooreHorspoolTable<uint8_t>>(string);
     }).iterator->value.get();
@@ -2345,7 +2367,7 @@ void Graph::appendIonGraphPass(const String& passName)
         return;
 
     auto pass = JSON::Object::create();
-    pass->setString("name"_s, makeString("DFG: "_s, passName));
+    pass->setString("name"_s, makeString("DFG: "_s, passName).releaseImpl());
     {
         auto ionGraph = JSON::Object::create();
         auto ionBlocks = JSON::Array::create();

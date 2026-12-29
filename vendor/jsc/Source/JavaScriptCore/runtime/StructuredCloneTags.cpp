@@ -26,7 +26,7 @@
 #include "config.h"
 #include "StructuredCloneTags.h"
 
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "ErrorInstance.h"
 #include "ExceptionScope.h"
 #include "JSCJSValuePropertyInlines.h"
@@ -42,14 +42,14 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
     ASSERT(lexicalGlobalObject);
     auto& vm = lexicalGlobalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto errorTypeValue = errorInstance.get(lexicalGlobalObject, vm.propertyNames->name);
+    auto errorTypeValue = errorInstance.get(lexicalGlobalObject, Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     String errorTypeString = errorTypeValue.toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
 
     PropertyDescriptor messageDescriptor;
     String message;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->message, messageDescriptor) && messageDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::messageAtom(), messageDescriptor) && messageDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         message = messageDescriptor.value().toWTFString(lexicalGlobalObject);
     }
@@ -57,7 +57,7 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
 
     PropertyDescriptor lineDescriptor;
     unsigned line = 0;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->line, lineDescriptor) && lineDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::lineAtom(), lineDescriptor) && lineDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         line = lineDescriptor.value().toNumber(lexicalGlobalObject);
     }
@@ -65,7 +65,7 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
 
     PropertyDescriptor columnDescriptor;
     unsigned column = 0;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->column, columnDescriptor) && columnDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::columnAtom(), columnDescriptor) && columnDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         column = columnDescriptor.value().toNumber(lexicalGlobalObject);
     }
@@ -73,7 +73,7 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
 
     PropertyDescriptor sourceURLDescriptor;
     String sourceURL;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->sourceURL, sourceURLDescriptor) && sourceURLDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::sourceURLAtom(), sourceURLDescriptor) && sourceURLDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         sourceURL = sourceURLDescriptor.value().toWTFString(lexicalGlobalObject);
     }
@@ -81,7 +81,7 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
 
     PropertyDescriptor stackDescriptor;
     String stack;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->stack, stackDescriptor) && stackDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::stackAtom(), stackDescriptor) && stackDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         stack = stackDescriptor.value().toWTFString(lexicalGlobalObject);
     }
@@ -89,7 +89,7 @@ std::optional<ErrorInformation> extractErrorInformationFromErrorInstance(JSGloba
 
     PropertyDescriptor causeDescriptor;
     String cause;
-    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, vm.propertyNames->cause, causeDescriptor) && causeDescriptor.isDataDescriptor()) {
+    if (errorInstance.getOwnPropertyDescriptor(lexicalGlobalObject, Identifiers::causeAtom(), causeDescriptor) && causeDescriptor.isDataDescriptor()) {
         EXCEPTION_ASSERT(!scope.exception());
         cause = causeDescriptor.value().toWTFString(lexicalGlobalObject);
     }

@@ -56,14 +56,13 @@ bool GCIncomingRefCounted<T>::addIncomingReference(JSCell* cell)
 }
 
 template<typename T>
-template<typename FilterFunctionType>
-bool GCIncomingRefCounted<T>::filterIncomingReferences(NOESCAPE const FilterFunctionType& filterFunction)
+bool GCIncomingRefCounted<T>::filterIncomingReferences(NOESCAPE const Invocable<bool(JSCell*)> auto& filterFunction, NOESCAPE const Invocable<void(T*)> auto& destroyFunction)
 {
     constexpr bool verbose = false;
-    
+
     if (verbose)
         dataLog("Filtering incoming references.\n");
-    
+
     if (!hasAnyIncoming()) {
         ASSERT(!this->isDeferred());
         ASSERT(this->refCount());
@@ -85,7 +84,8 @@ bool GCIncomingRefCounted<T>::filterIncomingReferences(NOESCAPE const FilterFunc
             dataLog("   Removing singleton.\n");
         m_encodedPointer = 0;
         ASSERT(!hasAnyIncoming());
-        this->setIsDeferred(false);
+        if (this->setIsDeferredBase(false))
+            SUPPRESS_MEMORY_UNSAFE_CAST destroyFunction(static_cast<T*>(this));
         return true;
     }
     
@@ -110,7 +110,8 @@ bool GCIncomingRefCounted<T>::filterIncomingReferences(NOESCAPE const FilterFunc
         delete vectorOfCells();
         m_encodedPointer = 0;
         ASSERT(!hasAnyIncoming());
-        this->setIsDeferred(false);
+        if (this->setIsDeferredBase(false))
+            SUPPRESS_MEMORY_UNSAFE_CAST destroyFunction(static_cast<T*>(this));
         return true;
     }
     

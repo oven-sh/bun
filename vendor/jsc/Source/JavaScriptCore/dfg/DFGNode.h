@@ -120,6 +120,7 @@ struct MultiDeleteByOffsetData {
 
 struct MultiGetByValData {
     ArrayModes m_arrayModes { };
+    ArrayModes m_observedArrayModes { };
     DFG::ArrayMode m_arrayMode { };
 };
 
@@ -547,6 +548,7 @@ public:
     void convertToGetByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
     NODELETE void convertToPutByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
     NODELETE void convertToInByIdMaybeMegamorphic(Graph&, CacheableIdentifier);
+    NODELETE void convertToDeleteById(CacheableIdentifier);
 
     bool mustGenerate() const
     {
@@ -1100,7 +1102,7 @@ public:
         return *m_opInfo.as<LazyJSValue*>();
     }
 
-    String tryGetString(Graph&);
+    String tryGetString(unsigned maxLength = LazyJSValue::ginormousStringLength);
 
     JSValue initializationValueForActivation() const
     {
@@ -2809,6 +2811,20 @@ public:
         }
     }
 
+    // Unlike arrayModes(), copy-on-write array modes are kept distinct from their writable counterparts.
+    ArrayModes observedArrayModes()
+    {
+        ASSERT(hasArrayModes());
+        switch (op()) {
+        case MultiGetByVal:
+            return multiGetByValData().m_observedArrayModes;
+        case MultiPutByVal:
+            return multiPutByValData().m_arrayModes;
+        default:
+            return { };
+        }
+    }
+
     bool hasArrayMode()
     {
         switch (op()) {
@@ -3147,7 +3163,7 @@ public:
         m_refCount = refCount;
     }
     
-    Edge& child1()
+    Edge& child1() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child1();
@@ -3161,13 +3177,13 @@ public:
         return children.child1Unchecked();
     }
 
-    Edge& child2()
+    Edge& child2() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child2();
     }
 
-    Edge& child3()
+    Edge& child3() LIFETIME_BOUND
     {
         ASSERT(!(m_flags & NodeHasVarArgs));
         return children.child3();

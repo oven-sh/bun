@@ -200,7 +200,13 @@ private:
         RefPtr<CachedBytecode> cachedBytecode = key.source().provider().cachedBytecode();
         if (!cachedBytecode || !cachedBytecode->size())
             return nullptr;
-        return decodeCodeBlock<UnlinkedCodeBlockType>(vm, key, *cachedBytecode, recoverableCode);
+        UnlinkedCodeBlockType* codeBlock = decodeCodeBlock<UnlinkedCodeBlockType>(vm, key, *cachedBytecode, recoverableCode);
+        // A payload is decoded for a key with the with-scope taint and for one without (CachedSourceCodeKey). Its block says
+        // which kind of code it is, and only code of the key's kind is what generating for the key would make: a block
+        // of the other kind is dropped, and the caller generates.
+        if (codeBlock && !!(codeBlock->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature) != key.isTaintedByWithScope()) [[unlikely]]
+            return nullptr;
+        return codeBlock;
     }
 
     // This constant factor biases cache capacity toward allowing a minimum

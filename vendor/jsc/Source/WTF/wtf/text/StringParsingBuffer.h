@@ -133,9 +133,13 @@ private:
 
 template<typename StringType, typename Function> decltype(auto) readCharactersForParsing(StringType&& string, NOESCAPE const Function& functor)
 {
-    if (string.is8Bit())
-        return functor(StringParsingBuffer { string.span8() });
-    return functor(StringParsingBuffer { string.span16() });
+    if constexpr (StringImplPointerLike<StringType>)
+        return readCharactersForParsing(StringView { toStringImplPointer(string) }, functor);
+    else {
+        if (string.is8Bit())
+            return functor(StringParsingBuffer { string.span8() });
+        return functor(StringParsingBuffer { string.span16() });
+    }
 }
 
 } // namespace WTF

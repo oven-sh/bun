@@ -81,7 +81,7 @@ FuzzerPredictions::FuzzerPredictions(const char8_t* filename)
         const String& lookupKey = lineParts[0];
         const String& predictionString = lineParts[1];
         auto prediction = parseInteger<uint64_t>(predictionString, 0x10);
-        RELEASE_ASSERT_WITH_MESSAGE(prediction, "Could not parse prediction from '%s'", makeUTF8CString(predictionString));
+        RELEASE_ASSERT_WITH_MESSAGE(prediction, "Could not parse prediction from '%s'", predictionString);
         RELEASE_ASSERT(speculationChecked(*prediction, SpecFullTop));
         m_predictions.set(lookupKey, *prediction);
     }
@@ -97,12 +97,7 @@ std::optional<SpeculatedType> FuzzerPredictions::predictionFor(const String& key
 
 FuzzerPredictions& ensureGlobalFuzzerPredictions()
 {
-    static LazyNeverDestroyed<FuzzerPredictions> fuzzerPredictions;
-    static std::once_flag initializeFuzzerPredictionsFlag;
-    std::call_once(initializeFuzzerPredictionsFlag, [] {
-        const char8_t* fuzzerPredictionsFilename = Options::fuzzerPredictionsFile();
-        fuzzerPredictions.construct(fuzzerPredictionsFilename);
-    });
+    static NeverDestroyed<FuzzerPredictions> fuzzerPredictions(Options::fuzzerPredictionsFile());
     return fuzzerPredictions;
 }
 

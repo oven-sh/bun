@@ -310,7 +310,7 @@ void Modules::retainModuleObjectFromRequire(ModuleID module, JSObject* moduleObj
     if (loaded.moduleObjectFromRequire || loaded.isBeingRequired)
         return;
     loaded.moduleObjectFromRequire.set(*this, moduleObject);
-    JSValue exports = moduleObject->getDirect(*m_instance.vm, m_instance.vm->propertyNames->exports);
+    JSValue exports = moduleObject->getDirect(*m_instance.vm, Identifiers::exportsAtom());
     loaded.exportsGivenToObjectMadeByRequire.set(*this, exports);
     loaded.exportsWhileRequired.set(*this, exports && exports.isObject() ? asObject(exports) : nullptr);
 }
@@ -1414,7 +1414,7 @@ JSString* Modules::pathString(ModuleID module)
 {
     if (data(module).directory == Number24::max)
         return m_state.strings->string(*m_instance.vm, StringID(data(module).publicPathOrName));
-    return jsString(*m_instance.vm, m_table.fullPath(module));
+    return jsString(*m_instance.vm, m_table.fullPath(module).releaseImpl());
 }
 
 String Modules::pathOfExporterAsLoaderNamesIt(const RequiredNameData& requiredName)
@@ -1435,7 +1435,7 @@ void Modules::throwExportNotFound(const RequiredNameData& requiredName)
     JSGlobalObject* realm = m_instance.globalObject;
     auto scope = DECLARE_THROW_SCOPE(*m_instance.vm);
     Identifier name = identifier(requiredName.name);
-    bool isDefault = name == m_instance.vm->propertyNames->defaultKeyword;
+    bool isDefault = name == Identifiers::defaultAtom();
     if (const ExportStatementData* statement = m_table.findExportStatement(requiredName)) {
         if (isDefault)
             throwSyntaxError(realm, scope, "export default cannot be used with export *"_s);
@@ -1589,7 +1589,7 @@ JSValue Modules::readExport(ModuleID module, unsigned index, MockMode mockOfModu
             RETURN_IF_EXCEPTION(scope, { });
             if (resolution.isLiveExport(vm))
                 RELEASE_AND_RETURN(scope, resolution.moduleRecord->getReexportedLiveExport(realm, resolution.localName));
-            auto* provider = resolution.type == AbstractModuleRecord::Resolution::Type::Resolved && resolution.localName != vm.propertyNames->starNamespacePrivateName ? dynamicDowncast<ModuleRecord>(resolution.moduleRecord) : nullptr;
+            auto* provider = resolution.type == AbstractModuleRecord::Resolution::Type::Resolved && resolution.localName != Identifiers::starNamespacePrivateName() ? dynamicDowncast<ModuleRecord>(resolution.moduleRecord) : nullptr;
             if (provider && provider->module() != module && !asksTarget)
                 RELEASE_AND_RETURN(scope, provider->readExport(realm, resolution.localName, resolution.compiledExportIndex));
         }
@@ -1835,7 +1835,7 @@ JSObject* Modules::capturedExportsBesideMock(ModuleID module) const
 
 auto Modules::replaceExportBehindStars(ModuleID module, UniquedStringImpl* name, JSValue value, BitVector& seenBehindStars, Environment* instance) -> ExportReplacement
 {
-    if (name == m_instance.vm->propertyNames->defaultKeyword.impl() || seenBehindStars.set(module.index()))
+    if (name == Identifiers::defaultAtom().impl() || seenBehindStars.set(module.index()))
         return ExportReplacement::NotFound;
     VM& vm = *m_instance.vm;
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2243,7 +2243,7 @@ void Modules::showStoresToReloadedImporters(ModuleID module)
     RETURN_IF_EXCEPTION(scope, void());
     JSObject* captured = capturedExports(module);
     RETURN_IF_EXCEPTION(scope, void());
-    JSValue defaultExport = captured ? storedValue(realm, captured, vm.propertyNames->defaultKeyword) : JSValue();
+    JSValue defaultExport = captured ? storedValue(realm, captured, Identifiers::defaultAtom()) : JSValue();
     JSObject* object = defaultExport ? defaultExport.getObject() : nullptr;
     if (!object || object == captured || object->type() == ProxyObjectType)
         return;
@@ -2253,7 +2253,7 @@ void Modules::showStoresToReloadedImporters(ModuleID module)
     Vector<Identifier, 4> changed;
     MarkedArgumentBuffer values;
     for (const Identifier& name : names) {
-        JSValue value = name == vm.propertyNames->defaultKeyword ? JSValue() : storedValue(realm, captured, name);
+        JSValue value = name == Identifiers::defaultAtom() ? JSValue() : storedValue(realm, captured, name);
         JSValue stored = value && value != JSValue(captured) ? object->getDirect(vm, name) : JSValue();
         if (!stored || stored == value || stored.isGetterSetter() || stored.isCustomGetterSetter())
             continue;
@@ -2723,7 +2723,7 @@ void Modules::mockWhatRequireAnswered(ModuleID module, JSObject* exports)
         return;
     loaded->requiredValue.set(*this, exports);
     if (JSObject* entry = loaded->moduleObjectFromRequire) {
-        entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, exports);
+        entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), exports);
         loaded->exportsGivenToObjectMadeByRequire.set(*this, exports);
     }
 }
@@ -2739,7 +2739,7 @@ void Modules::mockWhatRequireCacheHolds(ModuleID module, JSObject* exports)
         loaded.valueInRequireCacheBeforeMock.set(*this, loaded.valueInRequireCache.get());
     loaded.valueInRequireCache.set(*this, exports);
     if (JSObject* entry = loaded.moduleObjectFromRequire)
-        entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, exports);
+        entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), exports);
 }
 
 void Modules::releaseMockInRequireCache(ModuleID module)
@@ -2759,7 +2759,7 @@ void Modules::releaseMockInRequireCache(ModuleID module)
         return;
     }
     if (JSObject* entry = loaded->moduleObjectFromRequire)
-        entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, before);
+        entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), before);
 }
 
 auto Modules::starExportProviders(ModuleID module) const -> const Vector<Vector<PlaceOfExport, 1>>&
@@ -3307,7 +3307,7 @@ bool Modules::setActiveMock(ModuleID fileOrModule, JSObject* mock, JSValue requi
             }
         }
         if (JSObject* entry = loaded.moduleObjectFromRequire) {
-            entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, requireReturnValue);
+            entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), requireReturnValue);
             loaded.exportsGivenToObjectMadeByRequire.set(*this, requireReturnValue);
         }
         return true;
@@ -4049,7 +4049,7 @@ bool Modules::setMockWithIntactOriginal(ModuleID module, JSObject* mock, JSValue
         if (isFile)
             setCommonJSExports(module, requireReturnValue);
         if (JSObject* entry = loaded.moduleObjectFromRequire) {
-            entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, requireReturnValue);
+            entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), requireReturnValue);
             loaded.exportsGivenToObjectMadeByRequire.set(*this, requireReturnValue);
         }
     };
@@ -4192,7 +4192,7 @@ void Modules::removeMockWithIntactOriginal(ModuleID module)
         loaded.exportsOfOriginalBesideMock.set(*this, JSValue());
         setCommonJSExports(module, original);
         if (JSObject* entry = loaded.moduleObjectFromRequire) {
-            entry->putDirect(*m_instance.vm, m_instance.vm->propertyNames->exports, original);
+            entry->putDirect(*m_instance.vm, Identifiers::exportsAtom(), original);
             loaded.exportsGivenToObjectMadeByRequire.set(*this, original);
         }
     } else {
@@ -4411,7 +4411,7 @@ void Modules::syncBuiltinExports(const ScopedLambda<JSValue(JSObject* exports, c
             continue;
         JSObject* captured = capturedExports(module);
         RETURN_IF_EXCEPTION(scope, void());
-        JSValue defaultExport = storedValue(realm, captured, vm.propertyNames->defaultKeyword);
+        JSValue defaultExport = storedValue(realm, captured, Identifiers::defaultAtom());
         JSObject* exports = defaultExport ? defaultExport.getObject() : nullptr;
         if (!exports || exports == captured)
             continue;
@@ -4420,7 +4420,7 @@ void Modules::syncBuiltinExports(const ScopedLambda<JSValue(JSObject* exports, c
         JSObject::getOwnPropertyNames(captured, realm, names, DontEnumPropertiesMode::Include);
         RETURN_IF_EXCEPTION(scope, void());
         for (const Identifier& name : names) {
-            JSValue current = name == vm.propertyNames->defaultKeyword ? JSValue() : storedValue(realm, captured, name);
+            JSValue current = name == Identifiers::defaultAtom() ? JSValue() : storedValue(realm, captured, name);
             // The first read of a deferred export finds what is there by then.
             if (!current || current == JSValue(captured))
                 continue;
@@ -4630,7 +4630,7 @@ void Modules::setNamespace(ModuleID module, ModulePhase phase, JSObject* namespa
 
 void Modules::markAsRequired(ModuleNamespace& namespaceObject, bool isRequired)
 {
-    if (!isRequired || namespaceObject.hasExport(m_instance.vm->propertyNames->__esModule.impl()))
+    if (!isRequired || namespaceObject.hasExport(Identifiers::__esModuleAtom().impl()))
         return;
     if (m_modulesWithDeferredMark.get(namespaceObject.module().index()))
         namespaceObject.setMarkerDeferred(true);
@@ -4789,7 +4789,7 @@ void Modules::createDynamicExports(ModuleID module, JSCellButterfly*& names, JSO
         } else if (dynamicExport.capturedValue)
             capturedValues->putDirectMayBeIndex(realm, dynamicExport.name, dynamicExport.capturedValue);
         RETURN_IF_EXCEPTION(scope, void());
-        JSString* text = jsString(vm, dynamicExport.name.string());
+        JSString* text = jsString(vm, dynamicExport.name.string().impl());
         text->toIdentifier(realm);
         RETURN_IF_EXCEPTION(scope, void());
         names->setIndex(vm, i, text);
@@ -4839,7 +4839,7 @@ JSObject* Modules::importMeta(ModuleID module)
     JSString* path = pathString(module);
     if (data(module).hasTypeInPath()) [[unlikely]] {
         String pathWithType = m_table.fullPath(module);
-        path = jsString(*m_instance.vm, pathWithType.left(pathWithType.reverseFind('?')));
+        path = jsString(*m_instance.vm, pathWithType.left(pathWithType.reverseFind('?')).releaseImpl());
     }
     JSObject* meta = createImportMeta(path);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -4904,7 +4904,7 @@ JSString* Modules::resolve(ModuleID module, ResolvedSpecifierForm form, StringVi
         size_t query = specifierInImage.find('?');
         if (pathOfFile.length() == path.length() && query != notFound && path.endsWith(specifierInImage.substring(query)) && !m_table.displayPathText(module).contains('?'))
             pathOfFile = path.left(path.length() - specifierInImage.length() + query);
-        return jsString(vm, makeString(URL::fileURLWithFileSystemPath(pathOfFile).string(), StringView(path).substring(pathOfFile.length())));
+        return jsString(vm, makeString(URL::fileURLWithFileSystemPath(pathOfFile).string(), StringView(path).substring(pathOfFile.length())).releaseImpl());
     }
     JSString* specifier = pathString(module);
     if (data(module).kind != ModuleKind::External)
@@ -4930,7 +4930,7 @@ JSString* Modules::resolve(ModuleID module, ResolvedSpecifierForm form, StringVi
     }
     if (isURL && isAbsoluteFileSystemPath(key.string()))
         return jsString(vm, URL::fileURLWithFileSystemPath(key.string()).string());
-    return jsString(vm, key.string());
+    return jsString(vm, key.string().impl());
 }
 
 const SourceOrigin& Modules::sourceOrigin(ModuleID module)
@@ -4940,7 +4940,7 @@ const SourceOrigin& Modules::sourceOrigin(ModuleID module)
     LoadedModule& loaded = ensureLoaded(module);
     if (!loaded.sourceOrigin) {
         String path = m_table.fullPath(module);
-        loaded.sourceOrigin = makeUniqueWithoutFastMallocCheck<SourceOrigin>(m_table.hasFilePath(module) ? URL::fileURLWithFileSystemPath(path) : URL(path));
+        loaded.sourceOrigin = makeUniqueWithoutFastMallocCheck<SourceOrigin>(m_table.hasFilePath(module) ? URL::fileURLWithFileSystemPath(path) : URL(path.impl()));
     }
     return *loaded.sourceOrigin;
 }
@@ -5024,7 +5024,7 @@ void Modules::throwNewFailure(ModuleFailureID id, bool isForRequire)
     RETURN_IF_EXCEPTION(scope, void());
     if (!isForRequire) {
         DisallowVMEntry disallowVMEntry(vm);
-        key = loader()->resolve(realm, jsString(vm, key.string()), pathString(failure.importerModule()), nullptr, true);
+        key = loader()->resolve(realm, jsString(vm, key.string().impl()), pathString(failure.importerModule()), nullptr, true);
     }
     RETURN_IF_EXCEPTION(scope, void());
     if (host().createLoadError) {
@@ -5235,7 +5235,7 @@ std::optional<JSPromise*> Modules::importOriginalUnderPatch(ModuleID module, Mod
     Identifier key;
     {
         ResolveOfImportCall resolve(*m_instance.vm, fetchParameters.get());
-        key = loader()->resolve(realm, jsString(*m_instance.vm, ownKey.string()), pathString(referrer), nullptr, true);
+        key = loader()->resolve(realm, jsString(*m_instance.vm, ownKey.string().impl()), pathString(referrer), nullptr, true);
     }
     RETURN_IF_EXCEPTION(scope, importPromiseRejectedByLoader(realm, scope));
     if (key == ownKey)
@@ -5413,7 +5413,7 @@ JSPromise* Modules::import(ModuleID module, ModuleID referrer, JSValue options)
         Identifier key;
         {
             ResolveOfImportCall resolve(*m_instance.vm, fetchParameters->get());
-            key = loader()->resolve(realm, delegatesToHost ? jsString(*m_instance.vm, keyWithoutForm(fileOf(module)).string()) : pathString(module), pathString(referrer), nullptr, true);
+            key = loader()->resolve(realm, delegatesToHost ? jsString(*m_instance.vm, keyWithoutForm(fileOf(module)).releaseImpl()) : pathString(module), pathString(referrer), nullptr, true);
         }
         RETURN_IF_EXCEPTION(scope, importPromiseRejectedByLoader(realm, scope));
         JSPromise* promise = importUncompiled(key, referrer, WTF::move(*fetchParameters));
@@ -5903,7 +5903,7 @@ JSObject* Modules::requireCacheEntry(ModuleID module)
     RETURN_IF_EXCEPTION(scope, nullptr);
     notePrototypeOfModuleObjects(objects.module);
     LoadedModule& loaded = ensureLoaded(module);
-    objects.module->putDirect(vm, vm.propertyNames->exports, loaded.valueInRequireCache.get());
+    objects.module->putDirect(vm, Identifiers::exportsAtom(), loaded.valueInRequireCache.get());
     loaded.moduleObjectFromRequire.set(*this, objects.module);
     setRequireCacheValue(module, JSValue());
     return objects.module;
@@ -6093,7 +6093,7 @@ std::optional<ModuleID> Modules::findFormUnderWrittenName(JSString* name, Module
     auto scope = DECLARE_THROW_SCOPE(*m_instance.vm);
     if (!host().findModuleWithAttributes)
         return std::nullopt;
-    String written = name->value(m_instance.globalObject);
+    String written { name->value(m_instance.globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     if (!written.startsWith("./"_s) && !written.startsWith("../"_s))
         return std::nullopt;
@@ -7224,6 +7224,10 @@ JSPromise* Modules::importDynamic(JSValue specifier, JSValue options, ModuleID r
     if (!found && !*fetchParameters)
         found = originalThatOwnFactoryAsksFor(key);
     if (found) {
+        if (JSValue error = host().findErrorOfLoadByName ? host().findErrorOfLoadByName(realm, *found) : JSValue()) [[unlikely]] {
+            throwException(realm, scope, error);
+            return importPromiseRejectedByLoader(realm, scope);
+        }
         runDataFileAgainForImport(*found, ImportResolver::Loader);
         RETURN_IF_EXCEPTION(scope, importPromiseRejectedByLoader(realm, scope));
         checkModuleAccess(realm, *found, LoadKind::Import);
@@ -7275,7 +7279,7 @@ JSPromise* Modules::importUncompiled(const Identifier& key, ModuleID referrer, R
             JSPromise* promise = JSPromise::create(vm, realm->promiseStructure());
             JSFunction* goOn = JSFunction::create(vm, realm, 2, String(), importByKeyBehindFactories, ImplementationVisibility::Private);
             MarkedArgumentBuffer call;
-            call.append(jsString(vm, key.string()));
+            call.append(jsString(vm, key.string().impl()));
             call.append(jsNumber(referrer.index()));
             call.append(importWaitState);
             JSArray* deferredCall = constructArray(realm, static_cast<JSC::ArrayAllocationProfile*>(nullptr), call);
@@ -9411,7 +9415,7 @@ void willSetMainModulePath(JSGlobalObject* realm)
     if (!instance || hasFlag(instance->options().admitted(), AdmittedCode::ReplacedBuiltins) || instance->program->setsMainModulePath())
         return;
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
-    throwTypeError(realm, scope, assignmentThatBuildDidNotSeeMessage("Bun.main"_s));
+    throwTypeError(realm, scope, assignmentThatBuildDidNotSeeMessage("Bun.main"_s).impl());
 }
 
 JSObject* parentModuleObject(JSGlobalObject* realm, ModuleID module)
@@ -9698,7 +9702,7 @@ void willLoadByName(JSGlobalObject* realm, JSValue specifier, LoadKind form)
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
     Modules* modules = modulesOf(realm);
     if (modules ? modules->rejectsLoadsByName() && modules->rejectsUncompiledCode() : !Image::current()->loadsModulesByName()) {
-        String name = specifier.isString() ? asString(specifier)->value(realm) : String();
+        String name = specifier.isString() ? String { asString(specifier)->value(realm)->get() } : String();
         RETURN_IF_EXCEPTION(scope, void());
         bool isCompiledFile = modules && modules->table().findByPath(name);
         RELEASE_AND_RETURN(scope, throwLoadByNameRefused(realm, name, form, isCompiledFile ? IsCompiledFile::Yes : IsCompiledFile::No));
@@ -9943,7 +9947,7 @@ JSC_DEFINE_HOST_FUNCTION(importByKeyBehindFactories, (JSGlobalObject* realm, Cal
     modulesOf(realm)->didResumeAfterFactories();
     JSArray* deferredCall = asArray(callFrame->argument(1));
     ModuleID referrer(deferredCall->getIndexQuickly(1).asUInt32());
-    Identifier key = Identifier::fromString(realm->vm(), asString(deferredCall->getIndexQuickly(0))->tryGetValue());
+    Identifier key = Identifier::fromString(realm->vm(), String { asString(deferredCall->getIndexQuickly(0))->tryGetValue()->get() });
     return JSValue::encode(modulesOf(realm)->importUncompiled(key, referrer, nullptr, deferredCall->getIndexQuickly(2)));
 }
 
@@ -12177,7 +12181,7 @@ auto ModuleRecord::resolveOwnExport(JSGlobalObject* globalObject, const Identifi
     auto scope = DECLARE_THROW_SCOPE(vm);
     Modules& modules = this->modules();
     const ModuleData& data = modules.data(m_module);
-    bool isDefault = exportName == vm.propertyNames->defaultKeyword;
+    bool isDefault = exportName == Identifiers::defaultAtom();
     Resolution absent = isDefault ? Resolution::error() : Resolution::notFound();
 
     retain();
@@ -12279,7 +12283,7 @@ auto ModuleRecord::resolveOwnExport(JSGlobalObject* globalObject, const Identifi
             return { Resolution::Type::Resolved, this, exportName };
         AbstractModuleRecord* record = modules.recordForResolution(entry->targetModule());
         RETURN_IF_EXCEPTION(scope, Resolution::error());
-        Resolution whole { Resolution::Type::Resolved, record, vm.propertyNames->starNamespacePrivateName };
+        Resolution whole { Resolution::Type::Resolved, record, Identifiers::starNamespacePrivateName() };
         whole.isFromRemovedMock = isSeenAsEndedMock;
         return whole;
     }
@@ -12305,7 +12309,7 @@ bool ModuleRecord::throwIfExportWasOmitted(JSGlobalObject* globalObject, Abstrac
     if (missingExportListener)
         missingExportListener(name.string(), exporter->moduleKey().string(), importer->moduleKey().string());
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    throwSyntaxError(globalObject, scope, makeString("Export named '"_s, name.string(), "' not found in module '"_s, exporter->moduleKey().string(), "'. The build keeps only the exports that something refers to: if the module exports it, this is a bug in Bun."_s));
+    throwSyntaxError(globalObject, scope, makeString("Export named '"_s, name.string(), "' not found in module '"_s, exporter->moduleKey().string(), "'. The build keeps only the exports that something refers to: if the module exports it, this is a bug in Bun."_s).impl());
     return true;
 }
 
@@ -12886,15 +12890,14 @@ bool ModuleNamespace::isAnsweredByMock() const
 
 bool ModuleNamespace::isSymbolLikeKey(UniquedStringImpl* name) const
 {
-    return name->isSymbol() || (m_isDeferred && name == vm().propertyNames->then.impl());
+    return name->isSymbol() || (m_isDeferred && name == Identifiers::thenAtom().impl());
 }
 
 bool ModuleNamespace::isOrdinaryKey(PropertyName name) const
 {
-    VM& vm = this->vm();
-    if (name == vm.propertyNames->toStringTagSymbol)
+    if (name == Identifiers::toStringTagSymbol())
         return false;
-    return isSymbolLikeKey(name.uid()) || (name == vm.propertyNames->__esModule && !hasExport(name.uid()));
+    return isSymbolLikeKey(name.uid()) || (name == Identifiers::__esModuleAtom() && !hasExport(name.uid()));
 }
 
 bool ModuleNamespace::evaluateIfNeeded(JSGlobalObject* globalObject)
@@ -12987,7 +12990,7 @@ JSValue Modules::readOffNamespaceThatListsName(ModuleID reader, JSObject* namesp
         AbstractModuleRecord::Resolution resolution = record->resolveExport(realm, name);
         RETURN_IF_EXCEPTION(scope, { });
         auto* provider = resolution.type == AbstractModuleRecord::Resolution::Type::Resolved ? dynamicDowncast<ModuleRecord>(resolution.moduleRecord) : nullptr;
-        if (provider && provider->module() != reader && resolution.localName != m_instance.vm->propertyNames->starNamespacePrivateName) {
+        if (provider && provider->module() != reader && resolution.localName != Identifiers::starNamespacePrivateName()) {
             JSObject* namespaceOfProvider = readsOriginal ? originalNamespace(provider->module()) : moduleNamespace(provider->module(), ModulePhase::Evaluation);
             RETURN_IF_EXCEPTION(scope, { });
             RELEASE_AND_RETURN(scope, namespaceOfProvider->get(realm, resolution.localName));
@@ -13055,11 +13058,11 @@ bool ModuleNamespace::getOwnPropertySlotOfMock(JSGlobalObject* globalObject, JSO
     }
     if (!canAskMock(globalObject, scope)) [[unlikely]]
         return false;
-    if (slot.internalMethodType() != InternalMethodType::Get || name == vm.propertyNames->__esModule) {
+    if (slot.internalMethodType() != InternalMethodType::Get || name == Identifiers::__esModuleAtom()) {
         bool hasExport = mock->hasProperty(globalObject, name);
         RETURN_IF_EXCEPTION(scope, false);
         if (!hasExport) {
-            if (name == vm.propertyNames->__esModule)
+            if (name == Identifiers::__esModuleAtom())
                 RELEASE_AND_RETURN(scope, Base::getOwnPropertySlot(this, globalObject, name, slot));
             return false;
         }
@@ -13105,7 +13108,7 @@ bool ModuleNamespace::getOwnPropertySlot(JSObject* object, JSGlobalObject* globa
     if (!index && !thisObject->isDynamicExport(name.uid())) {
         if (thisObject->isOrdinaryKey(name))
             RELEASE_AND_RETURN(scope, Base::getOwnPropertySlot(thisObject, globalObject, name, slot));
-        if (name != vm.propertyNames->toStringTagSymbol)
+        if (name != Identifiers::toStringTagSymbol())
             return false;
         slot.setValue(thisObject, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete, jsNontrivialString(vm, thisObject->m_isDeferred ? "Deferred Module"_s : "Module"_s));
         return true;
@@ -13206,7 +13209,7 @@ void ModuleNamespace::getOwnPropertyNames(JSObject* object, JSGlobalObject* glob
             names.add((*structureNames)[index]);
     }
     if (mode == DontEnumPropertiesMode::Include)
-        names.add(vm.propertyNames->toStringTagSymbol);
+        names.add(Identifiers::toStringTagSymbol());
     for (; structureNames && index < structureNames->size(); ++index)
         names.add((*structureNames)[index]);
 }
@@ -13216,7 +13219,7 @@ bool ModuleNamespace::put(JSCell* cell, JSGlobalObject* globalObject, PropertyNa
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = uncheckedDowncast<ModuleNamespace>(cell);
-    if (name == vm.propertyNames->__esModule && !thisObject->hasExport(name.uid()))
+    if (name == Identifiers::__esModuleAtom() && !thisObject->hasExport(name.uid()))
         RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, name, value, slot));
     if (JSObject* mock = thisObject->activeMock()) [[unlikely]] {
         if (!canAskMock(globalObject, scope)) [[unlikely]]
@@ -13245,7 +13248,7 @@ bool ModuleNamespace::deleteProperty(JSCell* cell, JSGlobalObject* globalObject,
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto* thisObject = uncheckedDowncast<ModuleNamespace>(cell);
-    if (thisObject->isSymbolLikeKey(name.uid()) && name != globalObject->vm().propertyNames->toStringTagSymbol)
+    if (thisObject->isSymbolLikeKey(name.uid()) && name != Identifiers::toStringTagSymbol())
         RELEASE_AND_RETURN(scope, Base::deleteProperty(thisObject, globalObject, name, slot));
     if (!thisObject->isSymbolLikeKey(name.uid())) {
         bool isEvaluated = thisObject->evaluateIfNeeded(globalObject);
@@ -13259,7 +13262,7 @@ bool ModuleNamespace::deleteProperty(JSCell* cell, JSGlobalObject* globalObject,
         DeletePropertySlot slotOfMock;
         RELEASE_AND_RETURN(scope, mock->methodTable()->deleteProperty(mock, globalObject, name, slotOfMock));
     }
-    RELEASE_AND_RETURN(scope, !thisObject->hasExport(name.uid()) && name != globalObject->vm().propertyNames->toStringTagSymbol);
+    RELEASE_AND_RETURN(scope, !thisObject->hasExport(name.uid()) && name != Identifiers::toStringTagSymbol());
 }
 
 bool ModuleNamespace::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned index)

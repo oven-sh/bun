@@ -34,6 +34,7 @@ class Graph;
 // Eliminates allocations of the Arguments-class objects when it can prove that the object doesn't escape
 // and none of the arguments are mutated (either via the object or via the stack).
 
+bool hasArgumentsEliminationCandidates(Graph&);
 bool performArgumentsElimination(Graph&);
 
 } // namespace JSC::DFG

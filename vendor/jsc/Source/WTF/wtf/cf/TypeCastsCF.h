@@ -90,7 +90,7 @@ inline CFTypeRef CLANG_POINTER_CONVERSION bridgeCFCast(id object)
 
 template<typename T>
     requires (!IsRetainPtr<std::remove_cvref_t<T>>)
-inline id bridge_id_cast(T object)
+ARC_ABI_TAG inline id bridge_id_cast(T object)
 {
 #ifdef __OBJC__
     return (__bridge id)object;

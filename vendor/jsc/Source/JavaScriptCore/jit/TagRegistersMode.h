@@ -27,6 +27,9 @@
 
 namespace JSC {
 
+// HaveTagRegisters means GPRInfo::numberTagRegister holds JSValue::NumberTag and, except on ARM64,
+// GPRInfo::notCellMaskRegister holds JSValue::NotCellMask. ARM64 encodes NotCellMask as a logical
+// immediate, so that register is never materialized there and must not be read.
 enum TagRegistersMode {
     DoNotHaveTagRegisters,
     HaveTagRegisters

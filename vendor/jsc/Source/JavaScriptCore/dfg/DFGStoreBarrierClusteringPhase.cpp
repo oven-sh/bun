@@ -94,7 +94,10 @@ private:
         bool futureGC = true;
         for (unsigned nodeIndex = block->size(); nodeIndex--;) {
             Node* node = block->at(nodeIndex);
-            
+
+            if (futureGC && !node->isStoreBarrier())
+                continue;
+
             // This is a backwards analysis, so exits require conservatism. If we exit, then there
             // probably will be a GC in the future! If we needed to then we could lift that
             // requirement by either (1) having a StoreBarrierHint that tells OSR exit to barrier that
@@ -110,7 +113,8 @@ private:
                 continue;
             }
             
-            if (node->isStoreBarrier() && futureGC) {
+            if (futureGC) {
+                ASSERT(node->isStoreBarrier());
                 m_barrierPoints[nodeIndex] = true;
                 futureGC = false;
             }

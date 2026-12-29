@@ -46,7 +46,7 @@ public:
     static constexpr size_t maxCallStackSizeToCapture = 200;
     
     static Ref<ScriptCallStack> create();
-    static Ref<ScriptCallStack> create(Vector<ScriptCallFrame>&&, bool truncated = false, AsyncStackTrace* parentStackTrace = nullptr);
+    JS_EXPORT_PRIVATE static Ref<ScriptCallStack> create(Vector<ScriptCallFrame>&&, bool truncated = false, AsyncStackTrace* parentStackTrace = nullptr);
 
     JS_EXPORT_PRIVATE ~ScriptCallStack();
 
@@ -54,7 +54,7 @@ public:
     NODELETE JS_EXPORT_PRIVATE size_t size() const;
     bool truncated() const { return m_truncated; }
 
-    const RefPtr<AsyncStackTrace>& parentStackTrace() const { return m_parentStackTrace; }
+    const RefPtr<AsyncStackTrace>& parentStackTrace() const LIFETIME_BOUND { return m_parentStackTrace; }
     void removeParentStackTrace();
 
     JS_EXPORT_PRIVATE const ScriptCallFrame* firstNonNativeCallFrame() const;

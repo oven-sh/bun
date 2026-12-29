@@ -47,8 +47,8 @@ const KEYS = new Set(
   `category comment condition defaultValue defaultsOverridable disableInLockdownMode
   excludeFrom getter hidden humanReadableDescription humanReadableName
   inspectorOverride jscOptionName mediaPlaybackRelated refinedType richJavaScript
-  sharedPreferenceForWebProcess status type webKitLegacyBinding webKitLegacyExposed
-  webKitLegacyPreferenceKey webcoreDeprecatedGlobalSettings
+  securityOverridableValues sharedPreferenceForWebProcess status type webKitLegacyBinding
+  webKitLegacyExposed webKitLegacyPreferenceKey webcoreDeprecatedGlobalSettings
   webcoreExcludeFromInternalSettings webcoreGetter webcoreImplementation webcoreName
   webcoreOnChange`.split(/\s+/),
 );
@@ -92,12 +92,33 @@ function defaultValueFor({ defaultValue }: Hash): unknown {
   return isHash(value) ? value.default : value;
 }
 
+function securityOverridableValueFilter(type: unknown): ((value: unknown) => boolean) | undefined {
+  switch (type) {
+    case "bool":
+      return value => typeof value === "boolean";
+    case "uint32_t":
+      return value => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+    case "double":
+      return value => typeof value === "number";
+    case "String":
+      return value => typeof value === "string";
+  }
+}
+
 function validate(opts: Hash, reject: Reject): void {
   for (const key in opts) {
     if (!KEYS.has(key)) reject(`"${key}" is not a known key (KEYS in ${import.meta.file}).`);
   }
   if ("webcoreDeprecatedGlobalSettings" in opts && opts.webcoreDeprecatedGlobalSettings !== true)
     reject(`"webcoreDeprecatedGlobalSettings" is only ever true, so leave it out instead.`);
+
+  if ("securityOverridableValues" in opts) {
+    const allowed = opts.securityOverridableValues;
+    const valid = securityOverridableValueFilter(opts.type);
+    if (!valid) reject(`"securityOverridableValues" is not supported for type ${opts.type ?? ""}.`);
+    else if (!Array.isArray(allowed) || !allowed.length || !allowed.every(valid) || new Set(allowed).size !== allowed.length)
+      reject(`"securityOverridableValues" must be a non-empty list of distinct ${opts.type} values.`);
+  }
 
   const excluded = opts.excludeFrom;
   if (isSet(excluded)) {

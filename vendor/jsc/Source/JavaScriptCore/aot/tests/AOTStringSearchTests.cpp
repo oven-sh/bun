@@ -403,7 +403,7 @@ static void testElementsSpreadFromPartOfTextThatBecameNarrow(LoadedProgram& prog
     Text<Latin1Character> narrow { 0, 0xd8, 0, 0xdc, 0, 0xd8, 0, 0xdc };
     Text<char16_t> wide { 0, 0xd8, 0, 0xdc, 0, 0xd8, 0, 0xdc };
     AtomString name { String(narrow.span()) };
-    Strong<JSString> whole(vm, jsString(vm, String(wide.span())));
+    Strong<JSString> whole(vm, jsString(vm, String(wide.span()).releaseImpl()));
     Strong<JSString> part(vm, jsSubstring(realm, whole.get(), 0, 4));
     AOT_TEST_CHECK(part->isSubstring() && !part->is8Bit());
     AOT_TEST_CHECK(numberOfElementsSpreadFrom(realm, part.get()) == 4);
@@ -414,7 +414,7 @@ static void testElementsSpreadFromPartOfTextThatBecameNarrow(LoadedProgram& prog
     AOT_TEST_CHECK(numberOfElementsSpreadFrom(realm, part.get()) == 4);
 
     Text<char16_t> pairs { 0xd83d, 0xde00, 'a', 0xd83d, 0xd83d, 0xde00, 0xde00 };
-    AOT_TEST_CHECK(numberOfElementsSpreadFrom(realm, jsString(vm, String(pairs.span()))) == 5);
+    AOT_TEST_CHECK(numberOfElementsSpreadFrom(realm, jsString(vm, String(pairs.span()).releaseImpl())) == 5);
 }
 
 template<LoadedProgramTest body>

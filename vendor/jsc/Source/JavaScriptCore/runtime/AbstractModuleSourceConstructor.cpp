@@ -55,7 +55,7 @@ Structure* AbstractModuleSourceConstructor::createStructure(VM& vm, JSGlobalObje
 void AbstractModuleSourceConstructor::finishCreation(VM& vm, AbstractModuleSourcePrototype* prototype)
 {
     Base::finishCreation(vm, 0, "AbstractModuleSource"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 // https://tc39.es/proposal-source-phase-imports/#sec-%abstractmodulesource%

@@ -58,7 +58,6 @@ public:
     LValue intPtrThree { nullptr };
     LValue intPtrEight { nullptr };
     LValue doubleZero { nullptr };
-    LValue doubleEncodeOffsetAsDouble { nullptr };
 
     const unsigned rangeKind { 0 };
     const unsigned profKind { 0 };

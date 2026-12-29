@@ -83,7 +83,8 @@ class CppFrontendDispatcherImplementationGenerator(CppGenerator):
         if _type.is_enum():
             parameter_value = 'Protocol::%s::getEnumConstantValue(%s)' % (self.helpers_namespace(), parameter_value)
         lines.append('%selse' % indent)
-        lines.append('%s    protocol_paramsObject->%s("%s"_s, %s);' % (indent, CppGenerator.cpp_setter_method_for_type(_type), parameter.parameter_name, parameter_value))
+        setter = CppGenerator.cpp_setter_method_for_type(_type)
+        lines.append('%s    protocol_paramsObject->%s("%s"_s, %s);' % (indent, setter, parameter.parameter_name, CppGenerator.cpp_setter_argument(setter, parameter_value)))
         return lines
 
     def _generate_dispatcher_implementations_for_domain(self, domain):
@@ -123,7 +124,7 @@ class CppFrontendDispatcherImplementationGenerator(CppGenerator):
                 else:
                     parameter_assignments.extend(self._generate_nullable_event_parameter_assignments(parameter, _type, nullable_parameter_name, '    '))
             else:
-                parameter_args['parameterValue'] = self.cpp_serialized_event_parameter_value(_type, parameter_name, parameter.is_optional)
+                parameter_args['parameterValue'] = CppGenerator.cpp_setter_argument(parameter_args['keyedSetMethod'], self.cpp_serialized_event_parameter_value(_type, parameter_name, parameter.is_optional))
                 if parameter.is_optional:
                     parameter_assignments.append('    if (!!%(parameterName)s)' % parameter_args)
                     parameter_assignments.append('        protocol_paramsObject->%(keyedSetMethod)s("%(parameterKey)s"_s, %(parameterValue)s);' % parameter_args)

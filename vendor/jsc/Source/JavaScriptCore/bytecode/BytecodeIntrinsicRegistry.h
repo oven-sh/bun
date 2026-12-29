@@ -34,7 +34,6 @@
 
 namespace JSC {
 
-class CommonIdentifiers;
 class BytecodeGenerator;
 class BytecodeIntrinsicNode;
 class RegisterID;

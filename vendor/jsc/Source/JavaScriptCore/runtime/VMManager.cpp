@@ -41,11 +41,7 @@ VM* VMManager::s_recentVM { nullptr };
 
 VMManager& VMManager::singleton()
 {
-    static LazyNeverDestroyed<VMManager> manager;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        manager.construct();
-    });
+    static NeverDestroyed<VMManager> manager;
     return manager.get();
 }
 

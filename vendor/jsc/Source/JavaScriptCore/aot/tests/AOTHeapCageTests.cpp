@@ -1201,7 +1201,7 @@ static void checkDirectoryTakesNoBlockThatItsListHasNoRoomFor()
         DeferGCForAWhile deferGC(vm);
         auto createKept = [&] {
             JSBigInt* cell = create(lengthOfKept);
-            kept.append(cell);
+            kept.appendWithCrashOnOverflow(cell);
             return &cell->markedBlock();
         };
         for (unsigned count = 0; count < 300; ++count)

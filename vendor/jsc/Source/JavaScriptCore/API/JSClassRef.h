@@ -39,7 +39,7 @@
 struct StaticValueEntry {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(StaticValueEntry);
 public:
-    StaticValueEntry(JSObjectGetPropertyCallback _getProperty, JSObjectSetPropertyCallback _setProperty, JSPropertyAttributes _attributes, String& propertyName)
+    StaticValueEntry(JSObjectGetPropertyCallback _getProperty, JSObjectSetPropertyCallback _setProperty, JSPropertyAttributes _attributes, const String& propertyName)
         : getProperty(_getProperty)
         , setProperty(_setProperty)
         , attributes(_attributes)
@@ -92,8 +92,6 @@ public:
     // 4. When it is used, the old context data is found in VM and used.
     const RefPtr<OpaqueJSClass> m_class;
 
-    OpaqueJSClassStaticValuesTable staticValues;
-    OpaqueJSClassStaticFunctionsTable staticFunctions;
     JSC::Weak<JSC::JSObject> cachedPrototype;
 };
 
@@ -105,9 +103,9 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
     static Ref<OpaqueJSClass> createNoAutomaticPrototype(const JSClassDefinition*);
     JS_EXPORT_PRIVATE ~OpaqueJSClass();
     
-    String className();
-    OpaqueJSClassStaticValuesTable* staticValues(JSC::JSGlobalObject*);
-    OpaqueJSClassStaticFunctionsTable* staticFunctions(JSC::JSGlobalObject*);
+    const String& className() const LIFETIME_BOUND { return m_className; }
+    const OpaqueJSClassStaticValuesTable& staticValues() const LIFETIME_BOUND { return m_staticValues; }
+    const OpaqueJSClassStaticFunctionsTable& staticFunctions() const LIFETIME_BOUND { return m_staticFunctions; }
     JSC::JSObject* prototype(JSC::JSGlobalObject*);
 
     OpaqueJSClass* parentClass;
@@ -126,15 +124,12 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
     JSObjectConvertToTypeCallback OPAQUE_JSCLASS_METHOD(convertToType);
 
 private:
-    friend struct OpaqueJSClassContextData;
-
     OpaqueJSClass();
     OpaqueJSClass(const OpaqueJSClass&);
     OpaqueJSClass(const JSClassDefinition*, OpaqueJSClass* protoClass);
 
     OpaqueJSClassContextData& contextData(JSC::JSGlobalObject*);
 
-    // Strings in these data members should not be put into any AtomStringTable.
     String m_className;
     OpaqueJSClassStaticValuesTable m_staticValues;
     OpaqueJSClassStaticFunctionsTable m_staticFunctions;

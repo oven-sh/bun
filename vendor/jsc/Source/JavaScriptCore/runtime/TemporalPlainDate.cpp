@@ -253,9 +253,9 @@ static TemporalPlainDate* fromImpl(JSGlobalObject* globalObject, JSValue itemVal
         auto result = TemporalCore::dateFromFields(calendarId, fields, overflow);
         if (!result) [[unlikely]] {
             if (result.error().kind == TemporalErrorKind::TypeError)
-                throwTypeError(globalObject, scope, String(result.error().message));
+                throwTypeError(globalObject, scope, result.error().message.impl());
             else
-                throwRangeError(globalObject, scope, String(result.error().message));
+                throwRangeError(globalObject, scope, result.error().message.impl());
             return { };
         }
 

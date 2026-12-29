@@ -766,8 +766,9 @@ enum class BuiltinMark : uint8_t {
     MayLayListenerForUncaughtExceptions,
     IsReportedAsReadOnly,
     AppliesMethodDecorators,
+    HandsOutObjectsOfModules,
 };
-static_assert(static_cast<unsigned>(BuiltinMark::AppliesMethodDecorators) < 64);
+static_assert(static_cast<unsigned>(BuiltinMark::HandsOutObjectsOfModules) < 64);
 constexpr uint64_t bitOfMark(BuiltinMark mark) { return 1ull << static_cast<unsigned>(mark); }
 
 struct BuiltinMarkedEntry {

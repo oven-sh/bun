@@ -1854,8 +1854,8 @@ static Outcome runProgram(const Program& program, unsigned inputs, int check, bo
         area.entryGPRs[instanceGPR] = std::bit_cast<uint64_t>(testInstance);
         area.entryGPRs[cellCageBaseGPR] = 0;
 #if CPU(ARM64)
+        // GPRInfo::notCellMaskRegister keeps its random bits: nothing fills it on ARM64 (see TagRegistersMode.h).
         area.entryGPRs[GPRInfo::numberTagRegister] = JSValue::NumberTag;
-        area.entryGPRs[GPRInfo::notCellMaskRegister] = JSValue::NotCellMask;
 #endif
         area.target = std::bit_cast<uint64_t>(program.secondEntryBlock >= 0 && (i & 1) ? compiled.secondEntry : compiled.entry);
         currentRun.stackDistance = 0;

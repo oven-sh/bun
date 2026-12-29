@@ -115,7 +115,7 @@ inline bool operator==(ASCIILiteral a, UTF8CStringView b)
 }
 
 // UTF8CStringView is null terminated
-inline const char* safePrintfType(const UTF8CStringView& string) { return string.utf8(); }
+inline const char* safePrintfType(const UTF8CStringView& string LIFETIME_BOUND) { return string.utf8(); }
 
 } // namespace WTF
 

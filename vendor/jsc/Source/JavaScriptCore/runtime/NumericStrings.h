@@ -47,13 +47,13 @@ public:
     template<typename T>
     struct CacheEntry {
         T key;
-        String value;
+        RefPtr<StringImpl> value;
     };
 
     template<typename T>
     struct CacheEntryWithJSString {
         T key;
-        String value;
+        RefPtr<StringImpl> value;
         JSString* jsString { nullptr };
 
         static constexpr ptrdiff_t offsetOfKey() { return OBJECT_OFFSETOF(CacheEntryWithJSString, key); }
@@ -61,7 +61,7 @@ public:
     };
 
     struct StringWithJSString {
-        String value;
+        RefPtr<StringImpl> value;
         JSString* jsString { nullptr };
 
         static constexpr ptrdiff_t offsetOfJSString() { return OBJECT_OFFSETOF(StringWithJSString, jsString); }
@@ -75,7 +75,7 @@ public:
 
     NumericStrings()
     {
-        ASSERT(m_smallIntCache.front().value.isNull() && m_intCache.front().value.isNull() && m_unsignedCache.back().value.isNull());
+        ASSERT(!m_smallIntCache.front().value && !m_intCache.front().value && !m_unsignedCache.back().value);
     }
 
     ~NumericStrings()
@@ -85,7 +85,7 @@ public:
         std::destroy_at(&m_unsignedCache);
     }
 
-    ALWAYS_INLINE const String& add(double d)
+    ALWAYS_INLINE const RefPtr<StringImpl>& add(double d)
     {
         // Integral doubles format faster as integers, and share the integer caches. ToString(-0) is "0".
         int32_t i = truncateDoubleToInt32(d);
@@ -94,44 +94,44 @@ public:
         if (!m_doubleCache) [[unlikely]]
             initializeDoubleCache();
         auto& entry = lookup(d);
-        if (d == entry.key && !entry.value.isNull())
+        if (d == entry.key && entry.value)
             return entry.value;
         entry.key = d;
-        entry.value = String::number(d);
+        entry.value = String::number(d).releaseImpl();
         entry.jsString = nullptr;
         return entry.value;
     }
 
-    ALWAYS_INLINE const String& add(int i)
+    ALWAYS_INLINE const RefPtr<StringImpl>& add(int i)
     {
         if (static_cast<unsigned>(i) < cacheSize)
             return lookupSmallString(static_cast<unsigned>(i)).value;
         auto& entry = lookup(i);
-        if (i == entry.key && !entry.value.isNull())
+        if (i == entry.key && entry.value)
             return entry.value;
         m_usesIntCache = true;
         entry.key = i;
-        entry.value = String::number(i);
+        entry.value = String::number(i).releaseImpl();
         entry.jsString = nullptr;
         return entry.value;
     }
 
-    ALWAYS_INLINE const String& add(unsigned i)
+    ALWAYS_INLINE const RefPtr<StringImpl>& add(unsigned i)
     {
         if (i < cacheSize)
             return lookupSmallString(static_cast<unsigned>(i)).value;
         auto& entry = lookup(i);
-        if (i == entry.key && !entry.value.isNull())
+        if (i == entry.key && entry.value)
             return entry.value;
         entry.key = i;
-        entry.value = String::number(i);
+        entry.value = String::number(i).releaseImpl();
         return entry.value;
     }
 
     JSString* addJSString(VM&, int);
     JSString* addJSString(VM&, double);
 
-    void setJSString(int i, const String& value, JSString* string)
+    void setJSString(int i, const RefPtr<StringImpl>& value, JSString* string)
     {
         ASSERT(static_cast<unsigned>(i) >= cacheSize);
         m_usesIntCache = true;
@@ -185,14 +185,14 @@ private:
         uint32_t hash = static_cast<uint32_t>(bits) ^ static_cast<uint32_t>(bits >> 32);
         return m_doubleCache->m_doubleCache[hash & (doubleCacheSize - 1)];
     }
-    CacheEntryWithJSString<int>& lookup(int i) { return m_intCache[WTF::IntHash<int>::hash(i) & (cacheSize - 1)]; }
-    CacheEntry<unsigned>& lookup(unsigned i) { return m_unsignedCache[WTF::IntHash<unsigned>::hash(i) & (cacheSize - 1)]; }
-    ALWAYS_INLINE StringWithJSString& lookupSmallString(unsigned i)
+    CacheEntryWithJSString<int>& lookup(int i) LIFETIME_BOUND { return m_intCache[WTF::IntHash<int>::hash(i) & (cacheSize - 1)]; }
+    CacheEntry<unsigned>& lookup(unsigned i) LIFETIME_BOUND { return m_unsignedCache[WTF::IntHash<unsigned>::hash(i) & (cacheSize - 1)]; }
+    ALWAYS_INLINE StringWithJSString& lookupSmallString(unsigned i) LIFETIME_BOUND
     {
         ASSERT(i < cacheSize);
-        if (m_smallIntCache[i].value.isNull()) {
+        if (!m_smallIntCache[i].value) {
             m_endOfUsedSmallIntCache = std::max(m_endOfUsedSmallIntCache, i + 1);
-            m_smallIntCache[i].value = String::number(i);
+            m_smallIntCache[i].value = String::number(i).releaseImpl();
         }
         return m_smallIntCache[i];
     }

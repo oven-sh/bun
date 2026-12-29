@@ -33,6 +33,8 @@
 
 - (instancetype)initWithGlobalContextRef:(JSGlobalContextRef)context;
 
+- (void)invalidate;
+
 - (JSValue *)jsWrapperForObject:(id)object inContext:(JSContext *)context;
 
 - (JSValue *)objcWrapperForJSValueRef:(JSValueRef)value inContext:(JSContext *)context;

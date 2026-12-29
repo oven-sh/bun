@@ -208,9 +208,6 @@ void printInternal(PrintStream& out, const BinaryArithProfile& profile)
 {
     printInternal(out, static_cast<ArithProfile<UnaryArithProfileBase>>(profile));
 
-    if (profile.tookSpecialFastPath())
-        out.print(" Took special fast path.");
-
     out.print(" LHS ObservedType:<");
     out.print(profile.lhsObservedType());
     out.print("> RHS ObservedType:<");

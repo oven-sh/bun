@@ -26,6 +26,7 @@
 #include "config.h"
 #include "testb3.h"
 
+#include "AirGenerate.h"
 #include <numbers>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -781,6 +782,99 @@ void testSelectTestWithZeroElse()
     CHECK_EQ(invoke<int32_t>(*code, 0xff, 7), 7);
 }
 
+void testSelectTest64WithLogicalImm()
+{
+    constexpr int64_t notCellMask = static_cast<int64_t>(0xfffe000000000003ULL);
+    constexpr int64_t numberTag = static_cast<int64_t>(0xfffe000000000000ULL);
+    constexpr int64_t cellValue = 0x0000000123456780LL;
+    constexpr int64_t int32Value = static_cast<int64_t>(0xfffe00000000002aULL);
+    constexpr int64_t doubleValue = 0x0002000000000000LL;
+    constexpr int64_t falseValue = 0x6;
+
+    {
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<int64_t, int64_t, int64_t>(proc, root);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
+            proc, Select, Origin(),
+            root->appendNew<Value>(
+                proc, BitAnd, Origin(),
+                arguments[0],
+                root->appendNew<Const64Value>(proc, Origin(), notCellMask)),
+            arguments[1],
+            arguments[2]));
+
+        auto code = compileProc(proc);
+        CHECK_EQ(invoke<int64_t>(*code, cellValue, 11, 22), 22);
+        CHECK_EQ(invoke<int64_t>(*code, int32Value, 11, 22), 11);
+        CHECK_EQ(invoke<int64_t>(*code, falseValue, 11, 22), 11);
+        CHECK_EQ(invoke<int64_t>(*code, 0, 11, 22), 22);
+    }
+
+    {
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<int64_t, int64_t>(proc, root);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
+            proc, Select, Origin(),
+            root->appendNew<Value>(
+                proc, BitAnd, Origin(),
+                arguments[0],
+                root->appendNew<Const64Value>(proc, Origin(), notCellMask)),
+            arguments[1],
+            root->appendNew<Const64Value>(proc, Origin(), 0)));
+
+        auto code = compileProc(proc);
+        CHECK_EQ(invoke<int64_t>(*code, cellValue, 99), 0);
+        CHECK_EQ(invoke<int64_t>(*code, int32Value, 99), 99);
+        CHECK_EQ(invoke<int64_t>(*code, falseValue, 99), 99);
+        CHECK_EQ(invoke<int64_t>(*code, 0, 99), 0);
+    }
+
+    {
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<int64_t, double, double>(proc, root);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
+            proc, Select, Origin(),
+            root->appendNew<Value>(
+                proc, BitAnd, Origin(),
+                arguments[0],
+                root->appendNew<Const64Value>(proc, Origin(), numberTag)),
+            arguments[1],
+            arguments[2]));
+
+        auto code = compileProc(proc);
+        CHECK_EQ(invoke<double>(*code, cellValue, 1.5, 2.5), 2.5);
+        CHECK_EQ(invoke<double>(*code, int32Value, 1.5, 2.5), 1.5);
+        CHECK_EQ(invoke<double>(*code, doubleValue, 1.5, 2.5), 1.5);
+        CHECK_EQ(invoke<double>(*code, falseValue, 1.5, 2.5), 2.5);
+    }
+
+    {
+        Procedure proc;
+        BasicBlock* root = proc.addBlock();
+        auto arguments = cCallArgumentValues<int64_t>(proc, root);
+        root->clearSuccessors();
+        root->appendNew<Value>(proc, Return, Origin(), root->appendNew<Value>(
+            proc, NotEqual, Origin(),
+            root->appendNew<Value>(
+                proc, BitAnd, Origin(),
+                arguments[0],
+                root->appendNew<Const64Value>(proc, Origin(), numberTag)),
+            root->appendNew<Const64Value>(proc, Origin(), 0)));
+
+        auto code = compileProc(proc);
+        CHECK_EQ(invoke<int32_t>(*code, cellValue), 0);
+        CHECK_EQ(invoke<int32_t>(*code, int32Value), 1);
+        CHECK_EQ(invoke<int32_t>(*code, doubleValue), 1);
+        CHECK_EQ(invoke<int32_t>(*code, falseValue), 0);
+    }
+}
+
 void testSelectFold(intptr_t value)
 {
     Procedure proc;
@@ -1159,6 +1253,217 @@ void testCheckSelectWithUpsilonBeforeCheck()
     auto code = compileProc(proc);
     CHECK_EQ(invoke<intptr_t>(*code, true), -42);
     CHECK_EQ(invoke<intptr_t>(*code, false), 666);
+}
+
+void testFloatingPointDiamondToSelectDouble()
+{
+    Procedure proc;
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* thenBlock = proc.addBlock();
+    BasicBlock* elseBlock = proc.addBlock();
+    BasicBlock* join = proc.addBlock();
+    Value* arg = cCallArgumentValues<double>(proc, root)[0];
+
+    Value* condition = root->appendNew<Value>(
+        proc, LessThan, Origin(),
+        arg,
+        root->appendNew<ConstDoubleValue>(proc, Origin(), 0.0));
+    root->appendNew<Value>(proc, Branch, Origin(), condition);
+    root->setSuccessors(FrequentedBlock(thenBlock), FrequentedBlock(elseBlock));
+
+    Value* negated = thenBlock->appendNew<Value>(proc, Neg, Origin(), arg);
+    UpsilonValue* thenUpsilon = thenBlock->appendNew<UpsilonValue>(proc, Origin(), negated);
+    thenBlock->appendNew<Value>(proc, Jump, Origin());
+    thenBlock->setSuccessors(FrequentedBlock(join));
+
+    UpsilonValue* elseUpsilon = elseBlock->appendNew<UpsilonValue>(proc, Origin(), arg);
+    elseBlock->appendNew<Value>(proc, Jump, Origin());
+    elseBlock->setSuccessors(FrequentedBlock(join));
+
+    Value* phi = join->appendNew<Value>(proc, Phi, Double, Origin());
+    thenUpsilon->setPhi(phi);
+    elseUpsilon->setPhi(phi);
+    join->appendNew<Value>(proc, Return, Origin(), phi);
+
+    proc.resetReachability();
+    bool changed = specializeSelect(proc);
+    validate(proc);
+    CHECK_EQ(changed, isARM64());
+
+    unsigned selectCount = 0;
+    for (Value* value : *root) {
+        if (value->opcode() == Select) {
+            CHECK(value->type() == Double);
+            ++selectCount;
+        }
+    }
+    if (isARM64()) {
+        CHECK_EQ(selectCount, 1u);
+        CHECK_EQ(root->last()->opcode(), Jump);
+        CHECK_EQ(root->taken().block(), join);
+    } else {
+        CHECK_EQ(selectCount, 0u);
+        CHECK_EQ(root->last()->opcode(), Branch);
+    }
+
+    auto code = compileProc(proc);
+    CHECK_EQ(invoke<double>(*code, -2.5), 2.5);
+    CHECK_EQ(invoke<double>(*code, 2.5), 2.5);
+    double negZero = invoke<double>(*code, -0.0);
+    CHECK_EQ(negZero, 0.0);
+    CHECK(std::signbit(negZero));
+    CHECK(std::isnan(invoke<double>(*code, std::numeric_limits<double>::quiet_NaN())));
+}
+
+void testFloatingPointDiamondToSelectFloat()
+{
+    Procedure proc;
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* thenBlock = proc.addBlock();
+    BasicBlock* elseBlock = proc.addBlock();
+    BasicBlock* join = proc.addBlock();
+    Value* arg = cCallArgumentValues<float>(proc, root)[0];
+
+    Value* condition = root->appendNew<Value>(
+        proc, LessThan, Origin(),
+        arg,
+        root->appendNew<ConstFloatValue>(proc, Origin(), 0.0f));
+    root->appendNew<Value>(proc, Branch, Origin(), condition);
+    root->setSuccessors(FrequentedBlock(thenBlock), FrequentedBlock(elseBlock));
+
+    Value* negated = thenBlock->appendNew<Value>(proc, Neg, Origin(), arg);
+    UpsilonValue* thenUpsilon = thenBlock->appendNew<UpsilonValue>(proc, Origin(), negated);
+    thenBlock->appendNew<Value>(proc, Jump, Origin());
+    thenBlock->setSuccessors(FrequentedBlock(join));
+
+    UpsilonValue* elseUpsilon = elseBlock->appendNew<UpsilonValue>(proc, Origin(), arg);
+    elseBlock->appendNew<Value>(proc, Jump, Origin());
+    elseBlock->setSuccessors(FrequentedBlock(join));
+
+    Value* phi = join->appendNew<Value>(proc, Phi, Float, Origin());
+    thenUpsilon->setPhi(phi);
+    elseUpsilon->setPhi(phi);
+    join->appendNew<Value>(proc, Return, Origin(), phi);
+
+    proc.resetReachability();
+    bool changed = specializeSelect(proc);
+    validate(proc);
+    CHECK_EQ(changed, isARM64());
+
+    unsigned selectCount = 0;
+    for (Value* value : *root) {
+        if (value->opcode() == Select) {
+            CHECK(value->type() == Float);
+            ++selectCount;
+        }
+    }
+    if (isARM64()) {
+        CHECK_EQ(selectCount, 1u);
+        CHECK_EQ(root->last()->opcode(), Jump);
+        CHECK_EQ(root->taken().block(), join);
+    } else {
+        CHECK_EQ(selectCount, 0u);
+        CHECK_EQ(root->last()->opcode(), Branch);
+    }
+
+    auto code = compileProc(proc);
+    CHECK_EQ(invoke<float>(*code, -1.5f), 1.5f);
+    CHECK_EQ(invoke<float>(*code, 2.5f), 2.5f);
+    float negZero = invoke<float>(*code, -0.0f);
+    CHECK_EQ(negZero, 0.0f);
+    CHECK(std::signbit(negZero));
+    CHECK(std::isnan(invoke<float>(*code, std::numeric_limits<float>::quiet_NaN())));
+}
+
+void testFloatingPointDiamondToSelectSameValue()
+{
+    Procedure proc;
+    BasicBlock* root = proc.addBlock();
+    BasicBlock* thenBlock = proc.addBlock();
+    BasicBlock* elseBlock = proc.addBlock();
+    BasicBlock* join = proc.addBlock();
+    auto arguments = cCallArgumentValues<int32_t, double>(proc, root).eager();
+
+    root->appendNew<Value>(proc, Branch, Origin(), arguments[0]);
+    root->setSuccessors(FrequentedBlock(thenBlock), FrequentedBlock(elseBlock));
+
+    UpsilonValue* thenUpsilon = thenBlock->appendNew<UpsilonValue>(proc, Origin(), arguments[1]);
+    thenBlock->appendNew<Value>(proc, Jump, Origin());
+    thenBlock->setSuccessors(FrequentedBlock(join));
+
+    UpsilonValue* elseUpsilon = elseBlock->appendNew<UpsilonValue>(proc, Origin(), arguments[1]);
+    elseBlock->appendNew<Value>(proc, Jump, Origin());
+    elseBlock->setSuccessors(FrequentedBlock(join));
+
+    Value* phi = join->appendNew<Value>(proc, Phi, Double, Origin());
+    thenUpsilon->setPhi(phi);
+    elseUpsilon->setPhi(phi);
+    join->appendNew<Value>(proc, Return, Origin(), phi);
+
+    proc.resetReachability();
+    bool changed = specializeSelect(proc);
+    validate(proc);
+    CHECK_EQ(changed, isARM64());
+
+    for (Value* value : *root)
+        CHECK(value->opcode() != Select);
+    if (isARM64()) {
+        CHECK_EQ(root->last()->opcode(), Jump);
+        CHECK_EQ(root->taken().block(), join);
+    } else
+        CHECK_EQ(root->last()->opcode(), Branch);
+
+    auto code = compileProc(proc);
+    CHECK_EQ(invoke<double>(*code, 1, 3.25), 3.25);
+    CHECK_EQ(invoke<double>(*code, 0, -7.5), -7.5);
+}
+
+void testFloatingPointDiamondToSelectRejected()
+{
+    auto runCase = [](bool rare, bool isWasm, bool extraOp) {
+        Procedure proc;
+        proc.setIsWasm(isWasm);
+        BasicBlock* root = proc.addBlock();
+        BasicBlock* thenBlock = proc.addBlock();
+        BasicBlock* elseBlock = proc.addBlock();
+        BasicBlock* join = proc.addBlock();
+        Value* arg = cCallArgumentValues<double>(proc, root)[0];
+
+        Value* one = extraOp ? root->appendNew<ConstDoubleValue>(proc, Origin(), 1.0) : nullptr;
+        Value* condition = root->appendNew<Value>(
+            proc, LessThan, Origin(),
+            arg,
+            root->appendNew<ConstDoubleValue>(proc, Origin(), 0.0));
+        root->appendNew<Value>(proc, Branch, Origin(), condition);
+        root->setSuccessors(
+            FrequentedBlock(thenBlock, rare ? FrequencyClass::Rare : FrequencyClass::Normal),
+            FrequentedBlock(elseBlock));
+
+        Value* thenValue = thenBlock->appendNew<Value>(proc, Neg, Origin(), arg);
+        if (extraOp)
+            thenValue = thenBlock->appendNew<Value>(proc, Add, Origin(), thenValue, one);
+        UpsilonValue* thenUpsilon = thenBlock->appendNew<UpsilonValue>(proc, Origin(), thenValue);
+        thenBlock->appendNew<Value>(proc, Jump, Origin());
+        thenBlock->setSuccessors(FrequentedBlock(join));
+
+        UpsilonValue* elseUpsilon = elseBlock->appendNew<UpsilonValue>(proc, Origin(), arg);
+        elseBlock->appendNew<Value>(proc, Jump, Origin());
+        elseBlock->setSuccessors(FrequentedBlock(join));
+
+        Value* phi = join->appendNew<Value>(proc, Phi, Double, Origin());
+        thenUpsilon->setPhi(phi);
+        elseUpsilon->setPhi(phi);
+        join->appendNew<Value>(proc, Return, Origin(), phi);
+
+        proc.resetReachability();
+        CHECK(!specializeSelect(proc));
+        validate(proc);
+        CHECK_EQ(root->last()->opcode(), Branch);
+    };
+
+    runCase(true, false, false);
+    runCase(false, true, false);
+    runCase(false, false, true);
 }
 
 NODELETE double b3Pow(double x, int y)
@@ -3211,6 +3516,95 @@ void testPCOriginMapDoesntInsertNops()
     root->appendNew<Value>(proc, Return, Origin());
 
     compileProc(proc);
+}
+
+void testPCToOriginMapRanges()
+{
+    Procedure proc;
+    if (!proc.optLevel())
+        proc.setOptLevel(2);
+    BasicBlock* dummyBlock = proc.addBlock();
+    Air::Code& code = proc.code();
+    code.forcePreservationOfB3Origins();
+
+    constexpr unsigned numBodyInsts = 40;
+    std::array<uint64_t, numBodyInsts + 8> originTags { };
+    unsigned nextTag = 0;
+    auto makeOriginValue = [&] -> Value* {
+        Origin origin(reinterpret_cast<const DFG::Node*>(&originTags[nextTag++]));
+        return dummyBlock->appendNew<Const32Value>(proc, origin, 0);
+    };
+
+    Air::BasicBlock* b0 = code.addBlock();
+    Air::BasicBlock* b1 = code.addBlock();
+    Air::BasicBlock* b2 = code.addBlock();
+    Air::BasicBlock* b3 = code.addBlock();
+    Air::BasicBlock* b4 = code.addBlock();
+
+    Vector<Origin> bodyOrigins;
+    for (unsigned i = 0; i < numBodyInsts; ++i) {
+        Value* value = makeOriginValue();
+        bodyOrigins.append(value->origin());
+        b0->append(Air::Move, value, Air::Arg::imm(1), Air::Tmp(GPRInfo::returnValueGPR));
+    }
+
+    Value* fallThroughJumpValue = makeOriginValue();
+    b0->append(Air::Jump, fallThroughJumpValue);
+    b0->setSuccessors(Air::FrequentedBlock(b1));
+
+    Value* branchValue = makeOriginValue();
+    b1->append(Air::Branch32, branchValue, Air::Arg::relCond(MacroAssembler::Equal), Air::Tmp(GPRInfo::argumentGPR0), Air::Arg::imm(0));
+    b1->setSuccessors(Air::FrequentedBlock(b3), Air::FrequentedBlock(b4));
+
+    Value* b2BodyValue = makeOriginValue();
+    b2->append(Air::Move, b2BodyValue, Air::Arg::imm(2), Air::Tmp(GPRInfo::returnValueGPR));
+    Value* nonFallThroughJumpValue = makeOriginValue();
+    b2->append(Air::Jump, nonFallThroughJumpValue);
+    b2->setSuccessors(Air::FrequentedBlock(b4));
+
+    Value* returnValue1 = makeOriginValue();
+    b3->append(Air::RetVoid, returnValue1);
+
+    Value* returnValue2 = makeOriginValue();
+    b4->append(Air::RetVoid, returnValue2);
+
+    code.setEntrypoints(Vector<Air::FrequentedBlock> { Air::FrequentedBlock(b0) });
+
+    CCallHelpers jit;
+    Air::generate(code, jit);
+
+    const auto& ranges = proc.pcToOriginMap().ranges();
+    CHECK_EQ(ranges.size(), numBodyInsts + 6);
+
+    for (unsigned i = 0; i < numBodyInsts; ++i)
+        CHECK_EQ(ranges[i].origin.dfgOrigin(), bodyOrigins[i].dfgOrigin());
+
+    unsigned index = numBodyInsts;
+    CHECK_EQ(ranges[index].origin.dfgOrigin(), branchValue->origin().dfgOrigin());
+    CHECK(ranges[index].label != ranges[index + 1].label);
+
+    CCallHelpers singleBranchJit;
+    singleBranchJit.branch32(MacroAssembler::Equal, GPRInfo::argumentGPR0, MacroAssembler::TrustedImm32(0));
+    ptrdiff_t singleBranchBytes = singleBranchJit.debugOffset();
+    ptrdiff_t branchRangeBytes = CCallHelpers::differenceBetween(ranges[index].label, ranges[index + 1].label);
+    CHECK(branchRangeBytes > singleBranchBytes);
+
+    ++index;
+    CHECK_EQ(ranges[index].origin.dfgOrigin(), b2BodyValue->origin().dfgOrigin());
+    ++index;
+    CHECK_EQ(ranges[index].origin.dfgOrigin(), nonFallThroughJumpValue->origin().dfgOrigin());
+    CHECK(ranges[index].label != ranges[index + 1].label);
+    ++index;
+    CHECK_EQ(ranges[index].origin.dfgOrigin(), returnValue1->origin().dfgOrigin());
+    CHECK(ranges[index].label != ranges[index + 1].label);
+    ++index;
+    CHECK_EQ(ranges[index].origin.dfgOrigin(), returnValue2->origin().dfgOrigin());
+    CHECK(ranges[index].label != ranges[index + 1].label);
+    ++index;
+    CHECK(!ranges[index].origin);
+
+    for (const auto& range : ranges)
+        CHECK(range.origin.dfgOrigin() != fallThroughJumpValue->origin().dfgOrigin());
 }
 
 void addSShrShTests(const TestConfig* config, Deque<RefPtr<SharedTask<void()>>>& tasks)

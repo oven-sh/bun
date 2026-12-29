@@ -115,14 +115,14 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToString, (JSGlobalOb
 
     // Fast path: no options → default showCalendar = "auto" (matches the no-arg toString()).
     if (!options)
-        RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, monthDay->toString())));
+        RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, monthDay->toString().impl())));
 
     // Step 4: showCalendar = ? GetTemporalShowCalendarNameOption(resolvedOptions).
     String calendarName = temporalShowCalendarName(globalObject, options);
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 5: Return TemporalMonthDayToString(plainMonthDay, showCalendar).
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, ISO8601::temporalMonthDayToString(monthDay->plainMonthDay(), calendarName, monthDay->calendarID()))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, ISO8601::temporalMonthDayToString(monthDay->plainMonthDay(), calendarName, monthDay->calendarID()).impl())));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plainmonthday.prototype.tojson
@@ -135,7 +135,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToJSON, (JSGlobalObje
     if (!monthDay) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainMonthDay.prototype.toJSON called on value that's not a PlainMonthDay"_s);
 
-    return JSValue::encode(jsString(vm, monthDay->toString()));
+    return JSValue::encode(jsString(vm, monthDay->toString().impl()));
 }
 
 // https://tc39.es/proposal-temporal/#sup-temporal.plainmonthday.prototype.tolocalestring
@@ -205,9 +205,9 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncWith, (JSGlobalObject
     auto resolved = TemporalCore::plainMonthDayWith(calendarId, monthDay->plainMonthDay().isoPlainDate(), partialFields, overflow);
     if (!resolved) [[unlikely]] {
         if (resolved.error().kind == TemporalErrorKind::TypeError)
-            throwTypeError(globalObject, scope, String(resolved.error().message));
+            throwTypeError(globalObject, scope, resolved.error().message.impl());
         else
-            throwRangeError(globalObject, scope, String(resolved.error().message));
+            throwRangeError(globalObject, scope, resolved.error().message.impl());
         return { };
     }
 
@@ -270,13 +270,13 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToPlainDate, (JSGloba
     TemporalCore::CalendarFieldsIn merged;
     bool calHasEras = TemporalCore::calendarHasEras(calendarId);
     if (calHasEras) {
-        JSValue eraProp = item->get(globalObject, Identifier::fromString(vm, "era"_s));
+        JSValue eraProp = item->get(globalObject, Identifiers::eraAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!eraProp.isUndefined()) {
             merged.era = eraProp.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
         }
-        JSValue eraYearProp = item->get(globalObject, Identifier::fromString(vm, "eraYear"_s));
+        JSValue eraYearProp = item->get(globalObject, Identifiers::eraYearAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!eraYearProp.isUndefined()) {
             double ey = eraYearProp.toIntegerWithTruncation(globalObject);
@@ -286,7 +286,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToPlainDate, (JSGloba
             merged.eraYear = clampTo<int32_t>(ey);
         }
     }
-    JSValue yearProp = item->get(globalObject, vm.propertyNames->year);
+    JSValue yearProp = item->get(globalObject, Identifiers::yearAtom());
     RETURN_IF_EXCEPTION(scope, { });
     if (!yearProp.isUndefined()) {
         double y = yearProp.toIntegerWithTruncation(globalObject);
@@ -310,13 +310,13 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToPlainDate, (JSGloba
     } else {
         auto mcStr = TemporalCore::calendarMonthCode(calendarId, monthDay->plainMonthDay().isoPlainDate());
         if (!mcStr) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(mcStr.error().message));
+            throwRangeError(globalObject, scope, mcStr.error().message.impl());
             return { };
         }
         merged.monthCode = ISO8601::parseMonthCode(*mcStr);
         auto dayResult = TemporalCore::calendarDay(calendarId, monthDay->plainMonthDay().isoPlainDate());
         if (!dayResult) [[unlikely]] {
-            throwRangeError(globalObject, scope, String(dayResult.error().message));
+            throwRangeError(globalObject, scope, dayResult.error().message.impl());
             return { };
         }
         merged.day = static_cast<uint8_t>(*dayResult);
@@ -326,9 +326,9 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainMonthDayPrototypeFuncToPlainDate, (JSGloba
     auto resolved = TemporalCore::dateFromFields(calendarId, merged, TemporalOverflow::Constrain);
     if (!resolved) [[unlikely]] {
         if (resolved.error().kind == TemporalErrorKind::TypeError)
-            throwTypeError(globalObject, scope, String(resolved.error().message));
+            throwTypeError(globalObject, scope, resolved.error().message.impl());
         else
-            throwRangeError(globalObject, scope, String(resolved.error().message));
+            throwRangeError(globalObject, scope, resolved.error().message.impl());
         return { };
     }
 
@@ -355,7 +355,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainMonthDayPrototypeGetterCalendarId, (JSGlob
     if (!monthDay) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Temporal.PlainMonthDay.prototype.calendar called on value that's not a PlainMonthDay"_s);
 
-    return JSValue::encode(jsString(vm, monthDay->calendarIDAsString()));
+    return JSValue::encode(jsString(vm, monthDay->calendarIDAsString().impl()));
 }
 
 // https://tc39.es/proposal-temporal/#sec-get-temporal.plainmonthday.prototype.day
@@ -371,7 +371,7 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainMonthDayPrototypeGetterDay, (JSGlobalObjec
     if (!TemporalCore::calendarIsISO(monthDay->calendarID())) {
         auto result = TemporalCore::calendarDay(monthDay->calendarID(), monthDay->plainMonthDay().isoPlainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
+            return throwVMRangeError(globalObject, scope, result.error().message.impl());
         return JSValue::encode(jsNumber(*result));
     }
     return JSValue::encode(jsNumber(monthDay->day()));
@@ -390,10 +390,10 @@ JSC_DEFINE_CUSTOM_GETTER(temporalPlainMonthDayPrototypeGetterMonthCode, (JSGloba
     if (!TemporalCore::calendarIsISO(monthDay->calendarID())) {
         auto result = TemporalCore::calendarMonthCode(monthDay->calendarID(), monthDay->plainMonthDay().isoPlainDate());
         if (!result) [[unlikely]]
-            return throwVMRangeError(globalObject, scope, result.error().message);
-        return JSValue::encode(jsNontrivialString(vm, *result));
+            return throwVMRangeError(globalObject, scope, result.error().message.impl());
+        return JSValue::encode(jsNontrivialString(vm, result->impl()));
     }
-    return JSValue::encode(jsNontrivialString(vm, monthDay->monthCode()));
+    return JSValue::encode(jsNontrivialString(vm, monthDay->monthCode().impl()));
 }
 
 } // namespace JSC

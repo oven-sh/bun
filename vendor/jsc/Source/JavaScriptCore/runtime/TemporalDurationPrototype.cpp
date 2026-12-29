@@ -266,7 +266,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalDurationPrototypeFuncToString, (JSGlobalObject*
 
     // Steps 3-18: option parsing + RoundTimeDuration + TemporalDurationToString.
     //   Line-by-line spec mapping is in TemporalDuration::toString below.
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, duration->toString(globalObject, callFrame->argument(0)))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, duration->toString(globalObject, callFrame->argument(0)).impl())));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.duration.prototype.tojson
@@ -281,7 +281,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalDurationPrototypeFuncToJSON, (JSGlobalObject* g
         return throwVMTypeError(globalObject, scope, "Temporal.Duration.prototype.toJSON called on value that's not a Duration"_s);
 
     // Step 3: Return TemporalDurationToString(duration, "auto"). No option parsing.
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, duration->toString(globalObject))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, duration->toString(globalObject).impl())));
 }
 
 // https://tc39.es/proposal-temporal/#sup-temporal.duration.prototype.tolocalestring

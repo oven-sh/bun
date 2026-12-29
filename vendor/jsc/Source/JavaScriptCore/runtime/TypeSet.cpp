@@ -61,7 +61,7 @@ void TypeSet::addTypeInformation(RuntimeType type, RefPtr<StructureShape>&& pass
             //   prototype chain, they will be merged into one shape.
             String hash = newShape->propertyHash();
             for (auto& seenShape : m_structureHistory) {
-                if (seenShape->propertyHash() == hash)
+                if (protect(seenShape)->propertyHash() == hash)
                     return;
                 if (seenShape->hasSamePrototypeChain(newShape.get())) {
                     seenShape = StructureShape::merge(seenShape.copyRef(), WTF::move(newShape));
@@ -119,7 +119,7 @@ String TypeSet::dumpTypes() const
 
     if (m_structureHistory.size()) 
         seen.append("\nStructures:[ "_s);
-    for (const auto& shape : m_structureHistory)
+    for (Ref shape : m_structureHistory)
         seen.append(shape->stringRepresentation(), ' ');
     if (m_structureHistory.size())
         seen.append(']');
@@ -221,7 +221,7 @@ Ref<JSON::ArrayOf<Inspector::Protocol::Runtime::StructureDescription>> TypeSet::
 {
     auto description = JSON::ArrayOf<Inspector::Protocol::Runtime::StructureDescription>::create();
 
-    for (auto& shape : m_structureHistory)
+    for (Ref shape : m_structureHistory)
         description->addItem(shape->inspectorRepresentation());
 
     return description;

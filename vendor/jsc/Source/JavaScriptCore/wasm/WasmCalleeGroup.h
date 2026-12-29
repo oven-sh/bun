@@ -33,7 +33,6 @@
 #include "MemoryMode.h"
 #include "WasmCallee.h"
 #include "WasmJS.h"
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/FixedBitVector.h>
 #include <wtf/FixedVector.h>
 #include <wtf/Lock.h>
@@ -127,18 +126,16 @@ public:
     void waitUntilFinished();
     void compileAsync(VM&, AsyncCompilationCallback&&);
 
-    bool compilationFinished()
+    bool compilationFinished() const
     {
         return m_compilationFinished.load();
     }
-    bool runnable() { return compilationFinished() && !m_errorMessage; }
+    bool runnable() const { return compilationFinished() && !m_errorMessage; }
 
-    // Note, we do this copy to ensure it's thread safe to have this
-    // called from multiple threads simultaneously.
-    String errorMessage()
+    String errorMessage() const
     {
         ASSERT(!runnable());
-        return crossThreadCopy(m_errorMessage);
+        return m_errorMessage;
     }
 
     unsigned functionImportCount() const { return m_wasmToWasmExitStubs.size(); }
@@ -154,7 +151,7 @@ public:
         return FunctionCodeIndex(spaceIndex - functionImportCount());
     }
 
-    JSToWasmCallee& ensureJSToWasmCallee(const ModuleInformation&, FunctionSpaceIndex functionIndexSpace);
+    JSToWasmCallee& ensureJSToWasmCallee(FunctionSpaceIndex functionIndexSpace);
 
     RefPtr<JITCallee> replacement(const AbstractLocker& locker, FunctionSpaceIndex functionIndexSpace) WTF_REQUIRES_LOCK(m_lock)
     {
@@ -178,13 +175,14 @@ public:
     }
 
 #if ENABLE(WEBASSEMBLY_BBQJIT)
-    // Tier-up peeks that run on execution threads and deliberately skip m_lock, whose critical
+    // Tier-up lookups that run on execution threads and deliberately skip m_lock, whose critical
     // section they would otherwise contend with every compiler thread for. They are sound because a
     // callee is only reachable through m_optimizedCallees once its code is linked, flushed, and
     // published; m_bbqCalleeLock covers the pointer itself. Thread safety analysis cannot express
     // this, hence WTF_IGNORES_THREAD_SAFETY_ANALYSIS.
     RefPtr<BBQCallee> tryGetBBQCalleeForLoopOSRConcurrently(VM&, FunctionCodeIndex) WTF_IGNORES_THREAD_SAFETY_ANALYSIS;
-    RefPtr<BBQCallee> tryGetBBQCalleeConcurrently(FunctionCodeIndex) WTF_IGNORES_THREAD_SAFETY_ANALYSIS;
+    // True if a BBQCallee is still alive in the slot, active or retired.
+    bool hasLiveBBQCalleeConcurrently(FunctionCodeIndex) WTF_IGNORES_THREAD_SAFETY_ANALYSIS;
 #endif
 #if ENABLE(WEBASSEMBLY_OMGJIT)
     RefPtr<OMGCallee> tryGetOMGCalleeConcurrently(FunctionCodeIndex) WTF_IGNORES_THREAD_SAFETY_ANALYSIS;
@@ -239,6 +237,17 @@ public:
 
     void releaseBBQCallee(const AbstractLocker&, FunctionCodeIndex) WTF_REQUIRES_LOCK(m_lock);
 #endif
+
+    // False when the group runs only in the interpreter, either because no JIT tier is enabled or because
+    // there was not enough executable memory for its entry gates.
+    bool canTierUp() const
+    {
+#if ENABLE(WEBASSEMBLY_OMGJIT) || ENABLE(WEBASSEMBLY_BBQJIT)
+        return !m_entryGates.isEmpty();
+#else
+        return false;
+#endif
+    }
 
     // Entering a function here reaches whichever tier is current, so callers may cache it, or call it directly,
     // for as long as this group is alive.

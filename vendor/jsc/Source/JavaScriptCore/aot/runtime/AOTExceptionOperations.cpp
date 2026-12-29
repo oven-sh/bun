@@ -357,10 +357,10 @@ JSObject* createRuntimeError(JSGlobalObject* globalObject, Typed::RuntimeErrorKi
         }
 #endif
         if (!name || name->isEmpty())
-            return createError(globalObject, functionNotCompiledMessage());
+            return createError(globalObject, functionNotCompiledMessage().impl());
         if (String module = importableModuleOnTop(globalObject->vm()); !module.isNull())
-            return createError(globalObject, exportNotCompiledMessage(name->string(), module));
-        return createError(globalObject, functionNotCompiledMessage(name->string()));
+            return createError(globalObject, exportNotCompiledMessage(name->string(), module).impl());
+        return createError(globalObject, functionNotCompiledMessage(name->string()).impl());
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
@@ -948,7 +948,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTDigestForEffectsNet, uint64_t, (En
         if (const StringImpl* found = asString(cell)->tryGetValueImpl()) {
             const uint8_t* impl = reinterpret_cast<const uint8_t*>(found);
             mix(stringStorage, reinterpret_cast<uintptr_t>(impl));
-            mix(stringStorage, WTF::unalignedLoad<uint32_t>(impl + StringImpl::flagsOffset()));
+            mix(stringStorage, WTF::unalignedLoad<uint32_t>(impl + StringImpl::hashAndFlagsOffset()));
             mix(stringStorage, WTF::unalignedLoad<uint32_t>(impl + StringImpl::lengthMemoryOffset()));
             mix(stringStorage, WTF::unalignedLoad<uint64_t>(impl + StringImpl::dataOffset()));
         } else
@@ -1234,7 +1234,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTThrowAtSite, void, (Instance* instance, con
             expectedType = expectedTypeOfKinds(decoded.a & KindsOfProof::all, JSValue::decode(found));
         }
         if (isEntryThatInspectorBroughtCallTo(vm, *instance, site, proofSource)) {
-            throwTypeError(globalObject, scope, changeThatCompiledCodeRulesOutMessage("call this function with these values"_s));
+            throwTypeError(globalObject, scope, changeThatCompiledCodeRulesOutMessage("call this function with these values"_s).impl());
             OPERATION_RETURN(scope);
         }
         stopAtFalseProofBehind(*instance, site, found, proofSource, expectedType);

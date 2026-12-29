@@ -574,8 +574,8 @@ void generateEqual(StubAssembler& jit)
     jit.or64(leftValue, rightValue, length);
     Jump oneIsRope = jit.branchTestPtr(CCallHelpers::NonZero, length, TrustedImm32(JSString::isRopeInPointer));
     isTrue.append(jit.branchPtr(CCallHelpers::Equal, leftValue, rightValue));
-    jit.load32(Address(leftValue, StringImpl::flagsOffset()), flags);
-    jit.and32(Address(rightValue, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(leftValue, StringImpl::hashAndFlagsOffset()), flags);
+    jit.and32(Address(rightValue, StringImpl::hashAndFlagsOffset()), flags);
     Jump mayHaveSameText = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(flagsOfUniqueTexts));
     Label returnsFalse = jit.label();
     returnConstant(false);
@@ -765,7 +765,7 @@ void generateToNumberAsDouble(StubAssembler& jit)
     isOther.append(jit.branchIfNotString(value));
     jit.loadPtr(Address(value, JSString::offsetOfValue()), scratch);
     isOther.append(jit.branchIfRopeStringImpl(scratch));
-    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(scratch, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(scratch, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(scratch, StringImpl::lengthMemoryOffset())));
     jit.loadPtr(Address(scratch, StringImpl::dataOffset()), scratch);
     jit.load8(Address(scratch), scratch);

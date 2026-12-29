@@ -366,6 +366,16 @@ class ObjCGenerator(Generator):
     #   - convert a command return parameter in callback block from ObjC to Protocol to send
     #   - convert an event parameter from ObjC API to Protocol to send
 
+    # JSON::ObjectBase::setString() takes a RefPtr<StringImpl>: convert an NSString argument.
+    @staticmethod
+    def objc_setter_argument(setter, expression):
+        if setter != 'setString':
+            return expression
+        enum_suffix = '.createNSString().get()'
+        if expression.startswith('toProtocolString(') and expression.endswith(enum_suffix):
+            return '%s.releaseImpl()' % expression[:-len(enum_suffix)]
+        return 'StringImpl::create(%s)' % expression
+
     def objc_protocol_export_expression_for_variable(self, var_type, var_name):
         category = ObjCTypeCategory.category_for_type(var_type)
         if category in [ObjCTypeCategory.Simple, ObjCTypeCategory.String]:

@@ -55,7 +55,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayConstructorFromBase64, (JSGlobalObject* globa
         if (!optionsValue.isObject()) [[unlikely]]
             return throwVMTypeError(globalObject, scope, "Uint8Array.fromBase64 requires that options be an object"_s);
 
-        JSValue alphabetValue = optionsObject->get(globalObject, vm.propertyNames->alphabet);
+        JSValue alphabetValue = optionsObject->get(globalObject, Identifiers::alphabetAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!alphabetValue.isUndefined()) {
             JSString* alphabetString = dynamicDowncast<JSString>(alphabetValue);
@@ -70,7 +70,7 @@ JSC_DEFINE_HOST_FUNCTION(uint8ArrayConstructorFromBase64, (JSGlobalObject* globa
                 return throwVMTypeError(globalObject, scope, "Uint8Array.fromBase64 requires that alphabet be \"base64\" or \"base64url\""_s);
         }
 
-        JSValue lastChunkHandlingValue = optionsObject->get(globalObject, vm.propertyNames->lastChunkHandling);
+        JSValue lastChunkHandlingValue = optionsObject->get(globalObject, Identifiers::lastChunkHandlingAtom());
         RETURN_IF_EXCEPTION(scope, { });
         if (!lastChunkHandlingValue.isUndefined()) {
             JSString* lastChunkHandlingString = dynamicDowncast<JSString>(lastChunkHandlingValue);

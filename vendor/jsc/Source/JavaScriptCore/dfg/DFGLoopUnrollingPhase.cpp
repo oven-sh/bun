@@ -959,12 +959,7 @@ NODELETE bool LoopUnrollingPhase::LoopData::isLocalAccessNode(Node* node)
 
 FunctionAllowlist& LoopUnrollingPhase::functionAllowlist()
 {
-    static LazyNeverDestroyed<FunctionAllowlist> allowList;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* functionAllowlistFile = Options::loopUnrollingAllowlist();
-        allowList.construct(functionAllowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> allowList(Options::loopUnrollingAllowlist());
     return allowList;
 }
 

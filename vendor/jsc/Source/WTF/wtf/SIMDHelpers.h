@@ -870,7 +870,7 @@ ALWAYS_INLINE size_t count(std::span<const CharacterType> span, NOESCAPE const a
     // Per 4 * stride iteration (If CharacterType is uint8_t, it is 64 (4 * 16)).
     // At this point, the remaining size must be smaller than max * 4 * stride (If CharacterType is uint8_t, it is 16320 (255 * 64)).
     // So we do not need to consider about counts lane's overflow. If it can be overflow, it is already handled in the previous loop.
-    {
+    if (cursor + (bulkLoadCount * stride) <= end) {
         std::array<VectorType<UnsignedType>, bulkLoadCount> counts { };
         for (; cursor + (bulkLoadCount * stride) <= end; cursor += (bulkLoadCount * stride)) {
             auto vectorx4 = load4xUnordered(std::bit_cast<const UnsignedType*>(cursor));
@@ -883,7 +883,7 @@ ALWAYS_INLINE size_t count(std::span<const CharacterType> span, NOESCAPE const a
 
     // Per stride iteration (If CharacterType is uint8_t, it is 16).
     // At this point, the remaining size must be smaller than 4 * stride (If CharacterType is uint8_t, it is 64).
-    {
+    if (cursor + stride <= end) {
         auto count = SIMD::splat<UnsignedType>(0);
         for (; cursor + stride <= end; cursor += stride) {
             auto vector = SIMD::load(std::bit_cast<const UnsignedType*>(cursor));

@@ -58,11 +58,70 @@
 #include <wtf/CheckedRef.h>
 #include <wtf/Function.h>
 #include <wtf/JSONValues.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/Stopwatch.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/ThreadSpecific.h>
+#include <wtf/TypeCasts.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/text/WTFString.h>
+
+namespace Inspector {
+
+// A callback can run in a different frame than the one whose agent recorded its async call, and each frame of a process has its own agent,
+// so the async calls being dispatched are shared by all agents of a thread.
+static Vector<Ref<AsyncStackTrace>>& activeAsyncCalls()
+{
+    static NeverDestroyed<ThreadSpecific<Vector<Ref<AsyncStackTrace>>>> s_activeAsyncCalls;
+    return *s_activeAsyncCalls.get();
+}
+
+static void removeActiveAsyncCall(const AsyncStackTrace& asyncStackTrace)
+{
+    auto& activeCalls = activeAsyncCalls();
+    auto index = activeCalls.reverseFindIf([&](const Ref<AsyncStackTrace>& call) {
+        return call.ptr() == &asyncStackTrace;
+    });
+    if (index != notFound)
+        activeCalls.removeAt(index);
+}
+
+class SpecialBreakpoint final : public JSC::Breakpoint {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(SpecialBreakpoint);
+public:
+    static Ref<SpecialBreakpoint> create(const String& condition, ActionsVector&& actions, bool autoContinue, size_t ignoreCount)
+    {
+        return adoptRef(*new SpecialBreakpoint(condition, WTF::move(actions), autoContinue, ignoreCount));
+    }
+
+    DebuggerFrontendDispatcher::Reason pauseReason() const { return m_pauseReason; }
+    RefPtr<JSON::Object> pauseData() const { return m_pauseData; }
+
+    void setPauseReasonAndData(DebuggerFrontendDispatcher::Reason reason, RefPtr<JSON::Object>&& data)
+    {
+        m_pauseReason = reason;
+        m_pauseData = WTF::move(data);
+    }
+
+private:
+    SpecialBreakpoint(const String& condition, ActionsVector&& actions, bool autoContinue, size_t ignoreCount)
+        : JSC::Breakpoint(JSC::noBreakpointID, condition, WTF::move(actions), autoContinue, ignoreCount)
+    {
+    }
+
+    bool isSpecialBreakpoint() const final { return true; }
+
+    // Stays `Other` for the exception and debugger statement breakpoints, which the debugger arms itself.
+    DebuggerFrontendDispatcher::Reason m_pauseReason { DebuggerFrontendDispatcher::Reason::Other };
+    RefPtr<JSON::Object> m_pauseData;
+};
+
+} // namespace Inspector
+
+SPECIALIZE_TYPE_TRAITS_BEGIN(Inspector::SpecialBreakpoint)
+    static bool isType(const JSC::Breakpoint& breakpoint) { return breakpoint.isSpecialBreakpoint(); }
+SPECIALIZE_TYPE_TRAITS_END()
 
 namespace Inspector {
 
@@ -142,8 +201,9 @@ static std::optional<JSC::Breakpoint::Action::Type> breakpointActionTypeForStrin
 }
 
 template <typename T>
-static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& options, Function<T(const String&, JSC::Breakpoint::ActionsVector&&, bool, size_t)> callback)
+static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& optionsMoveIn, Function<T(const String&, JSC::Breakpoint::ActionsVector&&, bool, size_t)> callback)
 {
+    const RefPtr options = WTF::move(optionsMoveIn);
     String condition;
     JSC::Breakpoint::ActionsVector actions;
     bool autoContinue = false;
@@ -163,7 +223,7 @@ static T parseBreakpointOptions(Protocol::ErrorString& errorString, RefPtr<JSON:
                     return { };
                 }
 
-                auto actionTypeString = actionObject->getString("type"_s);
+                String actionTypeString = actionObject->getString("type"_s);
                 if (!actionTypeString) {
                     errorString = "Missing type for item in given actions"_s;
                     return { };
@@ -248,7 +308,7 @@ Ref<JSC::Breakpoint> InspectorDebuggerAgent::ProtocolBreakpoint::createDebuggerB
     return debuggerBreakpoint;
 }
 
-bool InspectorDebuggerAgent::ProtocolBreakpoint::matchesScriptURL(const String& scriptURL) const
+NEVER_INLINE bool InspectorDebuggerAgent::ProtocolBreakpoint::matchesScriptURL(const String& scriptURL) const
 {
     JSC_REMOVABLE_DEFINITION(Inspector, &InspectorDebuggerAgent::ProtocolBreakpoint::matchesScriptURL);
     ASSERT(m_sourceID == JSC::noSourceID);
@@ -262,8 +322,8 @@ bool InspectorDebuggerAgent::ProtocolBreakpoint::matchesScriptURL(const String& 
 
 RefPtr<JSC::Breakpoint> InspectorDebuggerAgent::debuggerBreakpointFromPayload(Protocol::ErrorString& errorString, RefPtr<JSON::Object>&& options)
 {
-    return parseBreakpointOptions<RefPtr<JSC::Breakpoint>>(errorString, WTF::move(options), [] (const String& condition, JSC::Breakpoint::ActionsVector&& actions, bool autoContinue, size_t ignoreCount) {
-        return JSC::Breakpoint::create(JSC::noBreakpointID, condition, WTF::move(actions), autoContinue, ignoreCount);
+    return parseBreakpointOptions<RefPtr<JSC::Breakpoint>>(errorString, WTF::move(options), [](const String& condition, JSC::Breakpoint::ActionsVector&& actions, bool autoContinue, size_t ignoreCount) -> RefPtr<JSC::Breakpoint> {
+        return SpecialBreakpoint::create(condition, WTF::move(actions), autoContinue, ignoreCount);
     });
 }
 
@@ -278,7 +338,10 @@ InspectorDebuggerAgent::InspectorDebuggerAgent(AgentContext& context)
     clearPauseDetails();
 }
 
-InspectorDebuggerAgent::~InspectorDebuggerAgent() = default;
+InspectorDebuggerAgent::~InspectorDebuggerAgent()
+{
+    removeActiveAsyncCalls();
+}
 
 void InspectorDebuggerAgent::didCreateFrontendAndBackend()
 {
@@ -470,8 +533,22 @@ void InspectorDebuggerAgent::didScheduleAsyncCall(JSC::JSGlobalObject* globalObj
     if (!callStack->size())
         return;
 
+    didScheduleAsyncCall(WTF::move(callStack), asyncCallType, callbackId, singleShot, currentParentStackTrace());
+}
+
+void InspectorDebuggerAgent::didScheduleAsyncCall(Ref<ScriptCallStack>&& callStack, AsyncCallType asyncCallType, uint64_t callbackId, bool singleShot, RefPtr<AsyncStackTrace>&& parent)
+{
+    if (!m_asyncStackTraceDepth)
+        return;
+
+    if (!breakpointsActive())
+        return;
+
+    if (!callStack->size())
+        return;
+
     auto identifier = asyncCallIdentifier(asyncCallType, callbackId);
-    auto asyncStackTrace = AsyncStackTrace::create(WTF::move(callStack), singleShot, currentParentStackTrace());
+    auto asyncStackTrace = AsyncStackTrace::create(WTF::move(callStack), singleShot, WTF::move(parent));
 
     m_pendingAsyncCalls.set(identifier, WTF::move(asyncStackTrace));
 }
@@ -508,6 +585,7 @@ void InspectorDebuggerAgent::willDispatchAsyncCall(AsyncCallType asyncCallType, 
 
     asyncStackTrace->willDispatchAsyncCall(m_asyncStackTraceDepth);
 
+    activeAsyncCalls().append(Ref { *asyncStackTrace });
     m_currentAsyncCallIdentifierStack.append(WTF::move(identifier));
 }
 
@@ -523,6 +601,7 @@ void InspectorDebuggerAgent::didDispatchAsyncCall(AsyncCallType asyncCallType, u
 
     asyncStackTrace->didDispatchAsyncCall();
 
+    removeActiveAsyncCall(*asyncStackTrace);
     m_currentAsyncCallIdentifierStack.removeLast(identifier);
 
     if (asyncStackTrace->isPending() || m_currentAsyncCallIdentifierStack.contains(identifier))
@@ -533,11 +612,14 @@ void InspectorDebuggerAgent::didDispatchAsyncCall(AsyncCallType asyncCallType, u
 
 AsyncStackTrace* InspectorDebuggerAgent::currentParentStackTrace() const
 {
-    if (m_currentAsyncCallIdentifierStack.isEmpty())
+    if (!m_asyncStackTraceDepth)
         return nullptr;
 
-    auto identifier = m_currentAsyncCallIdentifierStack.last();
-    return m_pendingAsyncCalls.get(identifier);
+    auto& activeCalls = activeAsyncCalls();
+    if (activeCalls.isEmpty())
+        return nullptr;
+
+    return activeCalls.last().ptr();
 }
 
 static Ref<Protocol::Debugger::Location> buildDebuggerLocation(const JSC::Breakpoint& debuggerBreakpoint)
@@ -614,8 +696,9 @@ Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<JSON::A
     return { { protocolBreakpoint->id(), WTF::move(locations) } };
 }
 
-Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<Protocol::Debugger::Location>>> InspectorDebuggerAgent::setBreakpoint(Ref<JSON::Object>&& location, RefPtr<JSON::Object>&& options)
+Protocol::ErrorStringOr<std::tuple<Protocol::Debugger::BreakpointId, Ref<Protocol::Debugger::Location>>> InspectorDebuggerAgent::setBreakpoint(Ref<JSON::Object>&& locationMoveIn, RefPtr<JSON::Object>&& options)
 {
+    const Ref location = WTF::move(locationMoveIn);
     Protocol::ErrorString errorString;
 
     JSC::SourceID sourceID;
@@ -667,7 +750,7 @@ bool InspectorDebuggerAgent::resolveBreakpoint(const JSC::Debugger::Script& scri
     if (debuggerBreakpoint.lineNumber() < static_cast<unsigned>(script.startLine) || static_cast<unsigned>(script.endLine) < debuggerBreakpoint.lineNumber())
         return false;
 
-    return m_debugger.resolveBreakpoint(debuggerBreakpoint, script.sourceProvider.get());
+    return m_debugger.resolveBreakpoint(debuggerBreakpoint, protect(script.sourceProvider).get());
 }
 
 bool InspectorDebuggerAgent::setBreakpoint(JSC::Breakpoint& debuggerBreakpoint)
@@ -703,7 +786,7 @@ NODELETE static String functionName(JSC::NativeExecutable& nativeExecutable)
 
 NODELETE static String functionName(JSC::FunctionExecutable& functionExecutable)
 {
-    return functionExecutable.ecmaName().string();
+    return functionExecutable.ecmaOrInferredName().string();
 }
 
 NODELETE static String functionName(JSC::CodeBlock& codeBlock)
@@ -1045,8 +1128,9 @@ Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueUntilNextRunLoop()
     return { };
 }
 
-Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueToLocation(Ref<JSON::Object>&& location)
+Protocol::ErrorStringOr<void> InspectorDebuggerAgent::continueToLocation(Ref<JSON::Object>&& locationMoveIn)
 {
+    const Ref location = WTF::move(locationMoveIn);
     Protocol::ErrorString errorString;
 
     if (!assertPaused(errorString))
@@ -1172,7 +1256,7 @@ Protocol::ErrorStringOr<Ref<JSON::ArrayOf<Protocol::Debugger::Location>>> Inspec
         return makeUnexpected("WebAssembly breakpoints are not supported"_s);
 
     auto protocolLocations = JSON::ArrayOf<Protocol::Debugger::Location>::create();
-    m_debugger.forEachBreakpointLocation(startSourceID, scriptIterator->value.sourceProvider.get(), startLineNumber, startColumnNumber, endLineNumber, endColumnNumber, [&] (int lineNumber, int columnNumber) {
+    m_debugger.forEachBreakpointLocation(startSourceID, protect(scriptIterator->value.sourceProvider).get(), startLineNumber, startColumnNumber, endLineNumber, endColumnNumber, [&](int lineNumber, int columnNumber) {
         auto protocolLocation = Protocol::Debugger::Location::create()
             .setScriptId(String::number(startSourceID))
             .setLineNumber(lineNumber)
@@ -1215,17 +1299,13 @@ bool InspectorDebuggerAgent::schedulePauseForSpecialBreakpoint(JSC::Breakpoint& 
     if (!m_debugger.schedulePauseForSpecialBreakpoint(breakpoint))
         return false;
 
-    updatePauseReasonAndData(reason, WTF::move(data));
+    downcast<SpecialBreakpoint>(breakpoint).setPauseReasonAndData(reason, WTF::move(data));
     return true;
 }
 
 bool InspectorDebuggerAgent::cancelPauseForSpecialBreakpoint(JSC::Breakpoint& breakpoint)
 {
-    if (!m_debugger.cancelPauseForSpecialBreakpoint(breakpoint))
-        return false;
-
-    clearPauseDetails();
-    return true;
+    return m_debugger.cancelPauseForSpecialBreakpoint(breakpoint);
 }
 
 Protocol::ErrorStringOr<void> InspectorDebuggerAgent::pause()
@@ -1455,8 +1535,9 @@ Protocol::ErrorStringOr<std::tuple<Ref<Protocol::Runtime::RemoteObject>, std::op
     return { { result.releaseNonNull(), WTF::move(wasThrown), WTF::move(savedResultIndex) } };
 }
 
-Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const String& url, bool shouldBlackbox, std::optional<bool>&& optionalCaseSensitive, std::optional<bool>&& optionalIsRegex, RefPtr<JSON::Array>&& protocolSourceRanges)
+Protocol::ErrorStringOr<void> InspectorDebuggerAgent::setShouldBlackboxURL(const String& url, bool shouldBlackbox, std::optional<bool>&& optionalCaseSensitive, std::optional<bool>&& optionalIsRegex, RefPtr<JSON::Array>&& protocolSourceRangesMoveIn)
 {
+    const RefPtr protocolSourceRanges = WTF::move(protocolSourceRangesMoveIn);
     if (url.isEmpty())
         return makeUnexpected("URL must not be empty"_s);
 
@@ -1746,7 +1827,7 @@ void InspectorDebuggerAgent::willCallNativeExecutable(JSC::CallFrame* callFrame)
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     breakProgram(DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData), m_symbolicBreakpoints[index].specialBreakpoint.copyRef());
 }
@@ -1820,7 +1901,7 @@ void InspectorDebuggerAgent::willCallInternalFunction(JSC::InternalFunction& int
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     breakProgram(DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData), m_symbolicBreakpoints[index].specialBreakpoint.copyRef());
 }
@@ -1908,7 +1989,7 @@ void InspectorDebuggerAgent::willEnter(JSC::CallFrame* callFrame)
     ASSERT(m_symbolicBreakpoints[index].specialBreakpoint);
 
     auto pauseData = JSON::Object::create();
-    pauseData->setString("name"_s, symbol);
+    pauseData->setString("name"_s, symbol.impl());
 
     schedulePauseForSpecialBreakpoint(*m_symbolicBreakpoints[index].specialBreakpoint, DebuggerFrontendDispatcher::Reason::FunctionCall, WTF::move(pauseData));
 }
@@ -1947,15 +2028,21 @@ void InspectorDebuggerAgent::didPause(JSC::JSGlobalObject* globalObject, JSC::De
 
     auto injectedScript = injectedScriptManager().injectedScriptFor(m_pausedGlobalObject);
 
+    RefPtr pausingBreakpoint = m_debugger.pausingBreakpoint();
+    if (pausingBreakpoint && pausingBreakpoint.get() == m_continueToLocationDebuggerBreakpoint.get())
+        pausingBreakpoint = nullptr;
+
+    RefPtr specialBreakpoint = dynamicDowncast<SpecialBreakpoint>(pausingBreakpoint.get());
+    if (specialBreakpoint && specialBreakpoint->pauseReason() != DebuggerFrontendDispatcher::Reason::Other)
+        updatePauseReasonAndData(specialBreakpoint->pauseReason(), specialBreakpoint->pauseData());
+
     // If a high level pause pause reason is not already set, try to infer a reason from the debugger.
     if (m_pauseReason == DebuggerFrontendDispatcher::Reason::Other) {
         switch (m_debugger.reasonForPause()) {
-        case JSC::Debugger::PausedForBreakpoint: {
-            auto debuggerBreakpointId = m_debugger.pausingBreakpointID();
-            if (!m_continueToLocationDebuggerBreakpoint || debuggerBreakpointId != m_continueToLocationDebuggerBreakpoint->id())
-                updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(debuggerBreakpointId));
+        case JSC::Debugger::PausedForBreakpoint:
+            if (pausingBreakpoint)
+                updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(pausingBreakpoint->id()));
             break;
-        }
         case JSC::Debugger::PausedForDebuggerStatement:
             updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::DebuggerStatement, nullptr);
             break;
@@ -1995,15 +2082,14 @@ void InspectorDebuggerAgent::didPause(JSC::JSGlobalObject* globalObject, JSC::De
         updatePauseReasonAndData(m_pauseReason, nullptr);
 
         RefPtr<JSON::Object> data;
-        if (auto debuggerBreakpointId = m_debugger.pausingBreakpointID()) {
-            ASSERT(!m_continueToLocationDebuggerBreakpoint || debuggerBreakpointId != m_continueToLocationDebuggerBreakpoint->id());
+        if (pausingBreakpoint && pausingBreakpoint->isLinked()) {
             data = JSON::Object::create();
-            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(DebuggerFrontendDispatcher::Reason::Breakpoint));
-            if (auto pauseReason = buildBreakpointPauseReason(debuggerBreakpointId))
+            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(DebuggerFrontendDispatcher::Reason::Breakpoint).impl());
+            if (auto pauseReason = buildBreakpointPauseReason(pausingBreakpoint->id()))
                 data->setValue("originalData"_s, pauseReason.releaseNonNull());
         } else if (m_lastPauseData) {
             data = JSON::Object::create();
-            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(m_lastPauseReason));
+            data->setString("originalReason"_s, Protocol::Helpers::getEnumConstantValue(m_lastPauseReason).impl());
             data->setValue("originalData"_s, m_lastPauseData.releaseNonNull());
         }
         updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::BlackboxedScript, WTF::move(data));
@@ -2096,9 +2182,13 @@ void InspectorDebuggerAgent::didContinue()
         m_frontendDispatcher->resumed();
 }
 
-void InspectorDebuggerAgent::didDeferBreakpointPause(JSC::BreakpointID breakpointId)
+void InspectorDebuggerAgent::didStepEndInAnotherDebugger()
 {
-    updatePauseReasonAndData(DebuggerFrontendDispatcher::Reason::Breakpoint, buildBreakpointPauseReason(breakpointId));
+    if (m_conditionToDispatchResumed != ShouldDispatchResumed::WhenIdle)
+        return;
+
+    m_conditionToDispatchResumed = ShouldDispatchResumed::No;
+    m_frontendDispatcher->resumed();
 }
 
 void InspectorDebuggerAgent::didDropPauseAtNextOpportunity()
@@ -2115,7 +2205,10 @@ void InspectorDebuggerAgent::breakProgram(DebuggerFrontendDispatcher::Reason rea
     if (!m_debugger.canBreakProgram())
         return;
 
-    updatePauseReasonAndData(reason, WTF::move(data));
+    if (specialBreakpoint)
+        downcast<SpecialBreakpoint>(*specialBreakpoint).setPauseReasonAndData(reason, WTF::move(data));
+    else
+        updatePauseReasonAndData(reason, WTF::move(data));
 
     m_debugger.breakProgram(WTF::move(specialBreakpoint));
 }
@@ -2255,8 +2348,17 @@ void InspectorDebuggerAgent::clearExceptionValue()
     }
 }
 
+void InspectorDebuggerAgent::removeActiveAsyncCalls()
+{
+    for (auto& identifier : m_currentAsyncCallIdentifierStack) {
+        if (auto asyncStackTrace = m_pendingAsyncCalls.get(identifier))
+            removeActiveAsyncCall(*asyncStackTrace);
+    }
+}
+
 void InspectorDebuggerAgent::clearAsyncStackTraceData()
 {
+    removeActiveAsyncCalls();
     m_pendingAsyncCalls.clear();
     m_currentAsyncCallIdentifierStack.clear();
 

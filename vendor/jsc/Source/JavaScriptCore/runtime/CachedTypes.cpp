@@ -56,7 +56,7 @@
 #include <wtf/Packed.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/AtomStringImpl.h>
-#include <wtf/text/AtomStringTable.h>
+#include <wtf/text/SymbolRegistry.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -432,7 +432,7 @@ DecoderStringTable::DecoderStringTable(std::span<const uint8_t> bytes)
 
 DecoderStringTable::~DecoderStringTable()
 {
-    // One per VM: a Worker that exits must give back the references it took on its thread's atoms.
+    // One per VM: a Worker that exits must give back the references it took on atoms.
     for (uint32_t i = 0; i < m_count; ++i) {
         if (m_slots[i] && !isCell(m_slots[i]))
             impl(m_slots[i])->deref();
@@ -480,7 +480,6 @@ DecoderStringTable::Record DecoderStringTable::record(uint32_t ordinal) const
     Record result;
     result.length = header[0] & 0x7fffffffu;
     result.is8Bit = header[0] >> 31;
-    static_assert(recordHashOffset == sizeof(header[0]));
     result.hash = header[1];
     result.characters = std::bit_cast<const uint8_t*>(header + 2);
     size_t byteLength = static_cast<size_t>(result.length) * (result.is8Bit ? sizeof(Latin1Character) : sizeof(char16_t));
@@ -543,22 +542,12 @@ ALWAYS_INLINE void DecoderStringTable::prefetchTarget(uint32_t ordinal) const
         __builtin_prefetch(m_bytes.data() + offset); // the record
 }
 
-ALWAYS_INLINE void DecoderStringTable::prefetchLookup(AtomStringTable& atoms, uint32_t ordinal) const
+ALWAYS_INLINE void DecoderStringTable::prefetchLookup(uint32_t ordinal) const
 {
     if (ordinal >= m_count)
         return;
-    if (uintptr_t slot = m_slots[ordinal]) {
-        if (isCell(slot))
-            __builtin_prefetch(impl(slot), 1); // atomFor's isAtom() and ref()
-        return;
-    }
-    size_t offset = offsets()[ordinal];
-    if (offset > m_bytes.size() || m_bytes.size() - offset < recordHashOffset + sizeof(uint32_t))
-        return;
-    uint32_t hash;
-    std::memcpy(&hash, m_bytes.data() + offset + recordHashOffset, sizeof(hash)); // without record()'s checks: a bad record only wastes a prefetch here
-    if (AtomStringImpl::isValidPrecomputedHash(hash))
-        atoms.table().prefetchForHash(hash);
+    if (uintptr_t slot = m_slots[ordinal]; isCell(slot))
+        __builtin_prefetch(impl(slot), 1); // atomFor's isAtom() and ref()
 }
 
 #if USE(BUN_JSC_ADDITIONS)
@@ -576,11 +565,10 @@ static ALWAYS_INLINE void prefetchStringTargets(const DecoderStringTable& table,
         table.prefetchTarget<use>(ordinalAt(i));
 }
 template<typename OrdinalAt>
-static ALWAYS_INLINE void prefetchStringLookups(VM& vm, const DecoderStringTable& table, unsigned begin, unsigned end, const OrdinalAt& ordinalAt)
+static ALWAYS_INLINE void prefetchStringLookups(const DecoderStringTable& table, unsigned begin, unsigned end, const OrdinalAt& ordinalAt)
 {
-    AtomStringTable& atoms = *vm.atomStringTable();
     for (unsigned i = begin; i < end; ++i)
-        table.prefetchLookup(atoms, ordinalAt(i));
+        table.prefetchLookup(ordinalAt(i));
 }
 #endif
 
@@ -592,7 +580,7 @@ enum class HeadPrefetch : uint8_t { None, Slots, All };
 // decodeAt(i) over [0, size) a prefetchWindow at a time: a window's slots are prefetched while the previous window
 // decodes (the first window's up front), its targets and, For::Atom, lookups in bursts right before it.
 template<DecoderStringTable::PrefetchFor use, typename OrdinalAt, typename DecodeAt>
-static ALWAYS_INLINE void decodeWithStringPrefetch(VM& vm, const DecoderStringTable& table, unsigned size, HeadPrefetch head, const OrdinalAt& ordinalAt, const DecodeAt& decodeAt)
+static ALWAYS_INLINE void decodeWithStringPrefetch(const DecoderStringTable& table, unsigned size, HeadPrefetch head, const OrdinalAt& ordinalAt, const DecodeAt& decodeAt)
 {
     constexpr unsigned window = DecoderStringTable::prefetchWindow;
     if (head == HeadPrefetch::None)
@@ -602,9 +590,7 @@ static ALWAYS_INLINE void decodeWithStringPrefetch(VM& vm, const DecoderStringTa
         if (begin || head != HeadPrefetch::All) {
             prefetchStringTargets<use>(table, begin, end, ordinalAt);
             if constexpr (use == DecoderStringTable::PrefetchFor::Atom)
-                prefetchStringLookups(vm, table, begin, end, ordinalAt);
-            else
-                UNUSED_PARAM(vm);
+                prefetchStringLookups(table, begin, end, ordinalAt);
         }
         if (end < size)
             prefetchStringSlots(table, end, std::min(size, end + window), ordinalAt);
@@ -620,12 +606,10 @@ Ref<AtomStringImpl> DecoderStringTable::atomFor(VM& vm, uint32_t ordinal)
 {
     RELEASE_ASSERT(ordinal < m_count);
     uintptr_t& slot = m_slots[ordinal];
-    m_atomForCalls++;
     if (slot) [[likely]] {
         StringImpl* existing = impl(slot);
         if (existing->isAtom()) [[likely]]
             return *static_cast<AtomStringImpl*>(existing);
-        m_atomsPromoted++;
         Ref<AtomStringImpl> atom = AtomStringImpl::add(existing).releaseNonNull(); // makes `existing` the atom unless one already exists
         if (atom.ptr() != existing) {
             if (isCell(slot))
@@ -638,7 +622,6 @@ Ref<AtomStringImpl> DecoderStringTable::atomFor(VM& vm, uint32_t ordinal)
         }
         return atom;
     }
-    m_atomsCreated++;
     Record r = record(ordinal);
     Ref<AtomStringImpl> atom = r.is8Bit
         ? atomize(std::span { std::bit_cast<const Latin1Character*>(r.characters), r.length }, r.hash)
@@ -1665,11 +1648,6 @@ protected:
     }
 
     template<typename T>
-#if CPU(ARM64) && CPU(ADDRESS32)
-    // FIXME: Remove this once it's no longer needed and LLVM doesn't miscompile us:
-    // <rdar://problem/49792205>
-    __attribute__((optnone))
-#endif
     T* allocate(Encoder& encoder, unsigned size = 1)
     {
         static_assert(PayloadType<T>);
@@ -2216,7 +2194,7 @@ public:
                 if (!kept)
                     return;
                 map.reserveInitialCapacity(kept);
-                decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::Atom>(decoder.vm(), *table, size, HeadPrefetch::Slots, ordinalAt, [&](unsigned i) { decodeEntry(entries[i]); });
+                decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::Atom>(*table, size, HeadPrefetch::Slots, ordinalAt, [&](unsigned i) { decodeEntry(entries[i]); });
                 return;
             }
         }
@@ -2330,14 +2308,14 @@ public:
             if (m_isRegistered) {
                 String str(buffer);
                 if (m_isPrivate)
-                    symbol = static_cast<SymbolImpl*>(&protect(vm.privateSymbolRegistry())->symbolForKey(str).leakRef());
+                    symbol = static_cast<SymbolImpl*>(&SymbolRegistry::privateSymbolForKey(*str.impl()).leakRef());
                 else
-                    symbol = static_cast<SymbolImpl*>(&protect(vm.symbolRegistry())->symbolForKey(str).leakRef());
+                    symbol = static_cast<SymbolImpl*>(&SymbolRegistry::symbolForKey(*str.impl()).leakRef());
             } else {
                 if (m_isWellKnownSymbol)
-                    symbol = vm.propertyNames->builtinNames().lookUpWellKnownSymbol(buffer);
+                    symbol = BuiltinNames::singleton().lookUpWellKnownSymbol(buffer);
                 else
-                    symbol = vm.propertyNames->builtinNames().lookUpPrivateName(buffer);
+                    symbol = vm.lookUpPrivateName(buffer);
                 RELEASE_ASSERT(symbol);
                 symbol->ref();
             }
@@ -2863,7 +2841,7 @@ public:
         if (!isNewAllocation)
             return decoder.handleForTDZEnvironment(environment);
         bool isNewEntry;
-        CompactTDZEnvironmentMap::Handle handle = decoder.vm().m_compactVariableMap->get(environment, isNewEntry);
+        CompactTDZEnvironmentMap::Handle handle = protect(decoder.vm().m_compactVariableMap)->get(environment, isNewEntry);
         if (!isNewEntry) {
             decoder.addFinalizer([=] {
                 delete environment;
@@ -3210,8 +3188,8 @@ public:
 
         if (auto* string = dynamicDowncast<JSString>(cell)) {
             auto str = string->tryGetValue();
-            RELEASE_ASSERT(str.data.impl()); // constants are never unresolved ropes; a failed resolution must not be encoded as garbage
-            StringImpl& impl = *str.data.impl();
+            RELEASE_ASSERT(str->get()); // constants are never unresolved ropes; a failed resolution must not be encoded as garbage
+            StringImpl& impl = *str->get();
             if (!encoder.externalStrings() && this->tryEncodeInlineString(impl))
                 return Kind::String;
             if (this->tryEncodeExternalString(encoder, impl))
@@ -3270,11 +3248,11 @@ public:
             return this->buffer<CachedSymbolTable>()->decode(decoder);
         case Kind::String:
             if (this->hasInlineString())
-                return jsOwnedString(decoder.vm(), String { this->inlineString(decoder) });
+                return jsOwnedString(decoder.vm(), this->inlineString(decoder).get());
             if (this->hasExternalString())
                 return decoder.jsStringForExternalString(this->externalStringOrdinal());
             // A constant becomes a JSString; it does not have to be an atom, so skip the atom table.
-            return jsString(decoder.vm(), this->buffer<CachedUniquedStringImpl>()->decodePlainString(decoder));
+            return jsString(decoder.vm(), this->buffer<CachedUniquedStringImpl>()->decodePlainString(decoder).releaseImpl());
         case Kind::ImmutableButterfly:
             return this->buffer<CachedImmutableButterfly>()->decode(decoder);
         case Kind::RegExp:
@@ -3335,7 +3313,7 @@ struct CachedJSValuePool {
         if (const DecoderStringTable* table = decoder.stringsToPrefetch()) {
             // jsStringFor reads the slot and returns the cell it holds without touching it, or else reads the record
             // (and the StringImpl an identifier left there, if any): two hops, no atom table.
-            decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::JSString>(decoder.vm(), *table, count, head, stringOrdinals(pool, count), [&](unsigned i) {
+            decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::JSString>(*table, count, head, stringOrdinals(pool, count), [&](unsigned i) {
                 out[i].set(decoder.vm(), owner, slot[i].decode(decoder, static_cast<CachedJSValue::Kind>(pool[i])));
             });
             return;
@@ -3463,7 +3441,7 @@ static ALWAYS_INLINE void decodeArrayFromTail(Decoder& decoder, HeadPrefetch hea
 #if USE(BUN_JSC_ADDITIONS)
     if constexpr (requires { buffer[0].externalStringOrdinal(); }) {
         if (const DecoderStringTable* table = decoder.stringsToPrefetch()) {
-            decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::Atom>(decoder.vm(), *table, size, head, stringOrdinals(buffer), [&](unsigned i) {
+            decodeWithStringPrefetch<DecoderStringTable::PrefetchFor::Atom>(*table, size, head, stringOrdinals(buffer), [&](unsigned i) {
                 ::JSC::decode(decoder, buffer[i], out[i], args...);
             });
             return;
@@ -3491,7 +3469,7 @@ public:
 
     SourceOrigin decode(Decoder& decoder) const
     {
-        return SourceOrigin { URL({ }, m_string.decode(decoder)) };
+        return SourceOrigin { URL({ }, m_string.decode(decoder).impl()) };
     }
 
 private:
@@ -3957,6 +3935,7 @@ public:
         Updatable = 1 << 5, // implies both code block slots
         HasCapturedVariables = 1 << 6,
         IsClass = 1 << 7, // so isClass() never needs the rare data
+        IsInferredName = 1 << 8, // the name slot holds an inferred name, so ecmaName() is null and never needs the slot
         ParseModeShift = 16, // 8 bits
     };
 
@@ -4482,8 +4461,8 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::decode(Decoder& decoder, Unli
 {
     const Layout& layout = tail.layout;
     // See prefetchStringTableSlots(): the constant pool's and the identifier table's first windows had their slots
-    // prefetched before the cell was constructed. Their targets go now, ahead of the atom-table reserve and the pool's
-    // allocation; the identifiers' lookups after the pool, ahead of the rest.
+    // prefetched before the cell was constructed. Their targets go now, ahead of the pool's allocation; the identifiers'
+    // lookups after the pool, ahead of the rest.
     const DecoderStringTable* strings = decoder.stringsToPrefetch();
 #if USE(BUN_JSC_ADDITIONS)
     auto identifierOrdinals = stringOrdinals(at<CachedIdentifier>(layout, layout.identifiers));
@@ -4494,17 +4473,13 @@ ALWAYS_INLINE void CachedCodeBlock<CodeBlockType>::decode(Decoder& decoder, Unli
         prefetchStringTargets<DecoderStringTable::PrefetchFor::Atom>(*strings, 0, identifiersHead, identifierOrdinals);
     }
 #endif
-    // Let the atom table grow once for this block rather than as its identifiers trickle in. With a shared string table
-    // string constants never enter it (jsStringFor) and most identifiers are already atoms after the first modules.
-    if (unsigned expected = strings ? strings->expectedAtomTableInserts(layout.identifiers.count) : layout.identifiers.count + layout.constants.count; expected >= 64)
-        AtomStringImpl::reserveCapacityForCurrentThread(expected);
     if (layout.constants.count) {
         codeBlock.m_constantRegisters = FixedVector<WriteBarrier<Unknown>>(layout.constants.count);
         CachedJSValuePool::decode(decoder, at<uint8_t>(layout, layout.constants), layout.constants.count, codeBlock.m_constantRegisters.mutableSpan().data(), &codeBlock, strings ? HeadPrefetch::All : HeadPrefetch::None);
     }
 #if USE(BUN_JSC_ADDITIONS)
     if (strings)
-        prefetchStringLookups(decoder.vm(), *strings, 0, identifiersHead, identifierOrdinals);
+        prefetchStringLookups(*strings, 0, identifiersHead, identifierOrdinals);
 #endif
     decodeArrayFromTail<SourceCodeRepresentation>(decoder, at<SourceCodeRepresentation>(layout, layout.constantsSourceCodeRepresentation), layout.constantsSourceCodeRepresentation.count, codeBlock.m_constantsSourceCodeRepresentation);
 #if USE(BUN_JSC_ADDITIONS)
@@ -4725,8 +4700,10 @@ uint32_t CachedFunctionExecutable::headerFor(const UnlinkedFunctionExecutable& e
         header |= HasCapturedVariables;
     if (executable.isClass())
         header |= IsClass;
-    if (!executable.ecmaName().isNull())
+    if (!executable.ecmaOrInferredName().isNull())
         header |= HasName;
+    if (executable.m_isInferredName)
+        header |= IsInferredName;
     if (executable.m_members.live().parentScopeTDZVariables)
         header |= HasTDZ;
     if (executable.m_members.live().rareData)
@@ -4837,10 +4814,10 @@ std::optional<uint32_t> UnlinkedFunctionExecutable::firstClassElementOffsetWitho
 void UnlinkedFunctionExecutable::materializeDeferredNameSlow() const
 {
     ASSERT(m_nameIsDeferred && m_membersAreDeferred);
-    ASSERT(!isCompilationThread() && !Thread::mayBeGCThread() && Thread::currentSingleton().atomStringTable() == vm().atomStringTable());
+    ASSERT(!isCompilationThread() && !Thread::mayBeGCThread());
     auto* self = const_cast<UnlinkedFunctionExecutable*>(this);
     auto v = m_members.pending().record->slotsView();
-    self->m_ecmaName = v.name->decode(*m_members.pending().decoder);
+    self->m_ecmaOrInferredName = v.name->decode(*m_members.pending().decoder);
     WTF::atomicStore<MemoryOrder::Release>(&self->m_nameIsDeferred, false); // tryGetEcmaNameConcurrently()
     if (!v.tdz && !v.rareData && !m_scalarsAreDeferred)
         materializeDeferredMembersSlow(); // nothing else is in the record, so let go of the Decoder now
@@ -4852,9 +4829,9 @@ String UnlinkedFunctionExecutable::ecmaNameWithoutGCSlow() const
     ASSERT(!isCompilationThread()); // not synchronized with the mutator's materializeDeferredMembersSlow: use tryGetEcmaNameConcurrently()
     if (!vm().heap.currentThreadIsDoingGCWork()) {
         materializeDeferredNameSlow();
-        return m_ecmaName.string();
+        return m_ecmaOrInferredName.string();
     }
-    // ErrorInstance::computeErrorInfo under Heap::runEndPhase (world stopped, the thread's atom string table cleared):
+    // ErrorInstance::computeErrorInfo under Heap::runEndPhase (world stopped, not necessarily on the mutator's thread):
     // copy the name out of the record instead of materializing (atomizing) it.
     return m_members.pending().record->slotsView().name->decodePlainString(*m_members.pending().decoder);
 }
@@ -4939,7 +4916,7 @@ ALWAYS_INLINE void CachedFunctionExecutable::encode(Encoder& encoder, const Unli
     if (rareData)
         rareData->encode(encoder, executable.m_members.live().rareData.get());
     if (name)
-        name->encode(encoder, executable.ecmaName());
+        name->encode(encoder, executable.ecmaOrInferredName());
     if (tdz)
         tdz->encode(encoder, executable.m_members.live().parentScopeTDZVariables);
 
@@ -5014,6 +4991,7 @@ ALWAYS_INLINE UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(Decoder& de
     m_features = scalars.features;
     m_lexicallyScopedFeatures = scalars.lexicallyScopedFeatures;
     m_isClass = !!(v.header & CachedFunctionExecutable::IsClass);
+    m_isInferredName = !!(v.header & CachedFunctionExecutable::IsInferredName);
     if (defer) {
         m_members.defer(decoder, cachedExecutable);
         m_scalarsAreDeferred = true;
@@ -5023,7 +5001,7 @@ ALWAYS_INLINE UnlinkedFunctionExecutable::UnlinkedFunctionExecutable(Decoder& de
         v.rareData = nullptr;
     }
     if (v.name)
-        m_ecmaName = v.name->decode(decoder);
+        m_ecmaOrInferredName = v.name->decode(decoder);
     if (v.tdz)
         m_members.live().parentScopeTDZVariables = v.tdz->decode(decoder);
     if (v.rareData) {
@@ -5290,6 +5268,11 @@ public:
         m_flags = key.m_flags.m_flags;
         m_hash = key.hash();
         m_functionConstructorParametersEndPosition = key.m_functionConstructorParametersEndPosition;
+#if USE(BUN_JSC_ADDITIONS)
+        // Not stored: see withScopeTaint().
+        m_flags ^= withScopeTaint(key);
+        m_hash ^= withScopeTaint(key);
+#endif
     }
 
     void decode(Decoder& decoder, SourceCodeKey& key) const
@@ -5301,15 +5284,32 @@ public:
         key.m_functionConstructorParametersEndPosition = m_functionConstructorParametersEndPosition;
     }
 
+    // The key that a lookup with `lookup` finds the payload under: the stored key, with the with-scope taint if `lookup` has it.
+    void decode(Decoder& decoder, SourceCodeKey& key, const SourceCodeKey& lookup) const
+    {
+        decode(decoder, key);
+        key.m_flags.m_flags |= withScopeTaint(lookup);
+        key.m_hash ^= withScopeTaint(lookup);
+    }
+
     bool scalarsMatch(const SourceCodeKey& key) const
     {
-        return m_hash == key.hash()
+        unsigned taint = withScopeTaint(key);
+        return m_hash == (key.hash() ^ taint)
             && m_sourceCode.length() == static_cast<int64_t>(key.length())
-            && m_flags == key.m_flags.m_flags
+            && m_flags == (key.m_flags.m_flags ^ taint)
             && m_functionConstructorParametersEndPosition == key.m_functionConstructorParametersEndPosition;
     }
 
 private:
+    // The bit of a key's flags, and so of its hash, that says the code has the with-scope taint
+    // (SourceCodeFlags::taintedByWithScope). A payload stores its key without the bit, and a key is compared with the
+    // stored one without it. So a payload is decoded for a key of either kind, and the code block that comes out says
+    // which kind of code it is (UnlinkedGlobalCodeBlock::lexicallyScopedFeatures). That way an embedder that was given
+    // a payload for a source (node:vm's cachedData) accepts it whether or not the realm that made it had a scope
+    // extension. Who needs code of one kind looks at the block: the CodeCache does (CodeCacheMap::fetchFromDiskImpl).
+    static unsigned withScopeTaint(const SourceCodeKey& key) { return key.m_flags.m_flags & SourceCodeFlags::taintedByWithScope; }
+
     CachedUnlinkedSourceCode m_sourceCode;
     CachedString m_name;
     unsigned m_flags;
@@ -5346,7 +5346,10 @@ protected:
     // are gone (opcode numbering), the opcodes that create a generator name its number of frame slots, and the two opcodes of 16
     // name slots of the generator. op_iterator_open says whether it is stepped at once (328716@main).
     // 18: the third argument of @importModule is the phase of the import (a ModulePhase), not whether it is deferred.
-    static constexpr uint32_t cachedTypesFormatRevision = 18;
+    // 19: CachedFunctionExecutable::IsInferredName (329740@main): a function executable's name slot may hold a name inferred
+    // from the property the function is assigned to, which is not the function's name. Upstream's link-time constant
+    // functionProtoToString (329149@main; the numbering of the link-time constants after it).
+    static constexpr uint32_t cachedTypesFormatRevision = 19;
     static uint32_t currentCacheVersion() { return computeJSCBytecodeCacheVersion() ^ (cachedTypesFormatRevision * 0x9E3779B9u); }
 
     GenericCacheEntry(Encoder& encoder, CachedCodeBlockTag tag)
@@ -5401,7 +5404,7 @@ private:
     bool isStillValid(Decoder& decoder, const SourceCodeKey& key) const
     {
         SourceCodeKey decodedKey;
-        m_key.decode(decoder, decodedKey);
+        m_key.decode(decoder, decodedKey, key);
         return decodedKey == key;
     }
 
@@ -5409,7 +5412,7 @@ private:
     {
         ASSERT(tag() == CachedCodeBlockTypeImpl<UnlinkedCodeBlockType>::tag);
         SourceCodeKey decodedKey;
-        m_key.decode(decoder, decodedKey);
+        m_key.decode(decoder, decodedKey, key);
         if (decodedKey != key)
             return nullptr;
         return m_codeBlock.decode(decoder);

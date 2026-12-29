@@ -39,19 +39,19 @@ static constexpr size_t maxCrashOutputLinesShown = 10;
 
 static void collectDirectoryTestFiles(const String& directory, Vector<String>& enclosingDirectories, Vector<String>& files)
 {
-    String realPath = FileSystem::realPath(directory);
+    String realPath = FileSystem::realPath(directory.impl());
     if (enclosingDirectories.contains(realPath))
         return;
     enclosingDirectories.append(WTF::move(realPath));
 
-    Vector<String> names = FileSystem::listDirectory(directory);
+    Vector<RefPtr<StringImpl>> names = FileSystem::listDirectory(directory.impl());
     std::ranges::sort(names, codePointCompareLessThan);
-    for (const String& name : names) {
+    for (const RefPtr<StringImpl>& name : names) {
         String path = FileSystem::pathByAppendingComponent(directory, name);
-        std::optional<FileSystem::FileType> type = FileSystem::fileTypeFollowingSymlinks(path);
+        std::optional<FileSystem::FileType> type = FileSystem::fileTypeFollowingSymlinks(path.impl());
         if (type == FileSystem::FileType::Directory)
             collectDirectoryTestFiles(path, enclosingDirectories, files);
-        else if (type == FileSystem::FileType::Regular && name.endsWith(".ir"_s))
+        else if (type == FileSystem::FileType::Regular && endsWith(name, ".ir"_s))
             files.append(WTF::move(path));
     }
 
@@ -63,7 +63,7 @@ static Vector<String> collectTestFiles(const TestRunRequest& request)
     Vector<String> files;
     Vector<String> enclosingDirectories;
     for (const String& path : request.paths) {
-        if (FileSystem::fileTypeFollowingSymlinks(path) == FileSystem::FileType::Directory)
+        if (FileSystem::fileTypeFollowingSymlinks(path.impl()) == FileSystem::FileType::Directory)
             collectDirectoryTestFiles(path, enclosingDirectories, files);
         else
             files.append(path.isolatedCopy());
@@ -413,16 +413,16 @@ Vector<TestFailure> runTestText(String&& text, Vector<RunOutput>* outputs, const
 
 static Vector<TestFailure> runOneFile(const String& path, Vector<RunOutput>* outputs, const TestVariant& variant, std::optional<TestTodo>* todo)
 {
-    std::optional<Vector<uint8_t>> bytes = FileSystem::readEntireFile(path);
+    std::optional<Vector<uint8_t>> bytes = FileSystem::readEntireFile(path.impl());
     if (!bytes) {
-        bool exists = !!FileSystem::fileTypeFollowingSymlinks(path);
+        bool exists = !!FileSystem::fileTypeFollowingSymlinks(path.impl());
         return { TestFailure { 1, exists ? "is empty or cannot be read"_s : "no such file or folder"_s } };
     }
 
     String text = String::fromUTF8(bytes->span());
     if (text.isNull())
         return { TestFailure { 1, "is not UTF-8"_s } };
-    return runTestText(WTF::move(text), outputs, variant, todo, FileSystem::parentPath(path));
+    return runTestText(WTF::move(text), outputs, variant, todo, FileSystem::parentPath(path.impl()));
 }
 
 enum class FileOutcome : uint8_t { Passed, Failed, Todo };

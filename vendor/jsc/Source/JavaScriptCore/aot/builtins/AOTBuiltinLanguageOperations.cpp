@@ -82,7 +82,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTToObject, JSCell*, (Instance* instance, Enc
     JSValue value = JSValue::decode(encodedValue);
     if (value.isUndefinedOrNull()) [[unlikely]] {
         if (String text = ProgramStrings::text(instance->tables(), Typed::StringID(message)); !text.isEmpty()) {
-            throwException(globalObject, scope, createTypeError(globalObject, text));
+            throwException(globalObject, scope, createTypeError(globalObject, text.impl()));
             OPERATION_RETURN(scope, nullptr);
         }
     }

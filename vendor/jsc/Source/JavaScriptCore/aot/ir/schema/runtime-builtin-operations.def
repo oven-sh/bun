@@ -126,6 +126,7 @@ runtime StringReverseFindLiteral16 : size_t (const char16_t* characters, uint32_
 runtime StringEqualsLiteral : size_t (JSCell* string, uint32_t text) ; reads(all)
 runtime StringEqualsCharacters : size_t (JSCell* string, uint64_t placeAndLength) ; reads(all)
 runtime StringEqualsLiteralInRegister : size_t (JSCell* string, uint64_t text) ; reads(all)
+runtime AtomOfName : size_t (uint64_t placeOfSlot) ; reads(AllocatorState) writes(AllocatorState)
 runtime StringIndexOfLiteral, StringLastIndexOfLiteral : size_t (JSCell* string, uint32_t text, int32_t position) ; RuntimeCreatesString
 runtime StringIndexOfCharacter : size_t (JSCell* string, uint32_t character, int32_t position) ; RuntimeCreatesString
 runtime StringsAreEqual : size_t (JSCell* first, JSCell* second) ; reads(all) writes(StringStorage, AllocatorState, RuntimeState) collects

@@ -358,7 +358,7 @@ public:
     DFG::ExitProfile& exitProfile() LIFETIME_BOUND { return m_exitProfile; }
 #endif
 
-    UnlinkedMetadataTable& metadata() { return m_metadata.get(); }
+    UnlinkedMetadataTable& metadata() LIFETIME_BOUND { return m_metadata.get(); }
 
     size_t metadataSizeInBytes()
     {
@@ -509,7 +509,13 @@ public:
         unsigned m_privateBrandRequirement : 1;
     };
 
-    int outOfLineJumpOffset(JSInstructionStream::Offset);
+    ALWAYS_INLINE int outOfLineJumpOffset(JSInstructionStream::Offset bytecodeOffset)
+    {
+        ASSERT(m_rareData && m_rareData->m_outOfLineJumpTargets.contains(bytecodeOffset));
+        if (!m_rareData)
+            return 0;
+        return m_rareData->m_outOfLineJumpTargets.get(bytecodeOffset);
+    }
     int outOfLineJumpOffset(const JSInstructionStream::Ref& instruction)
     {
         return outOfLineJumpOffset(instruction.offset());

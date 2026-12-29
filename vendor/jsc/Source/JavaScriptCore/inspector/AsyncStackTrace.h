@@ -45,7 +45,7 @@ public:
         Canceled,
     };
 
-    static Ref<AsyncStackTrace> create(Ref<ScriptCallStack>&&, bool singleShot, RefPtr<AsyncStackTrace> parent);
+    JS_EXPORT_PRIVATE static Ref<AsyncStackTrace> create(Ref<ScriptCallStack>&&, bool singleShot, RefPtr<AsyncStackTrace> parent);
 
     NODELETE bool isPending() const;
     NODELETE bool isLocked() const;
@@ -55,7 +55,7 @@ public:
     JS_EXPORT_PRIVATE bool topCallFrameIsBoundary() const;
     bool truncated() const { return m_truncated; }
 
-    const RefPtr<AsyncStackTrace>& parentStackTrace() const { return m_parent; }
+    const RefPtr<AsyncStackTrace>& parentStackTrace() const LIFETIME_BOUND { return m_parent; }
 
     void willDispatchAsyncCall(size_t maxDepth);
     void didDispatchAsyncCall();

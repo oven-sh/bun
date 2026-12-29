@@ -150,7 +150,13 @@ public:
     public:
         virtual ~Client() = default;
 
-        virtual bool heapSnapshotBuilderIgnoreNode(const HeapSnapshotBuilder&, JSCell*) { return false; }
+        enum class NodeInclusion : uint8_t {
+            Include,
+            Ignore,
+            IncludeIfReachable,
+        };
+        virtual NodeInclusion heapSnapshotBuilderNodeInclusion(const HeapSnapshotBuilder&, const HeapSnapshotNode&) { return NodeInclusion::Include; }
+        virtual void heapSnapshotBuilderDidIncludeReachableNode(const HeapSnapshotBuilder&, const HeapSnapshotNode&) { }
         virtual String heapSnapshotBuilderOverrideClassName(const HeapSnapshotBuilder&, JSCell*, const String& currentClassName) { return currentClassName; }
         virtual bool heapSnapshotBuilderIsElement(const HeapSnapshotBuilder&, JSCell*) { return false; }
     };
@@ -162,6 +168,8 @@ private:
     NODELETE bool previousSnapshotHasNodeForCell(JSCell*, NodeIdentifier&);
 
     String descriptionForNode(const HeapSnapshotNode&);
+
+    void allowReachableNodes(HashMap<JSCell*, NodeIdentifier>& allowedNodeIdentifiers, HashMap<JSCell*, NodeIdentifier>&& nodeIdentifiersAllowedIfReachable);
 
     void appendEdge(HeapSnapshotEdge&&);
 

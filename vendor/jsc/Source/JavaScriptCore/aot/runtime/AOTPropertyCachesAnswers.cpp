@@ -66,16 +66,16 @@ static PropertyAnswer uncacheableOnce(SlotAccess access)
     return PropertyAnswer::uncacheable(access, true);
 }
 
-static bool isFunctionOwnName(VM& vm, UniquedStringImpl* uid)
+static bool isFunctionOwnName(UniquedStringImpl* uid)
 {
-    return uid == vm.propertyNames->prototype.impl() || uid == vm.propertyNames->length.impl() || uid == vm.propertyNames->name.impl();
+    return uid == Identifiers::prototypeAtom().impl() || uid == Identifiers::lengthAtom().impl() || uid == Identifiers::nameAtom().impl();
 }
 
-bool isNeverCachedName(VM& vm, UniquedStringImpl* uid)
+bool isNeverCachedName(VM&, UniquedStringImpl* uid)
 {
     if (uid->length() == 10 && equal(uid, "4294967295"_s)) [[unlikely]]
         return true;
-    return parseIndex(PropertyName(uid)) || uid == vm.propertyNames->underscoreProto.impl() || (PropertyName(uid).isPrivateName() && !PropertyName(uid).passesThroughProxies());
+    return parseIndex(PropertyName(uid)) || uid == Identifiers::underscoreProtoAtom().impl() || (PropertyName(uid).isPrivateName() && !PropertyName(uid).passesThroughProxies());
 }
 
 static PropertyCaches* cachesWithPreparationBeforeLookupsUnder(VM& vm, UniquedStringImpl* uid)
@@ -185,17 +185,17 @@ bool flattenForListing(VM& vm, JSObject* object)
     return true;
 }
 
-static bool hasCacheableArrayLength(VM& vm, JSCell* base, Structure* structure, UniquedStringImpl* uid)
+static bool hasCacheableArrayLength(JSCell* base, Structure* structure, UniquedStringImpl* uid)
 {
-    if (!isJSArray(base) || uid != vm.propertyNames->length.impl() || structure->mayBePrototype())
+    if (!isJSArray(base) || uid != Identifiers::lengthAtom().impl() || structure->mayBePrototype())
         return false;
     IndexingType mode = structure->indexingMode();
     return hasUndecided(mode) || hasInt32(mode) || hasDouble(mode) || hasContiguous(mode);
 }
 
-static bool isLastIndexOfRegExp(VM& vm, JSCell* base, UniquedStringImpl* uid)
+static bool isLastIndexOfRegExp(JSCell* base, UniquedStringImpl* uid)
 {
-    return base->type() == RegExpObjectType && uid == vm.propertyNames->lastIndex.impl();
+    return base->type() == RegExpObjectType && uid == Identifiers::lastIndexAtom().impl();
 }
 
 bool structureProvesOwnAbsence(VM& vm, JSCell* base, Structure* structure, UniquedStringImpl* uid, ChainWalkMode mode)
@@ -209,7 +209,7 @@ bool structureProvesOwnAbsence(VM& vm, JSCell* base, Structure* structure, Uniqu
     if (!offset || isValidOffset(*offset))
         return false;
     JSType type = structure->typeInfo().type();
-    return !((isJSFunctionType(type) || type == SlimClosureType) && isFunctionOwnName(vm, uid));
+    return !((isJSFunctionType(type) || type == SlimClosureType) && isFunctionOwnName(uid));
 }
 
 static PropertyAnswer answerForCustomAccessor(VM& vm, SlotAccess access, ChainWalkMode mode, const CustomAccessorRecord& record, bool isOwn, ChainObjects&& changeableObjects)
@@ -559,7 +559,7 @@ static bool isCacheableReadOfPrivateMember(const ReadQuery& query)
 
 static bool readsPrototypeAccessor(const ReadQuery& query)
 {
-    return query.uid == query.globalObject->vm().propertyNames->underscoreProto.impl() && query.slot.isAccessor() && query.slot.slotBase() == query.globalObject->objectPrototype();
+    return query.uid == Identifiers::underscoreProtoAtom().impl() && query.slot.isAccessor() && query.slot.slotBase() == query.globalObject->objectPrototype();
 }
 
 PropertyAnswer classifyRead(const ReadQuery& query)
@@ -576,7 +576,7 @@ PropertyAnswer classifyRead(const ReadQuery& query)
         if (query.base.isCell() && vm.aotState().propertyCaches->isSharedByInstances())
             return PropertyAnswer::uncacheable(access);
         if (query.base.isString()) {
-            if (uid == vm.propertyNames->length.impl())
+            if (uid == Identifiers::lengthAtom().impl())
                 return PropertyAnswer::own(PropertyAnswerKind::StringLength, access);
             if (!slot.isUnset() && !slot.slotBase())
                 return PropertyAnswer::uncacheable(access);
@@ -609,13 +609,13 @@ PropertyAnswer classifyRead(const ReadQuery& query)
     if (receiver->structure() != structure && !slot.isCacheableGetter())
         return uncacheableOnce(access);
     if (type == SlimClosureType || (isCompiledClosure(receiver) && uncheckedDowncast<Closure>(receiver)->hasStructureOfNewClosure(vm))) {
-        if (uid == vm.propertyNames->length.impl())
+        if (uid == Identifiers::lengthAtom().impl())
             return PropertyAnswer::own(PropertyAnswerKind::ClosureLength, access);
-        if (uid == vm.propertyNames->name.impl())
+        if (uid == Identifiers::nameAtom().impl())
             return PropertyAnswer::own(PropertyAnswerKind::ClosureName, access);
     }
     static_assert(Slot::presenceOf(Slot::Kind::CustomGetter) != SlotPresence::Present);
-    if (slot.isUnset() && uid == vm.propertyNames->prototype.impl() && closureHandlesPrototypeProperty(receiver))
+    if (slot.isUnset() && uid == Identifiers::prototypeAtom().impl() && closureHandlesPrototypeProperty(receiver))
         return classifyAbsentClosurePrototype(query);
     bool isOwn = !slot.isUnset() && slot.slotBase() == receiver;
     if (structure->isCompiledStructure()) {
@@ -658,9 +658,9 @@ PropertyAnswer classifyRead(const ReadQuery& query)
     }
     if (slot.isCacheableCustom())
         return classifyCustomGetter(query);
-    if (isLastIndexOfRegExp(vm, receiver, uid))
+    if (isLastIndexOfRegExp(receiver, uid))
         return PropertyAnswer::own(PropertyAnswerKind::LastIndexOfRegExp, access);
-    if (hasCacheableArrayLength(vm, receiver, structure, uid))
+    if (hasCacheableArrayLength(receiver, structure, uid))
         return PropertyAnswer::own(PropertyAnswerKind::ArrayLength, access);
     return PropertyAnswer::uncacheable(access);
 }
@@ -813,7 +813,7 @@ static bool isFunctionWithOrdinaryPut(VM& vm, JSCell* base, Structure* structure
             return false;
     } else if (base->type() != SlimClosureWithPropertiesType && (base->type() != JSFunctionType || base->classInfo() != JSBoundFunction::info()))
         return false;
-    if (isFunctionOwnName(vm, uid) || Closure::isNameThatBuiltinFunctionsRefuse(vm, uid))
+    if (isFunctionOwnName(uid) || Closure::isNameThatBuiltinFunctionsRefuse(vm, uid))
         return false;
     if (structure->hasPolyProto() || structure->typeInfo().overridesGetPrototype())
         return false;
@@ -837,7 +837,7 @@ bool hasOrdinaryDefineForName(VM& vm, JSCell* base, Structure* structure, Unique
     if (base->type() == FinalObjectType)
         return true;
     if (isJSArray(base))
-        return uid != vm.propertyNames->length.impl();
+        return uid != Identifiers::lengthAtom().impl();
     if (structure->classInfoForCells() == ErrorInstance::info())
         return !ErrorInstance::isLazilyMaterialized(vm, uid);
     TypeInfo typeInfo = structure->typeInfo();
@@ -850,11 +850,11 @@ static bool hasOrdinaryPutForName(VM& vm, JSCell* base, Structure* structure, Un
     if (isTypedView(type))
         return !parseIndex(*uid) && !isCanonicalNumericIndexString(uid);
     if (type == DirectArgumentsType || type == ScopedArgumentsType || type == ClonedArgumentsType)
-        return !parseIndex(*uid) && uid != vm.propertyNames->length.impl() && uid != vm.propertyNames->callee.impl() && uid != vm.propertyNames->iteratorSymbol.impl();
+        return !parseIndex(*uid) && uid != Identifiers::lengthAtom().impl() && uid != Identifiers::calleeAtom().impl() && uid != Identifiers::iteratorSymbol().impl();
     if (isJSArray(base) || structure->classInfoForCells() == ErrorInstance::info())
         return hasOrdinaryDefineForName(vm, base, structure, uid);
     if (structure->classInfoForCells() == RegExpObject::info())
-        return !parseIndex(*uid) && uid != vm.propertyNames->lastIndex.impl();
+        return !parseIndex(*uid) && uid != Identifiers::lastIndexAtom().impl();
     return !structure->typeInfo().overridesPut();
 }
 
@@ -885,7 +885,7 @@ static std::optional<PropertyAnswer> classifyStackTraceLimit(const StoreQuery& q
 {
     VM& vm = query.globalObject->vm();
     Structure* structure = query.structureBefore;
-    if (query.mode == PutMode::Define || query.uid != vm.propertyNames->stackTraceLimit.impl() || query.base->classInfo() != ErrorConstructor::info())
+    if (query.mode == PutMode::Define || query.uid != Identifiers::stackTraceLimitAtom().impl() || query.base->classInfo() != ErrorConstructor::info())
         return std::nullopt;
     unsigned attributes = 0;
     PropertyOffset offset = structure->get(vm, query.uid, attributes);
@@ -1158,7 +1158,7 @@ static bool hasOrdinaryDeleteForName(VM& vm, JSObject* base, Structure* structur
     if (structure->classInfoForCells()->methodTable.deleteProperty == ordinaryDelete)
         return true;
     auto* closure = dynamicDowncast<Closure>(base);
-    return closure && !closure->classData() && !closure->kind().isConstructor && !isFunctionOwnName(vm, uid) && !Closure::isNameThatBuiltinFunctionsRefuse(vm, uid);
+    return closure && !closure->classData() && !closure->kind().isConstructor && !isFunctionOwnName(uid) && !Closure::isNameThatBuiltinFunctionsRefuse(vm, uid);
 }
 
 PropertyAnswer classifyDeletion(const DeletionQuery& query)
@@ -1218,9 +1218,9 @@ PropertyAnswer classifyStore(const StoreQuery& query)
     }
     if (access == SlotAccess::Define && !hasOrdinaryDefineForName(vm, query.base, structureBefore, query.uid) && !definesUnobservedStatic(vm, query.base, structureBefore, query.uid))
         return PropertyAnswer::uncacheable(access);
-    if (access == SlotAccess::Store && isLastIndexOfRegExp(vm, query.base, query.uid) && query.base->structure() == structureBefore)
+    if (access == SlotAccess::Store && isLastIndexOfRegExp(query.base, query.uid) && query.base->structure() == structureBefore)
         return PropertyAnswer::own(PropertyAnswerKind::LastIndexOfRegExp, access);
-    if (access == SlotAccess::Store && hasCacheableArrayLength(vm, query.base, structureBefore, query.uid) && !isCopyOnWrite(structureBefore->indexingMode()))
+    if (access == SlotAccess::Store && hasCacheableArrayLength(query.base, structureBefore, query.uid) && !isCopyOnWrite(structureBefore->indexingMode()))
         return PropertyAnswer::own(PropertyAnswerKind::ArrayLength, access);
     for (auto* rule : { classifyReplacement, classifyStackTraceLimit, classifyAddition, classifySetterCall }) {
         if (auto answer = rule(query))

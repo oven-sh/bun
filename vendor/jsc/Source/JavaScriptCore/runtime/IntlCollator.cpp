@@ -83,7 +83,7 @@ Vector<String> IntlCollator::sortLocaleData(const String& locale, RelevantExtens
         keyLocaleData.append({ });
 
         UErrorCode status = U_ZERO_ERROR;
-        auto enumeration = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucol_getKeywordValuesForLocale("collation", makeLossyASCIICString(locale).data(), false, &status));
+        auto enumeration = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucol_getKeywordValuesForLocale("collation", makeASCIICString(locale).data(), false, &status));
         if (U_SUCCESS(status)) {
             const char* pointer;
             int32_t length = 0;
@@ -146,18 +146,18 @@ void IntlCollator::initializeCollator(JSGlobalObject* globalObject, JSValue loca
     JSObject* options = intlCoerceOptionsToObject(globalObject, optionsValue);
     RETURN_IF_EXCEPTION(scope, void());
 
-    m_usage = intlOption<Usage>(globalObject, options, vm.propertyNames->usage, { { "sort"_s, Usage::Sort }, { "search"_s, Usage::Search } }, "usage must be either \"sort\" or \"search\""_s, Usage::Sort);
+    m_usage = intlOption<Usage>(globalObject, options, Identifiers::usageAtom(), { { "sort"_s, Usage::Sort }, { "search"_s, Usage::Search } }, "usage must be either \"sort\" or \"search\""_s, Usage::Sort);
     RETURN_IF_EXCEPTION(scope, void());
 
     auto localeData = (m_usage == Usage::Sort) ? sortLocaleData : searchLocaleData;
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
     {
-        String collation = intlStringOption(globalObject, options, vm.propertyNames->collation, { }, { }, { });
+        String collation = intlStringOption(globalObject, options, Identifiers::collationAtom(), { }, { }, { });
         RETURN_IF_EXCEPTION(scope, void());
         if (!collation.isNull()) {
             if (!isUnicodeLocaleIdentifierType(collation)) {
@@ -168,12 +168,12 @@ void IntlCollator::initializeCollator(JSGlobalObject* globalObject, JSValue loca
         }
     }
 
-    TriState numeric = intlBooleanOption(globalObject, options, vm.propertyNames->numeric);
+    TriState numeric = intlBooleanOption(globalObject, options, Identifiers::numericAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (numeric != TriState::Indeterminate)
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Kn)] = String(numeric == TriState::True ? "true"_s : "false"_s);
 
-    String caseFirstOption = intlStringOption(globalObject, options, vm.propertyNames->caseFirst, { "upper"_s, "lower"_s, "false"_s }, "caseFirst must be either \"upper\", \"lower\", or \"false\""_s, { });
+    String caseFirstOption = intlStringOption(globalObject, options, Identifiers::caseFirstAtom(), { "upper"_s, "lower"_s, "false"_s }, "caseFirst must be either \"upper\", \"lower\", or \"false\""_s, { });
     RETURN_IF_EXCEPTION(scope, void());
     if (!caseFirstOption.isNull())
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Kf)] = caseFirstOption;
@@ -199,10 +199,10 @@ void IntlCollator::initializeCollator(JSGlobalObject* globalObject, JSValue loca
     else
         m_caseFirst = CaseFirst::False;
 
-    m_sensitivity = intlOption<Sensitivity>(globalObject, options, vm.propertyNames->sensitivity, { { "base"_s, Sensitivity::Base }, { "accent"_s, Sensitivity::Accent }, { "case"_s, Sensitivity::Case }, { "variant"_s, Sensitivity::Variant } }, "sensitivity must be either \"base\", \"accent\", \"case\", or \"variant\""_s, Sensitivity::Variant);
+    m_sensitivity = intlOption<Sensitivity>(globalObject, options, Identifiers::sensitivityAtom(), { { "base"_s, Sensitivity::Base }, { "accent"_s, Sensitivity::Accent }, { "case"_s, Sensitivity::Case }, { "variant"_s, Sensitivity::Variant } }, "sensitivity must be either \"base\", \"accent\", \"case\", or \"variant\""_s, Sensitivity::Variant);
     RETURN_IF_EXCEPTION(scope, void());
 
-    TriState ignorePunctuation = intlBooleanOption(globalObject, options, vm.propertyNames->ignorePunctuation);
+    TriState ignorePunctuation = intlBooleanOption(globalObject, options, Identifiers::ignorePunctuationAtom());
     RETURN_IF_EXCEPTION(scope, void());
 
     // UCollator does not offer an option to configure "usage" via ucol_setAttribute. So we need to pass this option via locale.
@@ -210,16 +210,16 @@ void IntlCollator::initializeCollator(JSGlobalObject* globalObject, JSValue loca
     switch (m_usage) {
     case Usage::Sort:
         if (collation.isNull())
-            dataLocaleWithExtensions = makeLossyASCIICString(resolved.dataLocale);
+            dataLocaleWithExtensions = makeASCIICString(resolved.dataLocale);
         else
-            dataLocaleWithExtensions = makeLossyASCIICString(makeString(resolved.dataLocale, "-u-co-"_s, m_collation));
+            dataLocaleWithExtensions = makeASCIICString(makeString(resolved.dataLocale, "-u-co-"_s, m_collation));
         break;
     case Usage::Search:
         // searchLocaleData filters out "co" unicode extension. However, we need to pass "co" to ICU when Usage::Search is specified.
         // So we need to pass "co" unicode extension through locale. Since the other relevant extensions are handled via ucol_setAttribute,
         // we can just use dataLocale
         // Since searchLocaleData filters out "co" unicode extension, "collation" option is just ignored.
-        dataLocaleWithExtensions = makeLossyASCIICString(makeString(resolved.dataLocale, "-u-co-search"_s));
+        dataLocaleWithExtensions = makeASCIICString(makeString(resolved.dataLocale, "-u-co-search"_s));
         break;
     }
     dataLogLnIf(IntlCollatorInternal::verbose, "locale:(", resolved.locale, "),dataLocaleWithExtensions:(", dataLocaleWithExtensions, ")");
@@ -375,13 +375,13 @@ JSObject* IntlCollator::resolvedOptions(JSGlobalObject* globalObject) const
 {
     VM& vm = globalObject->vm();
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsString(vm, m_locale));
-    options->putDirect(vm, vm.propertyNames->usage, jsNontrivialString(vm, usageString(m_usage)));
-    options->putDirect(vm, vm.propertyNames->sensitivity, jsNontrivialString(vm, sensitivityString(m_sensitivity)));
-    options->putDirect(vm, vm.propertyNames->ignorePunctuation, jsBoolean(m_ignorePunctuation));
-    options->putDirect(vm, vm.propertyNames->collation, jsString(vm, m_collation));
-    options->putDirect(vm, vm.propertyNames->numeric, jsBoolean(m_numeric));
-    options->putDirect(vm, vm.propertyNames->caseFirst, jsNontrivialString(vm, caseFirstString(m_caseFirst)));
+    options->putDirect(vm, Identifiers::localeAtom(), jsString(vm, m_locale.impl()));
+    options->putDirect(vm, Identifiers::usageAtom(), jsNontrivialString(vm, usageString(m_usage)));
+    options->putDirect(vm, Identifiers::sensitivityAtom(), jsNontrivialString(vm, sensitivityString(m_sensitivity)));
+    options->putDirect(vm, Identifiers::ignorePunctuationAtom(), jsBoolean(m_ignorePunctuation));
+    options->putDirect(vm, Identifiers::collationAtom(), jsString(vm, m_collation.impl()));
+    options->putDirect(vm, Identifiers::numericAtom(), jsBoolean(m_numeric));
+    options->putDirect(vm, Identifiers::caseFirstAtom(), jsNontrivialString(vm, caseFirstString(m_caseFirst)));
     return options;
 }
 
@@ -470,7 +470,7 @@ void IntlCollator::checkICULocaleInvariants(const LocaleSet& locales)
         };
 
         UErrorCode status = U_ZERO_ERROR;
-        auto collator = std::unique_ptr<UCollator, ICUDeleter<ucol_close>>(ucol_open(makeLossyASCIICString(locale).data(), &status));
+        auto collator = std::unique_ptr<UCollator, ICUDeleter<ucol_close>>(ucol_open(makeASCIICString(locale).data(), &status));
 
         ASSERT(U_SUCCESS(status));
         ucol_setAttribute(collator.get(), UCOL_STRENGTH, UCOL_TERTIARY, &status);

@@ -123,9 +123,10 @@ private:
         """    virtual void ${commandName}(${parameters}) = 0;""")
 
     BackendDispatcherImplementationSmallSwitch = (
-    """void ${domainName}BackendDispatcher::dispatch(long protocol_requestId, const String& protocol_method, Ref<JSON::Object>&& protocol_message)
+    """void ${domainName}BackendDispatcher::dispatch(long protocol_requestId, const String& protocol_method, Ref<JSON::Object>&& protocol_messageMoveIn)
 {
     Ref<${domainName}BackendDispatcher> protect(*this);
+    const auto protocol_message = WTF::move(protocol_messageMoveIn);
 
     auto protocol_parameters = protocol_message->getObject("params"_s);
 
@@ -135,9 +136,10 @@ ${dispatchCases}
 }""")
 
     BackendDispatcherImplementationLargeSwitch = (
-"""void ${domainName}BackendDispatcher::dispatch(long protocol_requestId, const String& protocol_method, Ref<JSON::Object>&& protocol_message)
+"""void ${domainName}BackendDispatcher::dispatch(long protocol_requestId, const String& protocol_method, Ref<JSON::Object>&& protocol_messageMoveIn)
 {
     Ref<${domainName}BackendDispatcher> protect(*this);
+    const auto protocol_message = WTF::move(protocol_messageMoveIn);
 
     auto protocol_parameters = protocol_message->getObject("params"_s);
 
@@ -254,7 +256,7 @@ ${constructorExample}
     ProtocolObjectRuntimeCast = (
 """Ref<${objectType}> BindingTraits<${objectType}>::runtimeCast(Ref<JSON::Value>&& value)
 {
-    auto result = value->asObject();
+    auto result = Ref { WTF::move(value) }->asObject();
     BindingTraits<${objectType}>::assertValueHasExpectedType(result.get());
     static_assert(sizeof(${objectType}) == sizeof(JSON::ObjectBase), "type cast problem");
     return unsafeRefDowncast<${objectType}>(upcast<JSON::ObjectBase>(result.releaseNonNull()));

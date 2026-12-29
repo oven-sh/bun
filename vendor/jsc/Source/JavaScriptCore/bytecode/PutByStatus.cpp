@@ -83,8 +83,13 @@ PutByStatus PutByStatus::computeFromLLInt(CodeBlock* profiledBlock, BytecodeInde
     UniquedStringImpl* uid = identifier->impl();
 
     StructureID structureID = metadata.m_oldStructureID;
-    if (!structureID)
+    if (!structureID) {
+        // This site has executed even though nothing is cached now, so give it a put IC rather than an OSR exit.
+        // m_sawReplace stays set when the cache is later cleared.
+        if (metadata.m_sawReplace)
+            return PutByStatus(LikelyTakesSlowPath);
         return PutByStatus(NoInformation);
+    }
     
     Structure* structure = structureID.decode();
 
@@ -284,7 +289,7 @@ PutByStatus PutByStatus::computeForPropertyInlineCache(const ConcurrentJSLocker&
             case AccessCase::Setter: {
                 Structure* structure = access.structure();
                 
-                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid());
+                ComplexGetStatus complexGetStatus = ComplexGetStatus::computeFor(structure, access.conditionSet(), access.uid(), /* isPrivate */ false);
                 
                 switch (complexGetStatus.kind()) {
                 case ComplexGetStatus::ShouldSkip:

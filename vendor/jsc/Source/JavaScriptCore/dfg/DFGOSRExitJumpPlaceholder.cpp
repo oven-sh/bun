@@ -34,14 +34,14 @@
 
 namespace JSC::DFG {
 
-void OSRExitJumpPlaceholder::fill(JITCompiler& jit, const MacroAssembler::JumpList& jumps)
+void OSRExitJumpPlaceholder::fill(JITCompiler& jit, const MacroAssembler::JumpList& jumps) const
 {
     if (!*this)
         return;
     jit.m_exitCompilationInfo[m_index].m_failureJumps = jumps;
 }
 
-void OSRExitJumpPlaceholder::fill(SpeculativeJIT* jit, const MacroAssembler::JumpList& jumps)
+void OSRExitJumpPlaceholder::fill(SpeculativeJIT* jit, const MacroAssembler::JumpList& jumps) const
 {
     fill(*jit, jumps);
 }

@@ -43,7 +43,7 @@ public:
     bool isRunning() const { return !!m_server; }
 
 private:
-    friend class LazyNeverDestroyed<RemoteInspectorServer>;
+    friend class NeverDestroyed<RemoteInspectorServer>;
     RemoteInspectorServer() { Socket::init(); }
 
     std::optional<ConnectionID> doAccept(RemoteInspectorSocketEndpoint&, PlatformSocketType) final;

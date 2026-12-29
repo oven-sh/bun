@@ -25,8 +25,8 @@
 
 #pragma once
 
+#include "BuiltinNames.h"
 #include "CagedBarrierPtr.h"
-#include "CommonIdentifiers.h"
 #include "DirectArgumentsOffset.h"
 #include "GenericArgumentsImpl.h"
 #include <wtf/CagedPtr.h>

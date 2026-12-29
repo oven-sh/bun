@@ -147,12 +147,12 @@ private:
 
 static JSString* numberedString(LoadedProgram& program, ASCIILiteral prefix, unsigned number)
 {
-    return jsString(program.vm(), makeString(prefix, number));
+    return jsString(program.vm(), makeString(prefix, number).releaseImpl());
 }
 
 static String textOf(JSValue string)
 {
-    return asString(string)->tryGetValue().data;
+    return String { asString(string)->tryGetValue()->get() };
 }
 
 static bool usesWideReferences()
@@ -625,7 +625,7 @@ static void testAMapIsFilledFromPairsWithStringKeys(LoadedProgram& program)
         }
     }
 
-    JSString* rope = jsString(realm, jsString(vm, String("ke"_s)), jsString(vm, String("y0"_s)));
+    JSString* rope = jsString(realm, jsString(vm, String("ke"_s).releaseImpl()), jsString(vm, String("y0"_s).releaseImpl()));
     AOT_TEST_CHECK(rope->isRope());
     JSArray* mixed = listForNewCollection(program, {
         listForNewCollection(program, { numberedString(program, "key"_s, 0), jsNull() }),
@@ -644,15 +644,15 @@ static void testFindByCharacters(LoadedProgram& program)
 {
     VM& vm = program.vm();
     Collection set(program, Collection::Kind::Set);
-    set.add(jsString(vm, String("alpha"_s)));
+    set.add(jsString(vm, String("alpha"_s).releaseImpl()));
     set.add(Symbol::create(vm));
-    set.add(jsString(vm, String("beta"_s)));
+    set.add(jsString(vm, String("beta"_s).releaseImpl()));
     set.add(constructEmptyObject(program.realm()));
     static constexpr char16_t wideCharacters[] = { 'g', 'a', 'm', 'm', 'a' };
-    set.add(jsString(vm, String(std::span(wideCharacters))));
+    set.add(jsString(vm, String(std::span(wideCharacters)).releaseImpl()));
 
     auto partOf = [&](ASCIILiteral text, unsigned offset, unsigned length) {
-        JSString* part = jsSubstring(program.realm(), jsString(vm, String(text)), offset, length);
+        JSString* part = jsSubstring(program.realm(), jsString(vm, String(text).releaseImpl()), offset, length);
         AOT_TEST_CHECK(part->isSubstring());
         return part;
     };
@@ -675,7 +675,7 @@ static void testFindByCharacters(LoadedProgram& program)
         auto third = callOperationFromTest(vm, operationAOTMapHas, &program.instance(), set.owner(), JSValue::encode(part));
         AOT_TEST_CHECK(!third.exception && JSValue::decode(third.value) == jsBoolean(isMember) && part->isSubstring() == !isMember);
         AOT_TEST_CHECK(!isMember || part->tryGetValueImpl() == asString(set.table()->uncheckedKeyAt(0))->tryGetValueImpl());
-        AOT_TEST_CHECK(part->getString(program.realm()) == String(isMember ? "alpha"_s : "delta"_s));
+        AOT_TEST_CHECK(part->getString(program.realm()) == (isMember ? "alpha"_s : "delta"_s));
     }
 #endif
 
@@ -686,7 +686,7 @@ static void testFindByCharacters(LoadedProgram& program)
         if (!canPassShapeTest(characters.hash()))
             continue;
         ++numberOfHashesThatPass;
-        auto* part = uncheckedDowncast<JSRopeString>(jsSubstring(program.realm(), jsString(vm, makeString("a "_s, characters, " b"_s)), 2, characters.length()));
+        auto* part = uncheckedDowncast<JSRopeString>(jsSubstring(program.realm(), jsString(vm, makeString("a "_s, characters, " b"_s).releaseImpl()), 2, characters.length()));
         for (unsigned round = 0; round < 2; ++round) {
             auto answer = callOperationFromTest(vm, operationAOTMapHas, &program.instance(), set.owner(), JSValue::encode(part));
             AOT_TEST_CHECK(!answer.exception && JSValue::decode(answer.value) == jsBoolean(false) && (!part->isSubstring() || !part->hashOfSubstring()));
@@ -695,9 +695,9 @@ static void testFindByCharacters(LoadedProgram& program)
     AOT_TEST_CHECK(numberOfHashesThatPass == 3);
 #endif
 
-    JSString* rope = jsString(program.realm(), jsString(vm, String("al"_s)), jsString(vm, String("pha"_s)));
+    JSString* rope = jsString(program.realm(), jsString(vm, String("al"_s).releaseImpl()), jsString(vm, String("pha"_s).releaseImpl()));
     AOT_TEST_CHECK(rope->isRope() && set.find(rope) == 0u);
-    AOT_TEST_CHECK(!set.has(jsString(program.realm(), jsString(vm, String("al"_s)), jsString(vm, String("ph"_s)))));
+    AOT_TEST_CHECK(!set.has(jsString(program.realm(), jsString(vm, String("al"_s).releaseImpl()), jsString(vm, String("ph"_s).releaseImpl()))));
 }
 
 static JSString* longRopeOnSubstring(LoadedProgram& program, ASCIILiteral ending)
@@ -708,9 +708,9 @@ static JSString* longRopeOnSubstring(LoadedProgram& program, ASCIILiteral ending
     StringBuilder characters;
     for (unsigned i = 0; i < numberOfCharacters; ++i)
         characters.append('a');
-    JSString* part = jsSubstring(realm, jsString(vm, characters.toString()), 1, numberOfCharacters - 1);
+    JSString* part = jsSubstring(realm, jsString(vm, characters.toString().impl()), 1, numberOfCharacters - 1);
     AOT_TEST_CHECK(part->isSubstring());
-    JSString* rope = jsString(realm, part, jsString(vm, String(ending)));
+    JSString* rope = jsString(realm, part, jsString(vm, String(ending).releaseImpl()));
     AOT_TEST_CHECK(rope->isNonSubstringRope() && rope->length() >= minLengthSharedWithBuffer);
     return rope;
 }

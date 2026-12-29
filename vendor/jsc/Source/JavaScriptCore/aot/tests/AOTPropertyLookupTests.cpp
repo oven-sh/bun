@@ -189,7 +189,7 @@ static void testUnderscoreProtoAndIndex(LoadedProgram& program)
 {
     VM& vm = program.vm();
     JSGlobalObject* realm = program.realm();
-    const Identifier& underscoreProto = vm.propertyNames->underscoreProto;
+    const Identifier& underscoreProto = Identifiers::underscoreProtoAtom();
     Identifier index = Identifier::from(vm, 0u);
     JSObject* object = constructEmptyObject(realm);
 
@@ -254,7 +254,7 @@ static void testNoAddressIntoDictionaryThatCanBeFlattenedAgain(LoadedProgram& pr
 {
     VM& vm = program.vm();
     Identifier label = Identifier::fromString(vm, "label"_s);
-    JSValue key = jsString(vm, label.string());
+    JSValue key = jsString(vm, label.string().impl());
     JSObject* object = constructEmptyObject(program.realm());
     object->putDirect(vm, label, jsNumber(7));
     auto address = [&] {
@@ -349,27 +349,26 @@ static void testOtherBase(LoadedProgram& program)
 
     AOT_TEST_CHECK(findsOwnValue(program, array, label));
     AOT_TEST_CHECK(isAbsent(readAndClassify(program, array, Identifier::fromString(vm, "other"_s))));
-    AOT_TEST_CHECK(isOwn(readAndClassify(program, array, vm.propertyNames->length), PropertyAnswerKind::ArrayLength, invalidOffset));
+    AOT_TEST_CHECK(isOwn(readAndClassify(program, array, Identifiers::lengthAtom()), PropertyAnswerKind::ArrayLength, invalidOffset));
 
     auto* sharedStorage = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, 2);
     sharedStorage->setIndex(vm, 0, jsNumber(1));
     sharedStorage->setIndex(vm, 1, jsNumber(2));
     JSArray* sharing = JSArray::createWithButterfly(vm, nullptr, program.realm()->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous), sharedStorage->toButterfly());
-    AOT_TEST_CHECK(isOwn(readAndClassify(program, sharing, vm.propertyNames->length), PropertyAnswerKind::ArrayLength, invalidOffset));
+    AOT_TEST_CHECK(isOwn(readAndClassify(program, sharing, Identifiers::lengthAtom()), PropertyAnswerKind::ArrayLength, invalidOffset));
     AOT_TEST_CHECK(PropertyWalk::hasPropertyOnChain(array->structure(), label.impl()) == Presence::Unknown);
 
     JSString* text = jsNontrivialString(vm, "text"_s);
     AOT_TEST_CHECK(isAbsent(readAndClassify(program, text, label)));
-    AOT_TEST_CHECK(isOwn(readAndClassify(program, text, vm.propertyNames->length), PropertyAnswerKind::StringLength, invalidOffset));
+    AOT_TEST_CHECK(isOwn(readAndClassify(program, text, Identifiers::lengthAtom()), PropertyAnswerKind::StringLength, invalidOffset));
     AOT_TEST_CHECK(isAbsent(readAndClassify(program, jsNumber(7), label)));
     AOT_TEST_CHECK(isLastingRefusal(readAndClassify(program, jsUndefined(), label)));
 }
 
 static void testLengthOfTypedArrays(LoadedProgram& program)
 {
-    VM& vm = program.vm();
     Realms& realms = program.realms();
-    const Identifier& length = vm.propertyNames->length;
+    const Identifier& length = Identifiers::lengthAtom();
 
     for (ASCIILiteral source : { "new Uint8Array(4)"_s, "new Float64Array(4)"_s, "new BigInt64Array(4)"_s, "new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }))"_s, "Object.assign(new Uint8Array(4), { extra: 1 })"_s }) {
         JSObject* view = realms.object(program.realm(), source);
@@ -394,31 +393,30 @@ static void testLengthOfTypedArrays(LoadedProgram& program)
     for (ASCIILiteral source : objectsWithOtherLength)
         AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), length).kind != PropertyAnswerKind::TypedArrayLength, source);
     for (ASCIILiteral source : { "new Uint8Array(4)"_s, "new Int8Array(4)"_s, "new Uint8ClampedArray(4)"_s, "new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }))"_s })
-        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), vm.propertyNames->byteLength).kind == PropertyAnswerKind::TypedArrayLength, source);
+        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), Identifiers::byteLengthAtom()).kind == PropertyAnswerKind::TypedArrayLength, source);
     for (ASCIILiteral source : { "new Uint16Array(4)"_s, "new Float64Array(4)"_s, "new DataView(new ArrayBuffer(8))"_s, "new (class extends Uint8Array { get byteLength() { return 1; } })(4)"_s })
-        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), vm.propertyNames->byteLength).kind == PropertyAnswerKind::Accessor, source);
+        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), Identifiers::byteLengthAtom()).kind == PropertyAnswerKind::Accessor, source);
     for (ASCIILiteral source : { "new Uint8Array(4)"_s, "new Float64Array(new ArrayBuffer(32), 8, 2)"_s }) {
         JSObject* view = realms.object(program.realm(), source);
-        PropertyAnswer answer = readAndClassify(program, view, vm.propertyNames->byteOffset);
+        PropertyAnswer answer = readAndClassify(program, view, Identifiers::byteOffsetAtom());
         AOT_TEST_CHECK_FOR_SOURCE(answer.kind == PropertyAnswerKind::TypedArrayLength && answer.readsByteOffset, source);
         AOT_TEST_CHECK_FOR_SOURCE(slotFor(answer, view->structure()).flags == (Slot::needsHandler | Slot::readsByteOffset), source);
     }
     for (ASCIILiteral source : { "new DataView(new ArrayBuffer(8))"_s, "new (class extends Uint8Array { get byteOffset() { return 1; } })(4)"_s })
-        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), vm.propertyNames->byteOffset).kind != PropertyAnswerKind::TypedArrayLength, source);
+        AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), Identifiers::byteOffsetAtom()).kind != PropertyAnswerKind::TypedArrayLength, source);
 }
 
 static JSString* createKeyWithoutAtom(VM& vm)
 {
-    JSString* key = jsString(vm, makeString("la"_s, "bel"_s));
+    JSString* key = jsString(vm, makeString("la"_s, "bel"_s).releaseImpl());
     AOT_TEST_CHECK(!key->tryGetValueImpl()->isAtom());
     return key;
 }
 
 static void testLastIndexOfRegExps(LoadedProgram& program)
 {
-    VM& vm = program.vm();
     Realms& realms = program.realms();
-    const Identifier& lastIndex = vm.propertyNames->lastIndex;
+    const Identifier& lastIndex = Identifiers::lastIndexAtom();
 
     for (ASCIILiteral source : { "/a/g"_s, "/a/"_s, "new RegExp('a', 'y')"_s, "Object.assign(/a/g, { extra: 1 })"_s, "Object.freeze(/a/g)"_s, "new (class extends RegExp { get lastIndex() { return 7; } })('a')"_s }) {
         JSObject* regExp = realms.object(program.realm(), source);
@@ -427,12 +425,12 @@ static void testLastIndexOfRegExps(LoadedProgram& program)
         Slot slot = slotFor(answer, regExp->structure());
         AOT_TEST_CHECK_FOR_SOURCE(slot.kind == Slot::Kind::ArrayLength && slot.has(Slot::isLastIndexOfRegExp) && !slot.payloadBits(), source);
     }
-    Slot lengthOfList = slotFor(readAndClassify(program, realms.object(program.realm(), "[1, 2]"_s), vm.propertyNames->length), realms.object(program.realm(), "[1, 2]"_s)->structure());
+    Slot lengthOfList = slotFor(readAndClassify(program, realms.object(program.realm(), "[1, 2]"_s), Identifiers::lengthAtom()), realms.object(program.realm(), "[1, 2]"_s)->structure());
     AOT_TEST_CHECK(lengthOfList.kind == Slot::Kind::ArrayLength && !lengthOfList.has(Slot::isLastIndexOfRegExp));
 
     for (ASCIILiteral source : { "Object.create(/a/g)"_s, "({ lastIndex: 3 })"_s, "({ })"_s, "[1]"_s, "(function () { })"_s })
         AOT_TEST_CHECK_FOR_SOURCE(readAndClassify(program, realms.object(program.realm(), source), lastIndex).kind != PropertyAnswerKind::LastIndexOfRegExp, source);
-    AOT_TEST_CHECK(readAndClassify(program, realms.object(program.realm(), "/a/g"_s), vm.propertyNames->length).kind != PropertyAnswerKind::LastIndexOfRegExp);
+    AOT_TEST_CHECK(readAndClassify(program, realms.object(program.realm(), "/a/g"_s), Identifiers::lengthAtom()).kind != PropertyAnswerKind::LastIndexOfRegExp);
 }
 
 static void testEachPlaceOfAnswersWaitsByStateOfItsOwn()
@@ -467,13 +465,13 @@ static void testIndexesAreNotNames(LoadedProgram& program)
     for (const KeyText& keyText : keyTexts) {
         bool isIndex = keyText.kind == KeyNameKind::Index;
         for (KeyAtomization atomization : { KeyAtomization::OnlyExisting, KeyAtomization::Atomize }) {
-            JSString* keyWithoutAtom = jsString(vm, String(keyText.text));
+            JSString* keyWithoutAtom = jsString(vm, String(keyText.text).releaseImpl());
             if (isIndex && keyText.text.length() > 1) {
                 AOT_TEST_CHECK_FOR_SOURCE(nameOfKeyWithoutAllocating(realm, keyWithoutAtom, atomization).kind == KeyNameKind::Index, keyText.text);
                 AOT_TEST_CHECK_FOR_SOURCE(!keyWithoutAtom->tryGetValueImpl()->isAtom(), keyText.text);
             }
             Identifier atom = Identifier::fromString(vm, String(keyText.text));
-            for (JSString* key : { keyWithoutAtom, jsString(vm, atom.string().string()) }) {
+            for (JSString* key : { keyWithoutAtom, jsString(vm, atom.string().impl()) }) {
                 KeyName name = nameOfKeyWithoutAllocating(realm, key, atomization);
                 AOT_TEST_CHECK_FOR_SOURCE(name.kind == keyText.kind && name.index == keyText.index, keyText.text);
                 AOT_TEST_CHECK_FOR_SOURCE(name.uid == (keyText.kind == KeyNameKind::Name ? atom.impl() : nullptr), keyText.text);

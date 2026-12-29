@@ -25,14 +25,13 @@
 
 namespace WTF {
 
-class AtomStringTable;
-
 class AtomStringImpl final : public UniquedStringImpl {
 public:
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> lookUp(std::span<const Latin1Character>);
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> lookUp(std::span<const char16_t>);
     static RefPtr<AtomStringImpl> lookUp(StringImpl*);
 
+    // Called by ~StringImpl().
     static void remove(AtomStringImpl*);
 
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> add(std::span<const Latin1Character>);
@@ -45,6 +44,10 @@ public:
     // Like add(HashTranslatorCharBuffer&), but a new atom aliases the (immortal) characters instead of copying them.
     WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addWithoutCopying(HashTranslatorCharBuffer<Latin1Character>&);
     WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addWithoutCopying(HashTranslatorCharBuffer<char16_t>&);
+    // Like addWithoutCopying(), for characters that live as long as the process: a new atom is never counted and stays in
+    // the table for good, so that threads which use the name write no count that they share.
+    WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addImmortalWithoutCopying(HashTranslatorCharBuffer<Latin1Character>&);
+    WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addImmortalWithoutCopying(HashTranslatorCharBuffer<char16_t>&);
     // A hash read back from a serialized table is only usable (here or in a HashTranslatorCharBuffer) if it is what
     // StringHasher::computeHashAndMaskTop8Bits can return; anything else must be recomputed from the characters.
     static bool isValidPrecomputedHash(unsigned hash) { return hash && !(hash & ~StringHasher::maskHash); }
@@ -63,19 +66,44 @@ public:
     ALWAYS_INLINE static RefPtr<AtomStringImpl> add(StringImpl*);
     ALWAYS_INLINE static RefPtr<AtomStringImpl> add(RefPtr<StringImpl>&&);
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> add(const StaticStringImpl&);
-    // A caller about to add `count` strings (e.g. decoding a cache) lets the table grow once instead of log(count) times.
-    WTF_EXPORT_PRIVATE static void reserveCapacityForCurrentThread(unsigned additionalCount);
+#if USE(BUN_JSC_ADDITIONS)
+    // Whether add() may make this string the atom of its text as it is. The table is the process's: an atom lives until
+    // the last thread that holds it drops it, and that thread destroys it. An atom that is a substring would keep the
+    // whole string that it shares alive for as long, and one that is an external string would run the free function of
+    // its embedder on that thread. So add() gives the text of such a string a new atom with a copy of the characters.
+    // A registered symbol keeps its key by the same rule (RegisteredSymbolImpl::create()).
+    // A string of StringImpl::createWithoutCopying() counts as owning its characters: nothing frees them, and whoever
+    // made the string keeps them for as long as it can be reached, as an atom too.
+    // The ownership bits decide alone, so an external string whose characters nothing frees
+    // (ExternalStringImpl::createStatic()) gets a copy too. A string that add() does not take never becomes an atom:
+    // every add() of it looks its text up in the table, and makes the atom again if nothing has kept it.
+    static bool ownsCharacters(const StringImpl& string)
+    {
+        auto ownership = string.bufferOwnership();
+        return ownership == BufferInternal || ownership == BufferOwned;
+    }
+    // Whether the table has an atom of this length or longer. Walks the whole table, a shard at a time: an atom that the
+    // caller holds is seen, one that another thread adds or drops meanwhile may or may not be.
+    WTF_EXPORT_PRIVATE static bool hasAtomOfLengthAtLeast(unsigned length);
+#endif
     ALWAYS_INLINE static Ref<AtomStringImpl> add(ASCIILiteral);
 
     // Returns null if the input data contains an invalid UTF-8 sequence.
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> add(std::span<const char8_t>);
 
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(int);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(unsigned);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(unsigned long);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(unsigned long long);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(float);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromNumber(double);
+
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromUTF8(std::span<const char>);
+    WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> fromUTF8(const char*);
+
 #if USE(CF)
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> add(CFStringRef);
 #endif
-
-    template<typename StringTableProvider>
-    ALWAYS_INLINE static RefPtr<AtomStringImpl> addWithStringTableProvider(StringTableProvider&, StringImpl*);
 
 #if ASSERT_ENABLED
     WTF_EXPORT_PRIVATE static bool isInAtomStringTable(StringImpl*);
@@ -87,16 +115,13 @@ private:
 
     ALWAYS_INLINE static Ref<AtomStringImpl> add(StringImpl&);
     ALWAYS_INLINE static Ref<AtomStringImpl> add(Ref<StringImpl>&&);
-    WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addLiteral(std::span<const Latin1Character>);
-
-    ALWAYS_INLINE static Ref<AtomStringImpl> add(AtomStringTable&, StringImpl&);
+    NODELETE WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addLiteral(std::span<const Latin1Character>);
 
     WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addSlowCase(StringImpl&);
     WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addSlowCase(Ref<StringImpl>&&);
-    WTF_EXPORT_PRIVATE static Ref<AtomStringImpl> addSlowCase(AtomStringTable&, StringImpl&);
 
     WTF_EXPORT_PRIVATE static RefPtr<AtomStringImpl> lookUpSlowCase(StringImpl&);
-};
+} DERIVED_CLASS_SWIFT_SHARED_REFERENCE(.ref, .deref);
 
 inline RefPtr<AtomStringImpl> AtomStringImpl::lookUp(StringImpl* string)
 {
@@ -131,63 +156,22 @@ ALWAYS_INLINE Ref<AtomStringImpl> AtomStringImpl::add(ASCIILiteral literal)
     return addLiteral(literal.span8());
 }
 
-template<typename StringTableProvider>
-ALWAYS_INLINE RefPtr<AtomStringImpl> AtomStringImpl::addWithStringTableProvider(StringTableProvider& stringTableProvider, StringImpl* string)
-{
-    if (!string)
-        return nullptr;
-    return add(*stringTableProvider.atomStringTable(), *string);
-}
-
 ALWAYS_INLINE Ref<AtomStringImpl> AtomStringImpl::add(StringImpl& string)
 {
     if (auto* atom = dynamicDowncast<AtomStringImpl>(string)) {
-        ASSERT_WITH_MESSAGE(!string.length() || isInAtomStringTable(&string), "The atom string comes from an other thread!");
+        ASSERT_WITH_MESSAGE(!string.length() || isInAtomStringTable(&string), "The atom string is not in the atom string table!");
         return *atom;
     }
-#if USE(BUN_JSC_ADDITIONS)
-    // TODO: remove once atomic strings are process-wide.
-    if (!string.canBecomeAtom()) [[unlikely]] {
-        if (string.is8Bit())
-            return *add(string.span8());
-        return *add(string.span16());
-    }
-#endif
     return addSlowCase(string);
 }
 
 ALWAYS_INLINE Ref<AtomStringImpl> AtomStringImpl::add(Ref<StringImpl>&& string)
 {
     if (is<AtomStringImpl>(string)) {
-        ASSERT_WITH_MESSAGE(!string->length() || isInAtomStringTable(string.ptr()), "The atom string comes from an other thread!");
+        ASSERT_WITH_MESSAGE(!string->length() || isInAtomStringTable(string.ptr()), "The atom string is not in the atom string table!");
         return uncheckedDowncast<AtomStringImpl>(WTF::move(string));
     }
-#if USE(BUN_JSC_ADDITIONS)
-    // TODO: remove once atomic strings are process-wide.
-    if (!string->canBecomeAtom()) [[unlikely]] {
-        if (string->is8Bit())
-            return *add(string->span8());
-        return *add(string->span16());
-    }
-#endif
     return addSlowCase(WTF::move(string));
-}
-
-ALWAYS_INLINE Ref<AtomStringImpl> AtomStringImpl::add(AtomStringTable& stringTable, StringImpl& string)
-{
-    if (auto* atom = dynamicDowncast<AtomStringImpl>(string)) {
-        ASSERT_WITH_MESSAGE(!string.length() || isInAtomStringTable(&string), "The atom string comes from an other thread!");
-        return *atom;
-    }
-#if USE(BUN_JSC_ADDITIONS)
-    // TODO: remove once atomic strings are process-wide.
-    if (!string.canBecomeAtom()) [[unlikely]] {
-        if (string.is8Bit())
-            return *add(string.span8());
-        return *add(string.span16());
-    }
-#endif
-    return addSlowCase(stringTable, string);
 }
 
 #if ASSERT_ENABLED
@@ -209,10 +193,61 @@ template<> struct ValueCheck<const AtomStringImpl*> {
 inline void printInternal(PrintStream& out, const AtomStringImpl* value) { printInternal(out, std::bit_cast<const StringImpl*>(value)); }
 inline void printInternal(PrintStream& out, AtomStringImpl* value) { printInternal(out, static_cast<const AtomStringImpl*>(value)); }
 
+inline RefPtr<AtomStringImpl> HashTraits<RefPtr<AtomStringImpl>>::peek(const RefPtr<AtomStringImpl>& value) { return value; }
+inline RefPtr<AtomStringImpl> HashTraits<RefPtr<AtomStringImpl>>::peek(AtomStringImpl* value) { return value; }
+
+template<> struct MarkableTraits<RefPtr<AtomStringImpl>> {
+    static bool isEmptyValue(const RefPtr<AtomStringImpl>& string) { return !string; }
+    static RefPtr<AtomStringImpl> emptyValue() { return nullptr; }
+};
+
+struct AtomStringImplHash {
+    static unsigned hash(const AtomStringImpl* key) { return key->existingHash(); }
+    static unsigned hash(const RefPtr<AtomStringImpl>& key) { return key->existingHash(); }
+    static unsigned hash(const Ref<AtomStringImpl>& key) { return key->existingHash(); }
+
+    static bool equal(const AtomStringImpl* a, const AtomStringImpl* b) { return a == b; }
+    static bool equal(const RefPtr<AtomStringImpl>& a, const RefPtr<AtomStringImpl>& b) { return a.get() == b.get(); }
+    static bool equal(const RefPtr<AtomStringImpl>& a, const AtomStringImpl* b) { return a.get() == b; }
+    static bool equal(const AtomStringImpl* a, const RefPtr<AtomStringImpl>& b) { return a == b.get(); }
+    static bool equal(const Ref<AtomStringImpl>& a, const Ref<AtomStringImpl>& b) { return a.ptrAllowingHashTableEmptyValue() == b.ptrAllowingHashTableEmptyValue(); }
+    static bool equal(const Ref<AtomStringImpl>& a, const AtomStringImpl* b) { return a.ptrAllowingHashTableEmptyValue() == b; }
+    static bool equal(const AtomStringImpl* a, const Ref<AtomStringImpl>& b) { return a == b.ptrAllowingHashTableEmptyValue(); }
+
+    static constexpr bool safeToCompareToEmptyOrDeleted = true;
+    static constexpr bool hasHashInValue = true;
+};
+
+template<typename> struct DefaultHash;
+template<> struct DefaultHash<RefPtr<AtomStringImpl>> : AtomStringImplHash { };
+template<> struct DefaultHash<Ref<AtomStringImpl>> : AtomStringImplHash { };
+
+inline namespace StringLiterals {
+
+inline RefPtr<AtomStringImpl> operator""_atom(const char* characters, size_t)
+{
+    return static_cast<RefPtr<AtomStringImpl>>(ASCIILiteral::fromLiteralUnsafe(characters));
+}
+
+} // inline StringLiterals
+
 } // namespace WTF
 
 SPECIALIZE_TYPE_TRAITS_BEGIN(WTF::AtomStringImpl) \
     static bool isType(const WTF::StringImpl& string) { return string.isAtom(); } \
 SPECIALIZE_TYPE_TRAITS_END()
+
+namespace WTF {
+
+inline ASCIILiteral::operator RefPtr<AtomStringImpl>() const
+{
+    if (isNull())
+        return nullptr;
+    if (!length())
+        return uncheckedDowncast<AtomStringImpl>(StringImpl::empty());
+    return AtomStringImpl::add(*this);
+}
+
+} // namespace WTF
 
 using WTF::AtomStringImpl;

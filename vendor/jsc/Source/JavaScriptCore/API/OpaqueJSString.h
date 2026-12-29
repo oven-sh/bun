@@ -64,7 +64,7 @@ struct OpaqueJSString : public ThreadSafeRefCounted<OpaqueJSString> {
 
     const char16_t* characters() LIFETIME_BOUND;
 
-    JS_EXPORT_PRIVATE String string() const;
+    const String& string() const LIFETIME_BOUND { return m_string; }
     JSC::Identifier identifier(JSC::VM*) const;
 
     static bool equal(const OpaqueJSString*, const OpaqueJSString*);
@@ -78,7 +78,7 @@ private:
     }
 
     explicit OpaqueJSString(String&& string)
-        : m_string(WTF::move(string).isolatedCopy())
+        : m_string(WTF::move(string))
         , m_characters(m_string.impl() && m_string.is8Bit() ? nullptr : const_cast<char16_t*>(m_string.span16().data()))
     {
     }

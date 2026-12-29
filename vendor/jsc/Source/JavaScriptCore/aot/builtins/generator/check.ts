@@ -1294,7 +1294,11 @@ export function checkMutability(model: Pick<TableModel, "builtins">, problems: P
 }
 
 const marksOfCalledFunctions: readonly BuiltinMark[] = ["MocksModule", "ExtendsMatchers", "FakesTimers"];
-const marksOfTestRunner: readonly BuiltinMark[] = [...marksOfCalledFunctions, "IsReplacedByFakeTimers"];
+const marksOfTestRunner: readonly BuiltinMark[] = [
+  ...marksOfCalledFunctions,
+  "IsReplacedByFakeTimers",
+  "HandsOutObjectsOfModules",
+];
 
 const leavesOutRoles = ({ hostRoles, hostClassRoles }: Pick<TableModel, "hostRoles" | "hostClassRoles">): boolean =>
   hostRoles.some(({ token, builtin }) => builtin.token !== token) ||

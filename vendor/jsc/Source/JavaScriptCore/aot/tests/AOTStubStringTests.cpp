@@ -374,13 +374,12 @@ static void testAtoms()
     Ref<StringImpl> copy = StringImpl::create(text.span8());
     Ref<StringImpl> otherCopy = StringImpl::create(otherText.span8());
     AOT_TEST_CHECK(atom.impl()->isAtom() && otherAtom.impl()->isAtom() && !copy->isAtom() && !otherCopy->isAtom());
-    auto headerOf = [](const AtomString& ofText, StringImpl::StringKind kind) {
+    auto headerOf = [](const AtomString& ofText) {
         std::span<const Latin1Character> characters = ofText.impl()->span8();
-        return ImageStringHeader::create(std::bit_cast<uint64_t>(characters.data()), characters.size(), ofText.impl()->existingHash(), false, kind);
+        return ImageStringHeader::create(std::bit_cast<uint64_t>(characters.data()), characters.size(), ofText.impl()->existingHash(), false);
     };
-    ImageStringHeader header = headerOf(atom, StringImpl::StringNormal);
-    ImageStringHeader otherHeader = headerOf(otherAtom, StringImpl::StringNormal);
-    ImageStringHeader otherHeaderOfName = headerOf(otherAtom, StringImpl::StringAtom);
+    ImageStringHeader header = headerOf(atom);
+    ImageStringHeader otherHeader = headerOf(otherAtom);
     auto implOf = [](ImageStringHeader& ofImage) {
         return reinterpret_cast<StringImpl*>(&ofImage);
     };
@@ -400,14 +399,14 @@ static void testAtoms()
         { copy.ptr(), otherCopy.ptr(), false, true },
         { implOf(header), implOf(header), true, false },
         { implOf(header), implOf(otherHeader), false, false },
-        { implOf(otherHeaderOfName), implOf(header), false, false },
+        { otherAtom.impl(), implOf(header), false, true },
         { implOf(header), atom.impl(), true, true },
         { atom.impl(), implOf(header), true, true },
         { implOf(header), copy.ptr(), true, true },
         { implOf(header), otherAtom.impl(), false, true },
         { otherCopy.ptr(), implOf(header), false, true },
-        { implOf(otherHeaderOfName), atom.impl(), false, false },
-        { implOf(otherHeaderOfName), otherCopy.ptr(), true, true },
+        { implOf(otherHeader), atom.impl(), false, true },
+        { otherAtom.impl(), implOf(otherHeader), true, true },
     };
     for (const Case& testCase : cases) {
         FakeString first = FakeString::flat(*testCase.first);

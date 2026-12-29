@@ -179,16 +179,12 @@ auto BBQJIT::emitCheckAndPrepareAndMaterializePointerApply(Value pointer, uint64
 #if CPU(X86_64)
 static inline RegisterSet clobbersForDivX86()
 {
-    static RegisterSet x86DivClobbers;
-    static std::once_flag flag;
-    std::call_once(
-        flag,
-        []() {
-            RegisterSet builder;
-            builder.add(X86Registers::eax, IgnoreVectors);
-            builder.add(X86Registers::edx, IgnoreVectors);
-            x86DivClobbers = builder;
-        });
+    static RegisterSet x86DivClobbers = [] {
+        RegisterSet builder;
+        builder.add(X86Registers::eax, IgnoreVectors);
+        builder.add(X86Registers::edx, IgnoreVectors);
+        return builder;
+    }();
     return x86DivClobbers;
 }
 

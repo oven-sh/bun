@@ -152,6 +152,7 @@ template<typename> class ScopedLambda;
 template<typename> class StringBuffer;
 template<typename> class StringParsingBuffer;
 template<typename> class StringTypeAdapter;
+template<typename> struct TypeSwitchTagTraits;
 template<typename> class UniqueRef;
 template<typename T, class... Args> UniqueRef<T> makeUniqueRef(Args&&...);
 template<typename, size_t = 0> class VariantList;
@@ -179,10 +180,15 @@ using SaVector = Vector<T, 0, CrashOnOverflow, 16, SequesteredArenaMalloc>;
 
 template<typename> struct DefaultHash;
 template<> struct DefaultHash<AtomString>;
+template<> struct DefaultHash<RefPtr<AtomStringImpl>>;
 template<typename T, ConcurrencyTag C> struct DefaultHash<OptionSet<T, C>>;
 template<> struct DefaultHash<String>;
+template<> struct DefaultHash<RefPtr<StringImpl>>;
 template<> struct DefaultHash<StringImpl*>;
 template<> struct DefaultHash<URL>;
+
+// Specialize to true for types whose plain copies can be sent to another thread.
+template<typename> inline constexpr bool isCrossThreadShareable = false;
 
 template<typename> struct RawValueTraits;
 template<typename> struct EnumTraits;

@@ -196,7 +196,7 @@ public:
         return *this;
     }
 
-    BlockType get() const { return m_block; }
+    ARC_ABI_TAG BlockType get() const { return m_block; }
 
     explicit operator bool() const { return m_block; }
     bool operator!() const { return !m_block; }

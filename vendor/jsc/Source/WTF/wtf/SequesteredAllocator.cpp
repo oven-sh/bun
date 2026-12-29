@@ -36,12 +36,12 @@ void SequesteredArenaAllocator::logLiveAllocationDebugInfos()
         if (!info.live)
             continue;
         ++printCount;
-        std::span<const Latin1Character> span = info.proximateFrame.span8();
+        std::span<const Latin1Character> span = span8(info.proximateFrame);
         std::string toPrint { span.begin(), span.end() };
         // No newline since we assume the stack frame will have it
         dataLogIf(verbose, "Allocator ", id(), ": ", info.size, "B @ ",
             RawPointer(reinterpret_cast<void*>(p)), ": allocated by ",
-            info.proximateFrame);
+            StringView { info.proximateFrame.get() });
     }
     dataLogLnIf(verbose, "Allocator ", id(), ": ", printCount, " allocations logged");
 }

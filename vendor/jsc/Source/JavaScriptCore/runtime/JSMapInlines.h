@@ -54,7 +54,7 @@ ALWAYS_INLINE bool JSMap::isIteratorProtocolFastAndNonObservable()
     if (getPrototypeDirect() != globalObject->mapPrototype())
         return false;
 
-    if (getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    if (getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
         return false;
 
     return true;

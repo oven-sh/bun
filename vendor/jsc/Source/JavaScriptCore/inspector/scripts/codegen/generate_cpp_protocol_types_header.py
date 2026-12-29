@@ -335,7 +335,7 @@ class CppProtocolTypesHeaderGenerator(CppGenerator):
             'memberType': CppGenerator.cpp_type_for_type_member_argument(type_member.type, type_member.member_name),
             'memberKey': type_member.member_name,
             'memberName': member_name,
-            'memberValue': member_value,
+            'memberValue': CppGenerator.cpp_setter_argument(CppGenerator.cpp_setter_method_for_type(type_member.type), member_value),
         }
 
         lines = []
@@ -370,7 +370,7 @@ class CppProtocolTypesHeaderGenerator(CppGenerator):
             'setter': CppGenerator.cpp_setter_method_for_type(type_member.type),
             'memberKey': type_member.member_name,
             'memberName': member_name,
-            'memberValue': member_value,
+            'memberValue': CppGenerator.cpp_setter_argument(CppGenerator.cpp_setter_method_for_type(type_member.type), member_value),
             'memberType': CppGenerator.cpp_type_for_type_member_argument(type_member.type, type_member.member_name),
         }
 

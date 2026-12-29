@@ -367,8 +367,10 @@ export function collectStaticTables(
   return members;
 }
 
+// The name in Identifiers::<name>Atom() is the name of the property, but not where wtf/text/AtomStrings.yaml gives an
+// entry a `name:` or `aliases:`. No function is added under one of those: it would not be found.
 const addedFunctionPattern =
-  /JSC_NATIVE_(?:INTRINSIC_)?(?:FUNCTION|GETTER)(?:_WITHOUT_TRANSITION)?\(\s*(?:"([\w$]+)"_s|(?:vm\.)?propertyNames->(?:builtinNames\(\)\.)?(\w+?)(?:Keyword|PublicName\(\))?)\s*,\s*(\w+)\s*,/g;
+  /JSC_NATIVE_(?:INTRINSIC_)?(?:FUNCTION|GETTER)(?:_WITHOUT_TRANSITION)?\(\s*(?:"([\w$]+)"_s|Identifiers::(\w+?)Atom\(\))\s*,\s*(\w+)\s*,/g;
 
 /** ArrayPrototype.cpp adds the members of Array.prototype, JSONObject.cpp those of JSON. */
 function holdersOfFile(file: string): BuiltinPath[] {

@@ -610,7 +610,7 @@ static JSObject* definePrototypeOfSubclass(LoadedProgram& program, const LayoutD
     ObjectModel& objects = *program.state().objects;
     JSObject* basePrototype = objects.classes.classPrototype(vm, base);
     AOT_TEST_CHECK(basePrototype);
-    JSObject* baseClass = asObject(basePrototype->get(program.realm(), vm.propertyNames->constructor));
+    JSObject* baseClass = asObject(basePrototype->get(program.realm(), Identifiers::constructorAtom()));
 
     FunctionID constructor(subclass.classData().classConstructor);
     CaptureCounts counts = captureCountsOf(constructor);
@@ -619,7 +619,7 @@ static JSObject* definePrototypeOfSubclass(LoadedProgram& program, const LayoutD
     Closure* classObject = Closure::create(vm, objects.closures.closureStructureFor(vm, constructor), constructor, captures.span(), counts.references);
     objects.classes.defineClass(program.realm(), classObject, baseClass, basePrototype);
     AOT_TEST_CHECK(!vm.exceptionForInspection());
-    return asObject(classObject->get(program.realm(), vm.propertyNames->prototype));
+    return asObject(classObject->get(program.realm(), Identifiers::prototypeAtom()));
 }
 
 static void checkPrivateFieldsMoveToTheSubclassInstance(LoadedProgram& program)

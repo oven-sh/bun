@@ -97,8 +97,8 @@ public:
     }
 
     using Base::internalField;
-    const WriteBarrier<Unknown>& internalField(Field field) const { return Base::internalField(static_cast<uint32_t>(field)); }
-    WriteBarrier<Unknown>& internalField(Field field) { return Base::internalField(static_cast<uint32_t>(field)); }
+    const WriteBarrier<Unknown>& internalField(Field field) const LIFETIME_BOUND { return Base::internalField(static_cast<uint32_t>(field)); }
+    WriteBarrier<Unknown>& internalField(Field field) LIFETIME_BOUND { return Base::internalField(static_cast<uint32_t>(field)); }
 
     static JSAsyncGenerator* create(VM&, Structure*, unsigned numberOfFrameSlots);
     static JSAsyncGenerator* createWithInitialValues(VM&, Structure*, unsigned numberOfFrameSlots);

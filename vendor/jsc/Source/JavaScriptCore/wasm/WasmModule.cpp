@@ -43,7 +43,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC::Wasm {
 
-Module::Module(IPIntPlan& plan, Name&& sourceURL)
+Module::Module(IPIntPlan& plan, String&& sourceURL)
     : m_moduleInformation(plan.takeModuleInformation())
     , m_ipintCallees(plan.takeCallees())
     , m_wasmToJSExitStubs(plan.takeWasmToJSExitStubs())
@@ -61,7 +61,7 @@ Wasm::RTT const& Module::rttFromFunctionIndexSpace(FunctionSpaceIndex functionIn
     return m_moduleInformation->rtt(functionIndexSpace);
 }
 
-static Module::ValidationResult makeValidationResult(IPIntPlan& plan, Name&& sourceURL = { })
+static Module::ValidationResult makeValidationResult(IPIntPlan& plan, String&& sourceURL = { })
 {
     ASSERT(!plan.hasWork());
     if (plan.failed())
@@ -69,7 +69,7 @@ static Module::ValidationResult makeValidationResult(IPIntPlan& plan, Name&& sou
     return Module::ValidationResult(Module::create(plan, WTF::move(sourceURL)));
 }
 
-static Plan::CompletionTask makeValidationCallback(Name&& sourceURL, Module::AsyncValidationCallback&& callback)
+static Plan::CompletionTask makeValidationCallback(String&& sourceURL, Module::AsyncValidationCallback&& callback)
 {
     return createSharedTask<Plan::CallbackType>([sourceURL = WTF::move(sourceURL), callback = WTF::move(callback)] (Plan& plan) mutable {
         ASSERT(!plan.hasWork());
@@ -86,38 +86,40 @@ void Module::completeSync(IPIntPlan& plan)
     // Must be constructed before we allocate anything using SequesteredArenaMalloc
     ArenaLifetime saLifetime { };
 #endif
-    bool isOnWorklist = plan.hasWorkForSeveralThreads();
+    bool isOnWorklist = !plan.prefersSynchronousExecution() && plan.hasWorkForSeveralThreads();
     if (isOnWorklist)
         Wasm::ensureWorklist().enqueue(plan);
-    while (plan.hasWork())
-        plan.work();
-    plan.waitForCompletion();
+    plan.runSynchronously();
     if (isOnWorklist)
         Wasm::ensureWorklist().removeCompletedPlan(plan);
 }
 
-Module::ValidationResult Module::validateSync(VM& vm, Vector<uint8_t>&& source)
+Module::ValidationResult Module::validateSync(VM& vm, Vector<uint8_t>&& source, ValidationMode validationMode)
 {
-    Ref<IPIntPlan> plan = adoptRef(*new IPIntPlan(vm, WTF::move(source), CompilerMode::Validation, Plan::dontFinalize()));
+    Ref<IPIntPlan> plan = adoptRef(*new IPIntPlan(vm, WTF::move(source), CompilerMode::Validation, validationMode, Plan::dontFinalize()));
     completeSync(plan.get());
     return makeValidationResult(plan.get());
 }
 
-Module::ValidationResult Module::validateSync(VM& vm, std::span<const uint8_t> source)
+Module::ValidationResult Module::validateSync(VM& vm, std::span<const uint8_t> source, ValidationMode validationMode)
 {
-    Ref<IPIntPlan> plan = adoptRef(*new IPIntPlan(vm, source, CompilerMode::Validation, Plan::dontFinalize()));
+    Ref<IPIntPlan> plan = adoptRef(*new IPIntPlan(vm, source, CompilerMode::Validation, validationMode, Plan::dontFinalize()));
     completeSync(plan.get());
     return makeValidationResult(plan.get());
 }
 
-void Module::validateAsync(VM& vm, Vector<uint8_t>&& source, Module::AsyncValidationCallback&& callback)
+void Module::validateAsync(VM& vm, Vector<uint8_t>&& source, ValidationMode validationMode, Module::AsyncValidationCallback&& callback)
 {
-    validateAsync(vm, WTF::move(source), { }, WTF::move(callback));
+    validateAsync(vm, WTF::move(source), { }, validationMode, WTF::move(callback));
 }
 
-void Module::validateAsync(VM& vm, Vector<uint8_t>&& source, Name&& sourceURL, Module::AsyncValidationCallback&& callback)
+void Module::validateAsync(VM& vm, Vector<uint8_t>&& source, String&& sourceURL, ValidationMode validationMode, Module::AsyncValidationCallback&& callback)
 {
-    Ref<Plan> plan = adoptRef(*new IPIntPlan(vm, WTF::move(source), CompilerMode::Validation, makeValidationCallback(WTF::move(sourceURL), WTF::move(callback))));
+    Ref<IPIntPlan> plan = adoptRef(*new IPIntPlan(vm, WTF::move(source), CompilerMode::Validation, validationMode, makeValidationCallback(WTF::move(sourceURL), WTF::move(callback))));
+    if (plan->prefersSynchronousExecution()) {
+        plan->runSynchronously();
+        return;
+    }
     Wasm::ensureWorklist().enqueue(WTF::move(plan));
 }
 
@@ -180,10 +182,8 @@ void Module::createInterpreterMetadataIfNeeded(const CalleeGroup& group)
         return;
 #if ENABLE(WEBASSEMBLY_OMGJIT)
     for (unsigned index = 0; index < info.internalFunctionCount(); ++index) {
-        info.functions[index].finishedValidating = false;
-        auto metadata = parseAndCompileMetadata(info.functions[index].data, info.rtt(info.internalFunctionTypeSignatureIndices[index]), info, FunctionCodeIndex(index));
-        RELEASE_ASSERT(metadata);
-        m_ipintCallees->at(index)->takeMetadata(**metadata);
+        auto result = parseAndInitializeIPIntCallee(m_ipintCallees->at(index).get(), info, ExceptionProposalMode::EagerModule);
+        RELEASE_ASSERT(result);
     }
 #endif
     info.moduleWithSkippedFunctions = nullptr;

@@ -245,14 +245,38 @@ export function riscLowerMalformedImmediates(
       case "oris":
       case "xori":
       case "andi":
+      case "btis":
+      case "btiz":
+      case "btinz":
+      case "btbs":
+      case "btbz":
+      case "btbnz":
+      case "tis":
+      case "tiz":
+      case "tinz":
+      case "tbs":
+      case "tbz":
+      case "tbnz":
         return moveImmediatesToTemporaries(isValidLogical32);
       case "orp":
       case "xorp":
       case "andp":
+      case "btps":
+      case "btpz":
+      case "btpnz":
+      case "tps":
+      case "tpz":
+      case "tpnz":
         return moveImmediatesToTemporaries(target.settings.ADDRESS64 ? isValidLogical : isValidLogical32);
       case "orq":
       case "xorq":
       case "andq":
+      case "btqs":
+      case "btqz":
+      case "btqnz":
+      case "tqs":
+      case "tqz":
+      case "tqnz":
         return moveImmediatesToTemporaries(isValidLogical);
       default:
         return lowerImmediates;

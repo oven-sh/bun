@@ -114,10 +114,10 @@ constexpr MemoryOrder defaultCompareExchangeFailureOrder(MemoryOrder orderSucces
 // FIXME: 16 byte integers compile to a caspal loop on ARM64 with LSE, which is also a full fence, so they could skip
 // the fence too if anything needs it.
 template<MemoryOrder order, typename T>
-ALWAYS_INLINE void fenceAfterReadModifyWriteIfNecessary()
+NODELETE SUPPRESS_NODELETE ALWAYS_INLINE void fenceAfterReadModifyWriteIfNecessary()
 {
     if constexpr (order == MemoryOrder::FullyFenced) {
-#if CPU(X86) || CPU(X86_64) || (CPU(ARM64) && defined(__ARM_FEATURE_ATOMICS))
+#if CPU(X86) || CPU(X86_64) || HAVE(LSE_INSTRUCTION)
         if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T> || std::is_enum_v<T>) && sizeof(T) <= sizeof(uint64_t)) {
 // Bun: for a standard library that has no std::atomic_ref (see atomicLoad() below).
 #if defined(__cpp_lib_atomic_ref)
@@ -229,6 +229,10 @@ struct Atomic {
     {
         exchange<MemoryOrder::FullyFenced>(desired);
     }
+
+    // This is a store with Release ordering and a trailing store-store fence: earlier loads and
+    // stores will not move below it, and later stores will not move above it.
+    NODELETE void storeWithStoreFence(T desired);
 
     template<MemoryOrder orderSuccess = MemoryOrder::SeqCst, MemoryOrder orderFailure = defaultCompareExchangeFailureOrder(orderSuccess)>
     ALWAYS_INLINE bool compareExchangeWeak(T expected, T desired)
@@ -455,6 +459,17 @@ inline T atomicExchangeOr(T* location, U operand)
     return result;
 }
 
+// Skips the read-modify-write when every bit of operand is already set, so that a location
+// shared by many threads is not written, and its cache line not taken exclusive, needlessly.
+template<MemoryOrder order = MemoryOrder::SeqCst, typename T, typename U>
+inline T atomicExchangeOrIfNeeded(T* location, U operand)
+{
+    T old = atomicLoad<order>(location);
+    if ((old | operand) == old)
+        return old;
+    return atomicExchangeOr<order>(location, operand);
+}
+
 template<MemoryOrder order = MemoryOrder::SeqCst, typename T, typename U>
 inline T atomicExchangeSub(T* location, U operand)
 {
@@ -543,6 +558,15 @@ template<MemoryOrder order = MemoryOrder::SeqCst, typename T, typename U>
 inline T atomicExchangeOr(T* location, U operand)
 {
     return std::bit_cast<Atomic<T>*>(location)->template exchangeOr<order>(operand);
+}
+
+template<MemoryOrder order = MemoryOrder::SeqCst, typename T, typename U>
+inline T atomicExchangeOrIfNeeded(T* location, U operand)
+{
+    T old = atomicLoad<order>(location);
+    if ((old | operand) == old)
+        return old;
+    return atomicExchangeOr<order>(location, operand);
 }
 
 template<MemoryOrder order = MemoryOrder::SeqCst, typename T, typename U>
@@ -687,7 +711,7 @@ inline void dependentLoadLoadFence() { loadLoadFence(); }
 
 // We use this primitive to hide an atomic variable from the optimizer.
 template<typename T>
-inline T opaque(T value)
+NODELETE SUPPRESS_NODELETE inline T opaque(T value)
 {
     asm volatile("" : "+r"(value) ::);
     return value;
@@ -740,7 +764,7 @@ public:
     // produces zero, but it's concealed from the compiler. The CPU understands this dummy op to be a
     // phantom dependency.
     template<typename... Arguments>
-    static Dependency fence(Arguments... arguments)
+    NODELETE SUPPRESS_NODELETE static Dependency fence(Arguments... arguments)
     {
         InternalDependencyType input = opaqueMixture(arguments...);
         InternalDependencyType output;
@@ -881,6 +905,19 @@ ALWAYS_INLINE Dependency Atomic<T>::loadAndFence(T& output) const
     output = value;
     return dependency;
 #endif
+}
+
+template<typename T>
+NODELETE SUPPRESS_NODELETE ALWAYS_INLINE void Atomic<T>::storeWithStoreFence(T desired)
+{
+#if HAVE(LSE_INSTRUCTION)
+    if constexpr ((std::is_integral_v<T> || std::is_pointer_v<T> || std::is_enum_v<T>) && sizeof(T) <= sizeof(uint64_t)) {
+        storeFullyFenced(desired);
+        return;
+    }
+#endif
+    store<MemoryOrder::Release>(desired);
+    storeStoreFence();
 }
 
 template<typename InputType, typename ValueType>

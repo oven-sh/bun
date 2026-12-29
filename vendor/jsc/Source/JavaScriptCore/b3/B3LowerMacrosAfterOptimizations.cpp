@@ -230,10 +230,15 @@ private:
             case RotL: {
                 // ARM64 doesn't have a rotate left.
                 if (isARM64()) {
-                    Value* newShift = m_insertionSet.insert<Value>(m_index, Neg, m_value->origin(), m_value->child(1));
+                    Value* newShift;
+                    if (m_value->child(1)->hasInt32()) {
+                        uint32_t amount = static_cast<uint32_t>(m_value->child(1)->asInt32());
+                        uint32_t bitMask = m_value->type() == Int64 ? 63 : 31;
+                        newShift = m_insertionSet.insert<Const32Value>(m_index, m_value->origin(), static_cast<int32_t>((0u - amount) & bitMask));
+                    } else
+                        newShift = m_insertionSet.insert<Value>(m_index, Neg, m_value->origin(), m_value->child(1));
                     Value* rotate = m_insertionSet.insert<Value>(m_index, RotR, m_value->origin(), m_value->child(0), newShift);
                     m_value->replaceWithIdentity(rotate);
-                    break;
                 }
                 break;
             }

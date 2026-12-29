@@ -218,7 +218,7 @@ static void loadSubstringCharactersAndFlags(StubAssembler& jit, GPRReg string, G
     notSubstring.append(jit.branchTestPtr(CCallHelpers::Zero, characters, TrustedImm32(JSRopeString::isSubstringInPointer)));
     loadSubstringBaseAndOffset(jit, string, characters, offset);
     jit.loadPtr(Address(characters, JSString::offsetOfValue()), characters);
-    jit.load32(Address(characters, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(characters, StringImpl::hashAndFlagsOffset()), flags);
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
     Jump is8Bit = jit.branchTest32(CCallHelpers::NonZero, flags, TrustedImm32(StringImpl::flagIs8Bit()));
     jit.lshift64(TrustedImm32(1), offset);
@@ -264,7 +264,7 @@ void generateArrayIndexOfString(StubAssembler& jit)
     notFound.append(jit.branchPtr(CCallHelpers::AboveOrEqual, cursor, end));
 
     auto loadCharactersAndFlagsOfFlatSearchString = [&] {
-        jit.load32(Address(searchCharacters, StringImpl::flagsOffset()), flags);
+        jit.load32(Address(searchCharacters, StringImpl::hashAndFlagsOffset()), flags);
         jit.loadPtr(Address(searchCharacters, StringImpl::dataOffset()), searchCharacters);
     };
     auto packWidthAndByteSize = [&] {
@@ -287,7 +287,7 @@ void generateArrayIndexOfString(StubAssembler& jit)
         hasTable.append(jit.branchTest8(CCallHelpers::NonZero, Address(cursor, JSCell::typeInfoFlagsOffset() - static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData())), TrustedImm32(TypeInfoPerCellBit)));
     jit.loadPtr(Address(searchString, JSString::offsetOfValue()), searchCharacters);
     Jump searchesShortListForRope = jit.branchIfRopeStringImpl(searchCharacters);
-    Jump searchesForAtom = jit.branchTest32(CCallHelpers::NonZero, Address(searchCharacters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
+    Jump searchesForAtom = jit.branchTest32(CCallHelpers::NonZero, Address(searchCharacters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
     constexpr int32_t maxWordsOfShortList = 16;
     searchesShortListForRope.link(&jit);
     jit.subPtr(end, cursor, characters);
@@ -299,7 +299,7 @@ void generateArrayIndexOfString(StubAssembler& jit)
         holdsOtherValues.linkTo(searchInTurn, &jit);
     jit.loadPtr(Address(searchString, JSString::offsetOfValue()), searchCharacters);
     Jump searchStringIsRope = jit.branchIfRopeStringImpl(searchCharacters);
-    jit.load32(Address(searchCharacters, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(searchCharacters, StringImpl::hashAndFlagsOffset()), flags);
     Jump searchStringIsNoAtom = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(StringImpl::flagIsAtom()));
 
     searchForAtom(jit, { searchCharacters, cursor, end, element, byteSize }, found, notFound);
@@ -317,7 +317,7 @@ void generateArrayIndexOfString(StubAssembler& jit)
     jit.loadPtr(Address(element, JSString::offsetOfValue()), characters);
     found.append(jit.branchPtr(CCallHelpers::Equal, characters, searchCharacters));
     seeksByLength.append(jit.branchIfRopeStringImpl(characters));
-    seeksByLength.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(flagIsInImage)));
+    seeksByLength.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(flagIsInImage)));
     isAnother.link(&jit);
     jit.addPtr(TrustedImm32(sizeof(EncodedJSValue)), cursor);
     jit.branchPtr(CCallHelpers::Below, cursor, end).linkTo(seekTextOfImage, &jit);
@@ -382,7 +382,7 @@ void generateArrayIndexOfString(StubAssembler& jit)
     nextElement.append(jit.branch32(CCallHelpers::NotEqual, Address(characters, StringImpl::lengthMemoryOffset()), lengthAndByteSize));
     found.append(jit.branch64(CCallHelpers::Equal, element, searchString));
     compareFirstOfSameLength.link(&jit);
-    jit.load32(Address(characters, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(characters, StringImpl::hashAndFlagsOffset()), flags);
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
 
     Label compareCharacters = jit.label();

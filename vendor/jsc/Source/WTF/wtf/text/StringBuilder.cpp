@@ -87,12 +87,13 @@ void StringBuilder::shrink(unsigned newLength)
 
     if (m_buffer) {
         m_string = { }; // Clear the string to remove the reference to m_buffer if any before checking the reference count of m_buffer.
-        if (m_buffer->hasOneRef() && !m_buffer->hasHash()) {
+        auto state = m_buffer->state<MemoryOrder::Acquire>();
+        if (state.hasOneRef() && !state.hasHash()) {
             // If the old buffer had only the one ref and no hash, we can just reduce the length and keep using the buffer.
             return;
         }
         // Allocate a fresh buffer, with a copy of the characters we are keeping.
-        if (m_buffer->is8Bit())
+        if (state.is8Bit())
             allocateBuffer<Latin1Character>(m_buffer->span8().first(m_length), newLength);
         else
             allocateBuffer<char16_t>(m_buffer->span16().first(m_length), newLength);
@@ -189,7 +190,7 @@ void StringBuilder::shrinkToFit()
         return;
     if (shouldShrinkToFit())
         reallocateBuffer(m_length);
-    else if (m_buffer->hasOneRef())
+    else if (auto state = m_buffer->state<MemoryOrder::Acquire>(); state.hasOneRef() && !state.isAtom()) // See reallocateBuffer() about atoms.
         m_buffer->m_length = m_length;
     else if (m_length < m_buffer->length())
         return;

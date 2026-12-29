@@ -103,7 +103,8 @@ enum JSTokenType {
     FirstContextualKeywordToken = LET,
     LastContextualKeywordToken = AWAIT,
 
-    OPENBRACE = 0,
+    // 0 is reserved as the empty value of MarkableJSTokenType.
+    OPENBRACE = 1,
     CLOSEBRACE,
     OPENPAREN,
     CLOSEPAREN,

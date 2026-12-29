@@ -189,7 +189,7 @@ String initialNameProperty(FunctionID function)
 JSString* initialNamePropertyString(VM& vm, State& state, FunctionID function)
 {
     if (functionKindData(function).hasInitialNamePrefix())
-        return jsString(vm, initialNameProperty(function));
+        return jsString(vm, initialNameProperty(function).releaseImpl());
     return state.strings->writtenNameOfFunction(vm, function);
 }
 
@@ -235,11 +235,11 @@ static JSString* shareComputedName(VM& vm, FunctionID function, const String& na
     if (shared.hash != name.hash() || shared.length != name.length())
         shared.isOneOfSeveral = true;
     if (JSString* string = shared.name.get(); string && !shared.isOneOfSeveral) {
-        if (string->tryGetValue().data == name)
+        if (equal(string->tryGetValue(), name.impl()))
             return string;
         shared.isOneOfSeveral = true;
     }
-    JSString* string = jsString(vm, name);
+    JSString* string = jsString(vm, name.impl());
     shared.name = shared.isOneOfSeveral ? Weak<JSString>() : Weak<JSString>(string);
     return string;
 }
@@ -254,7 +254,7 @@ String computedNameInFrames(VM& vm, const FunctionDescription& description)
     const auto& names = vm.aotState().computedFunctionNames;
     auto found = names.find(source.index());
     JSString* name = found == names.end() ? nullptr : found->value.name.get();
-    return name ? String(name->tryGetValueWithoutGC().data) : emptyString();
+    return name ? String(name->tryGetValueWithoutGC()->get()) : emptyString();
 }
 
 static String computedFunctionName(JSGlobalObject* globalObject, const Identifier& key, MethodKind kind)
@@ -288,11 +288,11 @@ void setComputedFunctionName(VM& vm, JSObject* closure, const Identifier& key, M
     String name = computedFunctionName(closure->realm(), key, kind);
     RETURN_IF_EXCEPTION(scope, void());
     std::optional<FunctionID> function = functionOf(closure);
-    if (function && !closure->getDirect(vm, vm.propertyNames->name) && initialNameProperty(sourceFunctionOf(*function)) == name)
+    if (function && !closure->getDirect(vm, Identifiers::nameAtom()) && initialNameProperty(sourceFunctionOf(*function)) == name)
         return;
-    JSString* nameString = function ? shareComputedName(vm, *function, name) : jsString(vm, name);
+    JSString* nameString = function ? shareComputedName(vm, *function, name) : jsString(vm, name.impl());
     CompiledCallee::reifyProperties(vm, closure);
-    closure->putDirect(vm, vm.propertyNames->name, nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    closure->putDirect(vm, Identifiers::nameAtom(), nameString, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     if (isCompiledClosure(closure)) {
         FunctionRareData* rareData = uncheckedDowncast<Closure>(closure)->ensureRareData(vm);
         rareData->setHasReifiedName();
@@ -332,7 +332,7 @@ JSString* functionSourceText(VM& vm, FunctionID function)
     std::span bytes = functionSourceBytes(function);
     if (!bytes.data())
         return nullptr;
-    JSString* text = charactersAreAllASCII(bytes) ? jsOwnedStringKeepingImpl(vm, String { StringImpl::createWithoutCopying(bytes) }) : jsString(vm, String::fromUTF8ReplacingInvalidSequences(bytes));
+    JSString* text = charactersAreAllASCII(bytes) ? jsOwnedStringKeepingImpl(vm, String { StringImpl::createWithoutCopying(bytes) }) : jsString(vm, String::fromUTF8ReplacingInvalidSequences(bytes).releaseImpl());
     answered.set(function, Weak<JSString>(text));
     return text;
 }
@@ -392,15 +392,15 @@ bool canAssumeNameAndLengthAreOriginal(VM& vm, JSObject* callee)
     FunctionID function = checkedFunctionOf(callee);
     constexpr unsigned attributesAtCreation = PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum;
     unsigned attributes = 0;
-    JSValue length = callee->getDirect(vm, vm.propertyNames->length, attributes);
+    JSValue length = callee->getDirect(vm, Identifiers::lengthAtom(), attributes);
     if (!length || attributes != attributesAtCreation || length != jsNumber(functionLengthOf(function)))
         return false;
-    JSValue name = callee->getDirect(vm, vm.propertyNames->name, attributes);
+    JSValue name = callee->getDirect(vm, Identifiers::nameAtom(), attributes);
     if (!name)
         return false;
     if (attributes == (attributesAtCreation | PropertyAttribute::CustomValue))
         return true;
-    return attributes == attributesAtCreation && name.isString() && asString(name)->tryGetValueWithoutGC() == initialNameProperty(function);
+    return attributes == attributesAtCreation && name.isString() && equal(asString(name)->tryGetValueWithoutGC(), initialNameProperty(function).impl());
 }
 
 JSValue sourceText(JSGlobalObject* globalObject, JSObject* callee)
@@ -502,7 +502,7 @@ void setPrototypeProperty(VM& vm, JSObject* callee, JSObject* prototype, unsigne
         return;
     }
     reifyProperties(vm, callee);
-    callee->putDirect(vm, vm.propertyNames->prototype, prototype, attributes);
+    callee->putDirect(vm, Identifiers::prototypeAtom(), prototype, attributes);
 }
 
 void setNameProperty(JSGlobalObject* globalObject, JSObject* callee, JSString* name, unsigned attributes)
@@ -513,7 +513,7 @@ void setNameProperty(JSGlobalObject* globalObject, JSObject* callee, JSString* n
         uncheckedDowncast<Closure>(callee)->setNameProperty(vm, name, attributes);
     else {
         reifyProperties(vm, callee);
-        callee->putDirect(vm, vm.propertyNames->name, name, attributes);
+        callee->putDirect(vm, Identifiers::nameAtom(), name, attributes);
     }
 }
 

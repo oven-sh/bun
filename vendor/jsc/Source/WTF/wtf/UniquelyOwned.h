@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <wtf/NoVirtualDestructorBase.h>
 #include <wtf/RefCountedWithInlineWeakPtr.h>
 #include <wtf/UniquelyOwnedPtr.h>
 
@@ -35,7 +36,7 @@ namespace WTF {
 //     * In debug builds, the CheckedPtr ASSERTs
 //     * In release builds, the CheckedPtr keeps the pointed-to object alive.
 template<typename T>
-class UniquelyOwned : private RefCountedWithInlineWeakPtr<T> {
+class UniquelyOwned : private RefCountedWithInlineWeakPtr<T>, public NoVirtualDestructorBase {
     friend class RefCountedWithInlineWeakPtr<T>;
 public:
     using typename RefCountedWithInlineWeakPtr<T>::RefCountedType;

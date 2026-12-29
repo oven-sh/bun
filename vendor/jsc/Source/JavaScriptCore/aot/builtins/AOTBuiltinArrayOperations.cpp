@@ -223,7 +223,7 @@ static ALWAYS_INLINE JSString* joinFewStrings(VM& vm, StringImpl* const* string,
         if constexpr (hasSeparator)
             *end++ = separator;
     }
-    return jsNontrivialString(vm, String { joined.releaseNonNull() });
+    return jsNontrivialString(vm, joined.releaseNonNull());
 }
 
 static ALWAYS_INLINE bool isJoinOfFewStrings(const JSString& text, StringImpl* const* string, StringImpl* const* endOfStrings, Latin1Character separator, unsigned joinedLength)
@@ -297,7 +297,7 @@ static NEVER_INLINE JSString* tryJoinFewStrings(JSGlobalObject* globalObject, JS
         else if (value.isString())
             impl = asString(value)->tryGetValueImpl();
         else if (value.isInt32() && static_cast<uint32_t>(value.asInt32()) < NumericStrings::cacheSize)
-            impl = vm.numericStrings.add(value.asInt32()).impl();
+            impl = vm.numericStrings.add(value.asInt32()).get();
         if (!impl || impl->length() > mostUnits)
             return nullptr;
         *endOfStrings++ = impl;
@@ -418,7 +418,7 @@ static NEVER_INLINE JSString* tryJoinFewPrimitives(JSGlobalObject* globalObject,
             return append("NaN"_span8);
         if (int32_t integer = truncateDoubleToInt32(number); integer == number)
             return appendInteger(integer);
-        return append(vm.numericStrings.add(number).span8());
+        return append(vm.numericStrings.add(number)->span8());
     };
     auto appendElements = [&](JSArray* list, std::span<const Latin1Character> between, NOESCAPE const auto& appendList) -> bool {
         Butterfly& elements = *list->butterfly();
@@ -493,7 +493,7 @@ static NEVER_INLINE JSString* tryJoinFewPrimitives(JSGlobalObject* globalObject,
         return nullptr;
     memcpySpan(copy, text);
     if (places.empty())
-        return jsNontrivialString(vm, String { impl.releaseNonNull() });
+        return jsNontrivialString(vm, impl.releaseNonNull());
     JSString* joined = jsShortString(vm, impl.releaseNonNull());
     keepText(places, joined);
     return joined;
@@ -721,15 +721,15 @@ static NEVER_INLINE JSString* tryJoinFewTexts(JSGlobalObject* globalObject, JSAr
             RETURN_IF_EXCEPTION(scope, nullptr);
             if (!string)
                 return nullptr;
-            text = string->value(globalObject);
+            text = string->value(globalObject)->get();
             RETURN_IF_EXCEPTION(scope, nullptr);
         } else if (element.isInt32())
-            text = vm.numericStrings.add(element.asInt32());
+            text = vm.numericStrings.add(element.asInt32()).get();
         else if (element.isDouble()) {
             auto integer = tryConvertToStrictInt32(element.asDouble());
-            text = integer ? vm.numericStrings.add(*integer) : vm.numericStrings.add(element.asDouble());
+            text = (integer ? vm.numericStrings.add(*integer) : vm.numericStrings.add(element.asDouble())).get();
         } else if (element.isBoolean())
-            text = element.isTrue() ? vm.propertyNames->trueKeyword.string() : vm.propertyNames->falseKeyword.string();
+            text = element.isTrue() ? Identifiers::trueAtom().string() : Identifiers::falseAtom().string();
         else
             text = emptyString();
         strings[index] = text.impl();
@@ -836,7 +836,7 @@ static NEVER_INLINE JSString* joinConvertedElements(Instance* instance, JSGlobal
         JSValue element = hasContiguous(array->indexingType()) && index < array->butterfly()->publicLength() ? boxedElementsOf(array)[index].get() : JSValue();
         if (!element) [[unlikely]] {
             element = array->get(globalObject, index);
-            RETURN_IF_EXCEPTION(scope, nullptr);
+            RETURN_IF_EXCEPTION(scope, (texts.overflowCheckNotNeeded(), nullptr));
         }
         JSString* text;
         if (element.isString())
@@ -845,7 +845,7 @@ static NEVER_INLINE JSString* joinConvertedElements(Instance* instance, JSGlobal
             text = toStringOfCompiledObject(instance, *uncheckedDowncast<Object>(element.asCell()));
         else
             text = element.isUndefinedOrNull() ? jsEmptyString(vm) : element.toString(globalObject);
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, (texts.overflowCheckNotNeeded(), nullptr));
         texts.append(text);
     }
     if (texts.hasOverflowed()) [[unlikely]] {
@@ -863,9 +863,9 @@ static NEVER_INLINE JSString* joinConvertedElements(Instance* instance, JSGlobal
         for (unsigned index = 0; index < length; ++index) {
             auto text = asString(texts.at(index))->value(globalObject);
             RETURN_IF_EXCEPTION(scope, nullptr);
-            strings[index] = text->impl();
-            units += text->length();
-            areAll8Bit &= text->is8Bit();
+            strings[index] = text->get();
+            units += WTF::length(text);
+            areAll8Bit &= WTF::is8Bit(text);
         }
         if (units >= 2 && units <= JSString::MaxLength) {
             StringImpl** end = strings.data() + length;
@@ -1808,7 +1808,7 @@ static bool isConcatenatedAsElement(VM& vm, JSGlobalObject* globalObject, JSObje
     DeferTerminationForAWhile deferTermination(vm);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    bool isFound = object->getPropertySlot(globalObject, vm.propertyNames->isConcatSpreadableSymbol, slot);
+    bool isFound = object->getPropertySlot(globalObject, Identifiers::isConcatSpreadableSymbol(), slot);
     return !scope.exception() && !isFound && !slot.isTaintedByOpaqueObject();
 }
 

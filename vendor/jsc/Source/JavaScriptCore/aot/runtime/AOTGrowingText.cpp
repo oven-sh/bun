@@ -177,7 +177,7 @@ static JSString* tryCreateTextBuffer(VM& vm, bool is8Bit, uint32_t length)
     if (!characters)
         return nullptr;
     headerOfTextBuffer(*characters) = lengthOfBufferHeader(is8Bit);
-    JSString* buffer = jsNontrivialString(vm, String(characters.releaseNonNull()));
+    JSString* buffer = jsNontrivialString(vm, characters.releaseNonNull());
     buffer->setStructure(vm, vm.aotState().runtimeTable->textBufferStructure());
     return buffer;
 }

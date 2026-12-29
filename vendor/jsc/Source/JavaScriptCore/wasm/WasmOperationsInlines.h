@@ -855,6 +855,18 @@ inline void* throwWasmToJSException(CallFrame* callFrame, Wasm::ExceptionType ty
     return vm.targetMachinePCForThrow;
 }
 
+// We throw from the prologue in wasm when either its stack check failed or there's a pending termination.
+// As with JS, the frame is zombified so callee saves must meet CallFrame::convertToZombieFrame's
+// contract, with one exception: in a wasm frame, the pinned wasm registers may differ from the caller's value.
+// When unwinding, either the exception is caught in wasm and the pins are reloaded or we unwind past the
+// JS-to-Wasm frame and they're restored.
+inline void* throwWasmToJSExceptionFromPrologue(CallFrame* callFrame, Wasm::ExceptionType type, JSWebAssemblyInstance* instance)
+{
+    ASSERT(type == ExceptionType::StackOverflow || type == ExceptionType::Termination);
+    callFrame->convertToZombieFrame(instance->vm(), nullptr);
+    return throwWasmToJSException(callFrame, type, instance);
+}
+
 } // namespace JSC::Wasm
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END

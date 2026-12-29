@@ -138,7 +138,7 @@ static JSValue encode(JSGlobalObject* globalObject, const WTF::BitSet<256>& doNo
 
     if (builder.hasOverflowed()) [[unlikely]]
         return throwOutOfMemoryError(globalObject, scope);
-    return jsString(vm, WTF::move(builder).toString());
+    return jsString(vm, WTF::move(builder).toString().releaseImpl());
 }
 
 static JSValue encode(JSGlobalObject* globalObject, JSValue argument, const WTF::BitSet<256>& doNotEscape)
@@ -222,7 +222,7 @@ static JSValue decode(JSGlobalObject* globalObject, std::span<const CharType> ch
     }
     if (builder.hasOverflowed()) [[unlikely]]
         return throwOutOfMemoryError(globalObject, scope);
-    RELEASE_AND_RETURN(scope, jsString(vm, WTF::move(builder).toString()));
+    RELEASE_AND_RETURN(scope, jsString(vm, WTF::move(builder).toString().releaseImpl()));
 }
 
 static JSValue decode(JSGlobalObject* globalObject, JSValue argument, const WTF::BitSet<256>& doNotUnescape, bool strict)
@@ -476,6 +476,15 @@ double jsToNumber(StringView s)
     return jsToNumber(s.span16());
 }
 
+double jsToNumberAfterInteger(std::span<const Latin1Character> characters, size_t integerLength, uint64_t integer)
+{
+    ASSERT(integerLength < characters.size());
+    ASSERT(!isASCIIDigit(characters[integerLength]));
+    if (!integerLength || !canScanAsDecimal(characters))
+        return jsToNumber(characters);
+    return toDoubleAfterInteger(characters, characters, integerLength, integer);
+}
+
 static double parseFloat(StringView s)
 {
     if (s.length() == 1) {
@@ -551,15 +560,15 @@ JSC_DEFINE_HOST_FUNCTION(globalFuncEval, (JSGlobalObject* globalObject, CallFram
 
     if (!globalObject->evalEnabled() && globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::EnforcedWithEvalEnabled) {
         globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, programSource);
-        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage()));
+        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage().impl()));
         return JSValue::encode(jsUndefined());
     }
 
-    if (SourceProfiler::g_profilerHook) [[unlikely]] {
+    if (SourceProfiler::isActive()) [[unlikely]] {
         SourceOrigin sourceOrigin = callFrame->callerSourceOrigin(vm);
         SourceTaintedness sourceTaintedOrigin = computeNewSourceTaintednessFromStack(vm, callFrame);
         auto source = makeSource(programSource, sourceOrigin, sourceTaintedOrigin);
-        SourceProfiler::profile(SourceProfiler::Type::Eval, source);
+        SourceProfiler::profile(SourceProfiler::Type::Eval, globalObject, source);
     }
 
     JSValue parsedValue = tryEvalAsJSON(globalObject, programSource, nullptr);
@@ -698,7 +707,7 @@ JSC_DEFINE_HOST_FUNCTION(globalFuncEscape, (JSGlobalObject* globalObject, CallFr
             throwOutOfMemoryError(globalObject, scope);
             return { };
         }
-        return jsString(vm, WTF::move(builder).toString());
+        return jsString(vm, WTF::move(builder).toString().releaseImpl());
     }));
 }
 
@@ -761,7 +770,7 @@ JSC_DEFINE_HOST_FUNCTION(globalFuncUnescape, (JSGlobalObject* globalObject, Call
             throwOutOfMemoryError(globalObject, scope);
             return { };
         }
-        return jsString(vm, WTF::move(builder).toString());
+        return jsString(vm, WTF::move(builder).toString().releaseImpl());
     }));
 }
 
@@ -854,7 +863,7 @@ JSC_DEFINE_HOST_FUNCTION(globalFuncBuiltinLog, (JSGlobalObject* globalObject, Ca
 
 JSC_DEFINE_HOST_FUNCTION(globalFuncBuiltinDescribe, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
-    return JSValue::encode(jsString(globalObject->vm(), toString(callFrame->argument(0))));
+    return JSValue::encode(jsString(globalObject->vm(), String { toString(callFrame->argument(0)) }.releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(globalFuncImportModule, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -938,7 +947,7 @@ static bool tryCopyDataPropertiesOfCompiledObject(VM& vm, JSObject* target, JSOb
     EnsureStillAliveScope sourceScope(source);
     auto result = AOT::PropertyWalk::forEachOwnPropertyAsCreatedInline(vm, source, [&](const AOT::PropertyWalk::OwnProperty& property) {
         PropertyName propertyName(property.name);
-        if (propertyName == vm.propertyNames->underscoreProto)
+        if (propertyName == Identifiers::underscoreProtoAtom())
             return IterationStatus::Done;
         if (!(property.attributes & PropertyAttribute::DontEnum) && !propertyName.isPrivateName() && !isExcluded(propertyName)) {
             properties.append(property.name);
@@ -1162,29 +1171,10 @@ JSC_DEFINE_HOST_FUNCTION(globalFuncCloneObject, (JSGlobalObject* globalObject, C
         return JSValue::encode(target);
 #endif
 
-    PropertyNameArrayBuilder propertyNames(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
-    source->methodTable()->getOwnPropertyNames(source, globalObject, propertyNames, DontEnumPropertiesMode::Include);
-    RETURN_IF_EXCEPTION(scope, { });
-
-    for (const auto& propertyName : propertyNames) {
-        PropertySlot slot(source, PropertySlot::InternalMethodType::GetOwnProperty);
-        bool hasProperty = source->methodTable()->getOwnPropertySlot(source, globalObject, propertyName, slot);
-        RETURN_IF_EXCEPTION(scope, { });
-        if (!hasProperty)
-            continue;
-        if (slot.attributes() & PropertyAttribute::DontEnum)
-            continue;
-
-        JSValue value;
-        if (!slot.isTaintedByOpaqueObject()) [[likely]]
-            value = slot.getValue(globalObject, propertyName);
-        else
-            value = source->get(globalObject, propertyName);
-        RETURN_IF_EXCEPTION(scope, { });
-
+    forEachEnumerableOwnProperty(globalObject, source, PropertyNameMode::StringsAndSymbols, [&](VM&, JSGlobalObject* globalObject, const Identifier& propertyName, JSValue value) {
         target->putDirectMayBeIndex(globalObject, propertyName, value);
-        RETURN_IF_EXCEPTION(scope, { });
-    }
+    });
+    RETURN_IF_EXCEPTION(scope, { });
     return JSValue::encode(target);
 }
 

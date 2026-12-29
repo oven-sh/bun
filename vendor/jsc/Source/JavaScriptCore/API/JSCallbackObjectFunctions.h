@@ -127,7 +127,7 @@ void JSCallbackObject<Parent>::init(JSGlobalObject* globalObject)
     } while ((jsClass = jsClass->parentClass));
 
     if (hasConvertToType) {
-        this->putDirect(vm, vm.propertyNames->toPrimitiveSymbol,
+        this->putDirect(vm, Identifiers::toPrimitiveSymbol(),
             JSFunction::create(vm, globalObject, 1, "[Symbol.toPrimitive]"_s, customToPrimitive, ImplementationVisibility::Public),
             static_cast<unsigned>(PropertyAttribute::DontEnum));
     }
@@ -185,22 +185,18 @@ bool JSCallbackObject<Parent>::getOwnPropertySlot(JSObject* object, JSGlobalObje
                 }
             }
             
-            if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-                if (staticValues->contains(name)) {
-                    JSValue value = thisObject->getStaticValue(globalObject, propertyName);
-                    RETURN_IF_EXCEPTION(scope, false);
-                    if (value) {
-                        slot.setValue(thisObject, attributes, value);
-                        return true;
-                    }
+            if (jsClass->staticValues().contains(name)) {
+                JSValue value = thisObject->getStaticValue(globalObject, propertyName);
+                RETURN_IF_EXCEPTION(scope, false);
+                if (value) {
+                    slot.setValue(thisObject, attributes, value);
+                    return true;
                 }
             }
             
-            if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-                if (staticFunctions->contains(name)) {
-                    slot.setCustom(thisObject, attributes, getStaticFunctionGetter());
-                    return true;
-                }
+            if (jsClass->staticFunctions().contains(name)) {
+                slot.setCustom(thisObject, attributes, getStaticFunctionGetter());
+                return true;
             }
         }
     }
@@ -210,11 +206,11 @@ bool JSCallbackObject<Parent>::getOwnPropertySlot(JSObject* object, JSGlobalObje
     if (found)
         return true;
 
-    if (propertyName.uid() == vm.propertyNames->toStringTagSymbol.impl()) {
+    if (propertyName.uid() == Identifiers::toStringTagSymbol().impl()) {
         String className = thisObject->classRef()->className();
         if (className.isEmpty())
             className = thisObject->className();
-        slot.setValue(thisObject, static_cast<unsigned>(PropertyAttribute::DontEnum), jsString(vm, WTF::move(className)));
+        slot.setValue(thisObject, static_cast<unsigned>(PropertyAttribute::DontEnum), jsString(vm, className.releaseImpl()));
         return true;
     }
 
@@ -294,37 +290,33 @@ bool JSCallbackObject<Parent>::put(JSCell* cell, JSGlobalObject* globalObject, P
                     return result;
             }
             
-            if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-                if (StaticValueEntry* entry = staticValues->get(name)) {
-                    if (entry->attributes & kJSPropertyAttributeReadOnly)
-                        return false;
-                    if (JSObjectSetPropertyCallback setProperty = entry->setProperty) {
-                        JSValueRef exception = nullptr;
-                        bool result;
-                        // {
-                            // JSLock::DropAllLocks dropAllLocks(globalObject);
-                            result = setProperty(ctx, thisRef, entry->propertyNameRef.get(), valueRef, &exception);
-                        // }
-                        if (exception)
-                            throwException(globalObject, scope, toJS(globalObject, exception));
-                        if (result || exception)
-                            return result;
-                    }
+            if (StaticValueEntry* entry = jsClass->staticValues().get(name)) {
+                if (entry->attributes & kJSPropertyAttributeReadOnly)
+                    return false;
+                if (JSObjectSetPropertyCallback setProperty = entry->setProperty) {
+                    JSValueRef exception = nullptr;
+                    bool result;
+                    // {
+                        // JSLock::DropAllLocks dropAllLocks(globalObject);
+                        result = setProperty(ctx, thisRef, entry->propertyNameRef.get(), valueRef, &exception);
+                    // }
+                    if (exception)
+                        throwException(globalObject, scope, toJS(globalObject, exception));
+                    if (result || exception)
+                        return result;
                 }
             }
             
-            if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-                if (StaticFunctionEntry* entry = staticFunctions->get(name)) {
-                    PropertySlot getSlot(thisObject, PropertySlot::InternalMethodType::VMInquiry, &vm);
-                    bool found = Parent::getOwnPropertySlot(thisObject, globalObject, propertyName, getSlot);
-                    RETURN_IF_EXCEPTION(scope, false);
-                    getSlot.disallowVMEntry.reset();
-                    if (found)
-                        RELEASE_AND_RETURN(scope, Parent::put(thisObject, globalObject, propertyName, value, slot));
-                    if (entry->attributes & kJSPropertyAttributeReadOnly)
-                        return false;
-                    return thisObject->JSCallbackObject<Parent>::putDirect(vm, propertyName, value); // put as override property
-                }
+            if (StaticFunctionEntry* entry = jsClass->staticFunctions().get(name)) {
+                PropertySlot getSlot(thisObject, PropertySlot::InternalMethodType::VMInquiry, &vm);
+                bool found = Parent::getOwnPropertySlot(thisObject, globalObject, propertyName, getSlot);
+                RETURN_IF_EXCEPTION(scope, false);
+                getSlot.disallowVMEntry.reset();
+                if (found)
+                    RELEASE_AND_RETURN(scope, Parent::put(thisObject, globalObject, propertyName, value, slot));
+                if (entry->attributes & kJSPropertyAttributeReadOnly)
+                    return false;
+                return thisObject->JSCallbackObject<Parent>::putDirect(vm, propertyName, value); // put as override property
             }
         }
     }
@@ -361,31 +353,27 @@ bool JSCallbackObject<Parent>::putByIndex(JSCell* cell, JSGlobalObject* globalOb
                 return result;
         }
 
-        if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-            if (StaticValueEntry* entry = staticValues->get(propertyName.impl())) {
-                if (entry->attributes & kJSPropertyAttributeReadOnly)
-                    return false;
-                if (JSObjectSetPropertyCallback setProperty = entry->setProperty) {
-                    JSValueRef exception = nullptr;
-                    bool result;
-                    // {
-                    //     JSLock::DropAllLocks dropAllLocks(globalObject);
-                        result = setProperty(ctx, thisRef, entry->propertyNameRef.get(), valueRef, &exception);
-                    // }
-                    if (exception)
-                        throwException(globalObject, scope, toJS(globalObject, exception));
-                    if (result || exception)
-                        return result;
-                }
+        if (StaticValueEntry* entry = jsClass->staticValues().get(propertyName.impl())) {
+            if (entry->attributes & kJSPropertyAttributeReadOnly)
+                return false;
+            if (JSObjectSetPropertyCallback setProperty = entry->setProperty) {
+                JSValueRef exception = nullptr;
+                bool result;
+                // {
+                //     JSLock::DropAllLocks dropAllLocks(globalObject);
+                    result = setProperty(ctx, thisRef, entry->propertyNameRef.get(), valueRef, &exception);
+                // }
+                if (exception)
+                    throwException(globalObject, scope, toJS(globalObject, exception));
+                if (result || exception)
+                    return result;
             }
         }
 
-        if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-            if (StaticFunctionEntry* entry = staticFunctions->get(propertyName.impl())) {
-                if (entry->attributes & kJSPropertyAttributeReadOnly)
-                    return false;
-                break;
-            }
+        if (StaticFunctionEntry* entry = jsClass->staticFunctions().get(propertyName.impl())) {
+            if (entry->attributes & kJSPropertyAttributeReadOnly)
+                return false;
+            break;
         }
     }
 
@@ -420,20 +408,16 @@ bool JSCallbackObject<Parent>::deleteProperty(JSCell* cell, JSGlobalObject* glob
                     return true;
             }
             
-            if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-                if (StaticValueEntry* entry = staticValues->get(name)) {
-                    if (entry->attributes & kJSPropertyAttributeDontDelete)
-                        return false;
-                    return true;
-                }
+            if (StaticValueEntry* entry = jsClass->staticValues().get(name)) {
+                if (entry->attributes & kJSPropertyAttributeDontDelete)
+                    return false;
+                return true;
             }
             
-            if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-                if (StaticFunctionEntry* entry = staticFunctions->get(name)) {
-                    if (entry->attributes & kJSPropertyAttributeDontDelete)
-                        return false;
-                    return true;
-                }
+            if (StaticFunctionEntry* entry = jsClass->staticFunctions().get(name)) {
+                if (entry->attributes & kJSPropertyAttributeDontDelete)
+                    return false;
+                return true;
             }
         }
     }
@@ -610,29 +594,19 @@ void JSCallbackObject<Parent>::getOwnSpecialPropertyNames(JSObject* object, JSGl
             getPropertyNames(execRef, thisRef, toRef(&propertyNames));
         }
         
-        if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-            typedef OpaqueJSClassStaticValuesTable::const_iterator iterator;
-            iterator end = staticValues->end();
-            for (iterator it = staticValues->begin(); it != end; ++it) {
-                StringImpl* name = it->key.get();
-                StaticValueEntry* entry = it->value.get();
-                if (entry->getProperty && (mode == DontEnumPropertiesMode::Include || !(entry->attributes & kJSPropertyAttributeDontEnum))) {
-                    ASSERT(!name->isSymbol());
-                    propertyNames.add(Identifier::fromString(vm, String(name)));
-                }
+        for (auto& [key, entry] : jsClass->staticValues()) {
+            StringImpl* name = key.get();
+            if (entry->getProperty && (mode == DontEnumPropertiesMode::Include || !(entry->attributes & kJSPropertyAttributeDontEnum))) {
+                ASSERT(!name->isSymbol());
+                propertyNames.add(Identifier::fromString(vm, String(name)));
             }
         }
         
-        if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-            typedef OpaqueJSClassStaticFunctionsTable::const_iterator iterator;
-            iterator end = staticFunctions->end();
-            for (iterator it = staticFunctions->begin(); it != end; ++it) {
-                StringImpl* name = it->key.get();
-                StaticFunctionEntry* entry = it->value.get();
-                if (mode == DontEnumPropertiesMode::Include || !(entry->attributes & kJSPropertyAttributeDontEnum)) {
-                    ASSERT(!name->isSymbol());
-                    propertyNames.add(Identifier::fromString(vm, String(name)));
-                }
+        for (auto& [key, entry] : jsClass->staticFunctions()) {
+            StringImpl* name = key.get();
+            if (mode == DontEnumPropertiesMode::Include || !(entry->attributes & kJSPropertyAttributeDontEnum)) {
+                ASSERT(!name->isSymbol());
+                propertyNames.add(Identifier::fromString(vm, String(name)));
             }
         }
     }
@@ -670,22 +644,20 @@ JSValue JSCallbackObject<Parent>::getStaticValue(JSGlobalObject* globalObject, P
     
     if (StringImpl* name = propertyName.uid()) {
         for (JSClassRef jsClass = classRef(); jsClass; jsClass = jsClass->parentClass) {
-            if (OpaqueJSClassStaticValuesTable* staticValues = jsClass->staticValues(globalObject)) {
-                if (StaticValueEntry* entry = staticValues->get(name)) {
-                    if (JSObjectGetPropertyCallback getProperty = entry->getProperty) {
-                        JSValueRef exception = nullptr;
-                        JSValueRef value;
-                        // {
-                            // JSLock::DropAllLocks dropAllLocks(globalObject);
-                            value = getProperty(toRef(globalObject), thisRef, entry->propertyNameRef.get(), &exception);
-                        // }
-                        if (exception) {
-                            throwException(globalObject, scope, toJS(globalObject, exception));
-                            return jsUndefined();
-                        }
-                        if (value)
-                            return toJS(globalObject, value);
+            if (StaticValueEntry* entry = jsClass->staticValues().get(name)) {
+                if (JSObjectGetPropertyCallback getProperty = entry->getProperty) {
+                    JSValueRef exception = nullptr;
+                    JSValueRef value;
+                    // {
+                        // JSLock::DropAllLocks dropAllLocks(globalObject);
+                        value = getProperty(toRef(globalObject), thisRef, entry->propertyNameRef.get(), &exception);
+                    // }
+                    if (exception) {
+                        throwException(globalObject, scope, toJS(globalObject, exception));
+                        return jsUndefined();
                     }
+                    if (value)
+                        return toJS(globalObject, value);
                 }
             }
         }
@@ -712,13 +684,11 @@ EncodedJSValue JSCallbackObject<Parent>::staticFunctionGetterImpl(JSGlobalObject
 
     if (StringImpl* name = propertyName.uid()) {
         for (JSClassRef jsClass = thisObj->classRef(); jsClass; jsClass = jsClass->parentClass) {
-            if (OpaqueJSClassStaticFunctionsTable* staticFunctions = jsClass->staticFunctions(globalObject)) {
-                if (StaticFunctionEntry* entry = staticFunctions->get(name)) {
-                    if (JSObjectCallAsFunctionCallback callAsFunction = entry->callAsFunction) {
-                        JSObject* o = JSCallbackFunction::create(vm, thisObj->realm(), callAsFunction, name);
-                        thisObj->putDirect(vm, propertyName, o, entry->attributes);
-                        return JSValue::encode(o);
-                    }
+            if (StaticFunctionEntry* entry = jsClass->staticFunctions().get(name)) {
+                if (JSObjectCallAsFunctionCallback callAsFunction = entry->callAsFunction) {
+                    JSObject* o = JSCallbackFunction::create(vm, thisObj->realm(), callAsFunction, name);
+                    thisObj->putDirect(vm, propertyName, o, entry->attributes);
+                    return JSValue::encode(o);
                 }
             }
         }

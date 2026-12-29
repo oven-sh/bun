@@ -440,7 +440,7 @@ JSC_DEFINE_JIT_OPERATION(operationCreateThis, JSCell*, (JSGlobalObject* globalOb
         OPERATION_RETURN(scope, result);
     }
 
-    JSValue proto = constructor->get(globalObject, vm.propertyNames->prototype);
+    JSValue proto = constructor->get(globalObject, Identifiers::prototypeAtom());
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     if (proto.isObject())
         OPERATION_RETURN(scope, constructEmptyObject(globalObject, asObject(proto)));
@@ -863,7 +863,7 @@ ALWAYS_INLINE EncodedJSValue getByValCellInt(JSGlobalObject* globalObject, VM& v
         if (index == -1) [[likely]] {
             if (auto* array = dynamicDowncast<JSArray>(base); array && array->definitelyNegativeOneMiss()) [[likely]]
                 return JSValue::encode(jsUndefined());
-            return JSValue::encode(JSValue(base).get(globalObject, vm.propertyNames->negativeOneIdentifier));
+            return JSValue::encode(JSValue(base).get(globalObject, Identifiers::negativeOneAtom()));
         }
 
         // Go the slowest way possible because negative indices don't use indexed storage.
@@ -1009,21 +1009,58 @@ JSC_DEFINE_JIT_OPERATION(operationPutByValCellSymbolSloppy, void, (JSGlobalObjec
     OPERATION_RETURN(scope);
 }
 
+template<bool isStrict, bool isDirect>
+static ALWAYS_INLINE void putByValBeyondArrayBounds(JSGlobalObject* globalObject, VM& vm, JSObject* object, int32_t index, JSValue value)
+{
+    if (index >= 0) {
+        if constexpr (!isDirect)
+            object->putByIndexInline(globalObject, static_cast<uint32_t>(index), value, isStrict);
+        else if constexpr (isStrict)
+            object->putDirectIndex(globalObject, static_cast<uint32_t>(index), value, 0, PutDirectIndexShouldThrow);
+        else
+            object->putDirectIndex(globalObject, static_cast<uint32_t>(index), value);
+        return;
+    }
+
+    PutPropertySlot slot(object, isStrict);
+    if constexpr (isDirect)
+        CommonSlowPaths::putDirectWithReify(vm, globalObject, object, Identifier::from(vm, index), value, slot);
+    else
+        object->methodTable()->put(object, globalObject, Identifier::from(vm, index), value, slot);
+}
+
+template<bool isStrict, bool isDirect>
+static ALWAYS_INLINE void putByValBeyondArrayBoundsSaneChain(JSGlobalObject* globalObject, VM& vm, JSObject* object, int32_t index, JSValue value)
+{
+    JSArray* array = uncheckedDowncast<JSArray>(object);
+    bool stored = array->tryAppendBeyondVectorLengthWithoutStructureChange(vm, index, [&](Butterfly* butterfly, unsigned i) {
+        butterfly->contiguous().at(array, i).set(vm, array, value);
+    });
+    if (stored)
+        return;
+    putByValBeyondArrayBounds<isStrict, isDirect>(globalObject, vm, object, index, value);
+}
+
+template<bool isStrict, bool isDirect>
+static ALWAYS_INLINE void putDoubleByValBeyondArrayBoundsSaneChain(JSGlobalObject* globalObject, VM& vm, JSObject* object, int32_t index, double value)
+{
+    JSArray* array = uncheckedDowncast<JSArray>(object);
+    bool stored = array->tryAppendBeyondVectorLengthWithoutStructureChange(vm, index, [&](Butterfly* butterfly, unsigned i) {
+        butterfly->contiguousDouble().at(array, i) = value;
+    });
+    if (stored)
+        return;
+    putByValBeyondArrayBounds<isStrict, isDirect>(globalObject, vm, object, index, JSValue(JSValue::EncodeAsDouble, value));
+}
+
 JSC_DEFINE_JIT_OPERATION(operationPutByValBeyondArrayBoundsStrict, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, EncodedJSValue encodedValue))
 {
     VM& vm = globalObject->vm();
     CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    
-    if (index >= 0) {
-        object->putByIndexInline(globalObject, static_cast<uint32_t>(index), JSValue::decode(encodedValue), true);
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, true);
-    object->methodTable()->put(
-        object, globalObject, Identifier::from(vm, index), JSValue::decode(encodedValue), slot);
+
+    putByValBeyondArrayBounds<true, false>(globalObject, vm, object, index, JSValue::decode(encodedValue));
     OPERATION_RETURN(scope);
 }
 
@@ -1033,15 +1070,30 @@ JSC_DEFINE_JIT_OPERATION(operationPutByValBeyondArrayBoundsSloppy, void, (JSGlob
     CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    
-    if (index >= 0) {
-        object->putByIndexInline(globalObject, static_cast<uint32_t>(index), JSValue::decode(encodedValue), false);
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, false);
-    object->methodTable()->put(
-        object, globalObject, Identifier::from(vm, index), JSValue::decode(encodedValue), slot);
+
+    putByValBeyondArrayBounds<false, false>(globalObject, vm, object, index, JSValue::decode(encodedValue));
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutByValBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, EncodedJSValue encodedValue))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putByValBeyondArrayBoundsSaneChain<true, false>(globalObject, vm, object, index, JSValue::decode(encodedValue));
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutByValBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, EncodedJSValue encodedValue))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putByValBeyondArrayBoundsSaneChain<false, false>(globalObject, vm, object, index, JSValue::decode(encodedValue));
     OPERATION_RETURN(scope);
 }
 
@@ -1051,17 +1103,8 @@ JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsStrict, void, (
     CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    
-    JSValue jsValue = JSValue(JSValue::EncodeAsDouble, value);
-    
-    if (index >= 0) {
-        object->putByIndexInline(globalObject, static_cast<uint32_t>(index), jsValue, true);
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, true);
-    object->methodTable()->put(
-        object, globalObject, Identifier::from(vm, index), jsValue, slot);
+
+    putByValBeyondArrayBounds<true, false>(globalObject, vm, object, index, JSValue(JSValue::EncodeAsDouble, value));
     OPERATION_RETURN(scope);
 }
 
@@ -1071,17 +1114,30 @@ JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSloppy, void, (
     CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    
-    JSValue jsValue = JSValue(JSValue::EncodeAsDouble, value);
-    
-    if (index >= 0) {
-        object->putByIndexInline(globalObject, static_cast<uint32_t>(index), jsValue, false);
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, false);
-    object->methodTable()->put(
-        object, globalObject, Identifier::from(vm, index), jsValue, slot);
+
+    putByValBeyondArrayBounds<false, false>(globalObject, vm, object, index, JSValue(JSValue::EncodeAsDouble, value));
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, double value))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putDoubleByValBeyondArrayBoundsSaneChain<true, false>(globalObject, vm, object, index, value);
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, double value))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putDoubleByValBeyondArrayBoundsSaneChain<false, false>(globalObject, vm, object, index, value);
     OPERATION_RETURN(scope);
 }
 
@@ -1092,15 +1148,7 @@ JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsStrict, v
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue jsValue = JSValue(JSValue::EncodeAsDouble, value);
-
-    if (index >= 0) {
-        object->putDirectIndex(globalObject, static_cast<uint32_t>(index), jsValue, 0, PutDirectIndexShouldThrow);
-        OPERATION_RETURN(scope);
-    }
-
-    PutPropertySlot slot(object, true);
-    CommonSlowPaths::putDirectWithReify(vm, globalObject, object, Identifier::from(vm, index), jsValue, slot);
+    putByValBeyondArrayBounds<true, true>(globalObject, vm, object, index, JSValue(JSValue::EncodeAsDouble, value));
     OPERATION_RETURN(scope);
 }
 
@@ -1111,15 +1159,29 @@ JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSloppy, v
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue jsValue = JSValue(JSValue::EncodeAsDouble, value);
+    putByValBeyondArrayBounds<false, true>(globalObject, vm, object, index, JSValue(JSValue::EncodeAsDouble, value));
+    OPERATION_RETURN(scope);
+}
 
-    if (index >= 0) {
-        object->putDirectIndex(globalObject, static_cast<uint32_t>(index), jsValue);
-        OPERATION_RETURN(scope);
-    }
+JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, double value))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
 
-    PutPropertySlot slot(object, false);
-    CommonSlowPaths::putDirectWithReify(vm, globalObject, object, Identifier::from(vm, index), jsValue, slot);
+    putDoubleByValBeyondArrayBoundsSaneChain<true, true>(globalObject, vm, object, index, value);
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutDoubleByValDirectBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, double value))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putDoubleByValBeyondArrayBoundsSaneChain<false, true>(globalObject, vm, object, index, value);
     OPERATION_RETURN(scope);
 }
 
@@ -1175,13 +1237,8 @@ JSC_DEFINE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsStrict, void, (
     CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (index >= 0) {
-        object->putDirectIndex(globalObject, static_cast<uint32_t>(index), JSValue::decode(encodedValue), 0, PutDirectIndexShouldThrow);
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, true);
-    CommonSlowPaths::putDirectWithReify(vm, globalObject, object, Identifier::from(vm, index), JSValue::decode(encodedValue), slot);
+
+    putByValBeyondArrayBounds<true, true>(globalObject, vm, object, index, JSValue::decode(encodedValue));
     OPERATION_RETURN(scope);
 }
 
@@ -1192,13 +1249,29 @@ JSC_DEFINE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSloppy, void, (
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (index >= 0) {
-        object->putDirectIndex(globalObject, static_cast<uint32_t>(index), JSValue::decode(encodedValue));
-        OPERATION_RETURN(scope);
-    }
-    
-    PutPropertySlot slot(object, false);
-    CommonSlowPaths::putDirectWithReify(vm, globalObject, object, Identifier::from(vm, index), JSValue::decode(encodedValue), slot);
+    putByValBeyondArrayBounds<false, true>(globalObject, vm, object, index, JSValue::decode(encodedValue));
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSaneChainStrict, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, EncodedJSValue encodedValue))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putByValBeyondArrayBoundsSaneChain<true, true>(globalObject, vm, object, index, JSValue::decode(encodedValue));
+    OPERATION_RETURN(scope);
+}
+
+JSC_DEFINE_JIT_OPERATION(operationPutByValDirectBeyondArrayBoundsSaneChainSloppy, void, (JSGlobalObject* globalObject, JSObject* object, int32_t index, EncodedJSValue encodedValue))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    putByValBeyondArrayBoundsSaneChain<false, true>(globalObject, vm, object, index, JSValue::decode(encodedValue));
     OPERATION_RETURN(scope);
 }
 
@@ -2560,6 +2633,18 @@ JSC_DEFINE_JIT_OPERATION(operationToNumberString, EncodedJSValue, (JSGlobalObjec
     OPERATION_RETURN(scope, JSValue::encode(jsNumber(jsToNumber(view))));
 }
 
+JSC_DEFINE_JIT_OPERATION(operationToNumberStringAfterInteger, EncodedJSValue, (JSGlobalObject* globalObject, JSString* string, unsigned integerLength, uint32_t integer))
+{
+    VM& vm = globalObject->vm();
+    CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto view = string->view(globalObject);
+    OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
+    OPERATION_RETURN(scope, JSValue::encode(jsNumber(jsToNumberAfterInteger(view->span8(), integerLength, integer))));
+}
+
 JSC_DEFINE_JIT_OPERATION(operationToNumeric, EncodedJSValue, (JSGlobalObject* globalObject, EncodedJSValue value))
 {
     VM& vm = globalObject->vm();
@@ -3420,7 +3505,7 @@ JSC_DEFINE_JIT_OPERATION(operationHasIndexedProperty, size_t, (JSGlobalObject* g
             // what?
             if (auto* array = dynamicDowncast<JSArray>(object); array && array->definitelyNegativeOneMiss()) [[likely]]
                 OPERATION_RETURN(scope, false);
-            OPERATION_RETURN(scope, object->hasProperty(globalObject, vm.propertyNames->negativeOneIdentifier));
+            OPERATION_RETURN(scope, object->hasProperty(globalObject, Identifiers::negativeOneAtom()));
         }
 
         // Go the slowest way possible because negative indices don't use indexed storage.
@@ -3441,7 +3526,7 @@ JSC_DEFINE_JIT_OPERATION(operationHasEnumerableIndexedProperty, size_t, (JSGloba
         if (subscript == -1) [[likely]] {
             if (auto* array = dynamicDowncast<JSArray>(baseCell); array && array->definitelyNegativeOneMiss()) [[likely]]
                 OPERATION_RETURN(scope, false);
-            OPERATION_RETURN(scope, object->hasProperty(globalObject, vm.propertyNames->negativeOneIdentifier));
+            OPERATION_RETURN(scope, object->hasProperty(globalObject, Identifiers::negativeOneAtom()));
         }
 
         // Go the slowest way possible because negative indices don't use indexed storage.
@@ -3679,7 +3764,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringString, JSString*, (JSGloba
     auto replacement = replacementCell->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, stringCell, string, search, replacementCell, replacement, nullptr)));
+    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, stringCell, string->get(), search->get(), replacementCell, replacement->get(), nullptr)));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringStringWithoutSubstitution, JSString*, (JSGlobalObject* globalObject, JSString* stringCell, JSString* searchCell, JSString* replacementCell))
@@ -3702,7 +3787,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringStringWithoutSubstitution, 
     auto replacement = replacementCell->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::No, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, stringCell, string, search, replacementCell, replacement, nullptr)));
+    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::No, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, stringCell, string->get(), search->get(), replacementCell, replacement->get(), nullptr)));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringEmptyString, JSString*, (JSGlobalObject* globalObject, JSString* stringCell, JSString* searchCell))
@@ -3727,9 +3812,9 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringEmptyString, JSString*, (JS
         OPERATION_RETURN(scope,  stringCell);
 
     // Because replacement string is empty, it cannot include backreferences.
-    size_t searchLength = search->length();
+    size_t searchLength = search->get()->length();
     size_t matchEnd = matchStart + searchLength;
-    unsigned suffixLength = string->length() - matchEnd;
+    unsigned suffixLength = string->get()->length() - matchEnd;
     if (!matchStart) {
         if (!suffixLength)
             OPERATION_RETURN(scope, jsEmptyString(vm));
@@ -3760,7 +3845,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringStringWithTable8, JSString*
     auto replacement = replacementCell->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::Yes>(globalObject, stringCell, string, search, replacementCell, replacement, table)));
+    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::Yes>(globalObject, stringCell, string->get(), search->get(), replacementCell, replacement->get(), table)));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringStringWithoutSubstitutionWithTable8, JSString*, (JSGlobalObject* globalObject, JSString* stringCell, JSString* searchCell, JSString* replacementCell, const BoyerMooreHorspoolTable<uint8_t>* table))
@@ -3779,7 +3864,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringStringWithoutSubstitutionWi
     auto replacement = replacementCell->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::No, StringReplaceUseTable::Yes>(globalObject, stringCell, string, search, replacementCell, replacement, table)));
+    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::No, StringReplaceUseTable::Yes>(globalObject, stringCell, string->get(), search->get(), replacementCell, replacement->get(), table)));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringEmptyStringWithTable8, JSString*, (JSGlobalObject* globalObject, JSString* stringCell, JSString* searchCell, const BoyerMooreHorspoolTable<uint8_t>* table))
@@ -3800,9 +3885,9 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringEmptyStringWithTable8, JSSt
         OPERATION_RETURN(scope, stringCell);
 
     // Because replacement string is empty, it cannot include backreferences.
-    size_t searchLength = search->length();
+    size_t searchLength = search->get()->length();
     size_t matchEnd = matchStart + searchLength;
-    unsigned suffixLength = string->length() - matchEnd;
+    unsigned suffixLength = string->get()->length() - matchEnd;
     if (!matchStart) {
         if (!suffixLength)
             OPERATION_RETURN(scope, jsEmptyString(vm));
@@ -3837,7 +3922,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringReplaceStringGeneric, JSString*, (JSGlob
     auto search = searchCell->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, replaceUsingStringSearch<StringReplaceMode::Single>(vm, globalObject, stringCell, string, search, replaceValue));
+    OPERATION_RETURN(scope, replaceUsingStringSearch<StringReplaceMode::Single>(vm, globalObject, stringCell, string->get(), search->get(), replaceValue));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringSubstr, JSCell*, (JSGlobalObject* globalObject, JSCell* cell, int32_t from, int32_t span))
@@ -3914,17 +3999,17 @@ JSC_DEFINE_JIT_OPERATION(operationToUpperCase, JSString*, (JSGlobalObject* globa
 
     auto inputString = string->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    if (!inputString->length())
+    if (!inputString->get()->length())
         OPERATION_RETURN(scope, vm.smallStrings.emptyString());
 
-    String uppercasedString = inputString->is8Bit() ? inputString->convertToUppercaseWithoutLocaleStartingAtFailingIndex8Bit(failingIndex) : inputString->convertToUppercaseWithoutLocaleStartingAtFailingIndex16Bit(failingIndex);
+    String uppercasedString = inputString->get()->is8Bit() ? inputString->get()->convertToUppercaseWithoutLocaleStartingAtFailingIndex8Bit(failingIndex) : inputString->get()->convertToUppercaseWithoutLocaleStartingAtFailingIndex16Bit(failingIndex);
     if (uppercasedString.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         OPERATION_RETURN(scope, nullptr);
     }
-    if (uppercasedString.impl() == inputString->impl())
+    if (uppercasedString.impl() == inputString->get())
         OPERATION_RETURN(scope, string);
-    OPERATION_RETURN(scope, jsString(vm, WTF::move(uppercasedString)));
+    OPERATION_RETURN(scope, jsString(vm, uppercasedString.releaseImpl()));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationToLowerCase, JSString*, (JSGlobalObject* globalObject, JSString* string, uint32_t failingIndex))
@@ -3937,33 +4022,17 @@ JSC_DEFINE_JIT_OPERATION(operationToLowerCase, JSString*, (JSGlobalObject* globa
 
     auto inputString = string->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    if (!inputString->length())
+    if (!inputString->get()->length())
         OPERATION_RETURN(scope, vm.smallStrings.emptyString());
 
-    String lowercasedString = inputString->is8Bit() ? inputString->convertToLowercaseWithoutLocaleStartingAtFailingIndex8Bit(failingIndex) : inputString->convertToLowercaseWithoutLocaleStartingAtFailingIndex16Bit(failingIndex);
+    String lowercasedString = inputString->get()->is8Bit() ? inputString->get()->convertToLowercaseWithoutLocaleStartingAtFailingIndex8Bit(failingIndex) : inputString->get()->convertToLowercaseWithoutLocaleStartingAtFailingIndex16Bit(failingIndex);
     if (lowercasedString.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         OPERATION_RETURN(scope, nullptr);
     }
-    if (lowercasedString.impl() == inputString->impl())
+    if (lowercasedString.impl() == inputString->get())
         OPERATION_RETURN(scope, string);
-    OPERATION_RETURN(scope, jsString(vm, WTF::move(lowercasedString)));
-}
-
-template<TrimKind trimKind>
-static ALWAYS_INLINE JSString* stringTrimImpl(JSGlobalObject* globalObject, JSString* string)
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    auto view = string->view(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-
-    auto [left, right] = extractTrimOffsets<trimKind>(view);
-
-    if (!left && right == view->length())
-        return string;
-    RELEASE_AND_RETURN(scope, jsSubstring(globalObject, vm, string, left, right - left));
+    OPERATION_RETURN(scope, jsString(vm, lowercasedString.releaseImpl()));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringTrim, JSString*, (JSGlobalObject* globalObject, JSString* string))
@@ -3973,7 +4042,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringTrim, JSString*, (JSGlobalObject* global
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    OPERATION_RETURN(scope, stringTrimImpl<TrimKind::TrimBoth>(globalObject, string));
+    OPERATION_RETURN(scope, stringTrim<TrimKind::TrimBoth>(globalObject, string));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringTrimStart, JSString*, (JSGlobalObject* globalObject, JSString* string))
@@ -3983,7 +4052,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringTrimStart, JSString*, (JSGlobalObject* g
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    OPERATION_RETURN(scope, stringTrimImpl<TrimKind::TrimStart>(globalObject, string));
+    OPERATION_RETURN(scope, stringTrim<TrimKind::TrimStart>(globalObject, string));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringTrimEnd, JSString*, (JSGlobalObject* globalObject, JSString* string))
@@ -3993,7 +4062,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringTrimEnd, JSString*, (JSGlobalObject* glo
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    OPERATION_RETURN(scope, stringTrimImpl<TrimKind::TrimEnd>(globalObject, string));
+    OPERATION_RETURN(scope, stringTrim<TrimKind::TrimEnd>(globalObject, string));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringLocaleCompare, UCPUStrictInt32, (JSGlobalObject* globalObject, JSString* base, JSString* argument))
@@ -4469,7 +4538,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringSplitRegExp, EncodedJSValue, (JSGlobalOb
     }
 
     // Slow path: the instance has an own @@split override. Look it up and call it.
-    JSValue splitter = separator->get(globalObject, vm.propertyNames->splitSymbol);
+    JSValue splitter = separator->get(globalObject, Identifiers::splitSymbol());
     OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
     if (!splitter.isUndefinedOrNull()) {
         auto callData = JSC::getCallData(splitter);
@@ -4516,7 +4585,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringMatchRegExp, EncodedJSValue, (JSGlobalOb
     if (regexp->isSymbolMatchFastAndNonObservable(globalObject)) [[likely]]
         OPERATION_RETURN(scope, JSValue::encode(regExpMatchFast(globalObject, regexp, thisString)));
 
-    JSValue matcher = regexp->get(globalObject, vm.propertyNames->matchSymbol);
+    JSValue matcher = regexp->get(globalObject, Identifiers::matchSymbol());
     OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
     if (!matcher.isUndefinedOrNull()) {
         auto callData = JSC::getCallData(matcher);
@@ -4554,7 +4623,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringSearchRegExp, EncodedJSValue, (JSGlobalO
     if (regexp->isSymbolSearchFastAndNonObservable(globalObject)) [[likely]]
         OPERATION_RETURN(scope, JSValue::encode(regExpSearchFast(globalObject, regexp, thisString)));
 
-    JSValue searcher = regexp->get(globalObject, vm.propertyNames->searchSymbol);
+    JSValue searcher = regexp->get(globalObject, Identifiers::searchSymbol());
     OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
     if (!searcher.isUndefinedOrNull()) {
         auto callData = JSC::getCallData(searcher);
@@ -4626,7 +4695,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceRegExpEmptyStr, JSCell*,
 
     CallData callData;
     String replacementString;
-    OPERATION_RETURN(scope, replaceOneWithStringUsingRegExpSearch(vm, globalObject, thisValue, source, regExp, replacementString));
+    OPERATION_RETURN(scope, replaceOneWithStringUsingRegExpSearch(vm, globalObject, thisValue, source, regExp, replacementString.impl()));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceAllRegExpEmptyStr, JSCell*, (JSGlobalObject* globalObject, JSString* thisValue, RegExpObject* searchValue))
@@ -4662,7 +4731,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceRegExpString, JSCell*, (
     auto replacementString = replaceString->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     OPERATION_RETURN(scope, replaceUsingRegExpSearch(
-        vm, globalObject, thisValue, searchValue, callData, replacementString, replaceString));
+        vm, globalObject, thisValue, searchValue, callData, replacementString->get(), replaceString));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceAllRegExpString, JSCell*, (JSGlobalObject* globalObject, JSString* thisValue, RegExpObject* searchValue, JSString* replaceString))
@@ -4681,7 +4750,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringProtoFuncReplaceAllRegExpString, JSCell*
     auto replacementString = replaceString->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     OPERATION_RETURN(scope, replaceUsingRegExpSearch(
-        vm, globalObject, thisValue, searchValue, callData, replacementString, replaceString));
+        vm, globalObject, thisValue, searchValue, callData, replacementString->get(), replaceString));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationInt32ToString, char*, (JSGlobalObject* globalObject, int32_t value, int32_t radix))
@@ -4808,10 +4877,10 @@ JSC_DEFINE_JIT_OPERATION(operationFunctionBind, JSBoundFunction*, (JSGlobalObjec
         // at the time of creation of JSBoundFunction.
         length = PNaN; // Defer computation.
     } else {
-        bool found = target->hasOwnProperty(globalObject, vm.propertyNames->length);
+        bool found = target->hasOwnProperty(globalObject, Identifiers::lengthAtom());
         OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
         if (found) {
-            JSValue lengthValue = target->get(globalObject, vm.propertyNames->length);
+            JSValue lengthValue = target->get(globalObject, Identifiers::lengthAtom());
             OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
             length = lengthValue.toIntegerOrInfinity(globalObject);
             OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
@@ -4820,7 +4889,7 @@ JSC_DEFINE_JIT_OPERATION(operationFunctionBind, JSBoundFunction*, (JSGlobalObjec
             else
                 length = 0;
         }
-        JSValue nameValue = target->get(globalObject, vm.propertyNames->name);
+        JSValue nameValue = target->get(globalObject, Identifiers::nameAtom());
         OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
         if (nameValue.isString())
             name = asString(nameValue);
@@ -4888,7 +4957,7 @@ JSC_DEFINE_JIT_OPERATION(operationNewSymbolWithStringDescription, Symbol*, (JSGl
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto value = description->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    OPERATION_RETURN(scope, Symbol::createWithDescription(vm, value, description));
+    OPERATION_RETURN(scope, Symbol::createWithDescription(vm, value->get(), description));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationNewSymbolWithDescription, Symbol*, (JSGlobalObject* globalObject, EncodedJSValue encodedDescription))
@@ -4908,7 +4977,7 @@ JSC_DEFINE_JIT_OPERATION(operationNewSymbolWithDescription, Symbol*, (JSGlobalOb
     auto value = string->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
 
-    OPERATION_RETURN(scope, Symbol::createWithDescription(vm, value, string));
+    OPERATION_RETURN(scope, Symbol::createWithDescription(vm, value->get(), string));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationSymbolToString, JSString*, (JSGlobalObject* globalObject, Symbol* symbol))
@@ -5103,7 +5172,7 @@ JSC_DEFINE_JIT_OPERATION(operationSwitchString, char*, (JSGlobalObject* globalOb
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     CodeBlock* codeBlock = callFrame->codeBlock();
     const StringJumpTable& linkedTable = codeBlock->dfgStringSwitchJumpTable(tableIndex);
-    OPERATION_RETURN(scope, linkedTable.ctiForValue(*unlinkedTable, str->impl()).taggedPtr<char*>());
+    OPERATION_RETURN(scope, linkedTable.ctiForValue(*unlinkedTable, str->get()).taggedPtr<char*>());
 }
 
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationCompareStringImplLess, uintptr_t, (StringImpl* a, StringImpl* b))
@@ -5855,7 +5924,7 @@ JSC_DEFINE_JIT_OPERATION(operationStringFromCodePointUntyped, EncodedJSValue, (J
         OPERATION_RETURN(scope, JSValue::encode(jsSingleCharacterString(vm, static_cast<char16_t>(codePoint))));
 
     char16_t buffer[2] = { U16_LEAD(codePoint), U16_TRAIL(codePoint) };
-    OPERATION_RETURN(scope, JSValue::encode(jsNontrivialString(vm, String({ buffer, 2 }))));
+    OPERATION_RETURN(scope, JSValue::encode(jsNontrivialString(vm, String({ buffer, 2 }).impl())));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationNewRawObject, char*, (VM* vmPointer, Structure* structure, int32_t length, Butterfly* butterfly))
@@ -6566,7 +6635,7 @@ JSC_DEFINE_JIT_OPERATION(operationThrowStaticError, void, (JSGlobalObject* globa
     JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto errorMessage = message->value(globalObject);
-    scope.throwException(globalObject, createError(globalObject, static_cast<ErrorTypeWithExtension>(errorType), errorMessage));
+    scope.throwException(globalObject, createError(globalObject, static_cast<ErrorTypeWithExtension>(errorType), errorMessage->get()));
     OPERATION_RETURN(scope);
 }
 

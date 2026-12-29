@@ -57,6 +57,8 @@ void VMEntryScope::setUpSlow()
 #endif
     }
 
+    // Order the entryScope write before the stop-request check. Pairs with VMManager::requestStopAllInternal().
+    WTF::storeLoadFence();
     if (m_vm.hasAnyEntryScopeServiceRequest()) [[unlikely]]
         m_vm.executeEntryScopeServicesOnEntry();
 }
@@ -68,6 +70,8 @@ void VMEntryScope::tearDownSlow()
     m_vm.entryScope = nullptr;
     HelperThreadPool::didExitVM();
 
+    // Order the entryScope clear before the stop-request check, as in setUpSlow().
+    WTF::storeLoadFence();
     if (m_vm.hasAnyEntryScopeServiceRequest()) [[unlikely]]
         m_vm.executeEntryScopeServicesOnExit();
 }

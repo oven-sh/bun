@@ -48,6 +48,7 @@
 #include <wtf/StackCheck.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
+#include <wtf/text/AtomStringHash.h>
 #include <wtf/text/UTF8CStringView.h>
 
 namespace WTF {
@@ -64,6 +65,14 @@ class RegExp;
 enum class FirstCharacterFilterPosition : uint8_t;
 
 namespace DFG {
+
+struct RegExpTestFilter {
+    const WTF::BitSet<256>* bitmap;
+    FirstCharacterFilterPosition position;
+    std::optional<unsigned> constantMinimumSize;
+
+    bool checksMinimumSize() const { return !bitmap && (!constantMinimumSize || *constantMinimumSize); }
+};
 
 class BackwardsCFG;
 class BackwardsDominators;
@@ -191,6 +200,8 @@ private:
 // Nodes that are 'dead' remain in the vector with refCount 0.
 class Graph final : public Scannable {
 public:
+    static constexpr unsigned maxFoldedIdentifierLength = 1024;
+
     Graph(VM&, Plan&);
     ~Graph() final;
     
@@ -622,6 +633,19 @@ public:
 
         return (node->child1()->shouldSpeculateHeapBigInt() && isHeapBigIntOrOther(node->child2().node()))
             || (node->child2()->shouldSpeculateHeapBigInt() && isHeapBigIntOrOther(node->child1().node()));
+    }
+
+    bool binaryArithShouldSpeculateUntyped(Node* node)
+    {
+        Node* left = node->child1().node();
+        Node* right = node->child2().node();
+        if (!Node::shouldSpeculateUntypedForArithmetic(left, right))
+            return false;
+
+        // Operands can be predicted as Other even if this node never sees undefined or null. For example,
+        //     function f(x, y = 2) { return x * y; }
+        // y is predicted as Int32|Other, but it is always a number at x * y.
+        return !Node::shouldSpeculateNumberOrBooleanExpectingDefined(left, right) || hasExitSite(node, BadType);
     }
 
     bool unaryArithShouldSpeculateHeapBigInt(Node* node)
@@ -1231,7 +1255,7 @@ public:
 
     const WTF::BitSet<256>* tryGetConstantRegExpFirstCharacterBitmap(Node*, FirstCharacterFilterPosition);
     const WTF::BitSet<256>* regExpFirstCharacterBitmap(RegExp*, FirstCharacterFilterPosition);
-    std::optional<unsigned> tryGetConstantRegExpTestMinimumSize(Node*);
+    RegExpTestFilter regExpTestFilter(Node* regExpObject);
 
     // Returns false if the key is already invalid or unwatchable. If this is a Presence condition,
     // this also makes it cheap to query if the condition holds. Also makes sure that the GC knows
@@ -1609,8 +1633,7 @@ public:
     HashMap<unsigned, BytecodeIndex> m_entrypointIndexToCatchBytecodeIndex;
     Vector<CatchEntrypointData> m_catchEntrypoints;
 
-    HashSet<String> m_localStrings;
-    HashSet<String> m_copiedStrings;
+    HashSet<AtomString> m_localStrings;
 
     Vector<LinkerIR::Value> m_constantPool;
     HashMap<LinkerIR::Value, LinkerIR::Constant, LinkerIR::ValueHash, LinkerIR::ValueTraits> m_constantPoolMap;
@@ -1639,6 +1662,8 @@ public:
 
 private:
     template<typename Visitor> void visitChildrenImpl(Visitor&);
+
+    std::optional<unsigned> tryGetConstantRegExpTestMinimumSize(Node*);
 
     void handleSuccessor(Vector<BasicBlock*, 16>& worklist, BasicBlock*, BasicBlock* successor);
     
@@ -1693,12 +1718,7 @@ private:
 
 inline FunctionAllowlist& ensureGlobalDumpAllowlist()
 {
-    static LazyNeverDestroyed<FunctionAllowlist> dumpGraphAllowlist;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* allowlistFile = Options::dumpGraphAllowlist();
-        dumpGraphAllowlist.construct(allowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> dumpGraphAllowlist(Options::dumpGraphAllowlist());
     return dumpGraphAllowlist;
 }
 

@@ -87,7 +87,7 @@ public:
         AOT_TEST_CHECK(result);
         return result;
     }
-    String text() { return toString()->value(m_program.realm()).data; }
+    String text() { return String { toString()->value(m_program.realm())->get() }; }
 
 private:
     template<typename T> T word(ptrdiff_t offset) { return *reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(storage()) + offset); }
@@ -102,7 +102,7 @@ static constexpr char16_t japan[] = { 0x65e5, 0x672c };
 
 static String textOf(LoadedProgram& program, JSString* string)
 {
-    return string->value(program.realm()).data;
+    return String { string->value(program.realm())->get() };
 }
 
 static String repeated(char character, size_t count)
@@ -155,22 +155,22 @@ static void testAppendLatin1(LoadedProgram& program)
     AOT_TEST_CHECK(builder->append(realm, std::span(accents)) == AppendResult::Appended);
     expected.append(std::span(accents));
 
-    builder.append(jsString(vm, String("a string"_s)));
+    builder.append(jsString(vm, String("a string"_s).releaseImpl()));
     expected.append("a string"_s);
     builder.append(jsEmptyString(vm));
-    JSString* rope = jsString(realm, jsString(vm, String("left "_s)), jsString(vm, String("middle "_s)), jsString(vm, String("right"_s)));
+    JSString* rope = jsString(realm, jsString(vm, String("left "_s).releaseImpl()), jsString(vm, String("middle "_s).releaseImpl()), jsString(vm, String("right"_s).releaseImpl()));
     AOT_TEST_CHECK(rope->isRope());
     builder.append(rope);
     AOT_TEST_CHECK(rope->isRope());
     expected.append("left middle right"_s);
-    JSString* substring = jsSubstring(realm, jsString(vm, String("take the middle of this"_s)), 9, 6);
+    JSString* substring = jsSubstring(realm, jsString(vm, String("take the middle of this"_s).releaseImpl()), 9, 6);
     builder.append(substring);
     expected.append("middle"_s);
 
     const JSValue primitives[] = {
         jsNumber(0), jsNumber(-1), jsNumber(INT32_MAX), jsNumber(INT32_MIN), jsNumber(1.5), jsDoubleNumber(-0.0), jsDoubleNumber(PNaN),
         jsDoubleNumber(std::numeric_limits<double>::infinity()), jsDoubleNumber(-std::numeric_limits<double>::infinity()), jsNumber(1e21), jsNumber(1e-7), jsNumber(123456789012.0),
-        jsBoolean(true), jsBoolean(false), jsUndefined(), jsNull(), program.realms().evaluate(program.realms().plain(), "-(2n ** 70n)"_s), jsString(vm, String("last"_s)),
+        jsBoolean(true), jsBoolean(false), jsUndefined(), jsNull(), program.realms().evaluate(program.realms().plain(), "-(2n ** 70n)"_s), jsString(vm, String("last"_s).releaseImpl()),
     };
     for (JSValue primitive : primitives) {
         builder.append(primitive);
@@ -366,7 +366,7 @@ static String fillWithPiecesAndSegments(LoadedProgram& program, Builder& builder
     builder.append(std::span(japan));
     expected.append(std::span(japan));
     remember();
-    builder.append(jsString(vm, String(std::span(wide))));
+    builder.append(jsString(vm, String(std::span(wide)).releaseImpl()));
     expected.append(std::span(wide));
     remember();
     builder.append("de"_s);
@@ -438,7 +438,7 @@ public:
     void append(std::span<const char16_t> wide)
     {
         takeCursorBehind([&](StringBuilderStorage& storage) {
-            AOT_TEST_CHECK(storage.append(m_program.realm(), jsString(m_program.vm(), String(wide))) == AppendResult::Appended);
+            AOT_TEST_CHECK(storage.append(m_program.realm(), jsString(m_program.vm(), String(wide).releaseImpl())) == AppendResult::Appended);
         });
         m_expected.append(wide);
     }
@@ -490,7 +490,7 @@ static void testTextInFrameIsReadAtEachTurn(LoadedProgram& program)
             AOT_TEST_CHECK(textOf(program, text) == builder.expected());
             AOT_TEST_CHECK(builder.toString() == text);
             if (turn && turn < 40) {
-                kept.append(text);
+                kept.appendWithCrashOnOverflow(text);
                 read.append({ text, builder.expected() });
             }
         }
@@ -542,7 +542,7 @@ static void testAppendValuesIsAtomic(LoadedProgram& program)
     Builder builder(program);
     builder.append("kept"_s);
     builder.append(std::span(japan));
-    const EncodedJSValue primitives[] = { JSValue::encode(jsNumber(1)), JSValue::encode(jsString(vm, String(std::span(japan)))), JSValue::encode(Symbol::create(vm)) };
+    const EncodedJSValue primitives[] = { JSValue::encode(jsNumber(1)), JSValue::encode(jsString(vm, String(std::span(japan)).releaseImpl())), JSValue::encode(Symbol::create(vm)) };
     AOT_TEST_CHECK(builder->append(program.realm(), std::span(primitives)) == AppendResult::Failed);
     AOT_TEST_CHECK(takeException(program, [](ErrorInstance& error) { return error.errorType() == ErrorType::TypeError; }));
     AOT_TEST_CHECK(builder->length() == 6 && builder.text() == makeString("kept"_s, String(std::span(japan))));
@@ -561,7 +561,7 @@ static void testRoomThatMayStayUnused(LoadedProgram& program)
     VM& vm = program.vm();
     constexpr uint32_t left = 100;
     auto fillUpTo = [&](Builder& builder) {
-        JSString* piece = jsString(vm, repeated('x', 1u << 16));
+        JSString* piece = jsString(vm, repeated('x', 1u << 16).releaseImpl());
         for (unsigned bit = 16; bit < 30; ++bit) {
             builder.append(piece);
             piece = jsString(program.realm(), piece, piece);
@@ -596,7 +596,7 @@ static void testRoomThatMayStayUnused(LoadedProgram& program)
     AOT_TEST_CHECK(takeOutOfMemoryError(program));
     AOT_TEST_CHECK(!tooLong->reserve(program.realm(), { .length = 0, .maxLengthOfRest = 2 * maxStringBuilderReservation }));
     AOT_TEST_CHECK(takeOutOfMemoryError(program));
-    AOT_TEST_CHECK(tooLong->append(program.realm(), jsString(vm, repeated('w', 1u << 16))) == AppendResult::Failed);
+    AOT_TEST_CHECK(tooLong->append(program.realm(), jsString(vm, repeated('w', 1u << 16).releaseImpl())) == AppendResult::Failed);
     AOT_TEST_CHECK(takeOutOfMemoryError(program));
     tooLong->rollBack(lengthBefore);
     AOT_TEST_CHECK(tooLong->length() == lengthBefore && tooLong.limit() - tooLong.position() == left);
@@ -643,12 +643,12 @@ static NEVER_INLINE String fillWithStringsNobodyElseHolds(LoadedProgram& program
     WTF::StringBuilder expected;
     for (unsigned i = 0; i < 50; ++i) {
         String wide = makeString(String(std::span(japan)), i);
-        builder.append(jsString(vm, wide));
+        builder.append(jsString(vm, wide.impl()));
         builder.append("|"_s);
         expected.append(wide, '|');
     }
     String large = repeated('L', 70000);
-    builder.append(jsString(vm, large));
+    builder.append(jsString(vm, large.impl()));
     expected.append(large);
     return expected.toString();
 }
@@ -663,10 +663,10 @@ static void checkCollector(LoadedProgram& program)
     for (CollectionScope scope : { CollectionScope::Eden, CollectionScope::Full, CollectionScope::Eden }) {
         vm.heap.collectNow(Sync, scope);
         for (unsigned i = 0; i < 2000; ++i)
-            jsString(vm, makeString("garbage"_s, i));
+            jsString(vm, makeString("garbage"_s, i).releaseImpl());
     }
     AOT_TEST_CHECK(builder->length() == expected.length());
-    builder.append(jsString(vm, String(std::span(japan))));
+    builder.append(jsString(vm, String(std::span(japan)).releaseImpl()));
     vm.heap.collectNow(Sync, CollectionScope::Eden);
     AOT_TEST_CHECK(builder.text() == makeString(expected, String(std::span(japan))));
     vm.heap.collectNow(Sync, CollectionScope::Full);

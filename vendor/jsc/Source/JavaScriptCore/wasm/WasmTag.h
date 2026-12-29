@@ -54,7 +54,7 @@ public:
     // pointer comparison for identity check.
     bool operator==(const Tag& other) const { return this == &other; }
 
-    const RTT& type() const { return m_rtt; }
+    const RTT& type() const LIFETIME_BOUND { return m_rtt; }
     const RTT& rtt() const { return m_rtt; }
 
     static Tag& jsExceptionTag();

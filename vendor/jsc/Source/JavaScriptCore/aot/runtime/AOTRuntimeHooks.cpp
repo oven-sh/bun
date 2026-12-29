@@ -64,7 +64,7 @@ public:
 static Ref<ImmutablePropertyNames> createNamesClosedOnFunctions(VM& vm)
 {
     IdentifierSet names;
-    for (const Identifier& name : { Identifier::fromString(vm, "call"_s), Identifier::fromString(vm, "apply"_s), vm.propertyNames->bind, vm.propertyNames->hasInstanceSymbol })
+    for (const Identifier& name : { Identifier::fromString(vm, "call"_s), Identifier::fromString(vm, "apply"_s), Identifiers::bindAtom(), Identifiers::hasInstanceSymbol() })
         names.add(name.impl());
     return ImmutablePropertyNames::create(WTF::move(names), ImmutablePropertyNames::Part::Prototype, { }, adoptRef(*new RefusalsOfHostFunctions));
 }
@@ -152,7 +152,7 @@ bool acceptsHasInstanceOfHost(InternalFunction* constructor, PropertyName name, 
 {
     JSGlobalObject* realm = constructor->globalObject();
     Instance* instance = realm->aotInstance();
-    if (name != realm->vm().propertyNames->hasInstanceSymbol || !method || !instance || !instance->state || !instance->state->acceptsForeignBinaryData)
+    if (name != Identifiers::hasInstanceSymbol() || !method || !instance || !instance->state || !instance->state->acceptsForeignBinaryData)
         return false;
     auto* function = dynamicDowncast<JSFunction>(method);
     return function && function->isBuiltinFunction() && isBinaryDataClass(realm, constructor);

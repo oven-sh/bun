@@ -312,14 +312,6 @@ BytecodeLivenessAnalysis& UnlinkedCodeBlock::livenessAnalysisSlow(CodeBlock* cod
     return *m_liveness;
 }
 
-int UnlinkedCodeBlock::outOfLineJumpOffset(JSInstructionStream::Offset bytecodeOffset)
-{
-    ASSERT(m_rareData && m_rareData->m_outOfLineJumpTargets.contains(bytecodeOffset));
-    if (!m_rareData)
-        return 0;
-    return m_rareData->m_outOfLineJumpTargets.get(bytecodeOffset);
-}
-
 #if ASSERT_ENABLED
 bool UnlinkedCodeBlock::hasIdentifier(UniquedStringImpl* uid)
 {

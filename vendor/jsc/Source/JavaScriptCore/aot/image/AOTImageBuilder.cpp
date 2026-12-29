@@ -312,12 +312,10 @@ struct TextRecords {
 };
 
 struct StringHeaderNumbers {
-    bool hasRecords() const { return form == ImageForm::PositionIndependent; }
-    uint64_t sizeOfHeaders() const { return static_cast<uint64_t>(count) * (hasRecords() ? sizeof(ImageStringRecord) : sizeof(ImageStringHeader)); }
+    uint64_t sizeOfHeaders() const { return static_cast<uint64_t>(count) * sizeof(ImageStringRecord); }
     uint64_t sizeOfList() const { return static_cast<uint64_t>(numberOfListedWords) * sizeof(uint32_t); }
     uint32_t numberOfStringWords() const { return ofStrings->numberOfWords() - endOfIdentifiers; }
 
-    ImageForm form { ImageForm::Absolute };
     const StringNumbers* ofStrings { nullptr };
     const StringConstantNumbering* constants { nullptr };
     Vector<uint32_t> byString;
@@ -472,15 +470,13 @@ static TextRecords textRecordsIn(const Vector<uint8_t>& strings, const Vector<ui
     };
 }
 
-static StringHeaderNumbers numberStringHeaders(const TextRecords& text, const ImageNumbers& imageNumbers, ImageForm form)
+static StringHeaderNumbers numberStringHeaders(const TextRecords& text, const ImageNumbers& imageNumbers)
 {
     StringHeaderNumbers numbers;
-    numbers.form = form;
     numbers.ofStrings = &imageNumbers.stringNumbers();
     numbers.constants = &imageNumbers.stringConstants();
     numbers.byString.fill(0, text.strings.size());
-    if (numbers.hasRecords())
-        numbers.listedWordIndexes.fill(0, text.strings.size());
+    numbers.listedWordIndexes.fill(0, text.strings.size());
     uint64_t count = text.identifiers.size();
     numbers.endOfIdentifiers = static_cast<uint32_t>(text.identifiers.size());
     RELEASE_ASSERT(numbers.endOfIdentifiers <= numbers.ofStrings->numberOfWords());
@@ -494,7 +490,7 @@ static StringHeaderNumbers numberStringHeaders(const TextRecords& text, const Im
     uint64_t numberOfListedWords = 0;
     for (size_t index : listStringsInOrderOfText(text.strings.size(), imageNumbers.stringsInOrderOfText())) {
         const ImageString& string = text.strings[index];
-        bool needsRecord = numbers.hasRecords() && string.hasHeader() && string.range(text.longStrings).length;
+        bool needsRecord = string.hasHeader() && string.range(text.longStrings).length;
         if (needsRecord && !ImageListedString::fitsOneWord(string.range(text.longStrings))) {
             numbers.listedWordIndexes[index] = static_cast<uint32_t>(numberOfListedWords);
             numberOfListedWords += ImageListedString::numberOfWords(string.range(text.longStrings));
@@ -604,11 +600,11 @@ static void writeHeader(ImageHeader& header, const ImageWriterInputs& parts, con
     const FunctionNumbers& functionNumbers = parts.linker.numbers.functions();
     header.magic = imageMagic;
     header.identity = context.options().executableIdentity;
-    header.stamp = imageStamp(context.targetFeatures(), header.identity, context.recordedOptions().form());
+    header.stamp = imageStamp(context.targetFeatures(), header.identity);
     header.size = extent.size;
     header.codeOffset = extent.codeOffset;
     header.codeSize = layout.codeSize;
-    header.address = 0;
+    header.unused = 0;
     header.executableSize = layout.executableSize;
     header.formatVersion = imageFormatVersion;
     if (uint32_t units = context.numberOfUnitsOfStart())
@@ -702,19 +698,12 @@ static ImageStringWord wordOfString(const TextRecords& text, const StringHeaderN
 {
     const ImageString& string = text.strings[index];
     ImageStringWord word = string.inImage(numbers.byString[index]);
-    if (string.hasText() && string.range(text.longStrings).length < 2)
-        word.bits |= ImageString::isShorterThanTwoFlag;
     return word;
 }
 
 static void writeStrings(std::span<uint8_t> image, const TextRecords& text, const StringHeaderNumbers& numbers, const ImageExtent& extent, const ParallelLoops& loops)
 {
-    std::span<ImageStringRecord> records;
-    std::span<ImageStringHeader> headers;
-    if (numbers.hasRecords())
-        records = sectionIn<ImageStringRecord>(image, extent, ImageSection::StringHeaders);
-    else
-        headers = sectionIn<ImageStringHeader>(image, extent, ImageSection::StringHeaders);
+    std::span records = sectionIn<ImageStringRecord>(image, extent, ImageSection::StringHeaders);
     std::span stringsInImage = sectionIn<ImageStringWord>(image, extent, ImageSection::Strings).first(numbers.numberOfStringWords());
     memcpySpan(image.subspan(extent[ImageSection::Strings].offset + stringsInImage.size_bytes()), numbers.codedTexts.span());
     std::span listedStrings = sectionIn<uint32_t>(image, extent, ImageSection::LongStrings);
@@ -730,7 +719,7 @@ static void writeStrings(std::span<uint8_t> image, const TextRecords& text, cons
                 if (*number >= numbers.endOfIdentifiers)
                     stringsInImage[*number - numbers.endOfIdentifiers] = word;
                 else
-                    RELEASE_ASSERT((word.bits & ~(ImageString::is16BitFlag | ImageString::isShorterThanTwoFlag)) == ImageStringWord::ofIdentifier(*number).bits);
+                    RELEASE_ASSERT((word.bits & ~ImageString::is16BitFlag) == ImageStringWord::ofIdentifier(*number).bits);
             }
             if (!string.hasText())
                 continue;
@@ -748,11 +737,6 @@ static void writeStrings(std::span<uint8_t> image, const TextRecords& text, cons
             if (isIdentifier)
                 RELEASE_ASSERT(text.identifiers[number].kind() == PropertyKeyKind::Text && text.identifiers[number].text() == StringID(index));
             uint32_t hash = isIdentifier ? text.identifiers[number].hashOrSymbol() : string.hashOrIdentifierNumber();
-            if (!numbers.hasRecords()) {
-                if (range.length || !isIdentifier)
-                    headers[number] = ImageStringHeader::create(static_cast<uint64_t>(extent[ImageSection::Text].offset) + range.offset, range.length, hash, string.is16Bit(), isIdentifier ? StringImpl::StringAtom : StringImpl::StringNormal);
-                continue;
-            }
             if (!range.length)
                 continue;
             uint32_t rangeOrIndex = numbers.listedWordIndexes[index] << ImageString::lengthBits;
@@ -762,7 +746,7 @@ static void writeStrings(std::span<uint8_t> image, const TextRecords& text, cons
                 std::span words = listedStrings.subspan(numbers.listedWordIndexes[index]);
                 ImageListedString::write(words, range);
             }
-            records[number] = ImageStringRecord::create(rangeOrIndex, hash, string.is16Bit(), isIdentifier);
+            records[number] = ImageStringRecord::create(rangeOrIndex, hash, string.is16Bit());
         }
     });
 }
@@ -877,7 +861,6 @@ BuiltImage buildImage(ImageInputs&& inputs, BuildContext& context)
             if (context.options().obfuscates())
                 hidePathsOfModules(program, inputs.facts, inputs.plan, context);
             internPiecesOfModulePaths(program);
-            internTextsOfEngineNames(program);
             steps.didFinish("hide paths of modules, intern pieces of paths"_s);
             internTextsMadeByFunctions(program, result.functions, context);
             steps.didFinish("intern texts made by functions"_s);
@@ -1059,7 +1042,7 @@ BuiltImage buildImage(ImageInputs&& inputs, BuildContext& context)
             steps.didFinish("encode text"_s);
             if (diagnostics.hasErrors())
                 return;
-            stringHeaders = numberStringHeaders(textRecordsIn(text.strings, text.longStrings, text.identifiers), numbers, context.recordedOptions().form());
+            stringHeaders = numberStringHeaders(textRecordsIn(text.strings, text.longStrings, text.identifiers), numbers);
             stringHeaders.codedTexts = encodeCodedTexts(program.strings, numbers.stringNumbers(), context);
             steps.didFinish("number string headers"_s);
         },

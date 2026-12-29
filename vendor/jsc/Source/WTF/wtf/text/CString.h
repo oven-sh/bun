@@ -175,7 +175,7 @@ inline std::string CStringBase::toStdString() const
 }
 
 // CStringBase is null terminated. Passing null for %s is undefined behavior, so print "(null)" like glibc does.
-inline const char* safePrintfType(const CStringBase& cstring) { return cstring.isNull() ? "(null)" : cstring.spanIncludingNullTerminator().data(); }
+inline const char* safePrintfType(const CStringBase& cstring LIFETIME_BOUND) { return cstring.isNull() ? "(null)" : cstring.spanIncludingNullTerminator().data(); }
 
 // A C string that remembers the encoding of its bytes. Binds to const CStringBase&, which erases the encoding.
 // The character type carries the encoding, following WTF convention: char8_t is UTF-8, Latin1Character is
@@ -254,7 +254,7 @@ public:
     // is char and not the char8_t that would otherwise be correct for UTF-8.
     // Interactions with other strings should go through the span. Only offered for UTF-8: Latin-1 bytes are
     // meaningful to a const char* API only when they happen to be ASCII, and such a string should have come from
-    // makeLossyASCIICString(), whose data() is already a const char*. Callers that really want the raw bytes can use
+    // makeASCIICString(), whose data() is already a const char*. Callers that really want the raw bytes can use
     // byteCast<char>(span()) or bind a const CStringBase&.
     // FIXME: Should go away once callers that only need bytes have moved to span().
     const char* legacyCStringPointer() const LIFETIME_BOUND requires std::same_as<CharacterType, char8_t> { return CStringBase::data(); }
@@ -284,9 +284,8 @@ public:
 
 // Latin-1 is refused for the same reason legacyCStringPointer() withholds a pointer from it: a printf
 // destination reads the bytes back as UTF-8 or ASCII, so a non-ASCII Latin-1 byte would be garbled. Use
-// makeUTF8CString(), or makeLossyASCIICString() where losing a non-ASCII character to '?' is as acceptable as it is
-// for the other unprintables. This is an exact match, so it wins over the CStringBase overload above, which
-// would require a derived-to-base conversion.
+// makeUTF8CString(), or makeASCIICString() for a string known to be ASCII. This is an exact match, so it
+// wins over the CStringBase overload above, which would require a derived-to-base conversion.
 const char* safePrintfType(const Latin1CString&) = delete;
 
 // Strings of different encodings cannot be compared. Convert explicitly.

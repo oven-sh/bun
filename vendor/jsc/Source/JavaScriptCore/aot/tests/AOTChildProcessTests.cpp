@@ -143,7 +143,7 @@ static void testFileWhoseProcessEndsEarlyIsNamed()
     TestRunSummary summary = runTestFiles(request, out);
 
     AOT_TEST_CHECK(summary.passed == 1 && summary.failed == 1);
-    AOT_TEST_CHECK(out.toString().contains(makeString("FAIL "_s, ending.path(), ":1: exited with 1\n"_s)));
+    AOT_TEST_CHECK(String { out.toString() }.contains(makeString("FAIL "_s, ending.path(), ":1: exited with 1\n"_s)));
 }
 
 static void testTodoOfFileStandsForNoDeath()
@@ -160,9 +160,9 @@ static void testTodoOfFileStandsForNoDeath()
     TestRunSummary summary = runTestFiles(request, out);
 
     AOT_TEST_CHECK(!summary.passed && summary.failed == 2 && summary.todo == 1);
-    AOT_TEST_CHECK(out.toString().contains(makeString("TODO "_s, owing.path(), ":1: nobody: some day\n"_s)));
-    AOT_TEST_CHECK(out.toString().contains(makeString("FAIL "_s, stopping.path(), ":2: verify: unexpected diagnostic NoEntryPoint: "_s)));
-    AOT_TEST_CHECK(out.toString().contains(makeString("FAIL "_s, dying.path(), ":1: crashed with "_s)));
+    AOT_TEST_CHECK(String { out.toString() }.contains(makeString("TODO "_s, owing.path(), ":1: nobody: some day\n"_s)));
+    AOT_TEST_CHECK(String { out.toString() }.contains(makeString("FAIL "_s, stopping.path(), ":2: verify: unexpected diagnostic NoEntryPoint: "_s)));
+    AOT_TEST_CHECK(String { out.toString() }.contains(makeString("FAIL "_s, dying.path(), ":1: crashed with "_s)));
 }
 
 static void testCrashThatRunAsksForIsNotNamed()
@@ -276,8 +276,8 @@ static void testTodoOfNativeTestStandsForNoDeath()
     setCrashRequest(false);
 
     AOT_TEST_CHECK(!summary.passed && summary.failed == 1 && summary.todo == 1);
-    AOT_TEST_CHECK(out.toString().contains("FAIL crash-on-request/first: crashed with "_s));
-    AOT_TEST_CHECK(out.toString().contains("TODO crash-on-request/fails-a-check: "_s));
+    AOT_TEST_CHECK(String { out.toString() }.contains("FAIL crash-on-request/first: crashed with "_s));
+    AOT_TEST_CHECK(String { out.toString() }.contains("TODO crash-on-request/fails-a-check: "_s));
 }
 
 static void testCrashLeavesNoFiles()
@@ -292,8 +292,8 @@ static void testCrashLeavesNoFiles()
     start += fileLeftPrefix.length();
     String path = result.output.substring(start, result.output.find('\n', start) - start).trim(isASCIIWhitespace<char16_t>);
     AOT_TEST_CHECK(path.startsWith(temporaryFolder()) && path.endsWith(".bin"_s));
-    AOT_TEST_CHECK(!FileSystem::fileExists(path));
-    AOT_TEST_CHECK(!FileSystem::fileExists(FileSystem::parentPath(path)));
+    AOT_TEST_CHECK(!FileSystem::fileExists(path.impl()));
+    AOT_TEST_CHECK(!FileSystem::fileExists(FileSystem::parentPath(path.impl())));
 }
 
 std::span<const NativeTest> childProcessTests()

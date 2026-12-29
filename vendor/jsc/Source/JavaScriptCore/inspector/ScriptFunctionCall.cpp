@@ -45,14 +45,14 @@ void ScriptCallArgumentHandler::appendArgument(const String& argument)
 {
     VM& vm = m_globalObject->vm();
     JSLockHolder lock(vm);
-    m_arguments.append(jsString(vm, argument));
+    m_arguments.append(jsString(vm, argument.impl()));
 }
 
 void ScriptCallArgumentHandler::appendArgument(const char* argument)
 {
     VM& vm = m_globalObject->vm();
     JSLockHolder lock(vm);
-    m_arguments.append(jsString(vm, String::fromLatin1(argument)));
+    m_arguments.append(jsString(vm, String::fromLatin1(argument).releaseImpl()));
 }
 
 void ScriptCallArgumentHandler::appendArgument(JSValue argument)

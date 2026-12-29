@@ -182,7 +182,7 @@ ALWAYS_INLINE String makeNameWithOutOfMemoryCheck(JSGlobalObject* globalObject, 
 {
     String name = tryMakeString(strings...);
     if (!name) [[unlikely]] {
-        throwOutOfMemoryError(globalObject, throwScope, makeString(messagePrefix, "name is too long"_s));
+        throwOutOfMemoryError(globalObject, throwScope, makeString(messagePrefix, "name is too long"_s).impl());
         return String();
     }
     return name;
@@ -210,7 +210,7 @@ inline JSString* JSFunction::originalName(JSGlobalObject* globalObject)
     if (isHostFunction()) {
 #if ENABLE(AOT)
         if (isCompiledClosure())
-            return jsString(vm, AOT::CompiledCallee::name(this));
+            return jsString(vm, AOT::CompiledCallee::name(this).releaseImpl());
 #endif
         // Mirror the JS path below: build a fresh JSString from the original name stored on
         // NativeExecutable. NativeExecutable is shared and uniquely keyed by name, so this
@@ -224,8 +224,8 @@ inline JSString* JSFunction::originalName(JSGlobalObject* globalObject)
     // https://tc39.github.io/ecma262/#sec-exports-runtime-semantics-evaluation
     // When the ident is "*default*", we need to set "default" for the ecma name.
     // This "*default*" name is never shown to users.
-    if (ecmaName == vm.propertyNames->starDefaultPrivateName)
-        name = vm.propertyNames->defaultKeyword.string();
+    if (ecmaName == Identifiers::starDefaultPrivateName())
+        name = Identifiers::defaultAtom().string();
     else
         name = ecmaName.string();
 
@@ -236,7 +236,7 @@ inline JSString* JSFunction::originalName(JSGlobalObject* globalObject)
         name = makeNameWithOutOfMemoryCheck(globalObject, scope, "Setter "_s, "set "_s, name);
         RETURN_IF_EXCEPTION(scope, { });
     }
-    return jsString(vm, WTF::move(name));
+    return jsString(vm, WTF::move(name).impl());
 }
 
 inline bool JSFunction::canAssumeNameAndLengthAreOriginal(VM&)
@@ -297,7 +297,7 @@ inline bool JSFunction::canUseAllocationProfiles()
 
         VM& vm = this->vm();
         unsigned attributes;
-        JSValue prototype = getDirect(vm, vm.propertyNames->prototype, attributes);
+        JSValue prototype = getDirect(vm, Identifiers::prototypeAtom(), attributes);
         if (!prototype || (attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
             return false;
     }

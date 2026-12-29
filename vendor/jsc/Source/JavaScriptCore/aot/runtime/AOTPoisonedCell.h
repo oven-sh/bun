@@ -35,7 +35,7 @@ private:
         PackedPtr<const JSCell> cell;
         Packed<uint32_t> function;
     };
-    static_assert(sizeof(Site) == 10);
+    static_assert(sizeof(Site) == 10 || ASAN_ENABLED);
 
     using Sites = SegmentedVector<Site, 128>;
     Sites m_sites;

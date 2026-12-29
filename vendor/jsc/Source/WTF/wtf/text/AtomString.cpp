@@ -26,67 +26,21 @@
 #include <wtf/dtoa.h>
 #include <wtf/text/IntegerToStringConversion.h>
 #include <wtf/text/StringCommon.h>
+#include <wtf/text/StringImplFunctions.h>
 
 namespace WTF {
 
 const StaticAtomString nullAtomData { nullptr };
 const StaticAtomString emptyAtomData { &StringImpl::s_emptyAtomString };
 
-template<AtomString::CaseConvertType type>
-ALWAYS_INLINE AtomString AtomString::convertASCIICase() const
-{
-    StringImpl* impl = this->impl();
-    if (!impl) [[unlikely]]
-        return nullAtom();
-
-    // Convert short strings without allocating a new StringImpl, since
-    // there's a good chance these strings are already in the atom
-    // string table and so no memory allocation will be required.
-    unsigned length;
-    const unsigned localBufferSize = 100;
-    if (impl->is8Bit() && (length = impl->length()) <= localBufferSize) {
-        auto characters = impl->span8();
-        unsigned failingIndex;
-        for (unsigned i = 0; i < length; ++i) {
-            if constexpr (type == CaseConvertType::Lower) {
-                if (isASCIIUpper(characters[i])) [[unlikely]] {
-                    failingIndex = i;
-                    goto SlowPath;
-                }
-            } else {
-                if (isASCIILower(characters[i])) [[likely]] {
-                    failingIndex = i;
-                    goto SlowPath;
-                }
-            }
-        }
-        return *this;
-SlowPath:
-        std::array<Latin1Character, localBufferSize> localBuffer;
-        std::span<Latin1Character> localSpan { localBuffer };
-        StringImpl::copyCharacters(localSpan, characters.first(failingIndex));
-        for (unsigned i = failingIndex; i < length; ++i)
-            localBuffer[i] = type == CaseConvertType::Lower ? toASCIILower(characters[i]) : toASCIIUpper(characters[i]);
-        return std::span<const Latin1Character> { localBuffer }.first(length);
-    }
-
-    Ref<StringImpl> convertedString = type == CaseConvertType::Lower ? impl->convertToASCIILowercase() : impl->convertToASCIIUppercase();
-    if (convertedString.ptr() == impl) [[likely]]
-        return *this;
-
-    AtomString result;
-    result.m_string = AtomStringImpl::add(convertedString.ptr());
-    return result;
-}
-
 AtomString AtomString::convertToASCIILowercase() const
 {
-    return convertASCIICase<CaseConvertType::Lower>();
+    return WTF::convertToASCIILowercase(impl());
 }
 
 AtomString AtomString::convertToASCIIUppercase() const
 {
-    return convertASCIICase<CaseConvertType::Upper>();
+    return WTF::convertToASCIIUppercase(impl());
 }
 
 AtomString AtomString::number(int number)

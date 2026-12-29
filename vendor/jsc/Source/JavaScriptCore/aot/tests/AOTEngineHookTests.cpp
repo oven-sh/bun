@@ -12,6 +12,7 @@
 #include "AOTBuiltinTableBindings.h"
 #include "AOTClosure.h"
 #include "AOTGenerator.h"
+#include "AOTIdentifierTable.h"
 #include "AOTImage.h"
 #include "AOTLoadedProgramTestSupport.h"
 #include "AOTModules.h"
@@ -230,9 +231,9 @@ static void testPropertyRunFlags()
     Identifier b = Identifier::fromString(vm, "b"_s);
     std::pair<std::array<UniquedStringImpl*, 2>, CreatorFlags> nameLists[] = {
         { { a.impl(), b.impl() }, { false, false, true, 2 } },
-        { { a.impl(), vm.propertyNames->then.impl() }, { true, false, true, 2 } },
-        { { vm.propertyNames->underscoreProto.impl(), a.impl() }, { false, true, true, 2 } },
-        { { a.impl(), vm.propertyNames->iteratorSymbol.impl() }, { false, false, false, 2 } },
+        { { a.impl(), Identifiers::thenAtom().impl() }, { true, false, true, 2 } },
+        { { Identifiers::underscoreProtoAtom().impl(), a.impl() }, { false, true, true, 2 } },
+        { { a.impl(), Identifiers::iteratorSymbol().impl() }, { false, false, false, 2 } },
     };
     AOT_TEST_CHECK(flagsOf(baseOfRuns) == CreatorFlags({ false, false, true, 0 }));
     for (auto& [nameArray, expected] : nameLists) {
@@ -442,13 +443,11 @@ static void testImageIsAttachedToVM(LoadedProgram& program)
     AOT_TEST_CHECK(state.pages && state.callSiteCache && state.regExpLiterals && state.regExpMatchOutput);
     AOT_TEST_CHECK(state.moduleRecordStructure);
     AOT_TEST_CHECK(program.instance().runtimeTable == state.runtimeTable->entries());
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     const ImageText& text = state.image->text();
     AOT_TEST_CHECK(program.instance().image.stringRecords == text.stringRecords().data() && program.instance().image.lazyStringHeaderOffsets == text.lazyHeaderOffsets());
-    AOT_TEST_CHECK(program.instance().lazyStrings.headers == text.lazyHeaders());
-#else
-    AOT_TEST_CHECK(program.instance().image.programIdentifiers == state.identifiers->identifiers());
-#endif
+    AOT_TEST_CHECK(program.instance().lazyStrings.headers == text.lazyHeaders() && program.instance().image.identifierSlots == text.identifierSlots());
+    IdentifierTable identifiersByHash(state.image->programTables().identifiersByHash());
+    AOT_TEST_CHECK(!identifiersByHash.isEmpty() && program.instance().image.identifierProbe.numberOfSlots == identifiersByHash.header().numberOfSlots);
     AOT_TEST_CHECK(program.instance().image.programSymbols == &state.identifiers->symbols());
 }
 
@@ -618,7 +617,7 @@ static void testCreateWithProperties(LoadedProgram& program)
 
     UniquedStringImpl* repeated[] = { names[0], names[1], names[0] };
     AOT_TEST_CHECK(!Structure::createWithProperties(vm, empty, repeated));
-    UniquedStringImpl* present[] = { names[0], vm.propertyNames->length.impl() };
+    UniquedStringImpl* present[] = { names[0], Identifiers::lengthAtom().impl() };
     AOT_TEST_CHECK(!Structure::createWithProperties(vm, created, present));
 }
 

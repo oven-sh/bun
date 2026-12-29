@@ -37,7 +37,6 @@
 #include <wtf/Lock.h>
 #include <wtf/Locker.h>
 #include <wtf/Vector.h>
-#include <wtf/text/CString.h>
 
 namespace JSC {
 

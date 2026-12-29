@@ -35,7 +35,7 @@ class Graph;
 // side-effects that may observe them. This eliminates PutStacks if it sinks them past the point of
 // their deaths.
 
-bool performPutStackSinking(Graph&);
+bool performPutStackSinking(Graph&, bool* didIntroduceValueNodes = nullptr);
 
 } // namespace JSC::DFG
 

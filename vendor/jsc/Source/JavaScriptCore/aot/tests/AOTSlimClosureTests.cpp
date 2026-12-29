@@ -223,9 +223,9 @@ static void testHooksWithoutEffectKeepCellSlim(LoadedProgram& program)
     JSGlobalObject* realm = program.realm();
     JSObject* closure = createSlimClosure(program, findSlimFunction(program, "arrow"_s));
     const MethodTable* methodTable = closure->methodTable();
-    const Identifier& call = vm.propertyNames->builtinNames().callPublicName();
+    const Identifier& call = Identifiers::callAtom();
 
-    Identifier absentNames[] = { Identifier::fromString(vm, "label"_s), vm.propertyNames->prototype, vm.propertyNames->hasInstanceSymbol, call };
+    Identifier absentNames[] = { Identifier::fromString(vm, "label"_s), Identifiers::prototypeAtom(), Identifiers::hasInstanceSymbol(), call };
     for (const Identifier& name : absentNames) {
         PropertySlot slot(closure, PropertySlot::InternalMethodType::GetOwnProperty);
         AOT_TEST_CHECK(!getOwnPropertySlot(program, closure, name, slot));
@@ -253,7 +253,7 @@ static void testHasInstance(LoadedProgram& program)
     AOT_TEST_CHECK(!closure->hasInstance(realm, constructEmptyObject(realm)));
     AOT_TEST_CHECK(isReifiedClosureOf(closure, function));
 
-    JSObject* prototype = asObject(closure->getDirect(vm, vm.propertyNames->prototype));
+    JSObject* prototype = asObject(closure->getDirect(vm, Identifiers::prototypeAtom()));
     JSObject* instance = constructEmptyObject(realm, prototype);
     AOT_TEST_CHECK(closure->hasInstance(realm, instance));
     AOT_TEST_CHECK(closure->hasInstance(realm, constructEmptyObject(realm, instance)));

@@ -52,7 +52,7 @@ public:
     void setLineStarts(LineStarts&& lineStarts) { m_lineStarts = WTF::move(lineStarts); }
 
     CodeFeatures codeFeatures() const { return m_features; }
-    bool allowDirectEvalCache() const { return !(m_features & NoEvalCacheFeature); }
+    bool canShareExecutable() const { return !(m_features & TaggedTemplateFeature); }
     LexicallyScopedFeatures lexicallyScopedFeatures() const { return m_lexicallyScopedFeatures; }
     bool hasCapturedVariables() const { return m_hasCapturedVariables; }
 

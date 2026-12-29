@@ -80,7 +80,7 @@ JSString* ProgramStrings::string(VM& vm, ImageStringWord word, Made made) const
     DeferGCForAWhile deferGC(vm);
     const ImageText& text = m_image.text();
     if (word.isCoded())
-        return jsString(vm, text.createString(word));
+        return jsString(vm, text.createString(word).releaseImpl());
     if (StringImpl* header = text.tryGetHeader(word))
         return jsOwnedStringKeepingImpl(vm, String { *header });
     StringView characters = text.view(word);
@@ -97,7 +97,7 @@ JSString* ProgramStrings::string(VM& vm, ImageStringWord word, Made made) const
     String value = word.isAtom() ? text.createAtom(word) : text.createString(word);
     if (Image::isBackedByStaticData(*value.impl()))
         return jsOwnedStringKeepingImpl(vm, value);
-    return jsString(vm, value);
+    return jsString(vm, value.impl());
 }
 
 StringImpl* ProgramStrings::tryCreateHeader(StringView charactersInImage, unsigned hash) const
@@ -108,7 +108,7 @@ StringImpl* ProgramStrings::tryCreateHeader(StringView charactersInImage, unsign
     auto* header = reinterpret_cast<ImageStringHeader*>(constants.nextStringHeader);
     constants.nextStringHeader += sizeof(ImageStringHeader);
     uint64_t characters = charactersInImage.is8Bit() ? std::bit_cast<uint64_t>(charactersInImage.span8().data()) : std::bit_cast<uint64_t>(charactersInImage.span16().data());
-    *header = ImageStringHeader::create(characters, charactersInImage.length(), hash, !charactersInImage.is8Bit(), StringImpl::StringNormal);
+    *header = ImageStringHeader::create(characters, charactersInImage.length(), hash, !charactersInImage.is8Bit());
     return reinterpret_cast<StringImpl*>(header);
 }
 

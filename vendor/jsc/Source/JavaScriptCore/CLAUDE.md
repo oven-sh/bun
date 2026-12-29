@@ -108,7 +108,7 @@ grep -r "BUN" CMakeLists.txt
 **JavaScript built-in functions**
 - `builtins/*.js` - JavaScript implementations
 - `runtime/JSGlobalObjectFunctions.cpp` - C++ global functions
-- `runtime/CommonIdentifiers.h` - Well-known property names
+- `runtime/Identifiers.h` and `Source/WTF/wtf/text/AtomStrings.yaml` - Well-known property names
 
 **Performance/JIT issues**
 - `dfg/DFGSpeculativeJIT.cpp` - DFG code generation

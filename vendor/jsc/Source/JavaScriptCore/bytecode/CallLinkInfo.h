@@ -274,6 +274,7 @@ public:
     }
 
     void reconcileWeakReferencesAtGCEnd(VM&);
+    bool hasDeadWeakReferenceAtGCEnd(VM&) const;
 
     Type type() const { return static_cast<Type>(m_type); }
 
@@ -445,12 +446,13 @@ public:
         , m_codeOrigin(codeOrigin)
         , m_owner(owner)
         , m_executable(executable)
-    { }
+    {
+        ASSERT(m_owner);
+    }
 
     ~DirectCallLinkInfo()
     {
-        m_target = { };
-        m_codeBlock = nullptr;
+        clearTarget();
     }
 
     void setCallType(CallType callType)
@@ -492,6 +494,7 @@ public:
     void unlinkOrUpgradeImpl(VM&, CodeBlock* oldCodeBlock, CodeBlock* newCodeBlock);
 
     void reconcileWeakReferencesAtGCEnd(VM&);
+    bool hasDeadWeakReferenceAtGCEnd(VM&) const;
 
     CodeOrigin codeOrigin() const { return m_codeOrigin; }
     bool isDataIC() const { return m_useDataIC == UseDataIC::Yes; }
@@ -503,6 +506,13 @@ public:
     unsigned maxArgumentCountIncludingThis() const { return m_maxArgumentCountIncludingThis; }
 
     void reset();
+    void unlinkWithoutRepatching()
+    {
+        if (isOnList())
+            remove();
+        clearTarget();
+    }
+    void clearOwner() { m_owner = nullptr; }
 
     void validateSpeculativeRepatchOnMainThread(VM&);
 
@@ -510,6 +520,11 @@ private:
     CodeLocationLabel<JSInternalPtrTag> slowPathStart() const { return m_slowPathStart; }
     CodeLocationLabel<JSInternalPtrTag> fastPathStart() const { return m_fastPathStart; }
 
+    void clearTarget()
+    {
+        m_target = { };
+        m_codeBlock = nullptr;
+    }
     void initialize();
     void repatchSpeculatively();
 

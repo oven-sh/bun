@@ -66,12 +66,7 @@ BBQPlan::BBQPlan(VM& vm, Ref<ModuleInformation>&& moduleInformation, FunctionCod
 
 FunctionAllowlist& BBQPlan::ensureGlobalBBQAllowlist()
 {
-    static LazyNeverDestroyed<FunctionAllowlist> bbqAllowlist;
-    static std::once_flag initializeAllowlistFlag;
-    std::call_once(initializeAllowlistFlag, [] {
-        const char8_t* functionAllowlistFile = Options::bbqAllowlist();
-        bbqAllowlist.construct(functionAllowlistFile);
-    });
+    static NeverDestroyed<FunctionAllowlist> bbqAllowlist(Options::bbqAllowlist());
     return bbqAllowlist;
 }
 
@@ -116,7 +111,7 @@ void BBQPlan::work()
 
     bool alreadyDumped = dumpDisassembly(context, linkBuffer, signature, functionIndexSpace);
     function->entrypoint.compilation = makeUnique<Compilation>(
-        FINALIZE_CODE_IF((!alreadyDumped && shouldDumpDisassemblyFor(CompilationMode::BBQMode)), linkBuffer, JITCompilationPtrTag, nullptr, "BBQ functionIndexSpace:(", functionIndexSpace, "),sig:(", makeLossyASCIICString(signature.toString()).data(), "),name:(", makeLossyASCIICString(callee->nameWithHash()).data(), "),wasmSize:(", m_moduleInformation->functionWasmSizeImportSpace(functionIndexSpace), ")"),
+        FINALIZE_CODE_IF((!alreadyDumped && shouldDumpDisassemblyFor(CompilationMode::BBQMode)), linkBuffer, JITCompilationPtrTag, nullptr, "BBQ functionIndexSpace:(", functionIndexSpace, "),sig:(", makeUTF8CString(signature.toString()), "),name:(", makeUTF8CString(callee->nameWithHash()), "),wasmSize:(", m_moduleInformation->functionWasmSizeImportSpace(functionIndexSpace), ")"),
         WTF::move(context.wasmEntrypointByproducts));
 
     CodePtr<WasmEntryPtrTag> entrypoint;
@@ -136,13 +131,15 @@ void BBQPlan::work()
         CalleeGroup::CallerCallsiteFlushes deferredFlushes;
         {
             Locker locker { m_calleeGroup->m_lock };
-            m_calleeGroup->installOptimizedCallee(locker, m_moduleInformation, m_functionIndex, callee.copyRef(), function->outgoingJITDirectCallees, deferredFlushes);
-
-            Locker tierUpLocker { m_profiledCallee->tierUpCounter().m_lock };
-            m_profiledCallee->tierUpCounter().setCompilationStatus(mode(), IPIntTierUpCounter::CompilationStatus::Compiled);
+            m_calleeGroup->installOptimizedCallee(locker, protect(m_moduleInformation).get(), m_functionIndex, callee.copyRef(), function->outgoingJITDirectCallees, deferredFlushes);
         }
         // Flush the repatched callsites now that m_lock is released, keeping the icache flushes out of the critical section.
         deferredFlushes.flush();
+        {
+            Locker locker { m_profiledCallee->tierUpCounter().m_lock };
+            ASSERT(m_profiledCallee->tierUpCounter().compilationStatus(mode()) == IPIntTierUpCounter::CompilationStatus::Compiling);
+            m_profiledCallee->tierUpCounter().setCompilationStatus(mode(), IPIntTierUpCounter::CompilationStatus::Idle);
+        }
     }
 
     dataLogLnIf(WasmBBQPlanInternal::verbose, "Finished BBQ ", m_functionIndex);
@@ -162,7 +159,7 @@ std::unique_ptr<InternalFunction> BBQPlan::compileFunction(FunctionCodeIndex fun
 
     beginCompilerSignpost(callee);
     RELEASE_ASSERT(mode() == m_calleeGroup->mode());
-    parseAndCompileResult = parseAndCompileBBQ(context, m_profiledCallee.get(), callee, function, signature, unlinkedWasmToWasmCalls, m_module.get(), m_calleeGroup.get(), m_moduleInformation.get(), m_mode, functionIndex);
+    parseAndCompileResult = parseAndCompileBBQ(context, m_profiledCallee.get(), callee, function, signature, unlinkedWasmToWasmCalls, m_module.get(), m_calleeGroup.get(), protect(m_moduleInformation).get(), m_mode, functionIndex);
     endCompilerSignpost(callee);
 
     if (!parseAndCompileResult) [[unlikely]] {
@@ -185,7 +182,6 @@ void BBQPlan::fail(String&& errorMessage, CompilationError error)
     {
         Locker locker { m_profiledCallee->tierUpCounter().m_lock };
         m_profiledCallee->tierUpCounter().setCompilationStatus(mode(), IPIntTierUpCounter::CompilationStatus::Failed);
-        m_profiledCallee->tierUpCounter().setCompilationError(mode(), error);
     }
 }
 

@@ -56,6 +56,7 @@ void InspectorAgent::didCreateFrontendAndBackend()
 void InspectorAgent::willDestroyFrontendAndBackend(DisconnectReason)
 {
     m_pendingEvaluateTestCommands.clear();
+    m_pendingInspectData = { nullptr, nullptr };
 
     std::ignore = disable();
 }

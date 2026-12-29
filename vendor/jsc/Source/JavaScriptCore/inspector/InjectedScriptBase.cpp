@@ -65,7 +65,7 @@ static RefPtr<JSON::Value> jsToInspectorValue(JSC::JSGlobalObject* globalObject,
     if (value.isInt32())
         return JSON::Value::create(value.asInt32());
     if (value.isString())
-        return JSON::Value::create(asString(value)->value(globalObject).data);
+        return JSON::Value::create(asString(value)->value(globalObject)->get());
 
     if (value.isObject()) {
         JSC::VM& vm = globalObject->vm();
@@ -99,7 +99,7 @@ static RefPtr<JSON::Value> jsToInspectorValue(JSC::JSGlobalObject* globalObject,
             RETURN_IF_EXCEPTION(scope, nullptr);
             if (!inspectorValue)
                 return nullptr;
-            inspectorObject->setValue(name.string(), inspectorValue.releaseNonNull());
+            inspectorObject->setValue(name.string().impl(), inspectorValue.releaseNonNull());
         }
         return inspectorObject;
     }
@@ -181,7 +181,7 @@ Ref<JSON::Value> InjectedScriptBase::makeCall(ScriptFunctionCall& function)
 
     auto resultJSONValue = toInspectorValue(globalObject, value);
     if (!resultJSONValue)
-        return JSON::Value::create(makeString("Object has too long reference chain (must not be longer than "_s, JSON::Value::maxDepth, ')'));
+        return JSON::Value::create(makeString("Object has too long reference chain (must not be longer than "_s, JSON::Value::maxDepth, ')').releaseImpl());
 
     return resultJSONValue.releaseNonNull();
 }
@@ -207,11 +207,11 @@ void InjectedScriptBase::makeAsyncCall(ScriptFunctionCall& function, AsyncCallCa
 
         jsFunction = JSC::JSNativeStdFunction::create(vm, globalObject, 1, String(), [&, callback = WTF::move(callback)] (JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame) {
             if (!callFrame)
-                checkAsyncCallResult(JSON::Value::create(makeString("Exception while making a call."_s)), callback);
+                checkAsyncCallResult(JSON::Value::create("Exception while making a call."_s), callback);
             else if (auto resultJSONValue = toInspectorValue(globalObject, callFrame->argument(0)))
                 checkAsyncCallResult(resultJSONValue, callback);
             else
-                checkAsyncCallResult(JSON::Value::create(makeString("Object has too long reference chain (must not be longer than "_s, JSON::Value::maxDepth, ')')), callback);
+                checkAsyncCallResult(JSON::Value::create(makeString("Object has too long reference chain (must not be longer than "_s, JSON::Value::maxDepth, ')').releaseImpl()), callback);
             return JSC::JSValue::encode(JSC::jsUndefined());
         });
     }

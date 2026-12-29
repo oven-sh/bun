@@ -151,7 +151,7 @@ static ALWAYS_INLINE JSValue evaluateDirectEvalAt(JSGlobalObject* globalObject, 
                 auto code = globalObject->globalObjectMethodTable()->codeForEval(globalObject, program);
                 RETURN_IF_EXCEPTION(scope, { });
                 if (!code.isNull()) {
-                    programString = jsString(vm, code);
+                    programString = jsString(vm, code.impl());
                     isTrusted = true;
                 }
             }
@@ -164,7 +164,7 @@ static ALWAYS_INLINE JSValue evaluateDirectEvalAt(JSGlobalObject* globalObject, 
     if (globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::None && !isTrusted) [[unlikely]] {
         auto programSource = programString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        bool canCompileStrings = globalObject->globalObjectMethodTable()->canCompileStrings(globalObject, CompilationType::DirectEval, programSource.data, *vm.emptyList);
+        bool canCompileStrings = globalObject->globalObjectMethodTable()->canCompileStrings(globalObject, CompilationType::DirectEval, programSource->get(), *vm.emptyList);
         RETURN_IF_EXCEPTION(scope, { });
         if (!canCompileStrings) [[unlikely]] {
             throwException(globalObject, scope, createEvalError(globalObject, "Refused to evaluate a string as JavaScript because this document requires a 'Trusted Type' assignment."_s));
@@ -176,14 +176,14 @@ static ALWAYS_INLINE JSValue evaluateDirectEvalAt(JSGlobalObject* globalObject, 
     if (!globalObject->evalEnabled() && globalObject->trustedTypesEnforcement() != TrustedTypesEnforcement::EnforcedWithEvalEnabled) [[unlikely]] {
         auto programSource = programString->value(globalObject);
         RETURN_IF_EXCEPTION(scope, { });
-        globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, programSource.data);
-        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage()));
+        globalObject->globalObjectMethodTable()->reportViolationForUnsafeEval(globalObject, programSource->get());
+        throwException(globalObject, scope, createEvalError(globalObject, globalObject->evalDisabledErrorMessage().impl()));
         return { };
     }
 
     auto programStr = programString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
-    auto cacheKey = DirectEvalCodeCache::CacheLookupKey(programStr.data.impl(), site.callSite);
+    auto cacheKey = DirectEvalCodeCache::CacheLookupKey(programStr->get(), site.callSite);
     DirectEvalCodeCache* cache = site.codeBlockWithCache ? &site.codeBlockWithCache->directEvalCodeCache() : site.cache;
     DirectEvalExecutable* eval = cache ? cache->get(cacheKey) : nullptr;
     if (!eval) {
@@ -194,11 +194,11 @@ static ALWAYS_INLINE JSValue evaluateDirectEvalAt(JSGlobalObject* globalObject, 
         DeferGC deferGC(vm);
 
         const DirectEvalCaller& caller = describeCaller();
-        auto programSource = programStr.data;
-        if (SourceProfiler::g_profilerHook) [[unlikely]] {
+        String programSource = programStr->get();
+        if (SourceProfiler::isActive()) [[unlikely]] {
             SourceTaintedness sourceTaintedOrigin = computeNewSourceTaintednessFromStack(vm, caller.callFrame);
             auto source = makeSource(programSource, caller.sourceOrigin, sourceTaintedOrigin);
-            SourceProfiler::profile(SourceProfiler::Type::Eval, source);
+            SourceProfiler::profile(SourceProfiler::Type::Eval, globalObject, source);
         }
 
         if (!(caller.lexicallyScopedFeatures & StrictModeLexicallyScopedFeature)) {
@@ -224,6 +224,11 @@ static ALWAYS_INLINE JSValue evaluateDirectEvalAt(JSGlobalObject* globalObject, 
             cache->set(globalObject, cacheOwner, cacheKey, eval);
         }
     }
+
+    // Template objects belong to the top-level executable and every evaluation needs its own, so eval code with
+    // tagged templates always runs in a fresh executable, sharing only the unlinked code of a cacheable one.
+    if (!eval->canShareExecutable())
+        eval = DirectEvalExecutable::createSharingUnlinkedCode(globalObject, *eval);
 
     RELEASE_AND_RETURN(scope, vm.interpreter.executeEval(eval, site.thisValue, site.scope));
 }
@@ -624,15 +629,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #if !ENABLE(LLINT_EMBEDDED_OPCODE_ID) || ASSERT_ENABLED
 HashMap<Opcode, OpcodeID>& Interpreter::opcodeIDTable()
 {
-    static LazyNeverDestroyed<HashMap<Opcode, OpcodeID>> opcodeIDTable;
-
-    static std::once_flag initializeKey;
-    std::call_once(initializeKey, [&] {
-        opcodeIDTable.construct();
+    static NeverDestroyed<HashMap<Opcode, OpcodeID>> opcodeIDTable = [] {
+        HashMap<Opcode, OpcodeID> table;
         const Opcode* opcodeTable = LLInt::opcodeMap();
         for (unsigned i = 0; i < NUMBER_OF_BYTECODE_IDS; ++i)
-            opcodeIDTable->add(opcodeTable[i], static_cast<OpcodeID>(i));
-    });
+            table.add(opcodeTable[i], static_cast<OpcodeID>(i));
+        return table;
+    }();
 
     return opcodeIDTable;
 }
@@ -1516,7 +1519,7 @@ public:
                             m_wasmTag = &Wasm::Tag::jsExceptionTag();
                         JSWebAssemblyInstance* instance = m_callFrame->wasmInstance();
                         unsigned exceptionHandlerIndex = visitor->wasmCallSiteIndex().bits();
-                        auto* wasmHandler = wasmCallee->handlerForIndex(*instance, exceptionHandlerIndex, m_wasmTag);
+                        auto* wasmHandler = wasmCallee->handlerForIndex(*instance, exceptionHandlerIndex, protect(m_wasmTag).get());
                         m_handler = { wasmHandler, wasmCallee };
                         if (m_handler.m_valid) {
                             if (m_wasmTag == &Wasm::Tag::jsExceptionTag())
@@ -1600,7 +1603,7 @@ static void sanitizeRemoteFunctionException(VM& vm, JSRemoteFunction* remoteFunc
     TRY_CLEAR_EXCEPTION(scope, void());
 
     if (exceptionString.length()) {
-        throwVMTypeError(globalObject, scope, exceptionString);
+        throwVMTypeError(globalObject, scope, exceptionString.impl());
         return;
     }
 
@@ -1736,8 +1739,8 @@ JSValue Interpreter::executeProgram(const SourceCode& source, JSGlobalObject*, J
         vm.didEnterVM = true;
     });
 
-    if (SourceProfiler::g_profilerHook) [[unlikely]]
-        SourceProfiler::profile(SourceProfiler::Type::Program, source);
+    if (SourceProfiler::isActive()) [[unlikely]]
+        SourceProfiler::profile(SourceProfiler::Type::Program, globalObject, source);
 
     ProgramExecutable* program = ProgramExecutable::create(globalObject, source);
     EXCEPTION_ASSERT(throwScope.exception() || program);
@@ -2029,7 +2032,7 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
     if (vm.disallowVMEntryCount) [[unlikely]]
         return VM::checkVMEntryPermission();
 
-    RefPtr<JSC::JITCode> jitCode;
+    void* entry = nullptr;
     ProtoCallFrame protoCallFrame;
     {
         DeferTraps deferTraps(vm); // We can't jettison this code if we're about to run it.
@@ -2045,7 +2048,7 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
         {
             AssertNoGC assertNoGC; // Ensure no GC happens. GC can replace CodeBlock in Executable.
             if (isJSCall)
-                jitCode = functionExecutable->generatedJITCodeForCall();
+                entry = functionExecutable->generatedJITCodeAddressForCall();
             protoCallFrame.init(newCodeBlock, globalObject, function, thisValue, context, argsCount, args.data());
         }
     }
@@ -2053,8 +2056,8 @@ ALWAYS_INLINE JSValue Interpreter::executeCallImpl(VM& vm, JSObject* function, c
     // Execute the code:
     scope.release();
     if (isJSCall) {
-        ASSERT(jitCode == functionExecutable->generatedJITCodeForCall().ptr());
-        return JSValue::decode(vmEntryToJavaScript(jitCode->addressForCall(), &vm, &protoCallFrame));
+        ASSERT(entry == functionExecutable->generatedJITCodeAddressForCall());
+        return JSValue::decode(vmEntryToJavaScript(entry, &vm, &protoCallFrame));
     }
 
 #if ENABLE(WEBASSEMBLY)
@@ -2268,7 +2271,7 @@ NEVER_INLINE JSValue Interpreter::executeEval(EvalExecutable* eval, JSValue this
                 JSValue resolvedScope = JSScope::resolveScopeForHoistingFuncDeclInEval(globalObject, scope, ident);
                 RETURN_IF_EXCEPTION(throwScope, throwScope.exception());
                 if (resolvedScope.isUndefined())
-                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(ident.impl()), '\''));
+                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(ident.impl()), '\'').impl());
             }
 
             for (auto& slot : functionDecls) {
@@ -2276,7 +2279,7 @@ NEVER_INLINE JSValue Interpreter::executeEval(EvalExecutable* eval, JSValue this
                 JSValue resolvedScope = JSScope::resolveScopeForHoistingFuncDeclInEval(globalObject, scope, function->name());
                 RETURN_IF_EXCEPTION(throwScope, throwScope.exception());
                 if (resolvedScope.isUndefined())
-                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(function->name().impl()), '\''));
+                    return throwSyntaxError(globalObject, throwScope, makeString("Can't create duplicate variable in eval: '"_s, StringView(function->name().impl()), '\'').impl());
             }
         }
 

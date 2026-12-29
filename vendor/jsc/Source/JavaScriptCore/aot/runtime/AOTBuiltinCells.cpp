@@ -213,7 +213,7 @@ static JSObject* requireModule(Modules& modules, const BuiltinTable& table, Runt
         if (auto* requireBuiltinModule = methodTable->requireBuiltinModule)
             exports = requireBuiltinModule(realm, module.index());
     } else if (auto* requireNativeModule = methodTable->moduleHost ? methodTable->moduleHost->requireNativeModule : nullptr)
-        exports = requireNativeModule(realm, jsString(vm, table.textOf(table.namespaceOf(module))));
+        exports = requireNativeModule(realm, jsString(vm, table.textOf(table.namespaceOf(module)).releaseImpl()));
     if (scope.exception()) [[unlikely]] {
         scope.clearException();
         return nullptr;
@@ -435,8 +435,8 @@ JSC_DEFINE_HOST_FUNCTION(refuseCallOfBuiltinChangedBeforeFirstUse, (JSGlobalObje
     Instance* instance = realm->aotInstance();
     std::optional<BuiltinCellKey> key = instance && instance->state ? instance->state->builtinCells->keyOfCellHolding(callFrame->jsCallee()) : std::nullopt;
     if (key)
-        return throwVMTypeError(realm, scope, callOfBuiltinChangedBeforeFirstUseMessage(BuiltinTable::singleton().textOf(key->builtin())));
-    return throwVMTypeError(realm, scope, callOfBuiltinChangedBeforeFirstUseMessage(uncheckedDowncast<JSFunction>(callFrame->jsCallee())->name(vm)));
+        return throwVMTypeError(realm, scope, callOfBuiltinChangedBeforeFirstUseMessage(BuiltinTable::singleton().textOf(key->builtin())).impl());
+    return throwVMTypeError(realm, scope, callOfBuiltinChangedBeforeFirstUseMessage(uncheckedDowncast<JSFunction>(callFrame->jsCallee())->name(vm)).impl());
 }
 
 JSCell* BuiltinCells::cellReadWithoutTest(uint32_t number)
@@ -542,7 +542,7 @@ JSValue BuiltinCells::fillValue(JSGlobalObject* realm, BuiltinCellKey key)
     const BuiltinTable& table = BuiltinTable::singleton();
     const Builtin& member = table.at(key.builtin());
     bool isPrivateGlobal = member.holder == Builtins::PrivateGlobals;
-    PrivateSymbolImpl* privateName = isPrivateGlobal ? vm.propertyNames->builtinNames().lookUpPrivateName(table.identifierOf(vm, member.name)) : nullptr;
+    PrivateSymbolImpl* privateName = isPrivateGlobal ? vm.lookUpPrivateName(table.identifierOf(vm, member.name).string()) : nullptr;
     JSCell* holder = isPrivateGlobal ? (privateName ? realm : nullptr) : findObject(member.holder);
     if (!holder) {
         if (!BuiltinBindings::provides(member.origin))
@@ -1137,9 +1137,9 @@ static BuiltinID builtinOfFunctionByIdentity(BuiltinCells& cells, JSObject* obje
     VM& vm = object->vm();
     if (!object->isCallable())
         return { };
-    JSValue stored = object->getDirect(vm, vm.propertyNames->name);
+    JSValue stored = object->getDirect(vm, Identifiers::nameAtom());
     JSFunction* function = stored ? nullptr : dynamicDowncast<JSFunction>(object);
-    String written = function ? function->name(vm) : stored && stored.isString() ? asString(stored)->tryGetValue() : String();
+    String written = function ? function->name(vm) : stored && stored.isString() ? String { asString(stored)->tryGetValue()->get() } : String();
     if (written.isNull())
         return { };
     const BuiltinTable& table = BuiltinTable::singleton();
@@ -1411,9 +1411,9 @@ private:
     JSObject* findOrCreateMember(const BuiltinTable& table, JSObject* holder, BuiltinName name, BuiltinID member, bool& isLockedWhereItIsMade)
     {
         if (name == BuiltinNames::prototype)
-            return findExistingObject(holder, m_vm.propertyNames->prototype.impl());
+            return findExistingObject(holder, Identifiers::prototypeAtom().impl());
         if (name == BuiltinNames::constructor)
-            return findExistingObject(holder, m_vm.propertyNames->constructor.impl());
+            return findExistingObject(holder, Identifiers::constructorAtom().impl());
         if (isConstructorOfClassNotMade(table, member)) {
             isLockedWhereItIsMade = true;
             return nullptr;
@@ -1713,7 +1713,7 @@ void hostDidCreateConstructor(JSGlobalObject* realm, JSObject* constructor)
     Instance* instance = instanceThatLocksBuiltins(realm);
     if (!instance)
         return;
-    JSObject* prototype = findExistingObject(constructor, realm->vm().propertyNames->prototype.impl());
+    JSObject* prototype = findExistingObject(constructor, Identifiers::prototypeAtom().impl());
     if (!prototype)
         return;
     const BuiltinTable& table = BuiltinTable::singleton();

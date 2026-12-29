@@ -32,8 +32,10 @@
 #include "CompilationResult.h"
 #include "ExecutionCounter.h"
 #include "Options.h"
+#include "WasmIPIntTierUpCounter.h"
 #include "WasmOSREntryData.h"
 #include <wtf/Atomics.h>
+#include <wtf/MathExtras.h>
 #include <wtf/SegmentedVector.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMalloc.h>
@@ -63,11 +65,51 @@ public:
         Compiled,
     };
 
-    TierUpCount();
+    explicit TierUpCount(size_t functionSize);
     ~TierUpCount();
 
-    static int32_t loopIncrement() { return Options::omgTierUpCounterIncrementForLoop(); }
-    static int32_t functionEntryIncrement() { return Options::omgTierUpCounterIncrementForEntry(); }
+    // BBQ->OMG entry tier-up charges a fixed per-call base plus credit for the expected non-loop
+    // opcodes per call. Tiny straight-line functions earn little per call because they are cheap
+    // in BBQ and are typically inlined into hot callers, while larger bodies earn proportionally
+    // more up to wasmBBQMaximumCallTierUpCount.
+    //
+    // Formula: clamp(round(wasmTierUpCountPerCall + expectedFunctionCost * wasmTierUpCountPerCallOpcode), 1, maxCall)
+    // Defaults (perCall = 5, perCallOpcode = 0.75, maxCall = 240):
+    //
+    //   expectedFunctionCost | increment
+    //   ---------------------+----------
+    //                      0 |        +5
+    //                      8 |       +11
+    //                     16 |       +17
+    //                     32 |       +29
+    //                     64 |       +53
+    //                    128 |      +101
+    //                    256 |      +197
+    //                    512 |      +240  (cap)
+    static int32_t callIncrement(double expectedFunctionCost)
+    {
+        double count = Options::wasmTierUpCountPerCall() + expectedFunctionCost * Options::wasmTierUpCountPerCallOpcode();
+        return clampTo<int32_t>(std::round(count), 1, std::max<int32_t>(1, Options::wasmBBQMaximumCallTierUpCount()));
+    }
+
+    // A loop that runs long in one activation can trigger OMG before later phases produce call
+    // profiles to inline from, so BBQ loops are charged sublinearly (sqrt above reference).
+    //
+    // Formula: clamp(round(max(1, (max(expectedIterationCost, 1) / reference) ^ exponent)), 1, maxLoop)
+    // Defaults (reference = 32, exponent = 0.5, maxLoop = 16):
+    //
+    //   expectedIterationCost | increment
+    //   ----------------------+----------
+    //                      32 |        +1
+    //                      64 |        +1
+    //                     128 |        +2
+    //                     512 |        +4
+    //                    2048 |        +8
+    //                    8192 |       +16  (cap)
+    static int32_t loopIncrement(double expectedIterationCost)
+    {
+        return wasmLoopTierUpIncrement(expectedIterationCost, Options::wasmBBQLoopTierUpCostReference(), Options::wasmBBQLoopTierUpCostExponent());
+    }
 
     SegmentedVector<TriggerReason, 16>& osrEntryTriggers() LIFETIME_BOUND { return m_osrEntryTriggers; }
     Vector<uint32_t>& outerLoops() LIFETIME_BOUND { return m_outerLoops; }
@@ -79,7 +121,7 @@ public:
     void optimizeAfterWarmUp(FunctionCodeIndex functionIndex)
     {
         dataLogLnIf(Options::verboseOSR(), "\t[", functionIndex, "] OMG-optimizing after warm-up.");
-        setNewThreshold(Options::thresholdForOMGOptimizeAfterWarmUp());
+        setNewThreshold(scaledThreshold(Options::thresholdForOMGOptimizeAfterWarmUp()));
     }
 
     bool checkIfOptimizationThresholdReached()
@@ -103,7 +145,7 @@ public:
     {
         dataLogLnIf(Options::verboseOSR(), functionIndex, ": OMG-optimizing soon.");
         // FIXME: Need adjustment once we get more information about wasm functions.
-        setNewThreshold(Options::thresholdForOMGOptimizeSoon());
+        setNewThreshold(scaledThreshold(Options::thresholdForOMGOptimizeSoon()));
     }
 
     void setOptimizationThresholdBasedOnCompilationResult(FunctionCodeIndex functionIndex, CompilationResult result)
@@ -140,9 +182,18 @@ public:
     Lock m_lock;
     std::array<CompilationStatus, numberOfMemoryModes> m_compilationStatusForOMG;
     std::array<CompilationStatus, numberOfMemoryModes> m_compilationStatusForOMGForOSREntry;
+    float m_thresholdScale { 1 };
     SegmentedVector<TriggerReason, 16> m_osrEntryTriggers;
     Vector<uint32_t> m_outerLoops;
     Vector<std::unique_ptr<OSREntryData>> m_osrEntryData;
+
+private:
+    int32_t scaledThreshold(int32_t threshold) const
+    {
+        if (threshold == std::numeric_limits<int32_t>::max() || threshold <= 0)
+            return threshold;
+        return clampTo<int32_t>(std::round(threshold * static_cast<double>(m_thresholdScale)), 1, std::numeric_limits<int32_t>::max() / 2);
+    }
 };
 
 } // namespace JSC::Wasm

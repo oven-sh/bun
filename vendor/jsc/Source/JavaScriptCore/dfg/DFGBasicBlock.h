@@ -61,7 +61,7 @@ public:
     void ensureLocals(unsigned newNumLocals);
     void ensureTmps(unsigned newNumTmps);
 
-    Operands<AbstractValue>& ensureIntersectionOfPastValuesAtHead();
+    Operands<AbstractValue>& ensureIntersectionOfPastValuesAtHead() LIFETIME_BOUND;
 
     size_t size() const { return m_nodes.size(); }
     bool isEmpty() const { return !size(); }

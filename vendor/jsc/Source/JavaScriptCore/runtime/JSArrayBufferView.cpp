@@ -107,60 +107,60 @@ JSArrayBufferView::ConstructionContext::ConstructionContext(VM& vm, Structure* s
     m_mode = OversizeTypedArray;
 }
 
-JSArrayBufferView::ConstructionContext::ConstructionContext(VM& vm, Structure* structure, RefPtr<ArrayBuffer>&& arrayBuffer, size_t byteOffset, std::optional<size_t> length)
+JSArrayBufferView::ConstructionContext::ConstructionContext(VM& vm, Structure* structure, ArrayBuffer& arrayBuffer, size_t byteOffset, std::optional<size_t> length)
     : m_structure(structure)
     , m_length(length.value_or(0))
     , m_byteOffset(byteOffset)
     , m_mode(WastefulTypedArray)
 {
-    if (!arrayBuffer->isResizableOrGrowableShared())
+    if (!arrayBuffer.isResizableOrGrowableShared())
         m_mode = WastefulTypedArray;
     else {
-        if (arrayBuffer->isGrowableShared())
+        if (arrayBuffer.isGrowableShared())
             m_mode = length ? GrowableSharedWastefulTypedArray : GrowableSharedAutoLengthWastefulTypedArray;
         else
             m_mode = length ? ResizableNonSharedWastefulTypedArray : ResizableNonSharedAutoLengthWastefulTypedArray;
     }
 #if ASSERT_ENABLED
     if (!length)
-        ASSERT(arrayBuffer->isResizableOrGrowableShared());
+        ASSERT(arrayBuffer.isResizableOrGrowableShared());
     if (JSC::isResizableOrGrowableShared(m_mode))
         ASSERT(isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()));
     else
         ASSERT(!isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()));
 #endif
 
-    m_vector = VectorType(static_cast<uint8_t*>(arrayBuffer->data()) + byteOffset);
+    m_vector = VectorType(static_cast<uint8_t*>(arrayBuffer.data()) + byteOffset);
     IndexingHeader indexingHeader;
-    indexingHeader.setArrayBuffer(arrayBuffer.get());
+    indexingHeader.setArrayBuffer(&arrayBuffer);
     m_butterfly = Butterfly::create(vm, nullptr, 0, 0, true, indexingHeader, 0);
 }
 
-JSArrayBufferView::ConstructionContext::ConstructionContext(Structure* structure, RefPtr<ArrayBuffer>&& arrayBuffer, size_t byteOffset, std::optional<size_t> length, DataViewTag)
+JSArrayBufferView::ConstructionContext::ConstructionContext(Structure* structure, ArrayBuffer& arrayBuffer, size_t byteOffset, std::optional<size_t> length, DataViewTag)
     : m_structure(structure)
     , m_length(length.value_or(0))
     , m_byteOffset(byteOffset)
     , m_mode(DataViewMode)
     , m_butterfly(nullptr)
 {
-    if (!arrayBuffer->isResizableOrGrowableShared())
+    if (!arrayBuffer.isResizableOrGrowableShared())
         m_mode = DataViewMode;
     else {
-        if (arrayBuffer->isGrowableShared())
+        if (arrayBuffer.isGrowableShared())
             m_mode = length ? GrowableSharedDataViewMode : GrowableSharedAutoLengthDataViewMode;
         else
             m_mode = length ? ResizableNonSharedDataViewMode : ResizableNonSharedAutoLengthDataViewMode;
     }
 #if ASSERT_ENABLED
     if (!length)
-        ASSERT(arrayBuffer->isResizableOrGrowableShared());
+        ASSERT(arrayBuffer.isResizableOrGrowableShared());
     if (JSC::isResizableOrGrowableShared(m_mode))
         ASSERT(isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()));
     else
         ASSERT(!isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()));
 #endif
 
-    m_vector = VectorType(static_cast<uint8_t*>(arrayBuffer->data()) + byteOffset);
+    m_vector = VectorType(static_cast<uint8_t*>(arrayBuffer.data()) + byteOffset);
 }
 
 JSArrayBufferView::JSArrayBufferView(VM& vm, ConstructionContext& context)
@@ -283,6 +283,7 @@ void JSArrayBufferView::detachFromArrayBuffer()
         m_vector.clear();
         realm()->notifyArrayBufferDetaching();
     }
+    vm().didDetach(this);
     didMoveStorage();
 }
 
@@ -432,7 +433,7 @@ bool JSArrayBufferView::isIteratorProtocolFastAndNonObservable()
     if (getPrototypeDirect() != globalObject->typedArrayPrototype(typedArrayType))
         return false;
 
-    if (getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    if (getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
         return false;
 
     return true;

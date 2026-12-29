@@ -68,7 +68,7 @@ bool StringObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName 
 
     StringObject* thisObject = uncheckedDowncast<StringObject>(cell);
 
-    if (propertyName == vm.propertyNames->length)
+    if (propertyName == Identifiers::lengthAtom())
         return typeError(globalObject, scope, slot.isStrictMode(), ReadonlyPropertyWriteError);
     if (slot.thisValue() != thisObject) [[unlikely]]
         RELEASE_AND_RETURN(scope, JSObject::put(cell, globalObject, propertyName, value, slot));
@@ -88,10 +88,9 @@ bool StringObject::putByIndex(JSCell* cell, JSGlobalObject* globalObject, unsign
     RELEASE_AND_RETURN(scope, JSObject::putByIndex(cell, globalObject, propertyName, value, shouldThrow));
 }
 
-NODELETE static bool isStringOwnProperty(JSGlobalObject* globalObject, StringObject* object, PropertyName propertyName)
+NODELETE static bool isStringOwnProperty(StringObject* object, PropertyName propertyName)
 {
-    VM& vm = globalObject->vm();
-    if (propertyName == vm.propertyNames->length)
+    if (propertyName == Identifiers::lengthAtom())
         return true;
     if (std::optional<uint32_t> index = parseIndex(propertyName)) {
         if (object->internalValue()->canGetIndex(index.value()))
@@ -106,7 +105,7 @@ bool StringObject::defineOwnProperty(JSObject* object, JSGlobalObject* globalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     StringObject* thisObject = uncheckedDowncast<StringObject>(object);
 
-    if (isStringOwnProperty(globalObject, thisObject, propertyName)) {
+    if (isStringOwnProperty(thisObject, propertyName)) {
         // The current PropertyDescriptor is always
         // PropertyDescriptor{[[Value]]: value, [[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: false}.
         // This ensures that any property descriptor cannot change the existing one.
@@ -126,9 +125,8 @@ bool StringObject::defineOwnProperty(JSObject* object, JSGlobalObject* globalObj
 
 bool StringObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
-    VM& vm = globalObject->vm();
     StringObject* thisObject = uncheckedDowncast<StringObject>(cell);
-    if (propertyName == vm.propertyNames->length)
+    if (propertyName == Identifiers::lengthAtom())
         return false;
     std::optional<uint32_t> index = parseIndex(propertyName);
     if (index && thisObject->internalValue()->canGetIndex(index.value()))
@@ -155,7 +153,7 @@ void StringObject::getOwnPropertyNames(JSObject* object, JSGlobalObject* globalO
         thisObject->getOwnIndexedPropertyNames(globalObject, propertyNames, mode);
     }
     if (mode == DontEnumPropertiesMode::Include)
-        propertyNames.add(vm.propertyNames->length);
+        propertyNames.add(Identifiers::lengthAtom());
     thisObject->getOwnNonIndexPropertyNames(globalObject, propertyNames, mode);
 }
 

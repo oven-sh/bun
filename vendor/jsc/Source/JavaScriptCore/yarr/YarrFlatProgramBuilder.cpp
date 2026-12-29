@@ -3089,13 +3089,14 @@ private:
 
 size_t FlatProgram::estimatedSizeInBytes() const
 {
-    return ops.capacity() * sizeof(FlatOp) + characterSets.capacity() * sizeof(CharacterSetBits) + firstSets.capacity() * sizeof(FirstSetBits)
+    size_t sizeOfWholeTexts = wholeTexts ? wholeTexts->units.capacity() * sizeof(char16_t) + wholeTexts->texts.capacity() * sizeof(WholeTexts::Text) + wholeTexts->places.capacity() * sizeof(uint32_t) : 0;
+    return sizeof(*this) + sizeOfWholeTexts + ops.capacity() * sizeof(FlatOp) + characterSets.capacity() * sizeof(CharacterSetBits) + firstSets.capacity() * sizeof(FirstSetBits)
         + dispatchClasses.capacity() * sizeof(uint16_t) + dispatchEntries.capacity() * sizeof(uint32_t)
         + wideRanges.capacity() * sizeof(CharacterRange) + text.capacity() + wideText.capacity() * sizeof(char16_t) + wholeTextSlots.capacity() * sizeof(WholeTextSlot)
         + turnsThatMayTakeNothing.capacity() * sizeof(TurnThatMayTakeNothing) + loopsThatCountTurns.capacity() * sizeof(LoopThatCountsTurns) + aroundMemoRow.capacity() * sizeof(AroundMemoRow)
-        + referencedGroups.capacity() * sizeof(uint32_t)
-        + (programThatStepsBackwardByCharacter ? sizeof(FlatProgram) + programThatStepsBackwardByCharacter->estimatedSizeInBytes() : 0)
-        + (programThatFindsEndsOfRuns ? sizeof(FlatProgram) + programThatFindsEndsOfRuns->estimatedSizeInBytes() : 0);
+        + referencedGroups.capacity() * sizeof(uint32_t) + requiredTexts.capacity() * sizeof(RequiredText) + dirtyCaptureRanges.capacity() * sizeof(SlotRange)
+        + (programThatStepsBackwardByCharacter ? programThatStepsBackwardByCharacter->estimatedSizeInBytes() : 0)
+        + (programThatFindsEndsOfRuns ? programThatFindsEndsOfRuns->estimatedSizeInBytes() : 0);
 }
 
 // As YarrGenerator::disjunctionContainsBacktrackableContent().

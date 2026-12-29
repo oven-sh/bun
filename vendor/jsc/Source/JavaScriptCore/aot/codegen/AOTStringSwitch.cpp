@@ -276,8 +276,20 @@ private:
         ScopeFork fork = m_out.forkScope();
         branch(m_strings.holdsName(string), { normalEdge(holdsName), normalEdge(holdsOtherText) });
         m_out.appendToArm(holdsName, fork);
+        Vector<Pointer, maxHeadersComparedOneByOne> atoms;
         for (const SwitchCase* switchCase : cases)
-            m_strings.branchOnHeaderOf(string, switchCase->string, switchCase->target);
+            atoms.append(m_strings.branchOnAtomOfName(string, switchCase->string, switchCase->target));
+        // The string holds the atom of no case. Its text is the text of no case only if each case has an atom that it could have held:
+        // a slot that was read as empty is filled here, and the string is held against that atom. Its characters are never read.
+        for (size_t index = 0; index < cases.size(); ++index) {
+            LBasicBlock isEmpty = newBlock();
+            LBasicBlock isFilled = newBlock();
+            ScopeFork forkAtSlot = m_out.forkScope();
+            m_out.branch(m_out.isNull(atoms[index].value()), rareEdge(isEmpty), normalEdge(isFilled));
+            m_out.appendToArm(isEmpty, forkAtSlot);
+            m_strings.branchOnAtomMadeForName(m_context, string, cases[index]->string, { cases[index]->target, normalEdge(isFilled) });
+            m_out.appendToJoin(isFilled, forkAtSlot);
+        }
         m_out.jump(m_otherwise);
         m_out.appendToArm(holdsOtherText, fork);
     }

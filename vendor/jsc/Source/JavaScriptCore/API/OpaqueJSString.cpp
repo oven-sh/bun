@@ -62,18 +62,16 @@ OpaqueJSString::~OpaqueJSString()
     fastFree(characters);
 }
 
-String OpaqueJSString::string() const
-{
-    // Return a copy of the wrapped string, because the caller may make it an Identifier.
-    return m_string.isolatedCopy();
-}
-
 Identifier OpaqueJSString::identifier(VM* vm) const
 {
     if (m_string.isNull())
         return Identifier();
     if (m_string.isEmpty())
         return Identifier(Identifier::EmptyIdentifierFlag::EmptyIdentifier);
+    if (m_string.impl()->isAtom())
+        return Identifier::fromString(*vm, m_string);
+    // Copy via span so non-owning buffers (e.g. JSStringCreateWithCharactersNoCopy)
+    // are not inserted into the global atom table in place.
     if (m_string.is8Bit())
         return Identifier::fromString(*vm, m_string.span8());
     return Identifier::fromString(*vm, m_string.span16());

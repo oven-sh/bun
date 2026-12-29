@@ -144,6 +144,8 @@ void seedCellsSharedWithUnseenCode(LinkFlow& flow)
         const Variable& variable = program.variables[index];
         if (!variable.flags.contains(VariableFlags::OriginalMayRun) && variablesAreWrittenOnlyByBodiesInLinkLayouts(program.at(variable.module).kind))
             continue;
+        if (flow.holdsImportedBuiltin(VariableID(index)))
+            continue;
         FlowNodeID cell = flow.variable(VariableID(index));
         flow.escapedVariables.set(index);
         flow.arrive(cell, anything);

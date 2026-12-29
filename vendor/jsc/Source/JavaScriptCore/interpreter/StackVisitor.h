@@ -239,7 +239,7 @@ public:
 #endif
 
     Frame& operator*() { return m_frame; }
-    ALWAYS_INLINE Frame* operator->() { return &m_frame; }
+    ALWAYS_INLINE Frame* operator->() LIFETIME_BOUND { return &m_frame; }
 #if ENABLE(AOT)
     AOT::CompiledFrameIterator& compiledFrames() { return *m_frame.m_compiledFrames; }
 #endif

@@ -2353,12 +2353,6 @@ private:
                     }
                 }
 
-                // Shl(SExt32(@a), $12)
-                auto isInt32ToInt52 = [](Value* value) {
-                    return value->opcode() == Shl && value->child(1)->hasInt32() && value->child(1)->asInt32() == JSValue::int52ShiftAmount
-                        && value->child(0)->opcode() == SExt32;
-                };
-
                 // Trunc(SShr(@a, $12)
                 auto isInt52ToInt32 = [](Value* value) {
                     return value->opcode() == Trunc
@@ -2371,6 +2365,15 @@ private:
                 //
                 //  Thus, attempt to wipe conversion round-trip.
                 if (isInt52ToInt32(m_value)) {
+                    // Turn this: Trunc(SShr(@tree, $12)) where @tree adds and subtracts Shl(SExt32(@x), $12) and constants
+                    // Into this: the same tree on the Int32 @x values and constants
+                    Vector<Value*, maxShiftedInt52TreeNodes> visited;
+                    if (canTruncateShiftedInt52(sshrArg0, maxShiftedInt52TreeDepth, visited)) {
+                        Vector<std::pair<Value*, Value*>, 16> memo;
+                        replaceWithIdentity(truncateShiftedInt52(sshrArg0, memo));
+                        break;
+                    }
+
                     switch (sshrArg0->opcode()) {
                     case Add: {
                         // Turn this: Trunc(SShr(Add(@a, constant), $12))
@@ -2383,13 +2386,6 @@ private:
                             auto* lhs = m_insertionSet.insert<Value>(m_index, Trunc, m_value->origin(), shifted);
                             auto* rhs = m_insertionSet.insert<Const32Value>(m_index, m_value->origin(), static_cast<int32_t>(constant >> JSValue::int52ShiftAmount));
                             replaceWithNew<Value>(Add, m_value->origin(), rhs, lhs);
-                            break;
-                        }
-
-                        // Turn this: Trunc(SShr(Add(Shl(SExt32(@a), $12), Shl(SExt32(@b), $12)), $12))
-                        // Into this: Add(@a, @b)
-                        if (isInt32ToInt52(sshrArg0->child(0)) && isInt32ToInt52(sshrArg0->child(1))) {
-                            replaceWithNew<Value>(Add, m_value->origin(), sshrArg0->child(0)->child(0)->child(0), sshrArg0->child(1)->child(0)->child(0));
                             break;
                         }
                         break;
@@ -2530,6 +2526,26 @@ private:
             if (m_value->child(1) == m_value->child(2)) {
                 replaceWithIdentity(m_value->child(1));
                 break;
+            }
+
+            // Turn this: Select(x, x, b) where x = Select(predicate, a, 0) and a is never zero
+            // Into this: Select(predicate, a, b)
+            // Turn this: Select(x, x, b) where x = Select(predicate, 0, a) and a is never zero
+            // Into this: Select(predicate, b, a)
+            if (Value* inner = m_value->child(0); inner == m_value->child(1)
+                && inner->opcode() == Select
+                && (inner->child(1)->isInt(0) || inner->child(2)->isInt(0))) {
+                bool zeroWhenTrue = inner->child(1)->isInt(0);
+                Value* nonZero = zeroWhenTrue ? inner->child(2) : inner->child(1);
+                IntRange range = rangeFor(nonZero);
+                if (!range.contains(0)) {
+                    Value* fallback = m_value->child(2);
+                    m_value->child(0) = inner->child(0);
+                    m_value->child(1) = zeroWhenTrue ? fallback : nonZero;
+                    m_value->child(2) = zeroWhenTrue ? nonZero : fallback;
+                    m_changed = true;
+                    break;
+                }
             }
             break;
 
@@ -4174,6 +4190,54 @@ private:
         if (tryMatch(m_value->child(1), m_value->child(0)))
             return true;
         return false;
+    }
+
+    static constexpr unsigned maxShiftedInt52TreeDepth = 4;
+    static constexpr unsigned maxShiftedInt52TreeNodes = 8;
+
+    // When every leaf of an Add/Sub tree has its low int52ShiftAmount bits zero, so does every
+    // intermediate sum, and bits [12, 44) of the sum are the 32-bit sum of the leaves' bits [12, 44).
+    // That lets Trunc(SShr(tree, $12)) be computed entirely in 32 bits.
+    static bool canTruncateShiftedInt52(Value* value, unsigned depth, Vector<Value*, maxShiftedInt52TreeNodes>& visited)
+    {
+        if (value->hasInt64())
+            return !(value->asInt64() & ((1LL << JSValue::int52ShiftAmount) - 1));
+        if (value->opcode() == Shl)
+            return value->child(1)->isInt32(JSValue::int52ShiftAmount) && value->child(0)->opcode() == SExt32;
+        if ((value->opcode() == Add || value->opcode() == Sub) && depth) {
+            if (visited.contains(value))
+                return true;
+            if (visited.size() >= maxShiftedInt52TreeNodes)
+                return false;
+            if (!canTruncateShiftedInt52(value->child(0), depth - 1, visited)
+                || !canTruncateShiftedInt52(value->child(1), depth - 1, visited))
+                return false;
+            if (visited.size() >= maxShiftedInt52TreeNodes)
+                return false;
+            visited.append(value);
+            return true;
+        }
+        return false;
+    }
+
+    Value* truncateShiftedInt52(Value* value, Vector<std::pair<Value*, Value*>, 16>& memo)
+    {
+        if (value->opcode() == Shl)
+            return value->child(0)->child(0);
+        for (auto& [original, truncated] : memo) {
+            if (original == value)
+                return truncated;
+        }
+        Value* result;
+        if (value->hasInt64())
+            result = m_insertionSet.insert<Const32Value>(m_index, value->origin(), static_cast<int32_t>(value->asInt64() >> JSValue::int52ShiftAmount));
+        else {
+            Value* left = truncateShiftedInt52(value->child(0), memo);
+            Value* right = truncateShiftedInt52(value->child(1), memo);
+            result = m_insertionSet.insert<Value>(m_index, value->opcode(), value->origin(), left, right);
+        }
+        memo.append({ value, result });
+        return result;
     }
 
     // For Op==Add or Sub, turn any of these:

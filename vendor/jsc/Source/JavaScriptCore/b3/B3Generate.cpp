@@ -221,7 +221,7 @@ static constexpr Step steps[] = {
         [](Procedure& procedure, const PipelineState&) { return procedure.optLevel() >= 2; },
         runPass<reduceDoubleToFloat> },
     { "specializeSelect"_s,
-        [](Procedure& procedure, const PipelineState&) { return procedure.optLevel() >= 2 && procedure.policy().upstream.specializesSelects; },
+        [](Procedure& procedure, const PipelineState&) { return procedure.optLevel() >= 2; },
         runPass<specializeSelect> },
     { "reduceStrength"_s,
         [](Procedure& procedure, const PipelineState&) { return procedure.optLevel() >= 1; },

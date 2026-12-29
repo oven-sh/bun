@@ -469,7 +469,7 @@ void activateSignalHandlersFor(Signal signal)
         activeExceptions |= toMachMask(signal);
         // activeExceptions should be a subset of addedExceptions.
         ASSERT(!(activeExceptions & ~handlers.addedExceptions));
-        for (auto& thread : activeThreads().threads(locker))
+        for (Ref thread : activeThreads().threads(locker))
             setExceptionPorts(locker, thread.get());
         return;
     }

@@ -179,49 +179,44 @@ FOR_EACH_WASM_BUILTIN(DECLARE_WASM_BUILTIN_ENTRY)
 
 static std::span<const JITOperationAnnotation> llintOperations()
 {
-    static std::span<const JITOperationAnnotation> operations;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        static const auto operationsStorage = WTF::toArray<JITOperationAnnotation>({
-            LLINT_ROUTINE(llint_function_for_call_prologue)
-            LLINT_ROUTINE(llint_function_for_construct_prologue)
-            LLINT_ROUTINE(llint_function_for_call_arity_check)
-            LLINT_ROUTINE(llint_function_for_construct_arity_check)
-            LLINT_ROUTINE(llint_eval_prologue)
-            LLINT_ROUTINE(llint_program_prologue)
-            LLINT_ROUTINE(llint_module_program_prologue)
-            LLINT_ROUTINE(llint_throw_during_call_trampoline)
-            LLINT_ROUTINE(llint_handle_uncaught_exception)
-            LLINT_ROUTINE(checkpoint_osr_exit_trampoline)
-            LLINT_ROUTINE(checkpoint_osr_exit_from_inlined_call_trampoline)
-            LLINT_ROUTINE(array_sort_comparator_return_trampoline)
-            LLINT_ROUTINE(normal_osr_exit_trampoline)
-            LLINT_ROUTINE(fuzzer_return_early_from_loop_hint)
-            LLINT_ROUTINE(js_to_wasm_wrapper_entry)
-            LLINT_ROUTINE(wasm_to_wasm_ipint_wrapper_entry)
-            LLINT_ROUTINE(wasm_to_js_wrapper_entry)
-            LLINT_ROUTINE(ipint_trampoline)
-            LLINT_ROUTINE(ipint_entry)
-            LLINT_ROUTINE(ipint_catch_entry)
-            LLINT_ROUTINE(ipint_catch_all_entry)
-            LLINT_ROUTINE(ipint_table_catch_entry)
-            LLINT_ROUTINE(ipint_table_catch_ref_entry)
-            LLINT_ROUTINE(ipint_table_catch_all_entry)
-            LLINT_ROUTINE(ipint_table_catch_allref_entry)
+    static const auto operationsStorage = WTF::toArray<JITOperationAnnotation>({
+        LLINT_ROUTINE(llint_function_for_call_prologue)
+        LLINT_ROUTINE(llint_function_for_construct_prologue)
+        LLINT_ROUTINE(llint_function_for_call_arity_check)
+        LLINT_ROUTINE(llint_function_for_construct_arity_check)
+        LLINT_ROUTINE(llint_eval_prologue)
+        LLINT_ROUTINE(llint_program_prologue)
+        LLINT_ROUTINE(llint_module_program_prologue)
+        LLINT_ROUTINE(llint_throw_during_call_trampoline)
+        LLINT_ROUTINE(llint_handle_uncaught_exception)
+        LLINT_ROUTINE(checkpoint_osr_exit_trampoline)
+        LLINT_ROUTINE(checkpoint_osr_exit_from_inlined_call_trampoline)
+        LLINT_ROUTINE(array_sort_comparator_return_trampoline)
+        LLINT_ROUTINE(normal_osr_exit_trampoline)
+        LLINT_ROUTINE(fuzzer_return_early_from_loop_hint)
+        LLINT_ROUTINE(js_to_wasm_wrapper_entry)
+        LLINT_ROUTINE(wasm_to_wasm_ipint_wrapper_entry)
+        LLINT_ROUTINE(wasm_to_js_wrapper_entry)
+        LLINT_ROUTINE(ipint_trampoline)
+        LLINT_ROUTINE(ipint_entry)
+        LLINT_ROUTINE(ipint_catch_entry)
+        LLINT_ROUTINE(ipint_catch_all_entry)
+        LLINT_ROUTINE(ipint_table_catch_entry)
+        LLINT_ROUTINE(ipint_table_catch_ref_entry)
+        LLINT_ROUTINE(ipint_table_catch_all_entry)
+        LLINT_ROUTINE(ipint_table_catch_allref_entry)
 
-            FOR_EACH_WASM_BUILTIN(WASM_BUILTIN_RECORD)
+        FOR_EACH_WASM_BUILTIN(WASM_BUILTIN_RECORD)
 
-            LLINT_OP(op_catch)
-            LLINT_OP(llint_generic_return_point)
+        LLINT_OP(op_catch)
+        LLINT_OP(llint_generic_return_point)
 
-            FOR_EACH_LLINT_OPCODE_WITH_RETURN(LLINT_RETURN_LOCATION)
+        FOR_EACH_LLINT_OPCODE_WITH_RETURN(LLINT_RETURN_LOCATION)
 
-            JSC_JS_GATE_OPCODES(LLINT_RETURN_LOCATION)
-            JSC_WASM_GATE_OPCODES(LLINT_RETURN_LOCATION)
-        });
-        operations = operationsStorage;
+        JSC_JS_GATE_OPCODES(LLINT_RETURN_LOCATION)
+        JSC_WASM_GATE_OPCODES(LLINT_RETURN_LOCATION)
     });
-    return operations;
+    return operationsStorage;
 }
 
 #undef LLINT_ROUTINE

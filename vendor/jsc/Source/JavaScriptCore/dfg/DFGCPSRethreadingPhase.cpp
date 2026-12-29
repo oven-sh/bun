@@ -503,7 +503,7 @@ private:
     };
     
     template<OperandKind operandKind>
-    NODELETE Vector<PhiStackEntry, 128>& phiStackFor()
+    NODELETE Vector<PhiStackEntry, 128>& phiStackFor() LIFETIME_BOUND
     {
         switch (operandKind) {
         case OperandKind::Argument: return m_argumentPhiStack;

@@ -40,7 +40,7 @@ public:
         return adoptRef(*new JavaScriptCallFrame(WTF::move(debuggerCallFrame)));
     }
 
-    JavaScriptCallFrame* caller();
+    JavaScriptCallFrame* caller() LIFETIME_BOUND;
     JSC::SourceID sourceID() const { return m_debuggerCallFrame->sourceID(); }
     const TextPosition position() const { return m_debuggerCallFrame->position(); }
     int line() const { return m_debuggerCallFrame->line(); }

@@ -1,9 +1,8 @@
 //@ runDefaultWasm("--thresholdForOMGOptimizeAfterWarmUp=2000", "--thresholdForOMGOptimizeSoon=100")
 
 // Agents that share one module share its callees. One agent may be about to ask for a BBQ compile of a
-// function while the others take that function through BBQ to OMG, which retires the BBQCallee and
-// resets the tier-up status. That agent must not start a second BBQ compile while the retired
-// BBQCallee is alive.
+// function while the others take that function through BBQ to OMG, which retires the BBQCallee. That
+// agent must not start a second BBQ compile while the retired BBQCallee is alive.
 
 const agentCount = 8;
 const functionCount = Math.max(1, Math.floor(wasmTestLoopCount / 20));

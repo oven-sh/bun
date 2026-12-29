@@ -359,7 +359,7 @@ static JSObject* defineClass(LoadedProgram& program, ASCIILiteral className, JSO
     ObjectModel& objects = *program.state().objects;
     FunctionID constructor(classNamed(program, className).classData().classConstructor);
     Closure* classObject = Closure::create(vm, objects.closures.closureStructureFor(vm, constructor), constructor);
-    objects.classes.defineClass(program.realm(), classObject, parent ? JSValue(parent) : JSValue(), parent ? parent->get(program.realm(), vm.propertyNames->prototype) : JSValue());
+    objects.classes.defineClass(program.realm(), classObject, parent ? JSValue(parent) : JSValue(), parent ? parent->get(program.realm(), Identifiers::prototypeAtom()) : JSValue());
     AOT_TEST_CHECK(!vm.exceptionForInspection());
     return classObject;
 }
@@ -377,7 +377,7 @@ static JSObject* prototypeOf(LoadedProgram& program, ASCIILiteral className)
 {
     if (JSObject* prototype = classesOf(program).classPrototype(program.vm(), classNamed(program, className)))
         return prototype;
-    JSValue prototype = classObjectOf(program, className)->get(program.realm(), program.vm().propertyNames->prototype);
+    JSValue prototype = classObjectOf(program, className)->get(program.realm(), Identifiers::prototypeAtom());
     AOT_TEST_CHECK(prototype.isObject() && classesOf(program).classPrototypeIfExists(classNamed(program, className)) == asObject(prototype));
     return asObject(prototype);
 }
@@ -487,7 +487,7 @@ static void checkCreateThisFastPathsCreateSameCells(LoadedProgram& program)
     }
 
     PutPropertySlot slot(constructor);
-    constructor->methodTable()->put(constructor, program.realm(), vm.propertyNames->prototype, constructEmptyObject(program.realm()), slot);
+    constructor->methodTable()->put(constructor, program.realm(), Identifiers::prototypeAtom(), constructEmptyObject(program.realm()), slot);
     AOT_TEST_CHECK(!rememberedStructureOfThis(vm, constructor, constructor));
 }
 
@@ -498,7 +498,7 @@ static void checkClassBelowConstructorFunction(LoadedProgram& program)
     JSObject* function = constructorOf(program, "Point"_s);
     JSObject* classObject = defineClass(program, "Below"_s, function);
     AOT_TEST_CHECK(classObject->getPrototypeDirect() == JSValue(function));
-    AOT_TEST_CHECK(prototypeOf(program, "Below"_s)->getPrototypeDirect() == function->get(program.realm(), program.vm().propertyNames->prototype));
+    AOT_TEST_CHECK(prototypeOf(program, "Below"_s)->getPrototypeDirect() == function->get(program.realm(), Identifiers::prototypeAtom()));
     AOT_TEST_CHECK(constructorOf(program, "Unrelated"_s)->getPrototypeDirect() == JSValue(program.realm()->functionPrototype()));
 }
 

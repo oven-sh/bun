@@ -49,7 +49,7 @@ AssemblyHelpers::FreeListRefill makeSubstringOfFlatString(StubAssembler& jit, co
     fails.append(jit.branchTestPtr(CCallHelpers::Zero, firstScratch));
     AssemblyHelpers::FreeListRefill refill = allocateCellWithLateRefill(jit, result, firstScratch, secondScratch, fails);
     jit.loadPtr(Address(string, JSString::offsetOfValue()), firstScratch);
-    jit.load32(Address(firstScratch, StringImpl::flagsOffset()), firstScratch);
+    jit.load32(Address(firstScratch, StringImpl::hashAndFlagsOffset()), firstScratch);
     jit.and32(TrustedImm32(JSRopeString::is8BitInPointer), firstScratch);
     jit.or64(TrustedImm32(JSString::isRopeInPointer | JSRopeString::isSubstringInPointer), firstScratch);
     jit.load64(Address(instanceGPR, AOT_INSTANCE_PREFIX_OFFSET(stringHeader)), secondScratch);
@@ -67,7 +67,7 @@ AssemblyHelpers::FreeListRefill makeSubstringOfFlatString(StubAssembler& jit, co
 
         isAtMostTwo.link(&part);
         Jump isAtMostOne = part.branch32(CCallHelpers::BelowOrEqual, length, TrustedImm32(1));
-        part.branchTest32(CCallHelpers::NonZero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(makesRope, &part);
+        part.branchTest32(CCallHelpers::NonZero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(makesRope, &part);
         part.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
         part.load32(BaseIndex(characters, start, CCallHelpers::TimesTwo), codeUnit);
         part.branchTest32(CCallHelpers::NonZero, codeUnit, TrustedImm32(emptyPairBits)).linkTo(makesRope, &part);
@@ -85,7 +85,7 @@ AssemblyHelpers::FreeListRefill makeSubstringOfFlatString(StubAssembler& jit, co
         isAtMostOne.link(&part);
         part.loadPtr(Address(instanceGPR, AOT_INSTANCE_PREFIX_OFFSET(emptyString)), result);
         part.branchTest32(CCallHelpers::Zero, length).linkTo(isMade, &part);
-        part.load32(Address(characters, StringImpl::flagsOffset()), codeUnit);
+        part.load32(Address(characters, StringImpl::hashAndFlagsOffset()), codeUnit);
         part.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
         Jump isWide = part.branchTest32(CCallHelpers::Zero, codeUnit, TrustedImm32(StringImpl::flagIs8Bit()));
         part.load8(BaseIndex(characters, start, CCallHelpers::TimesOne), codeUnit);
@@ -114,7 +114,7 @@ void generateCharacterAt(StubAssembler& jit)
     JumpList isOther;
     jit.loadPtr(Address(string, JSString::offsetOfValue()), characters);
     isOther.append(jit.branchIfRopeStringImpl(characters));
-    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    isOther.append(jit.branchTest32(CCallHelpers::Zero, Address(characters, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(characters, StringImpl::dataOffset()), characters);
     jit.load8(BaseIndex(characters, position, CCallHelpers::TimesOne), codeUnit);
     jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(singleCharacterStrings)), characters);
@@ -159,7 +159,7 @@ void generateSubstring(StubAssembler& jit)
     isWhole.append(jit.branch32(CCallHelpers::Equal, span, Address(fiber, StringImpl::lengthMemoryOffset())));
     Jump isAtMostTwo = jit.branch64(CCallHelpers::LessThanOrEqual, span, TrustedImm32(2));
     Label isLong = jit.label();
-    jit.load32(Address(fiber, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(fiber, StringImpl::hashAndFlagsOffset()), flags);
     jit.move(string, base);
     jit.move(from, start);
 
@@ -200,7 +200,7 @@ void generateSubstring(StubAssembler& jit)
     loadSubstringBaseAndOffset(jit, string, base, start);
     jit.add64(from, start);
     jit.loadPtr(Address(base, JSString::offsetOfValue()), fiber);
-    fails.append(jit.branchTest32(CCallHelpers::NonZero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    fails.append(jit.branchTest32(CCallHelpers::NonZero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), fiber);
     jit.load32(BaseIndex(fiber, start, CCallHelpers::TimesTwo), span);
     jit.branchTest32(CCallHelpers::NonZero, span, TrustedImm32(emptyPairBits)).linkTo(isReady, &jit);
@@ -214,7 +214,7 @@ void generateSubstring(StubAssembler& jit)
     isAtMostTwo.link(&jit);
     Jump isOne = jit.branch64(CCallHelpers::Equal, span, TrustedImm32(1));
     jit.branch64(CCallHelpers::LessThan, span, TrustedImm32(1)).linkTo(isEmpty, &jit);
-    jit.branchTest32(CCallHelpers::NonZero, Address(fiber, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(isLong, &jit);
+    jit.branchTest32(CCallHelpers::NonZero, Address(fiber, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())).linkTo(isLong, &jit);
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), base);
     jit.load32(BaseIndex(base, from, CCallHelpers::TimesTwo), span);
     jit.branchTest32(CCallHelpers::NonZero, span, TrustedImm32(emptyPairBits)).linkTo(isLong, &jit);
@@ -246,7 +246,7 @@ void generateSubstring(StubAssembler& jit)
     isInFirstFiber.link(&jit);
     isInSecondFiber.link(&jit);
     hasBase.link(&jit);
-    jit.load32(Address(fiber, StringImpl::flagsOffset()), flags);
+    jit.load32(Address(fiber, StringImpl::hashAndFlagsOffset()), flags);
     jit.loadPtr(Address(fiber, StringImpl::dataOffset()), fiber);
     Jump isWide = jit.branchTest32(CCallHelpers::Zero, flags, TrustedImm32(StringImpl::flagIs8Bit()));
     jit.load8(BaseIndex(fiber, start, CCallHelpers::TimesOne), flags);

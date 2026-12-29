@@ -125,7 +125,7 @@ JSObjectRef JSObjectMakeConstructor(JSContextRef ctx, JSClassRef jsClass, JSObje
         jsPrototype = globalObject->objectPrototype();
 
     JSCallbackConstructor* constructor = JSCallbackConstructor::create(globalObject, globalObject->callbackConstructorStructure(), jsClass, callAsConstructor);
-    constructor->putDirect(vm, vm.propertyNames->prototype, jsPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    constructor->putDirect(vm, Identifiers::prototypeAtom(), jsPrototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     return toRef(constructor);
 }
 
@@ -141,13 +141,13 @@ JSObjectRef JSObjectMakeFunction(JSContextRef ctx, JSStringRef name, unsigned pa
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     startingLineNumber = std::max(1, startingLineNumber);
-    Identifier nameID = name ? name->identifier(&vm) : Identifier::fromString(vm, "anonymous"_s);
+    Identifier nameID = name ? name->identifier(&vm) : Identifiers::anonymousAtom();
     
     MarkedArgumentBuffer args;
     args.ensureCapacity(parameterCount + 1);
     for (unsigned i = 0; i < parameterCount; i++)
-        args.append(jsString(vm, parameterNames[i]->string()));
-    args.append(jsString(vm, body->string()));
+        args.append(jsString(vm, parameterNames[i]->string().impl()));
+    args.append(jsString(vm, body->string().impl()));
     if (args.hasOverflowed()) [[unlikely]] {
         auto throwScope = DECLARE_THROW_SCOPE(vm);
         throwOutOfMemoryError(globalObject, throwScope);
@@ -155,7 +155,7 @@ JSObjectRef JSObjectMakeFunction(JSContextRef ctx, JSStringRef name, unsigned pa
         return nullptr;
     }
 
-    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string()) : URL();
+    auto sourceURL = sourceURLString ? URL({ }, sourceURLString->string().impl()) : URL();
     JSObject* result = constructFunction(globalObject, args, nameID, SourceOrigin { sourceURL }, sourceURL.string(), SourceTaintedOrigin::Untainted, TextPosition(OrdinalNumber::fromOneBasedInt(startingLineNumber), OrdinalNumber()));
     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
         result = nullptr;
@@ -786,19 +786,18 @@ JSObjectRef JSObjectCallAsConstructor(JSContextRef ctx, JSObjectRef object, size
     return result;
 }
 
-struct OpaqueJSPropertyNameArray {
+struct OpaqueJSPropertyNameArray : public ThreadSafeRefCounted<OpaqueJSPropertyNameArray> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(OpaqueJSPropertyNameArray);
 public:
-    // FIXME: Why not inherit from RefCounted?
-    OpaqueJSPropertyNameArray(VM* vm)
-        : refCount(0)
-        , vm(vm)
+    static Ref<OpaqueJSPropertyNameArray> create()
     {
+        return adoptRef(*new OpaqueJSPropertyNameArray);
     }
-    
-    unsigned refCount;
-    VM* vm;
+
     Vector<Ref<OpaqueJSString>> array;
+
+private:
+    OpaqueJSPropertyNameArray() = default;
 };
 
 JSPropertyNameArrayRef JSObjectCopyPropertyNames(JSContextRef ctx, JSObjectRef object)
@@ -813,7 +812,7 @@ JSPropertyNameArrayRef JSObjectCopyPropertyNames(JSContextRef ctx, JSObjectRef o
     VM& vm = globalObject->vm();
 
     JSObject* jsObject = toJS(object);
-    JSPropertyNameArrayRef propertyNames = new OpaqueJSPropertyNameArray(&vm);
+    auto propertyNames = OpaqueJSPropertyNameArray::create();
     PropertyNameArrayBuilder arrayBuilder(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
     jsObject->getPropertyNames(globalObject, arrayBuilder, DontEnumPropertiesMode::Exclude);
 
@@ -821,21 +820,18 @@ JSPropertyNameArrayRef JSObjectCopyPropertyNames(JSContextRef ctx, JSObjectRef o
         return OpaqueJSString::tryCreate(item.string()).releaseNonNull();
     });
 
-    return JSPropertyNameArrayRetain(propertyNames);
+    return &propertyNames.leakRef();
 }
 
 JSPropertyNameArrayRef JSPropertyNameArrayRetain(JSPropertyNameArrayRef array)
 {
-    ++array->refCount;
+    array->ref();
     return array;
 }
 
 void JSPropertyNameArrayRelease(JSPropertyNameArrayRef array)
 {
-    if (--array->refCount == 0) {
-        JSLockHolder locker(array->vm);
-        delete array;
-    }
+    array->deref();
 }
 
 size_t JSPropertyNameArrayGetCount(JSPropertyNameArrayRef array)

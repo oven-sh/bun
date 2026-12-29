@@ -358,12 +358,12 @@ enum InlineCacheAction {
     PromoteToMegamorphic,
 };
 
-static InlineCacheAction actionForCell(VM& vm, JSCell* cell)
+static InlineCacheAction actionForCell(VM& vm, JSCell* cell, bool isPrivateName)
 {
     Structure* structure = cell->structure();
 
     TypeInfo typeInfo = structure->typeInfo();
-    if (typeInfo.prohibitsPropertyCaching())
+    if (!isPrivateName && typeInfo.prohibitsPropertyCaching())
         return GiveUpOnCache;
 
     if (structure->isUncacheableDictionary()) {
@@ -374,7 +374,7 @@ static InlineCacheAction actionForCell(VM& vm, JSCell* cell)
         return RetryCacheLater;
     }
     
-    if (!structure->propertyAccessesAreCacheable())
+    if (!isPrivateName && !structure->propertyAccessesAreCacheable())
         return GiveUpOnCache;
 
     return AttemptToCache;
@@ -397,16 +397,16 @@ ALWAYS_INLINE static void fireWatchpointsAndClearStubIfNeeded(VM& vm, PropertyIn
     }
 }
 
-CacheableIdentifier nonStringPrimitiveKeyForSubscript(VM& vm, JSValue subscript)
+CacheableIdentifier nonStringPrimitiveKeyForSubscript(JSValue subscript)
 {
     if (subscript.isUndefined())
-        return CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->undefinedKeyword.impl());
+        return CacheableIdentifier::createFromImmortalIdentifier(Identifiers::undefinedAtom().impl());
     if (subscript.isNull())
-        return CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->nullKeyword.impl());
+        return CacheableIdentifier::createFromImmortalIdentifier(Identifiers::nullKeywordAtom().impl());
     if (subscript.isTrue())
-        return CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->trueKeyword.impl());
+        return CacheableIdentifier::createFromImmortalIdentifier(Identifiers::trueAtom().impl());
     if (subscript.isFalse())
-        return CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->falseKeyword.impl());
+        return CacheableIdentifier::createFromImmortalIdentifier(Identifiers::falseAtom().impl());
     return { };
 }
 
@@ -418,27 +418,27 @@ struct NonStringPrimitiveKeyInfo {
     AccessCase::AccessType transitionType;
 };
 
-static std::optional<NonStringPrimitiveKeyInfo> nonStringPrimitiveKeyInfoForUID(VM& vm, UniquedStringImpl* uid)
+static std::optional<NonStringPrimitiveKeyInfo> nonStringPrimitiveKeyInfoForUID(UniquedStringImpl* uid)
 {
-    if (uid == vm.propertyNames->undefinedKeyword.impl()) {
+    if (uid == Identifiers::undefinedAtom().impl()) {
         return NonStringPrimitiveKeyInfo {
             uid, AccessCase::IndexedUndefinedKeyLoad, AccessCase::IndexedUndefinedKeyMiss,
             AccessCase::IndexedUndefinedKeyReplace, AccessCase::IndexedUndefinedKeyTransition
         };
     }
-    if (uid == vm.propertyNames->nullKeyword.impl()) {
+    if (uid == Identifiers::nullKeywordAtom().impl()) {
         return NonStringPrimitiveKeyInfo {
             uid, AccessCase::IndexedNullKeyLoad, AccessCase::IndexedNullKeyMiss,
             AccessCase::IndexedNullKeyReplace, AccessCase::IndexedNullKeyTransition
         };
     }
-    if (uid == vm.propertyNames->trueKeyword.impl()) {
+    if (uid == Identifiers::trueAtom().impl()) {
         return NonStringPrimitiveKeyInfo {
             uid, AccessCase::IndexedTrueKeyLoad, AccessCase::IndexedTrueKeyMiss,
             AccessCase::IndexedTrueKeyReplace, AccessCase::IndexedTrueKeyTransition
         };
     }
-    if (uid == vm.propertyNames->falseKeyword.impl()) {
+    if (uid == Identifiers::falseAtom().impl()) {
         return NonStringPrimitiveKeyInfo {
             uid, AccessCase::IndexedFalseKeyLoad, AccessCase::IndexedFalseKeyMiss,
             AccessCase::IndexedFalseKeyReplace, AccessCase::IndexedFalseKeyTransition
@@ -508,8 +508,8 @@ static InlineCacheAction tryCacheGetBy(JSGlobalObject* globalObject, CodeBlock* 
 
         RefPtr<AccessCase> newCase;
 
-        if (propertyName == vm.propertyNames->length) {
-            auto lengthPropertyName = CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->length.impl());
+        if (propertyName == Identifiers::lengthAtom()) {
+            auto lengthPropertyName = CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lengthAtom().impl());
             if (isJSArray(baseCell)) {
                 if (propertyCache.cacheType() == CacheType::Unset
                     && slot.slotBase() == baseCell
@@ -547,9 +547,9 @@ static InlineCacheAction tryCacheGetBy(JSGlobalObject* globalObject, CodeBlock* 
             }
         }
 
-        if (!newCase && propertyName == vm.propertyNames->lastIndex) {
+        if (!newCase && propertyName == Identifiers::lastIndexAtom()) {
             if (is<RegExpObject>(baseCell))
-                newCase = AccessCase::create(vm, codeBlock, AccessCase::RegExpLastIndexLoad, CacheableIdentifier::createFromImmortalIdentifier(vm.propertyNames->lastIndex.impl()));
+                newCase = AccessCase::create(vm, codeBlock, AccessCase::RegExpLastIndexLoad, CacheableIdentifier::createFromImmortalIdentifier(Identifiers::lastIndexAtom().impl()));
         }
 
         if (!propertyName.isSymbol() && baseCell->inherits<JSModuleNamespaceObject>() && !slot.isUnset()) {
@@ -595,7 +595,7 @@ static InlineCacheAction tryCacheGetBy(JSGlobalObject* globalObject, CodeBlock* 
                 loadTargetFromProxy = true;
             }
 
-            InlineCacheAction action = actionForCell(vm, baseCell);
+            InlineCacheAction action = actionForCell(vm, baseCell, isPrivate);
             if (action != AttemptToCache)
                 return action;
 
@@ -748,7 +748,7 @@ static InlineCacheAction tryCacheGetBy(JSGlobalObject* globalObject, CodeBlock* 
         if (isNonStringPrimitiveKey) {
             if (!newCase)
                 return GiveUpOnCache;
-            auto keyInfo = nonStringPrimitiveKeyInfoForUID(vm, propertyName.uid());
+            auto keyInfo = nonStringPrimitiveKeyInfoForUID(propertyName.uid());
             ASSERT(keyInfo);
             switch (newCase->type()) {
             case AccessCase::Load:
@@ -1063,7 +1063,7 @@ static bool putReachesSlotBase(VM& vm, Structure* oldStructure, UniquedStringImp
     auto pass = [&](Structure* structure) {
         if (isValidOffset(structure->getConcurrently(uid)) || structure->hasNonReifiedStaticProperty(uid))
             reaches = false;
-        else if (structure != oldStructure && structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(vm, structure->typeInfo().type(), uid))
+        else if (structure != oldStructure && structure->typeInfo().overridesPut() && JSObject::mightBeSpecialProperty(structure->typeInfo().type(), uid))
             reaches = false;
     };
     if (prototypeAccessChain) {
@@ -1099,10 +1099,10 @@ static InlineCacheAction tryCachePutBy(JSGlobalObject* globalObject, CodeBlock* 
 
         RefPtr<AccessCase> newCase;
 
-        if (propertyName == vm.propertyNames->length) {
+        if (propertyName == Identifiers::lengthAtom()) {
             if (baseCell->type() == ArrayType)
                 newCase = AccessCase::create(vm, codeBlock, AccessCase::ArrayLengthStore, propertyName);
-        } else if (propertyName == vm.propertyNames->lastIndex) {
+        } else if (propertyName == Identifiers::lastIndexAtom()) {
             if (is<RegExpObject>(baseCell))
                 newCase = AccessCase::create(vm, codeBlock, AccessCase::RegExpLastIndexStore, propertyName);
         }
@@ -1381,7 +1381,7 @@ static InlineCacheAction tryCachePutBy(JSGlobalObject* globalObject, CodeBlock* 
         if (isNonStringPrimitiveKey) {
             if (!newCase)
                 return GiveUpOnCache;
-            auto keyInfo = nonStringPrimitiveKeyInfoForUID(vm, propertyName.uid());
+            auto keyInfo = nonStringPrimitiveKeyInfoForUID(propertyName.uid());
             ASSERT(keyInfo);
             switch (newCase->type()) {
             case AccessCase::Replace:
@@ -1773,6 +1773,11 @@ static InlineCacheAction tryCacheInBy(
         
         RefPtr<AccessCase> newCase;
         Structure* structure = base->structure();
+        const bool isPrivate = kind == InByKind::PrivateName;
+
+        // The Structure of a compiled object does not say whether it has a private field (JSObject::hasPrivateField): it gets one without a transition.
+        if (isPrivate && structure->isCompiledStructure())
+            return GiveUpOnCache;
         
         RefPtr<PolyProtoAccessChain> prototypeAccessChain;
         ObjectPropertyConditionSet conditionSet;
@@ -1791,13 +1796,13 @@ static InlineCacheAction tryCacheInBy(
                 RELEASE_ASSERT_NOT_REACHED();
             }
         } else if (wasFound) {
-            if (!structure->propertyAccessesAreCacheable())
+            if (!isPrivate && !structure->propertyAccessesAreCacheable())
                 return GiveUpOnCache;
 
             if (!slot.isCacheable())
                 return GiveUpOnCache;
 
-            InlineCacheAction action = actionForCell(vm, base);
+            InlineCacheAction action = actionForCell(vm, base, isPrivate);
             if (action != AttemptToCache)
                 return action;
 
@@ -1840,6 +1845,13 @@ static InlineCacheAction tryCacheInBy(
                         return GiveUpOnCache;
                     ASSERT(slot.isCacheableCustom() || conditionSet.slotBaseCondition().offset() == slot.cachedOffset());
                 }
+            }
+        } else if (isPrivate) {
+            if (structure->isDictionary()) {
+                if (!structure->canFlattenForCaching())
+                    return GiveUpOnCache;
+                structure->flattenDictionaryStructure(vm, base);
+                return RetryCacheLater;
             }
         } else {
             if (!structure->propertyAccessesAreCacheable() || !structure->propertyAccessesAreCacheableForAbsence())
@@ -1924,7 +1936,7 @@ static InlineCacheAction tryCacheHasPrivateBrand(JSGlobalObject* globalObject, C
 
         Structure* structure = base->structure();
 
-        InlineCacheAction action = actionForCell(vm, base);
+        InlineCacheAction action = actionForCell(vm, base, /* isPrivateName */ false);
         if (action != AttemptToCache)
             return action;
 
@@ -1966,7 +1978,7 @@ static InlineCacheAction tryCacheCheckPrivateBrand(
 
         Structure* structure = base->structure();
 
-        InlineCacheAction action = actionForCell(vm, base);
+        InlineCacheAction action = actionForCell(vm, base, /* isPrivateName */ false);
         if (action != AttemptToCache)
             return action;
 
@@ -2014,7 +2026,7 @@ static InlineCacheAction tryCacheSetPrivateBrand(
         if (!oldStructure->privateElementAdditionsAreCacheable())
             return RetryCacheLater;
 
-        InlineCacheAction action = actionForCell(vm, base);
+        InlineCacheAction action = actionForCell(vm, base, /* isPrivateName */ false);
         if (action != AttemptToCache)
             return action;
         

@@ -45,11 +45,7 @@ ExecutableAllocationFuzzResult doExecutableAllocationFuzzing()
     ASSERT(Options::useExecutableAllocationFuzz());
 
     if (Options::fireExecutableAllocationFuzzRandomly()) {
-        static LazyNeverDestroyed<WeakRandom> random;
-        static std::once_flag once;
-        std::call_once(once, [] () {
-            random.construct();
-        });
+        static NeverDestroyed<WeakRandom> random;
 
         static Lock fuzzingLock;
         Locker locker { fuzzingLock };

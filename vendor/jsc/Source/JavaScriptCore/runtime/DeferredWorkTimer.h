@@ -63,7 +63,7 @@ public:
         NODELETE inline VM& vm();
         JSObject* target();
         JS_EXPORT_PRIVATE bool isTargetObject();
-        inline const FixedVector<JSCell*>& dependencies(bool mayBeCancelled = false);
+        inline const FixedVector<JSCell*>& dependencies(bool mayBeCancelled = false) LIFETIME_BOUND;
         inline JSObject* scriptExecutionOwner();
 
         inline void cancel();

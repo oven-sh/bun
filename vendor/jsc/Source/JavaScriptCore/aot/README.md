@@ -54,7 +54,7 @@ Whole programs need the front end, so they are in oven-sh/bun, under `test/aot`.
 | Build | What it catches | How |
 | --- | --- | --- |
 | musl with assertions, `-O0`, `ninja -k 0` | What libstdc++ on Alpine does not accept, and code inside `ASSERT` that no longer compiles | `--target=x86_64-alpine-linux-musl --sysroot=<an Alpine root>`, `-DENABLE_ASSERTS=ON` |
-| The hardened lanes' defines, syntax only | Code under `BUN_HARDENED`, `ENABLE_AOT_POSITION_INDEPENDENT_IMAGE`, `ENABLE_AOT_GUARDED_PAGES`, and on ARM64 `ENABLE_RETURN_ADDRESS_SIGNING` and `ENABLE_BRANCH_TARGET_IDENTIFICATION` | the flags are `HARDENING` and `BRANCH_PROTECTION` in `.github/scripts/lanes.mjs`; `clang -fsyntax-only` over the sources of `aot/` |
+| The hardened lanes' defines, syntax only | Code under `BUN_HARDENED`, `ENABLE_AOT_GUARDED_PAGES`, and on ARM64 `ENABLE_RETURN_ADDRESS_SIGNING` and `ENABLE_BRANCH_TARGET_IDENTIFICATION` | the flags are `HARDENING` and `BRANCH_PROTECTION` in `.github/scripts/lanes.mjs`; `clang -fsyntax-only` over the sources of `aot/` |
 | x64 glibc with ThinLTO, then the checks after the link | `Tools/Scripts/check-classinfo-uniqueness.py`, `Tools/Scripts/aot/find-structures-decoded-behind-calls.py` | |
 
 `Tools/Scripts/aot/check-includes.py` needs no whole build.

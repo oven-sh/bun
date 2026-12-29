@@ -65,7 +65,7 @@ public:
             return emptyString();
         ASSERT(!m_nameMayBeNull->isRope());
         bool allocationAllowed = false;
-        return m_nameMayBeNull->tryGetValue(allocationAllowed);
+        return String { m_nameMayBeNull->tryGetValue(allocationAllowed)->get() };
     }
 
     double length(VM&) const { return m_length; }

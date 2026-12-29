@@ -37,8 +37,10 @@ class Procedure;
 //
 // A constant-folding pass must run after this one, or the arms it clones are left unfolded and the
 // transform is a pure code-size loss.
+//
+// Also converts simple floating-point Branch diamonds into Selects.
 
-bool specializeSelect(Procedure&);
+JS_EXPORT_PRIVATE bool specializeSelect(Procedure&);
 
 } // namespace JSC::B3
 

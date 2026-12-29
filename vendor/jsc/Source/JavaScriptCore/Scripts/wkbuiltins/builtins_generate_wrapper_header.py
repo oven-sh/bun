@@ -61,6 +61,9 @@ class BuiltinsWrapperHeaderGenerator(BuiltinsGenerator):
     def generate_secondary_header_includes(self):
         header_includes = [
             (["WebCore"],
+                ("JavaScriptCore", "builtins/BuiltinNames.h"),
+            ),
+            (["WebCore"],
                 ("JavaScriptCore", "runtime/VM.h"),
             ),
         ]
@@ -74,6 +77,7 @@ class BuiltinsWrapperHeaderGenerator(BuiltinsGenerator):
                  "public:"]
 
         lines.append(self.generate_constructor())
+        lines.append(self.generate_export_names())
         lines.append(self.generate_accessors())
         lines.append("private:")
         lines.append(self.generate_members())
@@ -96,11 +100,19 @@ class BuiltinsWrapperHeaderGenerator(BuiltinsGenerator):
             member_init = "        , %s(m_vm)" % self.member_name(object)
             lines.append(BuiltinsGenerator.wrap_with_guard(object.annotations.get('conditional'), member_init))
         lines.append("    {")
+        lines.append("    }\n")
+        return '\n'.join(lines)
+
+    def generate_export_names(self):
+        lines = ["    static void exportNames(const JSC::BuiltinNames& builtinNames, JSC::BuiltinNames::PrivateNameSet& externalPrivateNameSet)",
+                 "    {"]
         for object in self.model().objects:
             if not 'internal' in object.annotations:
                 continue
-            internal_export_names = "        %s.exportNames();" % self.member_name(object)
+            internal_export_names = "        %s::exportNames(builtinNames, externalPrivateNameSet);" % self.member_type(object)
             lines.append(BuiltinsGenerator.wrap_with_guard(object.annotations.get('conditional'), internal_export_names))
+        lines.append("        UNUSED_PARAM(builtinNames);")
+        lines.append("        UNUSED_PARAM(externalPrivateNameSet);")
         lines.append("    }\n")
         return '\n'.join(lines)
 

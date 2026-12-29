@@ -70,7 +70,7 @@ public:
 
     JSModuleLoader* loader() const { return m_loader.get(); }
 
-    const Identifier& key() const;
+    const Identifier& key() const LIFETIME_BOUND;
     ScriptFetchParameters::Type moduleType() const;
     AbstractModuleRecord* record() const;
     JSPromise* ensureFetchPromise(JSGlobalObject*);

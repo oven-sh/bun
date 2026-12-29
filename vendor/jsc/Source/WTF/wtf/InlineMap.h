@@ -54,7 +54,7 @@ template<typename IteratorType> struct WTF_VIEW_TYPE InlineMapAddResult {
 // such insertions would corrupt the map.
 
 template<typename KeyArg, typename ValueArg, unsigned InlineCapacity, typename HashArg = PtrHash<KeyArg>, typename KeyTraitsArg = HashTraits<KeyArg>, typename MappedTraitsArg = HashTraits<ValueArg>>
-class InlineMap {
+class WTF_OWNER_TYPE InlineMap {
 public:
     using KeyType = KeyArg;
     using KeyTraits = KeyTraitsArg;

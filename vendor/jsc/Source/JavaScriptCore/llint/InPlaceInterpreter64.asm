@@ -180,16 +180,18 @@ const argumINTSrc = csr2
 const argumINTEnd = csr3
 const argumINTDsp = csr4
 
-macro ipintEntry()
-    const argumINTEndAsScratch = argumINTEnd
-    checkStackOverflow(ws0, argumINTEndAsScratch)
+macro ipintEntry(data)
+    # The scratch must be a pinned register, as Wasm::throwWasmToJSExceptionFromPrologue requires.
+    # memoryBase is reloaded before the body runs.
+    const memoryBaseAsScratch = memoryBase
+    checkStackOverflow(ws0, data, memoryBaseAsScratch)
 
     # Allocate space for locals and rethrow values
     if ARM64 or ARM64E
-        loadpairi Wasm::IPIntCallee::m_localSizeToAlloc[ws0], argumINTTmp, argumINTEnd
+        loadpairi Wasm::IPIntCallee::IPIntData::m_localSizeToAlloc[data], argumINTTmp, argumINTEnd
     else
-        loadi Wasm::IPIntCallee::m_localSizeToAlloc[ws0], argumINTTmp
-        loadi Wasm::IPIntCallee::m_numRethrowSlotsToAlloc[ws0], argumINTEnd
+        loadi Wasm::IPIntCallee::IPIntData::m_localSizeToAlloc[data], argumINTTmp
+        loadi Wasm::IPIntCallee::IPIntData::m_numRethrowSlotsToAlloc[data], argumINTEnd
     end
     mulp LocalSize, argumINTEnd
     mulp LocalSize, argumINTTmp
@@ -202,9 +204,7 @@ macro ipintEntry()
     # so after localSizeToAlloc handlers, argumINTDst = argumINTDsp - LocalSize.
     move argumINTDsp, argumINTEnd
     subp LocalSize, argumINTEnd
-    loadp Wasm::IPIntCallee::m_signatureRTT[ws0], MC
-    loadp Wasm::RTT::m_argumINTBytecode[MC], MC
-    addp (constexpr (Wasm::IPIntSharedBytecode::offsetOfData())), MC
+    loadp Wasm::IPIntCallee::IPIntData::m_argumINTBytecode[data], MC
 
     push argumINTTmp, argumINTDst, argumINTSrc, argumINTEnd
 
@@ -230,8 +230,11 @@ end
 end
 
 macro argumINTInitializeDefaultLocals()
-    # zero out remaining locals (argumINTDst moves downward toward argumINTEnd)
     bpeq argumINTDst, argumINTEnd, .ipint_entry_finish_zero
+    loadp UnboxedWasmCalleeStackSlot[cfr], MC
+    loadp Wasm::IPIntCallee::m_data[MC], MC
+    loadp Wasm::IPIntCallee::IPIntData::m_localInitBytecode + VectorBufferOffset[MC], MC
+.ipint_entry_end_local_loop:
     loadbAndAdvance(MC, argumINTTmp)
     sxb2p argumINTTmp, argumINTTmp
     andp ValueNull, argumINTTmp
@@ -243,6 +246,7 @@ elsif X86_64
     storep 0, 8[argumINTDst]
 end
     subp LocalSize, argumINTDst
+    bpneq argumINTDst, argumINTEnd, .ipint_entry_end_local_loop
 end
 
 macro argumINTFinish()
@@ -278,16 +282,29 @@ end
     nextIPIntInstruction()
 end)
 
+# The block type is a single byte unless it is (ref null $t) / (ref $t) (0x63 / 0x64, followed by a
+# heap type LEB) or a type index that needs a multi-byte LEB (high bit set).
 macro ipintLoopTail()
-    loadbAndAdvance(MC, t0)
-    advancePCByReg(t0)
-    nextIPIntInstruction()
+    advanceMC(constexpr (sizeof(IPInt::LoopMetadata)))
+    loadb 1[PC], t0
+    bbb t0, 0x63, .singleByteBlockType
+    bbb t0, 0x65, .ipint_loop_multi_byte_block_type
+    bbaeq t0, 0x80, .ipint_loop_multi_byte_block_type
+.singleByteBlockType:
+    advancePCAndDispatch(2)
 end
 
 ipintOp(_loop, macro()
     # loop
-    # We already validateOpcodeConfig in ipintLoopOSRCheck.
-    ipintLoopOSRCheck(1, _ipint_op_loop_tier_up)
+if WEBASSEMBLY_BBQJIT
+    validateOpcodeConfig(ws0)
+    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
+    loadp Wasm::IPIntCallee::m_data[ws0], ws1
+    loadi IPInt::LoopMetadata::tierUpIncrement[MC], t0
+    baddis t0, Wasm::IPIntCallee::IPIntData::m_tierUpCounter + Wasm::IPIntTierUpCounter::m_counter[ws1], .continue
+    jmp _ipint_op_loop_tier_up
+.continue:
+end
     ipintLoopTail()
 end)
 
@@ -381,8 +398,9 @@ if X86_64
     loadp UnboxedWasmCalleeStackSlot[cfr], ws0
 end
     loadp Wasm::IPIntCallee::m_bytecodeEnd[ws0], t1
+    advancePC(1)
     bqeq PC, t1, _ipint_end_ret
-    advancePCAndDispatch(1)
+    nextIPIntInstruction()
 end)
 
 ipintOp(_br, macro()
@@ -2951,17 +2969,27 @@ ipintOp(_struct_new_default, macro()
     nextIPIntInstruction()
 end)
 
-ipintOp(_struct_get, macro()
-    popQuad(a1)  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    subp StackValueSize, sp  # allocate space for result
-    move sp, a3  # result location
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
-
+macro ipintStructGetTail()
     loadb IPInt::StructGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_struct_get, macro()
+    loadb IPInt::StructGetSetMetadata::inlineAccessSize[MC], t1
+    btiz t1, _ipint_struct_get_slow_path
+    loadq [sp], t0  # object
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi IPInt::StructGetSetMetadata::fieldOffset[MC], t2
+    bieq t1, 4, .load32
+    loadq [t0, t2], t0
+    jmp .done
+.load32:
+    loadi [t0, t2], t0
+.done:
+    storeq t0, [sp]
+    ipintStructGetTail()
 end)
 
 ipintOp(_struct_get_s, macro()
@@ -2970,37 +2998,35 @@ ipintOp(_struct_get_s, macro()
     subp StackValueSize, sp  # allocate space for result
     move sp, a3  # result location
     operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get_s) end)
-
-    loadb IPInt::StructGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
-    nextIPIntInstruction()
+    ipintStructGetTail()
 end)
 
 ipintOp(_struct_get_u, macro()
-    popQuad(a1)  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    subp StackValueSize, sp  # allocate space for result
-    move sp, a3  # result location
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
-
-    loadb IPInt::StructGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_struct_get_slow_path
 end)
 
-ipintOp(_struct_set, macro()
-    loadp StackValueSize[sp], a1  # object
-    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
-    move sp, a3
-    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_set) end)
-
+macro ipintStructSetTail()
     loadb IPInt::StructGetSetMetadata::length[MC], t0
     addp 2 * StackValueSize, sp
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::StructGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_struct_set, macro()
+    loadb IPInt::StructGetSetMetadata::inlineAccessSize[MC], t1
+    btiz t1, _ipint_struct_set_slow_path
+    loadq StackValueSize[sp], t0  # object
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi IPInt::StructGetSetMetadata::fieldOffset[MC], t2
+    loadq [sp], t3  # value
+    bieq t1, 4, .store32
+    storeq t3, [t0, t2]
+    jmp .done
+.store32:
+    storei t3, [t0, t2]
+.done:
+    ipintStructSetTail()
 end)
 
 ipintOp(_array_new, macro()
@@ -3078,56 +3104,65 @@ ipintOp(_array_new_elem, macro()
     nextIPIntInstruction()
 end)
 
-ipintOp(_array_get, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2 # all args on stack, result will be returned on stack
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
-
+macro ipintArrayGetTail()
     addp StackValueSize, sp # 2 args - 1 result
-
     loadb IPInt::ArrayGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_array_get, macro()
+    loadb IPInt::ArrayGetSetMetadata::inlineAccessSize[MC], t2
+    btiz t2, _ipint_array_get_slow_path
+    loadq StackValueSize[sp], t0  # array
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi [sp], t1  # index
+    biaeq t1, JSWebAssemblyArray::m_size[t0], _ipint_array_get_slow_path
+    bieq t2, 4, .load32
+    loadq (constexpr (JSWebAssemblyArray::alignedOffsetOfData(8)))[t0, t1, 8], t0
+    jmp .done
+.load32:
+    loadi (constexpr (JSWebAssemblyArray::alignedOffsetOfData(4)))[t0, t1, 4], t0
+.done:
+    storeq t0, StackValueSize[sp]
+    ipintArrayGetTail()
 end)
 
 ipintOp(_array_get_s, macro()
     loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
     move sp, a2 # all args on stack, result will be returned on stack
     operationCallMayThrow(macro() cCall3(_ipint_extern_array_get_s) end)
-
-    addp StackValueSize, sp # 2 args - 1 result
-
-    loadb IPInt::ArrayGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
-    nextIPIntInstruction()
+    ipintArrayGetTail()
 end)
 
 ipintOp(_array_get_u, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2 # all args on stack, result will be returned on stack
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
-
-    addp StackValueSize, sp # 2 args - 1 result
-
-    loadb IPInt::ArrayGetSetMetadata::length[MC], t0
-    advancePCByReg(t0)
-    advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
-    nextIPIntInstruction()
+    jmp _ipint_array_get_slow_path
 end)
 
-ipintOp(_array_set, macro()
-    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
-    move sp, a2  # stack pointer with all the arguments
-    operationCallMayThrow(macro() cCall3(_ipint_extern_array_set) end)
-
+macro ipintArraySetTail()
     addq StackValueSize * 3, sp
-
     loadb IPInt::ArrayGetSetMetadata::length[MC], t0
     advancePCByReg(t0)
     advanceMC(constexpr (sizeof(IPInt::ArrayGetSetMetadata)))
     nextIPIntInstruction()
+end
+
+ipintOp(_array_set, macro()
+    loadb IPInt::ArrayGetSetMetadata::inlineAccessSize[MC], t2
+    btiz t2, _ipint_array_set_slow_path
+    loadq 2 * StackValueSize[sp], t0  # array
+    bqeq t0, ValueNull, _ipint_throw_NullAccess
+    loadi StackValueSize[sp], t1  # index
+    biaeq t1, JSWebAssemblyArray::m_size[t0], _ipint_array_set_slow_path
+    loadq [sp], t3  # value
+    bieq t2, 4, .store32
+    storeq t3, (constexpr (JSWebAssemblyArray::alignedOffsetOfData(8)))[t0, t1, 8]
+    jmp .done
+.store32:
+    storei t3, (constexpr (JSWebAssemblyArray::alignedOffsetOfData(4)))[t0, t1, 4]
+.done:
+    ipintArraySetTail()
 end)
 
 ipintOp(_array_len, macro()
@@ -10621,15 +10656,10 @@ _ipint_weak_cas_exchange_quad:
 end
 
 _ipint_end_ret:
-    ipintEpilogueOSR(10)
-if X86_64
-    loadp UnboxedWasmCalleeStackSlot[cfr], ws0
-end
-    # uINT buffer lives on the signature RTT. The stack-return FP offset is
-    # embedded as a u32 at the head of the buffer.
-    loadp Wasm::IPIntCallee::m_signatureRTT[ws0], MC
-    loadp Wasm::RTT::m_uINTBytecode[MC], MC
-    addp (constexpr (Wasm::IPIntSharedBytecode::offsetOfData())), MC
+    # The stack-return FP offset is embedded as a u32 at the head of the uINT buffer.
+    loadp Wasm::IPIntCallee::m_data[ws0], MC
+    ipintEpilogueOSR(MC)
+    loadp Wasm::IPIntCallee::IPIntData::m_uINTBytecode[MC], MC
     loadi [MC], sc0
     addp cfr, sc0
     addp 4, MC
@@ -10644,9 +10674,42 @@ _ipint_op_global_set_ref:
     operationCall(macro() cCall3(_ipint_extern_set_global_ref) end)
     ipintGlobalSetTail()
 
+_ipint_struct_get_slow_path:
+    popQuad(a1)  # object
+    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
+    subp StackValueSize, sp  # allocate space for result
+    move sp, a3  # result location
+    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_get) end)
+    ipintStructGetTail()
+
+_ipint_array_get_slow_path:
+    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
+    move sp, a2 # all args on stack, result will be returned on stack
+    operationCallMayThrow(macro() cCall3(_ipint_extern_array_get) end)
+    ipintArrayGetTail()
+
+_ipint_array_set_slow_path:
+    loadi IPInt::ArrayGetSetMetadata::type[MC], a1  # type
+    move sp, a2  # stack pointer with all the arguments
+    operationCallMayThrow(macro() cCall3(_ipint_extern_array_set) end)
+    ipintArraySetTail()
+
+_ipint_struct_set_slow_path:
+    loadp StackValueSize[sp], a1  # object
+    loadi IPInt::StructGetSetMetadata::fieldIndex[MC], a2  # field index
+    move sp, a3
+    operationCallMayThrow(macro() cCall4(_ipint_extern_struct_set) end)
+    ipintStructSetTail()
+
 _ipint_op_loop_tier_up:
     ipintLoopOSRTierUp()
     ipintLoopTail()
+
+# In both multi-byte forms, what follows the first block type byte is one complete LEB.
+.ipint_loop_multi_byte_block_type:
+    advancePC(2)
+    skipLEB128(PC, t0)
+    nextIPIntInstruction()
 
 _ipint_op_throw:
     saveCallSiteIndex()
@@ -12539,10 +12602,10 @@ _ipint_mint_ret_dispatch_err:
     break
 
 _ipint_operation_call_exception:
-    operationCallMayThrowExceptionTail(0)
+    operationCallMayThrowExceptionTail(0, _wasm_throw_from_slow_path_trampoline)
 
-_ipint_operation_call_exception_preserving_volatile_registers:
-    operationCallMayThrowExceptionTail((NumberOfVolatileGPRs * MachineRegisterSize) + (NumberOfWasmArgumentFPRs * VectorRegisterSize))
+_ipint_prologue_call_exception_preserving_volatile_registers:
+    operationCallMayThrowExceptionTail((NumberOfVolatileGPRs * MachineRegisterSize) + (NumberOfWasmArgumentFPRs * VectorRegisterSize), _wasm_throw_from_prologue_trampoline)
 
 _ipint_throw_Unreachable:
     handleDebuggerTrapIfNeededAndThrowWasmTrap(Unreachable)

@@ -25,7 +25,7 @@
 
 #pragma once
 
-#include "Structure.h"
+#include "JSObject.h"
 #include <wtf/TZoneMalloc.h>
 
 namespace JSC {
@@ -65,13 +65,21 @@ public:
     static constexpr uint32_t getterCacheSecondaryMask = getterCacheSecondarySize - 1;
 
     static constexpr uint16_t invalidEpoch = 0;
-    static constexpr PropertyOffset maxOffset = UINT16_MAX;
+    static constexpr PropertyOffset maxOffset = firstOutOfLineOffset + Butterfly::indexOfPropertyStorage() - 1 - std::numeric_limits<int16_t>::min();
+    static_assert(indexRelativeToBase(0) >= 0 && indexRelativeToBase(0) <= std::numeric_limits<int16_t>::max());
+    static_assert(indexRelativeToBase(firstOutOfLineOffset - 1) >= 0 && indexRelativeToBase(firstOutOfLineOffset - 1) <= std::numeric_limits<int16_t>::max());
+    static_assert(indexRelativeToBase(firstOutOfLineOffset) < 0 && indexRelativeToBase(firstOutOfLineOffset) >= std::numeric_limits<int16_t>::min());
+    static_assert(indexRelativeToBase(maxOffset) == std::numeric_limits<int16_t>::min());
+    static_assert(!propertyOffsetFromIndexRelativeToBase(indexRelativeToBase(0)));
+    static_assert(propertyOffsetFromIndexRelativeToBase(indexRelativeToBase(firstOutOfLineOffset - 1)) == firstOutOfLineOffset - 1);
+    static_assert(propertyOffsetFromIndexRelativeToBase(indexRelativeToBase(firstOutOfLineOffset)) == firstOutOfLineOffset);
+    static_assert(propertyOffsetFromIndexRelativeToBase(indexRelativeToBase(maxOffset)) == maxOffset);
 
     struct LoadEntry {
         static constexpr ptrdiff_t offsetOfUid() { return OBJECT_OFFSETOF(LoadEntry, m_uid); }
         static constexpr ptrdiff_t offsetOfStructureID() { return OBJECT_OFFSETOF(LoadEntry, m_structureID); }
         static constexpr ptrdiff_t offsetOfEpoch() { return OBJECT_OFFSETOF(LoadEntry, m_epoch); }
-        static constexpr ptrdiff_t offsetOfOffset() { return OBJECT_OFFSETOF(LoadEntry, m_offset); }
+        static constexpr ptrdiff_t offsetOfEncodedOffset() { return OBJECT_OFFSETOF(LoadEntry, m_encodedOffset); }
         static constexpr ptrdiff_t offsetOfHolder() { return OBJECT_OFFSETOF(LoadEntry, m_holder); }
 
         void initAsMiss(StructureID structureID, UniquedStringImpl* uid, uint16_t epoch)
@@ -79,23 +87,24 @@ public:
             m_uid = uid;
             m_structureID = structureID;
             m_epoch = epoch;
-            m_offset = 0;
+            m_encodedOffset = 0;
             m_holder = nullptr;
         }
 
-        void initAsHit(StructureID structureID, UniquedStringImpl* uid, uint16_t epoch, JSCell* holder, uint16_t offset, bool ownProperty)
+        void initAsHit(StructureID structureID, UniquedStringImpl* uid, uint16_t epoch, JSCell* holder, PropertyOffset offset, bool ownProperty)
         {
+            ASSERT(isValidOffset(offset) && offset <= maxOffset);
             m_uid = uid;
             m_structureID = structureID;
             m_epoch = epoch;
-            m_offset = offset;
+            m_encodedOffset = static_cast<int16_t>(indexRelativeToBase(offset));
             m_holder = (ownProperty) ? JSCell::seenMultipleCalleeObjects() : holder;
         }
 
         RefPtr<UniquedStringImpl> m_uid;
         StructureID m_structureID { };
         uint16_t m_epoch { invalidEpoch };
-        uint16_t m_offset { 0 };
+        int16_t m_encodedOffset { 0 };
         JSCell* m_holder { nullptr };
     };
 
@@ -104,16 +113,19 @@ public:
         static constexpr ptrdiff_t offsetOfOldStructureID() { return OBJECT_OFFSETOF(StoreEntry, m_oldStructureID); }
         static constexpr ptrdiff_t offsetOfNewStructureID() { return OBJECT_OFFSETOF(StoreEntry, m_newStructureID); }
         static constexpr ptrdiff_t offsetOfEpoch() { return OBJECT_OFFSETOF(StoreEntry, m_epoch); }
-        static constexpr ptrdiff_t offsetOfOffset() { return OBJECT_OFFSETOF(StoreEntry, m_offset); }
+        static constexpr ptrdiff_t offsetOfEncodedOffset() { return OBJECT_OFFSETOF(StoreEntry, m_encodedOffset); }
         static constexpr ptrdiff_t offsetOfReallocating() { return OBJECT_OFFSETOF(StoreEntry, m_reallocating); }
 
-        void init(StructureID oldStructureID, StructureID newStructureID, UniquedStringImpl* uid, uint16_t epoch, uint16_t offset, bool reallocating)
+        PropertyOffset offset() const { return propertyOffsetFromIndexRelativeToBase(m_encodedOffset); }
+
+        void init(StructureID oldStructureID, StructureID newStructureID, UniquedStringImpl* uid, uint16_t epoch, PropertyOffset offset, bool reallocating)
         {
+            ASSERT(isValidOffset(offset) && offset <= maxOffset);
             m_uid = uid;
             m_oldStructureID = oldStructureID;
             m_newStructureID = newStructureID;
             m_epoch = epoch;
-            m_offset = offset;
+            m_encodedOffset = static_cast<int16_t>(indexRelativeToBase(offset));
             m_reallocating = reallocating;
         }
 
@@ -121,7 +133,7 @@ public:
         StructureID m_oldStructureID { };
         StructureID m_newStructureID { };
         uint16_t m_epoch { invalidEpoch };
-        uint16_t m_offset { 0 };
+        int16_t m_encodedOffset { 0 };
         uint8_t m_reallocating { 0 };
     };
 
@@ -228,7 +240,7 @@ public:
         m_loadCachePrimaryEntries[primaryIndex].initAsMiss(structureID, uid, m_epoch);
     }
 
-    void initAsHit(StructureID structureID, UniquedStringImpl* uid, JSCell* holder, uint16_t offset, bool ownProperty)
+    void initAsHit(StructureID structureID, UniquedStringImpl* uid, JSCell* holder, PropertyOffset offset, bool ownProperty)
     {
         uint32_t primaryIndex = MegamorphicCache::primaryHash(structureID, uid) & loadCachePrimaryMask;
         auto& entry = m_loadCachePrimaryEntries[primaryIndex];
@@ -244,7 +256,7 @@ public:
         m_loadCachePrimaryEntries[primaryIndex].initAsHit(structureID, uid, m_epoch, holder, offset, ownProperty);
     }
 
-    void initAsGetterHit(StructureID structureID, UniquedStringImpl* uid, JSCell* holder, uint16_t offset, bool ownProperty)
+    void initAsGetterHit(StructureID structureID, UniquedStringImpl* uid, JSCell* holder, PropertyOffset offset, bool ownProperty)
     {
         uint32_t primaryIndex = MegamorphicCache::primaryHash(structureID, uid) & getterCachePrimaryMask;
         auto& entry = m_getterCachePrimaryEntries[primaryIndex];
@@ -255,7 +267,7 @@ public:
         m_getterCachePrimaryEntries[primaryIndex].initAsHit(structureID, uid, m_epoch, holder, offset, ownProperty);
     }
 
-    void initAsTransition(StructureID oldStructureID, StructureID newStructureID, UniquedStringImpl* uid, uint16_t offset, bool reallocating)
+    void initAsTransition(StructureID oldStructureID, StructureID newStructureID, UniquedStringImpl* uid, PropertyOffset offset, bool reallocating)
     {
         uint32_t primaryIndex = MegamorphicCache::storeCachePrimaryHash(oldStructureID, uid) & storeCachePrimaryMask;
         auto& entry = m_storeCachePrimaryEntries[primaryIndex];
@@ -266,7 +278,7 @@ public:
         m_storeCachePrimaryEntries[primaryIndex].init(oldStructureID, newStructureID, uid, m_epoch, offset, reallocating);
     }
 
-    void initAsReplace(StructureID structureID, UniquedStringImpl* uid, uint16_t offset)
+    void initAsReplace(StructureID structureID, UniquedStringImpl* uid, PropertyOffset offset)
     {
         uint32_t primaryIndex = MegamorphicCache::storeCachePrimaryHash(structureID, uid) & storeCachePrimaryMask;
         auto& entry = m_storeCachePrimaryEntries[primaryIndex];

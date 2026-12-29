@@ -60,12 +60,12 @@ enum class HistoryRecording : uint8_t {
 };
 
 struct Subcommand {
-    Vector<ASCIILiteral> names; // The name, then its abbreviations.
+    Vector<ASCIILiteral> names; // The name, then its aliases.
     CommandFunction run;
 };
 
 struct Command {
-    Vector<ASCIILiteral> names; // The name, then its abbreviations.
+    Vector<ASCIILiteral> names; // The name, then its aliases.
     ASCIILiteral overview; // Its line in `help`, after the indentation.
     HistoryRecording recording { HistoryRecording::Always };
     bool takesFormat { false }; // The command word may end in "/<format>", as in "p/x".
@@ -91,7 +91,7 @@ public:
     // The command named `word`, or, for a command that takes a format, named by
     // what comes before a '/' in it, with `format` set to what comes after.
     const Command* find(std::string_view word, std::string_view& format) const;
-    // The command named `name`, by its name or an abbreviation.
+    // The command named `name`, by its name or an alias.
     const Command* find(std::string_view name) const;
 
     // Runs `command`: the subcommand the next word names, or else its run or

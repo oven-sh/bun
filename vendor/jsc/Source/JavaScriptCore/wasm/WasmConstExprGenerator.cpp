@@ -484,7 +484,7 @@ public:
             : m_signature(WTF::move(signature))
         { }
 
-        NODELETE const BlockSignature& signature() const { return m_signature; }
+        NODELETE const BlockSignature& signature() const LIFETIME_BOUND { return m_signature; }
         NODELETE FunctionArgCount branchTargetArity() const { return 0; }
         NODELETE Type branchTargetType(unsigned) const { return Types::Void; }
     private:
@@ -500,6 +500,7 @@ public:
     using ArgumentList = FunctionParser<ConstExprGenerator>::ArgumentList;
 
     static constexpr bool shouldFuseBranchCompare = false;
+    static constexpr bool allowsInPlaceStackUpdate = false;
     NODELETE static constexpr bool tierSupportsSIMD() { return true; }
     static constexpr bool validateFunctionBodySize = false;
     NODELETE static ExpressionType emptyExpression() { return { }; };
@@ -523,7 +524,7 @@ public:
     {
     }
 
-    NODELETE const Vector<FunctionSpaceIndex>& declaredFunctions() const { return m_declaredFunctions; }
+    NODELETE const Vector<FunctionSpaceIndex>& declaredFunctions() const LIFETIME_BOUND { return m_declaredFunctions; }
     NODELETE uint32_t maxStackHeight() const { return m_maxStackHeight; }
     NODELETE void setParser(FunctionParser<ConstExprGenerator>* parser) { m_parser = parser; };
 
@@ -885,6 +886,7 @@ public:
     [[nodiscard]] PartialResult addSIMDRelaxedFMA(SIMDLaneOperation, SIMDInfo, ExpressionType, ExpressionType, ExpressionType, ExpressionType&) CONST_EXPR_STUB
 
     NODELETE void dump(const ControlStack&, const Stack*) { }
+    NODELETE bool needsPerOpcodeHooks() const { return true; }
     ALWAYS_INLINE void willParseOpcode() { }
     ALWAYS_INLINE void willParseExtendedOpcode() { }
     ALWAYS_INLINE void didParseOpcode() {
@@ -910,8 +912,7 @@ std::expected<void, String> parseExtendedConstExpr(std::span<const uint8_t> sour
 {
     ConstExprGenerator generator(offsetInSource, info);
     FunctionParser<ConstExprGenerator> parser(generator, source, BlockSignature { expectedType }, info);
-    WASM_FAIL_IF_HELPER_FAILS(parser.parseConstantExpression());
-    offset = parser.offset();
+    WASM_FAIL_IF_HELPER_FAILS(parser.parseConstantExpression(offset));
     maxStackHeight = generator.maxStackHeight();
 
     for (const auto& declaredFunctionIndex : generator.declaredFunctions())
@@ -923,7 +924,7 @@ std::expected<void, String> parseExtendedConstExpr(std::span<const uint8_t> sour
 std::expected<uint64_t, String> evaluateExtendedConstExpr(const ModuleInformation::ConstantExpression& constantExpression, JSWebAssemblyInstance* instance, const ModuleInformation& info)
 {
     ConstExprInterpreter interpreter(constantExpression.sourceOffset, info, instance);
-    return interpreter.run(constantExpression.bytes.span(), constantExpression.maxStackHeight);
+    return interpreter.run(constantExpression.bytes, constantExpression.maxStackHeight);
 }
 
 } // namespace JSC::Wasm

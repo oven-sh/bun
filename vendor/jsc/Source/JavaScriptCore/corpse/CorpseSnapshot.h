@@ -69,7 +69,7 @@ public:
     // never reused, so they stay stable as snapshots are added and removed.
     unsigned id() const { return m_id; }
 
-    Process* process() const { return m_process.get(); }
+    Process* process() const LIFETIME_BOUND { return m_process.get(); }
     TaskHandle::Cookie cookie() const { return m_corpseHandle.cookie(); }
 
     Memory& memory() LIFETIME_BOUND

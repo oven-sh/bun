@@ -157,6 +157,15 @@ public:
 
     std::optional<char16_t> hasSharedLeadSurrogate() const;
 
+    size_t estimatedSizeInBytes() const
+    {
+        size_t size = sizeof(*this) + m_strings.capacity() * sizeof(Vector<char32_t>) + m_matches8.capacity() * sizeof(char32_t) + m_ranges8.capacity() * sizeof(CharacterRange)
+            + m_matches32.capacity() * sizeof(char32_t) + m_ranges32.capacity() * sizeof(CharacterRange) + (m_latin1Table ? sizeof(ByteTable) : 0);
+        for (auto& string : m_strings)
+            size += string.capacity() * sizeof(char32_t);
+        return size;
+    }
+
     Vector<Vector<char32_t>> m_strings;
     Vector<char32_t> m_matches8;
     Vector<CharacterRange> m_ranges8;

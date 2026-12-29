@@ -26,8 +26,6 @@
 #include "JSCInlines.h"
 #include <stdlib.h>
 #include <wtf/DataLog.h>
-#include <wtf/Scope.h>
-#include <wtf/Threading.h>
 #include <wtf/text/MakeString.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -332,7 +330,7 @@ makeError < min < applies < dead < driver
 )"_s);
 }
 
-static void checkBuiltinNamesNeedNoAtomTable(LoadedProgram& program)
+static void checkBuiltinNamesAreTheSameEachTime(LoadedProgram& program)
 {
     VM& vm = program.vm();
     auto nameOf = [&](BuiltinID builtin) {
@@ -341,20 +339,15 @@ static void checkBuiltinNamesNeedNoAtomTable(LoadedProgram& program)
         AOT_TEST_CHECK(name == description.name(vm) && name == description.calculatedDisplayName(vm));
         return name;
     };
-    Thread& thread = Thread::currentSingleton();
-    AtomStringTable* atomStringTable = thread.setCurrentAtomStringTable(nullptr);
-    auto restore = makeScopeExit([&] {
-        thread.setCurrentAtomStringTable(atomStringTable);
-    });
     for (unsigned index = 0; index < BuiltinTable::singleton().builtinCount(); ++index)
         nameOf(BuiltinID(index));
     AOT_TEST_CHECK(nameOf(Builtins::FunctionPrototypeApply) == "apply"_s);
     AOT_TEST_CHECK(nameOf(Builtins::FunctionPrototypeSymbolHasInstance) == "[Symbol.hasInstance]"_s);
 }
 
-static void testBuiltinNamesNeedNoAtomTable()
+static void testBuiltinNamesAreTheSameEachTime()
 {
-    runWithLoadedProgram("stack-traces/builtin-names-need-no-atom-table"_s, programText, checkBuiltinNamesNeedNoAtomTable, { "admit=Inspector"_s });
+    runWithLoadedProgram("stack-traces/builtin-names-are-the-same-each-time"_s, programText, checkBuiltinNamesAreTheSameEachTime, { "admit=Inspector"_s });
 }
 
 static void checkAskingForFunctionObjectOfBuiltinCreatesNothing(LoadedProgram& program)
@@ -443,7 +436,7 @@ std::span<const NativeTest> stackTraceTests()
         { "stack-traces/trace-that-leaves-and-enters-compiled-code"_s, testTraceThatLeavesAndEntersCompiledCode },
         { "stack-traces/async-frames-below"_s, testAsyncFramesBelow },
         { "stack-traces/trace-with-builtin-formatted-by-gc"_s, testTraceWithBuiltinFormattedByGC },
-        { "stack-traces/builtin-names-need-no-atom-table"_s, testBuiltinNamesNeedNoAtomTable },
+        { "stack-traces/builtin-names-are-the-same-each-time"_s, testBuiltinNamesAreTheSameEachTime },
         { "stack-traces/asking-for-function-object-of-builtin-creates-nothing"_s, testAskingForFunctionObjectOfBuiltinCreatesNothing },
         { "stack-traces/size-of-trace"_s, testSizeOfTrace },
     };

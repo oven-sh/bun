@@ -54,7 +54,7 @@ template<typename T> inline RetainPtr<typename NSTollFreeBridgingTraits<std::rem
     return adoptCF(WTF_NS_TO_CF_BRIDGE_TRANSFER(typename NSTollFreeBridgingTraits<std::remove_pointer_t<T>>::BridgedType, object.leakRef()));
 }
 
-template<typename T> inline typename CFTollFreeBridgingTraits<T>::BridgedType bridge_cast(T object)
+template<typename T> ARC_ABI_TAG inline typename CFTollFreeBridgingTraits<T>::BridgedType bridge_cast(T object)
 {
     return (__bridge typename CFTollFreeBridgingTraits<T>::BridgedType)object;
 }
@@ -102,7 +102,7 @@ inline bool is_objc(ArgType * source)
     return source && ObjCTypeCastTraits<ExpectedType>::isType(source);
 }
 
-template<typename T> inline T *checked_objc_cast(id object)
+template<typename T> ARC_ABI_TAG inline T *checked_objc_cast(id object)
 {
     if (!object)
         return nullptr;
@@ -112,7 +112,7 @@ template<typename T> inline T *checked_objc_cast(id object)
     return reinterpret_cast<T*>(object);
 }
 
-template<typename T, typename U> inline T *checked_objc_cast(U *object)
+template<typename T, typename U> ARC_ABI_TAG inline T *checked_objc_cast(U *object)
 {
     if (!object)
         return nullptr;
@@ -174,7 +174,7 @@ template<typename T> RetainPtr<T> dynamic_objc_cast(const RetainPtr<id>& object)
     return reinterpret_cast<T*>(object.get());
 }
 
-template<typename T> T *dynamic_objc_cast(NSObject *object)
+template<typename T> ARC_ABI_TAG T *dynamic_objc_cast(NSObject *object)
 {
     if (!is_objc<T>(object))
         return nullptr;
@@ -182,7 +182,7 @@ template<typename T> T *dynamic_objc_cast(NSObject *object)
     SUPPRESS_MEMORY_UNSAFE_CAST return static_cast<T*>(object);
 }
 
-template<typename T> T *dynamic_objc_cast(id object)
+template<typename T> ARC_ABI_TAG T *dynamic_objc_cast(id object)
 {
     if (!is_objc<T>(object))
         return nullptr;

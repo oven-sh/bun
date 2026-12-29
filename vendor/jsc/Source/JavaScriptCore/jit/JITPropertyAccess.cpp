@@ -359,8 +359,7 @@ void JIT::emit_op_put_getter_by_id(const JSInstruction* currentInstruction)
     emitGetVirtualRegister(bytecode.m_base, regT0);
     int32_t options = bytecode.m_attributes;
     emitGetVirtualRegister(bytecode.m_accessor, regT1);
-    loadGlobalObject(regT2);
-    callOperation(operationPutGetterById, regT2, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), options, regT1);
+    callOperation(operationPutGetterById, GlobalObjectArgument { }, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), options, regT1);
 }
 
 void JIT::emit_op_put_setter_by_id(const JSInstruction* currentInstruction)
@@ -369,8 +368,7 @@ void JIT::emit_op_put_setter_by_id(const JSInstruction* currentInstruction)
     emitGetVirtualRegister(bytecode.m_base, regT0);
     int32_t options = bytecode.m_attributes;
     emitGetVirtualRegister(bytecode.m_accessor, regT1);
-    loadGlobalObject(regT2);
-    callOperation(operationPutSetterById, regT2, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), options, regT1);
+    callOperation(operationPutSetterById, GlobalObjectArgument { }, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), options, regT1);
 }
 
 void JIT::emit_op_put_getter_setter_by_id(const JSInstruction* currentInstruction)
@@ -378,8 +376,7 @@ void JIT::emit_op_put_getter_setter_by_id(const JSInstruction* currentInstructio
     auto bytecode = currentInstruction->as<OpPutGetterSetterById>();
     emitGetVirtualRegisters({ { bytecode.m_base, regT0 }, { bytecode.m_getter, regT1 }, { bytecode.m_setter, regT2 } });
     int32_t attribute = bytecode.m_attributes;
-    loadGlobalObject(regT3);
-    callOperation(operationPutGetterSetter, regT3, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), attribute, regT1, regT2);
+    callOperation(operationPutGetterSetter, GlobalObjectArgument { }, regT0, TrustedImmPtr(m_unlinkedCodeBlock->identifier(bytecode.m_property).impl()), attribute, regT1, regT2);
 }
 
 void JIT::emit_op_put_getter_by_val(const JSInstruction* currentInstruction)
@@ -596,7 +593,7 @@ void JIT::emit_op_get_length(const JSInstruction* currentInstruction)
     auto bytecode = currentInstruction->as<OpGetLength>();
     VirtualRegister resultVReg = bytecode.m_dst;
     VirtualRegister baseVReg = bytecode.m_base;
-    const Identifier* ident = &vm().propertyNames->length;
+    const Identifier* ident = &Identifiers::lengthAtom();
 
     using BaselineJITRegisters::GetById::baseGPR;
     using BaselineJITRegisters::GetById::resultGPR;
@@ -1859,7 +1856,7 @@ void JIT::emit_op_get_property_enumerator(const JSInstruction* currentInstructio
     and32(TrustedImm32(IndexingTypeMask), regT1);
     genericCases.append(branch32(Above, regT1, TrustedImm32(ArrayWithUndecided)));
 
-    emitLoadStructure(vm(), regT0, regT1);
+    emitLoadStructure(regT0, regT1);
     loadPtr(Address(regT1, Structure::previousOrRareDataOffset()), regT1);
     genericCases.append(branchTestPtr(Zero, regT1));
     genericCases.append(branchIfStructure(regT1));

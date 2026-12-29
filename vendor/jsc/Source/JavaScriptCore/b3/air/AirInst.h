@@ -48,9 +48,11 @@ class Value;
 
 namespace Air {
 
+struct CodeGenerator;
 struct GenerationContext;
 
 struct Inst {
+    friend struct CodeGenerator;
     static constexpr unsigned inlineCapacity = 3;
 
     Inst() = default;
@@ -132,6 +134,7 @@ struct Inst {
 
     std::span<Arg> args() LIFETIME_BOUND { return unsafeMakeSpan(argsData(), m_size); }
     std::span<const Arg> args() const LIFETIME_BOUND { return unsafeMakeSpan(argsData(), m_size); }
+    unsigned argsSize() const { return m_size; }
 
     template<typename... Arguments>
         requires (sizeof...(Arguments) > 0 && (std::is_convertible_v<Arguments, Arg> && ...))
@@ -278,8 +281,18 @@ private:
     void forEachArgSimple(NOESCAPE const Func&);
     JS_EXPORT_PRIVATE void forEachArgCustom(ScopedLambda<EachArgCallback>);
 
-    Arg* argsData() { return m_size > inlineCapacity ? m_storage.outOfLine.args : m_storage.inlineArgs.data(); }
-    const Arg* argsData() const { return m_size > inlineCapacity ? m_storage.outOfLine.args : m_storage.inlineArgs.data(); }
+    Arg* inlineArgsData() LIFETIME_BOUND
+    {
+        ASSERT(m_size <= inlineCapacity);
+        return m_storage.inlineArgs.data();
+    }
+    Arg* outOfLineArgsData() LIFETIME_BOUND
+    {
+        ASSERT(m_size > inlineCapacity);
+        return m_storage.outOfLine.args;
+    }
+    Arg* argsData() LIFETIME_BOUND { return m_size > inlineCapacity ? m_storage.outOfLine.args : m_storage.inlineArgs.data(); }
+    const Arg* argsData() const LIFETIME_BOUND { return m_size > inlineCapacity ? m_storage.outOfLine.args : m_storage.inlineArgs.data(); }
 
     static constexpr unsigned maxNumberOfForms = 40;
 

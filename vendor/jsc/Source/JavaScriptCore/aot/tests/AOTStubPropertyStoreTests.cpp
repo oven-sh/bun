@@ -14,6 +14,7 @@
 #include "AOTPropertyCachesWords.h"
 #include "AOTFieldTable.h"
 #include "AOTHeapHooks.h"
+#include "AOTIdentifierTable.h"
 #include "AOTImageText.h"
 #include "AOTLayoutData.h"
 #include "AOTRuntimeRecords.h"
@@ -28,9 +29,11 @@
 #include "IndexingHeader.h"
 #include "JSCInlines.h"
 #include "JSObject.h"
+#include "JSString.h"
 #include "MarkStack.h"
 #include "MarkedBlockCage.h"
 #include "PropertyOffset.h"
+#include "PropertyTable.h"
 #include "StructureID.h"
 #include "Symbol.h"
 #include <array>
@@ -134,19 +137,23 @@ public:
             instance.propertyCaches.front[static_cast<unsigned>(access)] = { m_rows.data(), m_planes[static_cast<unsigned>(access)].data() };
         instance.propertyCaches.hashedSlots = m_hashedSlots.data();
         instance.propertyCaches.hashedSlotOffsetMask = HashedSlot::offsetMaskFor(m_hashedSlots.size());
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        for (unsigned name = 1; name < numberOfNames; ++name) {
-            m_identifiers[name].header.length = 1;
-            m_identifiers[name].number = name;
-            m_identifierOffsets[name] = name * sizeof(LazyStringHeader);
+        // Letters: a stub that asks whether a key spells an index reads the first character of the key's name.
+        static constexpr std::array<uint8_t, numberOfNames> charactersOfNames { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+        for (uint16_t name = 1; name < numberOfNames; ++name) {
+            m_names[name] = ImageStringHeader::create(std::bit_cast<uintptr_t>(&charactersOfNames[name]), 1, hashOf(name), false);
+            setSlotIsFilled(name, true);
         }
-        instance.image.lazyStringHeaderOffsets = m_identifierOffsets.data();
-        instance.lazyStrings.headers = reinterpret_cast<uint8_t*>(m_identifiers.data());
-#else
-        for (unsigned name = 1; name < numberOfNames; ++name)
-            m_identifiers[name].length = 1;
-        instance.image.programIdentifiers = reinterpret_cast<UniquedStringImpl*>(m_identifiers.data());
-#endif
+        instance.image.identifierSlots = m_identifierSlots.data();
+        const IdentifierTable identifiersByHash(m_identifiersByHash.span());
+        const IdentifierTable::Header& header = identifiersByHash.header();
+        instance.image.identifierProbe = {
+            .slots = identifiersByHash.slots().data(),
+            .displacements = identifiersByHash.displacements().data(),
+            .numberOfSlots = header.numberOfSlots,
+            .bucketMask = header.numberOfBuckets - 1,
+            .numberMask = (uint64_t { 1 } << header.numberBits) - 1,
+            .entryPerHashUnit = uint64_t { 1 } << header.numberBits,
+        };
         instance.image.programSymbols = &m_symbols;
         instance.image.fieldTableEntries = m_emptyFieldTable.data() + highestShapeWithoutFields;
         instance.image.fieldRecordIndices = m_emptyFieldRecordIndices.data();
@@ -172,7 +179,12 @@ public:
     LayoutData& layout() { return m_layout.at<LayoutData>(0); }
     FieldData& fieldRecord(unsigned index) { return m_layout.at<FieldData>(sizeof(LayoutData) + index * sizeof(FieldData)); }
 
-    uint64_t uidOf(uint16_t name) const { return std::bit_cast<uintptr_t>(m_identifiers.data() + name); }
+    // The multiplier is odd, so each name has a hash of its own.
+    static constexpr uint32_t hashOf(uint16_t name) { return name * 0x9e3779b1u & ImageString::hashMask; }
+
+    uint64_t uidOf(uint16_t name) const { return std::bit_cast<uintptr_t>(m_identifierSlots[name].load()); }
+    // The slot of a name is empty until something has asked for the name's uid. No stub fills it.
+    void setSlotIsFilled(uint16_t name, bool isFilled) { m_identifierSlots[name] = isFilled ? reinterpret_cast<UniquedStringImpl*>(&m_names[name]) : nullptr; }
     void setSymbolUnderStoredName(bool isMade) { m_symbolEntries[storedName & symbolMask] = isMade ? ProgramSymbol { storedName, std::bit_cast<UniquedStringImpl*>(static_cast<uintptr_t>(uidOf(storedName))) } : ProgramSymbol { }; }
 
     void file(const StoreCase& storeCase, const Slot& slot)
@@ -185,11 +197,7 @@ public:
             m_planes[static_cast<unsigned>(access)][m_rows[slot.structureID.bits() >> StructureRowWords::granuleShift] + storedName] = *packed;
             return;
         }
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        auto* uid = reinterpret_cast<UniquedStringImpl*>(&m_identifiers[storedName]);
-#else
-        UniquedStringImpl* uid = runner.instance().image.programIdentifiers + storedName;
-#endif
+        UniquedStringImpl* uid = m_identifierSlots[storedName].load();
         uint32_t offset = HashedSlot::offsetOfFirstWay(slot.structureID, uid, access, runner.instance().propertyCaches.hashedSlotOffsetMask);
         HashedSlot& entry = m_hashedSlots[offset >> HashedSlot::sizeShift];
         entry.slot = slot;
@@ -218,16 +226,21 @@ public:
     FakeAllocator allocatorOfStorageDoubledTwice { 4 * initialOutOfLineCapacity * sizeof(uint64_t) };
 
 private:
+    static Vector<uint32_t> createIdentifiersByHash()
+    {
+        Vector<IdentifierTable::Key> keys;
+        for (uint16_t name = 1; name < numberOfNames; ++name)
+            keys.append({ hashOf(name), name });
+        return IdentifierTable::create(keys.span());
+    }
+
     std::array<uint32_t, (slimClosureStructureID >> StructureRowWords::granuleShift) + 1> m_rows { };
     std::array<std::array<PackedSlot, 3 * numberOfNames>, numberOfSlotAccesses> m_planes { };
     std::array<HashedSlot, 64> m_hashedSlots { };
     std::unique_ptr<KeyOrderRun[]> m_keyOrderRuns { std::make_unique<KeyOrderRun[]>(sizeOfKeyOrderRunTable) };
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    std::array<LazyStringHeader, numberOfNames> m_identifiers { };
-    std::array<uint32_t, numberOfNames> m_identifierOffsets { };
-#else
-    std::array<ImageStringHeader, numberOfNames> m_identifiers { };
-#endif
+    std::array<ImageStringHeader, numberOfNames> m_names { };
+    std::array<IdentifierSlot, numberOfNames> m_identifierSlots { };
+    Vector<uint32_t> m_identifiersByHash { createIdentifiersByHash() };
     static constexpr uint32_t symbolMask = 3;
     std::array<ProgramSymbol, ProgramSymbols::numberOfEntriesFor(symbolMask + 1)> m_symbolEntries { };
     ProgramSymbols m_symbols { m_symbolEntries.data(), symbolMask, 0 };
@@ -1571,7 +1584,7 @@ static void testFieldsFoundInFieldTable()
 static void testInstructionsOfStoreUnderNameThatLayoutLacks()
 {
 #if AOT_STUB_RUNNER_COUNTS_INSTRUCTIONS && CPU(X86_64) && !ASSERT_ENABLED
-    constexpr uint32_t budget = 143;
+    constexpr uint32_t budget = 142;
     PropertyStores stores;
     FieldTable table(stores);
     stores.clearCaches();
@@ -2034,6 +2047,72 @@ static void testFieldsCreatedOutsideTheCellByTheirRecords()
     });
 }
 
+namespace {
+
+// Extra properties that hold one value, in the first word of their cell. Their property table lists its name in the wide form: index words of 32 bits.
+struct ExtraPropertiesWithOneName {
+    static constexpr uint32_t sizeOfIndex = 16;
+
+    ExtraPropertiesWithOneName(PropertyStores& stores, uint64_t uid, uint32_t hash)
+        : object(PropertyStores::structureID + static_cast<uint32_t>(structure.address() - stores.structure.address()))
+    {
+        index.at<uint32_t>((hash & (sizeOfIndex - 1)) * sizeof(uint32_t)) = 1;
+        index.at<PropertyTableEntry>(sizeOfIndex * sizeof(uint32_t)) = PropertyTableEntry(std::bit_cast<UniquedStringImpl*>(static_cast<uintptr_t>(uid)), 0, 0);
+        table.at<uint32_t>(PropertyTable::offsetOfIndexSize()) = sizeOfIndex;
+        table.at<uint64_t>(PropertyTable::offsetOfIndexVector()) = index.address();
+        structure.at<uint64_t>(Structure::propertyTableUnsafeOffset()) = table.address();
+        structure.at<uint64_t>(Structure::seenPropertiesOffset()) = uid;
+    }
+
+    FakeObject<sizeOfIndex * sizeof(uint32_t) + sizeof(PropertyTableEntry)> index;
+    FakeObject<sizeof(PropertyTable)> table;
+    FakeObject<sizeof(Structure)> structure;
+    FakePlainObject object;
+};
+
+} // anonymous namespace
+
+static void testKeyedStoresUnderNamesWithEmptySlots()
+{
+    constexpr uint16_t name = PropertyStores::storedName;
+    constexpr uint32_t offsetOfHiddenWord = FakeTypedObject::offsetOfField + sizeof(uint64_t);
+    PropertyStores stores;
+    FieldTable table(stores);
+    const uint64_t before = bitsOf(jsNumber(1));
+    const uint64_t number = bitsOf(jsNumber(42));
+    const uint64_t uid = stores.uidOf(name);
+    FakeObject<sizeof(JSString)> key;
+    key.setHeader(0, StringType);
+    key.at<uint8_t>(JSCell::typeInfoFlagsOffset()) = TypeInfoPerCellBit;
+    key.at<uint64_t>(JSString::offsetOfValue()) = uid;
+    // A stub that took the name for none of the image would find it among the extra properties and store there, beside the field.
+    ExtraPropertiesWithOneName extraProperties(stores, uid, PropertyStores::hashOf(name));
+    stores.structure.at<uint32_t>(CompiledStructure::offsetOfExtraPropertiesSlot()) = SlotData::create(offsetOfHiddenWord, SlotRepresentation::Cell32).encoded();
+    const uint32_t hiddenWord = MarkedBlockCage::encode(stores.runner.instance().cellCageBase, std::bit_cast<void*>(extraProperties.object.address()));
+
+    for (PutMode mode : allPutModes) {
+        StubKey stub = mode == PutMode::Define ? defineByValCached() : putByValCached(mode);
+        Entry cachingOperation = mode == PutMode::Define ? Entry::operationAOTDefineField : mode == PutMode::Strict ? Entry::operationAOTPutByValAndCache : Entry::operationAOTPutByValAndCacheSloppy;
+
+        stores.setSlotIsFilled(name, false);
+        for (uint32_t shape : { FieldTable::shapeThatTakesAnyValue, FieldTable::shapeWithoutTheNames }) {
+            FakeObjectWithShape object(shape, before, orderWordHasExtraProperties);
+            object.at<uint32_t>(offsetOfHiddenWord) = hiddenWord;
+            checkKeyedStoreLeftTo(stores, stub, cachingOperation, object, key.address(), number);
+            checkOnlyWordChanged(extraProperties.object, -1, number);
+            AOT_TEST_CHECK(!stores.uidOf(name));
+        }
+
+        // With the uid in its slot the stub knows the name, and that an object of this shape has no field of it.
+        stores.setSlotIsFilled(name, true);
+        FakeObjectWithShape object(FieldTable::shapeWithoutTheNames, before, orderWordHasExtraProperties);
+        object.at<uint32_t>(offsetOfHiddenWord) = hiddenWord;
+        AOT_TEST_CHECK(!stores.runner.run(stub, { object.address(), key.address(), number }).calledOperation && object.field() == before);
+        checkOnlyWordChanged(extraProperties.object, Slot::wordIndexFor(0), number);
+        extraProperties.object.word(Slot::wordIndexFor(0)) = untouched;
+    }
+}
+
 std::span<const NativeTest> stubPropertyStoreTests()
 {
     static constexpr NativeTest tests[] = {
@@ -2070,6 +2149,7 @@ std::span<const NativeTest> stubPropertyStoreTests()
         { "stubs/put-by-id/fields-created-outside-the-cell-by-their-records"_s, ImageTests::whenExecutable<testFieldsCreatedOutsideTheCellByTheirRecords> },
         { "stubs/put-by-val/integrity-levels"_s, ImageTests::whenExecutable<testKeyedStoresToObjectsWithIntegrityLevels> },
         { "stubs/put-by-val/symbols-whose-holders-are-prepared"_s, ImageTests::whenExecutable<testKeyedStoresUnderSymbolsWhoseHoldersArePrepared> },
+        { "stubs/put-by-val/a-name-with-an-empty-slot-is-left-to-the-operation"_s, ImageTests::whenExecutable<testKeyedStoresUnderNamesWithEmptySlots> },
     };
     return tests;
 }

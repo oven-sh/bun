@@ -107,7 +107,7 @@ template<typename HashArg> struct ListHashSetTranslator;
  * OrderedHashSet, which is faster and more compact. Use ListHashSet when you need
  * reordering, positional insertion, removal while iterating, or stable value addresses.
  */
-template<typename ValueArg, typename HashArg> class ListHashSet final
+template<typename ValueArg, typename HashArg> class WTF_OWNER_TYPE ListHashSet final
 #if CHECK_HASHTABLE_ITERATORS
     : public ListHashSetLivenessTracker
 #endif

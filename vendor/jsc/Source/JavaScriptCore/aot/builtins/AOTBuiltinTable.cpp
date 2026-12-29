@@ -13,7 +13,7 @@
 #include "AOTInliningAcrossFiles.h"
 #include "AOTRemovableFeature.h"
 #include "AOTVector.h"
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "IdentifierInlines.h"
 #include "VM.h"
 #include <algorithm>
@@ -950,50 +950,49 @@ void BuiltinTable::appendComponent(StringBuilder& text, BuiltinName name) const
         text.append('.', component);
 }
 
-static const Identifier& identifierOfSymbol(VM& vm, WellKnownSymbol symbol)
+static const Identifier& identifierOfSymbol(WellKnownSymbol symbol)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
     switch (symbol) {
     case WellKnownSymbol::AsyncDispose:
-        return names.asyncDisposeSymbol;
+        return Identifiers::asyncDisposeSymbol();
     case WellKnownSymbol::AsyncIterator:
-        return names.asyncIteratorSymbol;
+        return Identifiers::asyncIteratorSymbol();
     case WellKnownSymbol::Dispose:
-        return names.disposeSymbol;
+        return Identifiers::disposeSymbol();
     case WellKnownSymbol::HasInstance:
-        return names.hasInstanceSymbol;
+        return Identifiers::hasInstanceSymbol();
     case WellKnownSymbol::IsConcatSpreadable:
-        return names.isConcatSpreadableSymbol;
+        return Identifiers::isConcatSpreadableSymbol();
     case WellKnownSymbol::Iterator:
-        return names.iteratorSymbol;
+        return Identifiers::iteratorSymbol();
     case WellKnownSymbol::Match:
-        return names.matchSymbol;
+        return Identifiers::matchSymbol();
     case WellKnownSymbol::MatchAll:
-        return names.matchAllSymbol;
+        return Identifiers::matchAllSymbol();
     case WellKnownSymbol::Replace:
-        return names.replaceSymbol;
+        return Identifiers::replaceSymbol();
     case WellKnownSymbol::Search:
-        return names.searchSymbol;
+        return Identifiers::searchSymbol();
     case WellKnownSymbol::Species:
-        return names.speciesSymbol;
+        return Identifiers::speciesSymbol();
     case WellKnownSymbol::Split:
-        return names.splitSymbol;
+        return Identifiers::splitSymbol();
     case WellKnownSymbol::ToPrimitive:
-        return names.toPrimitiveSymbol;
+        return Identifiers::toPrimitiveSymbol();
     case WellKnownSymbol::ToStringTag:
-        return names.toStringTagSymbol;
+        return Identifiers::toStringTagSymbol();
     case WellKnownSymbol::Unscopables:
-        return names.unscopablesSymbol;
+        return Identifiers::unscopablesSymbol();
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-BuiltinName BuiltinTable::nameOf(VM& vm, UniquedStringImpl* key) const
+BuiltinName BuiltinTable::nameOf(VM&, UniquedStringImpl* key) const
 {
     if (!key->isSymbol())
         return textNameOf(key);
     for (const BuiltinSymbolConstant& constant : m_data.names.symbolConstants) {
-        if (identifierOfSymbol(vm, constant.wellKnownSymbol).impl() == key)
+        if (identifierOfSymbol(constant.wellKnownSymbol).impl() == key)
             return constant.name;
     }
     if (!static_cast<SymbolImpl*>(key)->isRegistered())
@@ -1012,10 +1011,10 @@ Identifier BuiltinTable::identifierOf(VM& vm, BuiltinName name) const
     if (!isSymbolName(name))
         return Identifier::fromString(vm, text);
     if (isRegisteredSymbolName(name))
-        return Identifier::fromUid(protect(vm.symbolRegistry())->symbolForKey(String(text)).get());
+        return Identifier::fromUid(SymbolRegistry::symbolForKey(*String(text).impl()).get());
     std::optional<WellKnownSymbol> symbol = wellKnownSymbolOf(name);
     RELEASE_ASSERT(symbol);
-    return identifierOfSymbol(vm, *symbol);
+    return identifierOfSymbol(*symbol);
 }
 
 std::optional<double> BuiltinTable::numberOf(BuiltinID id) const

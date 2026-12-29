@@ -39,7 +39,6 @@
 #include "VM.h"
 #include "YarrJIT.h"
 #include <array>
-#include <mutex>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 
@@ -53,26 +52,41 @@ JITThunks::JITThunks() = default;
 
 JITThunks::~JITThunks() = default;
 
-using SharedCommonThunks = std::array<MacroAssemblerCodeRef<JITThunkPtrTag>, numberOfVMIndependentCommonThunkIDs>;
+using SharedCommonThunks = std::array<MacroAssemblerCodeRef<JITThunkPtrTag>, numberOfVMIndependentEagerCommonThunkIDs>;
 
 NEVER_INLINE static void generateSharedCommonThunks(SharedCommonThunks& thunks)
 {
     JSC_REMOVABLE_DEFINITION(JIT, generateSharedCommonThunks);
     unsigned index = 0;
 #define JSC_DEFINE_SHARED_JIT_THUNK(name, func) thunks[index++] = func();
-JSC_FOR_EACH_VM_INDEPENDENT_COMMON_THUNK(JSC_DEFINE_SHARED_JIT_THUNK)
+JSC_FOR_EACH_VM_INDEPENDENT_EAGER_COMMON_THUNK(JSC_DEFINE_SHARED_JIT_THUNK)
 #undef JSC_DEFINE_SHARED_JIT_THUNK
 }
 
 static const SharedCommonThunks& sharedCommonThunks()
 {
-    static LazyNeverDestroyed<SharedCommonThunks> thunks;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        thunks.construct();
-        generateSharedCommonThunks(thunks.get());
-    });
+    static NeverDestroyed<SharedCommonThunks> thunks = [] {
+        SharedCommonThunks result;
+        generateSharedCommonThunks(result);
+        return result;
+    }();
     return thunks.get();
+}
+
+using VMIndependentThunkGenerator = MacroAssemblerCodeRef<JITThunkPtrTag> (*)();
+
+NEVER_INLINE static VMIndependentThunkGenerator generatorForSharedLazyCommonThunk(CommonJITThunkID thunkID)
+{
+    JSC_REMOVABLE_DEFINITION(JIT, generatorForSharedLazyCommonThunk);
+    switch (thunkID) {
+#define JSC_CASE_COMMON_JIT_THUNK(name, func) \
+    case CommonJITThunkID::name: return func;
+        JSC_FOR_EACH_VM_INDEPENDENT_LAZY_COMMON_THUNK(JSC_CASE_COMMON_JIT_THUNK)
+#undef JSC_CASE_COMMON_JIT_THUNK
+    default:
+        break;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 NEVER_INLINE static ThunkGenerator generatorForLazyCommonThunk(CommonJITThunkID thunkID)
@@ -240,8 +254,10 @@ MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(VM& vm, ThunkGenerator 
 MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(VM& vm, CommonJITThunkID thunkID)
 {
     unsigned index = static_cast<unsigned>(thunkID);
-    if (index < numberOfVMIndependentCommonThunkIDs)
+    if (index < numberOfVMIndependentEagerCommonThunkIDs)
         return sharedCommonThunks()[index];
+    if (index < numberOfVMIndependentCommonThunkIDs)
+        return sharedLazyCommonThunk(thunkID);
     unsigned vmDependentIndex = index - numberOfVMIndependentCommonThunkIDs;
     if (vmDependentIndex < numberOfVMDependentEagerCommonThunkIDs) {
         auto result = m_eagerCommonThunks[vmDependentIndex];
@@ -249,6 +265,27 @@ MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::ctiStub(VM& vm, CommonJITThunkI
         return result;
     }
     return lazyCommonThunk(vm, thunkID);
+}
+
+MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::sharedLazyCommonThunk(CommonJITThunkID thunkID)
+{
+    static NeverDestroyed<std::array<LazyThunk, numberOfVMIndependentLazyCommonThunkIDs>> thunks;
+    auto& thunk = thunks.get()[static_cast<unsigned>(thunkID) - numberOfVMIndependentEagerCommonThunkIDs];
+
+    if (thunk.state.load<MemoryOrder::Acquire>() == LazyThunkState::NotGenerated) {
+        Locker locker { thunk.lock };
+        if (thunk.state.loadRelaxed() == LazyThunkState::NotGenerated) {
+            thunk.codeRef = generatorForSharedLazyCommonThunk(thunkID)();
+            ASSERT(thunk.codeRef);
+            thunk.state.store<MemoryOrder::Release>(LazyThunkState::Generated);
+            return thunk.codeRef;
+        }
+    }
+
+    // Any thread of any VM may have generated it, so we cannot tell whether this thread has
+    // already fenced for it.
+    WTF::crossModifyingCodeFence();
+    return thunk.codeRef;
 }
 
 MacroAssemblerCodeRef<JITThunkPtrTag> JITThunks::lazyCommonThunk(VM& vm, CommonJITThunkID thunkID)

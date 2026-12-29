@@ -246,6 +246,9 @@ if (USE_FRAMEWORK_BUNDLES)
     )
 endif ()
 
+# WebInspectorUI reads InspectorBackendCommands.js from JavaScriptCore_SCRIPTS_DIR.
+list(APPEND JavaScriptCore_SCRIPTS_SOURCES ${JavaScriptCore_DERIVED_SOURCES_DIR}/inspector/InspectorBackendCommands.js)
+
 # The directory flattening performed below mirrors what the Mac port does with private headers.
 foreach(_file ${JavaScriptCore_SCRIPTS_SOURCES})
     get_filename_component(_script "${_file}" NAME)
@@ -372,7 +375,7 @@ if (NOT ENABLE_JIT)
 endif ()
 
 add_custom_command(
-    OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h
+    OUTPUT ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeUtils.h
     MAIN_DEPENDENCY ${JAVASCRIPTCORE_DIR}/b3/air/AirOpcode.opcodes
     DEPENDS ${JAVASCRIPTCORE_DIR}/b3/air/opcode_generator.ts
     COMMAND ${BUN_EXECUTABLE} ${JAVASCRIPTCORE_DIR}/b3/air/opcode_generator.ts ${JAVASCRIPTCORE_DIR}/b3/air/AirOpcode.opcodes VERBATIM
@@ -382,6 +385,7 @@ add_custom_command(
 list(APPEND JavaScriptCore_HEADERS
     ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcode.h
     ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeGenerated.h
+    ${JavaScriptCore_DERIVED_SOURCES_DIR}/AirOpcodeUtils.h
 )
 
 add_custom_command(
@@ -1287,7 +1291,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ClonedArguments.h
     runtime/CodeCache.h
     runtime/CodeSpecializationKind.h
-    runtime/CommonIdentifiers.h
     runtime/CommonSlowPaths.h
     runtime/CommonSlowPathsInlines.h
     runtime/CompilationResult.h
@@ -1405,6 +1408,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ISO8601.h
     runtime/Identifier.h
     runtime/IdentifierInlines.h
+    runtime/Identifiers.h
     runtime/ImplementationVisibility.h
     runtime/ImportMap.h
     runtime/IndexingHeader.h
@@ -1941,6 +1945,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     tools/IntegrityInlines.h
     tools/LLVMProfiling.h
     tools/SourceProfiler.h
+    tools/SourceProfilerTypes.h
     tools/VMInspector.h
     tools/VMInspectorInlines.h
 
@@ -1987,7 +1992,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     wasm/WasmMergedProfile.h
     wasm/WasmModule.h
     wasm/WasmModuleInformation.h
-    wasm/WasmName.h
     wasm/WasmNameSection.h
     wasm/WasmNameSectionParser.h
     wasm/WasmOMGIRGenerator.h

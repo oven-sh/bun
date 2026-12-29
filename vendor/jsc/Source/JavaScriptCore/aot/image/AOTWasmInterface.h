@@ -38,6 +38,7 @@ struct ModuleInformation;
 
 #define FOR_EACH_WASM_IMAGE_CODE_OPERATION(macro) \
     macro(operationWasmToJSException) \
+    macro(operationWasmThrowFromPrologue) \
     macro(operationWasmUnwind) \
     macro(operationWasmThrow) \
     macro(operationWasmRethrow) \

@@ -45,7 +45,6 @@ class VM;
 namespace Wasm {
 
 class EntryPlan;
-class StreamingPlan;
 
 class StreamingCompiler final : public StreamingParserClient, public ThreadSafeRefCounted<StreamingCompiler> {
 public:
@@ -66,8 +65,6 @@ public:
     JS_EXPORT_PRIVATE void fail(JSGlobalObject*, JSValue);
     JS_EXPORT_PRIVATE void cancel();
 
-    void didCompileFunction(StreamingPlan&);
-
     JS_EXPORT_PRIVATE JSGlobalObject* globalObjectIfActive();
 
 private:
@@ -75,15 +72,17 @@ private:
 
     bool didReceiveFunctionData(FunctionCodeIndex, const FunctionData&) final;
     void didFinishParsing() final;
+    void didCompileFunction() WTF_REQUIRES_LOCK(m_lock);
     void didComplete() WTF_REQUIRES_LOCK(m_lock);
     void completeIfNecessary() WTF_REQUIRES_LOCK(m_lock);
     RefPtr<DeferredWorkTimer::Ticket> takeTicketIfActive();
 
     VM& m_vm;
-    CompilerMode m_compilerMode;
+    const CompilerMode m_compilerMode;
+    const ValidationMode m_validationMode;
     bool m_eagerFailed WTF_GUARDED_BY_LOCK(m_lock) { false };
     bool m_finalized WTF_GUARDED_BY_LOCK(m_lock) { false };
-    bool m_threadedCompilationStarted { false };
+    bool m_compilationStarted { false };
     std::optional<WebAssemblyCompileOptions> m_compileOptions WTF_GUARDED_BY_LOCK(m_lock);
     Lock m_lock;
     unsigned m_remainingCompilationRequests { 0 };

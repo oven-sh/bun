@@ -87,7 +87,7 @@ JSValue ScratchRealm::toJSValue(const TypeArena& types, const Operand& operand)
     case PrimitiveKnownToFolding::Kind::Number:
         return jsNumber(primitive.asNumber());
     case PrimitiveKnownToFolding::Kind::Text:
-        return jsString(vm, charactersOf(primitive.asText()));
+        return jsString(vm, charactersOf(primitive.asText()).releaseImpl());
     case PrimitiveKnownToFolding::Kind::Unknown:
         break;
     }
@@ -130,7 +130,7 @@ std::optional<ScratchRealm::Answer> ScratchRealm::call(const TypeArena& types, B
         auto text = asString(result)->value(realm);
         if (scope.exception())
             return std::nullopt;
-        return Answer { { }, text->isolatedCopy(), !mayHaveNarrowParts && (isHeldIn8Bits || !text->containsOnlyLatin1()) };
+        return Answer { { }, String { text->get() }, !mayHaveNarrowParts && (isHeldIn8Bits || !text->get()->containsOnlyLatin1()) };
     }
     if (result.isUndefined())
         return Answer { PrimitiveKnownToFolding::undefined(), { } };

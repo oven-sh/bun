@@ -292,9 +292,9 @@ static void emitCompareWithEntry(StubAssembler& jit, const HashTableRegisters& r
     } else {
         found.append(jit.branchPtr(CCallHelpers::Equal, candidate, Address(key, JSString::offsetOfValue())));
         jit.loadPtr(Address(key, JSString::offsetOfValue()), table);
-        jit.load32(Address(table, StringImpl::flagsOffset()), table);
+        jit.load32(Address(table, StringImpl::hashAndFlagsOffset()), table);
     }
-    jit.xor32(Address(candidate, StringImpl::flagsOffset()), table);
+    jit.xor32(Address(candidate, StringImpl::hashAndFlagsOffset()), table);
     search.needsCharacters.append(jit.branch32(CCallHelpers::Below, table, TrustedImm32(1 << StringImpl::s_flagCount)));
     emitReloadTable(jit, registers);
 }
@@ -372,7 +372,7 @@ static void emitCompareCharactersOfSubstring(StubAssembler& jit, const HashTable
     needsCharacters.link(&jit);
     jit.load32(Address(candidate, StringImpl::lengthMemoryOffset()), length);
     exits.unknown.append(jit.branch32(CCallHelpers::NotEqual, length, Address(registers.key, JSRopeString::offsetOfLength())));
-    exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(candidate, StringImpl::dataOffset()), candidate);
     emitLoadCharactersOfSubstring(jit, registers.key, registers.hash, registers.cursor);
     emitCompareLatin1Characters(jit, candidate, registers.hash, length, registers.cursor, registers.keys, areSame, exits.unknown);
@@ -403,8 +403,8 @@ static void emitCompareCharactersOfKey(StubAssembler& jit, const HashTableRegist
     JumpList hasWideCharacters;
     jit.load32(Address(candidate, StringImpl::lengthMemoryOffset()), length);
     exits.unknown.append(jit.branch32(CCallHelpers::NotEqual, length, Address(impl, StringImpl::lengthMemoryOffset())));
-    hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
-    hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(candidate, StringImpl::dataOffset()), candidate);
     jit.loadPtr(Address(impl, StringImpl::dataOffset()), impl);
     emitCompareLatin1Characters(jit, candidate, impl, length, registers.cursor, registers.keys, areSame, exits.unknown);
@@ -434,12 +434,12 @@ static void emitCompareCharactersInImage(StubAssembler& jit, const HashTableRegi
     jit.load32(Address(candidate, StringImpl::lengthMemoryOffset()), length);
     if (keyIsSubstring) {
         exits.unknown.append(jit.branch32(CCallHelpers::NotEqual, length, Address(registers.key, JSRopeString::offsetOfLength())));
-        exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     } else {
         jit.loadPtr(Address(registers.key, JSString::offsetOfValue()), impl);
         exits.unknown.append(jit.branch32(CCallHelpers::NotEqual, length, Address(impl, StringImpl::lengthMemoryOffset())));
-        hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
-        hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(candidate, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        hasWideCharacters.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         jit.loadPtr(Address(impl, StringImpl::dataOffset()), impl);
     }
     jit.loadPtr(Address(candidate, StringImpl::dataOffset()), candidate);
@@ -969,7 +969,7 @@ static void emitFindStringKey(StubAssembler& jit, const HashTableRegisters& regi
 
     jit.loadPtr(Address(registers.key, JSString::offsetOfValue()), impl);
     Jump isRope = jit.branchTestPtr(CCallHelpers::NonZero, impl, TrustedImm32(JSString::isRopeInPointer));
-    jit.load32(Address(impl, StringImpl::flagsOffset()), hash);
+    jit.load32(Address(impl, StringImpl::hashAndFlagsOffset()), hash);
     jit.urshift32(TrustedImm32(StringImpl::s_flagCount), hash);
 #if CPU(X86_64)
     Jump isNotHashed = Jump(jit.m_assembler.jCC(X86Assembler::ConditionE));
@@ -1003,7 +1003,7 @@ static void emitFindStringKey(StubAssembler& jit, const HashTableRegisters& regi
         }
         // The base may be 16-bit by now: a string that is atomized adopts the atom's characters.
         emitLoadImplOfBaseOfSubstring(jit, registers.key, impl, registers.cursor);
-        exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+        exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
         HashTableLookup lookupOfSubstring = lookup;
         lookupOfSubstring.keyIsSubstring = true;
         emitReloadTable(jit, registers);
@@ -1099,7 +1099,7 @@ void emitFindLatin1CharactersInHashTable(StubAssembler& jit, const HashTableRegi
     const GPRReg other = registers.candidate;
     JumpList areSame;
     search.needsCharacters.link(&jit);
-    exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(other, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    exits.unknown.append(jit.branchTest32(CCallHelpers::Zero, Address(other, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.loadPtr(Address(other, StringImpl::dataOffset()), other);
     jit.move(length, table);
     emitCompareLatin1Characters(jit, other, characters, table, registers.hash, registers.cursor, areSame, exits.unknown);

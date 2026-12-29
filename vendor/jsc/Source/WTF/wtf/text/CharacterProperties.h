@@ -28,6 +28,7 @@
 #include <unicode/uchar.h>
 #include <unicode/uscript.h>
 #include <wtf/text/StringCommon.h>
+#include <wtf/unicode/CharacterNames.h>
 
 namespace WTF {
 
@@ -181,8 +182,13 @@ inline bool isLetterOrSymbolModifier(char32_t character)
     return category == U_MODIFIER_SYMBOL || category == U_MODIFIER_LETTER;
 }
 
+NODELETE WTF_EXPORT_PRIVATE bool isCJKIdeograph(char32_t);
+NODELETE WTF_EXPORT_PRIVATE bool isCJKIdeographOrSymbol(char32_t);
+
 } // namespace WTF
 
+using WTF::isCJKIdeograph;
+using WTF::isCJKIdeographOrSymbol;
 using WTF::isEmojiGroupCandidate;
 using WTF::isEmojiFitzpatrickModifier;
 using WTF::isVariationSelector;

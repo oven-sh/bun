@@ -17,18 +17,24 @@
 #include "AOTLoadedProgramTestSupport.h"
 #include "AOTModuleHost.h"
 #include "AOTNumbering.h"
+#include "AOTOperationCallScope.h"
 #include "AOTProgramFile.h"
+#include "AOTProgramIdentifiers.h"
 #include "AOTProgramTables.h"
 #include "AOTRegExpCompiler.h"
 #include "AOTRegExpRequests.h"
+#include "AOTSchemaRuntimeOperations.h"
 #include "AOTStages.h"
 #include "AOTVector.h"
 #include "AOTWasmInterface.h"
 #include "ErrorInstance.h"
+#include "FreeList.h"
 #include "GlobalObjectMethodTable.h"
 #include "JSCInlines.h"
 #include "JSGlobalObject.h"
 #include "JSLock.h"
+#include "LocalAllocator.h"
+#include "ObjectConstructor.h"
 #include "TopExceptionScope.h"
 #include "VM.h"
 #include <algorithm>
@@ -45,6 +51,7 @@
 #include <wtf/HexNumber.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Threading.h>
+#include <wtf/text/AtomStringImpl.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -411,6 +418,246 @@ static void testRealmAfterRetiredRealm(LoadedProgram& program)
     AOT_TEST_CHECK(!Instance::of(createRealmWithHostOf(program)));
 }
 
+// Only this program has the names of its four fields: none is a static atom of the engine or a name of the BuiltinTable, so no start of a VM makes
+// the atom of one or fills its slot in the image. Each test below runs in a process of its own and is the first there to ask under a name.
+static constexpr ASCIILiteral literalThatNamesAField = "literalThatNamesAField"_s;
+static constexpr ASCIILiteral fieldWithALongName = "fieldWithALongName"_s;
+static constexpr ASCIILiteral firstFieldNothingUses = "firstFieldNothingUses"_s;
+static constexpr ASCIILiteral secondFieldNothingUses = "secondFieldNothingUses"_s;
+
+static constexpr ASCIILiteral programWithNamesOfItsOwn = R"IR(layout L0 fields=[{key="literalThatNamesAField" declared={type=anything} flags=[IsRequired]}, {key="fieldWithALongName" declared={type=anything} flags=[IsRequired]}, {key="firstFieldNothingUses" declared={type=anything} flags=[IsRequired]}, {key="secondFieldNothingUses" declared={type=anything} flags=[IsRequired]}]
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="registry" [isFreeName]
+    v2 = NewClosure function=f1
+    PropSet v1, v2 key="returnLiteral" mode=Strict
+    v4 = NewClosure function=f2
+    PropSet v1, v4 key="makeRecord" mode=Strict
+    v6 = NewClosure function=f3
+    PropSet v1, v6 key="readByKey" mode=Strict
+    Return
+}
+function f1 name="returnLiteral" results=[{type=anything}] {
+    v0 = String string="literalThatNamesAField"
+    Return v0
+}
+function f2 name="makeRecord" parameters=[{type=anything}, {type=anything}, {type=anything}, {type=anything}] results=[{type=anything}] {
+    v4 = NewObject -, v0, v1, v2, v3 layout=L0 fields=[0, 1, 2, 3]
+    v5 = FinishObject v4
+    Return v5
+}
+function f3 name="readByKey" parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+    v2 = ElemGet v0, v1
+    Return v2
+}
+)IR"_s;
+
+static uint32_t numberOfNameWithoutAtom(ASCIILiteral name)
+{
+    const ImageText& imageText = Image::current()->text();
+    String text { name };
+    std::optional<uint32_t> number = imageText.numberOfText(text, text.hash());
+    AOT_TEST_CHECK(number && imageText.hasCharacters(*number));
+    AOT_TEST_CHECK(!imageText.tryGetUid(*number) && !AtomStringImpl::lookUp(name.span8()));
+    return *number;
+}
+
+static JSString* createKeyWithoutAtom(VM& vm, ASCIILiteral name)
+{
+    numberOfNameWithoutAtom(name);
+    return jsString(vm, RefPtr<StringImpl> { StringImpl::create(name.span8()) });
+}
+
+static JSObject* functionsOfProgram(JSGlobalObject* realm)
+{
+    VM& vm = realm->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* registry = constructEmptyObject(realm);
+    realm->putDirect(vm, Identifier::fromString(vm, "registry"_s), registry);
+    evaluateModuleSynchronously(realm, ModuleID(0u));
+    AOT_TEST_CHECK(!scope.exception());
+    return registry;
+}
+
+static JSValue callFunctionOfProgram(JSGlobalObject* realm, JSObject* functions, ASCIILiteral name, std::initializer_list<JSValue> arguments = { })
+{
+    VM& vm = realm->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue function = functions->getDirect(vm, Identifier::fromString(vm, name));
+    AOT_TEST_CHECK(function && function.isCallable());
+    MarkedArgumentBuffer list;
+    for (JSValue argument : arguments)
+        list.append(argument);
+    JSValue result = JSC::call(realm, function, list, "the program stores its functions"_s);
+    AOT_TEST_CHECK(!scope.exception());
+    return result;
+}
+
+static JSObject* makeRecord(JSGlobalObject* realm, JSObject* functions)
+{
+    JSValue record = callFunctionOfProgram(realm, functions, "makeRecord"_s, { jsNumber(1), jsNumber(2), jsNumber(3), jsNumber(4) });
+    AOT_TEST_CHECK(record.isObject());
+    return asObject(record);
+}
+
+// Fails if the slot of a name owns no reference to its atom: the atom then dies with the cell of the VM that ended.
+static void testSlotOutlivesVM(LoadedProgram& program)
+{
+    // A thread of WTF can have less stack than a VM with an image keeps from its program.
+    constexpr size_t sizeOfStack = 4 * MB;
+    const ImageText& imageText = Image::current()->text();
+    uint32_t number = numberOfNameWithoutAtom(literalThatNamesAField);
+    Thread::create("AOT slot test"_s, [&] {
+        RefPtr<VM> vm = VM::create();
+        JSLockHolder locker(*vm);
+        JSGlobalObject* realm = createRealmWithHostOf(program, *vm);
+        AOT_TEST_CHECK(Instance::of(realm));
+        JSObject* functions = functionsOfProgram(realm);
+        // The slot is empty, so the stub leaves the cell of the literal to C++, which makes the atom and fills the slot.
+        AOT_TEST_CHECK(!imageText.tryGetUid(number));
+        JSValue literal = callFunctionOfProgram(realm, functions, "returnLiteral"_s);
+        AOT_TEST_CHECK(literal.isString());
+        StringImpl* text = asString(literal)->tryGetValueImpl();
+        AOT_TEST_CHECK(text && text == imageText.tryGetUid(number));
+        vm->heap.collectNow(Sync, CollectionScope::Full);
+        vm = nullptr;
+    }, ThreadType::Unknown, Thread::defaultQOS, Thread::defaultSchedulingPolicy, StackAllocationSpecification::RequestSize(sizeOfStack))->waitForCompletion();
+
+    VM& vm = program.vm();
+    UniquedStringImpl* uid = vm.aotState().identifiers->uid(number);
+    AOT_TEST_CHECK(uid && uid->isAtom() && StringView { *uid } == literalThatNamesAField);
+    AOT_TEST_CHECK(Identifier::fromString(vm, literalThatNamesAField).impl() == uid);
+}
+
+static bool hasStringCellAtHand(LoadedProgram& program)
+{
+    void* allocator = program.instance().runtime.constants.stringAllocator;
+    return std::bit_cast<FreeList*>(static_cast<char*>(allocator) + LocalAllocator::offsetOfFreeList())->allocationWillSucceed();
+}
+
+// Fails if the image counts the atom that it makes for a name: every thread that uses the name would then write the one count.
+static void testAtomMadeForNameIsNeverCounted(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    uint32_t number = numberOfNameWithoutAtom(literalThatNamesAField);
+    UniquedStringImpl* uid = vm.aotState().identifiers->uid(number);
+    AOT_TEST_CHECK(uid && uid->isAtom() && uid->isStatic() && StringView { *uid } == literalThatNamesAField);
+    AOT_TEST_CHECK(AtomStringImpl::lookUp(literalThatNamesAField.span8()).get() == uid);
+    uint32_t countBefore = uid->refCount();
+    {
+        Identifier name = Identifier::fromUid(vm, uid);
+        String copy { name.impl() };
+        AOT_TEST_CHECK(uid->refCount() == countBefore);
+    }
+    AOT_TEST_CHECK(uid->refCount() == countBefore);
+}
+
+// Fails if the stub that makes the cell of a string constant stores the atom of a name into the cell without counting a reference for it.
+static void testCellOfNameCountsItsReference(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    JSGlobalObject* realm = program.realm();
+    const ImageText& imageText = Image::current()->text();
+    uint32_t number = numberOfNameWithoutAtom(literalThatNamesAField);
+    JSObject* functions = functionsOfProgram(realm);
+    AOT_TEST_CHECK(!imageText.tryGetUid(number));
+    // An atom that the image makes is never counted. One that the process had before the first use is, and the slot takes that one.
+    Ref<AtomStringImpl> atomOfProcess = AtomStringImpl::add(literalThatNamesAField.span8()).releaseNonNull();
+    // The stub makes the cell only of a slot that is filled, and only while the allocator has a cell at hand. Else C++ makes it, and C++ counts.
+    UniquedStringImpl* uid = vm.aotState().identifiers->uid(number);
+    AOT_TEST_CHECK(uid == atomOfProcess.ptr() && !uid->isStatic() && imageText.tryGetUid(number) == uid);
+    DeferGC deferGC(vm);
+    while (!hasStringCellAtHand(program))
+        jsNontrivialString(vm, "a string that takes a cell"_s);
+
+    uint32_t countBefore = uid->refCount();
+    JSValue literal = callFunctionOfProgram(realm, functions, "returnLiteral"_s);
+    AOT_TEST_CHECK(literal.isString() && asString(literal)->tryGetValueImpl() == uid);
+    AOT_TEST_CHECK(uid->refCount() == countBefore + 1);
+}
+
+static String textAround(ASCIILiteral name, unsigned offset, unsigned length)
+{
+    constexpr ASCIILiteral filler = "----------------------------------------------------------------"_s;
+    unsigned lengthOfName = static_cast<unsigned>(name.length());
+    AOT_TEST_CHECK(offset + lengthOfName <= length && length <= filler.length());
+    return makeString(StringView { filler }.left(offset), name, StringView { filler }.left(length - offset - lengthOfName));
+}
+
+static void checkKeyThatSharesLongerStringIsNotKept(LoadedProgram& program, ASCIILiteral name, JSValue valueOfField, const Invocable<JSValue(JSString*)> auto& ask)
+{
+    constexpr unsigned lengthOfLongerString = 64;
+    constexpr unsigned offsetOfKey = 16;
+    VM& vm = program.vm();
+    uint32_t number = numberOfNameWithoutAtom(name);
+    String longer = textAround(name, offsetOfKey, lengthOfLongerString);
+    Ref part = StringImpl::createSubstringSharingImpl(*longer.impl(), offsetOfKey, static_cast<unsigned>(name.length()));
+    AOT_TEST_CHECK(part->isSubString() && !part->isAtom());
+    JSString* key = jsNontrivialString(vm, part.ptr());
+
+    AOT_TEST_CHECK(ask(key) == valueOfField);
+
+    UniquedStringImpl* uid = vm.aotState().identifiers->uid(number);
+    AOT_TEST_CHECK(uid != part.ptr() && key->tryGetValueImpl() == uid);
+    AOT_TEST_CHECK(AtomStringImpl::ownsCharacters(*uid));
+}
+
+// Fails if the key's own string becomes the atom of the name: the slot then keeps that string for good, and the longer one that it shares.
+static void testKeyThatSharesLongerStringIsNotKept(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    JSGlobalObject* realm = program.realm();
+    JSObject* functions = functionsOfProgram(realm);
+    JSObject* record = makeRecord(realm, functions);
+
+    // Compiled code asks the leaf operation first, and what the leaf asks the image makes the image's atom of the name.
+    checkKeyThatSharesLongerStringIsNotKept(program, fieldWithALongName, jsNumber(2), [&](JSString* key) {
+        return callFunctionOfProgram(realm, functions, "readByKey"_s, { record, key });
+    });
+    // Asked without the leaf, the operation makes an atom of the key's string. The atom table gives a string that shares another one a new atom,
+    // with a copy of the characters (AtomStringImpl::ownsCharacters()).
+    checkKeyThatSharesLongerStringIsNotKept(program, firstFieldNothingUses, jsNumber(3), [&](JSString* key) {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        auto read = callOperationFromTest(vm, operationAOTGetByValAndCache, &program.instance(), JSValue::encode(record), JSValue::encode(key));
+        AOT_TEST_CHECK(!scope.exception() && !read.exception);
+        return JSValue::decode(read.value);
+    });
+    // A store asked without the leaf has a line of its own that makes an atom of the key's string, in putByValAndCache().
+    checkKeyThatSharesLongerStringIsNotKept(program, secondFieldNothingUses, jsNumber(7), [&](JSString* key) {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+        auto stored = callOperationFromTest(vm, operationAOTPutByValAndCache, &program.instance(), JSValue::encode(record), JSValue::encode(key), JSValue::encode(jsNumber(7)));
+        AOT_TEST_CHECK(!scope.exception() && !stored.exception);
+        return callFunctionOfProgram(realm, functions, "readByKey"_s, { record, key });
+    });
+    // The leaf of a store makes the atom at its first ask, where the leaf of a read only looks for one: in nameOfKeyForLeaf().
+    checkKeyThatSharesLongerStringIsNotKept(program, literalThatNamesAField, jsNumber(7), [&](JSString* key) {
+        operationAOTPutByValGeneric(&program.instance(), record, key, JSValue::encode(jsNumber(7)));
+        return callFunctionOfProgram(realm, functions, "readByKey"_s, { record, key });
+    });
+}
+
+// Fails if one of the two operations answers "no property" under a key that has no atom without asking the image of the compiled object.
+static void testKeyWithoutAtomAtSlowOperations(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    JSGlobalObject* realm = program.realm();
+    Instance* instance = &program.instance();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* record = makeRecord(realm, functionsOfProgram(realm));
+
+    // A stub asks a leaf operation first, which makes the atom. These are the operations as the callers that pass no leaf ask them.
+    JSString* keyAskedWithIn = createKeyWithoutAtom(vm, firstFieldNothingUses);
+    auto isIn = callOperationFromTest(vm, operationAOTInByValAndCache, instance, JSValue::encode(record), JSValue::encode(keyAskedWithIn));
+    AOT_TEST_CHECK(!scope.exception() && !isIn.exception && isIn.value == 1);
+
+    JSObject* below = constructEmptyObject(realm, record);
+    JSString* keyReadBelow = createKeyWithoutAtom(vm, secondFieldNothingUses);
+    auto read = callOperationFromTest(vm, operationAOTGetByValAndCache, instance, JSValue::encode(below), JSValue::encode(keyReadBelow));
+    AOT_TEST_CHECK(!scope.exception() && !read.exception && JSValue::decode(read.value) == jsNumber(4));
+}
+
 #if OS(LINUX)
 namespace {
 
@@ -428,6 +675,11 @@ std::span<const NativeTest> programInputTests()
         { "image/instances/second-realm-has-no-instance"_s, runNativeTestWithLoadedProgram<programInputTests, programForOneInstance, testSecondRealmHasNoInstance> },
         { "image/instances/realm-after-collected-realm"_s, runNativeTestWithLoadedProgram<programInputTests, programForOneInstance, testRealmAfterCollectedRealm> },
         { "image/instances/realm-after-retired-realm"_s, runNativeTestWithLoadedProgram<programInputTests, programForOneInstance, testRealmAfterRetiredRealm> },
+        { "image/instances/a-slot-outlives-a-vm"_s, runNativeTestWithLoadedProgram<programInputTests, programWithNamesOfItsOwn, testSlotOutlivesVM> },
+        { "image/instances/an-atom-made-for-a-name-is-never-counted"_s, runNativeTestWithLoadedProgram<programInputTests, programWithNamesOfItsOwn, testAtomMadeForNameIsNeverCounted> },
+        { "stubs/constants/a-cell-of-a-name-counts-its-reference"_s, runNativeTestWithLoadedProgram<programInputTests, programWithNamesOfItsOwn, testCellOfNameCountsItsReference> },
+        { "image/instances/a-key-that-shares-a-longer-string-is-not-kept"_s, runNativeTestWithLoadedProgram<programInputTests, programWithNamesOfItsOwn, testKeyThatSharesLongerStringIsNotKept> },
+        { "image/instances/a-key-without-an-atom-at-the-slow-operations"_s, runNativeTestWithLoadedProgram<programInputTests, programWithNamesOfItsOwn, testKeyWithoutAtomAtSlowOperations> },
 #if OS(LINUX)
 #endif
 #if ENABLE(WEBASSEMBLY_OMGJIT)

@@ -34,7 +34,6 @@
 #include "WasmOMGIRGenerator.h"
 #include <optional>
 #include <wtf/Bag.h>
-#include <wtf/CrossThreadCopier.h>
 #include <wtf/SharedTask.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include <wtf/Vector.h>
@@ -67,7 +66,7 @@ public:
     void setMode(MemoryMode mode) { m_mode = mode; }
     ALWAYS_INLINE MemoryMode mode() const { return m_mode; }
 
-    String errorMessage() const { return crossThreadCopy(m_errorMessage); }
+    String errorMessage() const { return m_errorMessage; }
     CompilationError error() const { return m_error; }
 
     [[nodiscard]] bool failed() const { return !m_errorMessage.isNull(); }
@@ -76,6 +75,9 @@ public:
     virtual bool multiThreaded() const = 0;
 
     JS_EXPORT_PRIVATE void waitForCompletion();
+    JS_EXPORT_PRIVATE void runSynchronously();
+    virtual bool prefersSynchronousExecution() const { return false; }
+
     // Returns true if it cancelled the plan.
     bool tryRemoveContextAndCancelIfLast(VM&);
 

@@ -1,0 +1,140 @@
+#!/bin/bash
+# Generates custom availability versions usable by Swift @available attributes,
+# based on build-time conditions. For example:
+#
+#     @available(anyAppleOSAndDownlevels 26.0, *)
+#     public func ...
+#
+# denotes a declaration that shipped on all OS releases that contain anyAppleOSAndDownlevels 26.0.
+# In comparison:
+#
+#     @available(TBA, *)
+#     public func ...
+#
+# denotes a declaration which has not yet shipped in a public OS release. In
+# internal builds, the TBA will be replaced with an actual version number in
+# the module's interface.
+
+for search_path in "${BUILT_PRODUCTS_DIR}" "${SDKROOT}"; do
+    candidate="${search_path}${WK_LIBRARY_HEADERS_FOLDER_PATH}/WebKitAdditions/Scripts/postprocess-framework-headers-definitions"
+    test -f "${candidate}" && source "${candidate}" && break
+done
+
+# The WebKitAdditions code above may set a platform-specific _VERSION variable.
+# If it didn't, use the current deployment target version. The fallback
+# versions for other platforms are not knowable. Set them to the same 9999
+# placeholder that the swift stdlib uses.
+
+if [[ "${WK_PLATFORM_NAME}" == "macosx" ]]; then
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION=${MACOSX_DEPLOYMENT_TARGET}
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+elif [[ "${WK_PLATFORM_NAME}" == "maccatalyst" ]]; then
+    # On Mac Catalyst `LLVM_TARGET_TRIPLE_OS_VERSION` will be in the format `ios{major}.{minor}`.
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION=${LLVM_TARGET_TRIPLE_OS_VERSION#ios}
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+elif [[ "${WK_PLATFORM_NAME}" =~ "iphone" ]]; then
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION=${IPHONEOS_DEPLOYMENT_TARGET}
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+elif [[ "${WK_PLATFORM_NAME}" == xr* || "${PLATFORM_NAME}" == xr* ]]; then
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION=${XROS_DEPLOYMENT_TARGET}
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION="9999"
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+elif [[ "${WK_PLATFORM_NAME}" =~ "watch" ]]; then
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION=${WATCHOS_DEPLOYMENT_TARGET}
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+elif [[ "${WK_PLATFORM_NAME}" =~ "appletv" ]]; then
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION=${TVOS_DEPLOYMENT_TARGET}
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+else
+    [[ -n ${OSX_VERSION} ]] || OSX_VERSION="9999"
+    [[ -n ${XROS_VERSION} ]] || XROS_VERSION="9999"
+    [[ -n ${IOS_VERSION} ]] || IOS_VERSION="9999"
+    [[ -n ${WATCHOS_VERSION} ]] || WATCHOS_VERSION="9999"
+    [[ -n ${TVOS_VERSION} ]] || TVOS_VERSION="9999"
+fi
+
+# Platform version numbers are dynamic: either the release version OR the
+# active deployment target, whichever is lower. This supports building
+# downlevels, where clients can use API that did not officially ship in that
+# release's SDK.
+function macOS {
+    minVersion=$(printf '%s\n' $1 ${MACOSX_DEPLOYMENT_TARGET} | sort -V | head -1)
+    echo macOS ${minVersion}
+}
+
+function iOS {
+    minVersion=$(printf '%s\n' $1 ${LLVM_TARGET_TRIPLE_OS_VERSION#ios} | sort -V | head -1)
+    echo iOS ${minVersion}
+}
+
+function visionOS {
+    minVersion=$(printf '%s\n' $1 ${XROS_DEPLOYMENT_TARGET} | sort -V | head -1)
+    echo visionOS ${minVersion}
+}
+
+function watchOS {
+    minVersion=$(printf '%s\n' $1 ${WATCHOS_DEPLOYMENT_TARGET} | sort -V | head -1)
+    echo watchOS ${minVersion}
+}
+
+function tvOS {
+    minVersion=$(printf '%s\n' $1 ${TVOS_DEPLOYMENT_TARGET} | sort -V | head -1)
+    echo tvOS ${minVersion}
+}
+
+releases="
+# Shipped releases which contribute Swift API.
+anyAppleOSAndDownlevels 14.0: $(macOS 10.16), $(iOS 14.0)
+anyAppleOSAndDownlevels 15.0: $(macOS 12.0), $(iOS 15.0)
+anyAppleOSAndDownlevels 17.0: $(macOS 14.0), $(iOS 17.0), $(visionOS 1.0)
+anyAppleOSAndDownlevels 18.4: $(macOS 15.4), $(iOS 18.4), $(visionOS 2.4)
+anyAppleOSAndDownlevels 26.0: $(macOS 26.0), $(iOS 26.0), $(visionOS 26.0)
+anyAppleOSAndDownlevels 26.4: $(macOS 26.4), $(iOS 26.4), $(visionOS 26.4)
+anyAppleOSAndDownlevels 27.0: $(macOS 27.0), $(iOS 27.0), $(visionOS 27.0)
+
+# Shipped releases which contribute Swift SPI on watchOS and tvOS.
+watchOSAndOpenSource 26.0: $(watchOS 26.0)
+watchOSAndOpenSource 26.4: $(watchOS 26.4)
+watchOSAndOpenSource 27.0: $(watchOS 27.0)
+watchOSAndOpenSource 27.3: $(watchOS 27.3)
+tvOSAndOpenSource 26.0: $(tvOS 26.0)
+tvOSAndOpenSource 26.4: $(tvOS 26.4)
+tvOSAndOpenSource 27.0: $(tvOS 27.0)
+tvOSAndOpenSource 27.3: $(tvOS 27.3)
+
+# Upcoming API, release version unspecified.
+TBA: macOS ${OSX_VERSION}, iOS ${IOS_VERSION}, visionOS ${XROS_VERSION}
+
+# Upcoming SPI on watchOS and tvOS, release version unspecified.
+watchOSAndOpenSourceTBA: watchOS ${WATCHOS_VERSION}
+tvOSAndOpenSourceTBA: tvOS ${TVOS_VERSION}
+
+# Legacy platform-specific versions that work like WebKit's ObjC availability
+# versions.
+WK_IOS_TBA: iOS ${IOS_VERSION}
+WK_MAC_TBA: macOS ${OSX_VERSION}
+WK_XROS_TBA: visionOS ${XROS_VERSION}
+"
+
+# Turn the release table into compiler arguments.
+echo "${releases}" | while read line; do
+    [[ -n "${line}" && "${line}" != \#* ]] || continue
+    echo "-Xfrontend -define-availability -Xfrontend \"${line}\""
+done | tee "${SCRIPT_OUTPUT_FILE_0}"

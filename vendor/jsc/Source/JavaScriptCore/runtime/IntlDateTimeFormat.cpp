@@ -203,7 +203,7 @@ Vector<String> IntlDateTimeFormat::localeData(const String& locale, RelevantExte
     switch (key) {
     case RelevantExtensionKey::Ca: {
         UErrorCode status = U_ZERO_ERROR;
-        auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", makeLossyASCIICString(locale).data(), false, &status));
+        auto calendars = std::unique_ptr<UEnumeration, ICUDeleter<uenum_close>>(ucal_getKeywordValuesForLocale("calendar", makeASCIICString(locale).data(), false, &status));
         ASSERT(U_SUCCESS(status));
 
         int32_t nameLength;
@@ -752,7 +752,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
     if (canCache) {
         IntlDateTimeFormatImplKey key { .locales = std::nullopt, .required = required, .defaults = defaults, .timeZoneID = WTF::lastTimeZoneID() };
         if (locales.isString()) {
-            key.locales = asString(locales)->value(globalObject);
+            key.locales = asString(locales)->value(globalObject)->get();
             RETURN_IF_EXCEPTION(scope, void());
         }
         if (auto cachedImpl = vm.intlCache().findCachedDateTimeFormatImpl(key)) {
@@ -773,10 +773,10 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
 
     ResolveLocaleOptions localeOptions;
 
-    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, vm.propertyNames->localeMatcher, { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
+    LocaleMatcher localeMatcher = intlOption<LocaleMatcher>(globalObject, options, Identifiers::localeMatcherAtom(), { { "lookup"_s, LocaleMatcher::Lookup }, { "best fit"_s, LocaleMatcher::BestFit } }, "localeMatcher must be either \"lookup\" or \"best fit\""_s, LocaleMatcher::BestFit);
     RETURN_IF_EXCEPTION(scope, void());
 
-    String calendar = intlStringOption(globalObject, options, vm.propertyNames->calendar, { }, { }, { });
+    String calendar = intlStringOption(globalObject, options, Identifiers::calendarAtom(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, void());
     if (!calendar.isNull()) {
         if (!isUnicodeLocaleIdentifierType(calendar)) [[unlikely]] {
@@ -786,7 +786,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Ca)] = calendar.convertToASCIILowercase();
     }
 
-    String numberingSystem = intlStringOption(globalObject, options, vm.propertyNames->numberingSystem, { }, { }, { });
+    String numberingSystem = intlStringOption(globalObject, options, Identifiers::numberingSystemAtom(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, void());
     if (!numberingSystem.isNull()) {
         if (!isUnicodeLocaleIdentifierType(numberingSystem)) [[unlikely]] {
@@ -796,10 +796,10 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         localeOptions[static_cast<unsigned>(RelevantExtensionKey::Nu)] = numberingSystem;
     }
 
-    TriState hour12 = intlBooleanOption(globalObject, options, vm.propertyNames->hour12);
+    TriState hour12 = intlBooleanOption(globalObject, options, Identifiers::hour12Atom());
     RETURN_IF_EXCEPTION(scope, void());
 
-    HourCycle hourCycle = intlOption<HourCycle>(globalObject, options, vm.propertyNames->hourCycle, { { "h11"_s, HourCycle::H11 }, { "h12"_s, HourCycle::H12 }, { "h23"_s, HourCycle::H23 }, { "h24"_s, HourCycle::H24 } }, "hourCycle must be \"h11\", \"h12\", \"h23\", or \"h24\""_s, HourCycle::None);
+    HourCycle hourCycle = intlOption<HourCycle>(globalObject, options, Identifiers::hourCycleAtom(), { { "h11"_s, HourCycle::H11 }, { "h12"_s, HourCycle::H12 }, { "h23"_s, HourCycle::H23 }, { "h24"_s, HourCycle::H24 } }, "hourCycle must be \"h11\", \"h12\", \"h23\", or \"h24\""_s, HourCycle::None);
     RETURN_IF_EXCEPTION(scope, void());
     if (hour12 == TriState::Indeterminate) {
         if (hourCycle != HourCycle::None)
@@ -853,12 +853,12 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
         if (!impl->m_numberingSystem.isNull())
             localeBuilder.append("-nu-"_s, impl->m_numberingSystem);
     }
-    impl->m_dataLocaleWithExtensions = makeLossyASCIICString(localeBuilder.toString());
+    impl->m_dataLocaleWithExtensions = makeASCIICString(localeBuilder.toString());
     const ASCIICString& dataLocaleWithExtensions = impl->m_dataLocaleWithExtensions;
 
     JSValue tzValue = jsUndefined();
     if (options) {
-        tzValue = options->get(globalObject, vm.propertyNames->timeZone);
+        tzValue = options->get(globalObject, Identifiers::timeZoneAtom());
         RETURN_IF_EXCEPTION(scope, void());
     }
     if (!toLocaleStringTimeZone.isNull()) {
@@ -886,7 +886,7 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
             String message = tryMakeString("invalid time zone: "_s, originalTz);
             if (!message)
                 message = "invalid time zone"_s;
-            throwRangeError(globalObject, scope, message);
+            throwRangeError(globalObject, scope, message.impl());
             return;
         }
     } else {
@@ -896,48 +896,48 @@ void IntlDateTimeFormat::initializeDateTimeFormat(JSGlobalObject* globalObject, 
     impl->m_timeZone = tz;
     impl->m_timeZoneForResolvedOptions = WTF::move(tzForResolvedOptions);
 
-    Weekday weekday = intlOption<Weekday>(globalObject, options, vm.propertyNames->weekday, { { "narrow"_s, Weekday::Narrow }, { "short"_s, Weekday::Short }, { "long"_s, Weekday::Long } }, "weekday must be \"narrow\", \"short\", or \"long\""_s, Weekday::None);
+    Weekday weekday = intlOption<Weekday>(globalObject, options, Identifiers::weekdayAtom(), { { "narrow"_s, Weekday::Narrow }, { "short"_s, Weekday::Short }, { "long"_s, Weekday::Long } }, "weekday must be \"narrow\", \"short\", or \"long\""_s, Weekday::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Era era = intlOption<Era>(globalObject, options, vm.propertyNames->era, { { "narrow"_s, Era::Narrow }, { "short"_s, Era::Short }, { "long"_s, Era::Long } }, "era must be \"narrow\", \"short\", or \"long\""_s, Era::None);
+    Era era = intlOption<Era>(globalObject, options, Identifiers::eraAtom(), { { "narrow"_s, Era::Narrow }, { "short"_s, Era::Short }, { "long"_s, Era::Long } }, "era must be \"narrow\", \"short\", or \"long\""_s, Era::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Year year = intlOption<Year>(globalObject, options, vm.propertyNames->year, { { "2-digit"_s, Year::TwoDigit }, { "numeric"_s, Year::Numeric } }, "year must be \"2-digit\" or \"numeric\""_s, Year::None);
+    Year year = intlOption<Year>(globalObject, options, Identifiers::yearAtom(), { { "2-digit"_s, Year::TwoDigit }, { "numeric"_s, Year::Numeric } }, "year must be \"2-digit\" or \"numeric\""_s, Year::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Month month = intlOption<Month>(globalObject, options, vm.propertyNames->month, { { "2-digit"_s, Month::TwoDigit }, { "numeric"_s, Month::Numeric }, { "narrow"_s, Month::Narrow }, { "short"_s, Month::Short }, { "long"_s, Month::Long } }, "month must be \"2-digit\", \"numeric\", \"narrow\", \"short\", or \"long\""_s, Month::None);
+    Month month = intlOption<Month>(globalObject, options, Identifiers::monthAtom(), { { "2-digit"_s, Month::TwoDigit }, { "numeric"_s, Month::Numeric }, { "narrow"_s, Month::Narrow }, { "short"_s, Month::Short }, { "long"_s, Month::Long } }, "month must be \"2-digit\", \"numeric\", \"narrow\", \"short\", or \"long\""_s, Month::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Day day = intlOption<Day>(globalObject, options, vm.propertyNames->day, { { "2-digit"_s, Day::TwoDigit }, { "numeric"_s, Day::Numeric } }, "day must be \"2-digit\" or \"numeric\""_s, Day::None);
+    Day day = intlOption<Day>(globalObject, options, Identifiers::dayAtom(), { { "2-digit"_s, Day::TwoDigit }, { "numeric"_s, Day::Numeric } }, "day must be \"2-digit\" or \"numeric\""_s, Day::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    DayPeriod dayPeriod = intlOption<DayPeriod>(globalObject, options, vm.propertyNames->dayPeriod, { { "narrow"_s, DayPeriod::Narrow }, { "short"_s, DayPeriod::Short }, { "long"_s, DayPeriod::Long } }, "dayPeriod must be \"narrow\", \"short\", or \"long\""_s, DayPeriod::None);
+    DayPeriod dayPeriod = intlOption<DayPeriod>(globalObject, options, Identifiers::dayPeriodAtom(), { { "narrow"_s, DayPeriod::Narrow }, { "short"_s, DayPeriod::Short }, { "long"_s, DayPeriod::Long } }, "dayPeriod must be \"narrow\", \"short\", or \"long\""_s, DayPeriod::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Hour hour = intlOption<Hour>(globalObject, options, vm.propertyNames->hour, { { "2-digit"_s, Hour::TwoDigit }, { "numeric"_s, Hour::Numeric } }, "hour must be \"2-digit\" or \"numeric\""_s, Hour::None);
+    Hour hour = intlOption<Hour>(globalObject, options, Identifiers::hourAtom(), { { "2-digit"_s, Hour::TwoDigit }, { "numeric"_s, Hour::Numeric } }, "hour must be \"2-digit\" or \"numeric\""_s, Hour::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Minute minute = intlOption<Minute>(globalObject, options, vm.propertyNames->minute, { { "2-digit"_s, Minute::TwoDigit }, { "numeric"_s, Minute::Numeric } }, "minute must be \"2-digit\" or \"numeric\""_s, Minute::None);
+    Minute minute = intlOption<Minute>(globalObject, options, Identifiers::minuteAtom(), { { "2-digit"_s, Minute::TwoDigit }, { "numeric"_s, Minute::Numeric } }, "minute must be \"2-digit\" or \"numeric\""_s, Minute::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    Second second = intlOption<Second>(globalObject, options, vm.propertyNames->second, { { "2-digit"_s, Second::TwoDigit }, { "numeric"_s, Second::Numeric } }, "second must be \"2-digit\" or \"numeric\""_s, Second::None);
+    Second second = intlOption<Second>(globalObject, options, Identifiers::secondAtom(), { { "2-digit"_s, Second::TwoDigit }, { "numeric"_s, Second::Numeric } }, "second must be \"2-digit\" or \"numeric\""_s, Second::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    unsigned fractionalSecondDigits = intlNumberOption(globalObject, options, vm.propertyNames->fractionalSecondDigits, 1, 3, 0);
+    unsigned fractionalSecondDigits = intlNumberOption(globalObject, options, Identifiers::fractionalSecondDigitsAtom(), 1, 3, 0);
     RETURN_IF_EXCEPTION(scope, void());
 
-    TimeZoneName timeZoneName = intlOption<TimeZoneName>(globalObject, options, vm.propertyNames->timeZoneName, { { "short"_s, TimeZoneName::Short }, { "long"_s, TimeZoneName::Long }, { "shortOffset"_s, TimeZoneName::ShortOffset }, { "longOffset"_s, TimeZoneName::LongOffset }, { "shortGeneric"_s, TimeZoneName::ShortGeneric}, { "longGeneric"_s, TimeZoneName::LongGeneric } }, "timeZoneName must be \"short\", \"long\", \"shortOffset\", \"longOffset\", \"shortGeneric\", or \"longGeneric\""_s, TimeZoneName::None);
+    TimeZoneName timeZoneName = intlOption<TimeZoneName>(globalObject, options, Identifiers::timeZoneNameAtom(), { { "short"_s, TimeZoneName::Short }, { "long"_s, TimeZoneName::Long }, { "shortOffset"_s, TimeZoneName::ShortOffset }, { "longOffset"_s, TimeZoneName::LongOffset }, { "shortGeneric"_s, TimeZoneName::ShortGeneric}, { "longGeneric"_s, TimeZoneName::LongGeneric } }, "timeZoneName must be \"short\", \"long\", \"shortOffset\", \"longOffset\", \"shortGeneric\", or \"longGeneric\""_s, TimeZoneName::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    intlStringOption(globalObject, options, vm.propertyNames->formatMatcher, { "basic"_s, "best fit"_s }, "formatMatcher must be either \"basic\" or \"best fit\""_s, "best fit"_s);
+    intlStringOption(globalObject, options, Identifiers::formatMatcherAtom(), { "basic"_s, "best fit"_s }, "formatMatcher must be either \"basic\" or \"best fit\""_s, "best fit"_s);
     RETURN_IF_EXCEPTION(scope, void());
 
     impl->m_anyPresent = (weekday != Weekday::None || year != Year::None || month != Month::None || day != Day::None || dayPeriod != DayPeriod::None || hour != Hour::None || minute != Minute::None || second != Second::None || fractionalSecondDigits);
 
-    impl->m_dateStyle = intlOption<DateTimeStyle>(globalObject, options, vm.propertyNames->dateStyle, { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "dateStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
+    impl->m_dateStyle = intlOption<DateTimeStyle>(globalObject, options, Identifiers::dateStyleAtom(), { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "dateStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
     RETURN_IF_EXCEPTION(scope, void());
 
-    impl->m_timeStyle = intlOption<DateTimeStyle>(globalObject, options, vm.propertyNames->timeStyle, { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "timeStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
+    impl->m_timeStyle = intlOption<DateTimeStyle>(globalObject, options, Identifiers::timeStyleAtom(), { { "full"_s, DateTimeStyle::Full }, { "long"_s, DateTimeStyle::Long }, { "medium"_s, DateTimeStyle::Medium }, { "short"_s, DateTimeStyle::Short } }, "timeStyle must be \"full\", \"long\", \"medium\", or \"short\""_s, DateTimeStyle::None);
     RETURN_IF_EXCEPTION(scope, void());
 
     Vector<char16_t, 32> patternBuffer;
@@ -1328,55 +1328,55 @@ JSObject* IntlDateTimeFormat::resolvedOptions(JSGlobalObject* globalObject) cons
         m_impl->m_numberingSystem = defaultNumberingSystemForLocale(m_impl->m_dataLocale);
 
     JSObject* options = constructEmptyObject(globalObject);
-    options->putDirect(vm, vm.propertyNames->locale, jsNontrivialString(vm, m_impl->m_locale));
-    options->putDirect(vm, vm.propertyNames->calendar, jsNontrivialString(vm, m_impl->m_calendar));
-    options->putDirect(vm, vm.propertyNames->numberingSystem, jsNontrivialString(vm, m_impl->m_numberingSystem));
-    options->putDirect(vm, vm.propertyNames->timeZone, jsNontrivialString(vm, m_impl->m_timeZoneForResolvedOptions));
+    options->putDirect(vm, Identifiers::localeAtom(), jsNontrivialString(vm, m_impl->m_locale.impl()));
+    options->putDirect(vm, Identifiers::calendarAtom(), jsNontrivialString(vm, m_impl->m_calendar.impl()));
+    options->putDirect(vm, Identifiers::numberingSystemAtom(), jsNontrivialString(vm, m_impl->m_numberingSystem.impl()));
+    options->putDirect(vm, Identifiers::timeZoneAtom(), jsNontrivialString(vm, m_impl->m_timeZoneForResolvedOptions.impl()));
 
     if (m_impl->m_hourCycle != HourCycle::None) {
-        options->putDirect(vm, vm.propertyNames->hourCycle, jsNontrivialString(vm, hourCycleString(m_impl->m_hourCycle)));
-        options->putDirect(vm, vm.propertyNames->hour12, jsBoolean(m_impl->m_hourCycle == HourCycle::H11 || m_impl->m_hourCycle == HourCycle::H12));
+        options->putDirect(vm, Identifiers::hourCycleAtom(), jsNontrivialString(vm, hourCycleString(m_impl->m_hourCycle)));
+        options->putDirect(vm, Identifiers::hour12Atom(), jsBoolean(m_impl->m_hourCycle == HourCycle::H11 || m_impl->m_hourCycle == HourCycle::H12));
     }
 
     if (m_impl->m_dateStyle == DateTimeStyle::None && m_impl->m_timeStyle == DateTimeStyle::None) {
         if (m_impl->m_weekday != Weekday::None)
-            options->putDirect(vm, vm.propertyNames->weekday, jsNontrivialString(vm, weekdayString(m_impl->m_weekday)));
+            options->putDirect(vm, Identifiers::weekdayAtom(), jsNontrivialString(vm, weekdayString(m_impl->m_weekday)));
 
         if (m_impl->m_era != Era::None)
-            options->putDirect(vm, vm.propertyNames->era, jsNontrivialString(vm, eraString(m_impl->m_era)));
+            options->putDirect(vm, Identifiers::eraAtom(), jsNontrivialString(vm, eraString(m_impl->m_era)));
 
         if (m_impl->m_year != Year::None)
-            options->putDirect(vm, vm.propertyNames->year, jsNontrivialString(vm, yearString(m_impl->m_year)));
+            options->putDirect(vm, Identifiers::yearAtom(), jsNontrivialString(vm, yearString(m_impl->m_year)));
 
         if (m_impl->m_month != Month::None)
-            options->putDirect(vm, vm.propertyNames->month, jsNontrivialString(vm, monthString(m_impl->m_month)));
+            options->putDirect(vm, Identifiers::monthAtom(), jsNontrivialString(vm, monthString(m_impl->m_month)));
 
         if (m_impl->m_day != Day::None)
-            options->putDirect(vm, vm.propertyNames->day, jsNontrivialString(vm, dayString(m_impl->m_day)));
+            options->putDirect(vm, Identifiers::dayAtom(), jsNontrivialString(vm, dayString(m_impl->m_day)));
 
         if (m_impl->m_dayPeriod != DayPeriod::None)
-            options->putDirect(vm, vm.propertyNames->dayPeriod, jsNontrivialString(vm, dayPeriodString(m_impl->m_dayPeriod)));
+            options->putDirect(vm, Identifiers::dayPeriodAtom(), jsNontrivialString(vm, dayPeriodString(m_impl->m_dayPeriod)));
 
         if (m_impl->m_hour != Hour::None)
-            options->putDirect(vm, vm.propertyNames->hour, jsNontrivialString(vm, hourString(m_impl->m_hour)));
+            options->putDirect(vm, Identifiers::hourAtom(), jsNontrivialString(vm, hourString(m_impl->m_hour)));
 
         if (m_impl->m_minute != Minute::None)
-            options->putDirect(vm, vm.propertyNames->minute, jsNontrivialString(vm, minuteString(m_impl->m_minute)));
+            options->putDirect(vm, Identifiers::minuteAtom(), jsNontrivialString(vm, minuteString(m_impl->m_minute)));
 
         if (m_impl->m_second != Second::None)
-            options->putDirect(vm, vm.propertyNames->second, jsNontrivialString(vm, secondString(m_impl->m_second)));
+            options->putDirect(vm, Identifiers::secondAtom(), jsNontrivialString(vm, secondString(m_impl->m_second)));
 
         if (m_impl->m_fractionalSecondDigits)
-            options->putDirect(vm, vm.propertyNames->fractionalSecondDigits, jsNumber(m_impl->m_fractionalSecondDigits));
+            options->putDirect(vm, Identifiers::fractionalSecondDigitsAtom(), jsNumber(m_impl->m_fractionalSecondDigits));
 
         if (m_impl->m_timeZoneName != TimeZoneName::None)
-            options->putDirect(vm, vm.propertyNames->timeZoneName, jsNontrivialString(vm, timeZoneNameString(m_impl->m_timeZoneName)));
+            options->putDirect(vm, Identifiers::timeZoneNameAtom(), jsNontrivialString(vm, timeZoneNameString(m_impl->m_timeZoneName)));
     } else {
         if (m_impl->m_dateStyle != DateTimeStyle::None)
-            options->putDirect(vm, vm.propertyNames->dateStyle, jsNontrivialString(vm, formatStyleString(m_impl->m_dateStyle)));
+            options->putDirect(vm, Identifiers::dateStyleAtom(), jsNontrivialString(vm, formatStyleString(m_impl->m_dateStyle)));
 
         if (m_impl->m_timeStyle != DateTimeStyle::None)
-            options->putDirect(vm, vm.propertyNames->timeStyle, jsNontrivialString(vm, formatStyleString(m_impl->m_timeStyle)));
+            options->putDirect(vm, Identifiers::timeStyleAtom(), jsNontrivialString(vm, formatStyleString(m_impl->m_timeStyle)));
     }
 
     return options;
@@ -1501,7 +1501,7 @@ static JSValue formatWithEraOverride(JSGlobalObject* globalObject, UDateFormat* 
         if (resultView.isEmpty() || !WTF::isUnicodeWhitespace(resultView[resultView.length() - 1]))
             builder.append(' ');
         builder.append(String(eraOverride.text));
-        return jsString(vm, builder.toString());
+        return jsString(vm, builder.toString().impl());
     }
 
     // Replace the era field, and the year field too when needsYearFlip (see struct above).
@@ -1532,7 +1532,7 @@ static JSValue formatWithEraOverride(JSGlobalObject* globalObject, UDateFormat* 
         cursor = span.end;
     }
     builder.append(resultView.substring(cursor, resultView.length() - cursor));
-    return jsString(vm, builder.toString());
+    return jsString(vm, builder.toString().impl());
 }
 
 // https://tc39.es/proposal-temporal/#sec-formatdatetime
@@ -1557,7 +1557,7 @@ JSValue IntlDateTimeFormat::format(JSGlobalObject* globalObject, double value) c
         return throwTypeError(globalObject, scope, "failed to format date value"_s);
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(result);
 
-    return jsString(vm, String(WTF::move(result)));
+    return jsString(vm, String(WTF::move(result)).releaseImpl());
 }
 
 static ASCIILiteral partTypeString(UDateFormatField field)
@@ -1675,12 +1675,12 @@ static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFo
             {
                 // ICU4C-WORKAROUND: rdar://182953351 - replace era field text with override for islamic-* pre-Hijra / coptic pre-AM.
                 if (eraOverride && fieldType == UDAT_ERA_FIELD) {
-                    valueStr = jsNontrivialString(vm, String(eraOverride->text));
+                    valueStr = jsNontrivialString(vm, String(eraOverride->text).impl());
                     sawEra = true;
                 } else if (eraOverride && eraOverride->needsYearFlip && fieldType == UDAT_YEAR_FIELD) {
                     // ICU4C-WORKAROUND: rdar://182953351 - flip the year the same way formatWithEraOverride does.
                     auto flipped = flippedEraOverrideYear(format, value, yearIsTwoDigit);
-                    valueStr = flipped ? jsString(vm, *flipped) : jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
+                    valueStr = flipped ? jsString(vm, flipped->impl()) : jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
                 } else
                     valueStr = jsString(vm, resultStringView.substring(beginIndex, endIndex - beginIndex));
             }
@@ -1704,7 +1704,7 @@ static JSValue buildFormattedDateTimeParts(JSGlobalObject* globalObject, UDateFo
                 RETURN_IF_EXCEPTION(scope, { });
             }
             auto type = jsNontrivialString(vm, "era"_s);
-            auto valueStr = jsNontrivialString(vm, String(eraOverride->text));
+            auto valueStr = jsNontrivialString(vm, String(eraOverride->text).impl());
             JSObject* part = sourceType
                 ? createIntlPartObjectWithSource(globalObject, type, valueStr, sourceType)
                 : createIntlPartObject(globalObject, type, valueStr);
@@ -1759,7 +1759,7 @@ UDateIntervalFormat* IntlDateTimeFormat::createDateIntervalFormatIfNecessary(JSG
         if (m_impl->m_hourCycle != HourCycle::None)
             localeBuilder.append("-hc-"_s, hourCycleString(m_impl->m_hourCycle));
     }
-    auto dataLocaleWithExtensions = makeLossyASCIICString(localeBuilder.toString());
+    auto dataLocaleWithExtensions = makeASCIICString(localeBuilder.toString());
 
     UErrorCode status = U_ZERO_ERROR;
     String timeZoneForICU = m_impl->m_timeZone.toICUString();
@@ -2594,7 +2594,7 @@ JSValue IntlDateTimeFormat::format(JSGlobalObject* globalObject, JSValue x) cons
     if (U_FAILURE(fmtStatus)) [[unlikely]]
         return throwTypeError(globalObject, scope, "failed to format date value"_s);
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(result);
-    return jsString(vm, String(WTF::move(result)));
+    return jsString(vm, String(WTF::move(result)).releaseImpl());
 }
 
 // https://tc39.es/proposal-temporal/#sec-formatdatetimetoparts
@@ -2644,7 +2644,7 @@ IntlDateTimeFormat::createTemporalIntervalFormat(UDateFormat* tempFormat, Tempor
     localeBuilder.append(m_impl->m_dataLocale, "-u-ca-"_s, ensureCalendar(), "-nu-"_s, ensureNumberingSystem());
     if (m_impl->m_hourCycle != HourCycle::None)
         localeBuilder.append("-hc-"_s, hourCycleString(m_impl->m_hourCycle));
-    auto localeWithExt = makeLossyASCIICString(localeBuilder.toString());
+    auto localeWithExt = makeASCIICString(localeBuilder.toString());
 
     return std::unique_ptr<UDateIntervalFormat, UDateIntervalFormatDeleter>(
         udtitvfmt_open(localeWithExt.data(), tempSkeleton.span().data(), tempSkeleton.size(),
@@ -2682,7 +2682,7 @@ JSValue IntlDateTimeFormat::formatRange(JSGlobalObject* globalObject, JSValue xV
         }
         Vector<char16_t, 32> buffer(std::span<const char16_t> { formattedStringPointer, static_cast<size_t>(formattedStringLength) });
         replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(buffer);
-        return jsString(vm, String(WTF::move(buffer)));
+        return jsString(vm, String(WTF::move(buffer)).releaseImpl());
     }
 
     UErrorCode status = U_ZERO_ERROR;
@@ -2699,12 +2699,12 @@ JSValue IntlDateTimeFormat::formatRange(JSGlobalObject* globalObject, JSValue xV
         if (U_FAILURE(singleStatus)) [[unlikely]]
             return throwTypeError(globalObject, scope, "failed to format date value"_s);
         replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(singleResult);
-        return jsString(vm, String(WTF::move(singleResult)));
+        return jsString(vm, String(WTF::move(singleResult)).releaseImpl());
     }
 
     Vector<char16_t, 32> resultChars(std::span(chars, length));
     replaceNarrowNoBreakSpaceOrThinSpaceWithNormalSpace(resultChars);
-    return jsString(vm, String(WTF::move(resultChars)));
+    return jsString(vm, String(WTF::move(resultChars)).releaseImpl());
 }
 
 } // namespace JSC

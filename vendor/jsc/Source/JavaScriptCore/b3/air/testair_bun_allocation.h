@@ -1503,7 +1503,7 @@ static void checkInstText(BasicBlock* block, std::initializer_list<Inst> expecte
     CHECK(block->size() == expected.size());
     unsigned index = 0;
     for (const Inst& inst : expected)
-        CHECK(toString(block->at(index++)) == toString(inst));
+        CHECK(String { toString(block->at(index++)) } == String { toString(inst) });
 }
 
 void testClusterSplitWithinBlockIsUpstream()

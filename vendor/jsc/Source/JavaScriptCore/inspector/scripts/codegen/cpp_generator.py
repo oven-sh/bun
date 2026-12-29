@@ -86,6 +86,17 @@ class CppGenerator(Generator):
 
         raise ValueError("unknown type")
 
+    # JSON::ObjectBase::setString() takes a RefPtr<StringImpl>: pass a String argument's impl.
+    @staticmethod
+    def cpp_setter_argument(setter, expression):
+        if setter != 'setString':
+            return expression
+        if expression.startswith(('WTF::move(', 'std::get<')) or 'getEnumConstantValue(' in expression:
+            return '%s.releaseImpl()' % expression
+        if expression.startswith('*'):
+            return '%s->impl()' % expression[1:]
+        return '%s.impl()' % expression
+
     @staticmethod
     def cpp_setter_method_for_type(_type):
         if isinstance(_type, AliasedType):

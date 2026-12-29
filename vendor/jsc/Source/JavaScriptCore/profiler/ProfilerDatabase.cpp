@@ -103,17 +103,17 @@ Ref<JSON::Value> Database::toJSON() const
     auto bytecodes = JSON::Array::create();
     for (unsigned i = 0; i < m_bytecodes.size(); ++i)
         bytecodes->pushValue(m_bytecodes[i].toJSON(dumper));
-    result->setValue(dumper.keys().m_bytecodes, WTF::move(bytecodes));
+    result->setValue(dumper.keys().m_bytecodes.impl(), WTF::move(bytecodes));
 
     auto compilations = JSON::Array::create();
     for (unsigned i = 0; i < m_compilations.size(); ++i)
         compilations->pushValue(m_compilations[i]->toJSON(dumper));
-    result->setValue(dumper.keys().m_compilations, WTF::move(compilations));
+    result->setValue(dumper.keys().m_compilations.impl(), WTF::move(compilations));
 
     auto events = JSON::Array::create();
     for (unsigned i = 0; i < m_events.size(); ++i)
         events->pushValue(m_events[i].toJSON(dumper));
-    result->setValue(dumper.keys().m_events, WTF::move(events));
+    result->setValue(dumper.keys().m_events.impl(), WTF::move(events));
 
     return result;
 }

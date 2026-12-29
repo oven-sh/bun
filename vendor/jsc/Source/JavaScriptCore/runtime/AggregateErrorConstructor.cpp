@@ -55,7 +55,7 @@ void AggregateErrorConstructor::finishCreation(VM& vm, AggregateErrorPrototype* 
     Base::finishCreation(vm, 2, errorTypeName(ErrorType::AggregateError), PropertyAdditionMode::WithoutStructureTransition);
     ASSERT(inherits(info()));
 
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 }
 
 namespace {
@@ -70,7 +70,7 @@ ErrorInstance* constructAggregateError(JSGlobalObject* globalObject, VM& vm, Str
     JSValue cause;
     if (options.isObject()) {
         // Since `throw undefined;` is valid, we need to distinguish the case where `cause` is an explicit undefined.
-        cause = asObject(options)->getIfPropertyExists(globalObject, vm.propertyNames->cause);
+        cause = asObject(options)->getIfPropertyExists(globalObject, Identifiers::causeAtom());
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
 

@@ -273,6 +273,7 @@ private:
     void executeDoubleUnaryOpEffects(Node*, NOESCAPE const auto& functor);
     
     bool handleConstantDivOp(Node*);
+    static String tryGetConstantString(Node*, JSValue);
 
     CodeBlock* const m_codeBlock;
     Graph& m_graph;

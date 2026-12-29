@@ -76,8 +76,7 @@ static Identifier jsValueToSpecifier(JSGlobalObject* globalObject, JSValue value
 
 bool JSModuleLoader::isFetchError(JSGlobalObject* globalObject, ErrorInstance* error)
 {
-    VM& vm = globalObject->vm();
-    return error->hasOwnProperty(globalObject, vm.propertyNames->builtinNames().moduleFetchFailureKindPrivateName());
+    return error->hasOwnProperty(globalObject, Identifiers::moduleFetchFailureKindPrivateName());
 }
 
 // Web Platform Tests requires that import() promises reject with difference error object instances for fetch errors.
@@ -101,7 +100,7 @@ ErrorInstance* JSModuleLoader::duplicateTypeError(JSGlobalObject* globalObject, 
         return true;
     };
 
-    const BuiltinNames& names = vm.propertyNames->builtinNames();
+    const BuiltinNames& names = BuiltinNames::singleton();
 
     if (!copyField(names.moduleFetchFailureKindPrivateName()))
         return nullptr;
@@ -134,7 +133,7 @@ ErrorInstance* JSModuleLoader::duplicateError(JSGlobalObject* globalObject, Erro
     String message = error->sanitizedMessageString(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    ErrorInstance* out = ErrorInstance::create(globalObject, WTF::move(message), error->errorType(), { }, { }, { });
+    ErrorInstance* out = ErrorInstance::create(globalObject, message.releaseImpl(), error->errorType(), { }, { }, { });
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     auto copyField = [&](const Identifier& name) -> bool {
@@ -145,7 +144,7 @@ ErrorInstance* JSModuleLoader::duplicateError(JSGlobalObject* globalObject, Erro
         return true;
     };
 
-    const BuiltinNames& names = vm.propertyNames->builtinNames();
+    const BuiltinNames& names = BuiltinNames::singleton();
 
     if (!copyField(names.moduleFetchFailureKindPrivateName()))
         return nullptr;
@@ -170,7 +169,7 @@ ErrorInstance* JSModuleLoader::maybeDuplicateFetchError(JSGlobalObject* globalOb
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (error->hasOwnProperty(globalObject, vm.propertyNames->builtinNames().moduleFetchFailureKindPrivateName())) {
+    if (error->hasOwnProperty(globalObject, Identifiers::moduleFetchFailureKindPrivateName())) {
         error = JSModuleLoader::duplicateError(globalObject, error);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
@@ -208,13 +207,13 @@ JSModuleLoader::ModuleFailure JSModuleLoader::getErrorInfo(JSGlobalObject* globa
 {
     VM& vm = globalObject->vm();
     JSModuleLoader::ModuleFailure failure;
-    if (JSValue sourceValue = error->getDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleRecordPrivateName()))
+    if (JSValue sourceValue = error->getDirect(vm, Identifiers::moduleFailureModuleRecordPrivateName()))
         failure.m_source = dynamicDowncast<AbstractModuleRecord>(sourceValue);
-    if (JSValue keyValue = error->getDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleKeyPrivateName()))
+    if (JSValue keyValue = error->getDirect(vm, Identifiers::moduleFailureModuleKeyPrivateName()))
         failure.m_key = jsValueToSpecifier(globalObject, keyValue);
-    if (JSValue typeValue = error->getDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleTypePrivateName()))
+    if (JSValue typeValue = error->getDirect(vm, Identifiers::moduleFailureModuleTypePrivateName()))
         failure.m_type = static_cast<ScriptFetchParameters::Type>(typeValue.asInt32());
-    if (JSValue kindValue = error->getDirect(vm, vm.propertyNames->builtinNames().moduleFailureKindPrivateName()))
+    if (JSValue kindValue = error->getDirect(vm, Identifiers::moduleFailureKindPrivateName()))
         failure.m_kind = static_cast<JSModuleLoader::ModuleFailure::Kind>(kindValue.asInt32());
     return failure;
 }
@@ -223,13 +222,13 @@ void JSModuleLoader::attachErrorInfo(JSGlobalObject* globalObject, ErrorInstance
 {
     VM& vm = globalObject->vm();
     if (source)
-        error->putDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleRecordPrivateName(), source);
+        error->putDirect(vm, Identifiers::moduleFailureModuleRecordPrivateName(), source);
     if (!key.isNull())
-        error->putDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleKeyPrivateName(), identifierToJSValue(vm, key));
+        error->putDirect(vm, Identifiers::moduleFailureModuleKeyPrivateName(), identifierToJSValue(vm, key));
     if (type != ScriptFetchParameters::Type::None)
-        error->putDirect(vm, vm.propertyNames->builtinNames().moduleFailureModuleTypePrivateName(), jsNumber(std::to_underlying(type)));
+        error->putDirect(vm, Identifiers::moduleFailureModuleTypePrivateName(), jsNumber(std::to_underlying(type)));
     if (kind != JSModuleLoader::ModuleFailure::Kind::Unknown)
-        error->putDirect(vm, vm.propertyNames->builtinNames().moduleFailureKindPrivateName(), jsNumber(std::to_underlying(kind)));
+        error->putDirect(vm, Identifiers::moduleFailureKindPrivateName(), jsNumber(std::to_underlying(kind)));
 }
 
 bool JSModuleLoader::attachErrorInfo(JSGlobalObject* globalObject, Exception* exception, AbstractModuleRecord* source, const Identifier& key, ScriptFetchParameters::Type type, ModuleFailure::Kind kind)
@@ -311,7 +310,7 @@ static String printableModuleKey(JSGlobalObject* globalObject, JSValue key)
         scope.assertNoExceptionExceptTermination(); // This is OK since this function is just for debugging purpose.
         return propertyName.impl();
     }
-    return vm.propertyNames->emptyIdentifier.impl();
+    return Identifiers::emptyIdentifier().impl();
 }
 
 JSArray* JSModuleLoader::dependencyKeysIfEvaluated(JSGlobalObject* globalObject, const String& key)
@@ -592,7 +591,7 @@ std::expected<RefPtr<ScriptFetchParameters>, JSPromise*> JSModuleLoader::fetchPa
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto attributes = retrieveImportAttributesFromDynamicImportOptions(globalObject, options, { vm.propertyNames->type.impl() });
+    auto attributes = retrieveImportAttributesFromDynamicImportOptions(globalObject, options, { Identifiers::typeAtom().impl() });
     RETURN_IF_EXCEPTION(scope, makeUnexpected<JSPromise*>(nullptr));
 
     auto type = retrieveTypeImportAttribute(globalObject, attributes);
@@ -608,7 +607,7 @@ std::expected<RefPtr<ScriptFetchParameters>, JSPromise*> JSModuleLoader::fetchPa
     if (type) {
 #if USE(BUN_JSC_ADDITIONS)
         if (type.value() == ScriptFetchParameters::Type::HostDefined)
-            fetchParams = ScriptFetchParameters::create(attributes.get(vm.propertyNames->type.impl()));
+            fetchParams = ScriptFetchParameters::create(attributes.get(Identifiers::typeAtom().impl()));
         else
 #endif
             fetchParams = ScriptFetchParameters::create(type.value());
@@ -644,7 +643,7 @@ JSPromise* JSModuleLoader::importModule(JSGlobalObject* globalObject, JSString* 
     RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
 
     scope.release();
-    promise->reject(vm, createError(globalObject, makeString("Could not import the module '"_s, moduleNameString.data, "'."_s)));
+    promise->reject(vm, createError(globalObject, makeString("Could not import the module '"_s, moduleNameString->get(), "'."_s).impl()));
     return promise;
 }
 
@@ -662,10 +661,10 @@ Identifier JSModuleLoader::resolve(JSGlobalObject* globalObject, const Identifie
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue nameValue = name.isSymbol() || name.isNull() ? jsUndefined() : jsString(vm, name.string());
+    JSValue nameValue = name.isSymbol() || name.isNull() ? jsUndefined() : jsString(vm, name.string().impl());
     RETURN_IF_EXCEPTION(scope, { });
 
-    JSValue referrerValue = referrer.isSymbol() || referrer.isNull() ? jsUndefined() : jsString(vm, referrer.string());
+    JSValue referrerValue = referrer.isSymbol() || referrer.isNull() ? jsUndefined() : jsString(vm, referrer.string().impl());
     RETURN_IF_EXCEPTION(scope, { });
 
     RELEASE_AND_RETURN(scope, resolve(globalObject, nameValue, referrerValue, WTF::move(scriptFetcher), useImportMap));
@@ -693,7 +692,7 @@ JSPromise* JSModuleLoader::fetch(JSGlobalObject* globalObject, JSValue key, cons
     RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
 
     scope.release();
-    promise->reject(vm, createError(globalObject, makeString("Could not open the module '"_s, moduleKey, "'."_s)));
+    promise->reject(vm, createError(globalObject, makeString("Could not open the module '"_s, moduleKey, "'."_s).impl()));
     return promise;
 }
 
@@ -1977,7 +1976,7 @@ extern "C" __attribute__((weak)) EncodedJSValue Bun__analyzeTranspiledModule(JSG
     (void)sourceCode;
 
     VM& vm = globalObject->vm();
-    promise->reject(vm, createError(globalObject, makeString("Bun__analyzeTranspiledModule is not implemented"_s)));
+    promise->reject(vm, createError(globalObject, makeString("Bun__analyzeTranspiledModule is not implemented"_s).impl()));
     return JSValue::encode(promise);
 }
 
@@ -2105,7 +2104,11 @@ JSPromise* JSModuleLoader::makeModule(JSGlobalObject* globalObject, const Identi
         MarkedArgumentBuffer args;
         Vector<Identifier, 4> exportNames;
         JSObject* lazyExportsSource = syntheticSourceProvider->generate(globalObject, moduleKey, exportNames, args);
-        RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
+        RETURN_IF_EXCEPTION(scope, (args.overflowCheckNotNeeded(), promise->rejectWithCaughtException(vm, scope)));
+        if (args.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return promise->rejectWithCaughtException(vm, scope);
+        }
 
         auto lazyExports = hasLiveExports ? SyntheticModuleRecord::LazyExports::Live : SyntheticModuleRecord::LazyExports::ReadOnce;
         auto* moduleRecord = SyntheticModuleRecord::tryCreateWithExportNamesAndValues(globalObject, this, moduleKey, exportNames, args, lazyExportsSource, lazyExports);
@@ -2145,7 +2148,7 @@ JSPromise* JSModuleLoader::makeModule(JSGlobalObject* globalObject, const Identi
     auto result = moduleAnalyzer.analyze(*moduleProgramNode);
     if (!result) {
         auto [errorType, message] = WTF::move(result.error());
-        auto* errorInstance = uncheckedDowncast<ErrorInstance>(createError(globalObject, errorType, message));
+        auto* errorInstance = uncheckedDowncast<ErrorInstance>(createError(globalObject, errorType, message.impl()));
         attachErrorInfo(globalObject, errorInstance, nullptr, moduleKey, ScriptFetchParameters::JavaScript, ModuleFailure::Kind::Evaluation);
         promise->reject(vm, errorInstance);
         RELEASE_AND_RETURN(scope, promise);

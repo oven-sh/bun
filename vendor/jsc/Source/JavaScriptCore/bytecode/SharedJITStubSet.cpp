@@ -36,14 +36,14 @@ namespace JSC {
 
 #if ENABLE(JIT)
 
-RefPtr<PolymorphicAccessJITStubRoutine> SharedJITStubSet::getStatelessStub(StatelessCacheKey key) const
+MacroAssemblerCodeRef<JITStubRoutinePtrTag> SharedJITStubSet::getStatelessCode(StatelessCacheKey key) const
 {
-    return m_statelessStubs.get(key);
+    return m_statelessCodes.get(key);
 }
 
-void SharedJITStubSet::setStatelessStub(StatelessCacheKey key, Ref<PolymorphicAccessJITStubRoutine> stub)
+void SharedJITStubSet::setStatelessCode(StatelessCacheKey key, MacroAssemblerCodeRef<JITStubRoutinePtrTag> code)
 {
-    m_statelessStubs.add(key, WTF::move(stub));
+    m_statelessCodes.add(key, WTF::move(code));
 }
 
 MacroAssemblerCodeRef<JITStubRoutinePtrTag> SharedJITStubSet::getDOMJITCode(DOMJITCacheKey key) const

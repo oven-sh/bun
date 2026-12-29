@@ -43,11 +43,7 @@ void SideDataRepository::deleteAll(void* owner)
 
 SideDataRepository& sideDataRepository()
 {
-    static LazyNeverDestroyed<SideDataRepository> repository;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&] {
-        repository.construct();
-    });
+    static NeverDestroyed<SideDataRepository> repository;
     return repository;
 }
 

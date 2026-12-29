@@ -41,6 +41,7 @@
 #include <wtf/UUID.h>
 #include <wtf/cf/TypeCastsCF.h>
 #include <wtf/darwin/DispatchExtras.h>
+#include <wtf/darwin/MachOExtras.h>
 #include <wtf/posix/POSIXExtras.h>
 #include <wtf/spi/darwin/dyldSPI.h>
 
@@ -101,20 +102,17 @@ LibraryPathDiagnosticsLogger::LibraryPathDiagnosticsLogger()
 
 void LibraryPathDiagnosticsLogger::logJSONPayload(const JSON::Object &object)
 {
-    auto textRepresentation = object.toJSONString();
-    auto utf8 = makeUTF8CString(textRepresentation);
-    auto span = byteCast<char>(utf8.span());
-    os_log(m_osLog, "%{public}.*s", static_cast<int>(span.size()), span.data());
+    SAFE_OS_LOG(m_osLog, "%{public}s", object.toJSONString());
 }
 
 void LibraryPathDiagnosticsLogger::logString(std::span<const String> path, const String& string)
 {
     auto payload = JSON::Object::create();
     auto iter = path.rbegin();
-    payload->setString(*iter, string);
+    payload->setString(iter->impl(), string.impl());
     while (++iter != path.rend()) {
         auto nextPayload = JSON::Object::create();
-        nextPayload->setObject(*iter, payload);
+        nextPayload->setObject(iter->impl(), payload);
         payload = nextPayload;
     }
 
@@ -125,10 +123,10 @@ void LibraryPathDiagnosticsLogger::logObject(std::span<const String> path, Ref<J
 {
     auto payload = JSON::Object::create();
     auto iter = path.rbegin();
-    payload->setObject(*iter, WTF::move(object));
+    payload->setObject(iter->impl(), WTF::move(object));
     for (iter++; iter != path.rend(); iter++) {
         auto nextPayload = JSON::Object::create();
-        nextPayload->setObject(*iter, payload);
+        nextPayload->setObject(iter->impl(), payload);
         payload = nextPayload;
     }
 
@@ -150,7 +148,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 void LibraryPathDiagnosticsLogger::logExecutablePath(void)
 {
-    logString(std::initializer_list<String> { "Path"_s }, FileSystem::realPath(NSBundle.mainBundle.executablePath));
+    logString(std::initializer_list<String> { "Path"_s }, FileSystem::realPath(StringImpl::create(NSBundle.mainBundle.executablePath).get()));
 }
 
 void LibraryPathDiagnosticsLogger::logDYLDSharedCacheInfo(void)
@@ -159,8 +157,8 @@ void LibraryPathDiagnosticsLogger::logDYLDSharedCacheInfo(void)
     _dyld_get_shared_cache_uuid(uuid);
 
     auto sharedCacheInfo = JSON::Object::create();
-    sharedCacheInfo->setString("Path"_s, FileSystem::realPath(String::fromUTF8(dyld_shared_cache_file_path())));
-    sharedCacheInfo->setString("UUID"_s, uuidToString(uuid));
+    sharedCacheInfo->setString("Path"_s, FileSystem::realPath(String::fromUTF8(dyld_shared_cache_file_path()).impl()));
+    sharedCacheInfo->setString("UUID"_s, uuidToString(uuid).impl());
 
     logObject(std::initializer_list<String> { "SharedCache"_s }, WTF::move(sharedCacheInfo));
 }
@@ -196,7 +194,7 @@ void LibraryPathDiagnosticsLogger::logDynamicLibraryInfo(const String& installNa
     }
 
     uuid_t uuid = { 0 };
-    if (!_dyld_get_image_uuid(header, uuid)) {
+    if (!machOImageUUID(header, uuid)) {
         auto utf8 = makeUTF8CString(installName);
         auto span = byteCast<char>(utf8.span());
         logError("No UUID found for %.*s", static_cast<int>(span.size()), span.data());
@@ -205,8 +203,8 @@ void LibraryPathDiagnosticsLogger::logDynamicLibraryInfo(const String& installNa
 
     auto libraryObject = JSON::Object::create();
 
-    libraryObject->setString("Path"_s, FileSystem::realPath(String::fromUTF8(info.dli_fname)));
-    libraryObject->setString("UUID"_s, uuidToString(uuid));
+    libraryObject->setString("Path"_s, FileSystem::realPath(String::fromUTF8(info.dli_fname).impl()));
+    libraryObject->setString("UUID"_s, uuidToString(uuid).impl());
 
 #if HAVE(SHARED_REGION_SPI)
     libraryObject->setBoolean("InSharedCache"_s, isAddressInSharedRegion(header));
@@ -236,10 +234,10 @@ void LibraryPathDiagnosticsLogger::logBundleInfo(const String& bundleIdentifier)
 
     auto bundleCFURL = adoptCF(CFBundleCopyBundleURL(bundle.get()));
     auto bundleURL = URL(bundleCFURL.get());
-    bundleInfo->setString("Path"_s, FileSystem::realPath(bundleURL.fileSystemPath()));
+    bundleInfo->setString("Path"_s, FileSystem::realPath(bundleURL.fileSystemPath().get()));
 
     if (RetainPtr version = dynamic_cf_cast<CFStringRef>(CFBundleGetValueForInfoDictionaryKey(bundle.get(), kCFBundleVersionKey)))
-        bundleInfo->setString("Version"_s, String(version.get()));
+        bundleInfo->setString("Version"_s, String(version.get()).releaseImpl());
     else
         bundleInfo->setValue("Version"_s, JSON::Value::null());
 
@@ -270,8 +268,8 @@ void LibraryPathDiagnosticsLogger::logCryptexCanaryInfo(canary_cryptex_t which, 
     }
 
     auto cryptex = JSON::Object::create();
-    cryptex->setString("Version"_s, String::fromUTF8(metadata->cm_get_version()));
-    cryptex->setString("Variant"_s, String::fromUTF8(metadata->cm_get_variant()));
+    cryptex->setString("Version"_s, String::fromUTF8(metadata->cm_get_version()).releaseImpl());
+    cryptex->setString("Variant"_s, String::fromUTF8(metadata->cm_get_variant()).releaseImpl());
 
     logObject(std::initializer_list<String> { "Canary"_s, description }, WTF::move(cryptex));
 }

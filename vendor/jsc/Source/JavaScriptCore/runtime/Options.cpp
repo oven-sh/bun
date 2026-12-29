@@ -580,9 +580,7 @@ static void scaleJITPolicy()
     scaleOption(Options::thresholdForOMGOptimizeSoon(), 1);
 }
 
-#if OS(DARWIN)
 static void disableAllSignalHandlerBasedOptions();
-#endif
 
 #if OS(DARWIN) && CPU(ARM64)
 static unsigned numberOfSuperAndPerformanceCores()
@@ -770,6 +768,7 @@ NODELETE static inline void disableAllJITOptions()
     Options::useDFGJIT() = false;
     Options::useFTLJIT() = false;
     Options::useDOMJIT() = false;
+    Options::useCSSJIT() = false;
     Options::useRegExpJIT() = false;
     Options::useJITCage() = false;
     Options::useConcurrentJIT() = false;
@@ -784,7 +783,6 @@ NODELETE static inline void disableAllJITOptions()
     Options::needDisassemblySupport() = false;
 }
 
-#if OS(DARWIN)
 NODELETE static void disableAllSignalHandlerBasedOptions()
 {
     Options::usePollingTraps() = true;
@@ -793,7 +791,52 @@ NODELETE static void disableAllSignalHandlerBasedOptions()
     Options::useWasmFastMemory() = false;
     Options::useWasmFaultSignalHandler() = false;
 }
-#endif
+
+void Options::applyPreset(Preset preset)
+{
+    // Options must not change after finalize(). Fail clearly instead of changing them late or faulting on the frozen config.
+    RELEASE_ASSERT(!g_jscConfig.options.isFinalized);
+
+    if (presetDisablesJIT(preset))
+        Options::useJIT() = false;
+
+    switch (preset) {
+    case Preset::Default:
+        return;
+    case Preset::EnhancedSecurity:
+        Options::useDFGJIT() = false;
+        Options::useFTLJIT() = false;
+        Options::useLOLJIT() = false;
+        Options::useRegExpJIT() = false;
+        Options::useDOMJIT() = false;
+        Options::useCSSJIT() = false;
+        Options::useOMGJIT() = false;
+        return;
+    case Preset::LockdownMode:
+        disableAllSignalHandlerBasedOptions();
+        Options::useGenerationalGC() = false;
+        Options::useConcurrentGC() = false;
+        Options::useLLIntICs() = false;
+        Options::useWasm() = false;
+        Options::useZombieMode() = true;
+        Options::allowDoubleShape() = false;
+        Options::alwaysHaveABadTime() = true;
+        return;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+std::optional<Options::Preset> Options::presetFromName(const char* name)
+{
+    auto nameView = StringView::fromLatin1(name);
+    if (nameView == "default"_s)
+        return Preset::Default;
+    if (nameView == "enhancedSecurity"_s)
+        return Preset::EnhancedSecurity;
+    if (nameView == "lockdownMode"_s)
+        return Preset::LockdownMode;
+    return std::nullopt;
+}
 
 void Options::executeDumpOptions()
 {
@@ -874,6 +917,9 @@ void Options::notifyOptionsChanged()
 #if !ENABLE(YARR_JIT)
     Options::useRegExpJIT() = false;
 #endif
+#if !ENABLE(CSS_SELECTOR_JIT)
+    Options::useCSSJIT() = false;
+#endif
 #if !ENABLE(DFG_JIT)
     Options::useDFGJIT() = false;
     Options::useFTLJIT() = false;
@@ -924,6 +970,7 @@ void Options::notifyOptionsChanged()
     if (Options::enableWasmDebugger()) [[unlikely]] {
         Options::useBBQJIT() = false;
         Options::useOMGJIT() = false;
+        Options::useWasmIPIntLazyParsing() = false;
     }
 #else
     Options::enableWasmDebugger() = false;

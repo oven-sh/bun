@@ -190,7 +190,7 @@ void Modules::ensureUninitializedMock()
     JSGlobalObject* realm = m_instance.globalObject;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSObject* handler = constructEmptyObject(realm);
-    handler->putDirect(vm, vm.propertyNames->get, JSFunction::create(vm, realm, 3, String(), readUninitializedMock, ImplementationVisibility::Private));
+    handler->putDirect(vm, Identifiers::getAtom(), JSFunction::create(vm, realm, 3, String(), readUninitializedMock, ImplementationVisibility::Private));
     handler->putDirect(vm, Identifier::fromString(vm, "has"_s), JSFunction::create(vm, realm, 2, String(), uninitializedMockHasName, ImplementationVisibility::Private));
     m_uninitializedMock.set(vm, ProxyObject::create(realm, constructEmptyObject(realm), handler));
     scope.assertNoException();
@@ -1121,7 +1121,7 @@ bool Modules::addStarExportNames(ModuleID module, const BitVector& onCycle, Prop
         PropertyNameArrayBuilder found(*m_instance.vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
         object->methodTable()->getOwnPropertyNames(object, realm, found, DontEnumPropertiesMode::Include);
         for (const Identifier& name : found) {
-            if (name != m_instance.vm->propertyNames->defaultKeyword)
+            if (name != Identifiers::defaultAtom())
                 names.add(name);
         }
     };
@@ -1139,7 +1139,7 @@ bool Modules::addStarExportNames(ModuleID module, const BitVector& onCycle, Prop
         if (onCycle.get(target.index()))
             continue;
         for (const ModuleExportData& moduleExport : m_table.exports(target)) {
-            if (Identifier name = identifier(moduleExport.name); name != m_instance.vm->propertyNames->defaultKeyword)
+            if (Identifier name = identifier(moduleExport.name); name != Identifiers::defaultAtom())
                 names.add(name);
         }
         if (data(target).isESModuleOfProgram() && !data(target).isFacade()) {
@@ -1530,7 +1530,7 @@ auto Modules::resolveBinding(ModuleID module, const Identifier& name, Environmen
         binding = bindingOfExport(module, *index, instance, search);
         RETURN_IF_EXCEPTION(scope, { });
     }
-    if (binding.type == Type::NotFound && name != vm.propertyNames->defaultKeyword) {
+    if (binding.type == Type::NotFound && name != Identifiers::defaultAtom()) {
         bool isLackedByMock = binding.isLackedByMock;
         binding = resolveBindingAmongStars(module, name, instance, search);
         RETURN_IF_EXCEPTION(scope, { });
@@ -1609,7 +1609,7 @@ auto Modules::collectStarExports(ModuleID module, Environment* instance) -> Dyna
         namesOf->methodTable()->getOwnPropertyNames(namesOf, realm, names, hasOnlyEnumerableNames ? DontEnumPropertiesMode::Include : DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(scope, { });
         for (const Identifier& name : names) {
-            if (name == vm.propertyNames->defaultKeyword)
+            if (name == Identifiers::defaultAtom())
                 continue;
             std::optional<unsigned> own = m_table.findExport(module, name.impl());
             bool isOwn = own && !(m_table.exports(module)[*own].isHiddenUntilInitialized && isLeftOut(module, *own, TablesBehindStars::MayLackName) && !isNameOfReleasedLoad(module, *own, instance));
@@ -1825,13 +1825,13 @@ JSObject* Modules::instanceImportMeta(ModuleID module, Environment* instance)
     if (originals != m_originalsByFile.end()) [[unlikely]] {
         for (const OriginalInstance& original : originals->value) {
             if (original.instance.get() == instance)
-                return createImportMeta(jsString(*m_instance.vm, original.key.string()));
+                return createImportMeta(jsString(*m_instance.vm, original.key.string().impl()));
         }
     }
     if (instance != currentInstance(module))
         return createImportMeta(pathString(module));
     bool isOriginal = m_moduleEvaluatedAsOriginal == module || (isMocked(module) && (m_originalsDueUnderMock.get(module.index()) || m_originalsEvaluatedUnderMock.get(module.index())));
-    return isOriginal ? createImportMeta(jsString(*m_instance.vm, actualKey(fileOf(module)).string())) : importMeta(module);
+    return isOriginal ? createImportMeta(jsString(*m_instance.vm, actualKey(fileOf(module)).releaseImpl())) : importMeta(module);
 }
 
 JSObject* Modules::namespaceInInstance(ModuleID module, ModulePhase phase) const

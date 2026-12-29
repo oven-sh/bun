@@ -55,6 +55,12 @@ void JIT::emit_op_mov(const JSInstruction* currentInstruction)
     VirtualRegister dst = bytecode.m_dst;
     VirtualRegister src = bytecode.m_src;
 
+    // The empty value (a TDZ initialization) encodes as zero, which every 64-bit target stores without a register.
+    if (src.isConstant() && m_profiledCodeBlock->isConstantOwnedByUnlinkedCodeBlock(src) && !JSValue::encode(m_unlinkedCodeBlock->getConstant(src))) {
+        storeTrustedValue(JSValue(), addressFor(dst));
+        return;
+    }
+
     emitGetVirtualRegister(src, regT0);
     emitPutVirtualRegister(dst, regT0);
 }
@@ -133,7 +139,7 @@ void JIT::emit_op_typeof_is_undefined(const JSInstruction* currentInstruction)
     Jump notMasqueradesAsUndefined = jump();
 
     isMasqueradesAsUndefined.link(this);
-    emitLoadStructure(vm(), regT0, regT1);
+    emitLoadStructure(regT0, regT1);
     loadGlobalObject(regT0);
     loadPtr(Address(regT1, Structure::realmOffset()), regT1);
     comparePtr(Equal, regT0, regT1, regT0);
@@ -203,7 +209,7 @@ void JIT::emit_op_is_number(const JSInstruction* currentInstruction)
     VirtualRegister value = bytecode.m_operand;
 
     emitGetVirtualRegister(value, regT0);
-    test64(NonZero, regT0, numberTagRegister, regT0);
+    testIsNumber(regT0, regT0);
 
     boxBoolean(regT0, regT0);
     emitPutVirtualRegister(dst, regT0);
@@ -252,7 +258,7 @@ void JIT::emit_op_has_structure_with_flags(const JSInstruction* currentInstructi
     unsigned flags = bytecode.m_flags;
 
     emitGetVirtualRegister(object, regT0);
-    emitLoadStructure(vm(), regT0, regT2);
+    emitLoadStructure(regT0, regT2);
 
     test32(NonZero, Address(regT2, Structure::bitFieldOffset()), TrustedImm32(flags), regT0);
     boxBoolean(regT0, regT0);
@@ -405,7 +411,7 @@ void JIT::emit_op_jeq_null(const JSInstruction* currentInstruction)
 
     // First, handle JSCell cases - check MasqueradesAsUndefined bit on the structure.
     Jump isNotMasqueradesAsUndefined = branchTest8(Zero, Address(regT0, JSCell::typeInfoFlagsOffset()), TrustedImm32(MasqueradesAsUndefined));
-    emitLoadStructure(vm(), regT0, regT2);
+    emitLoadStructure(regT0, regT2);
     loadGlobalObject(regT0);
     addJump(branchPtr(Equal, Address(regT2, Structure::realmOffset()), regT0), target);
     Jump masqueradesGlobalObjectIsForeign = jump();
@@ -430,7 +436,7 @@ void JIT::emit_op_jneq_null(const JSInstruction* currentInstruction)
 
     // First, handle JSCell cases - check MasqueradesAsUndefined bit on the structure.
     addJump(branchTest8(Zero, Address(regT0, JSCell::typeInfoFlagsOffset()), TrustedImm32(MasqueradesAsUndefined)), target);
-    emitLoadStructure(vm(), regT0, regT2);
+    emitLoadStructure(regT0, regT2);
     loadGlobalObject(regT0);
     addJump(branchPtr(NotEqual, Address(regT2, Structure::realmOffset()), regT0), target);
     Jump wasNotImmediate = jump();
@@ -855,8 +861,7 @@ void JIT::compileOpStrictEqJump(const JSInstruction* currentInstruction)
 
             fallThrough.append(branchIfNotString(stringGPR));
             loadPtr(Address(stringGPR, JSString::offsetOfValue()), regT2);
-            addSlowCase(branchIfRopeStringImpl(regT2));
-            addSlowCase(branchTest32(Zero, Address(regT2, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom())));
+            addSlowCase(branchIfNotAtomStringImpl(stringGPR, regT2));
             addJump(branchPtr(Equal, regT2, TrustedImmPtr(string->tryGetValueImpl())), target);
         } else {
             fallThrough.append(branch64(Equal, stringGPR, knownStringGPR));
@@ -864,8 +869,7 @@ void JIT::compileOpStrictEqJump(const JSInstruction* currentInstruction)
 
             addJump(branchIfNotString(stringGPR), target);
             loadPtr(Address(stringGPR, JSString::offsetOfValue()), regT2);
-            addSlowCase(branchIfRopeStringImpl(regT2));
-            addSlowCase(branchTest32(Zero, Address(regT2, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom())));
+            addSlowCase(branchIfNotAtomStringImpl(stringGPR, regT2));
             addJump(branchPtr(NotEqual, regT2, TrustedImmPtr(string->tryGetValueImpl())), target);
         }
         fallThrough.link(this);
@@ -944,8 +948,7 @@ void JIT::emitSlow_op_jstricteq(const JSInstruction* currentInstruction, Vector<
 
     auto bytecode = currentInstruction->as<OpJstricteq>();
     unsigned target = jumpTarget(currentInstruction, bytecode.m_targetLabel);
-    loadGlobalObject(regT2);
-    callOperation(operationCompareStrictEq, regT2, regT0, regT1);
+    callOperation(operationCompareStrictEq, GlobalObjectArgument { }, regT0, regT1);
     emitJumpSlowToHot(branchTest32(NonZero, returnValueGPR), target);
 }
 
@@ -955,8 +958,7 @@ void JIT::emitSlow_op_jnstricteq(const JSInstruction* currentInstruction, Vector
 
     auto bytecode = currentInstruction->as<OpJnstricteq>();
     unsigned target = jumpTarget(currentInstruction, bytecode.m_targetLabel);
-    loadGlobalObject(regT2);
-    callOperation(operationCompareStrictEq, regT2, regT0, regT1);
+    callOperation(operationCompareStrictEq, GlobalObjectArgument { }, regT0, regT1);
     emitJumpSlowToHot(branchTest32(Zero, returnValueGPR), target);
 }
 
@@ -1177,7 +1179,7 @@ void JIT::emit_op_switch_char(const JSInstruction* currentInstruction)
     auto isRope = branchIfRopeStringImpl(regT4);
     addJump(branch32(NotEqual, Address(regT4, StringImpl::lengthMemoryOffset()), TrustedImm32(1)), defaultOffset);
     loadPtr(Address(regT4, StringImpl::dataOffset()), regT5);
-    auto is8Bit = branchTest32(NonZero, Address(regT4, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+    auto is8Bit = branchTest64(NonZero, Address(regT4, StringImpl::stateOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
     load16(Address(regT5), regT5);
     auto loaded = jump();
     is8Bit.link(this);
@@ -1209,8 +1211,7 @@ void JIT::emit_op_switch_char(const JSInstruction* currentInstruction)
 
     isRope.link(this);
     addJump(branch32(NotEqual, Address(regT0, JSRopeString::offsetOfLength()), TrustedImm32(1)), defaultOffset);
-    loadGlobalObject(regT2);
-    callOperation(operationResolveRope, regT2, regT0);
+    callOperation(operationResolveRope, GlobalObjectArgument { }, regT0);
     jump().linkTo(dispatch, this);
 }
 
@@ -1277,7 +1278,7 @@ void JIT::emit_op_eq_null(const JSInstruction* currentInstruction)
     Jump wasNotMasqueradesAsUndefined = jump();
 
     isMasqueradesAsUndefined.link(this);
-    emitLoadStructure(vm(), regT0, regT2);
+    emitLoadStructure(regT0, regT2);
     loadGlobalObject(regT0);
     loadPtr(Address(regT2, Structure::realmOffset()), regT2);
     comparePtr(Equal, regT0, regT2, regT0);
@@ -1309,7 +1310,7 @@ void JIT::emit_op_neq_null(const JSInstruction* currentInstruction)
     Jump wasNotMasqueradesAsUndefined = jump();
 
     isMasqueradesAsUndefined.link(this);
-    emitLoadStructure(vm(), regT0, regT2);
+    emitLoadStructure(regT0, regT2);
     loadGlobalObject(regT0);
     loadPtr(Address(regT2, Structure::realmOffset()), regT2);
     comparePtr(NotEqual, regT0, regT2, regT0);
@@ -1573,8 +1574,7 @@ void JIT::compileOpEqSlowCase(const JSInstruction* currentInstruction, Vector<Sl
         notBothBoolean.link(this);
     }
 
-    loadGlobalObject(regT2);
-    callOperation(operationCompareEq, regT2, regT0, regT1);
+    callOperation(operationCompareEq, GlobalObjectArgument { }, regT0, regT1);
     if constexpr (!isEq)
         xor32(TrustedImm32(0x1), returnValueGPR);
     boxBoolean(returnValueGPR, returnValueGPR);
@@ -1610,8 +1610,7 @@ void JIT::compileOpEqJumpSlowCase(const JSInstruction* currentInstruction, Vecto
         notBothBoolean.link(this);
     }
 
-    loadGlobalObject(regT2);
-    callOperation(operationCompareEq, regT2, regT0, regT1);
+    callOperation(operationCompareEq, GlobalObjectArgument { }, regT0, regT1);
     emitJumpSlowToHot(branchTest32(isEq ? NonZero : Zero, returnValueGPR), target);
 }
 
@@ -2135,7 +2134,7 @@ void JIT::emit_op_get_prototype_of(const JSInstruction* currentInstruction)
     slowCases.append(branchIfNotCell(regT0));
     slowCases.append(branchIfNotObject(regT0));
 
-    emitLoadPrototype(vm(), regT0, regT2, slowCases);
+    emitLoadPrototype(regT0, regT2, slowCases);
     addSlowCase(slowCases);
 
     emitValueProfilingSite(bytecode, regT2);

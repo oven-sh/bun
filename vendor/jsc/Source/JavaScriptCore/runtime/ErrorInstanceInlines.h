@@ -30,14 +30,19 @@ inline Structure* ErrorInstance::createStructure(VM& vm, JSGlobalObject* globalO
     return Structure::create(vm, globalObject, prototype, TypeInfo(ErrorInstanceType, StructureFlags), info(), NonArray, inlineCapacityOfStructures());
 }
 
-inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, const String& message, JSValue cause, SourceAppender appender, RuntimeType type, ErrorType errorType, bool useCurrentFrame, JSCell* subclassCaller)
+inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, StringImpl* message, JSValue cause, SourceAppender appender, RuntimeType type, ErrorType errorType, bool useCurrentFrame, JSCell* subclassCaller)
 {
     ErrorInstance* instance = new (NotNull, allocateCell<ErrorInstance>(vm)) ErrorInstance(vm, structure, errorType);
     instance->finishCreation(vm, message, cause, appender, type, useCurrentFrame, subclassCaller);
     return instance;
 }
 
-inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, const String& message, JSValue cause, ErrorType errorType, JSCell* owner, CallLinkInfo* callLinkInfo)
+inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, ASCIILiteral message, JSValue cause, SourceAppender appender, RuntimeType type, ErrorType errorType, bool useCurrentFrame, JSCell* subclassCaller)
+{
+    return create(vm, structure, StringImpl::createOrNull(message).get(), cause, appender, type, errorType, useCurrentFrame, subclassCaller);
+}
+
+inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, StringImpl* message, JSValue cause, ErrorType errorType, JSCell* owner, CallLinkInfo* callLinkInfo)
 {
     ErrorInstance* instance = new (NotNull, allocateCell<ErrorInstance>(vm)) ErrorInstance(vm, structure, errorType);
     instance->finishCreation(vm, message, cause, owner, callLinkInfo);

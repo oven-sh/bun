@@ -126,9 +126,14 @@ public:
         if (cell->type() != JSFunctionType) [[unlikely]]
             return nullptr;
         auto* executable = uncheckedDowncast<JSFunction>(cell)->executable();
+        // A drain usually runs many jobs of the same callback back to back, so try the last hit first.
+        if (m_lastHit->isInitializedFor(executable)) [[likely]]
+            return m_lastHit;
         for (auto& entry : entries()) {
-            if (entry.isInitializedFor(executable))
+            if (entry.isInitializedFor(executable)) {
+                m_lastHit = &entry;
                 return &entry;
+            }
         }
         return nullptr;
     }
@@ -136,6 +141,7 @@ public:
     ALWAYS_INLINE MicrotaskCall* nextEntryToReplace()
     {
         auto* result = &entries()[m_nextEntryIndex];
+        m_lastHit = result;
         m_nextEntryIndex = (m_nextEntryIndex + 1) & (cacheSize - 1);
         return result;
     }
@@ -160,6 +166,7 @@ private:
     alignas(MicrotaskCall) std::array<uint8_t, sizeof(MicrotaskCall) * cacheSize> m_storage;
     unsigned m_nextEntryIndex { 0 };
     const Owner m_owner;
+    MicrotaskCall* m_lastHit { entries().data() };
 };
 
 } // namespace JSC

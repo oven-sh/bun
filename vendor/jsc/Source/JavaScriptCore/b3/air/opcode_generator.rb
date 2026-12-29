@@ -615,7 +615,7 @@ writeH("Opcode") {
 # From here on, we don't try to emit properly indented code, since we're using a recursive pattern
 # matcher.
 
-def matchForms(outp, speed, forms, columnIndex, columnGetter, filter, callback)
+def matchForms(outp, speed, forms, columnIndex, columnGetter, filter, callback, emitLeafBreak = true)
     return if forms.length == 0
 
     if filter[forms]
@@ -625,7 +625,7 @@ def matchForms(outp, speed, forms, columnIndex, columnGetter, filter, callback)
     if columnIndex >= forms[0].kinds.length
         raise "Did not reduce to one form: #{forms.inspect}" unless forms.length == 1
         callback[forms[0]]
-        outp.puts "break;"
+        outp.puts "break;" if emitLeafBreak
         return
     end
     
@@ -641,7 +641,7 @@ def matchForms(outp, speed, forms, columnIndex, columnGetter, filter, callback)
     }
 
     if speed == :fast and groups.length == 1
-        matchForms(outp, speed, forms, columnIndex + 1, columnGetter, filter, callback)
+        matchForms(outp, speed, forms, columnIndex + 1, columnGetter, filter, callback, emitLeafBreak)
         return
     end
 
@@ -652,7 +652,7 @@ def matchForms(outp, speed, forms, columnIndex, columnGetter, filter, callback)
             | argKind |
             outp.puts "case Arg::#{argKind}:"
         }
-        matchForms(outp, speed, value, columnIndex + 1, columnGetter, filter, callback)
+        matchForms(outp, speed, value, columnIndex + 1, columnGetter, filter, callback, emitLeafBreak)
         outp.puts "break;"
     }
     outp.puts "default:"
@@ -739,21 +739,17 @@ def writeRunTimeArchQueries(outp)
     }
 end
 
+def compileTimeArch(arch)
+    $runTimeArchs[arch] || arch
+end
+
 def beginArchs(outp, archs)
     return unless archs
     if archs.empty?
         outp.puts "#if 0"
         return
     end
-    compileTime = []
-    runTime = []
-    archs.each {|arch|
-        if $runTimeArchs.has_key? arch
-            compileTime << $runTimeArchs[arch]
-        else
-            compileTime << arch
-        end
-    }
+    compileTime = archs.map { | arch | compileTimeArch(arch) }
     if compileTime.empty?
         outp.puts("#if 1")
     else
@@ -799,6 +795,243 @@ def writeOpcodePredicate(outp, name)
     outp.puts "return false;"
     outp.puts "}"
     outp.puts "}"
+end
+
+def opcodeCompileTimeArchs(opcode)
+    return nil if opcode.custom
+    forms = opcode.overloads.flat_map(&:forms)
+    return nil if forms.any? { | form | form.archs.nil? }
+    forms.flat_map { | form | form.archs.map { | arch | compileTimeArch(arch) } }.uniq
+end
+
+def opcodeCompileTimeGuard(opcode)
+    archs = opcodeCompileTimeArchs(opcode)
+    return nil unless archs
+    return "0" if archs.empty?
+    archs.map { | arch | "CPU(#{arch})" }.join(" || ")
+end
+
+def emitUnderOpcodeCompileTimeGuard(outp, opcode, extraGuard: nil, elseBranch: nil)
+    guard = opcodeCompileTimeGuard(opcode)
+    if guard == "0"
+        elseBranch.call if elseBranch
+        return
+    end
+    combinedGuard = if extraGuard && guard
+        "#{extraGuard} && (#{guard})"
+    else
+        extraGuard || guard
+    end
+    outp.puts "#if #{combinedGuard}" if combinedGuard
+    yield
+    if combinedGuard && elseBranch
+        outp.puts "#else"
+        elseBranch.call
+    end
+    outp.puts "#endif" if combinedGuard
+end
+
+def emitMasmCall(outp, opcode, overload, form)
+    if form.altName
+        methodName = form.altName
+    else
+        methodName = opcode.masmName
+    end
+    outp.print "jit.#{methodName}("
+    form.kinds.each_with_index {
+        | kind, index |
+        if index != 0
+            outp.print ", "
+        end
+        case kind.name
+        when "Tmp"
+            if overload.signature[index].bank == "G"
+                outp.print "args[#{index}].gpr()"
+            else
+                outp.print "args[#{index}].fpr()"
+            end
+        when "Imm", "BitImm", "FPImm32"
+            outp.print "args[#{index}].asTrustedImm32()"
+        when "BigImm"
+            outp.print "args[#{index}].asTrustedBigImm()"
+        when "BitImm64", "FPImm64"
+            outp.print "args[#{index}].asTrustedImm64()"
+        when "FPImm128"
+            outp.print "args[#{index}].asV128()"
+        when "ZeroReg"
+            outp.print "args[#{index}].asZeroReg()"
+        when "SimpleAddr", "Addr", "ExtendedOffsetAddr"
+            outp.print "args[#{index}].asAddress()"
+        when "Index"
+            outp.print "args[#{index}].asBaseIndex()"
+        when "PreIndex"
+            outp.print "args[#{index}].asPreIndexAddress()"
+        when "PostIndex"
+            outp.print "args[#{index}].asPostIndexAddress()"
+        when "RelCond"
+            outp.print "args[#{index}].asRelationalCondition()"
+        when "ResCond"
+            outp.print "args[#{index}].asResultCondition()"
+        when "DoubleCond"
+            outp.print "args[#{index}].asDoubleCondition()"
+        when "StatusCond"
+            outp.print "args[#{index}].asStatusCondition()"
+        when "SIMDInfo"
+            outp.print "args[#{index}].simdInfo()"
+        end
+    }
+    outp.print ")"
+end
+
+$instInlineCapacity = 3
+
+def emitArgsBinding(outp, overloads, instRefExpr)
+    arities = overloads.map { | overload | overload.signature.length }
+    maxArity = arities.max
+    minArity = arities.min
+    return if maxArity == 0
+    if maxArity <= $instInlineCapacity
+        outp.puts "auto* args = CodeGenerator::inlineArgsData(#{instRefExpr});"
+    elsif minArity > $instInlineCapacity
+        outp.puts "auto* args = CodeGenerator::outOfLineArgsData(#{instRefExpr});"
+    else
+        outp.puts "auto* args = CodeGenerator::argsData(#{instRefExpr});"
+    end
+end
+
+def filterOverloadsForCPU(opcode, targetCPU)
+    result = []
+    opcode.overloads.each {
+        | overload |
+        filteredForms = []
+        overload.forms.each {
+            | form |
+            if form.archs.nil?
+                filteredForms << Form.new(form.kinds, form.altName, nil)
+                next
+            end
+            matching = form.archs.select { | a | compileTimeArch(a) == targetCPU or (targetCPU == "ARM64" and a == "ARM64E") }
+            next if matching.empty?
+            remaining = matching.include?(targetCPU) ? nil : matching
+            filteredForms << Form.new(form.kinds, form.altName, remaining)
+        }
+        result << Overload.new(overload.signature, filteredForms) unless filteredForms.empty?
+    }
+    result
+end
+
+def trivialSingleForm?(overloads)
+    overloads.size == 1 and overloads[0].forms.size == 1 and overloads[0].forms[0].archs.nil?
+end
+
+def emitOverloadSwitch(outp, overloads, instExpr)
+    testsRunTimeArch = overloads.any? {
+        | overload |
+        overload.forms.any? { | form | form.archs and form.archs.any? { | arch | $runTimeArchs.has_key?(arch) } }
+    }
+    outp.puts "CPUFeatureSet features = jit.policy().features;" if testsRunTimeArch
+    needOverloadSwitch = (overloads.size != 1)
+    outp.puts "switch (#{instExpr}argsSize()) {" if needOverloadSwitch
+    overloads.each {
+        | overload |
+        outp.puts "case #{overload.signature.length}:" if needOverloadSwitch
+        columnGetter = proc { | columnIndex | "args[#{columnIndex}].kind()" }
+        filter = proc { false }
+        callback = proc {
+            | form |
+            beginArchs(outp, form.archs)
+            yield overload, form
+            endArchs(outp, form.archs)
+        }
+        matchForms(outp, :fast, overload.forms, 0, columnGetter, filter, callback, false)
+        outp.puts "break;" if needOverloadSwitch
+    }
+    if needOverloadSwitch
+        outp.puts "default:"
+        outp.puts "break;"
+        outp.puts "}"
+    end
+    outp.puts "RELEASE_ASSERT_NOT_REACHED();"
+end
+
+def emitNonTerminalBody(outp, opcode, overloads)
+    outp.puts "    UNUSED_PARAM(context);"
+    emitArgsBinding(outp, overloads, "*insts.data()")
+    if trivialSingleForm?(overloads)
+        overload = overloads[0]
+        form = overload.forms[0]
+        emitMasmCall(outp, opcode, overload, form)
+        outp.puts ";"
+        outp.puts "    AIR_GENERATE_NEXT();"
+    else
+        emitOverloadSwitch(outp, overloads, "insts.data()->") {
+            | overload, form |
+            emitMasmCall(outp, opcode, overload, form)
+            outp.puts ";"
+            outp.puts "AIR_GENERATE_GOTO_NEXT();"
+        }
+        outp.puts "dispatchNext:"
+        outp.puts "AIR_GENERATE_NEXT();"
+    end
+end
+
+def emitTerminalReturn(outp, opcode, overload, form, useOpgenReturn)
+    if opcode.attributes[:branch]
+        outp.print(useOpgenReturn ? "OPGEN_RETURN(" : "    return ")
+        emitMasmCall(outp, opcode, overload, form)
+        outp.puts(useOpgenReturn ? ");" : ";")
+    else
+        outp.print "    " unless useOpgenReturn
+        emitMasmCall(outp, opcode, overload, form)
+        outp.puts ";"
+        outp.puts(useOpgenReturn ? "OPGEN_RETURN(CCallHelpers::Jump());" : "    return CCallHelpers::Jump();")
+    end
+end
+
+def emitTerminalBody(outp, opcode, overloads)
+    emitArgsBinding(outp, overloads, "inst")
+    if trivialSingleForm?(overloads)
+        overload = overloads[0]
+        form = overload.forms[0]
+        outp.puts "    UNUSED_PARAM(inst);" if overload.signature.empty?
+        emitTerminalReturn(outp, opcode, overload, form, false)
+    else
+        emitOverloadSwitch(outp, overloads, "inst.") {
+            | overload, form |
+            emitTerminalReturn(outp, opcode, overload, form, true)
+        }
+    end
+end
+
+def opcodeAllFormsUnrestricted?(opcode)
+    opcode.overloads.all? { | overload | overload.forms.all? { | form | form.archs.nil? } }
+end
+
+def emitPerCPUBodies(outp, opcode)
+    if opcodeAllFormsUnrestricted?(opcode)
+        yield opcode.overloads
+        return
+    end
+    arm64Overloads = filterOverloadsForCPU(opcode, "ARM64")
+    x86Overloads = filterOverloadsForCPU(opcode, "X86_64")
+    otherOverloads = filterOverloadsForCPU(opcode, :other)
+    firstBranch = true
+    unless arm64Overloads.empty?
+        outp.puts "#if CPU(ARM64)"
+        yield arm64Overloads
+        firstBranch = false
+    end
+    unless x86Overloads.empty?
+        outp.puts(firstBranch ? "#if CPU(X86_64)" : "#elif CPU(X86_64)")
+        yield x86Overloads
+        firstBranch = false
+    end
+    unless otherOverloads.empty?
+        outp.puts(firstBranch ? "#if 1" : "#else")
+        yield otherOverloads
+        firstBranch = false
+    end
+    outp.puts "#endif" unless firstBranch
 end
 
 maxNumOperands = 0
@@ -1068,6 +1301,7 @@ writeH("OpcodeGenerated") {
     outp.puts ""
     outp.puts "#if ENABLE(B3_JIT)"
 
+    outp.puts "#include \"AirCodeGenerator.h\""
     outp.puts "#include \"AirInstInlines.h\""
     outp.puts "#include \"B3ProcedureInlines.h\""
     outp.puts "#include \"CCallHelpers.h\""
@@ -1499,83 +1733,110 @@ writeH("OpcodeGenerated") {
     outp.puts "}"
     outp.puts "}"
     
-    outp.puts "CCallHelpers::Jump Inst::generate(CCallHelpers& jit, GenerationContext& context)"
-    outp.puts "{"
-    outp.puts "auto args = this->args();"
-    outp.puts "UNUSED_PARAM(jit);"
-    outp.puts "UNUSED_PARAM(context);"
-    outp.puts "CPUFeatureSet features = jit.policy().features;"
-    outp.puts "UNUSED_VARIABLE(features);"
-    outp.puts "CCallHelpers::Jump result;"
-    matchInstOverloadForm(outp, :fast, "this") {
-        | opcode, overload, form |
-        if opcode.custom
-            outp.puts "OPGEN_RETURN(#{opcode.name}Custom::generate(*this, jit, context));"
-        elsif opcode.attributes[:nocode]
-            outp.puts "OPGEN_RETURN(result);"
-        else
-            beginArchs(outp, form.archs)
-            if form.altName
-                methodName = form.altName
+    outp.puts "static_assert(Inst::inlineCapacity == #{$instInlineCapacity});"
+
+    $opcodes.values.each {
+        | opcode |
+        next if opcode.attributes[:terminal] or opcode.name == "Patch"
+
+        emitUnderOpcodeCompileTimeGuard(outp, opcode) {
+            if opcode.custom
+                outp.puts "static AIR_GENERATE_PRESERVE_NONE void generateOp_#{opcode.name}(AIR_GENERATE_HANDLER_PARAMS)"
+                outp.puts "{"
+                outp.puts "    CCallHelpers::Jump jump = #{opcode.name}Custom::generate(*insts.data(), jit, context);"
+                outp.puts "    ASSERT_UNUSED(jump, !jump.isSet());"
+                outp.puts "    AIR_GENERATE_NEXT();"
+                outp.puts "}"
+            elsif opcode.attributes[:nocode]
+                outp.puts "static AIR_GENERATE_PRESERVE_NONE void generateOp_#{opcode.name}(AIR_GENERATE_HANDLER_PARAMS)"
+                outp.puts "{"
+                outp.puts "    UNUSED_PARAM(jit);"
+                outp.puts "    UNUSED_PARAM(context);"
+                outp.puts "    AIR_GENERATE_NEXT();"
+                outp.puts "}"
             else
-                methodName = opcode.masmName
+                outp.puts "static AIR_GENERATE_PRESERVE_NONE void generateOp_#{opcode.name}(AIR_GENERATE_HANDLER_PARAMS)"
+                outp.puts "{"
+                emitPerCPUBodies(outp, opcode) {
+                    | overloads |
+                    emitNonTerminalBody(outp, opcode, overloads)
+                }
+                outp.puts "}"
             end
-            if opcode.attributes[:branch]
-                outp.print "result = "
-            end
-            outp.print "jit.#{methodName}("
+        }
+    }
 
-            form.kinds.each_with_index {
-                | kind, index |
-                if index != 0
-                    outp.print ", "
-                end
-                case kind.name
-                when "Tmp"
-                    if overload.signature[index].bank == "G"
-                        outp.print "args[#{index}].gpr()"
-                    else
-                        outp.print "args[#{index}].fpr()"
-                    end
-                when "Imm", "BitImm", "FPImm32"
-                    outp.print "args[#{index}].asTrustedImm32()"
-                when "BigImm"
-                    outp.print "args[#{index}].asTrustedBigImm()"
-                when "BitImm64", "FPImm64"
-                    outp.print "args[#{index}].asTrustedImm64()"
-                when "FPImm128"
-                    outp.print "args[#{index}].asV128()"
-                when "ZeroReg"
-                    outp.print "args[#{index}].asZeroReg()"
-                when "SimpleAddr", "Addr", "ExtendedOffsetAddr"
-                    outp.print "args[#{index}].asAddress()"
-                when "Index"
-                    outp.print "args[#{index}].asBaseIndex()"
-                when "PreIndex"
-                    outp.print "args[#{index}].asPreIndexAddress()"
-                when "PostIndex"
-                    outp.print "args[#{index}].asPostIndexAddress()"
-                when "RelCond"
-                    outp.print "args[#{index}].asRelationalCondition()"
-                when "ResCond"
-                    outp.print "args[#{index}].asResultCondition()"
-                when "DoubleCond"
-                    outp.print "args[#{index}].asDoubleCondition()"
-                when "StatusCond"
-                    outp.print "args[#{index}].asStatusCondition()"
-                when "SIMDInfo"
-                    outp.print "args[#{index}].simdInfo()"
-                end
+    dispatchTableSize = 1
+    dispatchTableSize <<= 1 while dispatchTableSize < $opcodes.size
+    outp.puts "static_assert(GenerateDispatchTable::size == #{dispatchTableSize});"
+    unreachableRow = proc { outp.puts "    CodeGenerator::generateUnreachable," }
+    outp.puts "constinit const GenerateDispatchTable CodeGenerator::s_dispatchTable = { {"
+    $opcodes.values.each {
+        | opcode |
+        if opcode.attributes[:terminal]
+            handler = if opcode.name == "Jump"
+                "CodeGenerator::generateOp_Jump"
+            elsif opcode.attributes[:return]
+                "CodeGenerator::generateOp_Return"
+            elsif opcode.name == "Oops"
+                "CodeGenerator::generateOp_Oops"
+            elsif opcode.attributes[:branch]
+                "CodeGenerator::generateOp_TerminalBranch"
+            else
+                raise "Unhandled terminal opcode #{opcode.name}"
+            end
+            emitUnderOpcodeCompileTimeGuard(outp, opcode, extraGuard: "HAVE(MUST_TAIL_CALL)", elseBranch: unreachableRow) {
+                outp.puts "    #{handler},"
             }
-
-            outp.puts ");"
-            outp.puts "OPGEN_RETURN(result);"
-            endArchs(outp, form.archs)
+        else
+            handler = opcode.name == "Patch" ? "CodeGenerator::generateOp_Patch" : "generateOp_#{opcode.name}"
+            emitUnderOpcodeCompileTimeGuard(outp, opcode, elseBranch: unreachableRow) {
+                outp.puts "    #{handler},"
+            }
         end
     }
-    outp.puts "RELEASE_ASSERT_NOT_REACHED();"
-    outp.puts "return result;"
+    (dispatchTableSize - $opcodes.size).times {
+        unreachableRow.call
+    }
+    outp.puts "} };"
+
+    $opcodes.values.each {
+        | opcode |
+        next unless opcode.attributes[:terminal]
+
+        emitUnderOpcodeCompileTimeGuard(outp, opcode) {
+            outp.puts "static NEVER_INLINE CCallHelpers::Jump generateTerminal_#{opcode.name}(Inst& inst, CCallHelpers& jit)"
+            outp.puts "{"
+            emitPerCPUBodies(outp, opcode) {
+                | overloads |
+                emitTerminalBody(outp, opcode, overloads)
+            }
+            outp.puts "}"
+        }
+    }
+
+    outp.puts "CCallHelpers::Jump Inst::generate(CCallHelpers& jit, GenerationContext& context)"
+    outp.puts "{"
+    outp.puts "    switch (kind.opcode) {"
+    $opcodes.values.each {
+        | opcode |
+        next unless opcode.attributes[:terminal]
+        emitUnderOpcodeCompileTimeGuard(outp, opcode) {
+            outp.puts "    case Opcode::#{opcode.name}:"
+            outp.puts "        return generateTerminal_#{opcode.name}(*this, jit);"
+        }
+    }
+    outp.puts "    case Opcode::Patch:"
+    outp.puts "        return PatchCustom::generate(*this, jit, context);"
+    outp.puts "    default:"
+    outp.puts "        return CodeGenerator::generateNonTerminal(*this, jit, context);"
+    outp.puts "    }"
     outp.puts "}"
+    outp.puts "#undef AIR_GENERATE_PRESERVE_NONE"
+    outp.puts "#undef AIR_GENERATE_HANDLER_PARAMS"
+    outp.puts "#undef AIR_GENERATE_UNUSED_DISPATCH_PARAMS"
+    outp.puts "#undef AIR_GENERATE_NEXT"
+    outp.puts "#undef AIR_GENERATE_GOTO_NEXT"
 
     outp.puts "} } } // namespace JSC::B3::Air"
 

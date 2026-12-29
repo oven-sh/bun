@@ -40,7 +40,7 @@ namespace WTF {
 //
 // And trailing array offers appropriate methods for accessing and destructions.
 template<typename Derived, typename T>
-class TrailingArray {
+class WTF_OWNER_TYPE TrailingArray {
     WTF_MAKE_NONCOPYABLE(TrailingArray);
     friend class JSC::LLIntOffsetsExtractor;
 public:

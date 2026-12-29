@@ -70,9 +70,9 @@ struct ARM64TargetPinnedConstant {
     GPRReg reg;
 };
 
-static constexpr std::array<ARM64TargetPinnedConstant, 2> arm64TargetPinnedConstants { {
+// No row for GPRInfo::notCellMaskRegister: nothing fills it on ARM64 (see TagRegistersMode.h). A cell test takes JSValue::NotCellMask as a logical immediate.
+static constexpr std::array<ARM64TargetPinnedConstant, 1> arm64TargetPinnedConstants { {
     { static_cast<uint64_t>(JSValue::NumberTag), GPRInfo::numberTagRegister },
-    { static_cast<uint64_t>(JSValue::NotCellMask), GPRInfo::notCellMaskRegister },
 } };
 
 static constexpr std::array<uint64_t, arm64TargetPinnedConstants.size()> arm64TargetBitsOfPinnedConstants = [] {

@@ -52,14 +52,16 @@ public:
     UniquedStringImpl* at(unsigned index) const;
     
     UniquedStringImpl* operator[](unsigned index) const { return at(index); }
-    
-    void reallyAdd(VM&, CommonData*);
-    
-private:
-    void processCodeBlockIdentifiersIfNeeded();
 
+#if ASSERT_ENABLED
+    bool hasIdentifier(UniquedStringImpl*) const;
+#endif
+
+    void finalize(CommonData*);
+
+private:
     CodeBlock* m_codeBlock;
-    Vector<UniquedStringImpl*> m_addedIdentifiers;
+    Vector<Identifier> m_addedIdentifiers;
     HashMap<UniquedStringImpl*, unsigned> m_identifierNumberForName;
     bool m_didProcessIdentifiers;
 };

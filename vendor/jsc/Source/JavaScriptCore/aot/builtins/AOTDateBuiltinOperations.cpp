@@ -26,7 +26,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTDateToISOString, JSCell*, (Instanc
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTDateToISOString);
     if (!std::isfinite(timeValue) || std::abs(timeValue) > WTF::maxECMAScriptTime) [[unlikely]]
         OPERATION_RETURN(scope, nullptr);
-    OPERATION_RETURN(scope, jsNontrivialString(vm, makeISODateTimeString(timeValue)));
+    OPERATION_RETURN(scope, jsNontrivialString(vm, makeISODateTimeString(timeValue).releaseImpl()));
 }
 
 } } // namespace JSC::AOT

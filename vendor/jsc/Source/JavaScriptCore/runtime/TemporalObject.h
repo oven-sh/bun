@@ -99,8 +99,8 @@ static inline bool isAbsentUnit(Variant<TemporalAuto, std::optional<TemporalUnit
 }
 
 WTF::String ellipsizeAt(unsigned maxLength, StringView);
-NODELETE PropertyName temporalUnitPluralPropertyName(VM&, TemporalUnit);
-NODELETE PropertyName temporalUnitSingularPropertyName(VM&, TemporalUnit);
+NODELETE PropertyName temporalUnitPluralPropertyName(TemporalUnit);
+NODELETE PropertyName temporalUnitSingularPropertyName(TemporalUnit);
 std::optional<TemporalUnit> temporalUnitType(StringView);
 
 enum class TemporalUnitDefault : uint8_t { Unset, Required };

@@ -150,8 +150,7 @@ bool JSLexicalEnvironment::put(JSCell* cell, JSGlobalObject* globalObject, Prope
 
 bool JSLexicalEnvironment::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
-    VM& vm = globalObject->vm();
-    if (propertyName == vm.propertyNames->arguments)
+    if (propertyName == Identifiers::argumentsAtom())
         return false;
 
     return Base::deleteProperty(cell, globalObject, propertyName, slot);

@@ -151,7 +151,7 @@ bool searcherMatchesText(const Searcher& searcher, const String& text)
         });
 }
 
-RegularExpression createRegularExpressionForString(const String& string, SearchType type, SearchCaseSensitive caseSensitive)
+NEVER_INLINE RegularExpression createRegularExpressionForString(const String& string, SearchType type, SearchCaseSensitive caseSensitive)
 {
     JSC_REMOVABLE_DEFINITION(Inspector, createRegularExpressionForString);
     String pattern;
@@ -204,7 +204,7 @@ Ref<JSON::ArrayOf<Protocol::GenericTypes::SearchMatch>> searchInTextByLines(cons
     return result;
 }
 
-static String findMagicComment(const String& content, ASCIILiteral patternString)
+static NEVER_INLINE String findMagicComment(const String& content, ASCIILiteral patternString)
 {
     JSC_REMOVABLE_DEFINITION(Inspector, findMagicComment);
     if (content.isEmpty())

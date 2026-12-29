@@ -261,7 +261,7 @@ class CppProtocolTypesImplementationGenerator(CppGenerator):
             lines.append('    }')
 
         lines.append('    if (foundPropertiesCount %s object->size())' % ('!=' if should_count_properties else '>='))
-        lines.append('        FATAL("Unexpected properties in object: %s\\n", makeLossyASCIICString(object->toJSONString()).data());')
+        lines.append('        FATAL("Unexpected properties in object: %s\\n", makeUTF8CString(object->toJSONString()).legacyCStringPointer());')
         lines.append('#endif')
         lines.append('}')
         return '\n'.join(lines)
@@ -275,7 +275,7 @@ class CppProtocolTypesImplementationGenerator(CppGenerator):
         lines.append('    auto result = value->asString();')
         lines.append('    ASSERT(result);')
 
-        assert_condition = ' || '.join(['result == "%s"_s' % enum_value for enum_value in enum_member.type.enum_values()])
+        assert_condition = ' || '.join(['equal(result, "%s"_s)' % enum_value for enum_value in enum_member.type.enum_values()])
         lines.append('    ASSERT(%s);' % assert_condition)
         lines.append('#endif')
         lines.append('}')

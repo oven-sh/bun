@@ -52,7 +52,7 @@ public:
     static JSMicrotaskDispatcher* create(VM&, Structure*, Ref<MicrotaskDispatcher>&&, JSGlobalObject* = nullptr);
     JS_EXPORT_PRIVATE static JSMicrotaskDispatcher* create(VM&, Ref<MicrotaskDispatcher>&&, JSGlobalObject* = nullptr);
 
-    MicrotaskDispatcher* dispatcher() const { return m_dispatcher.ptr(); }
+    MicrotaskDispatcher* dispatcher() const LIFETIME_BOUND { return m_dispatcher.ptr(); }
 
     JSGlobalObject* globalObject() const LIFETIME_BOUND { return m_globalObject.get(); }
 

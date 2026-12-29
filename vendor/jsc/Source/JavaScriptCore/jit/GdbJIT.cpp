@@ -36,7 +36,6 @@
 #include "Options.h"
 #include "ProfilerSupport.h"
 #include <fcntl.h>
-#include <mutex>
 #include <wtf/DataLog.h>
 #include <wtf/ProcessID.h>
 #include <wtf/RefCountedAndCanMakeWeakPtr.h>
@@ -93,11 +92,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(GdbJIT);
 
 GdbJIT& GdbJIT::singleton()
 {
-    static LazyNeverDestroyed<GdbJIT> logger;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        logger.construct();
-    });
+    static NeverDestroyed<GdbJIT> logger;
     return logger.get();
 }
 
@@ -1442,11 +1437,7 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(GdbJIT);
 
 GdbJIT& GdbJIT::singleton()
 {
-    static LazyNeverDestroyed<GdbJIT> logger;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [] {
-        logger.construct();
-    });
+    static NeverDestroyed<GdbJIT> logger;
     return logger.get();
 }
 

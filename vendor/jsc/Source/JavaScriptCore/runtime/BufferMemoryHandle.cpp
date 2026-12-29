@@ -31,7 +31,6 @@
 #include "WasmCodeInImage.h"
 #include "WasmFaultSignalHandler.h"
 #include <cstring>
-#include <mutex>
 #include <wtf/DataLog.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/Lock.h>
@@ -246,11 +245,7 @@ void BufferMemoryManager::dump(PrintStream& out) const
 
 BufferMemoryManager& BufferMemoryManager::singleton()
 {
-    static std::once_flag onceFlag;
-    static LazyNeverDestroyed<BufferMemoryManager> manager;
-    std::call_once(onceFlag, []{
-        manager.construct();
-    });
+    static NeverDestroyed<BufferMemoryManager> manager;
     return manager.get();
 }
 
@@ -274,18 +269,15 @@ BufferMemoryHandle::BufferMemoryHandle(void* memory, size_t size, size_t mappedC
 
 void* BufferMemoryHandle::nullBasePointer()
 {
-    static void* result = nullptr;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&]() {
+    static void* result = [] -> void* {
 #if GIGACAGE_ENABLED
-        if (Gigacage::isEnabled(Gigacage::Primitive)) {
-            result = Gigacage::basePtr(Gigacage::Primitive);
-            return;
-        }
+        if (Gigacage::isEnabled(Gigacage::Primitive))
+            return Gigacage::basePtr(Gigacage::Primitive);
 #endif
-        result = fastAlignedMalloc(PageCount::pageSize, PageCount::pageSize);
+        void* result = fastAlignedMalloc(PageCount::pageSize, PageCount::pageSize);
         WTF::fastDecommitAlignedMemory(result, PageCount::pageSize);
-    });
+        return result;
+    }();
     return result;
 }
 

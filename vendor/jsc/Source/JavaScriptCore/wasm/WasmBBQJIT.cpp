@@ -706,11 +706,16 @@ BBQJIT::BBQJIT(CompilationContext& compilationContext, const RTT& signature, Mod
     }
     m_localAndCalleeSaveStorage = m_frameSizeForValidation; // All stack slots allocated so far are locals.
 
-    unsigned ipintFrameBytes = m_profiledCallee.maxFrameSizeInV128() * sizeof(v128_t);
+    // The frame size is baked into code emitted while parsing, so compute an upper bound on what
+    // allocateStack() and canonicalSlot() can hand out from facts about the function.
     unsigned bbqCalleeSaveBytes = calleeSaveSlots * sizeof(UCPURegister);
+    // allocateStack() aligns each local to its own size, so a local never takes more than one tempSlotSize slot.
+    unsigned localStorageBytes = WTF::roundUpToMultipleOf<tempSlotSize>(bbqCalleeSaveBytes) + m_profiledCallee.numLocals() * tempSlotSize;
+    // Temps are the operand stack plus one implicit exception slot per enclosing legacy catch (ControlData::implicitSlots).
+    unsigned tempBytes = (m_profiledCallee.maxStackSize() + m_profiledCallee.maxTryDepth()) * tempSlotSize;
     unsigned calleeStackBytes = std::max<unsigned>(m_profiledCallee.maxCalleeStackSize(), WTF::roundUpToMultipleOf<stackAlignmentBytes()>(WasmCallingConvention::headerSizeInBytes));
     unsigned scratchSpillBytes = (gprSetBuilder.numberOfSetRegisters() + fprSetBuilder.numberOfSetRegisters()) * tempSlotSize;
-    m_frameSize = alignedFrameSize(bbqCalleeSaveBytes + ipintFrameBytes + calleeStackBytes + scratchSpillBytes);
+    m_frameSize = alignedFrameSize(localStorageBytes + tempBytes + calleeStackBytes + scratchSpillBytes);
 }
 
 bool BBQJIT::canTierUpToOMG() const
@@ -3274,35 +3279,7 @@ void BBQJIT::emitEntryTierUpCheck()
 #if ENABLE(WEBASSEMBLY_OMGJIT)
     static_assert(GPRInfo::nonPreservedNonArgumentGPR0 == wasmScratchGPR);
 
-    // By default every function entry bumps the BBQ->OMG tier-up counter by a flat amount, so tier-up
-    // is driven purely by call count. That over-optimizes tiny straight-line functions that are called
-    // often but do little work per call: they are cheap in BBQ yet still pay a full OMG compile,
-    // flooding the compiler threads during warm-up. Furthermore, they do not get significant benefit
-    // typically because (1) BBQ and OMG both needs to pay the same function prologue / epilogue cost
-    // so if the body is tiny, progression is small, and (2) tiny functions will be inlined from the
-    // hot callers and they will fully inline them. After that, compiled tiny functions will not be called.
-    //
-    // When wasmOMGEntryIncrementSizeReference is set we make the entry increment work-proportional by
-    // scaling it down for functions smaller than the reference size (never above the flat increment,
-    // so medium/large functions tier up exactly as before). Loop back-edges already increment per
-    // iteration, so genuinely hot small functions still reach OMG.
-    //
-    // Per-entry increment vs the default flat +15 (defaults: functionEntryIncrement 15, reference 128):
-    //
-    //   function size |  count
-    //   --------------+-------
-    //        8 B      |   +1
-    //       32 B      |   +3
-    //       64 B      |   +7
-    //      100 B      |  +11
-    //      128 B      |  +15   (cutover)
-    //      256 B      |  +15
-    //
-    int32_t entryIncrement = TierUpCount::functionEntryIncrement();
-    if (int32_t reference = Options::wasmOMGEntryIncrementSizeReference()) {
-        int32_t size = static_cast<int32_t>(std::min<size_t>(m_function.data.size(), std::numeric_limits<int32_t>::max()));
-        entryIncrement = std::clamp<int32_t>((static_cast<int64_t>(size) * TierUpCount::functionEntryIncrement()) / reference, 1, TierUpCount::functionEntryIncrement());
-    }
+    int32_t entryIncrement = TierUpCount::callIncrement(m_profiledCallee.expectedFunctionCost());
     m_jit.move(TrustedImmPtr(std::bit_cast<uintptr_t>(&m_callee.tierUpCounter().m_counter)), wasmScratchGPR);
     Jump tierUp = m_jit.branchAdd32(CCallHelpers::PositiveOrZero, TrustedImm32(entryIncrement), Address(wasmScratchGPR));
     MacroAssembler::Label tierUpResume = m_jit.label();
@@ -3322,10 +3299,10 @@ void BBQJIT::emitEntryTierUpCheck()
 {
     if (Options::verboseBBQJITInstructions()) [[unlikely]] {
         auto& nameSection = m_info.nameSection();
-        std::pair<const Name*, RefPtr<NameSection>> name = nameSection.get(m_functionIndex);
+        std::pair<const String*, RefPtr<NameSection>> name = nameSection.get(m_functionIndex);
         dataLog("BBQ\tFunction ");
         if (name.first)
-            dataLog(makeString(*name.first));
+            dataLog(*name.first);
         else
             dataLog(m_functionIndex);
         dataLogLn(" ", m_functionSignature.get());
@@ -3358,8 +3335,10 @@ void BBQJIT::emitEntryTierUpCheck()
             overflow.link(&jit);
             generator.emitJumpToImageStub(ImageStub::ThrowStackOverflow);
         });
-    } else
-        overflow.linkThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(throwStackOverflowFromWasmThunkGenerator).code()), &m_jit);
+    } else {
+        // emitPushCalleeSaves only stores, so the callee saves are still the caller's, as the thunk requires.
+        overflow.linkThunk(CodeLocationLabel<JITThunkPtrTag>(Thunks::singleton().stub(throwStackOverflowFromWasmPrologueThunkGenerator).code()), &m_jit);
+    }
 
     m_jit.move(wasmScratchGPR, MacroAssembler::stackPointerRegister);
 
@@ -3692,7 +3671,7 @@ void BBQJIT::emitLoopTierUpCheckAndOSREntryData(const ControlData& data, std::sp
     static_assert(sizeof(TierUpCount::TriggerReason) == 1, "branchTest8 assumes this size");
 
     Jump forceOSREntry = m_jit.branchTest8(ResultCondition::NonZero, CCallHelpers::AbsoluteAddress(forceEntryTrigger));
-    Jump tierUp = m_jit.branchAdd32(ResultCondition::PositiveOrZero, TrustedImm32(TierUpCount::loopIncrement()), CCallHelpers::Address(wasmScratchGPR));
+    Jump tierUp = m_jit.branchAdd32(ResultCondition::PositiveOrZero, TrustedImm32(TierUpCount::loopIncrement(m_profiledCallee.expectedLoopIterationCost(loopIndex))), CCallHelpers::Address(wasmScratchGPR));
     MacroAssembler::Label tierUpResume = m_jit.label();
 
     OSREntryData* osrEntryDataPtr = &osrEntryData;
@@ -4068,10 +4047,15 @@ void BBQJIT::prepareForExceptions()
         target.addBranch(m_jit.jump()); // We know condition is true, since if it was false we would have returned early.
     } else {
         currentControlData().flushAtBlockBoundary(*this, 0, results, condition.isNone());
-        Jump ifNotTaken = m_jit.branchTest32(ResultCondition::Zero, conditionLocation.asGPR());
-        currentControlData().addExit(*this, target.targetLocations(), results);
-        target.addBranch(m_jit.jump());
-        ifNotTaken.link(&m_jit);
+        if (target.targetLocations().isEmpty()) {
+            // Nothing to move on the way out, so branch straight to the target.
+            target.addBranch(m_jit.branchTest32(ResultCondition::NonZero, conditionLocation.asGPR()));
+        } else {
+            Jump ifNotTaken = m_jit.branchTest32(ResultCondition::Zero, conditionLocation.asGPR());
+            currentControlData().addExit(*this, target.targetLocations(), results);
+            target.addBranch(m_jit.jump());
+            ifNotTaken.link(&m_jit);
+        }
         currentControlData().finalizeBlock(*this, target.targetLocations().size(), results, true);
     }
 
@@ -4267,8 +4251,6 @@ void BBQJIT::prepareForExceptions()
 
 [[nodiscard]] PartialResult BBQJIT::endTopLevel(std::span<const TypedExpression>)
 {
-    RELEASE_ASSERT(static_cast<uint32_t>(alignedFrameSize(m_maxCalleeStackSizeForValidation + m_frameSizeForValidation)) <= m_frameSize);
-
     LOG_DEDENT();
     LOG_INSTRUCTION("End");
 
@@ -5162,14 +5144,15 @@ BBQJIT::BranchFoldResult BBQJIT::tryFoldFusedBranchCompare(OpType opType, Expres
     return BranchNotFolded;
 }
 
-BBQJIT::Jump BBQJIT::emitFusedBranchCompareBranch(OpType opType, ExpressionType, Location operandLocation)
+BBQJIT::Jump BBQJIT::emitFusedBranchCompareBranch(OpType opType, ExpressionType, Location operandLocation, FusedBranchSense sense)
 {
-    // Emit the negation of the intended branch.
+    // By default, emit the negation of the intended branch.
+    ResultCondition condition = sense == FusedBranchSense::IfTrue ? ResultCondition::Zero : ResultCondition::NonZero;
     switch (opType) {
     case OpType::I32Eqz:
-        return m_jit.branchTest32(ResultCondition::NonZero, operandLocation.asGPR());
+        return m_jit.branchTest32(condition, operandLocation.asGPR());
     case OpType::I64Eqz:
-        return m_jit.branchTest64(ResultCondition::NonZero, operandLocation.asGPR());
+        return m_jit.branchTest64(condition, operandLocation.asGPR());
     default:
         RELEASE_ASSERT_NOT_REACHED_WITH_MESSAGE("Op type '%s' is not a unary comparison and should not have been fused.\n", makeString(opType).characters());
     }
@@ -5199,10 +5182,14 @@ PartialResult BBQJIT::addFusedBranchCompare(OpType opType, ControlType& target, 
         LOG_INSTRUCTION("BranchCompare", makeString(opType).characters(), operand, operandLocation);
 
         currentControlData().flushAtBlockBoundary(*this, 0, results, false);
-        Jump ifNotTaken = emitFusedBranchCompareBranch(opType, operand, operandLocation);
-        currentControlData().addExit(*this, target.targetLocations(), results);
-        target.addBranch(m_jit.jump());
-        ifNotTaken.link(&m_jit);
+        if (target.targetLocations().isEmpty())
+            target.addBranch(emitFusedBranchCompareBranch(opType, operand, operandLocation, FusedBranchSense::IfTrue));
+        else {
+            Jump ifNotTaken = emitFusedBranchCompareBranch(opType, operand, operandLocation);
+            currentControlData().addExit(*this, target.targetLocations(), results);
+            target.addBranch(m_jit.jump());
+            ifNotTaken.link(&m_jit);
+        }
         currentControlData().finalizeBlock(*this, target.targetLocations().size(), results, true);
     }
 
@@ -5354,74 +5341,82 @@ static MacroAssembler::Jump emitBranchF64(CCallHelpers& jit, MacroAssembler::Dou
     return jit.branchDouble(condition, leftLocation.asFPR(), rightLocation.asFPR());
 }
 
-BBQJIT::Jump BBQJIT::emitFusedBranchCompareBranch(OpType opType, ExpressionType left, Location leftLocation, ExpressionType right, Location rightLocation)
+BBQJIT::Jump BBQJIT::emitFusedBranchCompareBranch(OpType opType, ExpressionType left, Location leftLocation, ExpressionType right, Location rightLocation, FusedBranchSense sense)
 {
-    // Emit a branch with the inverse of the comparison. We're generating the "branch-if-false" case.
+    // By default, emit a branch with the inverse of the comparison: the "branch-if-false" case.
+    // The integer conditions below are already inverted and the floating point ones are not.
+    bool branchIfTrue = sense == FusedBranchSense::IfTrue;
+    auto relational = [&](RelationalCondition inverse) {
+        return branchIfTrue ? MacroAssembler::invert(inverse) : inverse;
+    };
+    auto floatingPoint = [&](DoubleCondition condition) {
+        return branchIfTrue ? condition : MacroAssembler::invert(condition);
+    };
     switch (opType) {
     case OpType::I32LtS:
-        return emitBranchI32(m_jit, RelationalCondition::GreaterThanOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::GreaterThanOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I32LtU:
-        return emitBranchI32(m_jit, RelationalCondition::AboveOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::AboveOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I32GtS:
-        return emitBranchI32(m_jit, RelationalCondition::LessThanOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::LessThanOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I32GtU:
-        return emitBranchI32(m_jit, RelationalCondition::BelowOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::BelowOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I32LeS:
-        return emitBranchI32(m_jit, RelationalCondition::GreaterThan, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::GreaterThan), left, leftLocation, right, rightLocation);
     case OpType::I32LeU:
-        return emitBranchI32(m_jit, RelationalCondition::Above, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::Above), left, leftLocation, right, rightLocation);
     case OpType::I32GeS:
-        return emitBranchI32(m_jit, RelationalCondition::LessThan, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::LessThan), left, leftLocation, right, rightLocation);
     case OpType::I32GeU:
-        return emitBranchI32(m_jit, RelationalCondition::Below, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::Below), left, leftLocation, right, rightLocation);
     case OpType::I32Eq:
-        return emitBranchI32(m_jit, RelationalCondition::NotEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::NotEqual), left, leftLocation, right, rightLocation);
     case OpType::I32Ne:
-        return emitBranchI32(m_jit, RelationalCondition::Equal, left, leftLocation, right, rightLocation);
+        return emitBranchI32(m_jit, relational(RelationalCondition::Equal), left, leftLocation, right, rightLocation);
     case OpType::I64LtS:
-        return emitBranchI64(m_jit, RelationalCondition::GreaterThanOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::GreaterThanOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I64LtU:
-        return emitBranchI64(m_jit, RelationalCondition::AboveOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::AboveOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I64GtS:
-        return emitBranchI64(m_jit, RelationalCondition::LessThanOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::LessThanOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I64GtU:
-        return emitBranchI64(m_jit, RelationalCondition::BelowOrEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::BelowOrEqual), left, leftLocation, right, rightLocation);
     case OpType::I64LeS:
-        return emitBranchI64(m_jit, RelationalCondition::GreaterThan, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::GreaterThan), left, leftLocation, right, rightLocation);
     case OpType::I64LeU:
-        return emitBranchI64(m_jit, RelationalCondition::Above, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::Above), left, leftLocation, right, rightLocation);
     case OpType::I64GeS:
-        return emitBranchI64(m_jit, RelationalCondition::LessThan, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::LessThan), left, leftLocation, right, rightLocation);
     case OpType::I64GeU:
-        return emitBranchI64(m_jit, RelationalCondition::Below, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::Below), left, leftLocation, right, rightLocation);
     case OpType::I64Eq:
-        return emitBranchI64(m_jit, RelationalCondition::NotEqual, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::NotEqual), left, leftLocation, right, rightLocation);
     case OpType::I64Ne:
-        return emitBranchI64(m_jit, RelationalCondition::Equal, left, leftLocation, right, rightLocation);
+        return emitBranchI64(m_jit, relational(RelationalCondition::Equal), left, leftLocation, right, rightLocation);
     case OpType::F32Lt:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleLessThanAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleLessThanAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F32Gt:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleGreaterThanAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleGreaterThanAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F32Le:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleLessThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleLessThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F32Ge:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleGreaterThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleGreaterThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F32Eq:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F32Ne:
-        return emitBranchF32(m_jit, MacroAssembler::invert(DoubleCondition::DoubleNotEqualOrUnordered), left, leftLocation, right, rightLocation);
+        return emitBranchF32(m_jit, floatingPoint(DoubleCondition::DoubleNotEqualOrUnordered), left, leftLocation, right, rightLocation);
     case OpType::F64Lt:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleLessThanAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleLessThanAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F64Gt:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleGreaterThanAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleGreaterThanAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F64Le:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleLessThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleLessThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F64Ge:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleGreaterThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleGreaterThanOrEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F64Eq:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleEqualAndOrdered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleEqualAndOrdered), left, leftLocation, right, rightLocation);
     case OpType::F64Ne:
-        return emitBranchF64(m_jit, MacroAssembler::invert(DoubleCondition::DoubleNotEqualOrUnordered), left, leftLocation, right, rightLocation);
+        return emitBranchF64(m_jit, floatingPoint(DoubleCondition::DoubleNotEqualOrUnordered), left, leftLocation, right, rightLocation);
     default:
         RELEASE_ASSERT_NOT_REACHED_WITH_MESSAGE("Op type '%s' is not a binary comparison and should not have been fused.\n", makeString(opType).characters());
     }
@@ -5458,10 +5453,14 @@ PartialResult BBQJIT::addFusedBranchCompare(OpType opType, ControlType& target, 
         LOG_INSTRUCTION("BranchCompare", makeString(opType).characters(), left, leftLocation, right, rightLocation);
 
         currentControlData().flushAtBlockBoundary(*this, 0, results, false);
-        Jump ifNotTaken = emitFusedBranchCompareBranch(opType, left, leftLocation, right, rightLocation);
-        currentControlData().addExit(*this, target.targetLocations(), results);
-        target.addBranch(m_jit.jump());
-        ifNotTaken.link(&m_jit);
+        if (target.targetLocations().isEmpty())
+            target.addBranch(emitFusedBranchCompareBranch(opType, left, leftLocation, right, rightLocation, FusedBranchSense::IfTrue));
+        else {
+            Jump ifNotTaken = emitFusedBranchCompareBranch(opType, left, leftLocation, right, rightLocation);
+            currentControlData().addExit(*this, target.targetLocations(), results);
+            target.addBranch(m_jit.jump());
+            ifNotTaken.link(&m_jit);
+        }
         currentControlData().finalizeBlock(*this, target.targetLocations().size(), results, true);
     }
 
@@ -5534,12 +5533,18 @@ void BBQJIT::didPopValueFromStack(Value value, ASCIILiteral)
 {
     UNUSED_PARAM(value);
 #if ASSERT_ENABLED
-    m_justPoppedStack.append(value);
+    // Only willParseOpcode() drains this list, and the parser calls it only when per-opcode hooks are on.
+    if (needsPerOpcodeHooks())
+        m_justPoppedStack.append(value);
 #endif
 }
 
 void BBQJIT::finalize()
 {
+    // Do this to ensure we don't write past SP. It must run after all code is emitted, since late
+    // paths and slow paths can give a temp its canonical slot for the first time.
+    RELEASE_ASSERT(static_cast<uint32_t>(alignedFrameSize(m_maxCalleeStackSizeForValidation + m_frameSizeForValidation)) <= m_frameSize);
+
     if (m_disassembler) [[unlikely]]
         m_disassembler->setEndOfCode(m_jit.label());
 }

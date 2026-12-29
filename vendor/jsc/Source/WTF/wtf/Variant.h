@@ -451,7 +451,7 @@ namespace mpark {
       using std::forward;
 
       template <typename T>
-      inline constexpr remove_reference_t<T> &&move(T &&t) noexcept {
+      inline constexpr remove_reference_t<T> &&move(T &&t LIFETIME_BOUND) noexcept {
         return static_cast<remove_reference_t<T> &&>(t);
       }
 
@@ -1557,7 +1557,6 @@ IGNORE_GCC_WARNINGS_END
 
       template <typename Rhs>
       inline static void generic_construct(base &lhs, Rhs &&rhs) {
-        lhs.destroy();
         if (!rhs.valueless_by_exception()) {
           visitation::alt::visit_alt_at(rhs.index_,
               [&lhs](auto &&rhs_alt) {
@@ -1629,9 +1628,9 @@ IGNORE_GCC_WARNINGS_END
         alignas(align_) unsigned char storage_[size_];
       };
 
-      friend inline constexpr base &as_base(base &b) { return b; }
-      friend inline constexpr const base &as_base(const base &b) { return b; }
-      friend inline constexpr base &&as_base(base &&b) { return lib::move(b); }
+      friend inline constexpr base &as_base(base &b LIFETIME_BOUND) { return b; }
+      friend inline constexpr const base &as_base(const base &b LIFETIME_BOUND) { return b; }
+      friend inline constexpr base &&as_base(base &&b LIFETIME_BOUND) { return lib::move(b); }
       friend inline constexpr const base &&as_base(const base &&b) { return lib::move(b); }
 
       data_t data_;
@@ -1722,6 +1721,7 @@ IGNORE_GCC_WARNINGS_END
           if (lhs->move_nothrow() && !rhs->move_nothrow())
             std::swap(lhs, rhs);
           impl_smf tmp(lib::move(*rhs));
+          rhs->destroy();
 #ifdef MPARK_EXCEPTIONS
           try {
             this->generic_construct(*rhs, lib::move(*lhs));
@@ -1733,6 +1733,7 @@ IGNORE_GCC_WARNINGS_END
 #else
           this->generic_construct(*rhs, lib::move(*lhs));
 #endif
+          lhs->destroy();
           this->generic_construct(*lhs, lib::move(tmp));
         }
       }

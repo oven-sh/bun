@@ -109,13 +109,14 @@ public:
 
     // Records for one URL and source text whose imports resolve alike share this
     // executable (JSModuleRecord::getOrMakeExecutable), so the function declarations'
-    // executables live here rather than per record.
-    FunctionExecutable* functionDeclaration(VM&, unsigned index);
+    // executables live here rather than per record. The JSGlobalObject* to link with,
+    // here and below, is the caller's: records share an executable only within one global object.
+    FunctionExecutable* functionDeclaration(VM&, JSGlobalObject*, unsigned index);
     // The same for a caller that has the declaration's unlinked executable from elsewhere (a module record that instantiates
     // a declaration when its binding is first read may do so after this executable let go of its unlinked code):
     // linkedFunctionDeclaration() first, and linkFunctionDeclaration() with the module's own functionDecl(index) if that is null.
     FunctionExecutable* linkedFunctionDeclaration(unsigned index) const { return index < m_functionDeclarations.size() ? m_functionDeclarations[index].get() : nullptr; }
-    FunctionExecutable* linkFunctionDeclaration(VM&, unsigned index, UnlinkedFunctionExecutable*);
+    FunctionExecutable* linkFunctionDeclaration(VM&, JSGlobalObject*, unsigned index, UnlinkedFunctionExecutable*);
     // What another record's import bindings are compared with before it shares this executable: the linker's
     // (JSModuleRecord::importedBindings), which nothing resolves until there is such a record. The linker, to ask, until
     // they have been asked for; with neither, there is nothing to compare with.
@@ -141,7 +142,7 @@ public:
 
     // Options::useSharedModuleFunctionExpressionExecutables(): the executable of function expression `index` of the
     // module's top-level code, linked from `unlinkedExecutable` the first time.
-    FunctionExecutable* functionExpression(VM&, unsigned index, unsigned numberOfFunctionExpressions, UnlinkedFunctionExecutable*);
+    FunctionExecutable* functionExpression(VM&, JSGlobalObject*, unsigned index, unsigned numberOfFunctionExpressions, UnlinkedFunctionExecutable*);
 
     // Every record that is going to evaluate the module with this executable says so (JSModuleRecord::getOrMakeExecutable),
     // and says when it is done with it (JSModuleRecord::didFinishWithExecutable): its body ran to the end or threw, or the

@@ -35,11 +35,7 @@ namespace JSC::Wasm {
 
 inline MachineThreads& wasmThreads()
 {
-    static LazyNeverDestroyed<MachineThreads> threads;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        threads.construct();
-    });
+    static NeverDestroyed<MachineThreads> threads;
 
     return threads;
 }
@@ -60,7 +56,7 @@ void barrierInstructionCacheOnAllThreads()
 #else
     Locker locker { wasmThreads().getLock() };
     Thread& currentThread = Thread::currentSingleton();
-    for (auto& thread : wasmThreads().threads(locker)) {
+    for (Ref thread : wasmThreads().threads(locker)) {
         if (thread.ptr() == &currentThread) {
             WTF::crossModifyingCodeFence();
             continue;

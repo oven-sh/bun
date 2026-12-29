@@ -28,12 +28,14 @@
 #include "wtf/DebugHeap.h"
 #include <wtf/text/StringImpl.h>
 
-#include <atomic>
+#include <wtf/HashFunctions.h>
+#include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/SIMDHelpers.h>
 #include <wtf/SIMDUTF.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/ZippedRange.h>
+#include <wtf/dtoa.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/ExternalStringImpl.h>
@@ -66,53 +68,59 @@ static_assert(sizeof(StringImpl) == STRING_IMPL_SIZE(2 * sizeof(int) + 2 * sizeo
 #if STRING_STATS
 StringStats StringImpl::m_stringStats;
 
-std::atomic<unsigned> StringStats::s_stringRemovesTillPrintStats(s_printStringStatsFrequency);
+Atomic<unsigned> StringStats::s_stringRemovesTillPrintStats(s_printStringStatsFrequency);
 
 void StringStats::removeString(StringImpl& string)
 {
     unsigned length = string.length();
     bool isSubString = string.isSubString();
 
-    --m_totalNumberStrings;
+    m_totalNumberStrings.exchangeSub<MemoryOrder::Relaxed>(1);
 
     if (string.is8Bit()) {
-        --m_number8BitStrings;
+        m_number8BitStrings.exchangeSub<MemoryOrder::Relaxed>(1);
         if (!isSubString)
-            m_total8BitData -= length;
+            m_total8BitData.exchangeSub<MemoryOrder::Relaxed>(length);
     } else {
-        --m_number16BitStrings;
+        m_number16BitStrings.exchangeSub<MemoryOrder::Relaxed>(1);
         if (!isSubString)
-            m_total16BitData -= length;
+            m_total16BitData.exchangeSub<MemoryOrder::Relaxed>(length);
     }
 
-    if (!--s_stringRemovesTillPrintStats) {
-        s_stringRemovesTillPrintStats = s_printStringStatsFrequency;
+    if (s_stringRemovesTillPrintStats.exchangeSub<MemoryOrder::Relaxed>(1) == 1) {
+        s_stringRemovesTillPrintStats.storeRelaxed(s_printStringStatsFrequency);
         printStats();
     }
 }
 
 void StringStats::printStats()
 {
-    dataLogF("String stats for process id %d:\n", getCurrentProcessID());
+    SAFE_DATALOGF("String stats for process id %d:\n", getCurrentProcessID());
 
-    unsigned long long totalNumberCharacters = m_total8BitData + m_total16BitData;
-    double percent8Bit = m_totalNumberStrings ? ((double)m_number8BitStrings * 100) / (double)m_totalNumberStrings : 0.0;
-    double average8bitLength = m_number8BitStrings ? (double)m_total8BitData / (double)m_number8BitStrings : 0.0;
-    dataLogF("%8u (%5.2f%%) 8 bit        %12llu chars  %12llu bytes  avg length %6.1f\n", m_number8BitStrings.load(), percent8Bit, m_total8BitData.load(), m_total8BitData.load(), average8bitLength);
+    unsigned long long total8BitData = m_total8BitData.loadRelaxed();
+    unsigned long long total16BitData = m_total16BitData.loadRelaxed();
+    unsigned totalNumberStrings = m_totalNumberStrings.loadRelaxed();
+    unsigned number8BitStrings = m_number8BitStrings.loadRelaxed();
+    unsigned number16BitStrings = m_number16BitStrings.loadRelaxed();
 
-    double percent16Bit = m_totalNumberStrings ? ((double)m_number16BitStrings * 100) / (double)m_totalNumberStrings : 0.0;
-    double average16bitLength = m_number16BitStrings ? (double)m_total16BitData / (double)m_number16BitStrings : 0.0;
-    dataLogF("%8u (%5.2f%%) 16 bit       %12llu chars  %12llu bytes  avg length %6.1f\n", m_number16BitStrings.load(), percent16Bit, m_total16BitData.load(), m_total16BitData * 2, average16bitLength);
+    unsigned long long totalNumberCharacters = total8BitData + total16BitData;
+    double percent8Bit = totalNumberStrings ? ((double)number8BitStrings * 100) / (double)totalNumberStrings : 0.0;
+    double average8bitLength = number8BitStrings ? (double)total8BitData / (double)number8BitStrings : 0.0;
+    SAFE_DATALOGF("%8u (%5.2f%%) 8 bit        %12llu chars  %12llu bytes  avg length %6.1f\n", number8BitStrings, percent8Bit, total8BitData, total8BitData, average8bitLength);
 
-    double averageLength = m_totalNumberStrings ? (double)totalNumberCharacters / (double)m_totalNumberStrings : 0.0;
-    unsigned long long totalDataBytes = m_total8BitData + m_total16BitData * 2;
-    dataLogF("%8u Total                 %12llu chars  %12llu bytes  avg length %6.1f\n", m_totalNumberStrings.load(), totalNumberCharacters, totalDataBytes, averageLength);
-    unsigned long long totalSavedBytes = m_total8BitData;
+    double percent16Bit = totalNumberStrings ? ((double)number16BitStrings * 100) / (double)totalNumberStrings : 0.0;
+    double average16bitLength = number16BitStrings ? (double)total16BitData / (double)number16BitStrings : 0.0;
+    SAFE_DATALOGF("%8u (%5.2f%%) 16 bit       %12llu chars  %12llu bytes  avg length %6.1f\n", number16BitStrings, percent16Bit, total16BitData, total16BitData * 2, average16bitLength);
+
+    double averageLength = totalNumberStrings ? (double)totalNumberCharacters / (double)totalNumberStrings : 0.0;
+    unsigned long long totalDataBytes = total8BitData + total16BitData * 2;
+    SAFE_DATALOGF("%8u Total                 %12llu chars  %12llu bytes  avg length %6.1f\n", totalNumberStrings, totalNumberCharacters, totalDataBytes, averageLength);
+    unsigned long long totalSavedBytes = total8BitData;
     double percentSavings = totalSavedBytes ? ((double)totalSavedBytes * 100) / (double)(totalDataBytes + totalSavedBytes) : 0.0;
-    dataLogF("         Total savings %12llu bytes (%5.2f%%)\n", totalSavedBytes, percentSavings);
+    SAFE_DATALOGF("         Total savings %12llu bytes (%5.2f%%)\n", totalSavedBytes, percentSavings);
 
-    dataLogF("%8u StringImpl::ref calls\n", m_refCalls.load());
-    dataLogF("%8u StringImpl::deref calls\n", m_derefCalls.load());
+    SAFE_DATALOGF("%8u StringImpl::ref calls\n", m_refCalls.loadRelaxed());
+    SAFE_DATALOGF("%8u StringImpl::deref calls\n", m_derefCalls.loadRelaxed());
 }
 #endif
 
@@ -124,23 +132,27 @@ StringImpl::StaticStringImpl StringImpl::s_emptyAtomString("", StringImpl::Strin
 
 StringImpl::~StringImpl()
 {
-    ASSERT_WITH_SECURITY_IMPLICATION(!isStatic());
+    // Pairs with the release decrement in deref(). Technically this isn't needed
+    // (provided BufferExternal's free doesn't know anything about the string) but
+    // it appeases TSAN and it's free so do it anyway.
+    auto currentState = state<MemoryOrder::Acquire>();
+    ASSERT_WITH_SECURITY_IMPLICATION(!currentState.isStatic());
 
     StringView::invalidate(*this);
 
     STRING_STATS_REMOVE_STRING(*this);
 
-    if (isAtom()) {
-        ASSERT(!isSymbol());
+    if (currentState.isAtom()) {
+        ASSERT(!currentState.isSymbol());
         if (length())
             AtomStringImpl::remove(uncheckedDowncast<AtomStringImpl>(this));
-    } else if (isSymbol()) {
+    } else if (currentState.isSymbol()) {
         auto& symbol = uncheckedDowncast<SymbolImpl>(*this);
-        if (CheckedPtr symbolRegistry = symbol.symbolRegistry())
-            SUPPRESS_UNCOUNTED_ARG symbolRegistry->remove(*symbol.asRegisteredSymbolImpl());
+        if (symbol.isRegistered())
+            SymbolRegistry::remove(uncheckedDowncast<RegisteredSymbolImpl>(*this));
     }
 
-    switch (bufferOwnership()) {
+    switch (currentState.bufferOwnership()) {
     case BufferInternal:
         break;
     case BufferOwned:
@@ -163,17 +175,99 @@ StringImpl::~StringImpl()
 
 NEVER_INLINE void StringImpl::destroy(StringImpl* stringImpl)
 {
-    // Pairs with the release decrement in deref() on other threads, so ~StringImpl() sees their final
-    // writes to the flags (e.g. isAtom) and they are done reading the characters before we free them.
-    // ThreadSanitizer does not model fences, so use an equivalent acquire load there.
-#if TSAN_ENABLED
-    [[maybe_unused]] auto refCount = stringImpl->m_refCount.load(std::memory_order_acquire);
-#else
-    std::atomic_thread_fence(std::memory_order_acquire);
-#endif
     stringImpl->~StringImpl();
     StringImplHeaderMalloc::free(stringImpl);
 }
+
+#if USE(BUN_JSC_ADDITIONS)
+// Atoms and registered symbols are the process's. Threads that run the same program use the same ones as property names,
+// and each copy of a name writes its count: eight threads in Object.entries() spend their time moving that cache line.
+// So a name whose count threads keep meeting at becomes immortal. It is not counted from then on, and it is never freed.
+//
+// That is for short names, and up to a number of bytes for the process. Any other stays counted, which is slower and as
+// correct.
+static constexpr unsigned maxLengthOfImmortalName = 64;
+static constinit std::atomic<int> bytesLeftForImmortalNames { 4 * 1024 * 1024 };
+
+// A thread looks at one in so many of its meetings: a prime, so that a loop over a few names comes to each of them.
+static constexpr uint8_t contentionSamplingPeriod = 13;
+// Zero on a thread without a VM. The collector and the compilers drop names too, but not over and over.
+static constinit thread_local uint8_t contentionsUntilSample { 0 };
+constinit std::atomic<size_t> StringImpl::s_numberOfThreadsThatCreatedVM { 0 };
+
+void StringImpl::didCreateVMOnThisThread()
+{
+    if (contentionsUntilSample)
+        return;
+    contentionsUntilSample = contentionSamplingPeriod;
+    s_numberOfThreadsThatCreatedVM.fetch_add(1, std::memory_order_relaxed);
+}
+
+NEVER_INLINE void StringImpl::didContendForRefCount()
+{
+    if (!contentionsUntilSample || --contentionsUntilSample)
+        return;
+    contentionsUntilSample = contentionSamplingPeriod;
+    if (!haveSeveralThreadsCreatedVM() || bytesLeftForImmortalNames.load(std::memory_order_relaxed) <= 0)
+        return;
+
+    // Any other symbol is of one VM.
+    if (isSymbol() && !uncheckedDowncast<SymbolImpl>(*this).isRegistered())
+        return;
+    // A buffer that a string owns can be much larger than its length.
+    SUPPRESS_UNCOUNTED_LOCAL const StringImpl* holder = bufferOwnership() == BufferSubstring ? substringBuffer() : this;
+    if (holder->bufferOwnership() != BufferInternal || holder->length() > maxLengthOfImmortalName)
+        return;
+
+    // Threads also meet by chance, at a key of the data that they were all given. The first sample is only noted.
+    static constinit std::array<std::atomic<unsigned>, 4096> sampledNames { };
+    unsigned sample = PtrHash<StringImpl*>::hash(this);
+    if (sampledNames[sample % sampledNames.size()].exchange(sample, std::memory_order_relaxed) != sample)
+        return;
+
+    // The flag is in the word of the count, and with it the count is neither one nor zero. So a ref(), tryRef() or deref()
+    // that has not seen it yet may still write the count, but cannot take the string for dead.
+    if (State::fromBits(m_state.exchangeOr<MemoryOrder::Relaxed>(State { s_refCountFlagIsStaticString, 0 }.bits())).isStatic())
+        return;
+    size_t size = (holder != this ? sizeof(RegisteredSymbolImpl) : 0) + sizeof(StringImpl) + (holder->length() << !holder->is8Bit());
+    bytesLeftForImmortalNames.fetch_sub(static_cast<int>(size), std::memory_order_relaxed);
+
+#if ASAN_ENABLED
+    // LeakSanitizer cannot read the packed pointers of the tables.
+    static Lock lock;
+    static NeverDestroyed<Vector<StringImpl*>> names;
+    Locker locker { lock };
+    names->append(this);
+#endif
+}
+
+// deref() comes here with the caller's reference still counted. Either it loaded a count of one, or another thread wrote
+// the state behind its load. The one load below decides, because the count and the kind of the string are in the same word.
+//
+// A thread gets a reference from a thread that holds one, or from a table. The atom table and the symbol registry
+// hold their strings without a reference, and tryRef() takes one for whoever looks up the text, unless the count is
+// zero. So the count of an atom or a symbol goes down atomically: only that tells a thread in tryRef() whether it
+// got the string or the string is dying.
+//
+// A string that is neither an atom nor a symbol is in no table, and only a thread that holds a reference can put it
+// into one: the kind is set under the lock of the table. With one reference, nobody but the caller can reach such a
+// string any more, so it is destroyed with its count still at one, and its last deref() has no atomic subtract.
+NEVER_INLINE void StringImpl::derefSlowCase(StringImpl* stringImpl)
+{
+    auto currentState = stringImpl->state<MemoryOrder::Relaxed>();
+    ASSERT(currentState.refCountValue());
+    bool isAtomOrSymbol = currentState.hashAndFlags & s_hashMaskStringKind;
+    if (!currentState.hasOneRef() || isAtomOrSymbol) {
+        if (!currentState.hasOneRef() && isAtomOrSymbol) [[unlikely]]
+            stringImpl->didContendForRefCount();
+        auto oldState = State::fromBits(stringImpl->m_state.exchangeSub<MemoryOrder::Release>(s_refCountIncrementBits));
+        if (!oldState.hasOneRef())
+            return;
+    }
+
+    destroy(stringImpl);
+}
+#endif
 
 Ref<StringImpl> StringImpl::createWithoutCopyingNonEmpty(std::span<const char16_t> characters)
 {
@@ -207,10 +301,15 @@ Ref<StringImpl> StringImpl::createUninitialized(size_t length, std::span<char16_
     return createUninitializedInternal(length, data);
 }
 
-template<typename CharacterType> inline std::expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::reallocateInternal(Ref<StringImpl>&& originalString, unsigned length, CharacterType*& data)
+template<typename CharacterType> inline std::expected<Ref<StringImpl>, UTF8ConversionError> StringImpl::reallocateInternal(Ref<StringImpl>&& originalStringMoveIn, unsigned length, CharacterType*& data)
 {
-    RELEASE_ASSERT(originalString->hasOneRef());
-    RELEASE_ASSERT(originalString->bufferOwnership() == BufferInternal);
+    Ref originalString = WTF::move(originalStringMoveIn);
+    auto originalState = originalString->state<MemoryOrder::Acquire>();
+    RELEASE_ASSERT(originalState.hasOneRef());
+    // Even with a single reference, an atom is not exclusively owned: any thread can get a new reference to it through
+    // the atom string table, so it must not be reallocated in place.
+    RELEASE_ASSERT(!originalState.isAtom());
+    RELEASE_ASSERT(originalState.bufferOwnership() == BufferInternal);
 
     if (!length) {
         data = nullptr;
@@ -331,13 +430,66 @@ RefPtr<StringImpl> StringImpl::createReplacingInvalidSequences(std::span<const c
     return createFromUTF8<ConversionMode::Lenient>(codeUnits);
 }
 
+RefPtr<StringImpl> StringImpl::fromUTF8ReplacingInvalidSequences(std::span<const char8_t> string)
+{
+    return createReplacingInvalidSequences(string);
+}
+
+RefPtr<StringImpl> StringImpl::fromUTF8WithLatin1Fallback(std::span<const char8_t> string)
+{
+    if (RefPtr utf8 = create(string))
+        return utf8;
+    // Do this assertion before chopping the size_t down to unsigned.
+    RELEASE_ASSERT(string.size() <= MaxLength);
+    auto latin1 = byteCast<Latin1Character>(string);
+    if (!latin1.data())
+        return nullptr;
+    return create(latin1);
+}
+
+RefPtr<StringImpl> StringImpl::fromCodePoint(char32_t codePoint)
+{
+    std::array<char16_t, 2> buffer;
+    uint8_t length = 0;
+    UBool error = false;
+    U16_APPEND(buffer, length, 2, codePoint, error);
+    if (error)
+        return nullptr;
+    return create(std::span { buffer }.first(length));
+}
+
+RefPtr<StringImpl> StringImpl::make8Bit(std::span<const char16_t> source)
+{
+    std::span<Latin1Character> destination;
+    auto result = createUninitialized(source.size(), destination);
+    copyCharacters(destination, source);
+    return result;
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedPrecision(float number, unsigned precision, TrailingZerosPolicy trailingZerosTruncatingPolicy)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedPrecisionString(number, precision, buffer, trailingZerosTruncatingPolicy == TrailingZerosPolicy::Truncate));
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedPrecision(double number, unsigned precision, TrailingZerosPolicy trailingZerosTruncatingPolicy)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedPrecisionString(number, precision, buffer, trailingZerosTruncatingPolicy == TrailingZerosPolicy::Truncate));
+}
+
+RefPtr<StringImpl> StringImpl::numberToStringFixedWidth(double number, unsigned decimalPlaces)
+{
+    NumberToStringBuffer buffer;
+    return create(numberToFixedWidthString(number, decimalPlaces, buffer));
+}
+
 Ref<StringImpl> StringImpl::createStaticStringImpl(std::span<const Latin1Character> characters)
 {
     if (characters.empty())
         return *empty();
     Ref<StringImpl> result = createInternal(characters);
-    result->hash();
-    result->m_refCount |= s_refCountFlagIsStaticString;
+    result->makeStatic();
     return result;
 }
 
@@ -346,8 +498,7 @@ Ref<StringImpl> StringImpl::createStaticStringImpl(std::span<const char16_t> cha
     if (characters.empty())
         return *empty();
     Ref<StringImpl> result = create8BitIfPossible(characters);
-    result->hash();
-    result->m_refCount |= s_refCountFlagIsStaticString;
+    result->makeStatic();
     return result;
 }
 

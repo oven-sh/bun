@@ -52,7 +52,7 @@ using HeapList = Vector<const Machine::AbstractHeap*, 16>;
     v(AOTInstance_mutableFields, 0, Mutable, RuntimeState) \
     v(AOTCompiledStructure_furtherFlags, CompiledStructure::offsetOfFurtherFlags(), Mutable, RuntimeState) \
     v(AOTInstance_stringCells, 0, PermanentCellOutsideDeclaredEffects, AllocatorState) \
-    v(AOTImage_offsetsOfHeaders, 0, OutsideDeclaredEffects, AllocatorState) \
+    v(AOTImage_identifierSlots, 0, OutsideDeclaredEffects, AllocatorState) \
     v(AOTInstance_constantCells, 0, PermanentCellOutsideDeclaredEffects, AllocatorState) \
     v(AOTInstance_closureCells, 0, PermanentCellOutsideDeclaredEffects, RuntimeState) \
     v(AOTInstance_moduleValues, 0, OutsideDeclaredEffects, RuntimeState) \
@@ -139,7 +139,7 @@ using HeapList = Vector<const Machine::AbstractHeap*, 16>;
     v(RegExpObject_regExpAndFlags, RegExpObject::offsetOfRegExpAndFlags(), Mutable, RegExpState) \
     v(RegExpObject_lastIndex, RegExpObject::offsetOfLastIndex(), Mutable, RegExpState) \
     v(StringImpl_data, StringImpl::dataOffset(), ImmutableInnerPointer, StringStorage) \
-    v(StringImpl_hashAndFlags, StringImpl::flagsOffset(), Mutable, StringStorage) \
+    v(StringImpl_hashAndFlags, StringImpl::hashAndFlagsOffset(), Mutable, StringStorage) \
     v(StringImpl_length, StringImpl::lengthMemoryOffset(), Immutable, StringStorage) \
     v(Structure_bitField, Structure::bitFieldOffset(), Mutable, RuntimeState) \
     v(Structure_indexingModeIncludingHistory, Structure::indexingModeIncludingHistoryOffset(), Immutable, RuntimeState) \
@@ -188,7 +188,7 @@ using HeapList = Vector<const Machine::AbstractHeap*, 16>;
     v(WeakMapBucket_key, WeakMapBucket<WeakMapBucketDataKeyValue>::offsetOfKey(), Mutable, weakTableEntries) \
     v(JSString_word, JSRopeString::offsetOfFiber0(), OutsideDeclaredEffects, JSRopeString_fiber0) \
     v(JSRopeString_flags, JSRopeString::offsetOfFlags(), Mutable, JSRopeString_fiber0) \
-    v(StringImpl_width, StringImpl::flagsOffset(), OutsideDeclaredEffects, StringImpl_hashAndFlags) \
+    v(StringImpl_width, StringImpl::hashAndFlagsOffset(), OutsideDeclaredEffects, StringImpl_hashAndFlags) \
     v(JSString_flags, JSCell::typeInfoFlagsOffset(), OutsideDeclaredEffects, JSCell_typeInfoFlags) \
     v(VM_heap_barrierThreshold, VM::offsetOfHeapBarrierThreshold(), OutsideDeclaredEffects, VM_heapState) \
     v(VM_heap_mutatorShouldBeFenced, VM::offsetOfHeapMutatorShouldBeFenced(), OutsideDeclaredEffects, VM_heapState)

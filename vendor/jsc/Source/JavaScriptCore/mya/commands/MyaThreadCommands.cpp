@@ -50,7 +50,8 @@ namespace Mya {
 using JSC::Corpse::Snapshot;
 using JSC::Corpse::Thread;
 
-static void printThreadUsage(FILE* out)
+// command: help thread
+static void doThreadHelp(FILE* out)
 {
     fputs("thread - inspect the threads captured in a snapshot\n", out);
     fputs("  thread list (li)          List the threads in the snapshot in use\n", out);
@@ -173,7 +174,8 @@ static void listThreads(Session& session)
 }
 
 // Listing is the default, so a bare `thread` lists too.
-static void list(const CommandInvocation& invocation, Lexer& lex)
+// command: thread list
+static void doThreadList(const CommandInvocation& invocation, Lexer& lex)
 {
     if (!lex.atEnd()) {
         fputs("Usage: thread list\n", stderr);
@@ -187,11 +189,11 @@ void registerThreadCommands(CommandRegistry& registry)
     registry.add({
         .names = { "thread"_s, "th"_s },
         .overview = "thread (th) ...           Inspect the threads in a snapshot"_s,
-        .run = list,
+        .run = doThreadList,
         .subcommands = {
-            { { "list"_s, "li"_s }, list },
+            { { "list"_s, "li"_s }, doThreadList },
         },
-        .printHelp = printThreadUsage,
+        .printHelp = doThreadHelp,
     });
 }
 

@@ -88,6 +88,7 @@ NEVER_INLINE WTF::BitSet<MarkedBlock::atomsPerBlock>* IsoCellSet::addSlow(unsign
     auto& bitsPtrRef = m_bits[blockIndex];
     auto* bits = bitsPtrRef.get();
     if (!bits) {
+        // add() reads the pointer without the lock, so the zeroed words must be visible before it is.
         auto newBits = makeUnique<WTF::BitSet<MarkedBlock::atomsPerBlock>>();
         bits = newBits.get();
         WTF::storeStoreFence();

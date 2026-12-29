@@ -345,6 +345,25 @@ TextStream& operator<<(TextStream& ts, const Ref<T>& item)
     return ts << item.get();
 }
 
+// Strings print their contents (a null string prints nothing), never their address.
+template<typename T> requires std::is_convertible_v<T*, const StringImpl*>
+TextStream& operator<<(TextStream& ts, T* string)
+{
+    return ts << StringView { static_cast<const StringImpl*>(string) };
+}
+
+template<typename T> requires std::is_convertible_v<T*, const StringImpl*>
+TextStream& operator<<(TextStream& ts, const RefPtr<T>& string)
+{
+    return ts << StringView { static_cast<const StringImpl*>(string.get()) };
+}
+
+template<typename T> requires std::is_convertible_v<T*, const StringImpl*>
+TextStream& operator<<(TextStream& ts, const Ref<T>& string)
+{
+    return ts << StringView { static_cast<const StringImpl&>(string.get()) };
+}
+
 template<typename T>
 TextStream& operator<<(TextStream& ts, const CheckedPtr<T>& item)
 {

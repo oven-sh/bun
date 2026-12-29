@@ -511,10 +511,7 @@ public:
         return conversion() != Array::AsIs;
     }
 
-    bool structureWouldPassArrayModeFiltering(Structure* structure)
-    {
-        return arrayModesAlreadyChecked(arrayModesFromStructure(structure), arrayModesThatPassFiltering());
-    }
+    bool structureWouldPassArrayModeFiltering(Structure*) const;
     
     ArrayModes arrayModesThatPassFiltering() const
     {
@@ -606,6 +603,8 @@ public:
     }
     
 private:
+    static ArrayMode fromObservedArrayModes(ArrayProfile, Array::Action, bool makeSafe);
+
     explicit ArrayMode(unsigned word)
     {
         u.asWord = word;

@@ -55,7 +55,7 @@ inline constexpr std::array allSharedTableIDs {
 inline constexpr size_t sharedTableAlignment = 8;
 
 JS_EXPORT_PRIVATE std::span<const uint8_t> sharedTable(SharedTableID);
-SharedTableID bmpCanonicalFormsTable(CanonicalMode);
+SharedTableID bmpCanonicalFormsTable(bool isUnicode);
 const std::optional<Vector<CanonicalizationRange>>& rangeHiEntriesAboveBMP();
 
 } } // namespace JSC::Yarr

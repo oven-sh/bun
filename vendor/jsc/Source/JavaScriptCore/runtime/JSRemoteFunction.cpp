@@ -103,7 +103,7 @@ static EncodedJSValue hideExceptionFromCallingRealm(VM& vm, JSRemoteFunction* re
     TRY_CLEAR_EXCEPTION(scope, { });
 
     if (message.length())
-        return throwVMTypeError(globalObject, scope, message);
+        return throwVMTypeError(globalObject, scope, message.impl());
     return throwVMTypeError(globalObject, scope);
 }
 #endif
@@ -253,22 +253,22 @@ void JSRemoteFunction::copyNameAndLength(JSGlobalObject* globalObject)
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     PropertySlot slot(m_targetFunction.get(), PropertySlot::InternalMethodType::GetOwnProperty);
-    bool targetHasLength = m_targetFunction->getOwnPropertySlotInline(globalObject, vm.propertyNames->length, slot);
+    bool targetHasLength = m_targetFunction->getOwnPropertySlotInline(globalObject, Identifiers::lengthAtom(), slot);
     RETURN_IF_EXCEPTION(scope, void());
 
     if (targetHasLength) {
         JSValue targetLength;
         if (!slot.isTaintedByOpaqueObject()) [[likely]]
-            targetLength = slot.getValue(globalObject, vm.propertyNames->length);
+            targetLength = slot.getValue(globalObject, Identifiers::lengthAtom());
         else
-            targetLength = m_targetFunction->get(globalObject, vm.propertyNames->length);
+            targetLength = m_targetFunction->get(globalObject, Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, void());
         double targetLengthAsInt = targetLength.toIntegerOrInfinity(globalObject);
         RETURN_IF_EXCEPTION(scope, void());
         m_length = std::max(targetLengthAsInt, 0.0);
     }
 
-    JSValue targetName = m_targetFunction->get(globalObject, vm.propertyNames->name);
+    JSValue targetName = m_targetFunction->get(globalObject, Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (targetName.isString()) {
         auto* targetString = asString(targetName);

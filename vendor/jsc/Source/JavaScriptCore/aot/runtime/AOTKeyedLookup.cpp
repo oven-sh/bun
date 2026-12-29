@@ -56,7 +56,7 @@ JSObject* KeyedLookup::objectInVariable() const
 
 JSValue KeyedLookup::tryGetOwn(JSGlobalObject* globalObject, JSString* key)
 {
-    Structure* structure = m_object->structure();
+    Structure* structure = WTF::opaque(m_object->structure());
     if (!JSCell::canUseFastGetOwnProperty(*structure))
         return { };
     auto name = key->toExistingAtomString(globalObject);

@@ -182,7 +182,7 @@ static bool tryFillWithCodePoints(Instance& instance, JSArray* target, std::span
     unsigned count = 0;
     for (size_t i = 0; i < units.size(); ++i) {
         bool isPair = U16_IS_LEAD(units[i]) && i + 1 < units.size() && U16_IS_TRAIL(units[i + 1]);
-        JSString* character = isPair ? jsNontrivialString(vm, String(units.subspan(i, 2))) : stringOfCharacter(instance, units[i]);
+        JSString* character = isPair ? jsNontrivialString(vm, String(units.subspan(i, 2)).releaseImpl()) : stringOfCharacter(instance, units[i]);
         i += isPair;
         target->butterfly()->contiguous().at(target, count++).set(vm, target, character);
     }
@@ -830,7 +830,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTSetArrayLength, void, (Instance* instance, 
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTSetArrayLength);
     JSArray* array = cellArgument<JSArray>(cell, Entry::operationAOTSetArrayLength);
     PutPropertySlot slot(array, true);
-    array->methodTable()->put(array, globalObject, vm.propertyNames->length, jsNumber(length), slot);
+    array->methodTable()->put(array, globalObject, Identifiers::lengthAtom(), jsNumber(length), slot);
     OPERATION_RETURN(scope);
 }
 
@@ -839,7 +839,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTSetArrayLengthInSloppyCode, void, (Instance
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTSetArrayLengthInSloppyCode);
     JSArray* array = cellArgument<JSArray>(cell, Entry::operationAOTSetArrayLengthInSloppyCode);
     PutPropertySlot slot(array, false);
-    array->methodTable()->put(array, globalObject, vm.propertyNames->length, jsNumber(length), slot);
+    array->methodTable()->put(array, globalObject, Identifiers::lengthAtom(), jsNumber(length), slot);
     OPERATION_RETURN(scope);
 }
 
@@ -852,7 +852,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTAppendElements, void, (Instance* instance, 
         MarkedArgumentBuffer elements;
         for (unsigned i = 0, length = source->length(); i < length; ++i) {
             elements.append(source->getIndex(globalObject, i));
-            OPERATION_RETURN_IF_EXCEPTION(scope);
+            RETURN_IF_EXCEPTION(scope, (elements.overflowCheckNotNeeded(), makeOperationResult(scope)));
         }
         if (elements.hasOverflowed()) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);

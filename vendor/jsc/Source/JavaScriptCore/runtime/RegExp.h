@@ -22,6 +22,7 @@
 #pragma once
 
 #include "ConcurrentJSLock.h"
+#include "JSCPtrTag.h"
 #include "MatchResult.h"
 #include "RegExpKey.h"
 #include "Structure.h"
@@ -30,6 +31,7 @@
 #include <JavaScriptCore/YarrErrorCode.h>
 #include <wtf/Atomics.h>
 #include <wtf/BitSet.h>
+#include <wtf/CodePtr.h>
 #include <wtf/FixedVector.h>
 #include <wtf/Forward.h>
 #include <wtf/ThreadSafeLazyUniquePtr.h>
@@ -88,7 +90,9 @@ public:
 
     static constexpr ptrdiff_t offsetOfFlags() { return OBJECT_OFFSETOF(RegExp, m_flags); }
     static constexpr ptrdiff_t offsetOfMinimumSize() { return OBJECT_OFFSETOF(RegExp, m_minimumSize); }
+    static constexpr ptrdiff_t offsetOfDirectMatchOnly8BitJITCode() { return OBJECT_OFFSETOF(RegExp, m_directMatchOnly8BitJITCode); }
     static constexpr ptrdiff_t offsetOfState() { return OBJECT_OFFSETOF(RegExp, m_state); }
+    static constexpr ptrdiff_t offsetOfLastUseEpoch() { return OBJECT_OFFSETOF(RegExp, m_lastUseEpoch); }
 #if ENABLE(AOT)
     static constexpr uint8_t stateWithImageCode() { return ImageCode; }
     static constexpr uint8_t stateWithBytecode() { return ByteCode; }
@@ -121,6 +125,7 @@ public:
         m_state = NotCompiled;
         m_minimumSize = 0;
         m_constructionErrorCode = Yarr::ErrorCode::NoError;
+        updateDirectMatchOnly8BitJITCode();
     }
 
     JS_EXPORT_PRIVATE int match(JSGlobalObject*, StringView, unsigned startOffset, std::span<int> ovector);
@@ -272,6 +277,7 @@ private:
     void finishCreation(VM&);
 
     void updateMetadataFromPattern(Yarr::YarrPattern&);
+    void updateDirectMatchOnly8BitJITCode();
 
     static RegExp* createWithoutCaching(VM&, const String&, OptionSet<Yarr::Flags>);
     void finishCreationFromCache(VM&, unsigned numSubpatterns, String&& atom, Yarr::SpecificPattern);
@@ -297,6 +303,8 @@ private:
     };
 
     void byteCodeCompileIfNecessary(VM*, BytecodeIsFor = BytecodeIsFor::Interpreter);
+    // Every bytecode gets here, where the collector is told how much memory it takes. Returns false if there is none.
+    bool setBytecode(VM&, std::unique_ptr<Yarr::BytecodePattern>&&);
 #if ENABLE(YARR_JIT)
     // For a match that the JIT has given up with JSRegExpResult::ErrorHitLimit, once there is bytecode.
     int matchBehindMatchLimit(VM&, StringView, unsigned startOffset, int* offsetVector);
@@ -341,12 +349,13 @@ private:
 
     String m_patternString;
     String m_atom;
+    OptionSet<Yarr::Flags> m_flags;
     RegExpState m_state { NotCompiled };
-    // Bun: upstream's two flags share the byte of m_specificPattern. Behind m_imageRecordNumber they began a ninth byte, and the cell took 96 bytes in place of 80.
-    Yarr::SpecificPattern m_specificPattern : 6 { Yarr::SpecificPattern::None };
+    // Bun: upstream's three flags share the byte of m_specificPattern. Behind m_imageRecordNumber they began a ninth byte, and the cell took 96 bytes in place of 88.
+    Yarr::SpecificPattern m_specificPattern : 5 { Yarr::SpecificPattern::None };
     bool m_isComingFromLiteral : 1 { false };
     mutable bool m_sourceIsKnownToBePattern : 1 { false };
-    OptionSet<Yarr::Flags> m_flags;
+    bool m_hasMetadata : 1 { false };
     Yarr::ErrorCode m_constructionErrorCode { Yarr::ErrorCode::NoError };
     uint8_t m_lastUseEpoch { 0 }; // The low bits of the heap's marking version (one per full collection) at the last match.
 #if ENABLE(AOT)
@@ -358,6 +367,7 @@ private:
 #if ENABLE(YARR_JIT)
     std::unique_ptr<Yarr::YarrCodeBlock> m_regExpJITCode;
 #endif
+    CodePtr<YarrMatchOnly8BitPtrTag> m_directMatchOnly8BitJITCode;
     std::unique_ptr<RareData> m_rareData;
     FixedVector<int> m_ovector;
     mutable ThreadSafeLazyUniquePtr<const WTF::BitSet<256>> m_firstCharacterBitmap;
@@ -372,7 +382,7 @@ private:
 };
 
 #if CPU(ADDRESS64) && ENABLE(YARR_JIT) && !ENABLE(REGEXP_TRACING)
-static_assert(sizeof(RegExp) <= 80);
+static_assert(sizeof(RegExp) <= 88);
 #endif
 
 } // namespace JSC

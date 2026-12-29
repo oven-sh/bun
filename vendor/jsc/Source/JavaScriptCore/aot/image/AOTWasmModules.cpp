@@ -342,7 +342,7 @@ static bool hasOnlyCheckingCode(const Wasm::ModuleInformation& info)
 
 static std::optional<uint32_t> findGlobalToPass(const Wasm::ModuleInformation& info)
 {
-    bool mayUseBaselineTier = info.m_usesTailCalls.loadRelaxed() || info.m_usesLegacyExceptions.loadRelaxed() || info.m_usesModernExceptions.loadRelaxed();
+    bool mayUseBaselineTier = info.m_usesTailCalls.loadRelaxed() || info.m_exceptionProposals.loadRelaxed();
     if (!info.memoryCount() || hasOnlyCheckingCode(info) || mayUseBaselineTier)
         return std::nullopt;
     for (uint32_t index = 0; index < info.globals.size(); ++index) {
@@ -632,9 +632,8 @@ struct WasmModuleCompiler {
         stubOf(Wasm::ImageStub::ThrowException) = generate("stub"_s, 0, [](CCallHelpers& jit, RelocationRecorder&) {
             Wasm::emitThrowExceptionFromWasm(jit);
         });
-        stubOf(Wasm::ImageStub::ThrowStackOverflow) = generate("stub"_s, 1, [](CCallHelpers& jit, RelocationRecorder& recorder) {
-            Wasm::emitPrepareToThrowStackOverflowFromWasm(jit);
-            recorder.jump({ SymbolSpace::WebAssembly, Wasm::imageSymbolOf(Wasm::ImageStub::ThrowException) });
+        stubOf(Wasm::ImageStub::ThrowStackOverflow) = generate("stub"_s, 1, [](CCallHelpers& jit, RelocationRecorder&) {
+            Wasm::emitThrowStackOverflowFromWasmPrologue(jit);
         });
         stubOf(Wasm::ImageStub::CatchRunway) = generate("stub"_s, 2, [](CCallHelpers& jit, RelocationRecorder&) {
             jit.emitIndirectJumpTarget();
@@ -719,7 +718,7 @@ static std::expected<std::unique_ptr<PendingWasmModule>, Wasm::ImageDeclineReaso
 {
     if (source.size() > Wasm::maxModuleSize)
         return makeUnexpected(Wasm::ImageDeclineReason::InvalidModule);
-    Ref<Wasm::IPIntPlan> plan = adoptRef(*new Wasm::IPIntPlan(vm, Vector<uint8_t>(source), Wasm::CompilerMode::Validation, Wasm::Plan::dontFinalize(), Wasm::IPIntPlan::UsesCodeInImage::No));
+    Ref<Wasm::IPIntPlan> plan = adoptRef(*new Wasm::IPIntPlan(vm, Vector<uint8_t>(source), Wasm::CompilerMode::Validation, Wasm::ValidationMode::Eager, Wasm::Plan::dontFinalize(), Wasm::IPIntPlan::UsesCodeInImage::No));
     Wasm::Module::completeSync(plan.get());
     if (plan->failed())
         return makeUnexpected(Wasm::ImageDeclineReason::InvalidModule);

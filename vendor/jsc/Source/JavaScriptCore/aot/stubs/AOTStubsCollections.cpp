@@ -954,7 +954,7 @@ void generateGrowCompactTable(StubAssembler& jit)
     keyIsNotString.append(jit.branchIfNotCell(key));
     keyIsNotString.append(jit.branchIfNotType(key, StringType));
     jit.loadPtr(Address(key, JSString::offsetOfValue()), end);
-    jit.load32(Address(end, StringImpl::flagsOffset()), end);
+    jit.load32(Address(end, StringImpl::hashAndFlagsOffset()), end);
     jit.urshift32(TrustedImm32(StringImpl::s_flagCount + CompactTable::tagShiftOfTags), end);
     Jump hasTag = jit.jump();
     keyIsNotString.link(&jit);
@@ -1074,7 +1074,7 @@ void generateGrowCompactTable(StubAssembler& jit)
             }
             Jump isNotString = jit.branchIfNotType(hash, StringType);
             jit.loadPtr(Address(hash, JSString::offsetOfValue()), hash);
-            jit.load32(Address(hash, StringImpl::flagsOffset()), hash);
+            jit.load32(Address(hash, StringImpl::hashAndFlagsOffset()), hash);
             jit.urshift32(TrustedImm32(StringImpl::s_flagCount), hash);
             Label hasHash = jit.label();
             jit.and32(hash, mask, position);

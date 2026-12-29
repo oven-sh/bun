@@ -22,14 +22,12 @@
 #include "Fuzzilli.h"
 
 #include <fcntl.h>
-#include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wtf/Assertions.h>
 #include <wtf/Compiler.h>
 #include <wtf/DataLog.h>
-#include <wtf/NeverDestroyed.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/ASCIILiteral.h>
 
@@ -66,17 +64,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 FilePrintStream& Fuzzilli::logFile()
 {
-    static LazyNeverDestroyed<FilePrintStream> result;
-    static std::once_flag flag;
-    std::call_once(flag, []() {
+    static FilePrintStream* result = [] {
         if (FILE* file = fdopen(REPRL_DWFD, "w"))
-            result.construct(file, FilePrintStream::AdoptionMode::Adopt);
-        else {
-            result.construct(stdout, FilePrintStream::AdoptionMode::Borrow);
-            dataLogLn("Fuzzer output channel not available, printing to stdout instead.");
-        }
-    });
-    return result.get();
+            return new FilePrintStream(file, FilePrintStream::AdoptionMode::Adopt);
+        dataLogLn("Fuzzer output channel not available, printing to stdout instead.");
+        return new FilePrintStream(stdout, FilePrintStream::AdoptionMode::Borrow);
+    }();
+    return *result;
 }
 
 void Fuzzilli::waitForCommand()

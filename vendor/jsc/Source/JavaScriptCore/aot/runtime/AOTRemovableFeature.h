@@ -338,6 +338,12 @@ ALWAYS_INLINE Result callRemovableBody(Realm realm, Body&& body)
 #define JSC_BEGIN_REMOVABLE_ENTRY_POINT(feature, stub, ...) \
     return ::JSC::callRemovableBody<::JSC::RemovableFeature::feature, ::JSC::RemovedFeatureStub::stub, __VA_ARGS__>(nullptr, [&]() ALWAYS_INLINE_LAMBDA WTF_IGNORES_THREAD_SAFETY_ANALYSIS -> __VA_ARGS__ {
 #define JSC_END_REMOVABLE_ENTRY_POINT });
+// A definition records itself with an address inside the function that the macro stands in and the start of the function that
+// the macro names. Bun's link refuses an object in which the two lie in different functions ("MalformedRecords"), and that is
+// what the record says of a copy that the compiler inlined into a caller. So a function that holds one of these two macros, or
+// calls recordRemovableDefinition() itself, is defined NEVER_INLINE. Two kinds need not be, while nothing calls them by name:
+// a host function or JIT operation, and visitChildren(), in which the visitChildrenImpl() that holds the macro is ALWAYS_INLINE.
+// Tools/Scripts/aot/check-removable-definitions.py checks every use.
 #define JSC_REMOVABLE_DEFINITION(feature, ...) ::JSC::recordRemovableDefinition<::JSC::RemovableFeature::feature, __VA_ARGS__>()
 #define JSC_REMOVABLE_HOST_FUNCTION_DEFINITION(feature, function) ::JSC::recordRemovableDefinition<::JSC::RemovableFeature::feature, function, ::JSC::RemovedFeatureStub::Throw>()
 

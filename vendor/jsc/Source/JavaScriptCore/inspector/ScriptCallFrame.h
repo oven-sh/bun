@@ -43,7 +43,7 @@ class ScriptCallFrame  {
 public:
     using LineColumn = JSC::LineColumn;
 
-    ScriptCallFrame(const String& functionName, const String& scriptName, JSC::SourceID, LineColumn);
+    JS_EXPORT_PRIVATE ScriptCallFrame(const String& functionName, const String& scriptName, JSC::SourceID, LineColumn);
     ScriptCallFrame(const String& functionName, const String& scriptName, const String& preRedirectURL, JSC::SourceID, LineColumn);
     JS_EXPORT_PRIVATE ~ScriptCallFrame();
 

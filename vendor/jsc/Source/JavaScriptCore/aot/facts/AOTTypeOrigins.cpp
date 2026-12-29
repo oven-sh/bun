@@ -137,6 +137,10 @@ private:
     uint32_t listOrigin(const TypeOrigin&);
     uint32_t originOfBirth(WidePart, Trace&, uint32_t birth, uint32_t user);
 
+    BuiltinID objectOfNativeModuleThatFills(VariableID) const;
+    void listOriginsOfImports();
+    std::optional<uint32_t> originOfImportAt(uint32_t node) const;
+
     TypeOrigin locateBirth(uint32_t node, WidePart);
     TypeOrigin locateSummaryNode(FunctionID, uint32_t summaryNode, WidePart);
     void locateEntry(TypeOrigin&, const Trace&, uint32_t birth, uint32_t user);
@@ -201,6 +205,9 @@ private:
     MapOfNumbers<uint32_t> m_originOfChange;
     MapOfNumbers<uint32_t> m_originOfReason;
     MapOfNumbers<uint32_t> m_placedNodeOrigin;
+    HashMap<std::pair<uint32_t, uint32_t>, uint32_t> m_originOfImportInModule;
+    MapOfNumbers<uint32_t> m_firstOriginOfImport;
+    ModuleID m_moduleOfUser;
     std::unique_ptr<TypeOrigins> m_result;
 };
 
@@ -689,6 +696,59 @@ uint32_t TypeOriginTracer::originOfBirth(WidePart part, Trace& trace, uint32_t b
     return number;
 }
 
+BuiltinID TypeOriginTracer::objectOfNativeModuleThatFills(VariableID variable) const
+{
+    const Module& module = m_program.at(m_program.at(variable).module);
+    if (module.kind != ModuleKind::Runtime || !module.runtimeModule || !std::ranges::contains(module.syntheticExports, variable, &SyntheticExport::variable))
+        return { };
+    return m_program.builtins().namespaceOf(module.runtimeModule);
+}
+
+// The loader fills the variable of an import and every importer shares it, so no store places it. Each file's first read does.
+void TypeOriginTracer::listOriginsOfImports()
+{
+    for (size_t number : m_flow.reached) {
+        FunctionID id(static_cast<uint32_t>(number));
+        const BodyIndex* index = m_bodies.find(id);
+        if (!index || !isOfProgram(id))
+            continue;
+        const Function& function = m_program.at(id);
+        for (uint32_t block = 0; block < index->numberOfBlocks(); ++block) {
+            for (BodyValue value : index->block(BlockID(block)).values()) {
+                BuiltinID object = value.opcode() == Opcode::GetModuleVariable ? objectOfNativeModuleThatFills(value.variable()) : BuiltinID();
+                if (!object || index->isUnused(value.id()))
+                    continue;
+                VariableID variable = value.variable();
+                Wire::SourceLocation location = function.locationOf(value);
+                uint32_t listed = m_originOfImportInModule.ensure({ variable.index() + 1, function.module.index() }, [&] {
+                    TypeOrigin origin;
+                    origin.reason = Wire::TypeOriginReason::PropertyRead;
+                    if (m_flow.importsThatMayBeReplaced.get(variable.index())) {
+                        origin.reason = Wire::TypeOriginReason::ExposedVariable;
+                        origin.builtin = object;
+                    }
+                    origin.location = location;
+                    origin.name = m_program.at(variable).name;
+                    origin.node = m_flow.variable(variable).index();
+                    return listOrigin(origin);
+                }).iterator->value;
+                if (location.position < m_result->origins[listed].location.position)
+                    m_result->origins[listed].location = location;
+                m_firstOriginOfImport.add(variable.index(), listed);
+            }
+        }
+    }
+}
+
+std::optional<uint32_t> TypeOriginTracer::originOfImportAt(uint32_t node) const
+{
+    LinkFlow::NodeSubject subject = subjectOf(node);
+    if (subject.kind != NodeKind::Variable)
+        return std::nullopt;
+    std::optional<uint32_t> inFileOfUser = m_originOfImportInModule.getOptional({ subject.first + 1, m_moduleOfUser.index() });
+    return inFileOfUser ? inFileOfUser : m_firstOriginOfImport.getOptional(subject.first);
+}
+
 std::optional<TypeOriginTracer::Found> TypeOriginTracer::originOfPart(uint32_t node, WidePart part)
 {
     if (!holdsWidePart(typeAt(node), part))
@@ -701,6 +761,8 @@ std::optional<TypeOriginTracer::Found> TypeOriginTracer::originOfPart(uint32_t n
     bool hasOtherOrigins = trace.hasOtherBirths.get(node);
     if (part == WidePart::Shapes && hasOtherOrigins)
         return Found { originOfReason(Wire::TypeOriginReason::ManyShapes), true };
+    if (std::optional<uint32_t> imported = originOfImportAt(trace.births[birth]))
+        return Found { *imported, hasOtherOrigins };
     uint32_t origin = originOfBirth(part, trace, birth, node);
     if (!isInProgram(m_result->origins[origin].location)) {
         if (std::optional<uint32_t> placed = firstUseOrigin(part, birth, node))
@@ -916,6 +978,7 @@ ValueID TypeOriginTracer::methodReadOf(FunctionID function, const SummaryCall& c
 
 void TypeOriginTracer::addUsersIn(FunctionID function)
 {
+    m_moduleOfUser = m_program.at(function).module;
     const ThinSummary& summary = m_flow.summaries.at(function);
     auto add = [&](ValueID site, OriginUser kind, std::optional<Found> found) {
         Wire::SourceLocation location = locationOfOperation(function, site);
@@ -947,6 +1010,7 @@ std::unique_ptr<TypeOrigins> TypeOriginTracer::run()
 {
     m_result = makeUnique<TypeOrigins>();
     indexSummaries();
+    listOriginsOfImports();
     for (size_t index : m_flow.reached) {
         FunctionID function(static_cast<uint32_t>(index));
         if (isOfProgram(function) && m_bodies.find(function))

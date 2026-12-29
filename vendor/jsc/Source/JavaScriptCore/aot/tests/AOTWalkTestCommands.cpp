@@ -426,7 +426,7 @@ static void runWalkWhileKeptListsAreDroppedCommand(TestCommandContext& context)
         StringPrintStream text;
         if (const Code* code = stage.code(unit))
             printCode(text, CodeTextContext { stage.program(), stage.types() }, *code);
-        return text.toString();
+        return String { text.toString() };
     };
     for (CodeUnit unit : *units) {
         String text = textOf(unit);

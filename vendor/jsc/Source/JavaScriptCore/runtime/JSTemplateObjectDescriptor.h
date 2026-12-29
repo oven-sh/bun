@@ -48,7 +48,7 @@ public:
 
     inline static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
-    const TemplateObjectDescriptor& descriptor() const { return m_descriptor.get(); }
+    const TemplateObjectDescriptor& descriptor() const LIFETIME_BOUND { return m_descriptor.get(); }
 
     JSArray* createTemplateObject(JSGlobalObject*);
 

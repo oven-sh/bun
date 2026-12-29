@@ -69,5 +69,6 @@ JSC_DECLARE_HOST_FUNCTION(globalFuncToLength);
 JSC_DECLARE_HOST_FUNCTION(globalFuncSpeciesGetter);
 
 JS_EXPORT_PRIVATE double jsToNumber(StringView);
+double jsToNumberAfterInteger(std::span<const Latin1Character>, size_t integerLength, uint64_t integer);
 
 } // namespace JSC

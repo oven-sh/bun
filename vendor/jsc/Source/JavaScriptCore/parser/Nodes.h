@@ -220,8 +220,8 @@ namespace JSC {
         virtual bool isOptionalChain() const { return false; }
         virtual bool isOptionalCall() const { return false; }
         virtual bool isPrivateIdentifier() const { return false; }
-        virtual bool isArgumentsLengthAccess(VM&) const { return false; }
-        virtual bool isArguments(VM&) const { return false; }
+        virtual bool isArgumentsLengthAccess() const { return false; }
+        virtual bool isArguments() const { return false; }
 
         virtual void emitBytecodeInConditionContext(BytecodeGenerator&, Label&, Label&, FallThroughMode);
 
@@ -644,7 +644,7 @@ namespace JSC {
         ResolveNode(const JSTokenLocation&, UniquedStringImpl*, const JSTextPosition& start);
 
         UniquedStringImpl* ident() const { return m_ident; }
-        bool isArguments(VM& vm) const final { return m_ident == vm.propertyNames->arguments.impl(); }
+        bool isArguments() const final { return m_ident == Identifiers::argumentsAtom().impl(); }
         bool getFromScopeCanThrow(BytecodeGenerator&) const;
 
     private:
@@ -691,9 +691,8 @@ namespace JSC {
     class ConstantArrayElements final : public ParserArenaDeletable {
         JSC_MAKE_PARSER_ARENA_DELETABLE_ALLOCATED(ConstantArrayElements);
     public:
-        ConstantArrayElements(std::span<const JSValue> values, std::span<const unsigned> int32DoubleLiteralIndices, IndexingType indexingType)
+        ConstantArrayElements(std::span<const JSValue> values, IndexingType indexingType)
             : m_values(values)
-            , m_int32DoubleLiteralIndices(int32DoubleLiteralIndices)
             , m_indexingType(indexingType)
         {
         }
@@ -701,21 +700,16 @@ namespace JSC {
         std::span<const JSValue> values() const LIFETIME_BOUND { return m_values.span(); }
         IndexingType indexingType() const { return m_indexingType; }
 
-        void forEach(const ConstInvocable<void(JSValue, SourceCodeRepresentation)> auto& functor) const { forEach(values(), m_int32DoubleLiteralIndices.span(), functor); }
+        void forEach(const ConstInvocable<void(JSValue, SourceCodeRepresentation)> auto& functor) const { forEach(values(), functor); }
 
-        static void forEach(std::span<const JSValue> values, std::span<const unsigned> int32DoubleLiteralIndices, const ConstInvocable<void(JSValue, SourceCodeRepresentation)> auto& functor)
+        // A double literal such as `1.0` is held as a double-encoded JSValue, so isInt32() tells the two representations apart.
+        static void forEach(std::span<const JSValue> values, const ConstInvocable<void(JSValue, SourceCodeRepresentation)> auto& functor)
         {
-            size_t nextInt32DoubleLiteral = 0;
-            for (size_t index = 0; index < values.size(); ++index) {
-                JSValue value = values[index];
-                if (value.isNull()) {
+            for (JSValue value : values) {
+                if (value.isNull())
                     functor(value, SourceCodeRepresentation::Other);
-                    continue;
-                }
-                bool isInt32DoubleLiteral = nextInt32DoubleLiteral < int32DoubleLiteralIndices.size() && int32DoubleLiteralIndices[nextInt32DoubleLiteral] == index;
-                if (isInt32DoubleLiteral)
-                    ++nextInt32DoubleLiteral;
-                functor(value, value.isInt32() && !isInt32DoubleLiteral ? SourceCodeRepresentation::Integer : SourceCodeRepresentation::Double);
+                else
+                    functor(value, value.isInt32() ? SourceCodeRepresentation::Integer : SourceCodeRepresentation::Double);
             }
         }
 
@@ -723,8 +717,6 @@ namespace JSC {
 
     private:
         FixedVector<JSValue> m_values;
-        // Ascending indices of elements like `1.0`: an int32 value written as a double literal, which must stay a double constant.
-        FixedVector<unsigned> m_int32DoubleLiteralIndices;
         IndexingType m_indexingType;
     };
 
@@ -791,14 +783,14 @@ namespace JSC {
         bool hasComputedName() const { return m_expression; }
         bool isComputedClassField() const { return isClassField() && hasComputedName(); }
 
-        ALWAYS_INLINE static bool isUnderscoreProtoSetter(VM& vm, const PropertyNode& node)
+        ALWAYS_INLINE static bool isUnderscoreProtoSetter(const PropertyNode& node)
         {
-            return isUnderscoreProtoSetter(vm, node.name(), node.type(), node.needsSuperBinding(), node.isClassProperty());
+            return isUnderscoreProtoSetter(node.name(), node.type(), node.needsSuperBinding(), node.isClassProperty());
         }
 
-        ALWAYS_INLINE static bool isUnderscoreProtoSetter(VM& vm, UniquedStringImpl* name, Type type, bool needsSuperBinding, bool isClassProperty)
+        ALWAYS_INLINE static bool isUnderscoreProtoSetter(UniquedStringImpl* name, Type type, bool needsSuperBinding, bool isClassProperty)
         {
-            return name && name == vm.propertyNames->underscoreProto.impl() && type == Type::Constant && !needsSuperBinding && !isClassProperty;
+            return name && name == Identifiers::underscoreProtoAtom().impl() && type == Type::Constant && !needsSuperBinding && !isClassProperty;
         }
 
     private:
@@ -912,7 +904,7 @@ namespace JSC {
         UniquedStringImpl* ident() const { return m_ident; }
         DotType type() const { return m_type; }
         bool isPrivateMember() const { return m_type == DotType::PrivateMember; }
-        bool isArgumentsLengthAccess(VM& vm) const final { return m_base->isArguments(vm) && ident() == vm.propertyNames->length.impl(); }
+        bool isArgumentsLengthAccess() const final { return m_base->isArguments() && ident() == Identifiers::lengthAtom().impl(); }
 
         RegisterID* emitGetPropertyValue(BytecodeGenerator&, RegisterID* dst, RegisterID* base, RefPtr<RegisterID>& thisValue);
         RegisterID* emitGetPropertyValue(BytecodeGenerator&, RegisterID* dst, RegisterID* base);
@@ -2074,7 +2066,7 @@ namespace JSC {
 
         static constexpr bool scopeIsFunction = false;
 
-        ModuleScopeData& moduleScopeData()
+        ModuleScopeData& moduleScopeData() LIFETIME_BOUND
         {
             return m_moduleScopeData;
         }
@@ -2282,6 +2274,8 @@ namespace JSC {
         UniquedStringImpl* ident() { return m_ident.get(); }
         void setEcmaName(UniquedStringImpl* uid) { m_ecmaName = uid; }
         UniquedStringImpl* ecmaName() { return m_ident ? m_ident.get() : m_ecmaName.get(); }
+        void setInferredName(UniquedStringImpl* uid) { m_inferredName = uid; }
+        UniquedStringImpl* inferredName() { return m_inferredName.get(); }
 
         void setPrivateBrandRequirement(PrivateBrandRequirement privateBrandRequirement) { m_privateBrandRequirement = static_cast<unsigned>(privateBrandRequirement); }
         PrivateBrandRequirement privateBrandRequirement() { return static_cast<PrivateBrandRequirement>(m_privateBrandRequirement); }
@@ -2330,6 +2324,7 @@ namespace JSC {
         FunctionMode m_functionMode;
         RefPtr<UniquedStringImpl> m_ident;
         RefPtr<UniquedStringImpl> m_ecmaName;
+        RefPtr<UniquedStringImpl> m_inferredName;
         unsigned m_functionStart;
         int m_functionNameStart;
         int m_parametersStart;

@@ -66,6 +66,13 @@
 #  defaults may override a default value at runtime, using the preference
 #  name prefixed with "WebKitDebug".
 #
+# == Security Overridable ==
+#  Whether this preference may be overridden from a remotely updatable source,
+#  and to what. "securityOverridableValues" lists the only values an override
+#  may set, e.g. "securityOverridableValues: [ true ]". A preference without it
+#  cannot be overridden, and an override to any other value is ignored. This is
+#  opt-in, and should only list values that harden rather than weaken security.
+#
 # == Default Values ==
 #  A preference is in WebKitLegacy, WebKit and WebCore unless "excludeFrom"
 #  names the ones it is not in, in that order. That is about whether a frontend
@@ -351,6 +358,7 @@ AllowWebGLInWorkers:
   defaultValue:
     "ENABLE(WEBGL_IN_WORKERS)": true
     default: false
+  securityOverridableValues: [ false ]
 
 AllowsAirPlayForMediaPlayback:
   type: bool
@@ -396,6 +404,7 @@ AllowsPictureInPictureMediaPlayback:
       "PLATFORM(VISION)": false
       default: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 AlternateFullScreenControlDesignEnabled:
   type: bool
@@ -427,6 +436,15 @@ AlwaysAllowLocalWebarchive:
   condition: ENABLE(WEB_ARCHIVE)
   defaultValue: false
 
+AlwaysUseFindOverlayInUIProcess:
+  type: bool
+  status: internal
+  category: none
+  humanReadableName: "Always Use Find Overlay in UI Process"
+  humanReadableDescription: "Draw the find-in-page overlay in the UI process regardless of site isolation"
+  condition: PLATFORM(COCOA)
+  defaultValue: false
+
 AlwaysUseTouchEventRegions:
   type: bool
   status: internal
@@ -450,19 +468,21 @@ AlwaysZoomOnDoubleTap:
 
 AnimatedImageAsyncDecodingEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   defaultValue: true
 
 AnimationTriggersEnabled:
   type: bool
-  status: testable
+  status: stable
   category: animation
   humanReadableName: "Animation Triggers"
   humanReadableDescription: "Support for the timeline-trigger, animation-trigger and event-trigger CSS properties"
-  defaultValue: false
+  defaultValue: true
 
 AnonymousBlockGenerationDisabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: unstable
   category: css
   humanReadableName: "Disable anonymous block generation"
@@ -478,6 +498,7 @@ AppBadgeEnabled:
   defaultValue: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 AppHighlightsEnabled:
   type: bool
@@ -488,8 +509,20 @@ AppHighlightsEnabled:
   condition: ENABLE(APP_HIGHLIGHTS)
   defaultValue: false
 
+AppKitTouchTextSelectionUIEnabled:
+  type: bool
+  status: internal
+  humanReadableName: "Touch Text Selection UI"
+  humanReadableDescription: "Use AppKit's selection UI for text selected with direct touch"
+  condition: HAVE(APPKIT_TOUCH_TEXT_SELECTION_UI)
+  excludeFrom: [ WebKitLegacy, WebCore ]
+  defaultValue:
+    "HAVE(APPKIT_TOUCH_TEXT_SELECTION_UI)": true
+    default: false
+
 AppleMailPaginationQuirkEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   defaultValue:
     default: false
@@ -503,6 +536,17 @@ ApplePayCapabilityDisclosureAllowed:
   status: embedder
   condition: ENABLE(APPLE_PAY)
   defaultValue: true
+
+ApplePayDelegatedWebCheckoutEnabled:
+  type: bool
+  status: internal
+  condition: ENABLE(APPLE_PAY_DELEGATED_WEB_CHECKOUT)
+  humanReadableName: "Apple Pay Delegated Web Checkout"
+  humanReadableDescription: "Enable the Apple Pay delegated web checkout API"
+  defaultValue:
+    default: false
+    WebKit: WebKit::defaultApplePayDelegatedWebCheckoutEnabled()
+  sharedPreferenceForWebProcess: true
 
 # FIXME: Is this implemented for WebKitLegacy? If not, this should be excluded from WebKitLegacy entirely (though we should still set the default value to false when initializing settings).
 ApplePayEnabled:
@@ -518,6 +562,7 @@ ApplePayEnabled:
       default: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 ApplePayReferenceSessionEnabled:
   type: bool
@@ -527,6 +572,7 @@ ApplePayReferenceSessionEnabled:
   humanReadableDescription: "Enable the Apple Pay reference session API"
   defaultValue: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 AsyncAudioSessionActivationEnabled:
   type: bool
@@ -619,12 +665,16 @@ AttachmentElementEnabled:
 
 AttachmentInlineProgressEnabled:
   type: bool
-  status: unstable
+  status: Attachmentinlineprogress_feature_status
   category: dom
   humanReadableName: "Attachment inline download progress"
   humanReadableDescription: "Use the inline download progress design for wide-layout attachments"
   condition: ENABLE(ATTACHMENT_ELEMENT)
-  defaultValue: false
+  defaultValue:
+    default: false
+    WebKit:
+      "HAVE(ISIMAGEDESCRIPTOR_DOWNLOAD_VARIANT)": true
+      default: false
 
 AttachmentWideLayoutEnabled:
   type: bool
@@ -658,11 +708,11 @@ AudioControlsScaleWithPageZoom:
 
 AudioDecodingInContentProcessEnabled:
   type: bool
-  status: preview
+  status: stable
   category: media
   humanReadableName: "Audio decoding in content process"
   humanReadableDescription: "Decode audio in software in the content process and send the decoded samples to the GPU process"
-  defaultValue: false
+  defaultValue: true
   sharedPreferenceForWebProcess: true
 
 AudioDescriptionsEnabled:
@@ -749,6 +799,7 @@ BackgroundFetchAPIEnabled:
   defaultValue: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 BackgroundWebContentRunningBoardThrottlingEnabled:
   type: bool
@@ -812,6 +863,7 @@ BlobFileAccessEnforcementEnabled:
   defaultValue:
     "PLATFORM(COCOA)": true
     default: false
+  securityOverridableValues: [ true ]
 
 BlockMediaLayerRehostingInWebContentProcess:
   type: bool
@@ -836,6 +888,7 @@ BroadcastChannelEnabled:
     WebKitLegacy: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 BuiltInNotificationsEnabled:
   type: bool
@@ -851,6 +904,7 @@ BuiltInNotificationsEnabled:
     "PLATFORM(IOS) && !PLATFORM(IOS_SIMULATOR)": true
     default: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 CSS3DTransformBackfaceVisibilityInteroperabilityEnabled:
   type: bool
@@ -862,11 +916,20 @@ CSS3DTransformBackfaceVisibilityInteroperabilityEnabled:
 
 CSSAlignmentBaselineOnInlineBoxesEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: testable
   category: css
   humanReadableName: "CSS alignment-baseline on inline boxes"
   humanReadableDescription: "Enable CSS alignment-baseline on inline boxes"
   defaultValue: false
+
+CSSAnchorNameHigherTreeEnabled:
+  type: bool
+  category: css
+  status: stable
+  humanReadableName: "CSS anchor() can resolve anchor-name from an ancestor tree"
+  humanReadableDescription: "anchor() in a shadow tree can reference an anchor-name declared in an ancestor tree, per the CSSWG 2025-11-13 resolution on w3c/csswg-drafts#9408."
+  defaultValue: true
 
 CSSAppearanceBaseEnabled:
   type: bool
@@ -903,10 +966,10 @@ CSSBorderRadiusSideShorthandsEnabled:
 CSSBorderShapeEnabled:
   type: bool
   category: css
-  status: testable
+  status: stable
   humanReadableName: "CSS border-shape property"
   humanReadableDescription: "Enable support for CSS border-shape property"
-  defaultValue: false
+  defaultValue: true
 
 CSSCalcMixEnabled:
   type: bool
@@ -926,11 +989,11 @@ CSSCalcSizeFunctionEnabled:
 
 CSSClassPrefixSelectorEnabled:
   type: bool
-  status: testable
+  status: stable
   category: css
   humanReadableName: "CSS class prefix selector"
   humanReadableDescription: "Enable the CSS class prefix selector (.foo-*)"
-  defaultValue: false
+  defaultValue: true
 
 CSSColorLayersEnabled:
   type: bool
@@ -947,6 +1010,22 @@ CSSConstrainedDynamicRangeLimitEnabled:
   humanReadableName: "CSS dynamic-range-limit: constrained"
   humanReadableDescription: "Enable support for CSS dynamic-range-limit value constrained"
   defaultValue: false
+
+CSSContentReplacementForBeforeAfterEnabled:
+  type: bool
+  category: css
+  status: internal
+  humanReadableName: "CSS content replacement on ::before/::after"
+  humanReadableDescription: "Make ::before and ::after with 'content: <image>' replaced elements rather than containers of a replaced element"
+  defaultValue: false
+
+CSSContentReplacementForPseudoElementsEnabled:
+  type: bool
+  category: css
+  status: stable
+  humanReadableName: "CSS content replacement on pseudo-elements"
+  humanReadableDescription: "Make pseudo-elements other than ::before and ::after (e.g. ::checkmark, ::picker-icon) with 'content: <image>' replaced elements rather than containers of a replaced element"
+  defaultValue: true
 
 CSSCornerShapeEnabled:
   type: bool
@@ -980,6 +1059,14 @@ CSSDPropertyEnabled:
   humanReadableDescription: "Enable support for the CSS d property and SVG d presentation attribute"
   defaultValue: true
 
+CSSDisplayVisibilityEnabled:
+  type: bool
+  status: stable
+  category: css
+  humanReadableName: "CSS display-visibility property"
+  humanReadableDescription: "Enable the display-visibility CSS property"
+  defaultValue: true
+
 CSSDynamicRangeLimitMixEnabled:
   type: bool
   category: css
@@ -998,11 +1085,11 @@ CSSFieldSizingEnabled:
 
 CSSFitContentFunctionEnabled:
   type: bool
-  status: preview
+  status: stable
   category: css
   humanReadableName: "CSS fit-content() sizing function"
   humanReadableDescription: "Enable support for CSS fit-content() in the sizing properties"
-  defaultValue: false
+  defaultValue: true
 
 CSSFlexWrapBalanceEnabled:
   type: bool
@@ -1030,11 +1117,11 @@ CSSFontPaletteMixFunctionEnabled:
 
 CSSFontSynthesisStyleObliqueOnlyEnabled:
   type: bool
-  status: preview
+  status: stable
   category: css
   humanReadableName: "CSS font-synthesis-style: oblique-only"
   humanReadableDescription: "Enable the oblique-only value for the font-synthesis-style CSS property"
-  defaultValue: false
+  defaultValue: true
 
 CSSFontVariantEmojiEnabled:
   type: bool
@@ -1106,10 +1193,18 @@ CSSInternalAutoBaseParsingEnabled:
 
 CSSLineClampEnabled:
   type: bool
-  status: preview
+  status: stable
   category: css
   humanReadableName: "CSS line-clamp"
   humanReadableDescription: "Enable CSS line-clamp"
+  defaultValue: true
+
+CSSLineClampLonghandsEnabled:
+  type: bool
+  status: preview
+  category: css
+  humanReadableName: "CSS continue, max-lines and block-ellipsis"
+  humanReadableDescription: "Enable the CSS continue, max-lines and block-ellipsis properties"
   defaultValue: false
 
 CSSLineFitEdgeEnabled:
@@ -1130,6 +1225,7 @@ CSSLinkParametersEnabled:
 
 CSSMarkerContentEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: stable
   category: css
   humanReadableName: "CSS content on ::marker"
@@ -1154,13 +1250,13 @@ CSSMeshGradientsEnabled:
 
 CSSModuleScriptsEnabled:
   type: bool
-  status: testable
+  status: stable
   category: css
   humanReadableName: "CSS Module Scripts"
   humanReadableDescription: "Enable importing CSS into JavaScript using 'import'"
   jscOptionName: useCSSModuleScripts
   sharedPreferenceForWebProcess: true
-  defaultValue: false
+  defaultValue: true
 
 CSSObjectViewBoxEnabled:
   type: bool
@@ -1224,6 +1320,14 @@ CSSRandomItemFunctionEnabled:
   humanReadableDescription: "Enable support for CSS Values and Units Module Level 5 random-item()"
   defaultValue: true
 
+CSSRec2100ColorSpacesEnabled:
+  type: bool
+  category: css
+  status: testable
+  humanReadableName: "CSS rec2100 color spaces"
+  humanReadableDescription: "Enable support for the rec2100-pq, rec2100-hlg and rec2100-linear color spaces in CSS color()"
+  defaultValue: false
+
 CSSRhythmicSizingEnabled:
   type: bool
   status: testable
@@ -1242,6 +1346,7 @@ CSSRubyDisplayTypesInAuthorStylesEnabled:
 
 CSSScrollAnchoringEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: stable
   category: css
   humanReadableName: "CSS Scroll Anchoring"
@@ -1321,11 +1426,11 @@ CSSSizeShorthandEnabled:
 
 CSSStretchFunctionEnabled:
   type: bool
-  status: preview
+  status: stable
   category: css
   humanReadableName: "CSS stretch() sizing function"
   humanReadableDescription: "Enable support for CSS stretch() in the sizing properties"
-  defaultValue: false
+  defaultValue: true
 
 CSSSymbolsFunctionEnabled:
   type: bool
@@ -1342,14 +1447,6 @@ CSSTextDecorationInsetEnabled:
   webcoreOnChange: setNeedsRecalcStyleInAllFrames
   humanReadableName: "CSS text-decoration-inset property"
   humanReadableDescription: "Enable the text-decoration-inset property, defined in CSS Text Decoration 4"
-  defaultValue: true
-
-CSSTextDecorationLineErrorValues:
-  type: bool
-  status: stable
-  category: css
-  humanReadableName: "CSS text-decoration-line: spelling-error/grammar-error"
-  humanReadableDescription: "Enable support for spelling-error and grammar-error values on text-decoration-line"
   defaultValue: true
 
 CSSTextGroupAlignEnabled:
@@ -1502,6 +1599,7 @@ CacheAPIEnabled:
     WebKit: true
   disableInLockdownMode: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 CachedAssemblerDataCapacityLimitEnabled:
   type: bool
@@ -1524,6 +1622,15 @@ CanvasColorSpaceEnabled:
     default: false
     WebCore: false
 
+CanvasColorSpaceRec2100Enabled:
+  type: bool
+  status: testable
+  category: dom
+  humanReadableName: "Canvas Rec. 2100 Color Spaces"
+  humanReadableDescription: "Enable use of the rec2100-hlg/pq/linear predefined color spaces"
+  condition: ENABLE(PREDEFINED_COLOR_SPACE_REC2100)
+  defaultValue: false
+
 CanvasColorTypeEnabled:
   type: bool
   status: Supporthdr2dcanvas_feature_status
@@ -1536,6 +1643,7 @@ CanvasColorTypeEnabled:
     WebKitLegacy: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 CanvasFiltersEnabled:
   type: bool
@@ -1621,6 +1729,7 @@ CaptureVideoInGPUProcessEnabled:
 
 CaretBrowsingEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   defaultValue: false
 
@@ -1735,6 +1844,7 @@ ContactPickerAPIEnabled:
   defaultValue: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 ContentChangeObserverEnabled:
   type: bool
@@ -1758,6 +1868,7 @@ ContentDispositionAttachmentSandboxEnabled:
     default: false
     WebKitLegacy: true
     WebCore: false
+  securityOverridableValues: [ true ]
 
 ContentInsetBackgroundFillEnabled:
   type: bool
@@ -1812,6 +1923,7 @@ CookieStoreAPIEnabled:
     WebCore: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 CookieStoreManagerEnabled:
   type: bool
@@ -1822,9 +1934,11 @@ CookieStoreManagerEnabled:
   defaultValue: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 CoreMathMLDeprecateLegacyMathvariant:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: testable
   category: dom
   humanReadableName: "Deprecate legacy mathvariant"
@@ -1844,14 +1958,17 @@ CoreMathMLEnabled:
       "PLATFORM(GTK) || PLATFORM(WPE)": true
       default: false
 
-# FIXME: This has to require Local Network Access or Opaque Response Blocking before it can become stable.
 CrossOriginEmbedderPolicyCredentiallessEnabled:
   type: bool
-  status: testable
+  status: stable
   category: security
   humanReadableName: "Cross-Origin-Embedder-Policy: credentialless"
   humanReadableDescription: "Support for credentialless Cross-Origin-Embedder-Policy and Document-Isolation-Policy values"
-  defaultValue: false
+  defaultValue:
+    default: false
+    WebKit:
+      "PLATFORM(COCOA)": true
+      default: false
   sharedPreferenceForWebProcess: true
 
 CrossOriginEmbedderPolicyEnabled:
@@ -1980,6 +2097,7 @@ DataListElementEnabled:
     default: false
     WebKitLegacy: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 DataTransferItemsEnabled:
   type: bool
@@ -2072,6 +2190,7 @@ DeviceOrientationEventEnabled:
   defaultValue: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 
 DeviceOrientationPermissionAPIEnabled:
@@ -2117,6 +2236,7 @@ DigitalCredentialsEnabled:
   sharedPreferenceForWebProcess: true
   disableInLockdownMode: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 DigitalCredentialsOpenID4VPEnabled:
   type: bool
@@ -2129,6 +2249,7 @@ DigitalCredentialsOpenID4VPEnabled:
     "HAVE(DIGITAL_CREDENTIALS_OPENID4VP)": true
     default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 DirectoryUploadEnabled:
   type: bool
@@ -2162,11 +2283,11 @@ DisabledAdaptationsMetaTagEnabled:
 
 DocumentIsolationPolicyEnabled:
   type: bool
-  status: testable
+  status: stable
   category: security
   humanReadableName: "Document-Isolation-Policy header"
   humanReadableDescription: "Support for the Document-Isolation-Policy header"
-  defaultValue: false
+  defaultValue: true
   sharedPreferenceForWebProcess: true
 
 DocumentPictureInPictureAPIEnabled:
@@ -2178,6 +2299,18 @@ DocumentPictureInPictureAPIEnabled:
   condition: ENABLE(DOCUMENT_PIP)
   defaultValue: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
+
+DocumentURLMutationByDefaultEnabled:
+  type: bool
+  status: internal
+  category: networking
+  humanReadableName: "Document URL Mutation"
+  humanReadableDescription: "Hide matching path, subdomain, fragment, and query components of the document URL from specific scripts"
+  excludeFrom: [ WebKitLegacy ]
+  defaultValue:
+    "ENABLE(LINK_TRACKING_PROTECTION)": true
+    default: false
 
 # FIXME: This is on by default in WebKit2. Perhaps we should consider turning it on for WebKitLegacy as well.
 DownloadAttributeEnabled:
@@ -2211,6 +2344,7 @@ EmbedElementEnabled:
   humanReadableDescription: "Embed Element"
   defaultValue: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 EnableAccessibilityOnDemand:
   type: bool
@@ -2271,6 +2405,17 @@ EncryptedMediaAPIEnabled:
       default: true
   sharedPreferenceForWebProcess: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
+
+EnhancedSecurityBaselineJITEnabled:
+  type: bool
+  status: internal
+  category: security
+  defaultsOverridable: true
+  humanReadableName: "Enhanced Security Baseline JIT"
+  humanReadableDescription: "Enables the Baseline JIT and WebAssembly BBQ JIT in Enhanced Security processes where the platform allows JIT"
+  excludeFrom: [ WebKitLegacy, WebCore ]
+  defaultValue: true
 
 EnhancedSecurityEnabledByDefault:
   type: bool
@@ -2295,7 +2440,7 @@ EnhancedSecurityEnabledByDefaultForSystemApps:
   humanReadableDescription: "Enables Enhanced Security by default for WebViews that do not explicitly set it in Apple apps that ship with the OS, excluding web browsers"
   webKitLegacyExposed: false
   excludeFrom: [ WebCore ]
-  defaultValue: false
+  defaultValue: true
 
 EnhancedSecurityForceDisabled:
   type: bool
@@ -2316,6 +2461,7 @@ EnhancedSecurityHeuristicsEnabled:
   defaultValue:
     "PLATFORM(COCOA)": true
     default: false
+  securityOverridableValues: [ true ]
 
 EnhancedSecurityLinksEnabled:
   type: bool
@@ -2328,6 +2474,7 @@ EnhancedSecurityLinksEnabled:
   defaultValue:
     "PLATFORM(COCOA)": true
     default: false
+  securityOverridableValues: [ true ]
 
 EnterKeyHintEnabled:
   type: bool
@@ -2387,11 +2534,13 @@ EventTimingEnabled:
 
 ExemptAllowlistedCookiesFromItp:
   type: bool
-  status: unstable
+  status: testable
   category: privacy
   humanReadableName: "Exempt Allowlisted Cookies From ITP Data Removal"
   humanReadableDescription: "Exempt allowlisted cookies and local storage from ITP data deletion"
-  defaultValue: false
+  defaultValue:
+    default: false
+    WebKit: WebKit::defaultExemptAllowlistedCookiesFromItp()
 
 ExperimentalSandboxEnabled:
   type: bool
@@ -2471,6 +2620,15 @@ ExposeSpeakersWithoutMicrophoneEnabled:
     default: false
     WebCore: false
 
+ExtendedAV1SoftwareDecoderEnabled:
+  type: bool
+  status: testable
+  category: media
+  humanReadableName: "Extended AV1 software decoder"
+  humanReadableDescription: "Enable 10-bit, monochrome, 4:2:2 and 4:4:4 AV1 software decoding"
+  condition: ENABLE(WEB_CODECS) || ENABLE(AV1)
+  defaultValue: false
+
 ExtendedAudioDescriptionsEnabled:
   type: bool
   status: stable
@@ -2540,11 +2698,12 @@ FasterClicksEnabled:
 
 FetchLaterAPIEnabled:
   type: bool
-  status: stable
+  status: testable
   category: networking
   humanReadableName: "fetchLater() API"
   humanReadableDescription: "Enable the fetchLater() deferred fetch API"
-  defaultValue: true
+  defaultValue: false
+  securityOverridableValues: [ false ]
 
 FetchUploadStreamsEnabled:
   type: bool
@@ -2564,6 +2723,7 @@ FileReaderAPIEnabled:
   humanReadableDescription: "FileReader API"
   defaultValue: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 FileSystemEnabled:
   type: bool
@@ -2578,6 +2738,7 @@ FileSystemEnabled:
     WebKitLegacy: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 FileSystemHandleSerializationEnabled:
   type: bool
@@ -2591,6 +2752,7 @@ FileSystemHandleSerializationEnabled:
     WebKitLegacy: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 FileSystemWritableStreamEnabled:
   type: bool
@@ -2605,14 +2767,17 @@ FileSystemWritableStreamEnabled:
     WebKitLegacy: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 FilterLinkDecorationByDefaultEnabled:
   type: bool
-  status: preview
+  status: Linktrackingprotection_feature_status
   category: networking
   humanReadableName: "Filter Link Decoration"
   humanReadableDescription: "Enable Filtering Link Decoration"
-  defaultValue: false
+  defaultValue:
+    "ENABLE(LINK_TRACKING_PROTECTION)": true
+    default: false
 
 FindInVideoEnabled:
   type: bool
@@ -2622,6 +2787,16 @@ FindInVideoEnabled:
   humanReadableDescription: "Include video subtitle/caption cues in Find-in-Page results"
   condition: ENABLE(VIDEO)
   defaultValue: false
+
+FindOverlayInUIProcessEnabled:
+  type: bool
+  status: internal
+  defaultsOverridable: true
+  category: none
+  humanReadableName: "Find Overlay in UI Process"
+  humanReadableDescription: "Draw the find-in-page overlay in the UI process for views with site isolation"
+  condition: PLATFORM(COCOA)
+  defaultValue: true
 
 FixedFontFamily:
   type: String
@@ -2668,6 +2843,7 @@ ForceEnhancedSecurity:
   webKitLegacyExposed: false
   excludeFrom: [ WebCore ]
   defaultValue: false
+  securityOverridableValues: [ true ]
 
 ForceLockdownFontParserEnabled:
   type: bool
@@ -2678,6 +2854,19 @@ ForceLockdownFontParserEnabled:
   category: security
   defaultValue: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ true ]
+
+ForceLockdownMode:
+  type: bool
+  status: internal
+  category: security
+  defaultsOverridable: true
+  humanReadableName: "Force Lockdown Mode"
+  humanReadableDescription: "Force all web content processes to use Lockdown Mode"
+  webKitLegacyExposed: false
+  excludeFrom: [ WebCore ]
+  defaultValue: false
+  securityOverridableValues: [ true ]
 
 ForceWebGLUsesLowPower:
   type: bool
@@ -2688,6 +2877,7 @@ ForceWebGLUsesLowPower:
 
 FormControlRefreshEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: internal
   humanReadableName: "Form control refresh for Cocoa platforms"
   humanReadableDescription: "Enable form control refresh for Cocoa platforms"
@@ -2709,6 +2899,7 @@ FullScreenEnabled:
     default: false
     WebKitLegacy: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 FullScreenKeyboardLock:
   type: bool
@@ -2791,6 +2982,7 @@ GamepadsEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 # FIXME: This is on by default in WebKit2. Perhaps we should consider turning it on for WebKitLegacy as well.
 GenericCueAPIEnabled:
@@ -2811,6 +3003,15 @@ GeolocationAPIEnabled:
   defaultValue: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
+
+GeolocationApproximateEnabled:
+  type: bool
+  status: unstable
+  category: dom
+  humanReadableName: "Approximate Geolocation"
+  humanReadableDescription: "Enable approximate (coarse) geolocation via PositionOptions.accuracyMode"
+  defaultValue: false
 
 GetBoundingClientRectZoomedEnabled:
   type: bool
@@ -2860,6 +3061,7 @@ GraphicsContextFiltersEnabled:
 
 GridFormattingContextIntegrationEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: stable
   category: dom
   humanReadableName: "Next-generation grid layout integration (GFC)"
@@ -2883,6 +3085,14 @@ HDRAcceleratedApplyGainMapEnabled:
   humanReadableDescription: "Enable HDR Accelerated Apply GainMap"
   defaultValue: true
 
+HTMLEnhancedSelectAlwaysCloneOptionsIntoSelectedContent:
+  type: bool
+  status: stable
+  category: dom
+  humanReadableName: "Enhanced HTML select element: always clone <option>s into <selectedcontent>"
+  humanReadableDescription: "Always clone <option>s into <selectedcontent>, even when the <select> is not multiple"
+  defaultValue: true
+
 HTMLEnhancedSelectEnabled:
   type: bool
   status: stable
@@ -2893,11 +3103,11 @@ HTMLEnhancedSelectEnabled:
 
 HTMLEnhancedSelectMultipleAndListBoxEnabled:
   type: bool
-  status: preview
+  status: stable
   category: dom
   humanReadableName: "Enhanced HTML select element for multiple and list box"
   humanReadableDescription: "Enable enhanced HTML select element for the multiple attribute and for list box rendering"
-  defaultValue: false
+  defaultValue: true
 
 HTMLEnhancedSelectMultipleDropdownBoxEnabled:
   type: bool
@@ -2924,7 +3134,7 @@ HTMLEnhancedSelectParsingQuirkEnabled:
 
 HTMLInCanvasEnabled:
   type: bool
-  status: testable
+  status: preview
   category: dom
   webcoreOnChange: setNeedsRelayoutAllFrames
   humanReadableName: "HTML-in-Canvas"
@@ -3174,14 +3384,17 @@ ImageControlsEnabled:
 
 ImageElementImmersiveEnabled:
   type: bool
-  status: unstable
+  status: Imageelementimmersive_feature_status
   category: javascript
-  condition: ENABLE(MODEL_ELEMENT_IMMERSIVE)
+  condition: ENABLE(IMAGE_ELEMENT_IMMERSIVE)
   humanReadableName: "Immersive <img> API"
   humanReadableDescription: "Enable <img> element immersive API"
-  defaultValue: false
+  defaultValue:
+    "HAVE(PANORAMA_ENVIRONMENT)": true
+    default: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 ImportDeferEnabled:
   type: bool
@@ -3229,6 +3442,7 @@ IncludeIgnoredInCoreAXTree:
 
 IncompleteImageBorderEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   defaultValue: false
 
@@ -3256,6 +3470,7 @@ IndexedDBAPIEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 IndexedDBGetAllRecordsAndGetAllOptionsEnabled:
   type: bool
@@ -3304,6 +3519,7 @@ InputTypeColorEnabled:
       "PLATFORM(GTK) || PLATFORM(WPE)": true
       default: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InputTypeDateEnabled:
   type: bool
@@ -3318,6 +3534,7 @@ InputTypeDateEnabled:
       default: false
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InputTypeDateTimeLocalEnabled:
   type: bool
@@ -3332,6 +3549,7 @@ InputTypeDateTimeLocalEnabled:
       default: false
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InputTypeMonthEnabled:
   type: bool
@@ -3347,6 +3565,7 @@ InputTypeMonthEnabled:
       default: false
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InputTypeTimeEnabled:
   type: bool
@@ -3361,6 +3580,7 @@ InputTypeTimeEnabled:
       default: false
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InputTypeWeekEnabled:
   type: bool
@@ -3374,6 +3594,7 @@ InputTypeWeekEnabled:
       "PLATFORM(IOS_FAMILY) && !PLATFORM(APPLETV) || PLATFORM(GTK)": true
       default: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 InspectorAttachedHeight:
   type: uint32_t
@@ -3702,6 +3923,7 @@ KeyboardDismissalGestureEnabled:
 
 LargeImageAsyncDecodingEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   defaultValue: true
 
@@ -3725,6 +3947,7 @@ LayerBasedSVGEngineEnabled:
 
 LayerBasedSVGEngineForceLayerCreationEnabled:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: internal
   humanReadableName: "LBSE: Force layer creation for all SVG renderers"
   humanReadableDescription: "Force the layer-based SVG Engine (LBSE) to create a RenderLayer for every SVG renderer (debugging only)"
@@ -3785,6 +4008,7 @@ LegacyEncryptedMediaAPIEnabled:
   defaultValue: true
   sharedPreferenceForWebProcess: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 LegacyLineLayoutVisualCoverageEnabled:
   type: bool
@@ -3898,15 +4122,6 @@ LoadDeferringEnabled:
       PLATFORM(MAC): WebKit::defaultLoadDeferringEnabled()
       default: true
 
-LoadWebArchiveWithEphemeralStorageEnabled:
-  type: bool
-  status: stable
-  category: dom
-  humanReadableName: "Load Web Archive with ephemeral storage"
-  humanReadableDescription: "Enable loading web archive with ephemeral storage"
-  condition: ENABLE(WEB_ARCHIVE)
-  defaultValue: true
-
 # This only suppresses the network load of the image URL. A cached image will still be rendered if requested.
 LoadsImagesAutomatically:
   type: bool
@@ -3946,6 +4161,7 @@ LocalStorageEnabled:
     default: true
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 LockdownFontParserEnabled:
   type: bool
@@ -3956,6 +4172,7 @@ LockdownFontParserEnabled:
   category: security
   defaultValue: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ true ]
 
 LoginStatusAPIEnabled:
   type: bool
@@ -4030,6 +4247,7 @@ ManagedMediaSourceEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 ManagedMediaSourceHighThreshold:
   type: double
@@ -4085,6 +4303,7 @@ MathMLEnabled:
   condition: ENABLE(MATHML)
   defaultValue: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 MaxParseDuration:
   type: double
@@ -4128,7 +4347,7 @@ MediaCapabilitiesExtensionsEnabled:
 MediaCapabilityGrantsEnabled:
   type: bool
   status: embedder
-  condition: ENABLE(EXTENSION_CAPABILITIES)
+  condition: ENABLE(EXTENSION_MEDIA_CAPABILITIES)
   humanReadableName: "Media Capability Grants"
   humanReadableDescription: "Enable granting and revoking of media capabilities"
   defaultValue:
@@ -4181,6 +4400,7 @@ MediaControlsContextMenusEnabled:
     WebKit: true
   sharedPreferenceForWebProcess: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 MediaControlsMacInlineSizeSpecsEnabled:
   type: bool
@@ -4220,6 +4440,7 @@ MediaDevicesEnabled:
     default: false
     WebKitLegacy: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 MediaEnabled:
   type: bool
@@ -4237,6 +4458,7 @@ MediaPlaybackEnabled:
   defaultValue: true
   sharedPreferenceForWebProcess: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 MediaPreferredFullscreenWidth:
   type: double
@@ -4265,6 +4487,7 @@ MediaRecorderEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 MediaRecorderEnabledWebM:
   type: bool
@@ -4279,6 +4502,7 @@ MediaRecorderEnabledWebM:
       "PLATFORM(COCOA)": true
       default: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 MediaResourceLoadTimeoutForTesting:
   type: uint32_t
@@ -4324,6 +4548,7 @@ MediaSessionCoordinatorEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 MediaSessionEnabled:
   type: bool
@@ -4382,6 +4607,7 @@ MediaSourceInWorkerEnabled:
     default: true
     WebKitLegacy: false
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 MediaSourcePrefersDecompressionSession:
   type: bool
@@ -4532,6 +4758,7 @@ ModelElementEnabled:
     default: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 ModelElementImmersiveEnabled:
   type: bool
@@ -4545,16 +4772,20 @@ ModelElementImmersiveEnabled:
     default: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 ModelElementSTLEnabled:
   type: bool
-  status: preview
+  status: Modelelementstl_feature_status
   category: html
   humanReadableName: "STL in HTML <model> element"
   humanReadableDescription: "Enable loading STL models in the HTML <model> element"
   condition: ENABLE(MODEL_ELEMENT)
-  defaultValue: false
+  defaultValue:
+    "HAVE(USD_STL)": true
+    default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ModelNoPortalAttributeEnabled:
   type: bool
@@ -4564,6 +4795,7 @@ ModelNoPortalAttributeEnabled:
   humanReadableDescription: "Enable Model noportal attribute support"
   defaultValue: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ModelProcessEnabled:
   type: bool
@@ -4754,6 +4986,7 @@ NotificationEventEnabled:
     default: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 NotificationsEnabled:
   type: bool
@@ -4769,6 +5002,7 @@ NotificationsEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 ObservableEnabled:
   type: bool
@@ -4805,6 +5039,7 @@ OffscreenCanvasInWorkersEnabled:
     WebKitLegacy:
       "PLATFORM(COCOA)": true
       default: false
+  securityOverridableValues: [ false ]
 
 OpenPseudoClassEnabled:
   type: bool
@@ -4893,6 +5128,7 @@ PDFJSViewerEnabled:
       "PLATFORM(GTK) || PLATFORM(WPE)": true
       default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 PDFPluginEnabled:
   type: bool
@@ -5001,6 +5237,7 @@ PeerConnectionEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 PeerConnectionVideoScalingAdaptationDisabled:
   type: bool
@@ -5012,11 +5249,15 @@ PeerConnectionVideoScalingAdaptationDisabled:
 
 PerEdgeViewportFitEnabled:
   type: bool
-  status: testable
+  status: stable
   category: css
   humanReadableName: "Per-edge viewport-fit"
   humanReadableDescription: "Enable the viewport-fit-top, viewport-fit-left, viewport-fit-bottom and viewport-fit-right attributes on the viewport meta element"
-  defaultValue: false
+  defaultValue:
+    default: false
+    WebKit:
+      "PLATFORM(COCOA)": true
+      default: false
 
 # FIXME: Is this implemented for WebKitLegacy? If not, this should be excluded from WebKitLegacy entirely.
 PerElementSpeakerSelectionEnabled:
@@ -5053,15 +5294,18 @@ PermissionsAPIEnabled:
 
 PhoneNumberPossessionEnabled:
   type: bool
-  status: internal
+  status: embedder
   category: dom
   humanReadableName: "Phone Number Possession credentials"
   humanReadableDescription: "Enable requesting phone number possession credentials with navigator.credentials.get()"
   condition: ENABLE(PHONE_NUMBER_POSSESSION)
-  defaultValue: false
+  defaultValue:
+    default: false
+    WebKit: WebKit::defaultPhoneNumberPossessionEnabled()
   sharedPreferenceForWebProcess: true
   disableInLockdownMode: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 PhotoPickerPrefersOriginalImageFormat:
   type: bool
@@ -5097,6 +5341,7 @@ PictureInPictureAPIEnabled:
       "PLATFORM(VISION)": false
       default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 PictureInPicturePlaybackStateEnabled:
   type: bool
@@ -5108,6 +5353,7 @@ PictureInPicturePlaybackStateEnabled:
     default: true
     WebCore: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 PitchCorrectionAlgorithm:
   type: uint32_t
@@ -5290,6 +5536,7 @@ PushAPIEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 RTCEncodedStreamsQuirkEnabled:
   type: bool
@@ -5352,6 +5599,7 @@ RemoteMediaSessionManagerEnabled:
   defaultValue: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 # FIXME: This is on by default in WebKit2. Perhaps we should consider turning it on for WebKitLegacy as well.
 RemotePlaybackEnabled:
@@ -5365,6 +5613,7 @@ RemotePlaybackEnabled:
     default: true
     WebKitLegacy: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 RemoteSnapshottingEnabled:
   type: bool
@@ -5375,14 +5624,17 @@ RemoteSnapshottingEnabled:
     "PLATFORM(COCOA)": true
     default: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 RemoteSnapshottingPrintProcessEnabled:
   type: bool
-  status: internal
+  status: stable
   category: media
   humanReadableName: "Remote Snapshotting Print Process"
   humanReadableDescription: "Draw remote snapshot PDFs in a dedicated print process"
-  defaultValue: false
+  defaultValue:
+    "PLATFORM(COCOA)": true
+    default: false
 
 RemoveBackgroundEnabled:
   type: bool
@@ -5408,11 +5660,11 @@ ReplayCGDisplayListsIntoBackingStore:
 
 RequestIdleCallbackEnabled:
   type: bool
-  status: testable
+  status: stable
   category: dom
   humanReadableName: "requestIdleCallback"
   humanReadableDescription: "Enable requestIdleCallback support"
-  defaultValue: false
+  defaultValue: true
 
 RequestStorageAccessThrowsExceptionUntilReload:
   type: bool
@@ -5593,6 +5845,14 @@ SansSerifFontFamily:
     default: '"Helvetica"_str'
     WebCore: '""_str'
 
+ScopedViewTransitionsEnabled:
+  type: bool
+  status: testable
+  category: css
+  humanReadableName: "Scoped View Transitions"
+  humanReadableDescription: "Enable Element.startViewTransition() and scoped view transitions"
+  defaultValue: false
+
 # FIXME: Is this implemented for WebKitLegacy? If not, this should be excluded from WebKitLegacy entirely.
 # FIXME: This should have it's own ENABLE.
 ScreenCaptureEnabled:
@@ -5626,6 +5886,7 @@ ScreenOrientationAPIEnabled:
     WebKit: WebKit::defaultShouldEnableScreenOrientationAPI()
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 ScreenOrientationLockingAPIEnabled:
   type: bool
@@ -5654,6 +5915,16 @@ ScreenWakeLockAPIEnabled:
   defaultValue:
     default: false
     WebKit: true
+
+ScriptSourceProfilingEnabled:
+  type: bool
+  status: internal
+  condition: ENABLE(SCRIPT_SOURCE_PROFILING)
+  defaultsOverridable: true
+  humanReadableName: "Script source profiling"
+  sharedPreferenceForWebProcess: true
+  excludeFrom: [ WebKitLegacy, WebCore ]
+  defaultValue: false
 
 ScriptTrackingPrivacyLoggingEnabled:
   type: bool
@@ -5782,6 +6053,18 @@ SecureContextChecksEnabled:
   humanReadableDescription: "Allow access to HTTPS-only Web APIs over HTTP"
   defaultValue: true
 
+SecurityOverridesEnabled:
+  type: bool
+  status: internal
+  category: security
+  condition: HAVE(SECURITY_OVERRIDES)
+  defaultsOverridable: true
+  humanReadableName: "Security Overrides"
+  humanReadableDescription: "Applies preference overrides when available"
+  defaultValue:
+    "PLATFORM(COCOA)": true
+    default: false
+
 SelectShowPickerEnabled:
   type: bool
   status: testable
@@ -5820,6 +6103,15 @@ SelectionHonorsOverflowScrolling:
       "ENABLE(SELECTION_HONORS_OVERFLOW_SCROLLING_BY_DEFAULT)" : true
       default: false
 
+SelectionPaintWithoutOverlapEnabled:
+  type: bool
+  webcoreOnChange: renderTreeSettingChanged
+  status: internal
+  category: dom
+  humanReadableName: "Selection Paint Without Overlap"
+  humanReadableDescription: "Paint each pixel of the selection highlight at most once"
+  defaultValue: false
+
 SerifFontFamily:
   type: String
   status: embedder
@@ -5852,6 +6144,7 @@ ServiceWorkerInstallEventEnabled:
     default: false
     WebKitLegacy: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ServiceWorkerNavigationPreloadEnabled:
   type: bool
@@ -5865,6 +6158,7 @@ ServiceWorkerNavigationPreloadEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ServiceWorkersEnabled:
   type: bool
@@ -5879,6 +6173,7 @@ ServiceWorkersEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ServiceWorkersUserGestureEnabled:
   type: bool
@@ -5899,6 +6194,7 @@ SessionStorageEnabled:
     default: true
     WebCore: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 ShadowRealmEnabled:
   type: bool
@@ -5940,6 +6236,7 @@ ShapeDetection:
   defaultValue: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 SharedWorkerEnabled:
   type: bool
@@ -5952,6 +6249,7 @@ SharedWorkerEnabled:
     WebKit: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 ShouldAllowUserInstalledFonts:
   type: bool
@@ -6017,6 +6315,7 @@ ShouldIgnoreMetaViewport:
 
 ShouldPrintBackgrounds:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: embedder
   webKitLegacyPreferenceKey: WebKitShouldPrintBackgroundsPreferenceKey
   defaultValue:
@@ -6265,14 +6564,15 @@ SpatialPortalEnabled:
   humanReadableDescription: "Enable the spatial: portal CSS property"
   defaultValue: false
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 SpatialVideoRenderingEnabled:
   type: bool
-  status: testable
+  status: stable
   category: media
   humanReadableName: "Spatial Video Rendering"
   humanReadableDescription: "Render projected/spatial (APMP) video onto a draggable projection in the media controls"
-  defaultValue: false
+  defaultValue: true
 
 # FIXME: Is this implemented for WebKitLegacy? If not, this should be excluded from WebKitLegacy entirely.
 SpeakerSelectionRequiresUserGesture:
@@ -6286,14 +6586,15 @@ SpeakerSelectionRequiresUserGesture:
 
 SpeculationRulesPrefetchEnabled:
   type: bool
-  status: stable
+  status: preview
   category: html
   humanReadableName: "SpeculationRules prefetch"
   humanReadableDescription: "SpeculationRules prefetch"
-  defaultValue: true
-  disableInLockdownMode: true
+  defaultValue: false
+  disableInLockdownMode: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 SpeechRecognitionEnabled:
   type: bool
@@ -6308,6 +6609,7 @@ SpeechRecognitionEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 SpeechSynthesisAPIEnabled:
   type: bool
@@ -6318,6 +6620,7 @@ SpeechSynthesisAPIEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 SpringTimingFunctionEnabled:
   type: bool
@@ -6347,6 +6650,14 @@ StandardFontFamily:
     default: '"Times"_str'
     WebKitLegacy: '"Times"_str'
     WebCore: '""_str'
+
+StickyUserActivationAcrossSameOriginNavigationsEnabled:
+  type: bool
+  status: testable
+  category: dom
+  humanReadableName: "Sticky user activation across same-origin navigations"
+  humanReadableDescription: "Preserve sticky user activation when navigating to a same-origin page (per whatwg/html#11454)"
+  defaultValue: false
 
 StorageAPIEnabled:
   type: bool
@@ -6379,6 +6690,7 @@ StorageAccessAPIEnabled:
   humanReadableDescription: "Enable the Storage Access API for cross-site cookie access"
   defaultValue: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 StorageAccessAPIPerPageScopeEnabled:
   type: bool
@@ -6452,6 +6764,7 @@ SystemPreviewEnabled:
   defaultValue: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 SystemTextExtractionEnabled:
   type: bool
@@ -6623,6 +6936,7 @@ TextRecognitionInVideosEnabled:
 
 TextShapingAcrossInlineBoxes:
   type: bool
+  webcoreOnChange: renderTreeSettingChanged
   status: stable
   category: css
   humanReadableName: "Text Shaping Across Inline Boxes"
@@ -6769,6 +7083,15 @@ UnifiedMacZoomEnabled:
   defaultValue:
     default: true
     WebKitLegacy: false
+
+UnifiedModelRenderingEnabled:
+  type: bool
+  status: Unifiedmodelrendering_feature_status
+  category: dom
+  condition: ENABLE(UNIFIED_MODEL_RENDERING)
+  humanReadableName: "Unified <model> rendering"
+  humanReadableDescription: "Adopt a new cross-platform approach for rendering <model> on the web"
+  defaultValue: false
 
 UnifiedPDFEnabled:
   type: bool
@@ -6933,6 +7256,7 @@ UseGPUProcessForWebGLEnabled:
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue:
     "USE(GRAPHICS_LAYER_WC)": true
+    "PLATFORM(GTK) || PLATFORM(WPE)": true
     default: false
   sharedPreferenceForWebProcess: true
 
@@ -7123,11 +7447,11 @@ VideoRendererUseDecompressionSessionForProtected:
 
 VideoSoftwareDecodingInContentProcessEnabled:
   type: bool
-  status: preview
+  status: stable
   category: media
   humanReadableName: "Video software decoding in content process"
   humanReadableDescription: "Decode the video codecs listed in MediaVideoCodecIDsDecodedInContentProcess in software in the content process and send the decoded frames to the GPU process"
-  defaultValue: false
+  defaultValue: true
   sharedPreferenceForWebProcess: true
 
 ViewGestureDebuggingEnabled:
@@ -7215,6 +7539,7 @@ WasmJSStringBuiltinsEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmJSTypesEnabled:
   type: bool
@@ -7237,6 +7562,7 @@ WasmMemory64Enabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmMemoryToBufferAPIsEnabled:
   type: bool
@@ -7248,6 +7574,7 @@ WasmMemoryToBufferAPIsEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmMultiMemoryEnabled:
   type: bool
@@ -7259,6 +7586,7 @@ WasmMultiMemoryEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmRelaxedSIMDEnabled:
   type: bool
@@ -7270,6 +7598,7 @@ WasmRelaxedSIMDEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmSIMDEnabled:
   type: bool
@@ -7281,6 +7610,7 @@ WasmSIMDEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmTailCallsEnabled:
   type: bool
@@ -7292,6 +7622,7 @@ WasmTailCallsEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WasmWideArithmeticEnabled:
   type: bool
@@ -7303,6 +7634,7 @@ WasmWideArithmeticEnabled:
   sharedPreferenceForWebProcess: true
   excludeFrom: [ WebKitLegacy, WebCore ]
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WebAPIStatisticsEnabled:
   type: bool
@@ -7314,7 +7646,7 @@ WebAPIStatisticsEnabled:
 
 WebAnimationsCustomEffectsEnabled:
   type: bool
-  status: testable
+  status: preview
   category: animation
   humanReadableName: "Web Animations custom effects"
   humanReadableDescription: "Support for the CustomEffect interface"
@@ -7375,6 +7707,7 @@ WebAudioEnabled:
   disableInLockdownMode: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 WebAuthenticationASEnabled:
   type: bool
@@ -7410,6 +7743,7 @@ WebAuthenticationEnabled:
     WebKitLegacy: false
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 WebCodecsAV1Enabled:
   type: bool
@@ -7423,6 +7757,7 @@ WebCodecsAV1Enabled:
     default: false
     WebKitLegacy: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebCodecsAudioEnabled:
   type: bool
@@ -7434,6 +7769,7 @@ WebCodecsAudioEnabled:
   defaultValue:
     default: true
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebCodecsHEVCEnabled:
   type: bool
@@ -7447,6 +7783,7 @@ WebCodecsHEVCEnabled:
     "PLATFORM(COCOA)": true
     default: false
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebCodecsHighBitDepthEnabled:
   type: bool
@@ -7456,6 +7793,7 @@ WebCodecsHighBitDepthEnabled:
   humanReadableDescription: "Enable WebCodecs 10 and 12 bit video pixel formats"
   condition: ENABLE(WEB_CODECS)
   defaultValue: true
+  securityOverridableValues: [ false ]
 
 WebCodecsImageEnabled:
   type: bool
@@ -7467,6 +7805,7 @@ WebCodecsImageEnabled:
   defaultValue:
     default: true
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebCodecsVideoEnabled:
   type: bool
@@ -7488,6 +7827,7 @@ WebCodecsVideoEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   mediaPlaybackRelated: true
+  securityOverridableValues: [ false ]
 
 WebCodecsVideoFrameRotationEnabled:
   type: bool
@@ -7580,6 +7920,7 @@ WebGLEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 WebGLOnWebGPUEnabled:
   type: bool
@@ -7612,6 +7953,7 @@ WebGPUEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 WebGPUHDREnabled:
   type: bool
@@ -7624,15 +7966,17 @@ WebGPUHDREnabled:
     default: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
-WebGPUImportLinearHeadroomEnabled:
+WebGPUImportLinearHDRHeadroomEnabled:
   type: bool
   status: testable
   category: dom
-  humanReadableName: "WebGPU linearHeadroom for imported or copied video"
-  humanReadableDescription: "Prototype of linearHeadroom for GPUDevice.importExternalTexture and GPUQueue.copyExternalImageToTexture"
+  humanReadableName: "WebGPU linearHDRHeadroom for imported or copied video"
+  humanReadableDescription: "Prototype of linearHDRHeadroom for GPUDevice.importExternalTexture and GPUQueue.copyExternalImageToTexture"
   defaultValue: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebInspectorEngineeringSettingsAllowed:
   type: bool
@@ -7663,6 +8007,7 @@ WebLocksAPIEnabled:
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 WebProcessGPUProcessTimeoutForTesting:
   comment: Overrides the GPU process IPC timeout of the web process
@@ -7684,6 +8029,7 @@ WebRTCAV1CodecEnabled:
     "USE(GSTREAMER) || PLATFORM(COCOA)": true
     default: false
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebRTCAudioLatencyAdaptationEnabled:
   type: bool
@@ -7728,6 +8074,7 @@ WebRTCEncodedTransformEnabled:
       "USE(LIBWEBRTC)": true
       default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 # FIXME: Is this implemented for WebKitLegacy? If not, this should be excluded from WebKitLegacy entirely.
 WebRTCH264HardwareEncoderEnabled:
@@ -7752,6 +8099,7 @@ WebRTCH265CodecEnabled:
     "PLATFORM(COCOA)": true
     default: false
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebRTCInterfaceMonitoringViaNWEnabled:
   type: bool
@@ -7792,6 +8140,15 @@ WebRTCPlatformCodecsInGPUProcessEnabled:
     WebKit:
       "ENABLE(GPU_PROCESS_BY_DEFAULT)": true
       default: false
+
+WebRTCPostQuantumKeyAgreementEnabled:
+  type: bool
+  status: stable
+  category: media
+  condition: ENABLE(WEB_RTC)
+  humanReadableName: "WebRTC post-quantum DTLS key agreement"
+  humanReadableDescription: "Enable X25519MLKEM768 for WebRTC DTLS key agreement"
+  defaultValue: true
 
 WebRTCRelayBypassDisabled:
   type: bool
@@ -7875,10 +8232,11 @@ WebRTCVP9Profile2CodecEnabled:
     "PLATFORM(COCOA)": true
     default: false
     WebKitLegacy: false
+  securityOverridableValues: [ false ]
 
 WebRTCWebCoreVideoDecoderEnabled:
   type: bool
-  status: testable
+  status: preview
   category: media
   humanReadableName: "WebRTC decoding with WebCore video decoders"
   humanReadableDescription: "Enable WebRTC video decoding using WebCore VideoDecoder objects"
@@ -7915,6 +8273,7 @@ WebShareEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebShareFileAPIEnabled:
   type: bool
@@ -7936,6 +8295,7 @@ WebSocketEnabled:
     default: true
   sharedPreferenceForWebProcess: true
   richJavaScript: true
+  securityOverridableValues: [ false ]
 
 
 WebTransportEnabled:
@@ -7950,6 +8310,7 @@ WebTransportEnabled:
   sharedPreferenceForWebProcess: true
   richJavaScript: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebXRAnchorsModuleEnabled:
   type: bool
@@ -7971,6 +8332,7 @@ WebXRAugmentedRealityModuleEnabled:
   condition: ENABLE(WEBXR_AR)
   defaultValue: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebXREnabled:
   type: bool
@@ -8036,6 +8398,7 @@ WebXRPlaneDetectionModuleEnabled:
     "USE(OPENXR)": true
     default: false
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WebXRWebGPUBindingsEnabled:
   type: bool
@@ -8048,6 +8411,7 @@ WebXRWebGPUBindingsEnabled:
     default: false
   disableInLockdownMode: true
   sharedPreferenceForWebProcess: true
+  securityOverridableValues: [ false ]
 
 WheelEventGesturesBecomeNonBlocking:
   type: bool
@@ -8081,6 +8445,7 @@ WirelessPlaybackMediaPlayerEnabled:
     default: false
     WebKit: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 WirelessPlaybackTargetAPIEnabled:
   type: bool
@@ -8127,6 +8492,7 @@ XSLTEnabled:
   humanReadableDescription: "Enables support for XSLT"
   defaultValue: true
   disableInLockdownMode: true
+  securityOverridableValues: [ false ]
 
 ZoomOnDoubleTapWhenRoot:
   type: bool

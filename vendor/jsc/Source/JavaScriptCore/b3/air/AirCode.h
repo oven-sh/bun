@@ -109,7 +109,7 @@ public:
 
     Procedure& proc() { return m_proc; }
     
-    const Vector<Reg>& regsInPriorityOrder(Bank bank) const
+    const Vector<Reg>& regsInPriorityOrder(Bank bank) const LIFETIME_BOUND
     {
         switch (bank) {
         case GP:
@@ -430,7 +430,6 @@ public:
     void recordRareCodeStart(MacroAssembler::Label label) { m_rareCodeStart = label; }
     MacroAssembler::Label rareCodeStart() const { return m_rareCodeStart; }
     
-    void emitDefaultPrologue(CCallHelpers&, GenerationContext&);
     JS_EXPORT_PRIVATE void emitEpilogue(CCallHelpers&);
 
     std::unique_ptr<GenerateAndAllocateRegisters> m_generateAndAllocateRegisters;
@@ -447,7 +446,7 @@ private:
     void setRegsInPriorityOrder(Bank, const Vector<Reg>&);
     void orderRegistersClobberedAtSuspensionsLast();
     
-    Vector<Reg>& regsInPriorityOrderImpl(Bank bank)
+    Vector<Reg>& regsInPriorityOrderImpl(Bank bank) LIFETIME_BOUND
     {
         switch (bank) {
         case GP:

@@ -179,7 +179,7 @@ static ChildProcessResult runProcess(const Vector<StringView>& commandLine)
     CloseHandle(readEnd);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    FileSystem::deleteNonEmptyDirectory(temporaryFolderOf(process.dwProcessId));
+    FileSystem::deleteNonEmptyDirectory(temporaryFolderOf(process.dwProcessId).impl());
 
     constexpr DWORD exceptionSeverityBit = 0x80000000;
     ChildProcessOutcome outcome = ChildProcessOutcome::Exited;
@@ -341,7 +341,7 @@ static ChildProcessResult runProcess(const Vector<StringView>& commandLine)
 
     int status = 0;
     while (waitpid(started->process, &status, 0) < 0 && errno == EINTR) { }
-    FileSystem::deleteNonEmptyDirectory(temporaryFolderOf(started->process));
+    FileSystem::deleteNonEmptyDirectory(temporaryFolderOf(started->process).impl());
 #if OS(LINUX)
     if (WIFEXITED(status) && WEXITSTATUS(status) == exitCodeWithoutProgram && output.isEmpty())
         return { };
@@ -390,15 +390,15 @@ void enterTemporaryFolder()
 {
     static NeverDestroyed<String> folder;
     folder.get() = temporaryFolderOf(getCurrentProcessID());
-    FileSystem::deleteNonEmptyDirectory(folder);
-    RELEASE_ASSERT(FileSystem::makeAllDirectories(folder));
+    FileSystem::deleteNonEmptyDirectory(folder->impl());
+    RELEASE_ASSERT(FileSystem::makeAllDirectories(folder->impl()));
 #if OS(WINDOWS)
     RELEASE_ASSERT(SetEnvironmentVariableW(L"TMP", folder->wideCharacters().span().data()));
 #else
     RELEASE_ASSERT(!setenv("TMPDIR", byteCast<char>(makeUTF8CString(folder.get()).spanIncludingNullTerminator().data()), 1));
 #endif
     atexit([] {
-        FileSystem::deleteNonEmptyDirectory(folder);
+        FileSystem::deleteNonEmptyDirectory(folder->impl());
     });
 }
 

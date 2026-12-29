@@ -119,14 +119,14 @@ inline JSObject* createClosureToDrop(LoadedProgram& program, FunctionID function
 
 inline JSString* createTextToDrop(LoadedProgram& program, unsigned number)
 {
-    return jsNontrivialString(program.vm(), makeString("the display name of closure "_s, number));
+    return jsNontrivialString(program.vm(), makeString("the display name of closure "_s, number).releaseImpl());
 }
 
 inline JSObject* createSourceOfDisplayName(LoadedProgram& program, JSString* text)
 {
     VM& vm = program.vm();
     JSObject* source = constructEmptyObject(program.realm());
-    source->putDirect(vm, vm.propertyNames->displayName, text);
+    source->putDirect(vm, Identifiers::displayNameAtom(), text);
     return source;
 }
 
@@ -139,12 +139,12 @@ inline void assignDisplayName(LoadedProgram& program, JSObject* closure, JSObjec
     arguments.append(source);
     JSValue result = call(realm, realm->objectConstructor()->get(realm, Identifier::fromString(vm, "assign"_s)), arguments, "Object.assign is a function"_s);
     AOT_TEST_CHECK(result == JSValue(closure));
-    AOT_TEST_CHECK(closure->getDirect(vm, vm.propertyNames->displayName) == source->getDirect(vm, vm.propertyNames->displayName));
+    AOT_TEST_CHECK(closure->getDirect(vm, Identifiers::displayNameAtom()) == source->getDirect(vm, Identifiers::displayNameAtom()));
 }
 
 inline CachedName displayNameInCaches(LoadedProgram& program)
 {
-    CachedName name = program.state().propertyCaches->nameOf(program.vm().propertyNames->displayName.impl());
+    CachedName name = program.state().propertyCaches->nameOf(Identifiers::displayNameAtom().impl());
     AOT_TEST_CHECK(name.identifierNumber);
     return name;
 }
@@ -154,7 +154,7 @@ inline void fileReadOfDisplayName(LoadedProgram& program, JSObject* closure)
     VM& vm = program.vm();
     PropertyCaches& caches = *program.state().propertyCaches;
     Structure* structure = closure->structure();
-    PropertyOffset offset = structure->get(vm, vm.propertyNames->displayName);
+    PropertyOffset offset = structure->get(vm, Identifiers::displayNameAtom());
     AOT_TEST_CHECK(isValidOffset(offset));
     CachedName name = displayNameInCaches(program);
     caches.cache({ structure, name, SlotAccess::Read }, PropertyAnswer::own(PropertyAnswerKind::Value, SlotAccess::Read, offset));

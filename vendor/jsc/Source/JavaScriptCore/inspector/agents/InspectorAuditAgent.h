@@ -62,7 +62,7 @@ public:
 protected:
     InspectorAuditAgent(AgentContext&);
 
-    InjectedScriptManager& injectedScriptManager() { return m_injectedScriptManager; }
+    InjectedScriptManager& injectedScriptManager() LIFETIME_BOUND { return m_injectedScriptManager; }
 
     virtual InjectedScript injectedScriptForEval(Protocol::ErrorString&, std::optional<Protocol::Runtime::ExecutionContextId>&&) = 0;
 

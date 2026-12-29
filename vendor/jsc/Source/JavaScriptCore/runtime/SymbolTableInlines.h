@@ -41,6 +41,11 @@ inline void SymbolTable::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope 
     m_singleton.reconcileWeakReferencesAtGCEnd(vm, collectionScope);
 }
 
+inline bool SymbolTable::hasDeadWeakReferenceAtGCEnd(VM& vm)
+{
+    return m_singleton.hasDeadWeakReferenceAtGCEnd(vm);
+}
+
 inline void SymbolTable::notifyCreation(VM& vm, JSScope* scope, const char* reason)
 {
     m_singleton.notifyWrite(vm, this, scope, reason);

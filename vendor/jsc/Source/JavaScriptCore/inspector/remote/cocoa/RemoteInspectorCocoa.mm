@@ -90,11 +90,7 @@ void RemoteInspector::updateFromGlobalNotifyState()
 
 RemoteInspector& RemoteInspector::singleton()
 {
-    static LazyNeverDestroyed<RemoteInspector> shared;
-    static dispatch_once_t onceConstructKey;
-    dispatch_once(&onceConstructKey, ^{
-        shared.construct();
-    });
+    static NeverDestroyed<RemoteInspector> shared;
 
 #if PLATFORM(COCOA)
     if (needMachSandboxExtension)
@@ -301,7 +297,7 @@ void RemoteInspector::stopInternal(StopSource source)
 
     m_pushScheduled = false;
 
-    for (const auto& targetConnection : m_targetConnectionMap.values())
+    for (RefPtr targetConnection : m_targetConnectionMap.values())
         targetConnection->close();
     m_targetConnectionMap.clear();
 
@@ -442,7 +438,7 @@ void RemoteInspector::xpcConnectionFailed(RemoteInspectorXPCConnection* relayCon
 
     m_pushScheduled = false;
 
-    for (const auto& targetConnection : m_targetConnectionMap.values())
+    for (RefPtr targetConnection : m_targetConnectionMap.values())
         targetConnection->close();
     m_targetConnectionMap.clear();
 

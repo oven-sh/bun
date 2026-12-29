@@ -39,6 +39,7 @@
 #include <wtf/ForbidHeapAllocation.h>
 #include <wtf/Lock.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/Threading.h>
 
 #if !ENABLE(LIBPAS_JIT_HEAP)
 #include <wtf/MetaAllocator.h>
@@ -74,6 +75,7 @@ public:
     RefPtr<ExecutableMemoryHandle> allocate(size_t, JITCompilationEffort) { return nullptr; }
 
     NODELETE static void disableJIT() { };
+    NODELETE static bool isJITAllowedForProcess() { return false; }
     
     bool isValidExecutableMemory(const AbstractLocker&, void*) { return false; }
 
@@ -219,6 +221,37 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
     } while (false)
 #endif // ENABLE(JIT_SCAN_ASSEMBLER_BUFFER_FOR_ZEROES)
 
+// Lets a group of performJITMemcpy<RepatchingFlag::Writable> calls share one permission switch.
+// JIT code must not run on this thread while the scope is alive, and scopes do not nest.
+class JITWriteScope {
+    WTF_MAKE_NONCOPYABLE(JITWriteScope);
+    WTF_FORBID_HEAP_ALLOCATION;
+public:
+    ALWAYS_INLINE JITWriteScope()
+    {
+#if ASSERT_ENABLED
+        ASSERT(!Thread::currentSingleton().isInJITWriteScope());
+        Thread::currentSingleton().setIsInJITWriteScope(true);
+#endif
+        if (g_jscConfig.useFastJITPermissions)
+            threadSelfRestrict<MemoryRestriction::kRwxToRw>();
+    }
+
+    ALWAYS_INLINE ~JITWriteScope()
+    {
+        if (g_jscConfig.useFastJITPermissions)
+            threadSelfRestrict<MemoryRestriction::kRwxToRx>();
+#if ASSERT_ENABLED
+        ASSERT(Thread::currentSingleton().isInJITWriteScope());
+        Thread::currentSingleton().setIsInJITWriteScope(false);
+#endif
+    }
+
+#if ASSERT_ENABLED
+    static bool isInScope() { return Thread::currentSingleton().isInJITWriteScope(); }
+#endif
+};
+
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #if ENABLE(JIT_SCAN_ASSEMBLER_BUFFER_FOR_ZEROES)
@@ -289,6 +322,12 @@ ALWAYS_INLINE void* performJITMemcpy(void *dst, const void *src, size_t n)
 {
     static_assert(!(*repatch).contains(RepatchingFlag::Memcpy));
     static_assert(!(*repatch).contains(RepatchingFlag::Flush));
+#if ASSERT_ENABLED
+    if constexpr ((*repatch).contains(RepatchingFlag::Writable))
+        ASSERT(JITWriteScope::isInScope());
+    else
+        ASSERT(!JITWriteScope::isInScope());
+#endif
     jitMemcpyChecks(dst, src, n);
     if (isJITPC(dst)) {
 #if ENABLE(MPROTECT_RX_TO_RWX)
@@ -298,12 +337,14 @@ ALWAYS_INLINE void* performJITMemcpy(void *dst, const void *src, size_t n)
 #endif
 
         if (g_jscConfig.useFastJITPermissions) {
-            threadSelfRestrict<MemoryRestriction::kRwxToRw>();
+            if constexpr (!(*repatch).contains(RepatchingFlag::Writable))
+                threadSelfRestrict<MemoryRestriction::kRwxToRw>();
             if constexpr ((*repatch).contains(RepatchingFlag::Atomic))
                 memcpyAtomic(dst, src, n);
             else
                 memcpyAtomicIfPossible(dst, src, n);
-            threadSelfRestrict<MemoryRestriction::kRwxToRx>();
+            if constexpr (!(*repatch).contains(RepatchingFlag::Writable))
+                threadSelfRestrict<MemoryRestriction::kRwxToRx>();
             jitMemcpyCheckForZeros(dst, src, n);
             return dst;
         }
@@ -353,6 +394,7 @@ public:
 #endif
     
     JS_EXPORT_PRIVATE static void disableJIT();
+    NODELETE JS_EXPORT_PRIVATE static bool isJITAllowedForProcess();
 
     RefPtr<ExecutableMemoryHandle> allocate(size_t sizeInBytes, JITCompilationEffort);
 

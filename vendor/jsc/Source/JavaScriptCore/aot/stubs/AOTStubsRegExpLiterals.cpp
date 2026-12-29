@@ -157,7 +157,7 @@ static void loadMatchingCodeOfLiteral(StubAssembler& jit, GPRReg impl, GPRReg re
 {
     const GPRReg code = record;
     hasNoCode.append(jit.branchTest8(CCallHelpers::NonZero, Address(record, offsetOfLiteralRecordBitFields), TrustedImm32(literalRecordFormBits())));
-    is16Bit.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    is16Bit.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     jit.load32(Address(record, OBJECT_OFFSETOF(ImageRegExp, codeFor8Bit)), code);
 }
 
@@ -308,7 +308,7 @@ void generateRegExpMatchLiteral(StubAssembler& jit)
     leaveSticky();
     if (leavesLastIndex) {
         Jump hasNoFirstCharacters = branchIfHasNoFirstCharacters(jit, scratch);
-        Jump isWide = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
+        Jump isWide = jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit()));
         miss.append(jit.branchTest32(CCallHelpers::Zero, subjectLength));
         branchUnlessMatchCanBegin(jit, scratch, characters, jit.reuseScratch(StubRegister::A3), range, miss);
         hasNoFirstCharacters.link(&jit);
@@ -405,7 +405,7 @@ void generateRegExpTest(StubAssembler& jit)
     jit.loadPtr(Address(impl, StringImpl::dataOffset()), characters);
     jit.load32(Address(impl, StringImpl::lengthMemoryOffset()), length);
     Label hasCharacters = jit.label();
-    outOfLine.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
+    outOfLine.append(jit.branchTest32(CCallHelpers::Zero, Address(impl, StringImpl::hashAndFlagsOffset()), TrustedImm32(StringImpl::flagIs8Bit())));
     outOfLine.append(jit.branch32(CCallHelpers::Above, length, Address(matcher, matcherMaxLengthOffset)));
     const GPRReg end = takesRegExp ? string : jit.allocateScratch(registerOfMatcherEnd);
     RELEASE_ASSERT(end == gprOf(registerOfMatcherEnd));

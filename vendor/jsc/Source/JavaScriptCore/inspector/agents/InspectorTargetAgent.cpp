@@ -170,7 +170,7 @@ void InspectorTargetAgent::debuggerPauseSessionChanged(const String& sessionID, 
 
     auto targetIDs = JSON::ArrayOf<String>::create();
     for (auto& targetID : stoppingTargetIDs)
-        targetIDs->addItem(targetID);
+        targetIDs->addItem(targetID.impl());
     m_frontendDispatcher->debuggerPauseSessionChanged(sessionID, isPaused ? Protocol::Target::DebuggerPauseSessionState::Paused : Protocol::Target::DebuggerPauseSessionState::Closed, WTF::move(targetIDs));
 }
 

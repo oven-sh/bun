@@ -103,7 +103,7 @@ static bool isIteratedAsListsAre(JSArray* list)
         return true;
     JSGlobalObject* realm = list->realm();
     VM& vm = realm->vm();
-    if (!realm->isArrayPrototypeIteratorProtocolFastAndNonObservable() || list->structure()->mayInterceptIndexedAccesses() || list->getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    if (!realm->isArrayPrototypeIteratorProtocolFastAndNonObservable() || list->structure()->mayInterceptIndexedAccesses() || list->getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
         return false;
     DeferTerminationForAWhile deferTermination(vm);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -112,7 +112,7 @@ static bool isIteratedAsListsAre(JSArray* list)
         if (!object || (object->type() != ObjectType && object->type() != FinalObjectType) || object->structure()->typeInfo().overridesGetPrototype())
             return false;
         PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool isFound = object->methodTable()->getOwnPropertySlot(object, realm, vm.propertyNames->iteratorSymbol, slot);
+        bool isFound = object->methodTable()->getOwnPropertySlot(object, realm, Identifiers::iteratorSymbol(), slot);
         scope.assertNoException();
         if (isFound)
             return false;
@@ -243,7 +243,7 @@ bool IterationInRunTime::open(JSValue iterable, WordingOfIteration wording)
     if (tryOpenUnseen(iterable))
         return true;
 
-    JSValue method = iterable.get(m_globalObject, m_vm.propertyNames->iteratorSymbol);
+    JSValue method = iterable.get(m_globalObject, Identifiers::iteratorSymbol());
     RETURN_IF_EXCEPTION(scope, false);
     switch (wording) {
     case WordingOfIteration::Pattern:
@@ -270,7 +270,7 @@ bool IterationInRunTime::open(JSValue iterable, WordingOfIteration wording)
         }
     }
     m_iterator = iterator;
-    m_next = m_iterator.get(m_globalObject, m_vm.propertyNames->next);
+    m_next = m_iterator.get(m_globalObject, Identifiers::nextAtom());
     RETURN_IF_EXCEPTION(scope, false);
     m_stepper = findStepper();
     return true;
@@ -314,11 +314,11 @@ bool IterationInRunTime::step(JSValue& value)
         throwException(m_globalObject, scope, m_wording == WordingOfIteration::Spread ? createSpreadResultNotObjectError(m_globalObject) : createIteratorResultNotObjectError(m_globalObject));
         return false;
     }
-    JSValue done = asObject(result)->get(m_globalObject, m_vm.propertyNames->done);
+    JSValue done = asObject(result)->get(m_globalObject, Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, false);
     if (done.toBoolean(m_globalObject))
         return false;
-    value = asObject(result)->get(m_globalObject, m_vm.propertyNames->value);
+    value = asObject(result)->get(m_globalObject, Identifiers::valueAtom());
     RETURN_IF_EXCEPTION(scope, false);
     return true;
 }
@@ -351,7 +351,7 @@ bool IterationInRunTime::tryDrainUnobserved(MarkedArgumentBuffer& values)
 void IterationInRunTime::close()
 {
     auto scope = DECLARE_THROW_SCOPE(m_vm);
-    JSValue method = m_iterator.get(m_globalObject, m_vm.propertyNames->returnKeyword);
+    JSValue method = m_iterator.get(m_globalObject, Identifiers::returnAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (method.isUndefinedOrNull())
         return;
@@ -454,7 +454,7 @@ static void takeCharacters(Instance& instance, JSString* string, std::span<Encod
         char16_t unit = characters[at++];
         if (U16_IS_LEAD(unit) && at < characters.length() && U16_IS_TRAIL(characters[at])) {
             std::array<char16_t, 2> pair { unit, characters[at++] };
-            element = JSValue::encode(jsNontrivialString(vm, String(std::span<const char16_t> { pair })));
+            element = JSValue::encode(jsNontrivialString(vm, String(std::span<const char16_t> { pair }).releaseImpl()));
         } else
             element = JSValue::encode(stringOfCharacter(instance, unit));
     }
@@ -931,8 +931,8 @@ static JSArray* unmodifiedIteratedArray(JSGlobalObject* globalObject, JSArrayIte
     if (!globalObject->arrayIteratorProtocolWatchpointSet().isStillValid() || !globalObject->mapIteratorProtocolWatchpointSet().isStillValid())
         return nullptr;
     JSObject* prototype = globalObject->arrayIteratorPrototype();
-    bool mayHaveIterator = !prototype->structure()->seenProperties().ruleOut(CompactPtr<UniquedStringImpl>::encode(vm.propertyNames->iteratorSymbol.impl()));
-    if (mayHaveIterator && prototype->getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+    bool mayHaveIterator = !prototype->structure()->seenProperties().ruleOut(CompactPtr<UniquedStringImpl>::encode(Identifiers::iteratorSymbol().impl()));
+    if (mayHaveIterator && prototype->getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
         return nullptr;
     return iterator->kind() == IterationKind::Keys || isReadByIndexUnseen(array) ? array : nullptr;
 }
@@ -953,14 +953,14 @@ static bool isSteppedByOwnNext(Instance& instance, JSGlobalObject* globalObject,
     auto isOwn = [&](JSValue method, BuiltinID builtin) {
         return method && method.isCell() && method.asCell() == instance.state->builtinCells->findObject(builtin);
     };
-    JSValue next = prototype->getDirect(vm, vm.propertyNames->next);
-    JSValue iteratorMethod = prototypeAbove->getDirect(vm, vm.propertyNames->iteratorSymbol);
-    if (!isOwn(next, Builtins::RegExpStringIteratorPrototypeNext) || prototype->getDirect(vm, vm.propertyNames->iteratorSymbol) || !isOwn(iteratorMethod, Builtins::IteratorPrototypeSymbolIterator))
+    JSValue next = prototype->getDirect(vm, Identifiers::nextAtom());
+    JSValue iteratorMethod = prototypeAbove->getDirect(vm, Identifiers::iteratorSymbol());
+    if (!isOwn(next, Builtins::RegExpStringIteratorPrototypeNext) || prototype->getDirect(vm, Identifiers::iteratorSymbol()) || !isOwn(iteratorMethod, Builtins::IteratorPrototypeSymbolIterator))
         return false;
     if (prototype->structure()->isDictionary() || prototypeAbove->structure()->isDictionary())
         return true;
-    words.placeOfNext = prototype->getDirectOffset(vm, vm.propertyNames->next);
-    words.placeOfIterator = prototypeAbove->getDirectOffset(vm, vm.propertyNames->iteratorSymbol);
+    words.placeOfNext = prototype->getDirectOffset(vm, Identifiers::nextAtom());
+    words.placeOfIterator = prototypeAbove->getDirectOffset(vm, Identifiers::iteratorSymbol());
     words.nextOfMatchIterator = next.asCell();
     words.iteratorOfPrototypeAbove = iteratorMethod.asCell();
     words.structureOfMatchIteratorPrototype = prototype->structure();
@@ -1087,7 +1087,7 @@ static void appendIterable(Instance& instance, JSGlobalObject* globalObject, JSA
     for (bool hasMore = !iteration.tryDrainUnobserved(values); hasMore;) {
         JSValue value;
         hasMore = iteration.step(value);
-        RETURN_IF_EXCEPTION(scope, void());
+        RETURN_IF_EXCEPTION(scope, values.overflowCheckNotNeeded());
         if (hasMore)
             values.append(value);
     }

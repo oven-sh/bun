@@ -304,7 +304,7 @@ static JSArray* tryListElementsAndFields(JSGlobalObject* globalObject, const Obj
     if (extra->canHaveExistingOwnIndexedProperties()) {
         extra->forEachOwnElement<JSObject::SortMode::Ascending>([&](unsigned index, JSValue value) {
             if (listsKeys)
-                keys.append(jsString(vm, String::number(index)));
+                keys.append(jsString(vm, String::number(index).releaseImpl()));
             values.append(value);
             return IterationStatus::Continue;
         });
@@ -322,7 +322,10 @@ static JSArray* tryListElementsAndFields(JSGlobalObject* globalObject, const Obj
             keys.append(jsOwnedStringKeepingImpl(vm, String(layouts.nameOf(vm, field))));
         values.append(value);
     });
-    if (!isListed || keys.hasOverflowed() || values.hasOverflowed() || values.size() >= MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH)
+    // Both are asked on every path: ~MarkedVector() asserts that a buffer that grew was asked whether it overflowed.
+    bool keysOverflowed = keys.hasOverflowed();
+    bool valuesOverflowed = values.hasOverflowed();
+    if (!isListed || keysOverflowed || valuesOverflowed || values.size() >= MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH)
         return nullptr;
     unsigned count = static_cast<unsigned>(values.size());
     auto keyAt = [&](unsigned index) { return keys.at(index); };
@@ -493,7 +496,7 @@ static JSValue listOwnProperties(Instance* instance, JSValue value, OwnPropertyL
     }
     JSValue listed;
     if (value.isUndefinedOrNull() && list != OwnPropertyList::FlatEntries) {
-        throwTypeError(globalObject, scope, makeString("Object."_s, list == OwnPropertyList::Values ? "values"_s : "entries"_s, " requires that input parameter not be null or undefined"_s));
+        throwTypeError(globalObject, scope, makeString("Object."_s, list == OwnPropertyList::Values ? "values"_s : "entries"_s, " requires that input parameter not be null or undefined"_s).impl());
         return { };
     }
     if (list == OwnPropertyList::FlatEntries && (!value.isObject() || !isListedWithoutRunningCode(asObject(value))))
@@ -791,8 +794,7 @@ static bool hasOrdinaryOwnProperties(JSObject* object)
 
 static bool mayChangeDescriptors(VM& vm, JSObject* objectPrototype)
 {
-    const CommonIdentifiers& names = *vm.propertyNames;
-    for (const Identifier* name : { &names.value, &names.writable, &names.get, &names.set, &names.enumerable, &names.configurable }) {
+    for (const Identifier* name : { &Identifiers::valueAtom(), &Identifiers::writableAtom(), &Identifiers::getAtom(), &Identifiers::setAtom(), &Identifiers::enumerableAtom(), &Identifiers::configurableAtom() }) {
         if (isValidOffset(objectPrototype->structure()->get(vm, *name)))
             return true;
     }

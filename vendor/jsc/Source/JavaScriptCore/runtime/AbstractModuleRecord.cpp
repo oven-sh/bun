@@ -301,7 +301,7 @@ AbstractModuleRecord* AbstractModuleRecord::hostResolveImportedModule(JSGlobalOb
     }
 #endif
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    throwTypeError(globalObject, scope, makeString("Imported module '"_s, StringView(moduleName.impl()), "' is not loaded."_s));
+    throwTypeError(globalObject, scope, makeString("Imported module '"_s, StringView(moduleName.impl()), "' is not loaded."_s).impl());
     return nullptr;
 }
 
@@ -478,7 +478,7 @@ auto AbstractModuleRecord::prelinkedResolution(JSGlobalObject* globalObject, Pre
         break;
     case ResolutionKind::Namespace:
         if (AbstractModuleRecord* target = prelinkedRecordForResolution(globalObject, resolvedModule)) [[likely]]
-            return Resolution { Resolution::Type::Resolved, target, vm.propertyNames->starNamespacePrivateName };
+            return Resolution { Resolution::Type::Resolved, target, Identifiers::starNamespacePrivateName() };
         break;
     case ResolutionKind::NotFound:
         return Resolution::notFound();
@@ -493,7 +493,7 @@ auto AbstractModuleRecord::prelinkedResolution(JSGlobalObject* globalObject, Pre
     if (!importedModule) [[unlikely]]
         return std::nullopt;
     if (importNameSid == PrelinkedModuleGraph::starNamespaceSid)
-        return Resolution { Resolution::Type::Resolved, importedModule, vm.propertyNames->starNamespacePrivateName };
+        return Resolution { Resolution::Type::Resolved, importedModule, Identifiers::starNamespacePrivateName() };
     // By name, not resolveExport(): the target may be prelinked too, and an Unresolved entry there that leads back here (a
     // re-export cycle) would recurse; the by-name algorithm carries the resolve set that ends the cycle as NotFound.
     RELEASE_AND_RETURN(scope, importedModule->resolveExportByName(globalObject, m_prelinked->identifier(importNameSid)));
@@ -550,14 +550,13 @@ auto AbstractModuleRecord::tryResolveExportPrelinked(JSGlobalObject* globalObjec
 
 auto AbstractModuleRecord::tryResolveExportPrelinked(JSGlobalObject* globalObject, const Identifier& exportName) -> std::optional<Resolution>
 {
-    VM& vm = globalObject->vm();
     const auto& module = prelinkedModule();
     const PrelinkedModuleGraph::Export* entry = m_prelinked->findExport(module, exportName.impl());
     if (!entry) {
         if (module.flags & PrelinkedModuleGraph::Module::HasStarExports)
             return std::nullopt;
         // resolveExportImpl with no local entry and no star exports.
-        if (exportName == vm.propertyNames->defaultKeyword)
+        if (exportName == Identifiers::defaultAtom())
             return Resolution::error();
         return Resolution::notFound();
     }
@@ -587,7 +586,7 @@ bool AbstractModuleRecord::collectPrelinkedNamespaceResolutions(JSGlobalObject* 
         case Resolution::Type::NotFound:
             if (m_isTypeScript)
                 break;
-            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(exportName.impl()), "' is not found."_s));
+            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(exportName.impl()), "' is not found."_s).impl());
             return false;
         case Resolution::Type::Error:
             throwSyntaxError(globalObject, scope, "Exported binding name 'default' cannot be resolved by star export entries."_s);
@@ -789,7 +788,7 @@ static NEVER_INLINE bool isAmbiguityResolvedByMock(VM& vm, bool someRecordHasLiv
 {
     auto isMockBinding = [&](const AbstractModuleRecord::Resolution& found) {
         auto* compiled = dynamicDowncast<AOT::ModuleRecord>(found.moduleRecord);
-        return (compiled && ((compiled->isReplacedByMock() && found.localName != vm.propertyNames->starNamespacePrivateName) || compiled->wasPatchedBeforeImport())) || (someRecordHasLiveExports && found.isLiveExport(vm) && found.moduleRecord->hasLiveExports());
+        return (compiled && ((compiled->isReplacedByMock() && found.localName != Identifiers::starNamespacePrivateName()) || compiled->wasPatchedBeforeImport())) || (someRecordHasLiveExports && found.isLiveExport(vm) && found.moduleRecord->hasLiveExports());
     };
     bool isFromRemovedMock = (first.isFromRemovedMock || second.isFromRemovedMock) && !first.cameFromStarExportEntry && !second.cameFromStarExportEntry;
     return (isFromRemovedMock || isMockBinding(first) || isMockBinding(second)) && !first.isSameBinding(second);
@@ -1108,7 +1107,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
         // Rationale to this error: A default export cannot be provided by an export *.
         VM& vm = globalObject->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        if (query.exportName == vm.propertyNames->defaultKeyword.impl())
+        if (query.exportName == Identifiers::defaultAtom().impl())
             return false;
 
         // Enqueue the task to gather the results of the stars.
@@ -1167,7 +1166,7 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
 
     auto cacheResolutionForQuery = [] (const ResolveQuery& query, const Resolution& resolution) {
         ASSERT(resolution.type == Resolution::Type::Resolved);
-        query.moduleRecord->cacheResolution(query.exportName.get(), resolution);
+        query.moduleRecord->cacheResolution(protect(query.exportName).get(), resolution);
     };
 
 #if ENABLE(AOT)
@@ -1576,7 +1575,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
             RETURN_IF_EXCEPTION(scope, nullptr);
             for (const Identifier& name : names) {
                 SUPPRESS_UNCOUNTED_LOCAL auto* exportName = name.impl();
-                if (vm.propertyNames->defaultKeyword == name || rootShadowedNames.contains(exportName) || slowPathNames.contains(exportName))
+                if (Identifiers::defaultAtom() == name || rootShadowedNames.contains(exportName) || slowPathNames.contains(exportName))
                     continue;
                 Resolution candidate = compiled->resolveExport(globalObject, name);
                 RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1603,7 +1602,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
             if (isRoot)
                 rootShadowedNames.add(exportName);
             else {
-                if (vm.propertyNames->defaultKeyword == exportEntry.exportName)
+                if (Identifiers::defaultAtom() == exportEntry.exportName)
                     continue;
                 // Both sets do not include exportName during the root iteration (root is always the first
                 // module popped from pendingModules), so we only need to probe them for non-root.
@@ -1714,7 +1713,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
 #if USE(BUN_JSC_ADDITIONS)
             if(m_isTypeScript) break;
 #endif
-            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(name.get()), "' is not found."_s));
+            throwSyntaxError(globalObject, scope, makeString("Exported binding name '"_s, StringView(name.get()), "' is not found."_s).impl());
             return nullptr;
 
         case Resolution::Type::Error:
@@ -1746,7 +1745,7 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
         bool putResult = false;
         constexpr bool shouldThrowReadOnlyError = false;
         constexpr bool ignoreReadOnlyErrors = true;
-        symbolTablePutTouchWatchpointSet(m_moduleEnvironment.get(), globalObject, vm.propertyNames->starNamespacePrivateName, moduleNamespaceObject, shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
+        symbolTablePutTouchWatchpointSet(m_moduleEnvironment.get(), globalObject, Identifiers::starNamespacePrivateName(), moduleNamespaceObject, shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     m_moduleNamespaceObject.set(vm, this, moduleNamespaceObject);
@@ -1763,7 +1762,7 @@ static JSModuleEnvironment* createSourceEnvironment(JSGlobalObject* globalObject
     SymbolTable* symbolTable = SymbolTable::create(vm);
     auto offset = symbolTable->takeNextScopeOffset(NoLockingNecessary);
     ASSERT(offset.offset() == sourceBindingOffset);
-    symbolTable->add(NoLockingNecessary, vm.propertyNames->starSourcePrivateName.impl(), SymbolTableEntry(VarOffset(offset)));
+    symbolTable->add(NoLockingNecessary, Identifiers::starSourcePrivateName().impl(), SymbolTableEntry(VarOffset(offset)));
 
     auto* environment = JSModuleEnvironment::create(vm, globalObject, nullptr, symbolTable, jsTDZValue(), moduleRecord);
     environment->variableAt(offset).set(vm, environment, source);
@@ -1816,7 +1815,7 @@ void AbstractModuleRecord::materializeSourceEnvironment(JSGlobalObject* globalOb
 
 JSModuleEnvironment* AbstractModuleRecord::environmentForBinding(const Identifier& localName)
 {
-    if (localName == vm().propertyNames->starSourcePrivateName)
+    if (localName == Identifiers::starSourcePrivateName())
         return m_sourceEnvironment.get();
     return m_moduleEnvironment.get();
 }
@@ -1976,11 +1975,11 @@ void AbstractModuleRecord::setModuleEnvironment(JSGlobalObject* globalObject, JS
     bool putResult = false;
     constexpr bool shouldThrowReadOnlyError = false;
     constexpr bool ignoreReadOnlyErrors = true;
-    symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, vm.propertyNames->builtinNames().moduleLoaderPrivateName(), moduleLoader(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
+    symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, Identifiers::moduleLoaderPrivateName(), moduleLoader(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
     RETURN_IF_EXCEPTION(scope, void());
     // If module namespace object is materialized, we will materialize *namespace* slot too.
     if (m_moduleNamespaceObject) {
-        symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, vm.propertyNames->starNamespacePrivateName, m_moduleNamespaceObject.get(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
+        symbolTablePutTouchWatchpointSet(moduleEnvironment, globalObject, Identifiers::starNamespacePrivateName(), m_moduleNamespaceObject.get(), shouldThrowReadOnlyError, ignoreReadOnlyErrors, putResult);
         RETURN_IF_EXCEPTION(scope, void());
     }
     m_moduleEnvironment.set(vm, this, moduleEnvironment);
@@ -2990,14 +2989,14 @@ void AbstractModuleRecord::dump()
 }
 
 #if USE(BUN_JSC_ADDITIONS)
-bool AbstractModuleRecord::Resolution::isLiveExport(VM& vm) const
+bool AbstractModuleRecord::Resolution::isLiveExport(VM&) const
 {
-    return type == Type::Resolved && moduleRecord->hasExportsSource() && localName != vm.propertyNames->starNamespacePrivateName;
+    return type == Type::Resolved && moduleRecord->hasExportsSource() && localName != Identifiers::starNamespacePrivateName();
 }
 
-bool AbstractModuleRecord::Resolution::isNamespaceOfCompiledOriginal(VM& vm) const
+bool AbstractModuleRecord::Resolution::isNamespaceOfCompiledOriginal(VM&) const
 {
-    return type == Type::Resolved && moduleRecord->isCompiledOriginal() && localName == vm.propertyNames->starNamespacePrivateName;
+    return type == Type::Resolved && moduleRecord->isCompiledOriginal() && localName == Identifiers::starNamespacePrivateName();
 }
 
 void AbstractModuleRecord::setHasLiveExports()
@@ -3026,7 +3025,7 @@ JSValue AbstractModuleRecord::getLiveExport(JSGlobalObject* globalObject, Proper
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(hasExportsSource());
-    ASSERT(exportName != vm.propertyNames->starNamespacePrivateName);
+    ASSERT(exportName != Identifiers::starNamespacePrivateName());
 
     // The source can be (or forward to) a namespace object backed by this same record, which recurses without pushing a JS frame.
     if (!vm.isSafeToRecurseSoft()) [[unlikely]] {

@@ -43,14 +43,15 @@ public:
 
     enum Flag : uint8_t {
         InitMode = 0,
+        // The JITs test IndexedMode | GenericMode together; adjacent bits make that mask an arm64 logical immediate.
         IndexedMode = 1 << 0,
-        OwnStructureMode = 1 << 1,
-        GenericMode = 1 << 2,
+        GenericMode = 1 << 1,
+        OwnStructureMode = 1 << 2,
         // Profiling Only
         HasSeenOwnStructureModeStructureMismatch = 1 << 3,
     };
 
-    static constexpr uint8_t enumerationModeMask = (GenericMode << 1) - 1;
+    static constexpr uint8_t enumerationModeMask = (OwnStructureMode << 1) - 1;
 
     template<typename CellType, SubspaceAccess mode>
     static GCClient::IsoSubspace* subspaceFor(VM& vm)

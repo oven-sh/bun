@@ -104,7 +104,7 @@ JSC_DEFINE_HOST_FUNCTION(evalInRealm, (JSGlobalObject* globalObject, CallFrame* 
 
     NakedPtr<JSObject> executableError;
     SourceTaintedness sourceTaintedOrigin = computeNewSourceTaintednessFromStack(vm, callFrame);
-    SourceCode source = makeSource(script, callFrame->callerSourceOrigin(vm), sourceTaintedOrigin);
+    SourceCode source = makeSource(script->get(), callFrame->callerSourceOrigin(vm), sourceTaintedOrigin);
     LexicallyScopedFeatures lexicallyScopedFeatures = globalObject->globalScopeExtension() ? TaintedByWithScopeLexicallyScopedFeature : NoLexicallyScopedFeatures;
     EvalExecutable* eval = IndirectEvalExecutable::create(realmGlobalObject, source, lexicallyScopedFeatures, DerivedContextType::None, false, EvalContextType::None, executableError);
     if (executableError) {
@@ -114,7 +114,7 @@ JSC_DEFINE_HOST_FUNCTION(evalInRealm, (JSGlobalObject* globalObject, CallFrame* 
             TRY_CLEAR_EXCEPTION(scope, { });
             const String syntaxErrorMessage = errorInstance->sanitizedMessageString(globalObject);
             RETURN_IF_EXCEPTION(scope, { });
-            return throwVMError(globalObject, scope, createSyntaxError(globalObject, syntaxErrorMessage));
+            return throwVMError(globalObject, scope, createSyntaxError(globalObject, syntaxErrorMessage.impl()));
         }
         auto typeError = createTypeErrorCopy(globalObject, error);
         RETURN_IF_EXCEPTION(scope, { });

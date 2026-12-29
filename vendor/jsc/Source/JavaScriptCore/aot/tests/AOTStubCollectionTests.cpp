@@ -85,7 +85,7 @@ public:
 
     uint64_t createStringWithoutHash(const String& text)
     {
-        String copy = text.isolatedCopy();
+        String copy = StringView(text).toString();
         AOT_TEST_CHECK(!copy.impl()->hasHash());
         return createString(copy);
     }
@@ -307,7 +307,7 @@ static constexpr std::array comparisonsOfBits { KeyComparison::AnyValue, KeyComp
 
 static String createHashedCopy(const String& text, bool is16Bit)
 {
-    String copy = text.isolatedCopy();
+    String copy = StringView(text).toString();
     if (is16Bit)
         copy.convertTo16Bit();
     AOT_TEST_CHECK(copy.impl() != text.impl() && copy.is8Bit() == !is16Bit);
@@ -554,7 +554,7 @@ static void testOwnersWithoutStorage()
         checkAnswer(collections, setHas(comparison), set, key, bitsOf(jsBoolean(false)));
     }
     checkAnswer(collections, mapGet(KeyComparison::AnyValue), map, collections.heap.createRope(), bitsOf(jsUndefined()));
-    String textWithoutHash = text.isolatedCopy();
+    String textWithoutHash = StringView(text).toString();
     checkAnswer(collections, mapGet(KeyComparison::AnyValue), map, collections.heap.createString(textWithoutHash), bitsOf(jsUndefined()));
     AOT_TEST_CHECK(!textWithoutHash.impl()->hasHash());
 

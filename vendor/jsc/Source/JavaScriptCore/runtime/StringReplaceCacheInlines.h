@@ -45,12 +45,12 @@ inline StringReplaceCache::Entry* StringReplaceCache::get(const String& subject,
     unsigned index = subjectImpl->hash() & (cacheSize - 1);
     {
         auto& entry = m_entries[index];
-        if (entry.m_subject == subjectImpl && entry.m_regExp == regExp)
+        if (isSameImpl(entry.m_subject, subjectImpl) && entry.m_regExp == regExp)
             return &entry;
     }
     {
         auto& entry = m_entries[(index + 1) & (cacheSize - 1)];
-        if (entry.m_subject == subjectImpl && entry.m_regExp == regExp)
+        if (isSameImpl(entry.m_subject, subjectImpl) && entry.m_regExp == regExp)
             return &entry;
     }
     return nullptr;

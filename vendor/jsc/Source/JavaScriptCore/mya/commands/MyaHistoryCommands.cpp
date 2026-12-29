@@ -39,7 +39,8 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace Mya {
 
-static void printHistoryUsage(FILE* out)
+// command: help history
+static void doHistoryHelp(FILE* out)
 {
     fputs("history - show and manage the command history\n", out);
     fputs("  history                   List the command history\n", out);
@@ -57,12 +58,14 @@ static void printHistoryUsage(FILE* out)
     fputs("\n", out);
 }
 
-static void list(const CommandInvocation& invocation, Lexer&)
+// command: history
+static void doHistory(const CommandInvocation& invocation, Lexer&)
 {
     invocation.session.history().print();
 }
 
-static void clear(const CommandInvocation& invocation, Lexer& lex)
+// command: history clear
+static void doHistoryClear(const CommandInvocation& invocation, Lexer& lex)
 {
     unsigned count = UINT_MAX; // Default to  "all".
     if (!lex.atEnd()) {
@@ -76,7 +79,8 @@ static void clear(const CommandInvocation& invocation, Lexer& lex)
     invocation.session.history().clear(count);
 }
 
-static void size(const CommandInvocation& invocation, Lexer& lex)
+// command: history size
+static void doHistorySize(const CommandInvocation& invocation, Lexer& lex)
 {
     auto& history = invocation.session.history();
     if (lex.atEnd()) {
@@ -99,12 +103,12 @@ void registerHistoryCommands(CommandRegistry& registry)
         // A bare `history` only lists the history. Recording it would make
         // the last entry of every listing be the command that asked for it.
         .recording = HistoryRecording::UnlessBare,
-        .run = list,
+        .run = doHistory,
         .subcommands = {
-            { { "clear"_s }, clear },
-            { { "size"_s }, size },
+            { { "clear"_s }, doHistoryClear },
+            { { "size"_s }, doHistorySize },
         },
-        .printHelp = printHistoryUsage,
+        .printHelp = doHistoryHelp,
     });
 }
 

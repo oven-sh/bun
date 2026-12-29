@@ -60,7 +60,7 @@ public:
 #undef JSC_DEFINE_TEMPORAL_DURATION_FIELD
 
     int sign() const { return TemporalCore::durationSign(m_duration); }
-    const ISO8601::Duration& duration() const { return m_duration; }
+    const ISO8601::Duration& duration() const LIFETIME_BOUND { return m_duration; }
 
     ISO8601::Duration with(JSGlobalObject*, JSObject* durationLike) const;
     template<AddOrSubtract op>

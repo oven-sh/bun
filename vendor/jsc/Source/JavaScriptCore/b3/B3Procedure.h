@@ -116,7 +116,7 @@ public:
     void printOrigin(PrintStream& out, Origin origin) const;
 
     void setName(String name) { m_name = WTF::move(name); }
-    const String& name() const { return m_name; }
+    const String& name() const LIFETIME_BOUND { return m_name; }
 
     // This is a debugging hack. Sometimes while debugging B3 you need to break the abstraction
     // and get at the DFG Graph, or whatever data structure the frontend used to describe the
@@ -440,6 +440,8 @@ public:
     void setUsesEntrySwitch(bool flag) { m_usesEntrySwitch = flag; }
     bool usesEntrySwitch() const { return m_usesEntrySwitch; }
 
+    bool usesSelect() const { return m_usesSelect; }
+
 private:
     friend class BlockInsertionSet;
 
@@ -511,6 +513,7 @@ private:
     bool m_usesColdCCall : 1 { false };
     bool m_usesShuffle : 1 { false };
     bool m_usesEntrySwitch : 1 { false };
+    bool m_usesSelect : 1 { false };
 };
     
 } } // namespace JSC::B3

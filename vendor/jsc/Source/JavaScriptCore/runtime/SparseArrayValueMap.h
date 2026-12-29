@@ -83,8 +83,8 @@ public:
     void forceSet(SparseArrayValueMap*, unsigned attributes);
     void forceSet(VM&, SparseArrayValueMap*, JSValue, unsigned attributes);
 
-    WriteBarrier<Unknown>& asValue() { return m_value; }
-    const WriteBarrier<Unknown>& asValue() const { return m_value; }
+    WriteBarrier<Unknown>& asValue() LIFETIME_BOUND { return m_value; }
+    const WriteBarrier<Unknown>& asValue() const LIFETIME_BOUND { return m_value; }
 
     static constexpr ptrdiff_t offsetOfAttributes() { return OBJECT_OFFSETOF(SparseArrayEntry, m_attributes); }
     static constexpr ptrdiff_t offsetOfIndex() { return OBJECT_OFFSETOF(SparseArrayEntry, m_index); }

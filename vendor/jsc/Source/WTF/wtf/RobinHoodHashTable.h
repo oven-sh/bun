@@ -315,6 +315,7 @@ public:
 
     ~RobinHoodHashTable()
     {
+        crashIfBorrowed();
         invalidateIterators(this);
         if (m_table)
             deallocateTable(m_table, tableSize());
@@ -334,6 +335,9 @@ public:
     iterator end() LIFETIME_BOUND { return makeKnownGoodIterator(m_table + tableSize()); }
     const_iterator begin() const LIFETIME_BOUND { return isEmpty() ? end() : makeConstIterator(m_table); }
     const_iterator end() const LIFETIME_BOUND { return makeKnownGoodConstIterator(m_table + tableSize()); }
+
+    // Iterator dereferences are not checked against end(), so there is nothing to tell the compiler.
+    static ALWAYS_INLINE AddResult knownGoodAddResult(AddResult result) { return result; }
 
     iterator random() LIFETIME_BOUND
     {
@@ -355,6 +359,7 @@ public:
 
     void reserveInitialCapacity(unsigned keyCount)
     {
+        crashIfBorrowed();
         ASSERT(!m_table);
         ASSERT(!tableSize());
 
@@ -431,6 +436,17 @@ public:
     }
 
 private:
+    template<typename, typename, typename, typename, typename, typename, typename> friend class HashMap;
+
+    bool setIsBorrowed(bool isBorrowed) const
+    {
+        bool old = m_isBorrowed;
+        m_isBorrowed = isBorrowed;
+        return old;
+    }
+
+    void crashIfBorrowed() const { RELEASE_ASSERT(!m_isBorrowed); }
+
     static ValueType* allocateTable(unsigned size);
     static void deallocateTable(ValueType* table, unsigned size);
 
@@ -503,6 +519,7 @@ private:
     unsigned m_keyCount { 0 };
     unsigned m_tableHash { 0 };
     bool m_willExpand { false };
+    mutable bool m_isBorrowed { false };
 
 #if CHECK_HASHTABLE_ITERATORS
 public:
@@ -583,6 +600,7 @@ template<typename Key, typename Value, typename Extractor, typename HashFunction
 template<typename HashTranslator, typename T>
 ALWAYS_INLINE auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::add(T&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND -> AddResult
 {
+    crashIfBorrowed();
     checkKey<HashTranslator>(key);
 
     invalidateIterators(this);
@@ -673,6 +691,7 @@ template<typename Key, typename Value, typename Extractor, typename HashFunction
 template<typename HashTranslator, typename T>
 inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::addPassingHashCode(T&& key, NOESCAPE const std::invocable<> auto& functor) LIFETIME_BOUND -> AddResult
 {
+    crashIfBorrowed();
     checkKey<HashTranslator>(key);
 
     invalidateIterators(this);
@@ -870,6 +889,7 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline bool RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeIf(NOESCAPE const Invocable<bool(ValueType&)> auto& functor)
 {
+    crashIfBorrowed();
     if (!m_table)
         return false;
 
@@ -910,6 +930,7 @@ inline bool RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -919,6 +940,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeWithoutEntryConsistencyCheck(iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -928,6 +950,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::removeWithoutEntryConsistencyCheck(const_iterator it)
 {
+    crashIfBorrowed();
     if (it == end())
         return;
 
@@ -937,6 +960,7 @@ inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, Key
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::remove(const KeyType& key)
 {
+    crashIfBorrowed();
     remove(find(key));
 }
 
@@ -1040,6 +1064,7 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::clear()
 {
+    crashIfBorrowed();
     invalidateIterators(this);
     if (!m_table)
         return;
@@ -1078,6 +1103,8 @@ RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, Size
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::swap(RobinHoodHashTable& other)
 {
+    crashIfBorrowed();
+    other.crashIfBorrowed();
     using std::swap; // For C++ ADL.
     invalidateIterators(this);
     invalidateIterators(&other);
@@ -1095,6 +1122,7 @@ void RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::operator=(const RobinHoodHashTable& other) -> RobinHoodHashTable&
 {
+    crashIfBorrowed();
     if (&other == this)
         return *this;
 
@@ -1106,6 +1134,7 @@ auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits,
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::RobinHoodHashTable(RobinHoodHashTable&& other)
 {
+    other.crashIfBorrowed();
     invalidateIterators(&other);
 
     m_table = std::exchange(other.m_table, nullptr);
@@ -1121,6 +1150,8 @@ inline RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTrait
 template<typename Key, typename Value, typename Extractor, typename HashFunctions, typename Traits, typename KeyTraits, typename SizePolicy, typename Malloc>
 inline auto RobinHoodHashTable<Key, Value, Extractor, HashFunctions, Traits, KeyTraits, SizePolicy, Malloc>::operator=(RobinHoodHashTable&& other) -> RobinHoodHashTable&
 {
+    crashIfBorrowed();
+    other.crashIfBorrowed();
     RobinHoodHashTable temp(WTF::move(other));
     swap(temp);
     return *this;

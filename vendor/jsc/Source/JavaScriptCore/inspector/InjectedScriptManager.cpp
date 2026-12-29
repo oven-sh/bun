@@ -71,6 +71,19 @@ void InjectedScriptManager::discardInjectedScripts()
     m_scriptStateToId.clear();
 }
 
+std::optional<Protocol::Runtime::ExecutionContextId> InjectedScriptManager::discardInjectedScriptFor(JSGlobalObject& globalObject)
+{
+    auto iterator = m_scriptStateToId.find(&globalObject);
+    if (iterator == m_scriptStateToId.end())
+        return std::nullopt;
+
+    auto contextId = iterator->value;
+    m_scriptStateToId.remove(iterator);
+    m_idToInjectedScript.remove(contextId);
+    protect(m_injectedScriptHost)->removeWrapper(&globalObject);
+    return contextId;
+}
+
 InjectedScriptHost& InjectedScriptManager::injectedScriptHost()
 {
     return m_injectedScriptHost.get();
@@ -189,7 +202,7 @@ InjectedScript InjectedScriptManager::injectedScriptFor(JSGlobalObject* globalOb
         auto& stack = error->stack();
         if (stack.size() > 0)
             lineColumn = stack[0].computeLineAndColumn();
-        SAFE_WTFLOGALWAYS("Error when creating injected script: %s (%d:%d)\n", makeUTF8CString(error->value().toWTFString(globalObject)), lineColumn.line, lineColumn.column);
+        SAFE_WTFLOGALWAYS("Error when creating injected script: %s (%d:%d)\n", error->value().toWTFString(globalObject), lineColumn.line, lineColumn.column);
         RELEASE_ASSERT_NOT_REACHED();
     }
     if (!createResult.value()) {

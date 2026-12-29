@@ -31,11 +31,11 @@ struct RuntimeDescription {
     uint64_t cpuFeatures;
     uint8_t architecture;
     uint8_t platform;
-    uint8_t imageForm;
+    uint8_t unused;
     uint8_t checks;
     uint32_t imageFormatVersion;
 };
-static_assert(sizeof(RuntimeDescription) == 32 && offsetof(RuntimeDescription, imageForm) == 26 && offsetof(RuntimeDescription, imageFormatVersion) == 28, "whoever reads an executable without this header finds the members at these places");
+static_assert(sizeof(RuntimeDescription) == 32 && offsetof(RuntimeDescription, unused) == 26 && offsetof(RuntimeDescription, imageFormatVersion) == 28, "whoever reads an executable without this header finds the members at these places");
 
 struct BuiltinTableDescription {
     static constexpr uint64_t expectedMagic = 0x4254544f414e5542ULL;

@@ -46,6 +46,11 @@ class StructureChain;
 // intercept the access - so this really is only appropriate if you already know that
 // one of the JITOperations had OK'd this for caching and that Repatch concurred.
 //
+// If isPrivate is true, the access is for a private name (`object.#field` or `#field in object`).
+// Such an access never calls getOwnPropertySlot and never looks at the prototype chain, so the
+// head structure alone decides the result. In this case, an Inlineable status with invalidOffset
+// means that the object does not have the private name.
+//
 // The typical use pattern is something like:
 //
 //     ComplexGetStatus status = ComplexGetStatus::computeFor(...);
@@ -94,7 +99,7 @@ public:
     }
     
     static ComplexGetStatus computeFor(
-        Structure* headStructure, const ObjectPropertyConditionSet&, UniquedStringImpl* uid);
+        Structure* headStructure, const ObjectPropertyConditionSet&, UniquedStringImpl* uid, bool isPrivate);
     
     Kind kind() const { return m_kind; }
     PropertyOffset offset() const { return m_offset; }

@@ -46,7 +46,7 @@ public:
     // FIXME: AtomString doesn’t always have AtomStringImpl, so one of those two names needs to change.
     AtomString(UniquedStringImpl* uid);
 
-    AtomString(ASCIILiteral);
+    NODELETE AtomString(ASCIILiteral);
 
     static AtomString lookUp(std::span<const char16_t> characters) { return AtomStringImpl::lookUp(characters); }
 
@@ -136,9 +136,6 @@ public:
 private:
     explicit AtomString(const char*);
 
-    enum class CaseConvertType { Upper, Lower };
-    template<CaseConvertType> AtomString convertASCIICase() const;
-
     String m_string;
 };
 
@@ -148,6 +145,8 @@ inline bool operator==(const AtomString& a, const AtomString& b) { return a.impl
 inline bool operator==(const AtomString& a, ASCIILiteral b) { return WTF::equal(a.impl(), b); }
 inline bool operator==(const AtomString& a, const Vector<char16_t>& b) { return a.impl() && equal(a.impl(), b.span()); }
 inline bool operator==(const AtomString& a, const String& b) { return equal(a.impl(), b.impl()); }
+template<typename T, typename U, typename V, std::same_as<AtomString> S> requires StringImplClass<T> bool operator==(const RefPtr<T, U, V>&, const S&) = delete;
+template<typename T, typename U, typename V, std::same_as<AtomString> S> requires StringImplClass<T> bool operator==(const Ref<T, U, V>&, const S&) = delete;
 
 NODELETE bool equalIgnoringASCIICase(const AtomString&, const AtomString&);
 NODELETE bool equalIgnoringASCIICase(const AtomString&, const String&);
@@ -268,10 +267,17 @@ static_assert(sizeof(AtomString) == sizeof(StaticAtomString), "AtomString and St
 extern WTF_EXPORT_PRIVATE const StaticAtomString nullAtomData;
 extern WTF_EXPORT_PRIVATE const StaticAtomString emptyAtomData;
 
+namespace AtomStrings {
+// Storage is defined in the generated AtomStrings.h. data is declared here because TAPI does not read generated headers.
+struct Storage;
+extern WTF_EXPORT_PRIVATE const Storage data;
+}
+
 inline const AtomString& nullAtom() { SUPPRESS_MEMORY_UNSAFE_CAST return *reinterpret_cast<const AtomString*>(&nullAtomData); }
 inline const AtomString& emptyAtom() { SUPPRESS_MEMORY_UNSAFE_CAST return *reinterpret_cast<const AtomString*>(&emptyAtomData); }
 
-inline AtomString::AtomString(ASCIILiteral literal)
+// The temporaries in the conditional are null or moved-from, so destroying them destroys nothing.
+SUPPRESS_NODELETE inline AtomString::AtomString(ASCIILiteral literal)
     : m_string(literal.isNull() ? RefPtr<AtomStringImpl> { } : literal.length() ? AtomStringImpl::add(literal) : Ref { *emptyAtom().impl() })
 {
 }

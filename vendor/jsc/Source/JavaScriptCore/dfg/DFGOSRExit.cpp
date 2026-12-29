@@ -509,7 +509,9 @@ void OSRExit::compileExit(CCallHelpers& jit, VM& vm, const OSRExit& exit, const 
                 jit.emitMaterializeTagCheckRegisters();
             } else {
                 profile.emitReportValue(jit, jit.codeBlock(), exit.m_jsValueSource.gpr(), GPRInfo::notCellMaskRegister, DoNotHaveTagRegisters);
+#if !CPU(ARM64)
                 jit.move(AssemblyHelpers::TrustedImm64(JSValue::NotCellMask), GPRInfo::notCellMaskRegister);
+#endif
             }
         }
     }
@@ -630,14 +632,14 @@ void OSRExit::compileExit(CCallHelpers& jit, VM& vm, const OSRExit& exit, const 
         case UnboxedInt32InGPR:
             jit.load64(scratch + index, GPRInfo::regT0);
             jit.zeroExtend32ToWord(GPRInfo::regT0, GPRInfo::regT0);
-            jit.or64(GPRInfo::numberTagRegister, GPRInfo::regT0);
+            jit.boxInt32(GPRInfo::regT0, GPRInfo::regT0);
             jit.store64(GPRInfo::regT0, scratch + index);
             break;
 
         case Int32DisplacedInJSStack:
             jit.load64(AssemblyHelpers::addressFor(recovery.virtualRegister()), GPRInfo::regT0);
             jit.zeroExtend32ToWord(GPRInfo::regT0, GPRInfo::regT0);
-            jit.or64(GPRInfo::numberTagRegister, GPRInfo::regT0);
+            jit.boxInt32(GPRInfo::regT0, GPRInfo::regT0);
             jit.store64(GPRInfo::regT0, scratch + index);
             break;
 

@@ -133,7 +133,7 @@ public:
 #endif
     NODELETE JS_EXPORT_PRIVATE static void startDisabled();
     JS_EXPORT_PRIVATE static RemoteInspector& singleton();
-    friend class LazyNeverDestroyed<RemoteInspector>;
+    friend class NeverDestroyed<RemoteInspector>;
 
     ~RemoteInspector();
 

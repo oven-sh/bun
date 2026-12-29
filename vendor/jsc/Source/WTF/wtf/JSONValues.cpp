@@ -378,7 +378,7 @@ RefPtr<JSON::Value> buildValue(std::span<const CodeUnit> data, std::span<const C
         bool ok = decodeString(tokenStart.subspan(1, std::to_address(tokenEnd.begin()) - std::to_address(tokenStart.begin()) - 2), value);
         if (!ok)
             return nullptr;
-        result = JSON::Value::create(value);
+        result = JSON::Value::create(value.releaseImpl());
         break;
     }
     case Token::ArrayBegin: {
@@ -434,7 +434,7 @@ RefPtr<JSON::Value> buildValue(std::span<const CodeUnit> data, std::span<const C
             RefPtr<JSON::Value> value = buildValue<parsingMode>(data, tokenEnd, depth + 1);
             if (!value)
                 return nullptr;
-            object->setValue(key, value.releaseNonNull());
+            object->setValue(key.releaseImpl(), value.releaseNonNull());
             data = tokenEnd;
 
             // After a key/value pair, we expect a comma or the end of the
@@ -516,9 +516,14 @@ Ref<Value> Value::create(double value)
     return adoptRef(*new Value(value));
 }
 
-Ref<Value> Value::create(const String& value)
+Ref<Value> Value::create(StringImpl* value)
 {
     return adoptRef(*new Value(value));
+}
+
+Ref<Value> Value::create(ASCIILiteral value)
+{
+    return create(RefPtr<StringImpl> { value });
 }
 
 RefPtr<Value> Value::parseJSON(StringView json)
@@ -602,11 +607,11 @@ std::optional<int> Value::asInteger() const
     return std::nullopt;
 }
 
-const String& Value::asString() const LIFETIME_BOUND
+StringImpl* Value::asString() const LIFETIME_BOUND
 {
-    if (auto* string = std::get_if<String>(&m_value))
-        return *string;
-    return nullString();
+    if (auto* string = std::get_if<RefPtr<StringImpl>>(&m_value))
+        return string->get();
+    return nullptr;
 }
 
 void Value::dump(PrintStream& out) const
@@ -622,9 +627,9 @@ void Value::dump(PrintStream& out) const
             out.print(makeString(number));
     }, [&](int number) {
         out.print(makeString(number));
-    }, [&](const String& string) {
+    }, [&](const RefPtr<StringImpl>& string) {
         StringBuilder builder;
-        builder.appendQuotedJSONString(string);
+        builder.appendQuotedJSONString(String { string.get() });
         out.print(builder.toString());
     }, [&](ObjectTypeTag) {
         // Safety: This lambda runs synchronously so it is safe to capture `this` without refing.
@@ -633,8 +638,8 @@ void Value::dump(PrintStream& out) const
         out.print("{"_s);
         for (const auto& entry : object.m_map) {
             StringBuilder builder;
-            builder.appendQuotedJSONString(entry.key);
-            out.print(comma, builder.toString(), ":"_s, entry.value.get());
+            builder.appendQuotedJSONString(String { entry.key.get() });
+            out.print(comma, builder.toString(), ":"_s, protect(entry.value).get());
         }
         out.print("}"_s);
     }, [&](ArrayTypeTag) {
@@ -642,7 +647,7 @@ void Value::dump(PrintStream& out) const
         SUPPRESS_UNCOUNTED_LAMBDA_CAPTURE auto& array = *static_cast<const ArrayBase*>(this);
         CommaPrinter comma(","_s);
         out.print("["_s);
-        for (auto& value : array.m_map)
+        for (Ref value : array.m_map)
             out.print(comma, value.get());
         out.print("]"_s);
     }), m_value);
@@ -672,8 +677,8 @@ void Value::writeJSONImpl(StringBuilder& output, KeyOrder order) const
             output.append(number);
     }, [&](int number) {
         output.append(number);
-    }, [&](const String& string) {
-        output.appendQuotedJSONString(string);
+    }, [&](const RefPtr<StringImpl>& string) {
+        output.appendQuotedJSONString(String { string.get() });
     }, [&](ObjectTypeTag) {
         ASSERT_NOT_REACHED();
     }, [&](ArrayTypeTag) {
@@ -691,8 +696,8 @@ size_t Value::memoryCost() const
 size_t Value::memoryCostImpl() const
 {
     size_t memoryCost = sizeof(*this);
-    if (auto* string = std::get_if<String>(&m_value))
-        memoryCost += string->sizeInBytes();
+    if (auto* string = std::get_if<RefPtr<StringImpl>>(&m_value))
+        memoryCost += sizeInBytes(*string);
     return memoryCost;
 }
 
@@ -702,11 +707,11 @@ size_t ObjectBase::memoryCostImpl() const
 {
     size_t memoryCost = sizeof(*this);
     for (const auto& entry : m_map)
-        memoryCost += entry.key.sizeInBytes() + Ref { entry.value }->memoryCost();
+        memoryCost += sizeInBytes(entry.key) + Ref { entry.value }->memoryCost();
     return memoryCost;
 }
 
-std::optional<bool> ObjectBase::getBoolean(const String& name) const
+std::optional<bool> ObjectBase::getBoolean(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
@@ -714,7 +719,7 @@ std::optional<bool> ObjectBase::getBoolean(const String& name) const
     return value->asBoolean();
 }
 
-std::optional<double> ObjectBase::getDouble(const String& name) const
+std::optional<double> ObjectBase::getDouble(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
@@ -722,7 +727,7 @@ std::optional<double> ObjectBase::getDouble(const String& name) const
     return value->asDouble();
 }
 
-std::optional<int> ObjectBase::getInteger(const String& name) const
+std::optional<int> ObjectBase::getInteger(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
@@ -730,15 +735,15 @@ std::optional<int> ObjectBase::getInteger(const String& name) const
     return value->asInteger();
 }
 
-String ObjectBase::getString(const String& name) const
+RefPtr<StringImpl> ObjectBase::getString(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
-        return nullString();
+        return nullptr;
     return value->asString();
 }
 
-RefPtr<Object> ObjectBase::getObject(const String& name) const
+RefPtr<Object> ObjectBase::getObject(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
@@ -746,7 +751,7 @@ RefPtr<Object> ObjectBase::getObject(const String& name) const
     return value->asObject();
 }
 
-RefPtr<Array> ObjectBase::getArray(const String& name) const
+RefPtr<Array> ObjectBase::getArray(StringView name) const
 {
     auto value = getValue(name);
     if (!value)
@@ -754,17 +759,18 @@ RefPtr<Array> ObjectBase::getArray(const String& name) const
     return value->asArray();
 }
 
-RefPtr<Value> ObjectBase::getValue(const String& name) const
+RefPtr<Value> ObjectBase::getValue(StringView name) const
 {
-    auto findResult = m_map.find(name);
+    auto findResult = find(name);
     if (findResult == m_map.end())
         return nullptr;
     return findResult->value.copyRef();
 }
 
-void ObjectBase::remove(const String& name)
+void ObjectBase::remove(StringView name)
 {
-    m_map.remove(name);
+    if (auto it = find(name); it != m_map.end())
+        m_map.remove(it);
 }
 
 void ObjectBase::writeJSONImpl(StringBuilder& output, KeyOrder order) const
@@ -778,7 +784,7 @@ void ObjectBase::writeJSONImpl(StringBuilder& output, KeyOrder order) const
                 isFirst = false;
             else
                 output.append(',');
-            output.appendQuotedJSONString(entry.key);
+            output.appendQuotedJSONString(String { entry.key.get() });
             output.append(':');
             Ref { entry.value }->writeJSON(output, order);
         }
@@ -805,7 +811,7 @@ void ArrayBase::writeJSONImpl(StringBuilder& output, KeyOrder order) const
 {
     output.append('[');
     bool isFirst = true;
-    for (auto& value : m_map) {
+    for (Ref value : m_map) {
         if (isFirst)
             isFirst = false;
         else
@@ -841,7 +847,7 @@ void ArrayBase::setDouble(size_t index, double value)
     setValue(index, Value::create(value));
 }
 
-void ArrayBase::setString(size_t index, const String& value)
+void ArrayBase::setString(size_t index, RefPtr<StringImpl> value)
 {
     setValue(index, Value::create(value));
 }
@@ -875,7 +881,7 @@ Ref<Array> Array::create()
 size_t ArrayBase::memoryCostImpl() const
 {
     size_t memoryCost = sizeof(*this);
-    for (const auto& item : m_map)
+    for (Ref item : m_map)
         memoryCost += item->memoryCost();
     return memoryCost;
 }
@@ -900,16 +906,16 @@ bool Value::asInteger(int& output) const
     return true;
 }
 
-bool Value::asString(String& output) const
+bool Value::asString(RefPtr<StringImpl>& output) const
 {
-    auto x = asString();
+    RefPtr x = asString();
     if (!x)
         return false;
-    output = x;
+    output = WTF::move(x);
     return true;
 }
 
-bool ObjectBase::getBoolean(const String& name, bool& output) const
+bool ObjectBase::getBoolean(StringView name, bool& output) const
 {
     auto x = getBoolean(name);
     if (!x)
@@ -918,16 +924,16 @@ bool ObjectBase::getBoolean(const String& name, bool& output) const
     return true;
 }
 
-bool ObjectBase::getString(const String& name, String& output) const
+bool ObjectBase::getString(StringView name, RefPtr<StringImpl>& output) const
 {
     auto x = getString(name);
     if (!x)
         return false;
-    output = x;
+    output = WTF::move(x);
     return true;
 }
 
-bool ObjectBase::getObject(const String& name, RefPtr<Object>& output) const
+bool ObjectBase::getObject(StringView name, RefPtr<Object>& output) const
 {
     auto x = getObject(name);
     if (!x)
@@ -936,7 +942,7 @@ bool ObjectBase::getObject(const String& name, RefPtr<Object>& output) const
     return true;
 }
 
-bool ObjectBase::getArray(const String& name, RefPtr<Array>& output) const
+bool ObjectBase::getArray(StringView name, RefPtr<Array>& output) const
 {
     auto x = getArray(name);
     if (!x)
@@ -945,7 +951,7 @@ bool ObjectBase::getArray(const String& name, RefPtr<Array>& output) const
     return true;
 }
 
-bool ObjectBase::getValue(const String& name, RefPtr<Value>& output) const
+bool ObjectBase::getValue(StringView name, RefPtr<Value>& output) const
 {
     auto x = getValue(name);
     if (!x)

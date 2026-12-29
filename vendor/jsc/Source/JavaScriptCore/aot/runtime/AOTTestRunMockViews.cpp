@@ -374,6 +374,10 @@ bool Modules::isNamedByEndedMockBelow(ModuleID root, const Identifier& name)
                 mocks.append(mock);
         }
     }
+    if (mocks.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(m_instance.globalObject, scope);
+        return false;
+    }
     for (size_t index = 0; index < mocks.size(); ++index) {
         bool hasName = asObject(mocks.at(index))->hasOwnProperty(m_instance.globalObject, name);
         RETURN_IF_EXCEPTION(scope, false);

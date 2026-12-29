@@ -253,7 +253,7 @@ static inline bool isUnscopable(JSGlobalObject* globalObject, JSScope* scope, JS
     if (scope->type() != WithScopeType)
         return false;
 
-    JSValue unscopables = object->get(globalObject, vm.propertyNames->unscopablesSymbol);
+    JSValue unscopables = object->get(globalObject, Identifiers::unscopablesSymbol());
     RETURN_IF_EXCEPTION(throwScope, false);
     if (!unscopables.isObject())
         return false;

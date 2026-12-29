@@ -112,7 +112,9 @@ extern "C" void tailCallJSEntrySlowPathTrampoline(void);
 extern "C" void tailCallWithoutUntagJSEntryTrampoline(void);
 extern "C" void wasmTailCallTrampoline(void);
 extern "C" void exceptionHandlerTrampoline(void);
+#if ENABLE(JIT_CAGE) && !ENABLE(JIT_CAGE_RELAXATION)
 extern "C" void returnFromLLIntTrampoline(void);
+#endif
 #if ENABLE(WEBASSEMBLY)
 extern "C" void relocate_jit_return_pc_return_location(void);
 extern "C" void relocate_jit_return_pc_trampoline(void);
@@ -398,6 +400,7 @@ void initialize()
             codeRef.construct(MacroAssemblerCodeRef<NativeToJITGatePtrTag>::createSelfManagedCodeRef(CodePtr<NativeToJITGatePtrTag>::fromTaggedPtr(retagCodePtr<void*, CFunctionPtrTag, NativeToJITGatePtrTag>(&exceptionHandlerTrampoline))));
         g_jscConfig.llint.gateMap[static_cast<unsigned>(Gate::exceptionHandler)] = codeRef.get().code().taggedPtr();
     }
+#if ENABLE(JIT_CAGE) && !ENABLE(JIT_CAGE_RELAXATION)
     {
         static LazyNeverDestroyed<MacroAssemblerCodeRef<NativeToJITGatePtrTag>> codeRef;
 #if ENABLE(JIT)
@@ -408,6 +411,7 @@ void initialize()
             codeRef.construct(MacroAssemblerCodeRef<NativeToJITGatePtrTag>::createSelfManagedCodeRef(CodePtr<NativeToJITGatePtrTag>::fromTaggedPtr(retagCodePtr<void*, CFunctionPtrTag, NativeToJITGatePtrTag>(&returnFromLLIntTrampoline))));
         g_jscConfig.llint.gateMap[static_cast<unsigned>(Gate::returnFromLLInt)] = codeRef.get().code().taggedPtr();
     }
+#endif
 
 #if ENABLE(JIT)
     if (Options::useJIT()) {

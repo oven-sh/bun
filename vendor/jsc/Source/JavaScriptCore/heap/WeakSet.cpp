@@ -118,8 +118,8 @@ void WeakSet::tryReleaseBlock(Locker<Lock>& locker, WeakBlock* block, IsConcurre
     else
         heap()->addDetachedWeakBlock(locker, block);
 
-    // Only the mutator changes the active lists. releaseBlocks() and shrink() drop a WeakSet that a
-    // concurrent caller emptied.
+    // Only the mutator, or a marking helper or the conductor while the world is stopped after marking,
+    // changes the active lists. releaseBlocks() and shrink() drop a WeakSet that a concurrent caller emptied.
     if (isConcurrent == IsConcurrent::No && m_blocks.isEmpty() && isOnList())
         remove();
 }

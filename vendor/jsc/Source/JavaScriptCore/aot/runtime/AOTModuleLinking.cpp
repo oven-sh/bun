@@ -144,7 +144,7 @@ bool Modules::reexportsFromMock(ModuleID exporter)
 std::optional<StarExportResolution::Type> Modules::tryResolveRequiredNameInTables(const RequiredNameData& requiredName)
 {
     ModuleID exporter = requiredName.exporterModule();
-    if (!findsNamesThroughRecords(data(exporter)) || !m_originalsBeingAsked.isEmpty() || identifier(requiredName.name) == m_instance.vm->propertyNames->defaultKeyword)
+    if (!findsNamesThroughRecords(data(exporter)) || !m_originalsBeingAsked.isEmpty() || identifier(requiredName.name) == Identifiers::defaultAtom())
         return std::nullopt;
     if (reexportsFromMock(exporter))
         return std::nullopt;
@@ -287,7 +287,7 @@ void Modules::checkRequiredNames(std::span<const ModuleID> modules, ModulesAsked
                     continue;
             }
             if (data(exporter).kind == ModuleKind::CommonJs && !data(exporter).capturesExports()) {
-                bool isDefault = identifier(requiredName.name) == m_instance.vm->propertyNames->defaultKeyword;
+                bool isDefault = identifier(requiredName.name) == Identifiers::defaultAtom();
                 bool isExported = (isDefault && !ensureLoaded(exporter).didDropError) || ensureLoaded(exporter).exportsWhatMockNamesAlone;
                 if (isExported || dropExportThatFindsNothing(module, requiredName))
                     continue;
@@ -311,7 +311,7 @@ void Modules::checkRequiredNames(std::span<const ModuleID> modules, ModulesAsked
                     continue;
                 if (resolution == StarExportResolution::Type::NotFound && data(exporter).isOfLibrary() && exportsWhatMockNamesAlone(exporter))
                     continue;
-                if (isCommonJSModuleOrFacade(exporter) && identifier(requiredName.name) == m_instance.vm->propertyNames->defaultKeyword && !ensureLoaded(exporter).didDropError && !ensureLoaded(fileOf(exporter)).didDropError && !ensureLoaded(exporter).exportsWhatMockNamesAlone)
+                if (isCommonJSModuleOrFacade(exporter) && identifier(requiredName.name) == Identifiers::defaultAtom() && !ensureLoaded(exporter).didDropError && !ensureLoaded(fileOf(exporter)).didDropError && !ensureLoaded(exporter).exportsWhatMockNamesAlone)
                     continue;
                 if (resolution == StarExportResolution::Type::NotFound && dropExportThatFindsNothing(module, requiredName))
                     continue;
@@ -1544,7 +1544,7 @@ JSObject* Modules::generateNativeModuleExports(ModuleID module, WTF::Vector<Iden
     }
     if (status(module) == ModuleStatus::Unlinked || status(module) == ModuleStatus::Linked)
         setStatus(module, ModuleStatus::Evaluated);
-    size_t defaultExport = names.find(vm.propertyNames->defaultKeyword);
+    size_t defaultExport = names.find(Identifiers::defaultAtom());
     if (defaultExport != notFound && values.at(defaultExport).isObject())
         m_state.builtinCells->didLoadNativeModule(RuntimeModuleID(*data(module).registryID()), asObject(values.at(defaultExport)));
     return deferredExportsSource;
@@ -1571,7 +1571,7 @@ void Modules::captureExports(ModuleID module)
     JSObject* deferredExportsSource = nullptr;
     if (isNativeModule(module)) {
         deferredExportsSource = generateNativeModuleExports(module, names, values);
-        RETURN_IF_EXCEPTION(scope, void());
+        RETURN_IF_EXCEPTION(scope, (values.overflowCheckNotNeeded(), void()));
     } else {
         if (!m_displacedRunImporters.isEmpty() && m_displacedRunImporters.contains(fileOf(module).index()) && status(fileOf(module)) <= ModuleStatus::Linked) [[unlikely]]
             tellOfKeptRun(fileOf(module));
@@ -1589,12 +1589,16 @@ void Modules::captureExports(ModuleID module)
         if (standIn) {
             MarkedArgumentBuffer read;
             host().captureSyntheticExports(realm, captureRuleOf(data(module)), standIn, names, read);
-            RETURN_IF_EXCEPTION(scope, void());
+            RETURN_IF_EXCEPTION(scope, (read.overflowCheckNotNeeded(), void()));
+            if (read.hasOverflowed()) [[unlikely]] {
+                throwOutOfMemoryError(realm, scope);
+                return;
+            }
             for (unsigned i = 0; i < read.size(); ++i)
                 values.append(read.at(i) == JSValue(standIn) ? value : read.at(i));
         } else
             deferredExportsSource = host().captureSyntheticExports(realm, captureRuleOf(data(module)), value, names, values);
-        RETURN_IF_EXCEPTION(scope, void());
+        RETURN_IF_EXCEPTION(scope, (values.overflowCheckNotNeeded(), void()));
     }
     if (values.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(realm, scope);
@@ -1632,6 +1636,7 @@ void Modules::copyExportsOfFinishedFile(ModuleID facade)
     MarkedArgumentBuffer values;
     scope.release();
     host().captureSyntheticExports(m_instance.globalObject, captureRuleOf(data(facade)), value, names, values);
+    values.overflowCheckNotNeeded();
 }
 
 void Modules::takeCopiesAnewWhereMockCallAloneTookThem(ModuleID facade)
@@ -1983,7 +1988,7 @@ void Modules::endMockLaidOverFile(ModuleID file)
         else if (loaded.requiredValue) {
             loaded.requiredValue.set(*this, value);
             if (JSObject* entry = loaded.moduleObjectFromRequire) {
-                entry->putDirect(vm, vm.propertyNames->exports, value);
+                entry->putDirect(vm, Identifiers::exportsAtom(), value);
                 loaded.exportsGivenToObjectMadeByRequire.set(*this, value);
             }
         }
@@ -1998,7 +2003,7 @@ void Modules::endMockLaidOverFile(ModuleID file)
         loaded.requiredValue.set(*this, hasInstances(file) && keepsEntry ? original : JSValue());
         if (hasInstances(file)) {
             if (keepsEntry)
-                entry->putDirect(vm, vm.propertyNames->exports, original);
+                entry->putDirect(vm, Identifiers::exportsAtom(), original);
             else
                 loaded.moduleObjectFromRequire.set(*this, nullptr);
             loaded.exportsGivenToObjectMadeByRequire.set(*this, keepsEntry ? original : JSValue());
@@ -2148,7 +2153,7 @@ JSValue Modules::exportsBeforeMock(ModuleID file, bool evenIfEvaluationFailed, O
                 RETURN_IF_EXCEPTION(scope, { });
                 if (value || !data(module).hasDynamicStarExport() || standsForWholeModule(module))
                     return value;
-                if (name == vm.propertyNames->defaultKeyword.impl() || seenBehindStars.set(module.index()))
+                if (name == Identifiers::defaultAtom().impl() || seenBehindStars.set(module.index()))
                     return { };
                 if (!instance)
                     instance = currentInstance(module);
@@ -2293,11 +2298,11 @@ void Modules::answerFirstRequireBehindMock(ModuleID file)
     if (!loaded || !std::exchange(loaded->isYetToBeRequiredBehindMock, false))
         return;
     ModuleID module = moduleWithExportsOf(file);
-    JSValue marker = capturedValue(module, vm.propertyNames->__esModule);
+    JSValue marker = capturedValue(module, Identifiers::__esModuleAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (!marker || !marker.toBoolean(m_instance.globalObject))
         return;
-    JSValue answer = capturedValue(module, vm.propertyNames->defaultKeyword);
+    JSValue answer = capturedValue(module, Identifiers::defaultAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (answer && !answer.isUndefined())
         setCommonJSExports(file, answer);
@@ -2343,11 +2348,11 @@ bool Modules::tryCaptureFields(ModuleID module, JSValue value)
     bool isMarkedAsESModule = false;
     if (rule == SyntheticExportRule::CommonJs) {
         PropertySlot slot(exports, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool hasMark = exports->getPropertySlot(realm, vm.propertyNames->__esModule, slot);
+        bool hasMark = exports->getPropertySlot(realm, Identifiers::__esModuleAtom(), slot);
         RETURN_IF_EXCEPTION(scope, false);
         // Plain Bun does not ask a getter.
         if (hasMark && !slot.isAccessor()) {
-            JSValue mark = slot.getValue(realm, vm.propertyNames->__esModule);
+            JSValue mark = slot.getValue(realm, Identifiers::__esModuleAtom());
             TRY_CLEAR_EXCEPTION(scope, false);
             isMarkedAsESModule = mark && !mark.isUndefinedOrNull() && mark.pureToBoolean() == TriState::True;
         }
@@ -2381,15 +2386,14 @@ bool Modules::tryCaptureFields(ModuleID module, JSValue value)
 JSValue Modules::capturedField(const LoadedModule& loaded, UniquedStringImpl* name) const
 {
     VM& vm = *m_instance.vm;
-    const CommonIdentifiers& names = *vm.propertyNames;
     bool isMarked = loaded.capturedFieldsAreOfESModule;
-    bool isDefault = name == names.defaultKeyword.impl();
+    bool isDefault = name == Identifiers::defaultAtom().impl();
     bool isOfRuntimeModule = loaded.capturedFieldsAreOfRuntimeModule;
     JSCellButterfly* stars = isOfRuntimeModule ? nullptr : loaded.capturedStars.get();
     Object& source = *uncheckedDowncast<Object>(loaded.sourceOfCapturedFields.get());
     if (!isOfRuntimeModule && isDefault && !isMarked)
         return &source;
-    if (!isOfRuntimeModule && ((isMarked && name == names.__esModule.impl()) || (stars && name == names.constructor.impl())))
+    if (!isOfRuntimeModule && ((isMarked && name == Identifiers::__esModuleAtom().impl()) || (stars && name == Identifiers::constructorAtom().impl())))
         return { };
     const LayoutData& layout = source.layout();
     const FieldData* field = source.state().objects->layouts.field(vm, layout, name);
@@ -2407,7 +2411,7 @@ void Modules::makeTableOfCapturedFields(LoadedModule& loaded)
     Object& source = *uncheckedDowncast<Object>(loaded.sourceOfCapturedFields.get());
     RuntimeLayoutTable& layouts = source.state().objects->layouts;
     const LayoutData& layout = source.layout();
-    UniquedStringImpl* defaultName = vm.propertyNames->defaultKeyword.impl();
+    UniquedStringImpl* defaultName = Identifiers::defaultAtom().impl();
 
     JSObject* captured = createTableOfExports();
     for (const FieldData& field : layout.fields()) {
@@ -2420,11 +2424,11 @@ void Modules::makeTableOfCapturedFields(LoadedModule& loaded)
     }
     if (loaded.capturedStars) {
         forEachBindingInSnapshotOfPendingStars(vm, source, loaded.capturedStars, [&](UniquedStringImpl* name, JSValue value) {
-            if (name != vm.propertyNames->constructor.impl())
+            if (name != Identifiers::constructorAtom().impl())
                 captured->putDirect(vm, Identifier::fromUid(vm, name), value);
         });
     }
-    captured->putDirect(vm, vm.propertyNames->defaultKeyword, capturedField(loaded, defaultName));
+    captured->putDirect(vm, Identifiers::defaultAtom(), capturedField(loaded, defaultName));
     loaded.capturedExports.set(*this, captured);
 }
 
@@ -2480,7 +2484,7 @@ static void fillDeferredExportFoundThroughRecords(JSGlobalObject* realm, Abstrac
 
     AbstractModuleRecord::Resolution resolution = exporter->resolveExport(realm, name);
     RETURN_IF_EXCEPTION(scope, void());
-    if (resolution.type != AbstractModuleRecord::Resolution::Type::Resolved || resolution.localName == vm.propertyNames->starNamespacePrivateName)
+    if (resolution.type != AbstractModuleRecord::Resolution::Type::Resolved || resolution.localName == Identifiers::starNamespacePrivateName())
         return;
     if (resolution.isLiveExport(vm))
         return;
@@ -2703,7 +2707,7 @@ auto Modules::collectDynamicExports(ModuleID module) -> DynamicExportList
                 entriesThatYieldToStars.set(*own);
                 return true;
             }
-            if (name == vm.propertyNames->defaultKeyword || isHeldByTable || !listedNames.add(name.impl()).isNewEntry)
+            if (name == Identifiers::defaultAtom() || isHeldByTable || !listedNames.add(name.impl()).isNewEntry)
                 return false;
             if (source && !own && data(*source).capturesExports()) {
                 if (!namesOfFiles) {

@@ -46,11 +46,7 @@ public:
 #if ASSERT_ENABLED
     static HashSet<Node*>& debugVisitingSet()
     {
-        static LazyNeverDestroyed<ThreadSpecific<HashSet<Node*>, WTF::CanBeGCThread::True>> s_visitingSet;
-        static std::once_flag onceFlag;
-        std::call_once(onceFlag, [] {
-            s_visitingSet.construct();
-        });
+        static NeverDestroyed<ThreadSpecific<HashSet<Node*>, WTF::CanBeGCThread::True>> s_visitingSet;
         return *s_visitingSet.get();
     }
 #endif

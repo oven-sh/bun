@@ -19,7 +19,6 @@
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/AtomStringImpl.h>
-#include <wtf/text/StringView.h>
 #include <wtf/text/UniquedStringImpl.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
@@ -62,9 +61,6 @@ public:
     ~ProgramIdentifiers();
 
     uint32_t count() const { return m_count; }
-#if !ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    UniquedStringImpl* identifiers() const { return m_atoms; }
-#endif
     const ProgramSymbols& symbols() const { return m_symbols; }
     static ProgramIdentifiers& owning(const ProgramSymbols& symbols) { return *std::bit_cast<ProgramIdentifiers*>(std::bit_cast<uintptr_t>(&symbols) - OBJECT_OFFSETOF(ProgramIdentifiers, m_symbols)); }
     bool isOfOneRealm() const { return m_ofVM; }
@@ -97,14 +93,7 @@ public:
     }
     bool isVariableOfModuleInHeapSnapshots(uint32_t closureNumber, uint32_t slot) const { return m_capturesThatAreVariablesOfModules.contains(keyOfCapture(closureNumber, slot)); }
 
-    ALWAYS_INLINE UniquedStringImpl* tryGetAtomOfEngineName(unsigned index)
-    {
-        uint32_t number = m_identifiersOfEngineNames ? m_identifiersOfEngineNames[index] : 0;
-        return number ? uid(number) : nullptr;
-    }
-
     static String textOf(const Image&, uint32_t number);
-    static AtomStringImpl* findAtom(StringView, unsigned hash);
     AtomStringImpl* findAtomOfNativeText(std::span<const Latin1Character>);
 
 private:
@@ -123,24 +112,19 @@ private:
     AtomStringImpl* findAtomOfNativeTextByCharacters(std::span<const Latin1Character>);
     JS_EXPORT_PRIVATE UniquedStringImpl* uidSlowCase(uint32_t number);
     Identifier create(uint32_t number) const;
+    Identifier privateName(const String& text) const;
     bool isCreatedSymbol(uint32_t number) const;
     void addSymbol(uint32_t number, UniquedStringImpl*) WTF_REQUIRES_LOCK(m_symbolsLock);
-    static std::optional<uint32_t> numberOfText(const Image&, StringView, unsigned hash);
-    static AtomStringImpl* findAtomSlow(StringView, unsigned hash);
 
     VM& m_vm;
     const Image& m_image;
     const uint32_t m_count;
-    const uint32_t* m_identifiersOfEngineNames { nullptr };
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     const ImageText& m_text;
-#else
-    UniquedStringImpl* const m_atoms;
-#endif
     bool m_hasCreatedEngineSymbols { false };
     ProgramIdentifiers* const m_ofVM;
     const bool m_realmsCreateTheirSymbols;
     unsigned m_numberOfInstances { 0 };
+    // The uids that no slot of the image's text holds: private names of classes and created symbols, which are one for each VM or realm, and the atoms of string numbers.
     ProgramSymbols m_symbols;
     mutable Lock m_symbolsLock;
     HashMap<UniquedStringImpl*, uint32_t> m_numbersOfSymbols WTF_GUARDED_BY_LOCK(m_symbolsLock);
@@ -154,22 +138,14 @@ private:
 ALWAYS_INLINE UniquedStringImpl* ProgramIdentifiers::uid(uint32_t number)
 {
     if (number < m_count) [[likely]] {
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-        if (StringImpl* atom = m_text.tryGetLazyHeader(number)) [[likely]]
-            return static_cast<UniquedStringImpl*>(atom);
-#else
-        UniquedStringImpl* atom = m_atoms + number;
-        if (atom->length()) [[likely]]
-            return atom;
-#endif
+        if (UniquedStringImpl* uid = m_text.tryGetUid(number)) [[likely]]
+            return uid;
     }
     return uidSlowCase(number);
 }
 
 ALWAYS_INLINE ProgramIdentifiers& identifiersOf(const Instance& instance) { return ProgramIdentifiers::owning(*instance.image.programSymbols); }
 JS_EXPORT_PRIVATE ProgramIdentifiers* identifiersOfRealm(VM&, JSGlobalObject* realmOrNull);
-
-JS_EXPORT_PRIVATE Identifier enginePrivateName(VM&, const String& text);
 
 } } // namespace JSC::AOT
 

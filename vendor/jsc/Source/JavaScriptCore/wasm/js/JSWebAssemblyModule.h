@@ -70,18 +70,11 @@ public:
     JS_EXPORT_PRIVATE static JSWebAssemblyModule* create(VM&, Structure*, Ref<Wasm::Module>&&);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
-    NODELETE const Wasm::ModuleInformation& moduleInformation() const;
+    NODELETE const Wasm::ModuleInformation& moduleInformation() const LIFETIME_BOUND;
     NODELETE SymbolTable* exportSymbolTable() const;
     const Wasm::RTT& rttFromFunctionIndexSpace(Wasm::FunctionSpaceIndex functionIndexSpace) const;
 
-    NODELETE JS_EXPORT_PRIVATE Wasm::Module& module();
-
-    struct ImportName {
-        Identifier module;
-        Identifier field;
-    };
-
-    std::span<const ImportName> importNames(VM&) LIFETIME_BOUND;
+    NODELETE JS_EXPORT_PRIVATE Wasm::Module& module() LIFETIME_BOUND;
 
 private:
     JSWebAssemblyModule(VM&, Structure*, Ref<Wasm::Module>&&);
@@ -89,7 +82,6 @@ private:
 
     const Ref<Wasm::Module> m_module;
     WriteBarrier<SymbolTable> m_exportSymbolTable;
-    FixedVector<ImportName> m_importNames;
 };
 
 } // namespace JSC

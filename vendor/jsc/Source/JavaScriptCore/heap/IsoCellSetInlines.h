@@ -117,10 +117,13 @@ Ref<SharedTask<void(Visitor&)>> IsoCellSet::forEachMarkedCellInParallel(const Fu
         {
             while (MarkedBlock::Handle* handle = m_blockSource->run()) {
                 unsigned blockIndex = handle->index();
+                // addSlow() may still be publishing this block's bits; the cells it adds are not visited by this walk.
                 auto* bits = m_set.m_bits[blockIndex].get();
+                if (!bits)
+                    continue;
                 handle->forEachMarkedCell(
                     [&] (unsigned atomNumber, HeapCell* cell, HeapCell::Kind kind) -> IterationStatus {
-                        if (bits->get(atomNumber))
+                        if (bits->concurrentGet(atomNumber))
                             m_func(visitor, cell, kind);
                         return IterationStatus::Continue;
                     });
@@ -132,7 +135,7 @@ Ref<SharedTask<void(Visitor&)>> IsoCellSet::forEachMarkedCellInParallel(const Fu
             CellAttributes attributes = m_set.m_subspace.attributes();
             m_set.m_subspace.forEachPreciseAllocation(
                 [&] (PreciseAllocation* allocation) {
-                    if (m_set.m_lowerTierPreciseBits.get(allocation->lowerTierPreciseIndex()) && allocation->isMarked())
+                    if (m_set.m_lowerTierPreciseBits.concurrentGet(allocation->lowerTierPreciseIndex()) && allocation->isMarked())
                         m_func(visitor, allocation->cell(), attributes.cellKind);
                 });
         }

@@ -367,7 +367,7 @@ static Structure* structureOfOrdinaryCopy(VM& vm, JSGlobalObject* realm, std::sp
     Structure* structure = realm->structureCache().emptyObjectStructureForPrototype(realm, realm->objectPrototype(), static_cast<unsigned>(inlineCapacity));
     for (size_t index = 0; index < properties.size(); ++index) {
         UniquedStringImpl* name = properties[index].name;
-        if (parseIndex(PropertyName(name)) || name == vm.propertyNames->underscoreProto.impl())
+        if (parseIndex(PropertyName(name)) || name == Identifiers::underscoreProtoAtom().impl())
             return nullptr;
         if (std::ranges::contains(properties.first(index), name, &PropertyMovedToOrdinaryCopy::name))
             return nullptr;

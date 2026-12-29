@@ -243,7 +243,7 @@ static void checkValue(RealmComparison& comparison, BuiltinID id)
     if (number && (!found->isNumber() || std::bit_cast<uint64_t>(purifyNaN(found->asNumber())) != std::bit_cast<uint64_t>(purifyNaN(*number))))
         comparison.report(id, "is not "_s, *number);
     if (std::optional<StringView> text = table.stringOf(id)) {
-        String held = found->isString() ? String(asString(*found)->value(comparison.realm)) : String();
+        String held = found->isString() ? String(asString(*found)->value(comparison.realm)->get()) : String();
         if (held != *text)
             comparison.report(id, "is not "_s, *text);
     }
@@ -286,7 +286,7 @@ static void checkNativeFunction(RealmComparison& comparison, BuiltinID id, JSObj
         comparison.report(id, "has another native function than the table says"_s);
         return;
     }
-    auto length = findValueInHolder(comparison.realm, function, comparison.vm().propertyNames->length);
+    auto length = findValueInHolder(comparison.realm, function, Identifiers::lengthAtom());
     if (!length || !length->isNumber() || length->asNumber() != binding.length)
         comparison.report(id, "has another length than the table says"_s);
 }
@@ -312,7 +312,7 @@ static void checkPrivateAlias(RealmComparison& comparison, BuiltinID id, JSObjec
 {
     VM& vm = comparison.vm();
     auto& builtin = comparison.table.at(id);
-    auto* privateName = vm.propertyNames->builtinNames().lookUpPrivateName(comparison.table.identifierOf(vm, builtin.name));
+    auto* privateName = vm.lookUpPrivateName(comparison.table.identifierOf(vm, builtin.name).string());
     if (!privateName) {
         comparison.report(id, "under the private name: "_s, describe(BuiltinLookupFailure::IsMissing));
         return;

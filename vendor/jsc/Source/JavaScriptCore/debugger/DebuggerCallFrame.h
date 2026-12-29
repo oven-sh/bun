@@ -40,6 +40,9 @@ namespace JSC {
 
 class DebuggerScope;
 class Exception;
+class FunctionExecutable;
+
+FunctionExecutable* builtinDefaultClassConstructorExecutable(CallFrame*);
 
 class DebuggerCallFrame : public RefCounted<DebuggerCallFrame> {
 public:

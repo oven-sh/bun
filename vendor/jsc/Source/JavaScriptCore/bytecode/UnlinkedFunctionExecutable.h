@@ -31,6 +31,7 @@
 #include "ConstructorKind.h"
 #include "ExecutableInfo.h"
 #include "Identifier.h"
+#include "Identifiers.h"
 #include "ImplementationVisibility.h"
 #include "InlineAttribute.h"
 #include "Intrinsic.h"
@@ -50,6 +51,7 @@ class CachedFunctionExecutable;
 class Decoder;
 class FunctionExecutable;
 class FunctionMetadataNode;
+class JSGlobalObject;
 class ParserError;
 class ScriptExecutable;
 class SourceProvider;
@@ -87,35 +89,48 @@ public:
     ~UnlinkedFunctionExecutable();
 
     const Identifier& name() const;
-    const Identifier& ecmaName() const
+    const Identifier& ecmaName() const LIFETIME_BOUND
     {
+        if (m_isInferredName)
+            return Identifiers::nullIdentifier();
         if (m_nameIsDeferred) [[unlikely]]
             materializeDeferredNameSlow();
-        return m_ecmaName;
+        return m_ecmaOrInferredName;
     }
     // Like JSFunction::nameWithoutGC(): also for the stack traces the collector's end phase builds
     // (ErrorInstance::computeErrorInfo), where nothing may be atomized, so there a name still in the bytecode cache is
     // copied out of it instead of being materialized.
     String ecmaNameWithoutGC() const
     {
+        if (m_isInferredName)
+            return String();
         if (m_nameIsDeferred) [[unlikely]]
             return ecmaNameWithoutGCSlow();
-        return m_ecmaName.string();
+        return m_ecmaOrInferredName.string();
     }
     String nameWithoutGC() const { return m_hasName ? ecmaNameWithoutGC() : String(); }
     // For threads other than the mutator (compiler-thread dumps): null while the name is still only in the bytecode cache.
     const Identifier* tryGetEcmaNameConcurrently() const
     {
+        if (m_isInferredName)
+            return &Identifiers::nullIdentifier();
         if (WTF::atomicLoad<MemoryOrder::Acquire>(const_cast<bool*>(&m_nameIsDeferred)))
             return nullptr;
-        return &m_ecmaName;
+        return &m_ecmaOrInferredName;
     }
     void setEcmaName(const Identifier& name)
     {
         if (m_nameIsDeferred) [[unlikely]]
             materializeDeferredNameSlow();
-        ASSERT(!m_hasName || name == m_ecmaName);
-        m_ecmaName = name;
+        ASSERT(!m_hasName || name == m_ecmaOrInferredName);
+        m_ecmaOrInferredName = name;
+        m_isInferredName = false;
+    }
+    const Identifier& ecmaOrInferredName() const
+    {
+        if (m_nameIsDeferred) [[unlikely]]
+            materializeDeferredNameSlow();
+        return m_ecmaOrInferredName;
     }
     unsigned parameterCount() const { return m_parameterCount; }; // Excluding 'this'!
     SourceParseMode parseMode() const { return static_cast<SourceParseMode>(m_sourceParseMode); };
@@ -176,7 +191,7 @@ public:
         int overrideLineNumber, std::optional<int> functionConstructorParametersEndPosition);
 
     SourceCode linkedSourceCode(const SourceCode&) const;
-    JS_EXPORT_PRIVATE FunctionExecutable* link(VM&, ScriptExecutable* topLevelExecutable, const SourceCode& parentSource, std::optional<int> overrideLineNumber = std::nullopt, Intrinsic = NoIntrinsic, bool isInsideOrdinaryFunction = false);
+    JS_EXPORT_PRIVATE FunctionExecutable* link(VM&, ScriptExecutable* topLevelExecutable, const SourceCode& parentSource, JSGlobalObject*, std::optional<int> overrideLineNumber = std::nullopt, Intrinsic = NoIntrinsic, bool isInsideOrdinaryFunction = false);
 
     void clearCode(VM& vm)
     {
@@ -423,9 +438,10 @@ private:
     uint8_t m_inlineAttribute : 1;
     uint8_t m_evalContextType : 2;
     uint8_t m_hasName : 1;
+    uint8_t m_isInferredName : 1;
     uint8_t m_isClass : 1;
     // Own bytes, not bits of the group above: the mutator clears these late, while compiler threads read that group.
-    bool m_nameIsDeferred { false }; // m_ecmaName is still in the cache record; implies m_membersAreDeferred
+    bool m_nameIsDeferred { false }; // m_ecmaOrInferredName is still in the cache record; implies m_membersAreDeferred
     bool m_membersAreDeferred { false }; // TDZ variables + rare data are still in the cache record; the m_deferredMembers* union members are live
     bool m_scalarsAreDeferred { false }; // the record's cold tail was not read yet (those two members are 0); implies m_membersAreDeferred (that state holds the record)
 
@@ -444,7 +460,7 @@ private:
         };
     };
 
-    Identifier m_ecmaName;
+    Identifier m_ecmaOrInferredName;
 
     // parentScopeTDZVariables and rareData, or, while m_membersAreDeferred, the cache record they still live in.
     class DeferredMembers {

@@ -57,7 +57,7 @@ public:
 
     DECLARE_VISIT_CHILDREN;
 
-    Wasm::Global* global() { return m_global.ptr(); }
+    Wasm::Global* global() LIFETIME_BOUND { return m_global.ptr(); }
     JSObject* type(JSGlobalObject*);
 
 private:

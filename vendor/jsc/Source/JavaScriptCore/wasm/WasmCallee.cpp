@@ -86,7 +86,7 @@ Callee::Callee(Wasm::CompilationMode compilationMode)
 {
 }
 
-Callee::Callee(Wasm::CompilationMode compilationMode, FunctionSpaceIndex index, std::pair<const Name*, RefPtr<NameSection>>&& name)
+Callee::Callee(Wasm::CompilationMode compilationMode, FunctionSpaceIndex index, std::pair<const String*, RefPtr<NameSection>>&& name)
     : NativeCallee(NativeCallee::Category::Wasm, ImplementationVisibility::Public)
     , m_compilationMode(compilationMode)
     , m_index(index)
@@ -243,10 +243,26 @@ void Callee::destroy(Callee* callee)
     });
 }
 
+const FixedVector<HandlerInfo>& Callee::emptyExceptionHandlers()
+{
+    static NeverDestroyed<FixedVector<HandlerInfo>> empty;
+    return empty.get();
+}
+
+SUPPRESS_NODELETE const FixedVector<HandlerInfo>& Callee::exceptionHandlers() const
+{
+    const FixedVector<HandlerInfo>* result = &emptyExceptionHandlers();
+    runWithDowncast([&](auto* derived) {
+        result = &derived->exceptionHandlersImpl();
+    });
+    return *result;
+}
+
 const HandlerInfo* Callee::handlerForIndex(JSWebAssemblyInstance& instance, unsigned index, const Tag* tag)
 {
-    ASSERT(hasExceptionHandlers());
-    return HandlerInfo::handlerForIndex(instance, m_exceptionHandlers, index, tag);
+    const auto& handlers = exceptionHandlers();
+    ASSERT(!handlers.isEmpty());
+    return HandlerInfo::handlerForIndex(instance, handlers, index, tag);
 }
 
 JITCallee::JITCallee(Wasm::CompilationMode compilationMode)
@@ -254,7 +270,7 @@ JITCallee::JITCallee(Wasm::CompilationMode compilationMode)
 {
 }
 
-JITCallee::JITCallee(Wasm::CompilationMode compilationMode, FunctionSpaceIndex index, std::pair<const Name*, RefPtr<NameSection>>&& name)
+JITCallee::JITCallee(Wasm::CompilationMode compilationMode, FunctionSpaceIndex index, std::pair<const String*, RefPtr<NameSection>>&& name)
     : Callee(compilationMode, index, WTF::move(name))
 {
 }
@@ -284,12 +300,11 @@ EncodedJSValue g_wasmToJSCalleeBoxed { };
 
 WasmToJSCallee& WasmToJSCallee::singleton()
 {
-    static LazyNeverDestroyed<Ref<WasmToJSCallee>> callee;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&]() {
-        callee.construct(adoptRef(*new WasmToJSCallee));
-        g_wasmToJSCalleeBoxed = CalleeBits::encodeNativeCallee(&callee.get().get());
-    });
+    static NeverDestroyed<Ref<WasmToJSCallee>> callee = [] {
+        Ref result = adoptRef(*new WasmToJSCallee);
+        g_wasmToJSCalleeBoxed = CalleeBits::encodeNativeCallee(result.ptr());
+        return result;
+    }();
     return callee.get().get();
 }
 
@@ -303,72 +318,97 @@ RestoreFrameCallee::RestoreFrameCallee()
 
 RestoreFrameCallee& RestoreFrameCallee::singleton()
 {
-    static LazyNeverDestroyed<Ref<RestoreFrameCallee>> callee;
-    static std::once_flag onceKey;
-    std::call_once(onceKey, [&]() {
-        callee.construct(adoptRef(*new RestoreFrameCallee));
-        g_restoreFrameCalleeBoxed = CalleeBits::encodeNativeCallee(&callee.get().get());
-    });
+    static NeverDestroyed<Ref<RestoreFrameCallee>> callee = [] {
+        Ref result = adoptRef(*new RestoreFrameCallee);
+        g_restoreFrameCalleeBoxed = CalleeBits::encodeNativeCallee(result.ptr());
+        return result;
+    }();
     return callee.get().get();
 }
 
-IPIntCallee::IPIntCallee(FunctionIPIntMetadataGenerator& generator, FunctionSpaceIndex index, const RTT& signatureRTT, std::pair<const Name*, RefPtr<NameSection>>&& name)
+IPIntCallee::IPIntCallee(FunctionCodeIndex functionIndex, FunctionSpaceIndex index, const RTT& signatureRTT, std::pair<const String*, RefPtr<NameSection>>&& name, std::span<const uint8_t> bytecode)
     : Callee(Wasm::CompilationMode::IPIntMode, index, WTF::move(name))
-    , m_functionIndex(generator.m_functionIndex)
+    , m_functionIndex(functionIndex)
+    , m_bytecodeStart(bytecode.data())
+    , m_bytecodeEnd(std::to_address(bytecode.end()))
     , m_signatureRTT(&signatureRTT)
-    , m_tierUpCounter(HashMap<IPIntPC, IPIntTierUpCounter::OSREntryData> { })
 {
-    takeMetadata(generator);
 }
 
-void IPIntCallee::takeMetadata(FunctionIPIntMetadataGenerator& generator)
+void IPIntCallee::initializeMetadata(FunctionIPIntMetadataGenerator& generator)
 {
-    m_bytecode = generator.m_bytecode.data() + generator.m_bytecodeOffset;
-    m_bytecodeEnd = m_bytecode + (generator.m_bytecode.size() - generator.m_bytecodeOffset - 1);
-    m_metadata = Vector<uint8_t>(WTF::move(generator.m_metadata));
-    m_localInitBytecode = Vector<uint8_t>(WTF::move(generator.m_localInitBytecode));
-    m_callTargets = WTF::move(generator.m_callTargets);
-    m_hotLocals = generator.hotLocals();
-    m_localSizeToAlloc = roundUpToMultipleOf<2>(generator.m_numLocals);
-    m_numRethrowSlotsToAlloc = generator.m_numAlignedRethrowSlots;
-    m_numLocals = generator.m_numLocals;
-    m_numArgumentsOnStack = generator.m_numArgumentsOnStack;
-    m_maxFrameSizeInV128 = generator.m_maxFrameSizeInV128;
-    m_maxCalleeStackSize = generator.m_maxCalleeStackSize;
-    std::destroy_at(&m_tierUpCounter);
-    std::construct_at(&m_tierUpCounter, WTF::move(generator.m_tierUpCounter));
-    m_exceptionHandlers = { };
-    if (size_t count = generator.m_exceptionHandlers.size()) {
-        m_exceptionHandlers = FixedVector<HandlerInfo>(count);
-        for (size_t i = 0; i < count; i++) {
-            const UnlinkedHandlerInfo& unlinkedHandler = generator.m_exceptionHandlers[i];
-            HandlerInfo& handler = m_exceptionHandlers[i];
-            CodeLocationLabel<ExceptionHandlerPtrTag> target;
-            switch (unlinkedHandler.m_type) {
-            case HandlerType::Catch:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterCatchEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            case HandlerType::CatchAll:
-            case HandlerType::Delegate:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterCatchAllEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            case HandlerType::TryTableCatch:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            case HandlerType::TryTableCatchRef:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchRefEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            case HandlerType::TryTableCatchAll:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchAllEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            case HandlerType::TryTableCatchAllRef:
-                target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchAllrefEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
-                break;
-            }
+    m_data.ensure([&] {
+        auto data = IPIntData::create(generator.m_metadata.span());
 
-            handler.initialize(unlinkedHandler, target);
+        data->m_localInitBytecode = WTF::move(generator.m_localInitBytecode);
+        data->m_callTargets = WTF::move(generator.m_callTargets);
+        data->m_hotLocals = generator.hotLocals();
+        data->m_firstOpcode = m_bytecodeStart + generator.m_bytecodeOffset;
+
+        const IPIntSharedBytecode* argumINTBytecode = m_signatureRTT->argumINTBytecode();
+        const IPIntSharedBytecode* uINTBytecode = m_signatureRTT->uINTBytecode();
+        RELEASE_ASSERT(argumINTBytecode && uINTBytecode);
+        data->m_argumINTBytecode = argumINTBytecode->span().data();
+        data->m_uINTBytecode = uINTBytecode->span().data();
+
+        data->m_localSizeToAlloc = roundUpToMultipleOf<2>(generator.m_numLocals);
+        data->m_numRethrowSlotsToAlloc = generator.m_numAlignedRethrowSlots;
+        data->m_numLocals = generator.m_numLocals;
+        data->m_stackCheckSizeInV128 = generator.m_stackCheckSizeInV128;
+        data->m_maxCalleeStackSize = generator.m_maxCalleeStackSize;
+        data->m_maxStackSize = generator.m_maxStackSize;
+        data->m_maxTryDepth = generator.m_maxTryDepth;
+        data->m_expectedFunctionCost = generator.m_expectedFunctionCost;
+        data->m_loopCosts = FixedVector<float>(WTF::move(generator.m_loopCosts));
+        data->m_tierUpPrologueIncrement = IPIntTierUpCounter::prologueIncrement();
+        data->m_tierUpEpilogueIncrement = IPIntTierUpCounter::epilogueIncrement(generator.m_expectedFunctionCost);
+
+        data->m_tierUpCounter.setOSREntryData(WTF::move(generator.m_tierUpCounter));
+
+        if (size_t count = generator.m_exceptionHandlers.size()) {
+            data->m_exceptionHandlers = FixedVector<HandlerInfo>(count);
+            for (size_t i = 0; i < count; i++) {
+                const UnlinkedHandlerInfo& unlinkedHandler = generator.m_exceptionHandlers[i];
+                HandlerInfo& handler = data->m_exceptionHandlers[i];
+                CodeLocationLabel<ExceptionHandlerPtrTag> target;
+                switch (unlinkedHandler.m_type) {
+                case HandlerType::Catch:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterCatchEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                case HandlerType::CatchAll:
+                case HandlerType::Delegate:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterCatchAllEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                case HandlerType::TryTableCatch:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                case HandlerType::TryTableCatchRef:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchRefEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                case HandlerType::TryTableCatchAll:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchAllEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                case HandlerType::TryTableCatchAllRef:
+                    target = CodeLocationLabel<ExceptionHandlerPtrTag>(LLInt::inPlaceInterpreterTableCatchAllrefEntryThunk().retaggedCode<ExceptionHandlerPtrTag>());
+                    break;
+                }
+
+                handler.initialize(unlinkedHandler, target);
+            }
         }
-    }
+
+        if (generator.m_usesSIMD && !Options::useWasmIPIntSIMD())
+            data->m_tierUpCounter.setNewThreshold(0);
+
+        return data;
+    });
+}
+
+const FixedVector<HandlerInfo>& IPIntCallee::exceptionHandlersImpl() const
+{
+    if (auto* data = this->data())
+        return data->m_exceptionHandlers;
+    return emptyExceptionHandlers();
 }
 
 void IPIntCallee::setEntrypoint(CodePtr<WasmEntryPtrTag> entrypoint)
@@ -406,7 +446,7 @@ unsigned IPIntCallee::computeCodeHashImpl() const
     //    their length. But if they do collide, it's OK.
     // The only invariant here is that we should always produce the same hash
     // for the same source string. The algorithm below achieves that.
-    std::span bytecode { m_bytecode, m_bytecodeEnd };
+    std::span bytecode { m_bytecodeStart, m_bytecodeEnd };
     constexpr unsigned maxSourceCodeLengthToHash = 500 * MB;
     if (bytecode.size() < maxSourceCodeLengthToHash)
         sha1.addBytes(bytecode);
@@ -490,12 +530,23 @@ IndexOrName OptimizingJITCallee::getOrigin(unsigned csi, unsigned depth, bool& i
 std::optional<CallSiteIndex> OptimizingJITCallee::tryGetCallSiteIndex(const void* pc) const
 {
     constexpr bool verbose = false;
-    if (m_callSiteIndexMap) {
-        dataLogLnIf(verbose, "Querying ", RawPointer(pc));
-        if (std::optional<CodeOrigin> codeOrigin = m_callSiteIndexMap->findPC(removeReturnAddressSignature<void*>(pc))) {
-            dataLogLnIf(verbose, "Found ", *codeOrigin);
-            return CallSiteIndex { codeOrigin->bytecodeIndex().offset() };
-        }
+    if (!m_callSiteIndexMap)
+        return std::nullopt;
+
+    void* untaggedPC = removeReturnAddressSignature<void*>(pc);
+    // A callee's code is far smaller than 4 GB, so the low 32 bits tell its return addresses apart.
+    uint32_t pcBits = static_cast<uint32_t>(std::bit_cast<uintptr_t>(untaggedPC));
+    auto& slot = m_callSiteIndexCache[(pcBits >> 2) % callSiteIndexCacheSize];
+    uint64_t entry = slot.load(std::memory_order_relaxed);
+    if (entry && static_cast<uint32_t>(entry >> 32) == pcBits)
+        return CallSiteIndex::fromBits(static_cast<uint32_t>(entry));
+
+    dataLogLnIf(verbose, "Querying ", RawPointer(pc));
+    if (std::optional<CodeOrigin> codeOrigin = m_callSiteIndexMap->findPC(untaggedPC)) {
+        dataLogLnIf(verbose, "Found ", *codeOrigin);
+        CallSiteIndex callSiteIndex { codeOrigin->bytecodeIndex().offset() };
+        slot.store((static_cast<uint64_t>(pcBits) << 32) | callSiteIndex.bits(), std::memory_order_relaxed);
+        return callSiteIndex;
     }
     return std::nullopt;
 }
@@ -551,7 +602,7 @@ Box<PCToCodeOriginMap> OptimizingJITCallee::materializePCToOriginMap(B3::PCToOri
 
 #endif
 
-JSToWasmCallee::JSToWasmCallee(Ref<const RTT>&& rtt, bool)
+JSToWasmCallee::JSToWasmCallee(Ref<const RTT>&& rtt)
     : Callee(Wasm::CompilationMode::JSToWasmMode)
     , m_rtt(WTF::move(rtt))
 {
@@ -623,6 +674,12 @@ unsigned OptimizingJITCallee::computeCodeHashImpl() const
 
 #if ENABLE(WEBASSEMBLY_BBQJIT)
 
+BBQCallee::BBQCallee(FunctionSpaceIndex index, std::pair<const String*, RefPtr<NameSection>>&& name, Ref<IPIntCallee>&& profiledCallee)
+    : OptimizingJITCallee(Wasm::CompilationMode::BBQMode, index, WTF::move(name), WTF::move(profiledCallee))
+    , m_tierUpCounter(this->profiledCallee().bytecodeSize())
+{
+}
+
 BBQCallee::~BBQCallee()
 {
     if (Options::freeRetiredWasmCode() && m_osrEntryCallee) {
@@ -632,7 +689,7 @@ BBQCallee::~BBQCallee()
 
 #endif
 
-WasmBuiltinCallee::WasmBuiltinCallee(const WebAssemblyBuiltin* builtin, std::pair<const Name*, RefPtr<NameSection>>&& name)
+WasmBuiltinCallee::WasmBuiltinCallee(const WebAssemblyBuiltin* builtin, std::pair<const String*, RefPtr<NameSection>>&& name)
     : Callee(Wasm::CompilationMode::WasmBuiltinMode, Wasm::FunctionSpaceIndex(0xDEAD), WTF::move(name))
     , m_builtin(builtin, { })
 {

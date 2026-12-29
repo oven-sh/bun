@@ -87,7 +87,7 @@ private:
     std::optional<bool> getOwnPropertySlotIfDeferredOrLive(JSGlobalObject*, PropertyName, PropertySlot&);
     JSObject* liveExportsSource() const { return m_isDeferredOrLive && m_moduleRecord->hasLiveExports() ? m_moduleRecord->liveExportsSource() : nullptr; }
 #endif
-    ALWAYS_INLINE bool isSymbolLikeNamespaceKey(VM&, PropertyName);
+    ALWAYS_INLINE bool isSymbolLikeNamespaceKey(PropertyName);
     void ensureDeferredNamespaceEvaluation(JSGlobalObject*);
 
     struct ExportEntry {

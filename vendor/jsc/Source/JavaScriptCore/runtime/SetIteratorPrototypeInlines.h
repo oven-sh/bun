@@ -42,11 +42,11 @@ ALWAYS_INLINE bool setIteratorProtocolIsFastAndNonObservable(VM& vm, JSSetIterat
         return false;
 
     if (setIterator->hasCustomProperties()) {
-        if (setIterator->getDirectOffset(vm, vm.propertyNames->next) != invalidOffset)
+        if (setIterator->getDirectOffset(vm, Identifiers::nextAtom()) != invalidOffset)
             return false;
-        if (setIterator->getDirectOffset(vm, vm.propertyNames->returnKeyword) != invalidOffset)
+        if (setIterator->getDirectOffset(vm, Identifiers::returnAtom()) != invalidOffset)
             return false;
-        if (setIterator->getDirectOffset(vm, vm.propertyNames->iteratorSymbol) != invalidOffset)
+        if (setIterator->getDirectOffset(vm, Identifiers::iteratorSymbol()) != invalidOffset)
             return false;
     }
 

@@ -56,7 +56,7 @@ static void reboxAccordingToFormat(
     switch (format) {
     case DataFormatInt32: {
         jit.zeroExtend32ToWord(value, value);
-        jit.or64(GPRInfo::numberTagRegister, value);
+        jit.boxInt32(value, value);
         break;
     }
 

@@ -25,8 +25,12 @@
 
 #pragma once
 
+#include "Collector.h"
 #include "GCIncomingRefCountedSet.h"
+#include "Options.h"
 #include "VM.h"
+#include <atomic>
+#include <wtf/Lock.h>
 
 namespace JSC {
 
@@ -39,8 +43,11 @@ GCIncomingRefCountedSet<T>::GCIncomingRefCountedSet()
 template<typename T>
 void GCIncomingRefCountedSet<T>::lastChanceToFinalize()
 {
-    for (size_t i = m_vector.size(); i--;)
-        m_vector[i]->filterIncomingReferences([] (JSCell*) { return false; });
+    for (size_t i = m_vector.size(); i--;) {
+        m_vector[i]->filterIncomingReferences([](JSCell*) { return false; }, [](T* object) {
+            delete object;
+        });
+    }
 }
 
 template<typename T>
@@ -85,47 +92,105 @@ bool GCIncomingRefCountedSet<T>::tryGrowEarly()
 }
 
 template<typename T>
-void GCIncomingRefCountedSet<T>::sweep(VM& vm, CollectionScope collectionScope)
+void GCIncomingRefCountedSet<T>::sweepInParallel(VM& vm, CollectionScope collectionScope, NOESCAPE const Invocable<bool(T*)> auto& destroyInParallel)
 {
-    auto filter = [&](T* object) {
+    auto deleteObject = [](T* object) {
+        delete object;
+    };
+
+    auto filter = [&](T* object, NOESCAPE const auto& destroyFunction) {
         object->m_needsFilteringIncomingReferences = false;
         return object->filterIncomingReferences([&](JSCell* cell) {
             return vm.heap.isMarked(cell);
-        });
+        }, destroyFunction);
     };
+
+    // Returns true if the entry should be removed from m_vector.
+    auto sweepEntry = [&](T* object, NOESCAPE const auto& destroyFunction, size_t& survivingBytes) {
+        ASSERT(object->isDeferred());
+        ASSERT(object->numberOfIncomingReferences());
+        if (filter(object, destroyFunction))
+            return true;
+        survivingBytes += object->gcSizeEstimateInBytes();
+        return false;
+    };
+
+    auto finish = [&](size_t survivingBytes) {
+        m_oldCount = m_vector.size();
+
+        // A full collection makes m_bytes precise. An eden collection only collects what was allocated since the last
+        // collection, and the heap expects its size not to go below what the last collection left (see
+        // Heap::updateAllocationLimits()). So an eden collection keeps the bytes the last sweep left, whatever happened to
+        // those objects since, and is precise about the objects added after it (the only ones it visited, so survivingBytes
+        // is theirs): the dead ones among them stop counting.
+        if (collectionScope == CollectionScope::Full)
+            m_bytes = survivingBytes;
+        else
+            m_bytes = m_bytesAfterLastSweep + survivingBytes;
+        m_bytesAfterLastSweep = m_bytes;
+    };
+
     size_t startIndex = 0;
     if (collectionScope == CollectionScope::Eden) {
         for (size_t i = 0; i < m_markedObjectsWithNewIncomingReferences.size(); ++i) {
-            bool isRemoved = filter(m_markedObjectsWithNewIncomingReferences[i]);
+            bool isRemoved = filter(m_markedObjectsWithNewIncomingReferences[i], deleteObject);
             RELEASE_ASSERT(!isRemoved);
         }
         startIndex = m_oldCount;
     }
     m_markedObjectsWithNewIncomingReferences.shrink(0);
 
-    size_t preciseBytes = 0;
-    m_vector.removeAllMatching([&](T* object) {
-        size_t size = object->gcSizeEstimateInBytes();
-        ASSERT(object->isDeferred());
-        ASSERT(object->numberOfIncomingReferences());
-        if (!filter(object)) {
-            preciseBytes += size;
-            return false;
-        }
-        return true;
-    }, startIndex);
-    m_oldCount = m_vector.size();
+    size_t size = m_vector.size();
+    size_t count = size - startIndex;
+    if (count < Options::parallelArrayBufferSweepThreshold()) {
+        size_t survivingBytes = 0;
+        m_vector.removeAllMatching([&](T* object) {
+            return sweepEntry(object, deleteObject, survivingBytes);
+        }, startIndex);
+        finish(survivingBytes);
+        return;
+    }
 
-    // A full collection makes m_bytes precise. An eden collection only collects what was allocated since the last
-    // collection, and the heap expects its size not to go below what the last collection left (see
-    // Heap::updateAllocationLimits()). So an eden collection keeps the bytes the last sweep left, whatever happened to
-    // those objects since, and is precise about the objects added after it (the only ones it visited, so preciseBytes
-    // is theirs): the dead ones among them stop counting.
-    if (collectionScope == CollectionScope::Full)
-        m_bytes = preciseBytes;
-    else
-        m_bytes = m_bytesAfterLastSweep + preciseBytes;
-    m_bytesAfterLastSweep = m_bytes;
+    // Large contiguous chunks tend to keep buffers whose wrappers share a WeakBlock or allocator page on one thread, which reduces contention.
+    size_t chunkSize = std::clamp<size_t>(count / 8, 512, 4096);
+    std::atomic<size_t> nextIndex { startIndex };
+    std::atomic<size_t> totalSurvivingBytes { 0 };
+    Lock serialDeleteLock;
+    Vector<T*> serialDeleteObjects;
+
+    vm.heap.collector().runFunctionInParallel([&](SlotVisitor&) {
+        size_t localSurvivingBytes = 0;
+        Vector<T*, 16> localSerialDeleteObjects;
+        auto destroy = [&](T* object) {
+            if (!destroyInParallel(object))
+                localSerialDeleteObjects.append(object);
+        };
+        for (;;) {
+            size_t begin = nextIndex.fetch_add(chunkSize, std::memory_order_relaxed);
+            if (begin >= size)
+                break;
+            size_t end = std::min(begin + chunkSize, size);
+            for (size_t i = begin; i < end; ++i) {
+                SUPPRESS_UNCOUNTED_LOCAL T* object = m_vector[i];
+                if (sweepEntry(object, destroy, localSurvivingBytes))
+                    m_vector[i] = nullptr;
+            }
+        }
+        if (localSurvivingBytes)
+            totalSurvivingBytes.fetch_add(localSurvivingBytes, std::memory_order_relaxed);
+        if (!localSerialDeleteObjects.isEmpty()) {
+            Locker locker { serialDeleteLock };
+            serialDeleteObjects.appendVector(localSerialDeleteObjects);
+        }
+    });
+
+    for (SUPPRESS_UNCOUNTED_LOCAL T* object : serialDeleteObjects)
+        delete object;
+
+    m_vector.removeAllMatching([](T* object) {
+        return !object;
+    }, startIndex);
+    finish(totalSurvivingBytes.load(std::memory_order_relaxed));
 }
 
 } // namespace JSC

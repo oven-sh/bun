@@ -28,7 +28,7 @@
 #include <wtf/FastMalloc.h>
 #include <wtf/Platform.h>
 
-// The signpost macros below convert their arguments with LOG_PRINTF_TYPE(). This header also has to
+// The signpost macros below convert their arguments with PRINTF_TYPE(). This header also has to
 // be includable from C, where that C++ helper does not exist; the macros themselves are only ever
 // expanded from C++, so the declaration is all that needs guarding.
 #ifdef __cplusplus
@@ -438,21 +438,21 @@ enum WTFOSSignpostType {
         const void* wtfPointer = (const void *)(pointer); \
         os_signpost_id_t wtfSignpostID = wtfPointer ? os_signpost_id_make_with_pointer(wtfHandle.get(), wtfPointer) : OS_SIGNPOST_ID_EXCLUSIVE; \
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN \
-        emitMacro(wtfHandle.get(), wtfSignpostID, #name, format __VA_OPT__(, LOG_PRINTF_TYPE(__VA_ARGS__))); \
+        emitMacro(wtfHandle.get(), wtfSignpostID, #name, format __VA_OPT__(, PRINTF_TYPE(__VA_ARGS__))); \
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_END \
     } while (0)
 
 #define WTFEmitSignpostIndirectlyWithType(type, pointer, name, specificTime, format, ...) \
-    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN SUPPRESS_UNCOUNTED_LOCAL os_log(WTFSignpostLogHandle(), "type=%d name=%d p=%" PRIuPTR " ts=%llu " format, type, WTFOSSignpostName ## name, reinterpret_cast<uintptr_t>(pointer), specificTime __VA_OPT__(, LOG_PRINTF_TYPE(__VA_ARGS__))) WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN SUPPRESS_UNCOUNTED_LOCAL os_log(WTFSignpostLogHandle(), "type=%d name=%d p=%" PRIuPTR " ts=%llu " format, type, WTFOSSignpostName ## name, reinterpret_cast<uintptr_t>(pointer), specificTime __VA_OPT__(, PRINTF_TYPE(__VA_ARGS__))) WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 #define WTFSetCounter(name, value) do { } while (0)
 
 #elif USE(SYSPROF_CAPTURE)
 
 // The sysprof macros take the format string and its arguments as one variadic pack, so the format
-// has to be split back out before LOG_PRINTF_TYPE() is applied to the arguments.
+// has to be split back out before PRINTF_TYPE() is applied to the arguments.
 #define WTFSysprofFormatAndArgs(...) "" __VA_OPT__(WTFSysprofSplitFormatAndArgs(__VA_ARGS__))
-#define WTFSysprofSplitFormatAndArgs(format, ...) format __VA_OPT__(, LOG_PRINTF_TYPE(__VA_ARGS__))
+#define WTFSysprofSplitFormatAndArgs(format, ...) format __VA_OPT__(, PRINTF_TYPE(__VA_ARGS__))
 
 #define WTFEmitSignpost(pointer, name, ...) \
     do { \
@@ -548,10 +548,10 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END \
 #elif USE(ATRACE_CAPTURE)
 
 #define WTF_ATRACE_UNUSED(...) ((void)sizeof(WTF::aTraceIgnore(0 __VA_OPT__(, __VA_ARGS__))))
-// Arguments go through LOG_PRINTF_TYPE, as for sysprof, so string objects reach the
+// Arguments go through PRINTF_TYPE, as for sysprof, so string objects reach the
 // printf-style formatter as plain C strings.
 #define WTFATraceFormatAndArgs(name, ...) _STRINGIFY(name) __VA_OPT__(" " WTFATraceSplitFormatAndArgs(__VA_ARGS__))
-#define WTFATraceSplitFormatAndArgs(format, ...) format __VA_OPT__(, LOG_PRINTF_TYPE(__VA_ARGS__))
+#define WTFATraceSplitFormatAndArgs(format, ...) format __VA_OPT__(, PRINTF_TYPE(__VA_ARGS__))
 
 #define WTFEmitSignpost(pointer, name, ...) \
     do { \

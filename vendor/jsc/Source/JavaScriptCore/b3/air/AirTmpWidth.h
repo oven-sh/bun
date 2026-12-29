@@ -104,7 +104,7 @@ private:
     inline const Widths& widths(Tmp) const;
     inline void addWidths(Tmp, Widths);
 
-    Vector<Widths>& widthsVector(Bank bank)
+    Vector<Widths>& widthsVector(Bank bank) LIFETIME_BOUND
     {
         return bank == GP ? m_widthGP : m_widthFP;
     }

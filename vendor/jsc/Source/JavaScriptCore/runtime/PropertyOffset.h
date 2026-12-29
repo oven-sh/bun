@@ -36,6 +36,14 @@ static constexpr PropertyOffset firstOutOfLineOffset = 64;
 static constexpr PropertyOffset knownPolyProtoOffset = 0;
 static_assert(knownPolyProtoOffset < firstOutOfLineOffset, "We assume in all the JITs that the poly proto offset is an inline offset");
 
+// Out-of-line properties sit below the butterfly and indexed properties above it. Indexed storage
+// is capped by IndexingHeader::maximumLength; this caps out-of-line storage, at about 134 million
+// properties per object, so that a property's byte offset (offsetRelativeToBase()) fits in the
+// JITs' 32-bit displacements. It is 2^27 rather than 2^28 so that out-of-line storage sizes, which
+// round up to a power of two, also fit in int32 with room to spare. Structure::setMaxOffset()
+// enforces it.
+static constexpr PropertyOffset maxPropertyOffset = (1 << 27) - 1;
+
 // Declare all of the functions because they tend to do forward calls.
 inline constexpr void checkOffset(PropertyOffset);
 inline constexpr void checkOffset(PropertyOffset, int inlineCapacity);

@@ -27,7 +27,7 @@
 #define APICallbackFunction_h
 
 #include "APICast.h"
-#include "CommonIdentifiers.h"
+#include "BuiltinNames.h"
 #include "Error.h"
 #include "Integrity.h"
 #include "JSCallbackConstructor.h"
@@ -97,7 +97,7 @@ EncodedJSValue APICallbackFunction::constructImpl(JSGlobalObject* globalObject, 
         JSValue newTarget = callFrame->newTarget();
         // If we are doing a derived class construction get the .prototype property off the new target first so we behave closer to normal JS.
         if (newTarget != constructor) {
-            prototype = newTarget.get(globalObject, vm.propertyNames->prototype);
+            prototype = newTarget.get(globalObject, Identifiers::prototypeAtom());
             RETURN_IF_EXCEPTION(scope, { });
         }
 
@@ -131,7 +131,7 @@ EncodedJSValue APICallbackFunction::constructImpl(JSGlobalObject* globalObject, 
 
         JSObject* newObject = toJS(result);
         // This won't trigger proxy traps on newObject's prototype handler but that's probably desirable here anyway.
-        if (newTarget != constructor && newObject->getPrototypeDirect() == constructor->get(globalObject, vm.propertyNames->prototype)) {
+        if (newTarget != constructor && newObject->getPrototypeDirect() == constructor->get(globalObject, Identifiers::prototypeAtom())) {
             RETURN_IF_EXCEPTION(scope, { });
             newObject->setPrototype(vm, globalObject, prototype);
             RETURN_IF_EXCEPTION(scope, { });

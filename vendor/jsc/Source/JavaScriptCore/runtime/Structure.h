@@ -314,6 +314,7 @@ public:
     static Structure* toUncacheableDictionaryTransition(VM&, Structure*, DeferredStructureTransitionWatchpointFire* = nullptr);
     JS_EXPORT_PRIVATE static Structure* sealTransition(VM&, Structure*, DeferredStructureTransitionWatchpointFire* = nullptr);
     JS_EXPORT_PRIVATE static Structure* freezeTransition(VM&, Structure*, DeferredStructureTransitionWatchpointFire* = nullptr);
+    bool canFreezeToCopyOnWrite() const;
     JS_EXPORT_PRIVATE static Structure* makePropertiesImmutableTransition(VM&, Structure*, DeferredStructureTransitionWatchpointFire* = nullptr);
     JS_EXPORT_PRIVATE static Structure* makeListedPropertiesImmutableTransition(VM&, Structure*, ImmutablePropertyNames&, DeferredStructureTransitionWatchpointFire* = nullptr);
     static Structure* addPropertyRunTransitionToExistingStructure(Structure*, const PropertyRun&);
@@ -883,7 +884,7 @@ public:
     NODELETE void didTransitionFromThisStructureWithoutFiringWatchpoint() const;
     void fireStructureTransitionWatchpoint(DeferredStructureTransitionWatchpointFire*) const;
 
-    InlineWatchpointSet& transitionWatchpointSet() const
+    InlineWatchpointSet& transitionWatchpointSet() const LIFETIME_BOUND
     {
         return m_transitionWatchpointSet;
     }
@@ -962,7 +963,8 @@ public:
     DEFINE_BITFIELD(bool, isPinnedPropertyTable, IsPinnedPropertyTable, 1, 2);
     DEFINE_BITFIELD(bool, hasAnyKindOfGetterSetterProperties, HasAnyKindOfGetterSetterProperties, 1, 3);
     DEFINE_BITFIELD(bool, hasReadOnlyOrGetterSetterPropertiesExcludingProto, HasReadOnlyOrGetterSetterPropertiesExcludingProto, 1, 4);
-    DEFINE_BITFIELD(bool, isQuickPropertyAccessAllowedForEnumeration, IsQuickPropertyAccessAllowedForEnumeration, 1, 5);
+    // The JITs test this together with the bit above; adjacent bits make that mask an arm64 logical immediate.
+    DEFINE_BITFIELD(bool, isWatchingReplacement, IsWatchingReplacement, 1, 5); // This flag can be fliped on the main thread at any timing.
     DEFINE_BITFIELD(bool, hasNonEnumerableProperties, HasNonEnumerableProperties, 1, 6);
     DEFINE_BITFIELD(bool, hasSpecialProperties, HasSpecialProperties, 1, 7);
     DEFINE_BITFIELD(DefinitelyNonThenableState, definitelyNonThenableState, DefinitelyNonThenableState, 2, 8); // This flag can be flipped on the main thread at any timing.
@@ -978,7 +980,7 @@ public:
     bool grewPastTransitionLimitThroughPutById() const { return m_grewPastTransitionLimitThroughPutById; }
     void setGrewPastTransitionLimitThroughPutById(bool newValue) { m_grewPastTransitionLimitThroughPutById = newValue; }
     DEFINE_BITFIELD(TransitionKind, transitionKind, TransitionKind, 5, 13);
-    DEFINE_BITFIELD(bool, isWatchingReplacement, IsWatchingReplacement, 1, 18); // This flag can be fliped on the main thread at any timing.
+    DEFINE_BITFIELD(bool, isQuickPropertyAccessAllowedForEnumeration, IsQuickPropertyAccessAllowedForEnumeration, 1, 18);
     DEFINE_BITFIELD(bool, mayBePrototype, MayBePrototype, 1, 19);
     DEFINE_BITFIELD(bool, didPreventExtensions, DidPreventExtensions, 1, 20);
     DEFINE_BITFIELD(bool, didTransition, DidTransition, 1, 21);
@@ -1064,7 +1066,7 @@ private:
 
     static Structure* addPropertyTransitionToExistingStructureImpl(Structure*, UniquedStringImpl* uid, unsigned attributes, PropertyOffset&);
     ALWAYS_INLINE static Structure* attributeChangeTransitionToExistingStructureImpl(Structure*, PropertyName, unsigned attributes, PropertyOffset&);
-    static Structure* removePropertyTransitionFromExistingStructureImpl(Structure*, PropertyName, unsigned attributes, PropertyOffset&);
+    static Structure* removePropertyTransitionFromExistingStructureImpl(Structure*, PropertyName, PropertyOffset&);
     static Structure* setBrandTransitionFromExistingStructureImpl(Structure*, UniquedStringImpl*);
 
     JS_EXPORT_PRIVATE static Structure* nonPropertyTransitionSlow(VM&, Structure*, TransitionKind, DeferredStructureTransitionWatchpointFire*);
@@ -1072,25 +1074,21 @@ private:
     // This function does the both didTransitionFromThisStructureWithoutFiringWatchpoint and fireStructureTransitionWatchpoint.
     void didTransitionFromThisStructure(DeferredStructureTransitionWatchpointFire*) const;
 
-    // For concurrent readers. Constructed while the structure is locked.
     struct TransitionSnapshot {
-        TransitionSnapshot() = default;
-        explicit TransitionSnapshot(Structure* structure)
-            : structure(structure)
-            , propertyName(structure->transitionPropertyName())
-        {
-        }
-
         Structure* structure;
         UniquedStringImpl* propertyName;
+        PropertyOffset offset;
+        TransitionPropertyAttributes attributes;
+        TransitionKind kind;
     };
 
     // This will return the structure that has a usable property table, that property table,
-    // and the list of structures that we visited before we got to it. If it returns a
-    // non-null structure, it will also lock the structure that it returns; it is your job
-    // to unlock it.
-    template<typename Entry>
-    bool findStructuresAndMapForMaterialization(Vector<Entry, 8>& structures, Structure*& structure, PropertyTable*&) WTF_ACQUIRES_LOCK_IF(true, structure->m_lock);
+    // and the named transitions of the structures that we visited before we got to it. If it
+    // returns a non-null structure, it will also lock the structure that it returns; it is
+    // your job to unlock it.
+    // The transitions are copied while each structure is locked because pin() erases them
+    // under that lock, possibly while a compiler thread is walking the chain.
+    bool findStructuresAndMapForMaterialization(Vector<TransitionSnapshot, 8>& transitions, Structure*& structure, PropertyTable*&) WTF_ACQUIRES_LOCK_IF(true, structure->m_lock);
     
     static Structure* toDictionaryTransition(VM&, Structure*, DictionaryKind, DeferredStructureTransitionWatchpointFire* = nullptr);
 
@@ -1307,8 +1305,15 @@ inline PropertyOffset Structure::maxOffset() const
     uint16_t maxOffset = m_maxOffset;
     if (maxOffset == shortInvalidOffset)
         return invalidOffset;
-    if (maxOffset == useRareDataFlag)
-        return rareData()->m_maxOffset;
+    if (maxOffset == useRareDataFlag) {
+        // setMaxOffset() publishes the rare data before the flag, and concurrent markers and compiler
+        // threads read this. Re-load the flag so that the rare data load can depend on it.
+        Dependency dependency = Dependency::loadAndFence(&m_maxOffset, maxOffset);
+        if (maxOffset == useRareDataFlag)
+            return dependency.consume(this)->rareData()->m_maxOffset;
+        if (maxOffset == shortInvalidOffset)
+            return invalidOffset;
+    }
     return maxOffset;
 }
 
@@ -1326,6 +1331,11 @@ inline void Structure::setMaxOffset(VM& vm, PropertyOffset offset)
         m_maxOffset = shortInvalidOffset;
     else if (offset < useRareDataFlag && offset < shortInvalidOffset)
         m_maxOffset = offset;
+    else if (offset > maxPropertyOffset) {
+        // Every offset in this structure is <= maxOffset(), so this bounds all of them. Only
+        // offsets too large for m_maxOffset get here, so the common case doesn't pay for the check.
+        RELEASE_ASSERT_NOT_REACHED();
+    }
     else if (m_maxOffset == useRareDataFlag)
         rareData()->m_maxOffset = offset;
     else {
@@ -1340,8 +1350,14 @@ inline PropertyOffset Structure::transitionOffset() const
     uint16_t transitionOffset = m_transitionOffset;
     if (transitionOffset == shortInvalidOffset)
         return invalidOffset;
-    if (transitionOffset == useRareDataFlag)
-        return rareData()->m_transitionOffset;
+    if (transitionOffset == useRareDataFlag) {
+        // Same as maxOffset(): setTransitionOffset() publishes the rare data before the flag.
+        Dependency dependency = Dependency::loadAndFence(&m_transitionOffset, transitionOffset);
+        if (transitionOffset == useRareDataFlag)
+            return dependency.consume(this)->rareData()->m_transitionOffset;
+        if (transitionOffset == shortInvalidOffset)
+            return invalidOffset;
+    }
     return transitionOffset;
 }
 

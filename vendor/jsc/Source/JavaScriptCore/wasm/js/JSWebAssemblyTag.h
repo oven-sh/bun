@@ -50,8 +50,8 @@ public:
     JS_EXPORT_PRIVATE static JSWebAssemblyTag* create(VM&, JSGlobalObject*, Structure*, const Wasm::Tag&);
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
-    const Wasm::Tag& tag() const { return m_tag; }
-    const Wasm::RTT& type() const { return tag().type(); }
+    const Wasm::Tag& tag() const LIFETIME_BOUND { return m_tag; }
+    const Wasm::RTT& type() const LIFETIME_BOUND { return tag().type(); }
 
 private:
     JSWebAssemblyTag(VM&, Structure*, const Wasm::Tag&);

@@ -35,10 +35,10 @@ namespace WTF {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(FilePathWatcher);
 
-FilePathWatcher::FilePathWatcher(const String& path, Function<void()>&& handler)
+FilePathWatcher::FilePathWatcher(StringImpl* path, Function<void()>&& handler)
     : m_handler(WTF::move(handler))
 {
-    if (path.isEmpty() || !m_handler)
+    if (isEmpty(path) || !m_handler)
         return;
 
     auto pathUtf8 = makeUTF8CString(path);

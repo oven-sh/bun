@@ -31,6 +31,7 @@
 #include <JavaScriptCore/TypedArrayType.h>
 #include <wtf/PrintStream.h>
 #include <wtf/text/ASCIILiteral.h>
+#include <wtf/text/AtomString.h>
 #include <wtf/text/StringCommon.h>
 
 namespace JSC {
@@ -132,7 +133,8 @@ namespace Wasm { class Module; }
  *
  * StringData :-
  *      StringPoolTag <cpIndex:IndexType>
- *      (not (TerminatorTag | StringPoolTag))<is8Bit:uint32_t:1><length:uint32_t:31><characters:CharType{length}> // Added to constant pool when seen, string length 0xFFFFFFFF is disallowed
+ *      SharedStringTag // Only in-process: the string is the next unread entry of the shared string side channel; added to constant pool when seen
+ *      (not (TerminatorTag | StringPoolTag | SharedStringTag))<is8Bit:uint32_t:1><length:uint32_t:31><characters:CharType{length}> // Added to constant pool when seen, string length 0xFFFFFFFF is disallowed
  *
  * BigInt :-
  *      BigIntTag BigIntData
@@ -229,6 +231,9 @@ namespace Wasm { class Module; }
  *      | PredefinedColorSpaceTag::DisplayP3
  *      | PredefinedColorSpaceTag::SRGBLinear
  *      | PredefinedColorSpaceTag::DisplayP3Linear
+ *      | PredefinedColorSpaceTag::Rec2100HLG
+ *      | PredefinedColorSpaceTag::Rec2100PQ
+ *      | PredefinedColorSpaceTag::Rec2100Linear
  *
  * ColorSpace :-
  *        ColorSpaceSRGBTag
@@ -381,6 +386,7 @@ struct CloneSerializationSideChannels {
     WasmModuleArray wasmModules;
     WasmMemoryHandleArray wasmMemoryHandles;
 #endif
+    Vector<AtomString> sharedStrings;
 };
 
 // Caller-owned side arrays threaded through the deserializer. Unlike the serializer's, these
@@ -393,6 +399,7 @@ struct CloneDeserializationSideChannels {
     const WasmModuleArray* wasmModules { nullptr };
     const WasmMemoryHandleArray* wasmMemoryHandles { nullptr };
 #endif
+    const Vector<AtomString>* sharedStrings { nullptr };
 };
 
 enum class SerializationReturnCode {
@@ -472,7 +479,7 @@ inline ErrorType toErrorType(SerializableErrorType value)
     return ErrorType::Error;
 }
 
-constexpr unsigned CurrentMajorVersion = 16;
+constexpr unsigned CurrentMajorVersion = 17;
 constexpr unsigned CurrentMinorVersion = 0;
 NODELETE inline constexpr unsigned majorVersionFor(unsigned version) { return version & 0x00FFFFFF; }
 NODELETE inline constexpr unsigned minorVersionFor(unsigned version) { return version >> 24; }
@@ -504,11 +511,13 @@ NODELETE inline constexpr unsigned makeVersion(unsigned major, unsigned minor)
  * Version 14. encode booleans as uint8_t instead of int32_t.
  * Version 15. changed the terminator of the indexed property section in array.
  * Version 16. added line/column/sourceURL/stack information to DOMException.
+ * Version 17. added support for ImageData's pixelFormat attribute.
  */
 // FIXME: We should have two versions one for JSC version changes and one for WebCore version changes.
 NODELETE inline constexpr unsigned currentVersion() { return makeVersion(CurrentMajorVersion, CurrentMinorVersion); }
 constexpr unsigned TerminatorTag = 0xFFFFFFFF;
 constexpr unsigned StringPoolTag = 0xFFFFFFFE;
+constexpr unsigned SharedStringTag = 0xFFFFFFFD;
 constexpr unsigned NonIndexPropertiesTag = 0xFFFFFFFD;
 constexpr uint32_t ImageDataPoolTag = 0xFFFFFFFE;
 

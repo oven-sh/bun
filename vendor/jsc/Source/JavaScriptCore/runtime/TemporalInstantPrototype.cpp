@@ -133,8 +133,8 @@ static TemporalInstant* addDurationToInstant(JSGlobalObject* globalObject, Tempo
     //   (Y/Mo/W/D). ZonedDateTime handles those calendrical units.
     for (TemporalUnit unit : disallowedAdditionUnits) {
         if (duration[unit]) [[unlikely]] {
-            StringView unitName { temporalUnitPluralPropertyName(vm, unit).publicName() };
-            throwRangeError(globalObject, scope, makeString("Adding "_s, unitName, " not supported by Temporal.Instant. Try Temporal.ZonedDateTime instead"_s));
+            StringView unitName { temporalUnitPluralPropertyName(unit).publicName() };
+            throwRangeError(globalObject, scope, makeString("Adding "_s, unitName, " not supported by Temporal.Instant. Try Temporal.ZonedDateTime instead"_s).impl());
             return nullptr;
         }
     }
@@ -293,7 +293,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalInstantPrototypeFuncRound, (JSGlobalObject* glo
 
     if (!smallest) {
         // Step 9: Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED).
-        auto smallestUnitMaybeAuto = temporalUnitValued(globalObject, roundTo, vm.propertyNames->smallestUnit, TemporalUnitDefault::Required);
+        auto smallestUnitMaybeAuto = temporalUnitValued(globalObject, roundTo, Identifiers::smallestUnitAtom(), TemporalUnitDefault::Required);
         RETURN_IF_EXCEPTION(scope, { });
         // Step 10: Perform ? ValidateTemporalUnitValue(smallestUnit, time).
         validateTemporalUnitValue(globalObject, smallestUnitMaybeAuto, UnitGroup::Time, AllowedUnit::None, "smallestUnit"_s);
@@ -355,7 +355,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalInstantPrototypeFuncToString, (JSGlobalObject* 
 
     // Fast path: undefined options → default precision (Auto, no rounding, no timezone).
     if (!resolvedOptions)
-        return JSValue::encode(jsString(vm, instant->toString()));
+        return JSValue::encode(jsString(vm, instant->toString().impl()));
 
     // Step 4: NOTE: The following steps read options and perform independent validation in alphabetical order.
     // Step 5: Let digits be ? GetTemporalFractionalSecondDigitsOption(resolvedOptions).
@@ -367,11 +367,11 @@ JSC_DEFINE_HOST_FUNCTION(temporalInstantPrototypeFuncToString, (JSGlobalObject* 
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 7: Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
-    auto smallestUnitResult = temporalUnitValued(globalObject, resolvedOptions, vm.propertyNames->smallestUnit);
+    auto smallestUnitResult = temporalUnitValued(globalObject, resolvedOptions, Identifiers::smallestUnitAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 8: Let timeZone be ? Get(resolvedOptions, "timeZone").
-    JSValue timeZoneValue = resolvedOptions->get(globalObject, vm.propertyNames->timeZone);
+    JSValue timeZoneValue = resolvedOptions->get(globalObject, Identifiers::timeZoneAtom());
     RETURN_IF_EXCEPTION(scope, { });
 
     // Step 9: Perform ? ValidateTemporalUnitValue(smallestUnit, time).
@@ -408,12 +408,12 @@ JSC_DEFINE_HOST_FUNCTION(temporalInstantPrototypeFuncToString, (JSGlobalObject* 
     if (timeZone) {
         auto offsetResult = TemporalCore::getOffsetNanosecondsFor(*timeZone, roundedExactTime);
         if (!offsetResult) [[unlikely]] {
-            throwRangeError(globalObject, scope, offsetResult.error().message);
+            throwRangeError(globalObject, scope, offsetResult.error().message.impl());
             return { };
         }
         offsetNs = *offsetResult;
     }
-    return JSValue::encode(jsString(vm, TemporalCore::instantToString(roundedExactTime, offsetNs, data)));
+    return JSValue::encode(jsString(vm, TemporalCore::instantToString(roundedExactTime, offsetNs, data).impl()));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.instant.prototype.tojson
@@ -429,7 +429,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalInstantPrototypeFuncToJSON, (JSGlobalObject* gl
 
     // Step 3: Return TemporalInstantToString(instant, undefined, AUTO). Default-args toString uses
     //         timeZone = std::nullopt (UTC, "Z" suffix) and precision = Auto.
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, instant->toString())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, instant->toString().impl())));
 }
 
 // https://tc39.es/proposal-temporal/#sup-temporal.instant.prototype.tolocalestring

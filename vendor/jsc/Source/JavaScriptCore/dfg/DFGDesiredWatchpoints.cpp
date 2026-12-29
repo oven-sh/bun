@@ -42,6 +42,11 @@ bool ArrayBufferViewWatchpointAdaptor::add(CodeBlock* codeBlock, JSArrayBufferVi
 
         // view is already frozen. If it is deallocated, jettisoning happens.
         watchpoint.initialize(codeBlock);
+        if (view->mode() == FastTypedArray) {
+            // It has no ArrayBuffer to watch, and making one would copy the elements.
+            codeBlock->vm().ensureDetachingWatchpointSet(view).add(&watchpoint);
+            return true;
+        }
         ArrayBuffer* arrayBuffer = view->possiblySharedBuffer();
         if (!arrayBuffer) {
             watchpoint.fire(codeBlock->vm(), StringFireDetail("ArrayBuffer could not be allocated, probably because of OOM."));
@@ -155,7 +160,7 @@ void DesiredWatchpoints::addLoadedProperty(JSObject* object, Structure* structur
     m_loadedProperties.add({ object, structure, offset, JSValue::encode(value) });
 }
 
-void DesiredWatchpoints::countWatchpoints(CodeBlock* codeBlock, DesiredIdentifiers& identifiers, CommonData* commonData)
+void DesiredWatchpoints::countWatchpoints(CodeBlock* codeBlock, CommonData* commonData)
 {
     WatchpointCollector collector(*commonData);
 
@@ -165,7 +170,7 @@ void DesiredWatchpoints::countWatchpoints(CodeBlock* codeBlock, DesiredIdentifie
     m_functionExecutables.reallyAdd(codeBlock, collector);
     m_bufferViews.reallyAdd(codeBlock, collector);
     m_adaptiveStructureSets.reallyAdd(codeBlock, collector);
-    m_globalProperties.reallyAdd(codeBlock, identifiers, collector);
+    m_globalProperties.reallyAdd(codeBlock, collector);
 
     auto counts = collector.counts();
     commonData->m_watchpoints = FixedVector<CodeBlockJettisoningWatchpoint>(counts.m_watchpointCount);
@@ -173,7 +178,7 @@ void DesiredWatchpoints::countWatchpoints(CodeBlock* codeBlock, DesiredIdentifie
     commonData->m_adaptiveInferredPropertyValueWatchpoints = FixedVector<AdaptiveInferredPropertyValueWatchpoint>(counts.m_adaptiveInferredPropertyValueWatchpointCount);
 }
 
-bool DesiredWatchpoints::reallyAdd(CodeBlock* codeBlock, DesiredIdentifiers& identifiers, CommonData* commonData)
+bool DesiredWatchpoints::reallyAdd(CodeBlock* codeBlock, CommonData* commonData)
 {
     WatchpointCollector collector(*commonData);
     collector.materialize();
@@ -196,7 +201,7 @@ bool DesiredWatchpoints::reallyAdd(CodeBlock* codeBlock, DesiredIdentifiers& ide
     if (!m_adaptiveStructureSets.reallyAdd(codeBlock, collector))
         return false;
 
-    if (!m_globalProperties.reallyAdd(codeBlock, identifiers, collector))
+    if (!m_globalProperties.reallyAdd(codeBlock, collector))
         return false;
 
     collector.finalize(*commonData);
@@ -204,7 +209,7 @@ bool DesiredWatchpoints::reallyAdd(CodeBlock* codeBlock, DesiredIdentifiers& ide
     return true;
 }
 
-bool DesiredWatchpoints::areStillValidOnMainThread(VM& vm, DesiredIdentifiers& identifiers)
+bool DesiredWatchpoints::areStillValidOnMainThread(VM& vm, CodeBlock* codeBlock)
 {
     for (auto [object, structure, offset, value] : m_loadedProperties) {
         // If the structure changed, a structure check or a watchpoint covers the load.
@@ -214,7 +219,7 @@ bool DesiredWatchpoints::areStillValidOnMainThread(VM& vm, DesiredIdentifiers& i
             return false;
     }
 
-    return m_globalProperties.isStillValidOnMainThread(vm, identifiers);
+    return m_globalProperties.isStillValidOnMainThread(vm, codeBlock);
 }
 
 bool DesiredWatchpoints::hasInvalidatedSingleton() const

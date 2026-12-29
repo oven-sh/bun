@@ -44,7 +44,7 @@ URL::URL(GUri* uri)
 
     GUniquePtr<char> uriString(g_uri_to_string(uri));
     invalidate();
-    URLParser(*this, String::fromUTF8(uriString.get()));
+    URLParser(*this, StringImpl::fromUTF8(uriString.get()));
 }
 
 GRefPtr<GUri> URL::createGUri() const

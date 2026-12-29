@@ -34,7 +34,10 @@
 #include <wtf/MathExtras.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/ParallelHelperPool.h>
+#include <wtf/text/AtomString.h>
+#include <wtf/text/ExternalStringImpl.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/threads/BinarySemaphore.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -650,6 +653,121 @@ static void testTransitionChainStaysWithoutCompiledCode()
     AOT_TEST_CHECK(object->structure()->previousID() && !object->structure()->isPinnedPropertyTable() && !object->structure()->materializedPropertyTable());
 }
 
+namespace {
+
+struct ExternalStringReleases {
+    std::atomic<unsigned> total { 0 };
+    std::atomic<unsigned> onMarkingHelpers { 0 };
+    std::atomic<unsigned> onCollectorThread { 0 };
+};
+
+} // anonymous namespace
+
+static void didReleaseExternalString(void* context, void*, unsigned)
+{
+    auto& releases = *static_cast<ExternalStringReleases*>(context);
+    ++releases.total;
+    GCThreadType thread = Thread::currentSingleton().gcThreadType();
+    if (thread == GCThreadType::Helper)
+        ++releases.onMarkingHelpers;
+    else if (thread == GCThreadType::Main)
+        ++releases.onCollectorThread;
+}
+
+// Atomizes a new JSString of the string. True if the JSString has the atom now: then JSString::swapToAtomString() left the
+// string with the heap.
+static bool retainInHeap(VM& vm, JSGlobalObject* realm, const AtomString& atom, RefPtr<StringImpl>&& impl)
+{
+    JSString* string = jsString(vm, WTF::move(impl));
+    string->toIdentifier(realm);
+    return string->getValueImpl() == atom.impl();
+}
+
+// Heap::destroyRetainedStringsInParallel() shares the strings that the heap retained among the marking helpers. The free
+// function of an external string is the embedder's and is not written for several threads at once, so only the thread that
+// conducts the collection runs it.
+static void checkConductorReleasesRetainedExternalStrings(GCConductor conductor)
+{
+    // Many times the 256 strings that a marker takes at once: a helper that released such strings would get some before the
+    // conductor has them all.
+    static constexpr unsigned count = 64 * 256;
+    // Longer than a pointer, or StringImpl::createSubstringSharingImpl() would copy the characters of the substring.
+    auto characters = "the characters of an external string"_span8;
+
+    // Declared before the VM, which releases what it still retains when it ends.
+    ExternalStringReleases externalStrings;
+    ExternalStringReleases basesOfSubstrings;
+    BinarySemaphore markingHasBegun;
+
+    TestVM test;
+    JSGlobalObject* realm = test.createRealm();
+    VM& vm = test.vm();
+
+    // With the options of compiled code the helpers start for a wide heap alone (collector/helpers/wide-heap-starts-them).
+    constexpr unsigned length = 200000;
+    JSArray* array = JSArray::tryCreate(vm, realm->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), length);
+    AOT_TEST_CHECK(array);
+    for (unsigned index = 0; index < length; ++index)
+        array->putDirectIndex(realm, index, constructEmptyObject(realm));
+
+    // The atoms exist first, so that the test can compare with them. An external string or a substring never becomes the
+    // atom, so the heap retains it either way.
+    AtomString atom { characters };
+    AtomString substringAtom { characters.subspan(1) };
+
+    unsigned retained = 0;
+    {
+        // A collection in here would release the first strings before the one that is asked for below.
+        DeferGCForAWhile deferGC(vm);
+        for (unsigned i = 0; i < count; ++i) {
+            retained += retainInHeap(vm, realm, atom, ExternalStringImpl::create(characters, &externalStrings, didReleaseExternalString));
+
+            // A substring can hold the last reference to an external string.
+            Ref<StringImpl> base = ExternalStringImpl::create(characters, &basesOfSubstrings, didReleaseExternalString);
+            retained += retainInHeap(vm, realm, substringAtom, StringImpl::createSubstringSharingImpl(base.get(), 1, base->length() - 1));
+        }
+    }
+    AOT_TEST_CHECK(retained == 2 * count);
+    AOT_TEST_CHECK(!externalStrings.total && !basesOfSubstrings.total);
+
+    if (conductor == GCConductor::Mutator)
+        vm.heap.collectNow(Sync, CollectionScope::Full);
+    else {
+        vm.heap.addMarkingConstraint(makeUnique<SimpleMarkingConstraint>(
+            "Mb"_s, "Marking Has Begun for a Test"_s,
+            MarkingConstraintExecutorPair([](AbstractSlotVisitor&) { }, [&](SlotVisitor&) {
+                markingHasBegun.signal();
+            }),
+            ConstraintVolatility::GreyedByExecution,
+            ConstraintConcurrency::Concurrent,
+            ConstraintParallelism::Sequential));
+        // The mutator that asks would conduct at its next poll. It gives up its access to the heap instead, so the collector
+        // thread conducts. With no limit on the pause that thread keeps a mutator without access stopped until the collection
+        // has ended: taking access again, once marking has begun, waits for that.
+        vm.heap.collectAsync(CollectionScope::Full);
+        ReleaseHeapAccessScope releaseAccess(vm.heap);
+        AOT_TEST_CHECK(markingHasBegun.waitFor(10_s));
+    }
+
+    AOT_TEST_CHECK(vm.heap.collector().hasStartedHelpers());
+    for (ExternalStringReleases* releases : { &externalStrings, &basesOfSubstrings }) {
+        AOT_TEST_CHECK(releases->total);
+        AOT_TEST_CHECK(!releases->onMarkingHelpers);
+        AOT_TEST_CHECK(releases->onCollectorThread == (conductor == GCConductor::Collector ? releases->total.load() : 0));
+    }
+    ensureStillAliveHere(array);
+}
+
+static void checkMutatorReleasesRetainedExternalStrings()
+{
+    checkConductorReleasesRetainedExternalStrings(GCConductor::Mutator);
+}
+
+static void checkCollectorThreadReleasesRetainedExternalStrings()
+{
+    checkConductorReleasesRetainedExternalStrings(GCConductor::Collector);
+}
+
 template<void (*body)()>
 static constexpr void (*withCompiledCodeOptions)() = runInProcessWithCompiledCodeOptions<body, CollectorPause::Unlimited>;
 
@@ -683,6 +801,8 @@ std::span<const NativeTest> collectorTests()
         { "collector/empty-eden/off-without-compiled-code"_s, testNoCollectionIsSkippedWithoutCompiledCode },
         { "collector/structures/full-collection-drops-transition-chain"_s, withCompiledCodeOptions<checkFullCollectionDropsTransitionChain> },
         { "collector/structures/chain-stays-without-compiled-code"_s, testTransitionChainStaysWithoutCompiledCode },
+        { "collector/retained-strings/a-conducting-mutator-releases-the-external-ones"_s, withCompiledCodeOptions<checkMutatorReleasesRetainedExternalStrings> },
+        { "collector/retained-strings/a-conducting-collector-thread-releases-the-external-ones"_s, withCompiledCodeOptions<checkCollectorThreadReleasesRetainedExternalStrings> },
 #if ASSERT_ENABLED
         { "collector/stack/misaligned-header-is-skipped"_s, withCompiledCodeOptions<checkMisalignedHeaderIsSkipped> },
 #endif

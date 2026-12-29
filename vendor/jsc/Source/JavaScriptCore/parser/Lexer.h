@@ -27,10 +27,13 @@
 #include "ParserModes.h"
 #include "ParserTokens.h"
 #include "SourceCode.h"
+#include <array>
 #include <optional>
 #include <wtf/ASCIICType.h>
+#include <wtf/Markable.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/Vector.h>
+#include <wtf/text/ASCIIFastPath.h>
 #include <wtf/text/FastCharacterComparison.h>
 #include <wtf/unicode/CharacterNames.h>
 
@@ -48,6 +51,8 @@ enum class LexerFlags : uint8_t {
 
 bool isLexerKeyword(const Identifier&);
 
+using MarkableJSTokenType = Markable<JSTokenType, EnumMarkableTraits<JSTokenType, 0>>;
+
 template <typename T>
 class JSC_CACHE_LINE_ALIGNED Lexer {
     WTF_MAKE_NONCOPYABLE(Lexer);
@@ -61,8 +66,10 @@ public:
     void setIsReparsingFunction() { m_isReparsingFunction = true; }
     bool isReparsingFunction() const { return m_isReparsingFunction; }
 
-    JSTokenType lex(JSToken*, OptionSet<LexerFlags>, bool strictMode);
-    JSTokenType lexWithoutClearingLineTerminator(JSToken*, OptionSet<LexerFlags>, bool strictMode);
+    ALWAYS_INLINE MarkableJSTokenType tryLexSingleCharacterToken(JSToken*);
+    ALWAYS_INLINE JSTokenType lex(JSToken*, OptionSet<LexerFlags>, bool strictMode);
+    ALWAYS_INLINE JSTokenType lexWithoutClearingLineTerminator(JSToken*, OptionSet<LexerFlags>, bool strictMode);
+    JSTokenType lexSlow(JSToken*, OptionSet<LexerFlags>, bool strictMode);
     bool nextTokenIsColon();
     ALWAYS_INLINE int currentOffset() const { return offsetFromSourcePtr(m_code); }
     ALWAYS_INLINE JSTextPosition currentPosition() const
@@ -71,7 +78,9 @@ public:
     }
 
     bool hasLineTerminatorBeforeToken() const { return m_hasLineTerminatorBeforeToken; }
+    bool nextCharacterIsCloseParen() const { return m_current == ')'; }
     bool nextCharacterIsCommaOrCloseBracket() const { return m_current == ',' || m_current == ']'; }
+    ALWAYS_INLINE T nextCharacter() const { return m_current; }
     ALWAYS_INLINE JSTokenType scanSimpleArrayElementFollowedByComma(double& value);
     JSTokenType scanRegExp(JSToken*, char16_t patternPrefix = 0);
     enum class RawStringsBuildMode { BuildRawStrings, DontBuildRawStrings };
@@ -290,16 +299,96 @@ ALWAYS_INLINE UniquedStringImpl* Lexer<T>::makeLatin1Identifier(std::span<const 
 }
 
 #if ASSERT_ENABLED
-bool isSafeBuiltinIdentifier(VM&, UniquedStringImpl*);
+bool isSafeBuiltinIdentifier(UniquedStringImpl*);
 #else
-ALWAYS_INLINE bool isSafeBuiltinIdentifier(VM&, UniquedStringImpl*) { return true; }
+ALWAYS_INLINE bool isSafeBuiltinIdentifier(UniquedStringImpl*) { return true; }
 #endif // ASSERT_ENABLED
+
+namespace LexerDetail {
+
+struct SingleCharacterTokenEntry {
+    Latin1Character character;
+    JSTokenType token;
+};
+
+inline constexpr std::array singleCharacterTokenEntries {
+    SingleCharacterTokenEntry { '(', OPENPAREN },
+    SingleCharacterTokenEntry { ')', CLOSEPAREN },
+    SingleCharacterTokenEntry { '[', OPENBRACKET },
+    SingleCharacterTokenEntry { ']', CLOSEBRACKET },
+    SingleCharacterTokenEntry { ',', COMMA },
+    SingleCharacterTokenEntry { ':', COLON },
+    SingleCharacterTokenEntry { ';', SEMICOLON },
+    SingleCharacterTokenEntry { '{', OPENBRACE },
+    SingleCharacterTokenEntry { '}', CLOSEBRACE },
+    SingleCharacterTokenEntry { '`', BACKQUOTE },
+    SingleCharacterTokenEntry { '~', TILDE },
+    SingleCharacterTokenEntry { '.', DOT },
+};
+
+static_assert([] {
+    for (auto entry : singleCharacterTokenEntries) {
+        if (!entry.token || static_cast<uint16_t>(entry.token) != static_cast<unsigned>(entry.token))
+            return false;
+    }
+    return true;
+}());
+
+inline constexpr auto singleCharacterTokens = [] {
+    std::array<uint16_t, 256> tokens { };
+    for (auto entry : singleCharacterTokenEntries)
+        tokens[entry.character] = static_cast<uint16_t>(entry.token);
+    return tokens;
+}();
+
+} // namespace LexerDetail
+
+template <typename T>
+ALWAYS_INLINE MarkableJSTokenType Lexer<T>::tryLexSingleCharacterToken(JSToken* tokenRecord)
+{
+    ASSERT(!m_error);
+    ASSERT(m_buffer8.isEmpty());
+    ASSERT(m_buffer16.isEmpty());
+
+    T current = m_current;
+    if (isLatin1(current)) [[likely]] {
+        if (uint16_t rawToken = LexerDetail::singleCharacterTokens[static_cast<Latin1Character>(current)]) {
+            const T* code = m_code;
+            const T* codeEnd = m_codeEnd;
+            ASSERT(code < codeEnd);
+            const T* nextCode = code + 1;
+            T nextChar = 0;
+            if (nextCode < codeEnd) [[likely]]
+                nextChar = *nextCode;
+            if (rawToken == DOT) {
+                if (isASCIIDigit(nextChar) || nextChar == '.') [[unlikely]]
+                    return std::nullopt;
+            }
+            int startOffset = offsetFromSourcePtr(code);
+            m_code = nextCode;
+            m_current = nextChar;
+            m_atLineStart = false;
+            tokenRecord->m_startPosition = JSTextPosition(startOffset);
+            tokenRecord->m_endPosition = JSTextPosition(startOffset + 1);
+            return static_cast<JSTokenType>(rawToken);
+        }
+    }
+    return std::nullopt;
+}
 
 template <typename T>
 ALWAYS_INLINE JSTokenType Lexer<T>::lex(JSToken* tokenRecord, OptionSet<LexerFlags> lexerFlags, bool strictMode)
 {
     m_hasLineTerminatorBeforeToken = false;
     return lexWithoutClearingLineTerminator(tokenRecord, lexerFlags, strictMode);
+}
+
+template <typename T>
+ALWAYS_INLINE JSTokenType Lexer<T>::lexWithoutClearingLineTerminator(JSToken* tokenRecord, OptionSet<LexerFlags> lexerFlags, bool strictMode)
+{
+    if (auto token = tryLexSingleCharacterToken(tokenRecord))
+        return *token;
+    return lexSlow(tokenRecord, lexerFlags, strictMode);
 }
 
 // Consumes a decimal literal or `null` immediately followed by ',' (including the ',') and returns the

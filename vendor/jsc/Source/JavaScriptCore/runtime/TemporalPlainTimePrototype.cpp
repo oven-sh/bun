@@ -297,7 +297,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainTimePrototypeFuncToString, (JSGlobalObject
         return throwVMTypeError(globalObject, scope, "Temporal.PlainTime.prototype.toString called on value that's not a PlainTime"_s);
 
     // Steps 3-11: option parsing + RoundTime + TimeRecordToString — see instance method.
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, plainTime->toString(globalObject, callFrame->argument(0)))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, plainTime->toString(globalObject, callFrame->argument(0)).impl())));
 }
 
 // https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.tojson
@@ -312,7 +312,7 @@ JSC_DEFINE_HOST_FUNCTION(temporalPlainTimePrototypeFuncToJSON, (JSGlobalObject* 
         return throwVMTypeError(globalObject, scope, "Temporal.PlainTime.prototype.toJSON called on value that's not a PlainTime"_s);
 
     // Step 3: Return TimeRecordToString(this.[[Time]], ~auto~).
-    return JSValue::encode(jsString(vm, plainTime->toString()));
+    return JSValue::encode(jsString(vm, plainTime->toString().impl()));
 }
 
 // https://tc39.es/proposal-temporal/#sup-temporal.plaintime.prototype.tolocalestring

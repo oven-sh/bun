@@ -876,7 +876,15 @@ extern "C" int64_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTCompareStringIm
 
 extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTStringImplEqualsImageString(void* impl, uint32_t string)
 {
-    return Image::current()->text().equals(StringID(string), StringView { *static_cast<StringImpl*>(impl) });
+    const ImageText& text = Image::current()->text();
+    StringImpl& subject = *static_cast<StringImpl*>(impl);
+    bool isEqual = text.equals(StringID(string), StringView { subject });
+    // An atom with the characters of a name is the atom that the name's slot must hold, and the stub then answers the next compare by the pointers.
+    // A number without characters can be that of a symbol, whose slot the empty atom must not get.
+    ImageStringWord word = text.wordOf(StringID(string));
+    if (isEqual && subject.isAtom() && word.hasIdentifierNumber() && text.hasCharacters(word.number()))
+        text.publishUid(word.number(), static_cast<AtomStringImpl&>(subject));
+    return isEqual;
 }
 
 extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTCharactersEqualImageString(const Latin1Character* characters, uint32_t length, uint32_t string)
@@ -975,7 +983,7 @@ static JSString* tryJoinShortStringsAndInteger(VM& vm, JSString* head, JSString*
         memcpySpan(characters, part);
         characters = characters.subspan(part.size());
     }
-    return jsNontrivialString(vm, String(impl.releaseNonNull()));
+    return jsNontrivialString(vm, impl.releaseNonNull());
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTConcatenateStringsAndInteger, JSCell*, (Instance* instance, JSCell* first, JSCell* second, uint64_t bits))
@@ -1198,7 +1206,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTFlatten, void*, (Instance* instance, JSCell
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     if (mayGrow)
         noteResolvedText(*instance, cell);
-    OPERATION_RETURN(scope, value->impl());
+    OPERATION_RETURN(scope, value->get());
 }
 
 static ALWAYS_INLINE void resolveRopeForReading(VM& vm, JSString* string)
@@ -1684,13 +1692,20 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTStringEqualsCharacters, size_t, (I
     return stringEqualsText(cellArgument<JSString>(cell, Entry::operationAOTStringEqualsCharacters), StringView(characters));
 }
 
+// Compiled code that holds a string against a name comes here when it has read the slot of the name as empty. From then on the slot holds the atom,
+// for as long as the image lives: the pointer in it tells whether a string that holds an atom has the name's text, and no comparison asks for that name again.
+JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTAtomOfName, size_t, (Instance*, uint64_t placeOfSlot))
+{
+    return std::bit_cast<size_t>(&Image::current()->text().atom(static_cast<uint32_t>(placeOfSlot / sizeof(IdentifierSlot))));
+}
+
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTIntToString, JSCell*, (Instance* instance, uint64_t bits))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTIntToString);
     int64_t value = static_cast<int64_t>(bits);
     if (value == static_cast<int32_t>(value))
         OPERATION_RETURN(scope, instance->state->stringKeys->textOfInt32(vm, static_cast<int32_t>(value)));
-    OPERATION_RETURN(scope, jsString(vm, String::number(static_cast<double>(value))));
+    OPERATION_RETURN(scope, jsString(vm, String::number(static_cast<double>(value)).releaseImpl()));
 }
 
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTDoubleToString, JSCell*, (Instance* instance, double value))
@@ -1752,7 +1767,7 @@ static JSString* stringOfPackedCodeUnits(VM& vm, uint64_t codeUnits, uint32_t co
         character = static_cast<CharacterType>(codeUnits);
         codeUnits >>= Limits::bitsOfCodeUnit;
     }
-    return jsNontrivialString(vm, String { WTF::move(impl) });
+    return jsNontrivialString(vm, WTF::move(impl));
 }
 
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTStringOfCodeUnits, JSCell*, (Instance* instance, uint64_t codeUnits, uint32_t count))
@@ -1829,7 +1844,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringTrim, JSCell*, (Instance* instance, J
     if (!view->is8Bit()) {
         auto text = string->value(globalObject);
         OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-        OPERATION_RETURN(scope, jsString(vm, text->substringSharingImpl(left, right - left)));
+        OPERATION_RETURN(scope, jsString(vm, substringSharingImpl(text, left, right - left)));
     }
     OPERATION_RETURN(scope, jsSubstring(globalObject, string, left, right - left));
 }
@@ -1991,7 +2006,7 @@ static ALWAYS_INLINE JSString* convertCase(JSGlobalObject* globalObject, VM& vm,
                 if (!impl) [[unlikely]]
                     return nullptr;
                 writeTo(byteCast<uint8_t>(buffer.data()));
-                return jsString(vm, String { impl.releaseNonNull() });
+                return jsString(vm, impl.releaseNonNull());
             };
             if (length < stride) {
                 EndsOfShortText ends = EndsOfShortText::load(characters, length);
@@ -2058,13 +2073,13 @@ static ALWAYS_INLINE JSString* convertCase(JSGlobalObject* globalObject, VM& vm,
     }
     auto characters = string->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    String converted = letterCase == LetterCase::Lower ? characters->convertToLowercaseWithoutLocale() : characters->convertToUppercaseWithoutLocale();
+    String converted = letterCase == LetterCase::Lower ? characters->get()->convertToLowercaseWithoutLocale() : characters->get()->convertToUppercaseWithoutLocale();
     if (converted.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    JSString* result = converted.impl() == characters->impl() ? string : jsString(vm, WTF::move(converted));
-    if (characters->length() > CaseConversions::maxLengthOfRememberedString)
+    JSString* result = converted.impl() == characters->get() ? string : jsString(vm, converted.releaseImpl());
+    if (characters->get()->length() > CaseConversions::maxLengthOfRememberedString)
         CaseConversions::ensure(state).remember(string, rememberedCase, result);
     return result;
 }
@@ -2295,7 +2310,7 @@ static JSString* tryEncodeAsURI(VM& vm, JSString* string, std::span<const Charac
         }
     }
     RELEASE_ASSERT(to == std::to_address(encoded.end()));
-    return jsString(vm, String { impl.releaseNonNull() });
+    return jsString(vm, impl.releaseNonNull());
 }
 
 static std::optional<uint8_t> escapedOctetAt(std::span<const Latin1Character> characters, size_t index)
@@ -2355,7 +2370,7 @@ static JSString* tryDecodeURI(VM& vm, JSString* string, std::span<const Latin1Ch
         }
         index += 3 * numberOfOctets;
     }
-    return jsString(vm, String { StringImpl::create8BitIfPossible(decoded.span()) });
+    return jsString(vm, StringImpl::create8BitIfPossible(decoded.span()));
 }
 
 static JSString* tryCodeAsURI(VM& vm, JSString* string, StringView text, URICoding coding)
@@ -2396,7 +2411,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringReplaceString, JSCell*, (Instance* in
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     auto replacementText = replacement->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, string, stringView, searchView, replacement, replacementText, nullptr)));
+    OPERATION_RETURN(scope, (stringReplaceStringString<StringReplaceSubstitutions::Yes, StringReplaceUseTable::No, BoyerMooreHorspoolTable<uint8_t>>(globalObject, string, stringView->get(), searchView->get(), replacement, replacementText->get(), nullptr)));
 }
 
 static JSString* replaceRanges(JSGlobalObject* globalObject, VM& vm, StringView subject, std::span<const unsigned> matchStarts, unsigned matchLength, StringView replacement, unsigned resultLength)
@@ -2530,7 +2545,7 @@ static NEVER_INLINE OperationReturnType<JSCell*> JIT_OPERATION_ATTRIBUTES replac
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
     auto searchView = search->value(globalObject);
     OPERATION_RETURN_IF_EXCEPTION(scope, nullptr);
-    OPERATION_RETURN(scope, replaceUsingStringSearch<StringReplaceMode::Global>(vm, globalObject, string, stringView, searchView, replacement));
+    OPERATION_RETURN(scope, replaceUsingStringSearch<StringReplaceMode::Global>(vm, globalObject, string, stringView->get(), searchView->get(), replacement));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTStringReplaceAllString, JSCell*, (Instance* instance, JSCell* stringCell, JSCell* searchCell, JSCell* replacementCell))
@@ -2605,7 +2620,7 @@ static JSArray* tryCreateAtomList(JSGlobalObject* globalObject, VM& vm, StringVi
         auto word = Identifier::fromString(vm, subject.span8().subspan(start, ends[index] - start));
         DeferGC deferGC(vm);
         butterfly->setIndex(vm, index, vm.atomStringToJSStringMap.ensureValue(word.impl(), [&] {
-            return jsString(vm, word.string());
+            return jsString(vm, word.string().impl());
         }));
         start = ends[index] + separatorLength;
     }
@@ -2962,7 +2977,7 @@ static JSString* tryJoinShortPrimitives(VM& vm, std::span<const EncodedJSValue> 
     if (!impl) [[unlikely]]
         return nullptr;
     memcpySpan(copied, text);
-    return jsNontrivialString(vm, String(impl.releaseNonNull()));
+    return jsNontrivialString(vm, impl.releaseNonNull());
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTConcatenateIntegersAroundString, JSCell*, (Instance* instance, uint64_t firstBits, JSCell* middle, uint64_t lastBits))
@@ -3261,7 +3276,7 @@ static ALWAYS_INLINE JSString* quoteStringWithEscapesIn(VM& vm, std::span<Charac
     WTF::appendEscapedJSONStringContent(output, characters);
     size_t length = output.data() - text.data();
     text[length++] = '"';
-    return jsNontrivialString(vm, String { std::span<const CharacterType> { text.first(length) } });
+    return jsNontrivialString(vm, String { std::span<const CharacterType> { text.first(length) } }.releaseImpl());
 }
 
 template<typename CharacterType>
@@ -3286,7 +3301,7 @@ static NEVER_INLINE JSString* quoteStringInEngine(JSGlobalObject* globalObject, 
 
     String text = JSONStringify(globalObject, string, jsUndefined());
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return jsString(vm, WTF::move(text));
+    return jsString(vm, text.releaseImpl());
 }
 
 QuotedStringCache& QuotedStringCache::ensure(State& state)
@@ -3335,7 +3350,7 @@ static JSString* quoteString(JSGlobalObject* globalObject, State& state, JSStrin
             if (!hasEscapes) [[likely]] {
                 quoted.front() = '"';
                 quoted.back() = '"';
-                JSString* result = jsNontrivialString(vm, String { impl.releaseNonNull() });
+                JSString* result = jsNontrivialString(vm, impl.releaseNonNull());
                 if (const StringImpl* text = string->tryGetValueImpl(); text && QuotedStringCache::canRemember(*text))
                     QuotedStringCache::ensure(state).remember(*text, result);
                 return result;

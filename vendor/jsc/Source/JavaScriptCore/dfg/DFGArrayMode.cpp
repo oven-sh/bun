@@ -33,10 +33,34 @@
 #include "DFGAbstractValue.h"
 #include "DFGGraph.h"
 #include "JSCInlines.h"
+#include "JSTypedArrays.h"
 
 namespace JSC::DFG {
 
 ArrayMode ArrayMode::fromObserved(ArrayProfile profile, Array::Action action, bool makeSafe)
+{
+    ArrayMode arrayMode = fromObservedArrayModes(profile, action, makeSafe);
+    if (arrayMode.conversion() != Array::Convert || !profile.mayBeFrozenCopyOnWrite())
+        return arrayMode;
+
+    // A frozen array cannot be made writable. We avoid converting the other arrays of its site to the SlowPutArrayStorage that its read-only
+    // elements need (see fromObservedArrayModes()): the site is generic once a frozen array has failed it.
+    if (profile.speculationFailedOnFrozenCopyOnWrite())
+        return ArrayMode(Array::Generic, Array::NonArray, Array::AsIs, action).withProfile(profile, makeSafe);
+
+    // Until then it is compiled for the other arrays, as if no frozen array had come. A copy-on-write shape counts if an array that can
+    // be made writable had it, as at any other site. One that only frozen arrays had does not: an array that was frozen without elements
+    // is Contiguous, whatever it was before, and a conversion that the other arrays do not need keeps their checks from being hoisted.
+    profile.removeObservedArrayModes(ALL_COPY_ON_WRITE_ARRAY_MODES & ~profile.observedExtensibleCopyOnWriteArrayModes());
+    if (!profile.observedArrayModes()) {
+        if (action == Array::Write)
+            return ArrayMode(Array::SelectUsingArguments, Array::Array, Array::OutOfBounds, Array::Convert, action);
+        return ArrayMode(Array::Generic, Array::NonArray, Array::AsIs, action).withProfile(profile, makeSafe);
+    }
+    return fromObservedArrayModes(profile, action, makeSafe);
+}
+
+ArrayMode ArrayMode::fromObservedArrayModes(ArrayProfile profile, Array::Action action, bool makeSafe)
 {
     Array::Class nonArray;
     if (profile.usesOriginalArrayStructures())
@@ -204,14 +228,14 @@ ArrayMode ArrayMode::fromObserved(ArrayProfile profile, Array::Action action, bo
     }
 }
 
-NODELETE static bool canBecomeGetArrayLength(Graph& graph, Node* node)
+NODELETE static bool canBecomeGetArrayLength(Node* node)
 {
     if (node->op() == GetArrayLength)
         return true;
     if (node->op() != GetById)
         return false;
     auto uid = node->cacheableIdentifier().uid();
-    return uid == graph.m_vm.propertyNames->length.impl();
+    return uid == Identifiers::lengthAtom().impl();
 }
 
 ArrayMode ArrayMode::refine(
@@ -226,8 +250,16 @@ ArrayMode ArrayMode::refine(
         return ArrayMode(Array::ForceExit, action());
     }
     
-    if (!isInt32Speculation(index) && !mayBeLargeTypedArray())
-        return ArrayMode(Array::Generic, action());
+    if (!isInt32Speculation(index) && !mayBeLargeTypedArray()) {
+        // A flow-insensitive local initialized to null or undefined is predicted Int32|Other even
+        // when only Int32 indices reach the access; the Int32 index check exits with BadType otherwise.
+        if (!isInt32Speculation(index & ~SpecOther)
+            || type() == Array::Unprofiled
+            || type() == Array::Generic
+            || type() == Array::ForceExit
+            || graph.hasExitSite(node->origin.semantic, BadType))
+            return ArrayMode(Array::Generic, action());
+    }
     
     // If we had exited because of an exotic object behavior or a sparse index, then don't try to specialize.
     if ((!isJSArray() && graph.hasExitSite(node->origin.semantic, ExoticObjectMode)) || graph.hasExitSite(node->origin.semantic, SparseIndex))
@@ -271,7 +303,7 @@ ArrayMode ArrayMode::refine(
         return withTypeAndConversion(Array::Contiguous, Array::Convert);
     case Array::Undecided: {
         // As long as we have a JSArray getting its length shouldn't require any sane chainness.
-        if (canBecomeGetArrayLength(graph, node) && isJSArray())
+        if (canBecomeGetArrayLength(node) && isJSArray())
             return *this;
 
         // If we have an OriginalArray and the JSArray prototype chain is sane,
@@ -687,6 +719,21 @@ bool ArrayMode::alreadyChecked(Graph& graph, Node* node, const AbstractValue& va
     
     CRASH();
     return false;
+}
+
+bool ArrayMode::structureWouldPassArrayModeFiltering(Structure* structure) const
+{
+    if (isSomeTypedArrayView() && !mayBeResizableOrGrowableSharedTypedArray()
+        && isResizableOrGrowableSharedTypedArrayIncludingDataView(structure->classInfoForCells()))
+        return false;
+    switch (type()) {
+    case Array::DirectArguments:
+        return structure->typeInfo().type() == DirectArgumentsType;
+    case Array::ScopedArguments:
+        return structure->typeInfo().type() == ScopedArgumentsType;
+    default:
+        return arrayModesAlreadyChecked(arrayModesFromStructure(structure), arrayModesThatPassFiltering());
+    }
 }
 
 IndexingType toIndexingShape(Array::Type type)

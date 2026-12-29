@@ -167,8 +167,11 @@ public:
     void branchOnEqualsLiteral(const OperationContext&, ComparedOperand, LValue subject, StringID, BranchTargets, std::optional<FlatStringCell> flatSubject = std::nullopt, bool everyCellIsString = false, std::optional<Word32> lengthOfSubject = std::nullopt);
     void branchOnEqualsLiteralByStub(const OperationContext&, ComparedOperand, LValue subject, StringID, BranchTargets);
     bool mayBeNameInLoop(const OperationContext&, const String& text);
-    Condition holdsHeaderOf(CellPointer, StringID);
-    void branchOnHeaderOf(CellPointer, StringID, BlockEdge isEqual);
+    // Both return what the slot of the literal's identifier holds: its atom, or null while the slot is empty. Against null a cell's pointer proves nothing about its text.
+    Pointer loadAtomOfName(StringID);
+    Pointer branchOnAtomOfName(CellPointer, StringID, BlockEdge isEqual);
+    // For a slot that was read as empty: the run time fills it, and the cell's pointer is held against the atom that it hands back.
+    void branchOnAtomMadeForName(const OperationContext&, CellPointer, StringID, BranchTargets);
     Condition holdsName(CellPointer);
     void makeCellsHoldAtomOf(StringID);
     void makeCellsHoldAtomOf(StringID, const String& text);
@@ -244,7 +247,7 @@ private:
     void branchOnEqualsLiteral(const OperationContext&, ComparedOperand, LValue subject, StringID, const String& text, BranchTargets, std::optional<FlatStringCell> flatSubject, bool everyCellIsString, std::optional<Word32> lengthOfSubject);
     void branchOnEqualsLiteralByStub(const OperationContext&, ComparedOperand, LValue subject, StringID, const String& text, BranchTargets);
     bool expectsName(const OperationContext&, const String& text);
-    void continueUnlessHoldsName(CellPointer, StringID, BranchTargets, bool isString);
+    void continueUnlessHoldsName(const OperationContext&, CellPointer, StringID, BranchTargets, bool isString);
     void generateEqualsLiteral(const ValueContext&, ComparedOperand, LValue subject, std::optional<FlatStringCell> flatSubject, bool everyCellIsString = false);
     void generateEndsLiteral(const ValueContext&, LiteralEnd);
     void generateFindLiteral(const ValueContext&, SearchDirection);

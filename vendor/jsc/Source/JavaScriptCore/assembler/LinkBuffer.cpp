@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <span>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/ScopedPrintStream.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
@@ -192,17 +193,10 @@ class BranchCompactionLinkBuffer;
 
 using ThreadSpecificBranchCompactionLinkBuffer = ThreadSpecific<BranchCompactionLinkBuffer, WTF::CanBeGCThread::True>;
 
-static ThreadSpecificBranchCompactionLinkBuffer* threadSpecificBranchCompactionLinkBufferPtr;
-
 static ThreadSpecificBranchCompactionLinkBuffer& threadSpecificBranchCompactionLinkBuffer()
 {
-static std::once_flag flag;
-    std::call_once(
-        flag,
-        [] () {
-            threadSpecificBranchCompactionLinkBufferPtr = new ThreadSpecificBranchCompactionLinkBuffer();
-        });
-    return *threadSpecificBranchCompactionLinkBufferPtr;
+    static NeverDestroyed<ThreadSpecificBranchCompactionLinkBuffer> linkBuffer;
+    return linkBuffer;
 }
 
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER_AND_EXPORT(BranchCompactionLinkBuffer, WTF_INTERNAL);
@@ -641,7 +635,7 @@ void LinkBuffer::linkComments(MacroAssembler& assembler)
 
         auto& string = comment.second;
         auto addResult = map.ensure(key, [&] {
-            return string.isolatedCopy();
+            return string;
         });
         if (!addResult.isNewEntry)
             addResult.iterator->value = makeString(addResult.iterator->value, "\n; "_s, string);
@@ -880,9 +874,9 @@ void LinkBuffer::performFinalization()
 #if ENABLE(MPROTECT_RX_TO_RWX)
     ExecutableAllocator::singleton().startWriting(code(), m_size);
 #endif
-    for (auto& task : m_linkTasks)
+    for (Ref task : m_linkTasks)
         task->run(*this);
-    for (auto& task : m_lateLinkTasks)
+    for (Ref task : m_lateLinkTasks)
         task->run(*this);
 #if ENABLE(MPROTECT_RX_TO_RWX)
     ExecutableAllocator::singleton().finishWriting(code(), m_size);

@@ -44,13 +44,13 @@ void AsyncDisposableStackPrototype::finishCreation(VM& vm, JSGlobalObject* globa
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->adopt, asyncDisposableStackPrototypeAdoptCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->deferKeyword, asyncDisposableStackPrototypeDeferMethodCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSFunction* disposeAsyncFunction = JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->disposeAsync, asyncDisposableStackPrototypeDisposeAsyncCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(vm.propertyNames->disposed, asyncDisposableStackProtoDisposedGetter, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
-    putDirectWithoutTransition(vm, vm.propertyNames->asyncDisposeSymbol, disposeAsyncFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->move, asyncDisposableStackPrototypeMoveCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
-    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(vm.propertyNames->use, asyncDisposableStackPrototypeUseCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::adoptAtom(), asyncDisposableStackPrototypeAdoptCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::deferAtom(), asyncDisposableStackPrototypeDeferMethodCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSFunction* disposeAsyncFunction = JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::disposeAsyncAtom(), asyncDisposableStackPrototypeDisposeAsyncCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_NATIVE_GETTER_WITHOUT_TRANSITION(Identifiers::disposedAtom(), asyncDisposableStackProtoDisposedGetter, PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+    putDirectWithoutTransition(vm, Identifiers::asyncDisposeSymbol(), disposeAsyncFunction, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::moveAtom(), asyncDisposableStackPrototypeMoveCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSC_BUILTIN_FUNCTION_WITHOUT_TRANSITION(Identifiers::useAtom(), asyncDisposableStackPrototypeUseCodeGenerator, static_cast<unsigned>(PropertyAttribute::DontEnum));
     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
 }
 

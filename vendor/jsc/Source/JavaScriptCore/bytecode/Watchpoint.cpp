@@ -123,27 +123,23 @@ void WatchpointSet::add(Watchpoint* watchpoint)
         return;
     m_set.push(watchpoint);
     m_setIsNotEmpty = true;
-    m_state = IsWatched;
+    m_state.storeRelaxed(IsWatched);
 }
 
 void WatchpointSet::fireAllSlow(VM& vm, const FireDetail& detail)
 {
     ASSERT(state() == IsWatched);
     
-    WTF::storeStoreFence();
-    m_state = IsInvalidated; // Do this first. Needed for adaptive watchpoints.
+    m_state.storeWithStoreFence(IsInvalidated); // Do this first. Needed for adaptive watchpoints.
     fireAllWatchpoints(vm, detail);
-    WTF::storeStoreFence();
 }
 
 void WatchpointSet::fireAllSlow(VM&, DeferredWatchpointFire* deferredWatchpoints)
 {
     ASSERT(state() == IsWatched);
 
-    WTF::storeStoreFence();
     deferredWatchpoints->takeWatchpointsToFire(this);
-    m_state = IsInvalidated; // Do after moving watchpoints to deferredWatchpoints so deferredWatchpoints gets our current state.
-    WTF::storeStoreFence();
+    m_state.storeWithStoreFence(IsInvalidated); // Do after moving watchpoints to deferredWatchpoints so deferredWatchpoints gets our current state.
 }
 
 void WatchpointSet::fireAllSlow(VM& vm, const char* reason)
@@ -192,7 +188,7 @@ void WatchpointSet::take(WatchpointSet* other)
     ASSERT(state() == ClearWatchpoint);
     m_set.takeFrom(other->m_set);
     m_setIsNotEmpty = other->m_setIsNotEmpty;
-    m_state = other->m_state;
+    m_state.storeRelaxed(other->m_state.loadRelaxed());
     other->m_setIsNotEmpty = false;
 }
 
@@ -210,9 +206,8 @@ WatchpointSet* InlineWatchpointSet::inflateSlow()
 {
     ASSERT(isThin());
     ASSERT(!isCompilationThread());
-    WatchpointSet* fat = &WatchpointSet::create(decodeState(m_data)).leakRef();
-    WTF::storeStoreFence();
-    m_data = std::bit_cast<uintptr_t>(fat);
+    WatchpointSet* fat = &WatchpointSet::create(decodeState(m_data.loadRelaxed())).leakRef();
+    m_data.store<MemoryOrder::Release>(std::bit_cast<uintptr_t>(fat));
     return fat;
 }
 

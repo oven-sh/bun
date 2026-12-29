@@ -278,7 +278,7 @@ VerdictOnStoredStrings ReaderOfImage::reportSection(StringSection& section, std:
     return VerdictOnStoredStrings::BytesBesideStringsAreNotZero;
 }
 
-static_assert(imageFormatVersion == 8 && sizeof(ImageHeader) == 584 && sizeof(ProgramTables) == 892 && sizeof(FunctionSources) == 16 && sizeof(FunctionSourceEntry) == 11 && sizeof(QuotedSourceGroupData) == 16, "an image of another build is read by its format alone: whoever changes one of these raises imageFormatVersion");
+static_assert(imageFormatVersion == 10 && sizeof(ImageHeader) == 584 && sizeof(ProgramTables) == 884 && sizeof(FunctionSources) == 16 && sizeof(FunctionSourceEntry) == 11 && sizeof(QuotedSourceGroupData) == 16, "an image of another build is read by its format alone: whoever changes one of these raises imageFormatVersion");
 
 VerdictOnStoredStrings ReaderOfImage::read()
 {
@@ -305,10 +305,7 @@ VerdictOnStoredStrings ReaderOfImage::read()
         return refuse("a section lies outside the image");
     size_t numberOfConstants = constantsAndHashes.size() - numberOfPlacedConstants;
     RecordsInFile<uint32_t> listedStrings(*bytesOfListedStrings);
-    RecordsInFile<ImageStringHeader> headers(*bytesOfHeaders);
     RecordsInFile<ImageStringRecord> records(*bytesOfHeaders);
-    bool hasRecords = m_header.options.form() == ImageForm::PositionIndependent;
-    uint64_t addressOfText = m_header.address + m_header.sections[static_cast<unsigned>(ImageSection::Text)].offset;
 
     size_t numberOfWords = m_header.numbers.numberOfStringWords;
     if (numberOfWords > words.size())
@@ -333,19 +330,15 @@ VerdictOnStoredStrings ReaderOfImage::read()
             range = ImagePlacedString::rangeOf(constantsAndHashes[word.number()].bits);
         else if (!word.hasHeader())
             range = listedString(listedStrings, word.number());
-        else if (word.number() >= (hasRecords ? records.size() : headers.size()))
+        else if (word.number() >= records.size())
             range = std::nullopt;
-        else if (hasRecords) {
+        else {
             ImageStringRecord record = records[word.number()];
             is16Bit = record.is16Bit();
             if (uint32_t length = record.rangeOrIndex & ImageString::lengthMask)
                 range = ImageLongString { record.rangeOrIndex >> ImageString::lengthBits, length };
             else if (record.hasText())
                 range = listedString(listedStrings, record.rangeOrIndex >> ImageString::lengthBits);
-        } else if (ImageStringHeader header = headers[word.number()]; header.length) {
-            is16Bit = !header.is8Bit();
-            uint64_t offset = header.characters - addressOfText;
-            range = offset <= text->size() ? std::optional(ImageLongString { static_cast<uint32_t>(offset), header.length }) : std::nullopt;
         }
         uint64_t sizeOfUnit = is16Bit ? sizeof(char16_t) : sizeof(Latin1Character);
         if (!range || range->offset + range->length * sizeOfUnit > text->size())

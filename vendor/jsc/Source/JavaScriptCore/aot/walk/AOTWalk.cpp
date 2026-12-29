@@ -198,6 +198,8 @@ public:
             return known;
         if (!m_believesTables && variable.index() < m_program.variables.size() && m_program.at(variable).declared.isEstablished())
             return { };
+        if (BuiltinID imported = m_readsTables && m_believesTables && level == TypeLevel::Proven ? m_linked.memberImportedInto(variable) : BuiltinID())
+            return m_types.withPrimitives(m_types.forBuiltin(m_program.builtins().canonicalID(imported)), Primitive::Absent);
         bool isFilledByCompiledCodeAlone = !m_plan.runTimeMayFill(variable);
         TypeID proven = variable.index() < m_linked.variables.size() && isFilledByCompiledCodeAlone ? filledByCompiledCode(level, &m_linked.variables[variable.index()]) : TypeID();
         if (!proven && !m_readsTables && level == TypeLevel::Proven && variable.index() < m_linked.variables.size() && (m_plan.variable(variable).representation != SlotRepresentation::JSValue || holdsOneSymbolForGood(variable)))

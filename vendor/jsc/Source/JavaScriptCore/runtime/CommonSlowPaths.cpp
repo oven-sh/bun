@@ -188,7 +188,7 @@ JSC_DEFINE_COMMON_SLOW_PATH(slow_path_create_this)
         }
     } else {
         // https://tc39.es/ecma262/#sec-getprototypefromconstructor
-        JSValue proto = constructorAsObject->get(globalObject, vm.propertyNames->prototype);
+        JSValue proto = constructorAsObject->get(globalObject, Identifiers::prototypeAtom());
         CHECK_EXCEPTION();
         if (proto.isObject())
             result = constructEmptyObject(globalObject, asObject(proto));
@@ -963,10 +963,10 @@ ALWAYS_INLINE UGPRPair asyncIteratorOpenTryFastImpl(VM& vm, JSGlobalObject* glob
         && symbolIterator == globalObject->linkTimeConstant(LinkTimeConstant::asyncIteratorPrototypeSymbolAsyncIterator)) {
         JSObject* iterableObject = asObject(iterable);
         PropertySlot slot(iterableObject, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool found = iterableObject->getPropertySlot(globalObject, vm.propertyNames->next, slot);
+        bool found = iterableObject->getPropertySlot(globalObject, Identifiers::nextAtom(), slot);
         RETURN_IF_EXCEPTION(throwScope, encodeResult(nullptr, reinterpret_cast<void*>(static_cast<uintptr_t>(IterationMode::Generic))));
 
-        if (found && slot.isValue() && slot.getValue(globalObject, vm.propertyNames->next) == globalObject->linkTimeConstant(LinkTimeConstant::asyncGeneratorPrototypeNext))
+        if (found && slot.isValue() && slot.getValue(globalObject, Identifiers::nextAtom()) == globalObject->linkTimeConstant(LinkTimeConstant::asyncGeneratorPrototypeNext))
             iterationMode = IterationMode::FastAsyncGenerator;
         RETURN_IF_EXCEPTION(throwScope, encodeResult(nullptr, reinterpret_cast<void*>(static_cast<uintptr_t>(IterationMode::Generic))));
     }
@@ -1633,7 +1633,7 @@ JSC_DEFINE_COMMON_SLOW_PATH(slow_path_throw_static_error)
     RELEASE_ASSERT(errorMessageValue.isString());
     auto errorMessage = asString(errorMessageValue)->value(globalObject);
     ErrorTypeWithExtension errorType = bytecode.m_errorType;
-    THROW(createError(globalObject, errorType, errorMessage));
+    THROW(createError(globalObject, errorType, errorMessage->get()));
 }
 
 JSC_DEFINE_COMMON_SLOW_PATH(slow_path_new_array_with_spread)

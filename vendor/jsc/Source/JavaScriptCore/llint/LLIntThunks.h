@@ -150,7 +150,9 @@ MacroAssemblerCodeRef<NativeToJITGatePtrTag> loopOSREntryGateThunk();
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> entryOSREntryGateThunk();
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> wasmOSREntryGateThunk();
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> exceptionHandlerGateThunk();
+#if ENABLE(JIT_CAGE) && !ENABLE(JIT_CAGE_RELAXATION)
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> returnFromLLIntGateThunk();
+#endif
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> untagGateThunk(void*);
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagGateThunk(void*);
 MacroAssemblerCodeRef<NativeToJITGatePtrTag> tagConstantGateThunk(void*, const void*);

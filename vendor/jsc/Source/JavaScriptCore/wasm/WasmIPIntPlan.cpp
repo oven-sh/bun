@@ -49,14 +49,16 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC::Wasm {
 
-IPIntPlan::IPIntPlan(VM& vm, Vector<uint8_t>&& source, CompilerMode compilerMode, CompletionTask&& task, UsesCodeInImage usesCodeInImage)
+IPIntPlan::IPIntPlan(VM& vm, Vector<uint8_t>&& source, CompilerMode compilerMode, ValidationMode validationMode, CompletionTask&& task, UsesCodeInImage usesCodeInImage)
     : Base(vm, WTF::move(source), compilerMode, WTF::move(task))
+    , m_lazyParsing(validationMode == ValidationMode::Lazy && Options::useWasmIPIntLazyParsing())
 {
-    parseSource(vm, m_source.span(), usesCodeInImage);
+    parseSource(vm, m_moduleInformation->retainedBinary(), usesCodeInImage);
 }
 
-IPIntPlan::IPIntPlan(VM& vm, std::span<const uint8_t> source, CompilerMode compilerMode, CompletionTask&& task)
+IPIntPlan::IPIntPlan(VM& vm, std::span<const uint8_t> source, CompilerMode compilerMode, ValidationMode validationMode, CompletionTask&& task)
     : Base(vm, Vector<uint8_t> { }, compilerMode, WTF::move(task))
+    , m_lazyParsing(validationMode == ValidationMode::Lazy && Options::useWasmIPIntLazyParsing())
 {
     parseSource(vm, source);
 }
@@ -64,9 +66,17 @@ IPIntPlan::IPIntPlan(VM& vm, std::span<const uint8_t> source, CompilerMode compi
 void IPIntPlan::parseSource(VM& vm, std::span<const uint8_t> source, UsesCodeInImage usesCodeInImage)
 {
 #if ENABLE(WEBASSEMBLY_OMGJIT)
+    Vector<uint8_t> binary;
     bool looksInImages = usesCodeInImage == UsesCodeInImage::Yes && !Options::useBBQJIT() && !Options::useOMGJIT();
-    if (looksInImages)
+    if (looksInImages) {
         m_moduleInformation->moduleWithSkippedFunctions = CodeInImage::findBeforeParsing(source, m_moduleInformation.get());
+        // The binary is retained for bodies that are parsed at their first call. These are skipped, so the sections copy what
+        // they keep, as a streamed module's do, and it is freed on return. The debugger copies it in takeModuleInformation().
+        if (m_moduleInformation->moduleWithSkippedFunctions && m_moduleInformation->isRetainedBinary(source) && !Options::enableWasmDebugger()) {
+            binary = std::exchange(m_moduleInformation->m_retainedBinary, { });
+            source = binary.span();
+        }
+    }
 #endif
     if (!parseAndValidateModule(source))
         return;
@@ -95,94 +105,79 @@ IPIntPlan::IPIntPlan(VM& vm, Ref<ModuleInformation> info, Ref<IPIntCallees> call
     m_currentIndex = m_moduleInformation->functions.size();
 }
 
-IPIntPlan::IPIntPlan(VM& vm, Ref<ModuleInformation> info, CompilerMode compilerMode, CompletionTask&& task)
+IPIntPlan::IPIntPlan(VM& vm, Ref<ModuleInformation> info, CompilerMode compilerMode, ValidationMode validationMode, CompletionTask&& task)
     : Base(vm, WTF::move(info), compilerMode, WTF::move(task))
+    , m_lazyParsing(validationMode == ValidationMode::Lazy && Options::useWasmIPIntLazyParsing())
 {
     prepare();
     m_currentIndex = m_moduleInformation->functions.size();
 }
 
-bool IPIntPlan::prepareImpl()
+void IPIntPlan::prepareImpl()
 {
-    const auto& functions = m_moduleInformation->functions;
-    if (!tryReserveCapacity(m_wasmInternalFunctions, functions.size(), "WebAssembly functions"_s))
-        return false;
-    m_wasmInternalFunctions.resize(functions.size());
-
     if (!m_ipintCallees)
-        m_ipintCallees = IPIntCallees::create(functions.size());
-    return true;
+        m_ipintCallees = IPIntCallees::create(m_moduleInformation->functions.size());
+
+#if ENABLE(JIT)
+    if (Options::useJIT())
+        m_entrypoint = LLInt::inPlaceInterpreterEntryThunk().retaggedCode<WasmEntryPtrTag>();
+#endif
+    if (!m_entrypoint)
+        m_entrypoint = LLInt::getCodeFunctionPtr<CFunctionPtrTag>(ipint_trampoline);
 }
 
 void IPIntPlan::compileFunction(FunctionCodeIndex functionIndex)
 {
-    const auto& function = m_moduleInformation->functions[functionIndex];
-    TypeSignatureIndex typeSignatureIndex = m_moduleInformation->internalFunctionTypeSignatureIndices[functionIndex];
-    const RTT& signature = m_moduleInformation->rtt(typeSignatureIndex);
     auto functionIndexSpace = m_moduleInformation->toSpaceIndex(functionIndex);
-    ASSERT_UNUSED(functionIndexSpace, &m_moduleInformation->rtt(functionIndexSpace) == &m_moduleInformation->rtt(typeSignatureIndex));
+    const auto& function = m_moduleInformation->functions[functionIndex];
+    ASSERT(&m_moduleInformation->rtt(functionIndexSpace) == &m_moduleInformation->rtt(m_moduleInformation->internalFunctionTypeSignatureIndices[functionIndex]));
 
-    std::optional<FunctionIPIntMetadataGenerator> imageFunctionMetadata;
+    auto callee = IPIntCallee::create(functionIndex, functionIndexSpace, m_moduleInformation->rtt(functionIndexSpace), { }, function.data.span());
+    callee->setEntrypointWithoutRegistration(m_entrypoint);
+
 #if ENABLE(WEBASSEMBLY_OMGJIT)
     if (m_moduleInImage) {
-        if (CodeInImage::functionsOf(*m_moduleInImage, ImageCodeFlavor::Checking)[functionIndex.rawIndex()].usesVectors)
-            m_moduleInformation->markUsesSIMD(functionIndex);
-        m_moduleInformation->doneSeeingFunction(functionIndex);
-        static constexpr std::array<uint8_t, 1> noBytecode { };
-        imageFunctionMetadata.emplace(functionIndex, function.data.isEmpty() ? std::span<const uint8_t> { noBytecode } : function.data.span());
-    }
-#endif
-    if (!imageFunctionMetadata && !m_wasmInternalFunctions[functionIndex]) {
-        beginCompilerSignpost(CompilationMode::IPIntMode, functionIndexSpace);
-        auto parseAndCompileResult = parseAndCompileMetadata(function.data, signature, m_moduleInformation.get(), functionIndex);
-        endCompilerSignpost(CompilationMode::IPIntMode, functionIndexSpace);
-
-        if (!parseAndCompileResult) [[unlikely]] {
-            Locker locker { m_lock };
-            failFunctionCompilation(functionIndex, makeString(parseAndCompileResult.error(), ", in function at index "_s, functionIndex.rawIndex()));
-            return;
-        }
-
-        m_wasmInternalFunctions[functionIndex] = WTF::move(*parseAndCompileResult);
-    }
-
-    {
-        auto callee = IPIntCallee::create(imageFunctionMetadata ? *imageFunctionMetadata : *m_wasmInternalFunctions[functionIndex], functionIndexSpace, signature, { });
-        ASSERT(!callee->entrypoint());
-        bool usesSIMD = m_moduleInformation->usesSIMD(functionIndex);
-        // Immediately tier up to BBQ for SIMD, if necesary.
-        if (usesSIMD && !Options::useWasmIPIntSIMD())
-            callee->tierUpCounter().setNewThreshold(0);
-
-        if (usesSIMD && !Options::useBBQJIT() && !Options::useWasmIPIntSIMD()) {
+        bool usesVectors = CodeInImage::functionsOf(*m_moduleInImage, ImageCodeFlavor::Checking)[functionIndex.rawIndex()].usesVectors;
+        m_moduleInformation->markFunctionSeen(functionIndex, usesVectors);
+        // The same check as in parseAndInitializeIPIntCallee(), which does not run for a function of an image.
+        if (m_moduleInformation->usesSIMD(functionIndex) && !Options::useBBQJIT() && !Options::useWasmIPIntSIMD()) {
             Locker locker { m_lock };
             failFunctionCompilation(functionIndex, makeString("JIT is disabled, but the entrypoint for "_s, functionIndex.rawIndex(), " requires JIT"_s));
             return;
         }
-
-        CodePtr<WasmEntryPtrTag> entrypoint { };
-#if ENABLE(JIT)
-        if (Options::useJIT())
-            entrypoint = LLInt::inPlaceInterpreterEntryThunk().retaggedCode<WasmEntryPtrTag>();
-#endif
-        if (!entrypoint)
-            entrypoint = LLInt::getCodeFunctionPtr<CFunctionPtrTag>(ipint_trampoline);
-
-        callee->setEntrypointWithoutRegistration(entrypoint);
         m_ipintCallees->at(functionIndex) = WTF::move(callee);
+        return;
     }
+#endif
+
+    if (m_lazyParsing) {
+        m_ipintCallees->at(functionIndex) = WTF::move(callee);
+        return;
+    }
+
+    beginCompilerSignpost(CompilationMode::IPIntMode, functionIndexSpace);
+    auto entrypointResult = parseAndInitializeIPIntCallee(callee.get(), protect(m_moduleInformation).get(), ExceptionProposalMode::EagerModule);
+    endCompilerSignpost(CompilationMode::IPIntMode, functionIndexSpace);
+
+    if (!entrypointResult) [[unlikely]] {
+        Locker locker { m_lock };
+        failFunctionCompilation(functionIndex, WTF::move(entrypointResult.error()));
+        return;
+    }
+
+    m_ipintCallees->at(functionIndex) = WTF::move(callee);
 }
 
 void IPIntPlan::didCompleteCompilation()
 {
     generateStubsIfNecessary();
 
-    unsigned functionCount = m_wasmInternalFunctions.size();
+    unsigned functionCount = m_moduleInformation->functions.size();
     if (!m_calleesAlreadyRegistered && functionCount) {
         // Set names here rather than at IPIntCallee creation: during streaming the name section
         // (which follows the code section) has not been parsed yet when a function is compiled.
         auto& nameSection = m_moduleInformation->nameSection();
-        for (auto& callee : *m_ipintCallees)
+        for (Ref callee : *m_ipintCallees)
             callee->setName(nameSection.get(callee->index()));
 
         NativeCalleeRegistry::singleton().registerCallees(*m_ipintCallees);

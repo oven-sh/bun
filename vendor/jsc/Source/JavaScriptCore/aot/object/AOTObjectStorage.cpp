@@ -405,7 +405,7 @@ bool refusesMutation(VM& vm, const Object& object, ObjectMutation mutation)
         return false;
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!scope.exception())
-        throwTypeError(object.structure()->realm(), scope, changeThatCompiledCodeRulesOutMessage(mutation));
+        throwTypeError(object.structure()->realm(), scope, changeThatCompiledCodeRulesOutMessage(mutation).impl());
     return true;
 }
 
@@ -626,9 +626,8 @@ DEFINE_VISIT_CHILDREN(EvalScope);
 
 bool EvalScope::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName name, PropertySlot& slot)
 {
-    VM& vm = globalObject->vm();
     auto* scope = uncheckedDowncast<EvalScope>(object);
-    if (name == vm.propertyNames->builtinNames().newTargetLocalPrivateName()) {
+    if (name == Identifiers::newTargetLocalPrivateName()) {
         JSValue newTarget = scope->m_newTarget.get();
         if (!newTarget)
             return false;

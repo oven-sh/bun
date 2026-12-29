@@ -186,7 +186,7 @@ public:
     JSWebAssemblyGlobal* importedGlobalWrapper(unsigned index) const;
 
     JSWebAssemblyModule* jsModule() const LIFETIME_BOUND { return m_jsModule.get(); }
-    const Wasm::ModuleInformation& moduleInformation() const { return m_moduleInformation.get(); }
+    const Wasm::ModuleInformation& moduleInformation() const LIFETIME_BOUND { return m_moduleInformation.get(); }
 
     void clearJSCallICs(VM&);
     void reconcileWeakReferencesAtGCEnd(VM&, CollectionScope);
@@ -198,7 +198,7 @@ public:
 
     static constexpr ptrdiff_t offsetOfSoftStackLimit() { return OBJECT_OFFSETOF(JSWebAssemblyInstance, m_stackMirror) + StackManager::Mirror::offsetOfSoftStackLimit(); }
 
-    Wasm::Module& module() const { return m_module.get(); }
+    Wasm::Module& module() const LIFETIME_BOUND { return m_module.get(); }
     SourceProvider* sourceProvider() const { return m_sourceProvider.get(); }
     SourceTaintedness taintedness() const { return m_sourceProvider->taintedness(); }
     URL sourceURL() const { return m_sourceProvider->sourceOrigin().url(); }

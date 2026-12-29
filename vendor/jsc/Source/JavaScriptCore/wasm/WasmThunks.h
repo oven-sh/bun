@@ -45,12 +45,11 @@ typedef MacroAssemblerCodeRef<JITThunkPtrTag> (*ThunkGenerator)(const AbstractLo
 
 // What three of the thunks below consist of. An image has its own copies (ImageStub).
 void emitThrowExceptionFromWasm(CCallHelpers&);
-// A jump to the code above follows.
-void emitPrepareToThrowStackOverflowFromWasm(CCallHelpers&);
+void emitThrowStackOverflowFromWasmPrologue(CCallHelpers&);
 void emitCatchInWasm(CCallHelpers&);
 
 MacroAssemblerCodeRef<JITThunkPtrTag> throwExceptionFromWasmThunkGenerator(const AbstractLocker&);
-MacroAssemblerCodeRef<JITThunkPtrTag> throwStackOverflowFromWasmThunkGenerator(const AbstractLocker&);
+MacroAssemblerCodeRef<JITThunkPtrTag> throwStackOverflowFromWasmPrologueThunkGenerator(const AbstractLocker&);
 MacroAssemblerCodeRef<JITThunkPtrTag> throwExceptionFromOMGThunkGenerator(const AbstractLocker&);
 
 MacroAssemblerCodeRef<JITThunkPtrTag> catchInWasmThunkGenerator(const AbstractLocker&);

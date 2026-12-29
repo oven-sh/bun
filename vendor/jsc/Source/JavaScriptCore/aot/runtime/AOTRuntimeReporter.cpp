@@ -20,6 +20,7 @@
 #include "AOTSort.h"
 #include "AOTStubDescriptor.h"
 #include "AOTVMState.h"
+#include "BuiltinNames.h"
 #include "JSCInlines.h"
 #include "LineColumn.h"
 #include "Options.h"
@@ -211,6 +212,8 @@ void RuntimeCounts::dump(PrintStream& out) const
             out.println(valueOf(counter), "\t", kindOf(counter), Wire::nameOf(counter));
     }
     out.println(m_vm.hasBytecodeIntrinsicRegistry() ? 1 : 0, "\tmade:BytecodeIntrinsicRegistry");
+    // Of the process, not of this VM: whether a name of a builtin was looked up by its text.
+    out.println(JSC::BuiltinNames::singleton().hasFilledSets() ? 1 : 0, "\tmade:TablesOfBuiltinNamesInProcess");
 
     Vector<Entry> countedOperations;
     for (unsigned index = 0; index < numberOfEntries; ++index) {

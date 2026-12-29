@@ -24,7 +24,6 @@ using Wire::AdmittedCode;
 using Wire::CheckSet;
 using Wire::CompileAction;
 using Wire::ExcludedCode;
-using Wire::ImageForm;
 using Wire::OutputOptions;
 using Wire::ReferenceWidth;
 using Wire::ReportSet;
@@ -59,15 +58,6 @@ constexpr bool isHardenedBuild = true;
 constexpr bool isHardenedBuild = false;
 #endif
 
-constexpr ImageForm imageFormOfThisRuntime()
-{
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    return ImageForm::PositionIndependent;
-#else
-    return ImageForm::Absolute;
-#endif
-}
-
 struct RecordedOptions {
     uint64_t targetFeatures { 0 };
     bool validates { false };
@@ -75,12 +65,11 @@ struct RecordedOptions {
     uint8_t architecture { 0 };
     uint8_t referenceWidth { 0 };
     uint8_t admittedCode { 0 };
-    uint8_t imageForm { static_cast<uint8_t>(imageFormOfThisRuntime()) };
+    uint8_t unused { 0 };
     bool verifiesFastPathAnswers { false };
     uint8_t reserved { 0 };
 
     bool useWideReferences() const { return referenceWidth == static_cast<uint8_t>(ReferenceWidth::Wide); }
-    ImageForm form() const { return static_cast<ImageForm>(imageForm); }
     AdmittedCode admitted() const { return static_cast<AdmittedCode>(admittedCode); }
 
     JS_EXPORT_PRIVATE bool isCompatibleWithProcess() const;

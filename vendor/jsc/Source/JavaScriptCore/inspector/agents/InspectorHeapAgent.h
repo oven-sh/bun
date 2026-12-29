@@ -30,6 +30,7 @@
 #include "InspectorAgentBase.h"
 #include "InspectorBackendDispatchers.h"
 #include "InspectorFrontendDispatchers.h"
+#include <wtf/BitVector.h>
 #include <wtf/CheckedRef.h>
 #include <wtf/Forward.h>
 #include <wtf/HashMap.h>
@@ -39,7 +40,6 @@
 #include <wtf/WeakRef.h>
 
 namespace JSC {
-class JSCell;
 class JSGlobalObject;
 struct HeapSnapshotNode;
 }
@@ -78,7 +78,8 @@ public:
     void didGarbageCollect(JSC::CollectionScope) final;
 
     // JSC::HeapSnapshotBuilder::Client
-    bool heapSnapshotBuilderIgnoreNode(const JSC::HeapSnapshotBuilder&, JSC::JSCell*) final;
+    NodeInclusion heapSnapshotBuilderNodeInclusion(const JSC::HeapSnapshotBuilder&, const JSC::HeapSnapshotNode&) final;
+    void heapSnapshotBuilderDidIncludeReachableNode(const JSC::HeapSnapshotBuilder&, const JSC::HeapSnapshotNode&) final;
 
 protected:
     // Stops this agent from using its VM's snapshot chain, and clears the chain if no other agent uses it.
@@ -88,9 +89,12 @@ protected:
 
     InspectorEnvironment& environment() const;
 
-    // Whether this agent's snapshots and heap object lookups include the cells of the given realm. Cells that
-    // belong to no realm are always included.
+    // Whether this agent's snapshots and heap object lookups include the cells of the given realm.
     virtual bool includesGlobalObject(JSC::JSGlobalObject&) const;
+
+    // Whether snapshots include a cell of no realm, such as a string, only once a cell of an included realm, or such a
+    // cell that an earlier snapshot included, reaches it.
+    virtual bool includesCellsOfNoRealmOnlyIfReachable() const { return false; }
 
     // Whether this agent reports garbage collections and takes snapshots. An agent that doesn't can still be enabled.
     virtual bool reportsHeap() const { return true; }
@@ -106,7 +110,7 @@ protected:
     virtual bool canShareSnapshotBuilds() const { return false; }
 
 private:
-    bool includesCell(JSC::JSCell&) const;
+    bool includesNode(const JSC::HeapSnapshotNode&) const;
     std::optional<JSC::HeapSnapshotNode> nodeForHeapObjectIdentifier(Protocol::ErrorString&, unsigned heapObjectIdentifier);
 
     const CheckedRef<InjectedScriptManager> m_injectedScriptManager;
@@ -125,6 +129,9 @@ private:
 
     // Filled while serializing a snapshot, which asks about every cell of the VM's snapshots.
     HashMap<JSC::JSGlobalObject*, bool> m_includedGlobalObjectsForSerialization;
+
+    // Keep including these in later snapshots, since the frontend treats a cell that is missing from one as collected.
+    BitVector m_includedNodeIdentifiersOfNoRealm;
 };
 
 } // namespace Inspector

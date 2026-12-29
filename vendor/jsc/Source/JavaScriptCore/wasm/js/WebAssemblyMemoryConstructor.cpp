@@ -55,7 +55,7 @@ JSWebAssemblyMemory* WebAssemblyMemoryConstructor::createMemoryFromDescriptor(JS
 
     Wasm::AddressType addressType; // default i32
     {
-        Identifier address = Identifier::fromString(vm, "address"_s);
+        Identifier address = Identifiers::addressAtom();
         JSValue addressTypeValue = memoryDescriptor->get(globalObject, address);
         RETURN_IF_EXCEPTION(throwScope, { });
         if (!addressTypeValue.isUndefined()) {
@@ -82,10 +82,10 @@ JSWebAssemblyMemory* WebAssemblyMemoryConstructor::createMemoryFromDescriptor(JS
 
     PageCount initialPageCount;
     {
-        Identifier initial = Identifier::fromString(vm, "initial"_s);
+        Identifier initial = Identifiers::initialAtom();
         JSValue initSizeValue = memoryDescriptor->get(globalObject, initial);
         RETURN_IF_EXCEPTION(throwScope, { });
-        Identifier minimum = Identifier::fromString(vm, "minimum"_s);
+        Identifier minimum = Identifiers::minimumAtom();
         JSValue minSizeValue = memoryDescriptor->get(globalObject, minimum);
         RETURN_IF_EXCEPTION(throwScope, { });
         if (!minSizeValue.isUndefined() && !initSizeValue.isUndefined()) {
@@ -109,7 +109,7 @@ JSWebAssemblyMemory* WebAssemblyMemoryConstructor::createMemoryFromDescriptor(JS
     {
         // In WebIDL, "present" means that [[Get]] result is undefined, not [[HasProperty]] result.
         // https://webidl.spec.whatwg.org/#idl-dictionaries
-        Identifier maximum = Identifier::fromString(vm, "maximum"_s);
+        Identifier maximum = Identifiers::maximumAtom();
         JSValue maxSizeValue = memoryDescriptor->get(globalObject, maximum);
         RETURN_IF_EXCEPTION(throwScope, { });
         if (!maxSizeValue.isUndefined()) {
@@ -133,7 +133,7 @@ JSWebAssemblyMemory* WebAssemblyMemoryConstructor::createMemoryFromDescriptor(JS
     // But we cannot send SharedArrayBuffer to the other workers, so it is not effective.
     MemorySharingMode sharingMode = MemorySharingMode::Default;
     if (Options::useWasmFaultSignalHandler()) [[likely]] {
-        JSValue sharedValue = memoryDescriptor->get(globalObject, Identifier::fromString(vm, "shared"_s));
+        JSValue sharedValue = memoryDescriptor->get(globalObject, Identifiers::sharedAtom());
         RETURN_IF_EXCEPTION(throwScope, { });
         bool shared = sharedValue.toBoolean(globalObject);
         RETURN_IF_EXCEPTION(throwScope, { });
@@ -204,7 +204,7 @@ Structure* WebAssemblyMemoryConstructor::createStructure(VM& vm, JSGlobalObject*
 void WebAssemblyMemoryConstructor::finishCreation(VM& vm, WebAssemblyMemoryPrototype* prototype)
 {
     Base::finishCreation(vm, 1, "Memory"_s, PropertyAdditionMode::WithoutStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 }
 
 WebAssemblyMemoryConstructor::WebAssemblyMemoryConstructor(VM& vm, Structure* structure)

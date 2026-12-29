@@ -13,7 +13,6 @@
 #include "AOTCompileOptionWords.h"
 #include "AOTIRParser.h"
 #include "AOTImageFormat.h"
-#include "AOTImageText.h"
 #include "AOTNumbering.h"
 #include "AOTProgramFile.h"
 #include "AOTSort.h"
@@ -196,7 +195,6 @@ TestImage TestBuild::build(Vector<CompiledCode>&& code)
     result.bytes = AlignedBytes(result.built.image.span());
     result.built.image.clear();
     std::span<const uint8_t> bytes = std::as_const(result.bytes).span();
-    relocateImage(result.bytes.span(), std::bit_cast<uintptr_t>(bytes.data()));
     AOT_TEST_CHECK(Image::check(bytes, testIdentity) == Wire::ImageVerdict::Accepted);
     const ImageHeader& header = *reinterpret_cast<const ImageHeader*>(bytes.data());
     result.image = Image::create(bytes, bytes.data() + header.codeOffset);

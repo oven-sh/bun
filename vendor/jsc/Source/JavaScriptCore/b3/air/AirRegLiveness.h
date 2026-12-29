@@ -64,7 +64,7 @@ public:
         {
         }
 
-        const RegisterSet& live() const
+        const RegisterSet& live() const LIFETIME_BOUND
         {
             return m_workset;
         }

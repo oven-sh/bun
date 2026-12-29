@@ -59,10 +59,10 @@ inline TriState taintednessToTriState(SourceTaintedOrigin origin)
 
 enum class SourceTaintKind : uint8_t {
     ScriptTrackingPrivacy,
-    PrevalentDomain,
+    ThirdParty,
 };
 
-static constexpr std::array allSourceTaintKinds { SourceTaintKind::ScriptTrackingPrivacy, SourceTaintKind::PrevalentDomain };
+static constexpr std::array allSourceTaintKinds { SourceTaintKind::ScriptTrackingPrivacy, SourceTaintKind::ThirdParty };
 
 class SourceTaintedness {
 public:
@@ -113,8 +113,8 @@ JS_EXPORT_PRIVATE SourceTaintedness computeNewSourceTaintednessFromStack(VM&, Ca
 
 JS_EXPORT_PRIVATE String sourceTaintedOriginToString(SourceTaintedOrigin taintedness);
 
-JS_EXPORT_PRIVATE void markSourceAsPrevalentDomainTainted(VM&, SourceProvider&);
-JS_EXPORT_PRIVATE bool isPrevalentDomainTaintedCodeOnStack(VM&, CallFrame*);
+JS_EXPORT_PRIVATE void markSourceAsThirdPartyTainted(VM&, SourceProvider&);
+JS_EXPORT_PRIVATE bool isThirdPartyTaintedCodeOnStack(VM&, CallFrame*);
 
 }
 

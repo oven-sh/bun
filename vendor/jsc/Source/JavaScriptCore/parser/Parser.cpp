@@ -329,7 +329,7 @@ std::expected<typename Parser<LexerType>::ParseInnerResult, String> Parser<Lexer
     scope->finalizeLexicalEnvironment();
 
     if (isGeneratorWrapperParseMode(parseMode) || isAsyncFunctionOrAsyncGeneratorWrapperParseMode(parseMode)) {
-        if (scope->usesEval() || scope->usedVariablesContains(m_vm.propertyNames->arguments.impl()))
+        if (scope->usesEval() || scope->usedVariablesContains(Identifiers::argumentsAtom().impl()))
             context.propagateArgumentsUse();
     }
 
@@ -337,7 +337,7 @@ std::expected<typename Parser<LexerType>::ParseInnerResult, String> Parser<Lexer
     if (scope->shadowsArguments())
         features |= ShadowsArgumentsFeature;
     if (m_seenTaggedTemplateInNonReparsingFunctionMode)
-        features |= NoEvalCacheFeature;
+        features |= TaggedTemplateFeature;
     if (scope->hasNonSimpleParameterList())
         features |= NonSimpleParameterListFeature;
     if (scope->usesImportMeta())
@@ -356,7 +356,7 @@ std::expected<typename Parser<LexerType>::ParseInnerResult, String> Parser<Lexer
         auto& closedVariableCandidates = scope->closedVariableCandidates();
         for (UniquedStringImpl* candidate : closedVariableCandidates) {
             // FIXME: We allow async to leak because it appearing as a closed variable is a side effect of trying to parse async arrow functions.
-            if (!lexicalVariables.contains(candidate) && !varDeclarations.contains(candidate) && !candidate->isSymbol() && candidate != m_vm.propertyNames->async.impl()) {
+            if (!lexicalVariables.contains(candidate) && !varDeclarations.contains(candidate) && !candidate->isSymbol() && candidate != Identifiers::asyncAtom().impl()) {
                 dataLog("Bad global capture in builtin: '", candidate, "'\n");
                 dataLog(m_source->view());
                 CRASH();
@@ -431,16 +431,16 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseSourceEl
         if (shouldCheckForUseStrict) {
             if (directive) {
                 // "use strict" must be the exact literal without escape sequences or line continuation.
-                if (directiveLiteralLength == lengthOfUseStrictLiteral && m_vm.propertyNames->useStrictIdentifier.impl() == directive) {
+                if (directiveLiteralLength == lengthOfUseStrictLiteral && Identifiers::useStrictAtom().impl() == directive) {
                     setStrictMode();
                     shouldCheckForUseStrict = false; // We saw "use strict", there is no need to keep checking for it.
                     if (!isValidStrictMode()) {
                         if (m_parserState.lastFunctionName) {
-                            semanticFailIfTrue(m_vm.propertyNames->arguments.impl() == m_parserState.lastFunctionName, "Cannot name a function 'arguments' in strict mode");
-                            semanticFailIfTrue(m_vm.propertyNames->eval.impl() == m_parserState.lastFunctionName, "Cannot name a function 'eval' in strict mode");
+                            semanticFailIfTrue(Identifiers::argumentsAtom().impl() == m_parserState.lastFunctionName, "Cannot name a function 'arguments' in strict mode");
+                            semanticFailIfTrue(Identifiers::evalAtom().impl() == m_parserState.lastFunctionName, "Cannot name a function 'eval' in strict mode");
                         }
-                        semanticFailIfTrue(hasDeclaredVariable(m_vm.propertyNames->arguments.impl()), "Cannot declare a variable named 'arguments' in strict mode");
-                        semanticFailIfTrue(hasDeclaredVariable(m_vm.propertyNames->eval.impl()), "Cannot declare a variable named 'eval' in strict mode");
+                        semanticFailIfTrue(hasDeclaredVariable(Identifiers::argumentsAtom().impl()), "Cannot declare a variable named 'arguments' in strict mode");
+                        semanticFailIfTrue(hasDeclaredVariable(Identifiers::evalAtom().impl()), "Cannot declare a variable named 'eval' in strict mode");
                         semanticFailIfTrue(currentScope()->hasNonSimpleParameterList(), "'use strict' directive not allowed inside a function with a non-simple parameter list");
                         semanticFailIfFalse(isValidStrictMode(), "Invalid parameters or function name in strict mode");
                     }
@@ -771,7 +771,7 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseSingleFu
         statement = parseFunctionDeclaration(context, FunctionDeclarationType::Declaration, ExportType::NotExported, DeclarationDefaultContext::Standard, functionConstructorParametersEndPosition);
         break;
     case IDENT:
-        if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[likely]] {
+        if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[likely]] {
             unsigned functionStart = m_token.m_startPosition;
             next();
             failIfFalse(match(FUNCTION) && !m_lexer->hasLineTerminatorBeforeToken(), "Cannot parse the async function");
@@ -845,7 +845,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseStatementList
         [[fallthrough]];
     case IDENT:
         if (Options::useExplicitResourceManagement()
-            && m_token.m_data.ident == m_vm.propertyNames->usingIdentifier.impl()
+            && m_token.m_data.ident == Identifiers::usingAtom().impl()
             && !m_token.m_data.escaped) [[unlikely]] {
             SavePoint savePoint = createSavePoint(context);
             next();
@@ -859,7 +859,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseStatementList
             }
             restoreSavePoint(context, savePoint);
         }
-        if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[unlikely]] {
+        if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[unlikely]] {
             // Eagerly parse as AsyncFunctionDeclaration. This is the uncommon case,
             // but could be mistakenly parsed as an AsyncFunctionExpression.
             SavePoint savePoint = createSavePoint(context);
@@ -881,7 +881,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseStatementList
             next();
             if (!m_lexer->hasLineTerminatorBeforeToken()
                 && match(IDENT)
-                && m_token.m_data.ident == m_vm.propertyNames->usingIdentifier.impl()
+                && m_token.m_data.ident == Identifiers::usingAtom().impl()
                 && !m_token.m_data.escaped) {
                 next();
                 if (!m_lexer->hasLineTerminatorBeforeToken() && matchSpecIdentifier()) {
@@ -1015,7 +1015,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseVariableDecl
         } else
             next();
         if (!head && declarationType == DeclarationType::AwaitUsingDeclaration) {
-            ASSERT(match(IDENT) && m_token.m_data.ident == m_vm.propertyNames->usingIdentifier.impl());
+            ASSERT(match(IDENT) && m_token.m_data.ident == Identifiers::usingAtom().impl());
             next();
         }
         if (head) {
@@ -1098,7 +1098,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseVariableDecl
             }
             failIfFalse(pattern, "Cannot parse this destructuring pattern");
             hasInitializer = match(EQUAL);
-            failIfTrue(!hasInitializer && (declarationListContext == VarDeclarationContext || (!match(INTOKEN) && !matchContextualKeyword(m_vm.propertyNames->of.impl()))), "Expected an initializer in destructuring variable declaration");
+            failIfTrue(!hasInitializer && (declarationListContext == VarDeclarationContext || (!match(INTOKEN) && !matchContextualKeyword(Identifiers::ofAtom().impl()))), "Expected an initializer in destructuring variable declaration");
             lastPattern = pattern;
             if (hasInitializer) {
                 next(TreeBuilder::DontBuildStrings); // consume '='
@@ -1251,7 +1251,7 @@ template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseOb
 
     semanticFailIfTrue(!element || !context.isAssignmentLocation(element), "Invalid destructuring assignment target");
     if (strictMode() && m_parserState.lastIdentifier && context.isResolve(element)) {
-        bool isEvalOrArguments = m_vm.propertyNames->eval.impl() == m_parserState.lastIdentifier || m_vm.propertyNames->arguments.impl() == m_parserState.lastIdentifier;
+        bool isEvalOrArguments = Identifiers::evalAtom().impl() == m_parserState.lastIdentifier || Identifiers::argumentsAtom().impl() == m_parserState.lastIdentifier;
         failIfTrue(isEvalOrArguments, "Cannot modify '", m_parserState.lastIdentifier, "' in strict mode");
     }
 
@@ -1277,7 +1277,7 @@ template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseAs
     semanticFailIfFalse(element && context.isAssignmentLocation(element), "Invalid destructuring assignment target");
 
     if (strictMode() && m_parserState.lastIdentifier && context.isResolve(element)) {
-        bool isEvalOrArguments = m_vm.propertyNames->eval.impl() == m_parserState.lastIdentifier || m_vm.propertyNames->arguments.impl() == m_parserState.lastIdentifier;
+        bool isEvalOrArguments = Identifiers::evalAtom().impl() == m_parserState.lastIdentifier || Identifiers::argumentsAtom().impl() == m_parserState.lastIdentifier;
         failIfTrueIfStrict(isEvalOrArguments, "Cannot modify '", m_parserState.lastIdentifier, "' in strict mode");
     }
 
@@ -1430,11 +1430,9 @@ template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseDe
                     semanticFailIfTrue(escapedKeyword, "Cannot use abbreviated destructuring syntax for keyword '", propertyName, "'");
                     semanticFailIfTrue(isDisallowedIdentifierAwait(identifierToken), "Cannot use 'await' as a ", destructuringKindToVariableKindName(kind), " ", disallowedIdentifierAwaitReason());
                     if (kind == DestructuringKind::DestructureToExpressions) {
-                        bool isEvalOrArguments = m_vm.propertyNames->eval.impl() == propertyName || m_vm.propertyNames->arguments.impl() == propertyName;
+                        bool isEvalOrArguments = Identifiers::evalAtom().impl() == propertyName || Identifiers::argumentsAtom().impl() == propertyName;
                         failIfTrueIfStrict(isEvalOrArguments, "Cannot modify '", propertyName, "' in strict mode");
-
-                        if (match(EQUAL))
-                            currentScope()->useVariable(propertyName, m_vm.propertyNames->eval.impl() == propertyName);
+                        currentScope()->useVariable(propertyName, Identifiers::evalAtom().impl() == propertyName);
                     }
                     innerPattern = createBindingPattern(context, kind, exportType, propertyName, identifierToken, bindingContext, duplicateIdentifier);
                 }
@@ -1560,21 +1558,21 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseForStatement(
     bool isVarDeclaration = match(VAR);
     bool isConstDeclaration = match(CONSTTOKEN);
     bool isAsyncOf = false;
-    if (matchContextualKeyword(m_vm.propertyNames->async.impl())) {
+    if (matchContextualKeyword(Identifiers::asyncAtom().impl())) {
         LexerState lexerState = internalSaveLexerState();
         next();
-        isAsyncOf = matchContextualKeyword(m_vm.propertyNames->of.impl());
+        isAsyncOf = matchContextualKeyword(Identifiers::ofAtom().impl());
         restoreLexerState(lexerState);
     }
     bool isUsingDeclaration = false;
     bool isAwaitUsingDeclaration = false;
     if (Options::useExplicitResourceManagement() && match(IDENT)
-        && m_token.m_data.ident == m_vm.propertyNames->usingIdentifier.impl()
+        && m_token.m_data.ident == Identifiers::usingAtom().impl()
         && !m_token.m_data.escaped) {
         SavePoint savePoint = createSavePoint(context);
         next();
         if (!m_lexer->hasLineTerminatorBeforeToken() && matchSpecIdentifier()) {
-            if (matchContextualKeyword(m_vm.propertyNames->of.impl())) {
+            if (matchContextualKeyword(Identifiers::ofAtom().impl())) {
                 // "for (using of ..." - the spec has [lookahead != `using` `of`] on ForDeclaration,
                 // so this is only a using declaration if 'of' is a binding name with an initializer.
                 // "for (using of = init; ...)" -> using declaration, 'of' is binding name
@@ -1594,7 +1592,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseForStatement(
         next();
         if (!m_lexer->hasLineTerminatorBeforeToken()
             && match(IDENT)
-            && m_token.m_data.ident == m_vm.propertyNames->usingIdentifier.impl()
+            && m_token.m_data.ident == Identifiers::usingAtom().impl()
             && !m_token.m_data.escaped) {
             next();
             // Note: unlike sync `using`, there is no [lookahead != `of`] constraint for `await using`,
@@ -1678,7 +1676,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseForStatement(
         JSTextPosition inLocation = tokenStartPosition();
         bool isOfEnumeration = false;
         if (!match(INTOKEN)) {
-            failIfFalse(matchContextualKeyword(m_vm.propertyNames->of.impl()), "Expected either 'in' or 'of' in enumeration syntax");
+            failIfFalse(matchContextualKeyword(Identifiers::ofAtom().impl()), "Expected either 'in' or 'of' in enumeration syntax");
             isOfEnumeration = true;
             next();
         } else {
@@ -1725,7 +1723,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseForStatement(
         if (match(OPENBRACE) || match(OPENBRACKET)) {
             SavePoint savePoint = createSavePoint(context);
             pattern = tryParseDestructuringPatternExpression(context, AssignmentContext::AssignmentExpression);
-            if (pattern && (match(INTOKEN) || matchContextualKeyword(m_vm.propertyNames->of.impl())))
+            if (pattern && (match(INTOKEN) || matchContextualKeyword(Identifiers::ofAtom().impl())))
                 goto enumerationLoop;
             pattern = TreeDestructuringPattern(0);
             restoreSavePoint(context, savePoint);
@@ -1733,7 +1731,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseForStatement(
         m_allowsIn = false;
         if (isAsyncOf && isAwaitFor) {
             next();
-            decls = createResolveAndUseVariable(context, m_vm.propertyNames->async.impl(), false, declsStart, declLocation);
+            decls = createResolveAndUseVariable(context, Identifiers::asyncAtom().impl(), false, declsStart, declLocation);
         } else
             decls = parseExpression(context);
         m_allowsIn = true;
@@ -1781,7 +1779,7 @@ enumerationLoop:
     bool isOfEnumeration = false;
     JSTextPosition inLocation = tokenStartPosition();
     if (!match(INTOKEN)) {
-        failIfFalse(matchContextualKeyword(m_vm.propertyNames->of.impl()), "Expected either 'in' or 'of' in enumeration syntax");
+        failIfFalse(matchContextualKeyword(Identifiers::ofAtom().impl()), "Expected either 'in' or 'of' in enumeration syntax");
         failIfTrue(isLetIdentifier, "The left hand side of a for-of statement cannot start with 'let'");
         failIfTrue(isAsyncOf && !isAwaitFor, "The left hand side of a for-of statement cannot be 'async'");
         isOfEnumeration = true;
@@ -1790,6 +1788,8 @@ enumerationLoop:
         failIfFalse(!isAwaitFor, "Expected 'of' in for-await syntax");
         next();
     }
+
+    failIfTrueIfStrict(decls && context.isResolve(decls) && isEvalOrArguments(m_parserState.lastIdentifier), "Cannot modify '", m_parserState.lastIdentifier, "' in strict mode");
 
     // While for-in uses Expression, for-of / for-await-of use AssignmentExpression.
     // https://tc39.es/ecma262/#sec-for-in-and-for-of-statements
@@ -1835,14 +1835,8 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseBreakStatemen
     JSTextPosition end = tokenEndPosition();
     next();
 
-    std::optional<bool> isBreakValid;
-    if (currentScope()->isStaticBlock()) [[unlikely]] {
-        isBreakValid = breakIsValid();
-        semanticFailIfTrue(!currentScope()->breakIsValid() && !isBreakValid.value(), "'break' cannot cross static block boundary");
-    }
-
     if (autoSemiColon()) {
-        semanticFailIfFalse(isBreakValid.value_or(breakIsValid()), "'break' is only valid inside a switch or loop statement");
+        semanticFailIfFalse(breakIsValid(), currentScope()->isStaticBlock() ? "'break' cannot cross static block boundary" : "'break' is only valid inside a switch or loop statement");
         return context.createBreakStatement(location, nullptr, start, end);
     }
     failIfFalse(matchSpecIdentifier(), "Expected an identifier as the target for a break statement");
@@ -2593,13 +2587,13 @@ template <class TreeBuilder> typename TreeBuilder::FormalParameterList Parser<Le
     };
 
     // @generator
-    addParameter(m_vm.propertyNames->generatorPrivateName.impl());
+    addParameter(Identifiers::generatorPrivateName().impl());
     // @generatorState
-    addParameter(m_vm.propertyNames->generatorStatePrivateName.impl());
+    addParameter(Identifiers::generatorStatePrivateName().impl());
     // @generatorValue
-    addParameter(m_vm.propertyNames->generatorValuePrivateName.impl());
+    addParameter(Identifiers::generatorValuePrivateName().impl());
     // @generatorResumeMode
-    addParameter(m_vm.propertyNames->generatorResumeModePrivateName.impl());
+    addParameter(Identifiers::generatorResumeModePrivateName().impl());
 
     return parameters;
 }
@@ -2631,7 +2625,7 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
     JSTokenLocation startLocation;
     FunctionBodyType functionBodyType;
 
-    // Per function, so the SourceProviderCache can replay it for a skipped body (it decides the enclosing code's NoEvalCacheFeature).
+    // Per function, so the SourceProviderCache can replay it for a skipped body (it decides the enclosing code's TaggedTemplateFeature).
     bool enclosingCodeContainsTaggedTemplate = std::exchange(m_seenTaggedTemplateInNonReparsingFunctionMode, false);
     auto propagateContainsTaggedTemplate = makeScopeExit([&] {
         m_seenTaggedTemplateInNonReparsingFunctionMode |= enclosingCodeContainsTaggedTemplate;
@@ -2664,10 +2658,22 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
 
             SuperBinding functionSuperBinding = adjustSuperBindingForBaseConstructor(constructorKind, expectedSuperBinding, mode, cachedInfo->needsSuperBinding, cachedInfo->usesEval, cachedInfo->innerArrowFunctionFeatures);
 
+#if USE(BUN_JSC_ADDITIONS)
+            // Whether a function is in a `with` scope is a fact of the code around it, and one provider can be parsed for a
+            // scope extension of the global object one time and without one another time. So the taint is the one that
+            // this function's scope inherited in this parse, not the one of the parse that filled the cache. Strict mode
+            // stays the cache's: its directive can be in the body that is skipped here.
+            LexicallyScopedFeatures featuresOfSkippedFunction = static_cast<LexicallyScopedFeatures>((cachedInfo->lexicallyScopedFeatures() & ~TaintedByWithScopeLexicallyScopedFeature) | (functionScope->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature));
+#endif
+
             functionInfo.body = context.createFunctionMetadata(
                 startLocation, endLocation, functionStart,
                 functionNameStart, parametersStart, static_cast<ImplementationVisibility>(cachedInfo->implementationVisibility),
+#if USE(BUN_JSC_ADDITIONS)
+                featuresOfSkippedFunction, constructorKind, functionSuperBinding,
+#else
                 cachedInfo->lexicallyScopedFeatures(), constructorKind, functionSuperBinding,
+#endif
                 cachedInfo->parameterCount,
                 mode, functionBodyType == ArrowFunctionBodyExpression);
             functionInfo.endOffset = cachedInfo->endFunctionOffset;
@@ -2832,7 +2838,7 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
     });
     if (!nonLocalCapturesFromParameterExpressions.isEmpty())
         parentScope->collectFreeVariablesFrom(functionScope.scope(), TreeBuilder::NeedsFreeVariableInfo);
-    if (functionScope->isArrowFunction() && nonLocalCapturesFromParameterExpressions.contains(m_vm.propertyNames->arguments.impl()))
+    if (functionScope->isArrowFunction() && nonLocalCapturesFromParameterExpressions.contains(Identifiers::argumentsAtom().impl()))
         functionScope->setInnerArrowFunctionUsesArguments();
 
     auto performParsingFunctionBody = [&] {
@@ -2872,9 +2878,9 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
     if (functionScope->strictMode() && requirements != FunctionNameRequirements::Unnamed) {
         ASSERT(requirements != FunctionNameRequirements::Named || functionInfo.name);
         RELEASE_ASSERT(SourceParseModeSet(SourceParseMode::NormalFunctionMode, SourceParseMode::MethodMode, SourceParseMode::ArrowFunctionMode, SourceParseMode::GeneratorBodyMode, SourceParseMode::GeneratorWrapperFunctionMode, SourceParseMode::ClassStaticBlockMode).contains(mode) || isAsyncFunctionOrAsyncGeneratorWrapperParseMode(mode));
-        semanticFailIfTrue(m_vm.propertyNames->arguments.impl() == functionInfo.name, "'", functionInfo.name, "' is not a valid function name in strict mode");
-        semanticFailIfTrue(m_vm.propertyNames->eval.impl() == functionInfo.name, "'", functionInfo.name, "' is not a valid function name in strict mode");
-        semanticFailIfTrue(isStrictModeReservedWord(m_vm, functionInfo.name), "'", functionInfo.name, "' is not a valid function name in strict mode");
+        semanticFailIfTrue(Identifiers::argumentsAtom().impl() == functionInfo.name, "'", functionInfo.name, "' is not a valid function name in strict mode");
+        semanticFailIfTrue(Identifiers::evalAtom().impl() == functionInfo.name, "'", functionInfo.name, "' is not a valid function name in strict mode");
+        semanticFailIfTrue(isStrictModeReservedWord(functionInfo.name), "'", functionInfo.name, "' is not a valid function name in strict mode");
     }
 
     JSTokenLocation location = m_token.location();
@@ -2980,7 +2986,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseFunctionDecla
         //
         // In this case, we use "*default*" as this function declaration's name.
         requirements = FunctionNameRequirements::None;
-        functionInfo.name = m_vm.propertyNames->starDefaultPrivateName.impl();
+        functionInfo.name = Identifiers::starDefaultPrivateName().impl();
     }
 
     failIfFalse((parseFunctionInfo(context, requirements, true, ConstructorKind::None, SuperBinding::NotNeeded, functionStart, functionInfo, FunctionDefinitionType::Declaration, functionConstructorParametersEndPosition)), "Cannot parse this function");
@@ -3051,7 +3057,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseAsyncFunction
         //
         // In this case, we use "*default*" as this function declaration's name.
         requirements = FunctionNameRequirements::None;
-        functionInfo.name = m_vm.propertyNames->starDefaultPrivateName.impl();
+        functionInfo.name = Identifiers::starDefaultPrivateName().impl();
     }
 
     failIfFalse((parseFunctionInfo(context, requirements, true, ConstructorKind::None, SuperBinding::NotNeeded, functionStart, functionInfo, FunctionDefinitionType::Declaration, functionConstructorParametersEndPosition)), "Cannot parse this async function");
@@ -3095,7 +3101,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseClassDeclarat
         //
         // In this case, we use "*default*" as this class declaration's name.
         requirements = FunctionNameRequirements::None;
-        info.className = m_vm.propertyNames->starDefaultPrivateName.impl();
+        info.className = Identifiers::starDefaultPrivateName().impl();
     }
 
     TreeClassExpression classExpr = parseClass(context, requirements, info);
@@ -3199,7 +3205,7 @@ template <class TreeBuilder> TreeClassExpression Parser<LexerType>::parseClass(T
         ClassElementTag tag = ClassElementTag::Instance;
         SourceParseMode parseMode = SourceParseMode::MethodMode;
         auto type = PropertyNode::Constant;
-        if (match(RESERVED_IF_STRICT) && m_token.m_data.ident == m_vm.propertyNames->staticKeyword.impl()) {
+        if (match(RESERVED_IF_STRICT) && m_token.m_data.ident == Identifiers::staticAtom().impl()) {
             SavePoint savePoint = createSavePoint(context);
             next();
             if (match(OPENPAREN) || match(SEMICOLON) || match(EQUAL) || match(CLOSEBRACE)) {
@@ -3214,8 +3220,7 @@ template <class TreeBuilder> TreeClassExpression Parser<LexerType>::parseClass(T
         }
 
         // FIXME: Figure out a way to share more code with parseProperty.
-        const CommonIdentifiers& propertyNames = *m_vm.propertyNames;
-        UniquedStringImpl* ident = nullptr;
+            UniquedStringImpl* ident = nullptr;
         TreeExpression computedPropertyName = 0;
         bool isGetter = false;
         bool isSetter = false;
@@ -3237,12 +3242,12 @@ parseMethod:
             break;
         case ESCAPED_KEYWORD:
         case IDENT:
-            if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[unlikely]] {
+            if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[unlikely]] {
                 if (!isGeneratorMethodParseMode(parseMode) && !isAsyncMethodParseMode(parseMode)) {
                     next();
                     // We match SEMICOLON and CLOSEBRACE as special cases for a field called 'async' without initializer.
                     if (match(OPENPAREN) || match(COLON) || match(SEMICOLON) || match(EQUAL) || match(CLOSEBRACE) || m_lexer->hasLineTerminatorBeforeToken()) {
-                        ident = m_vm.propertyNames->async.impl();
+                        ident = Identifiers::asyncAtom().impl();
                         break;
                     }
                     if (consume(TIMES)) [[unlikely]]
@@ -3259,8 +3264,8 @@ parseMethod:
             ASSERT(ident);
             next();
             if (parseMode == SourceParseMode::MethodMode && !escaped && (matchIdentifierOrKeyword() || match(STRING) || match(DOUBLE) || match(INTEGER) || match(BIGINT) || match(OPENBRACKET) || match(PRIVATENAME))) {
-                isGetter = ident == propertyNames.get.impl();
-                isSetter = ident == propertyNames.set.impl();
+                isGetter = ident == Identifiers::getAtom().impl();
+                isSetter = ident == Identifiers::setAtom().impl();
             }
             break;
         }
@@ -3285,7 +3290,7 @@ parseMethod:
             next();
             if (match(OPENPAREN)) {
                 semanticFailIfTrue(classScope->declarePrivateMethod(ident, tag) & DeclarationResult::InvalidDuplicateDeclaration, "Cannot declare private method twice");
-                semanticFailIfTrue(ident == propertyNames.constructorPrivateField.impl(), "Cannot declare a private method named '#constructor'");
+                semanticFailIfTrue(ident == Identifiers::constructorPrivateFieldAtom().impl(), "Cannot declare a private method named '#constructor'");
 
                 if (tag == ClassElementTag::Static)
                     declaresStaticPrivateMethod = true;
@@ -3339,17 +3344,17 @@ parseMethod:
         } else if (!match(OPENPAREN) && parseMode == SourceParseMode::MethodMode) {
             ASSERT(!isGetter && !isSetter);
             if (ident) {
-                semanticFailIfTrue(ident == propertyNames.constructor.impl(), "Cannot declare class field named 'constructor'");
-                semanticFailIfTrue(ident == propertyNames.constructorPrivateField.impl(), "Cannot declare private class field named '#constructor'");
+                semanticFailIfTrue(ident == Identifiers::constructorAtom().impl(), "Cannot declare class field named 'constructor'");
+                semanticFailIfTrue(ident == Identifiers::constructorPrivateFieldAtom().impl(), "Cannot declare private class field named '#constructor'");
                 if (tag == ClassElementTag::Static)
-                    semanticFailIfTrue(ident == propertyNames.prototype.impl(), "Cannot declare a static field named 'prototype'");
+                    semanticFailIfTrue(ident == Identifiers::prototypeAtom().impl(), "Cannot declare a static field named 'prototype'");
             }
 
             if (computedPropertyName) {
                 if (tag == ClassElementTag::Instance)
-                    ident = m_parserArena.identifierArena().makePrivateIdentifier(m_vm, instanceComputedNamePrefix, nextInstanceComputedFieldID++);
+                    ident = m_parserArena.identifierArena().makePrivateIdentifier(instanceComputedNamePrefix, nextInstanceComputedFieldID++);
                 else
-                    ident = m_parserArena.identifierArena().makePrivateIdentifier(m_vm, staticComputedNamePrefix, nextStaticComputedFieldID++);
+                    ident = m_parserArena.identifierArena().makePrivateIdentifier(staticComputedNamePrefix, nextStaticComputedFieldID++);
                 DeclarationResultMask declarationResult = classScope->declareLexicalVariable(ident, true);
                 ASSERT_UNUSED(declarationResult, declarationResult == DeclarationResult::Valid);
                 classScope->useVariable(ident, false);
@@ -3382,13 +3387,13 @@ parseMethod:
             DepthManager statementDepth(&m_statementDepth);
             m_statementDepth = 0;
             failIfFalse(parseBlockStatement(context, BlockType::StaticBlock), "Cannot parse class static block");
-            auto* symbolImpl = std::bit_cast<SymbolImpl*>(m_vm.propertyNames->builtinNames().staticInitializerBlockPrivateName().impl());
+            auto* symbolImpl = std::bit_cast<SymbolImpl*>(Identifiers::staticInitializerBlockPrivateName().impl());
             ident = m_parserArena.identifierArena().makeIdentifier(const_cast<VM&>(m_vm), symbolImpl);
             property = context.createProperty(ident, type, SuperBinding::Needed, tag);
             classScope->markLastUsedVariablesSetAsCaptured(usedVariablesSize);
         } else {
             ParserFunctionInfo<TreeBuilder> methodInfo;
-            bool isConstructor = tag == ClassElementTag::Instance && ident == propertyNames.constructor.impl();
+            bool isConstructor = tag == ClassElementTag::Instance && ident == Identifiers::constructorAtom().impl();
             semanticFailIfTrue(isConstructor && parseMode != SourceParseMode::MethodMode,
                 "Cannot declare ", stringArticleForFunctionMode(parseMode), stringForFunctionMode(parseMode), " named 'constructor'");
 
@@ -3403,7 +3408,7 @@ parseMethod:
                 continue;
             }
 
-            semanticFailIfTrue(tag == ClassElementTag::Static && methodInfo.name && methodInfo.name == propertyNames.prototype.impl(),
+            semanticFailIfTrue(tag == ClassElementTag::Static && methodInfo.name && methodInfo.name == Identifiers::prototypeAtom().impl(),
                 "Cannot declare a static method named 'prototype'");
 
             if (computedPropertyName)
@@ -3423,14 +3428,14 @@ parseMethod:
 
     if (declaresPrivateMethod || declaresPrivateAccessor || declaresStaticPrivateMethod || declaresStaticPrivateAccessor) {
         {
-            Identifier privateBrandIdentifier = m_vm.propertyNames->builtinNames().privateBrandPrivateName();
+            Identifier privateBrandIdentifier = Identifiers::privateBrandPrivateName();
             DeclarationResultMask declarationResult = classScope->declareLexicalVariable(privateBrandIdentifier.impl(), true);
             ASSERT_UNUSED(declarationResult, declarationResult == DeclarationResult::Valid);
             classScope->useVariable(privateBrandIdentifier.impl(), false);
             classScope->addClosedVariableCandidateUnconditionally(privateBrandIdentifier.impl());
         }
         {
-            Identifier privateClassBrandIdentifier = m_vm.propertyNames->builtinNames().privateClassBrandPrivateName();
+            Identifier privateClassBrandIdentifier = Identifiers::privateClassBrandPrivateName();
             DeclarationResultMask declarationResult = classScope->declareLexicalVariable(privateClassBrandIdentifier.impl(), true);
             ASSERT_UNUSED(declarationResult, declarationResult == DeclarationResult::Valid);
             classScope->useVariable(privateClassBrandIdentifier.impl(), false);
@@ -3477,7 +3482,7 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseClassFie
             JSTextPosition startPosition = tokenStartPosition();
             unsigned expressionStart = tokenStart();
 
-            ASSERT(match(RESERVED_IF_STRICT) && m_token.m_data.ident == m_vm.propertyNames->staticKeyword.impl());
+            ASSERT(match(RESERVED_IF_STRICT) && m_token.m_data.ident == Identifiers::staticAtom().impl());
             next();
 
             ParserFunctionInfo<TreeBuilder> functionInfo;
@@ -3626,7 +3631,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExpressionSta
         break;
     }
     case IDENT:
-        if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[unlikely]] {
+        if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[unlikely]] {
             SavePoint savePoint = createSavePoint(context);
             next();
             failIfTrue(match(FUNCTION) && !m_lexer->hasLineTerminatorBeforeToken(), "Cannot use async function declaration in single-statement context");
@@ -3749,10 +3754,10 @@ template <class TreeBuilder> typename TreeBuilder::ImportSpecifier Parser<LexerT
         // e.g.
         //     * as namespace
         ASSERT(match(TIMES));
-        importedName = m_vm.propertyNames->starNamespacePrivateName.impl();
+        importedName = Identifiers::starNamespacePrivateName().impl();
         next();
 
-        failIfFalse(matchContextualKeyword(m_vm.propertyNames->as.impl()), "Expected 'as' before imported binding name");
+        failIfFalse(matchContextualKeyword(Identifiers::asAtom().impl()), "Expected 'as' before imported binding name");
         next();
 
         failIfFalse(matchSpecIdentifier(), "Expected a variable name for the import declaration");
@@ -3779,7 +3784,7 @@ template <class TreeBuilder> typename TreeBuilder::ImportSpecifier Parser<LexerT
             failIfTrue(hasUnpairedSurrogate(StringView { localName }), "Expected a well-formed-unicode string for the module export name");
         next();
 
-        bool useAs = matchContextualKeyword(m_vm.propertyNames->as.impl());
+        bool useAs = matchContextualKeyword(Identifiers::asAtom().impl());
         if (isModuleExportName)
             failIfFalse(useAs, "Expected 'as' after the module export name string");
         if (useAs) {
@@ -3799,7 +3804,7 @@ template <class TreeBuilder> typename TreeBuilder::ImportSpecifier Parser<LexerT
         ASSERT(matchSpecIdentifier());
         localNameToken = m_token;
         localName = m_token.m_data.ident;
-        importedName = specifierType == ImportSpecifierType::SourceImport ? m_vm.propertyNames->starSourcePrivateName.impl() : m_vm.propertyNames->defaultKeyword.impl();
+        importedName = specifierType == ImportSpecifierType::SourceImport ? Identifiers::starSourcePrivateName().impl() : Identifiers::defaultAtom().impl();
         next();
         break;
     }
@@ -3873,7 +3878,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseImportDeclara
     }
 
     bool isFinishedParsingImport = false;
-    if (Options::useImportDefer() && matchContextualKeyword(m_vm.propertyNames->deferKeyword.impl())) [[unlikely]] {
+    if (Options::useImportDefer() && matchContextualKeyword(Identifiers::deferAtom().impl())) [[unlikely]] {
         SavePoint deferSavePoint = createSavePoint(context);
         next();
         if (match(TIMES)) {
@@ -3882,17 +3887,17 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseImportDeclara
         } else
             // import defer FromClause ;
             restoreSavePoint(context, deferSavePoint);
-    } else if (Options::useSourcePhaseImports() && matchContextualKeyword(m_vm.propertyNames->source.impl())) [[unlikely]] {
+    } else if (Options::useSourcePhaseImports() && matchContextualKeyword(Identifiers::sourceAtom().impl())) [[unlikely]] {
         SavePoint sourceSavePoint = createSavePoint(context);
         next();
         bool isSourcePhase = matchSpecIdentifier();
-        if (isSourcePhase && matchContextualKeyword(m_vm.propertyNames->from.impl())) {
+        if (isSourcePhase && matchContextualKeyword(Identifiers::fromAtom().impl())) {
             // "import source from" is ambiguous until we see the next token.
             //     import source from "mod";      // Default import, named |source|.
             //     import source from from "mod"; // Source phase import, named |from|.
             SavePoint fromSavePoint = createSavePoint(context);
             next();
-            isSourcePhase = matchContextualKeyword(m_vm.propertyNames->from.impl());
+            isSourcePhase = matchContextualKeyword(Identifiers::fromAtom().impl());
             restoreSavePoint(context, fromSavePoint);
         }
         if (isSourcePhase)
@@ -3946,7 +3951,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseImportDeclara
     // FromClause :
     // from ModuleSpecifier
 
-    failIfFalse(matchContextualKeyword(m_vm.propertyNames->from.impl()), "Expected 'from' before imported module name");
+    failIfFalse(matchContextualKeyword(Identifiers::fromAtom().impl()), "Expected 'from' before imported module name");
     next();
 
     auto moduleName = parseModuleName(context);
@@ -3989,7 +3994,7 @@ template <class TreeBuilder> typename TreeBuilder::ExportSpecifier Parser<LexerT
     }
     next();
 
-    if (matchContextualKeyword(m_vm.propertyNames->as.impl())) {
+    if (matchContextualKeyword(Identifiers::asAtom().impl())) {
         next();
         failIfFalse(matchIdentifierOrKeyword() || match(STRING), "Expected an exported name or a module export name string for the export declaration");
         exportedName = m_token.m_data.ident;
@@ -4022,7 +4027,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
 
         UniquedStringImpl* exportedName = nullptr;
         JSTokenLocation specifierLocation;
-        if (matchContextualKeyword(m_vm.propertyNames->as.impl())) {
+        if (matchContextualKeyword(Identifiers::asAtom().impl())) {
             next();
             specifierLocation = JSTokenLocation(tokenLocation());
             failIfFalse(matchIdentifierOrKeyword() || match(STRING), "Expected an exported name or a module export name string for the export declaration");
@@ -4032,7 +4037,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
             next();
         }
 
-        failIfFalse(matchContextualKeyword(m_vm.propertyNames->from.impl()), "Expected 'from' before exported module name");
+        failIfFalse(matchContextualKeyword(Identifiers::fromAtom().impl()), "Expected 'from' before exported module name");
         next();
         auto moduleName = parseModuleName(context);
         failIfFalse(moduleName, "Cannot parse the 'from' clause");
@@ -4050,7 +4055,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
         if (exportedName) {
             semanticFailIfFalse(exportName(exportedName), "Cannot export a duplicate name '", exportedName, "'");
             auto specifierList = context.createExportSpecifierList();
-            auto localName = m_vm.propertyNames->starNamespacePrivateName.impl();
+            auto localName = Identifiers::starNamespacePrivateName().impl();
             auto specifier = context.createExportSpecifier(specifierLocation, localName, exportedName);
             context.appendExportSpecifier(specifierList, specifier);
             return context.createExportNamedDeclaration(exportLocation, specifierList, moduleName, attributesList);
@@ -4082,7 +4087,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
             if (match(IDENT))
                 localName = m_token.m_data.ident;
             restoreSavePoint(context, savePoint);
-        } else if (matchContextualKeyword(m_vm.propertyNames->async.impl())) {
+        } else if (matchContextualKeyword(Identifiers::asyncAtom().impl())) {
             // export default async function xxx() { }
             // export default async function * yyy() { }
             SavePoint savePoint = createSavePoint(context);
@@ -4099,7 +4104,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
         }
 
         if (!localName)
-            localName = m_vm.propertyNames->starDefaultPrivateName.impl();
+            localName = Identifiers::starDefaultPrivateName().impl();
 
         if (isFunctionOrClassDeclaration) {
             if (startsWithFunction) {
@@ -4108,7 +4113,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
             } else if (match(CLASSTOKEN)) {
                 result = parseClassDeclaration(context, ExportType::NotExported, DeclarationDefaultContext::ExportDefault);
             } else {
-                ASSERT(matchContextualKeyword(m_vm.propertyNames->async.impl()));
+                ASSERT(matchContextualKeyword(Identifiers::asyncAtom().impl()));
                 unsigned functionStart = m_token.m_startPosition;
                 next();
                 result = parseAsyncFunctionDeclaration(context, functionStart, ExportType::NotExported, DeclarationDefaultContext::ExportDefault);
@@ -4128,17 +4133,17 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
             TreeExpression expression = parseAssignmentExpression(context);
             failIfFalse(expression, "Cannot parse expression");
 
-            DeclarationResultMask declarationResult = declareVariable(m_vm.propertyNames->starDefaultPrivateName.impl(), DeclarationType::ConstDeclaration);
+            DeclarationResultMask declarationResult = declareVariable(Identifiers::starDefaultPrivateName().impl(), DeclarationType::ConstDeclaration);
             semanticFailIfTrue(declarationResult & DeclarationResult::InvalidDuplicateDeclaration, "Only one 'default' export is allowed");
 
-            TreeExpression assignment = context.createAssignResolve(location, m_vm.propertyNames->starDefaultPrivateName.impl(), expression, start, start, tokenEndPosition(), AssignmentContext::ConstDeclarationStatement);
+            TreeExpression assignment = context.createAssignResolve(location, Identifiers::starDefaultPrivateName().impl(), expression, start, start, tokenEndPosition(), AssignmentContext::ConstDeclarationStatement);
             result = context.createExprStatement(location, assignment, start);
             failIfFalse(autoSemiColon(), "Expected a ';' following a targeted export declaration");
         }
         failIfFalse(result, "Cannot parse the declaration");
 
-        semanticFailIfFalse(exportName(m_vm.propertyNames->defaultKeyword.impl()), "Only one 'default' export is allowed");
-        m_moduleScopeData->exportBinding(localName, m_vm.propertyNames->defaultKeyword.impl());
+        semanticFailIfFalse(exportName(Identifiers::defaultAtom().impl()), "Only one 'default' export is allowed");
+        m_moduleScopeData->exportBinding(localName, Identifiers::defaultAtom().impl());
         return context.createExportDefaultDeclaration(exportLocation, result, localName);
     }
 
@@ -4174,7 +4179,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
 
         typename TreeBuilder::ModuleName moduleName = 0;
         typename TreeBuilder::ImportAttributesList attributesList = 0;
-        if (matchContextualKeyword(m_vm.propertyNames->from.impl())) {
+        if (matchContextualKeyword(Identifiers::fromAtom().impl())) {
             next();
             moduleName = parseModuleName(context);
             failIfFalse(moduleName, "Cannot parse the 'from' clause");
@@ -4235,7 +4240,7 @@ template <class TreeBuilder> TreeStatement Parser<LexerType>::parseExportDeclara
             break;
 
         case IDENT:
-            if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[likely]] {
+            if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[likely]] {
                 unsigned functionStart = m_token.m_startPosition;
                 next();
                 semanticFailIfFalse(match(FUNCTION) && !m_lexer->hasLineTerminatorBeforeToken(), "Expected 'function' keyword following 'async' keyword with no preceding line terminator");
@@ -4334,7 +4339,7 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseArrowFunc
 {
     SavePointWithError errorRestorationSavePoint = swapSavePointForError(context, savePoint);
     bool isAsync = false;
-    if (matchContextualKeyword(m_vm.propertyNames->async.impl())) {
+    if (matchContextualKeyword(Identifiers::asyncAtom().impl())) {
         next();
         if (!m_lexer->hasLineTerminatorBeforeToken() && (match(OPENPAREN) || matchSpecIdentifier()))
             isAsync = true;
@@ -4370,7 +4375,42 @@ template <typename LexerType>
 template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmentExpression(TreeBuilder& context)
 {
     ASSERT(!hasError());
-    
+
+    if constexpr (std::is_same_v<TreeBuilder, SyntaxChecker>) {
+        JSTokenType tokenType = m_token.m_type;
+        if (tokenType == IDENT) {
+            if (nextCharacterEndsOperand()) {
+                UniquedStringImpl* ident = m_token.m_data.ident;
+                if (!isArguments(ident)) [[likely]] {
+                    currentScope()->useVariable(ident, isEval(ident));
+                    m_parserState.lastIdentifier = ident;
+                    next();
+                    return SyntaxChecker::ResolveExpr;
+                }
+            }
+        } else {
+            switch (tokenType) {
+            case INTEGER:
+            case DOUBLE:
+            case BIGINT:
+            case STRING:
+            case NULLTOKEN:
+            case TRUETOKEN:
+            case FALSETOKEN:
+            case THISTOKEN:
+                if (nextCharacterEndsOperand()) {
+                    if (tokenType == THISTOKEN && currentScope()->isArrowFunction())
+                        currentScope()->setInnerArrowFunctionUsesThis();
+                    next();
+                    return SyntaxChecker::NullExpr;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
     failIfStackOverflow();
 
     if (match(YIELD) && !canUseIdentifierYield())
@@ -4401,6 +4441,14 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmen
         if (wasOpenParen)
             currentScope()->mergeIntoPreviousUsedVariables(usedVariablesSize);
     });
+
+    if (wasOpenParen && m_lexer->nextCharacterIsCloseParen()) {
+        // "()" can only start an arrow function.
+        bool shouldReturnResult = false;
+        TreeExpression result = parseArrowFunctionCandidate(context, *savePoint, location, /* isArrowFunctionToken */ false, wasOpenParen, usedVariablesSize, shouldReturnResult);
+        if (shouldReturnResult)
+            return result;
+    }
 
     TreeExpression lhs = parseConditionalExpression(context);
 
@@ -4477,8 +4525,8 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmen
         m_parserState.assignmentCount++;
         next(TreeBuilder::DontBuildStrings);
         if (strictMode() && m_parserState.lastIdentifier && context.isResolve(lhs)) {
-            failIfTrueIfStrict(m_vm.propertyNames->eval.impl() == m_parserState.lastIdentifier, "Cannot modify 'eval' in strict mode");
-            failIfTrueIfStrict(m_vm.propertyNames->arguments.impl() == m_parserState.lastIdentifier, "Cannot modify 'arguments' in strict mode");
+            failIfTrueIfStrict(Identifiers::evalAtom().impl() == m_parserState.lastIdentifier, "Cannot modify 'eval' in strict mode");
+            failIfTrueIfStrict(Identifiers::argumentsAtom().impl() == m_parserState.lastIdentifier, "Cannot modify 'arguments' in strict mode");
             m_parserState.lastIdentifier = nullptr;
         }
         lhs = parseAssignmentExpression(context);
@@ -4708,7 +4756,7 @@ parseProperty:
     switch (m_token.m_type) {
     case ESCAPED_KEYWORD:
     case IDENT:
-        if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[unlikely]] {
+        if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[unlikely]] {
             asyncPosition = m_token.m_startPosition;
             if (parseMode == SourceParseMode::MethodMode) {
                 SavePoint savePoint = createSavePoint(context);
@@ -4741,7 +4789,7 @@ namedProperty:
         unsigned functionStart = timesPosition.value_or(asyncPosition.value_or(m_token.m_startPosition));
         JSToken identToken = m_token;
 
-        if (wasUnescapedIdent && !isGeneratorMethodParseMode(parseMode) && (ident == m_vm.propertyNames->get.impl() || ident == m_vm.propertyNames->set.impl()))
+        if (wasUnescapedIdent && !isGeneratorMethodParseMode(parseMode) && (ident == Identifiers::getAtom().impl() || ident == Identifiers::setAtom().impl()))
             next(LexerFlags::IgnoreReservedWords);
         else
             next(TreeBuilder::DontBuildKeywords | LexerFlags::IgnoreReservedWords);
@@ -4751,7 +4799,7 @@ namedProperty:
             TreeExpression node = parseAssignmentExpression(context);
             failIfFalse(node, "Cannot parse expression for property declaration");
             context.setEndOffset(node, m_lexer->currentOffset());
-            InferName inferName = ident && ident == m_vm.propertyNames->underscoreProto.impl() ? InferName::Disallowed : InferName::Allowed;
+            InferName inferName = ident && ident == Identifiers::underscoreProtoAtom().impl() ? InferName::Disallowed : InferName::Allowed;
             return context.createProperty(ident, node, PropertyNode::Constant, SuperBinding::NotNeeded, inferName, ClassElementTag::No);
         }
 
@@ -4769,16 +4817,16 @@ namedProperty:
             semanticFailureDueToKeywordCheckingToken(identToken, "shorthand property name");
             JSTextPosition start = identToken.m_startPosition;
             JSTokenLocation location(identToken.location());
-            currentScope()->useVariable(ident, m_vm.propertyNames->eval.impl() == ident);
+            currentScope()->useVariable(ident, Identifiers::evalAtom().impl() == ident);
             TreeExpression node = context.createResolve(location, ident, start, lastTokenEndPosition());
             return context.createProperty(ident, node, static_cast<PropertyNode::Type>(PropertyNode::Constant | PropertyNode::Shorthand), SuperBinding::NotNeeded, InferName::Allowed, ClassElementTag::No);
         }
 
         std::optional<PropertyNode::Type> type;
         if (wasUnescapedIdent) {
-            if (ident == m_vm.propertyNames->get.impl())
+            if (ident == Identifiers::getAtom().impl())
                 type = PropertyNode::Getter;
-            else if (ident == m_vm.propertyNames->set.impl())
+            else if (ident == Identifiers::setAtom().impl())
                 type = PropertyNode::Setter;
         }
         failIfFalse(type, "Expected a ':' following the property name '", ident, "'");
@@ -4846,6 +4894,7 @@ namedProperty:
         return context.createProperty(propertyName, node, static_cast<PropertyNode::Type>(PropertyNode::Constant | PropertyNode::Computed), SuperBinding::NotNeeded, ClassElementTag::No);
     }
     case DOTDOTDOT: {
+        failIfTrue(parseMode != SourceParseMode::MethodMode, "Expected a property name");
         auto spreadLocation = m_token.location();
         auto start = m_token.m_startPosition;
         auto divot = m_token.m_endPosition;
@@ -4886,11 +4935,11 @@ template <class TreeBuilder> TreeProperty Parser<LexerType>::parseGetterSetter(T
     bool matchesPrivateName = match(PRIVATENAME);
     if (matchSpecIdentifier() || match(STRING) || matchesPrivateName || m_token.m_type & KeywordTokenFlag) {
         stringPropertyName = m_token.m_data.ident;
-        semanticFailIfTrue(tag == ClassElementTag::Static && stringPropertyName == m_vm.propertyNames->prototype.impl(),
+        semanticFailIfTrue(tag == ClassElementTag::Static && stringPropertyName == Identifiers::prototypeAtom().impl(),
             "Cannot declare a static method named 'prototype'");
-        semanticFailIfTrue(tag == ClassElementTag::Instance && stringPropertyName == m_vm.propertyNames->constructor.impl(),
+        semanticFailIfTrue(tag == ClassElementTag::Instance && stringPropertyName == Identifiers::constructorAtom().impl(),
             "Cannot declare a getter or setter named 'constructor'");
-        semanticFailIfTrue(stringPropertyName == m_vm.propertyNames->constructorPrivateField.impl(), "Cannot declare a private accessor named '#constructor'");
+        semanticFailIfTrue(stringPropertyName == Identifiers::constructorPrivateFieldAtom().impl(), "Cannot declare a private accessor named '#constructor'");
 
         if (match(PRIVATENAME))
             semanticFailIfTrue(tag == ClassElementTag::No, "Cannot declare a private setter or getter outside a class");
@@ -5099,17 +5148,14 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseConstantArra
         return 0;
 
     auto& values = m_constantArrayValues;
-    auto& int32DoubleLiteralIndices = m_constantArrayInt32DoubleLiteralIndices;
     values.shrink(0);
-    int32DoubleLiteralIndices.shrink(0);
     IndexingType indexingType = ArrayWithUndecided;
     auto append = [&](JSTokenType type, double number) {
         JSValue value = jsNull();
-        if (type != NULLTOKEN) {
+        if (type == DOUBLE)
+            value = jsDoubleNumber(number);
+        else if (type != NULLTOKEN)
             value = jsNumber(number);
-            if (type == DOUBLE && value.isInt32())
-                int32DoubleLiteralIndices.append(values.size());
-        }
         indexingType = leastUpperBoundOfIndexingTypeAndValue(indexingType, value);
         values.append(value);
     };
@@ -5117,17 +5163,17 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseConstantArra
         append(m_token.m_type, m_token.m_data.doubleValue);
         next();
         if (consume(CLOSEBRACKET))
-            return context.createConstantArray(location, borrow(values)->span(), borrow(int32DoubleLiteralIndices)->span(), indexingType);
+            return context.createConstantArray(location, borrow(values)->span(), indexingType);
         ASSERT(match(COMMA));
         scanSimpleArrayElementsAfterComma([&](const JSTokenLocation&, JSTokenType type, double value) {
             append(type, value);
         });
         next();
         if (consume(CLOSEBRACKET))
-            return context.createConstantArray(location, borrow(values)->span(), borrow(int32DoubleLiteralIndices)->span(), indexingType);
+            return context.createConstantArray(location, borrow(values)->span(), indexingType);
     } while (atConstantElement());
 
-    ConstantArrayElements::forEach(borrow(values)->span(), borrow(int32DoubleLiteralIndices)->span(), [&](JSValue value, SourceCodeRepresentation representation) {
+    ConstantArrayElements::forEach(borrow(values)->span(), [&](JSValue value, SourceCodeRepresentation representation) {
         auto element = context.createConstantArrayElement(location, value, representation);
         if (tail)
             tail = context.createElementList(tail, 0, element);
@@ -5361,11 +5407,11 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::tryParseArguments
     if (match(DOT)) {
         SavePoint argumentsDotSavePoint = createSavePoint(context);
         next();
-        if (match(IDENT) && m_token.m_data.ident == m_vm.propertyNames->length.impl()) {
+        if (match(IDENT) && m_token.m_data.ident == Identifiers::lengthAtom().impl()) {
             m_seenArgumentsDotLength = true;
 
             bool isEval = false;
-            UniquedStringImpl* argumentsIdentifier = m_vm.propertyNames->arguments.impl();
+            UniquedStringImpl* argumentsIdentifier = Identifiers::argumentsAtom().impl();
             currentScope()->useVariable(argumentsIdentifier, isEval);
             m_parserState.lastIdentifier = argumentsIdentifier;
 
@@ -5419,7 +5465,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parsePrimaryExpre
         goto identifierExpression;
     case IDENT: {
         semanticFailIfTrue(currentScope()->isStaticBlock() && isArgumentsIdentifier(), "Cannot use 'arguments' as an identifier in static block");
-        if (m_token.m_data.ident == m_vm.propertyNames->async.impl() && !m_token.m_data.escaped) [[unlikely]] {
+        if (m_token.m_data.ident == Identifiers::asyncAtom().impl() && !m_token.m_data.escaped) [[unlikely]] {
             JSTextPosition functionStart = tokenStartPosition();
             UniquedStringImpl* ident = m_token.m_data.ident;
             JSTokenLocation location(tokenLocation());
@@ -5439,7 +5485,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parsePrimaryExpre
     identifierExpression:
         JSTextPosition start = tokenStartPosition();
         UniquedStringImpl* ident = m_token.m_data.ident;
-        if (ident == m_vm.propertyNames->arguments.impl()) [[unlikely]]
+        if (ident == Identifiers::argumentsAtom().impl()) [[unlikely]]
             failIfTrue(closestScopeOwningArguments()->evalContextType() == EvalContextType::InstanceFieldEvalContext, "arguments is not valid in this context");
         JSTokenLocation location(tokenLocation());
         next();
@@ -5448,7 +5494,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parsePrimaryExpre
         if (match(ARROWFUNCTION)) [[unlikely]]
             return 0;
 
-        return createResolveAndUseVariable(context, ident, ident == m_vm.propertyNames->eval.impl(), start, location);
+        return createResolveAndUseVariable(context, ident, ident == Identifiers::evalAtom().impl(), start, location);
     }
     case BIGINT: {
         UniquedStringImpl* ident = m_token.m_data.bigIntString;
@@ -5607,12 +5653,12 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseArgument(Tre
 
 IGNORE_GCC_WARNINGS_BEGIN("unused-but-set-parameter")
 template <typename TreeBuilder, typename ParserType>
-static inline void recordCallOrApplyDepth(ParserType* parser, VM& vm, std::optional<typename ParserType::CallOrApplyDepthScope>& callOrApplyDepthScope, typename TreeBuilder::Expression expression)
+static inline void recordCallOrApplyDepth(ParserType* parser, std::optional<typename ParserType::CallOrApplyDepthScope>& callOrApplyDepthScope, typename TreeBuilder::Expression expression)
 {
     if constexpr (std::is_same_v<TreeBuilder, ASTBuilder>) {
         if (expression->isDotAccessorNode()) {
             DotAccessorNode* dot = static_cast<DotAccessorNode*>(expression);
-            bool isCallOrApply = dot->ident() == vm.propertyNames->builtinNames().callPublicName().impl() || dot->ident() == vm.propertyNames->builtinNames().applyPublicName().impl();
+            bool isCallOrApply = dot->ident() == Identifiers::callAtom().impl() || dot->ident() == Identifiers::applyAtom().impl();
             if (isCallOrApply)
                 callOrApplyDepthScope.emplace(parser);
         }
@@ -5652,7 +5698,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseMemberExpres
     bool baseIsAsyncKeyword = false;
 
     if (newCount && consume(DOT)) {
-        if (matchContextualKeyword(m_vm.propertyNames->target.impl())) [[likely]] {
+        if (matchContextualKeyword(Identifiers::targetAtom().impl())) [[likely]] {
             Scope* closestOrdinaryFunctionScope = closestParentOrdinaryFunctionNonLexicalScope();
             bool isClassFieldInitializer = m_parserState.isParsingClassFieldInitializer;
             bool isFunctionEvalContextType = m_isInsideOrdinaryFunction && (closestOrdinaryFunctionScope->evalContextType() == EvalContextType::FunctionEvalContext || closestOrdinaryFunctionScope->evalContextType() == EvalContextType::InstanceFieldEvalContext);
@@ -5701,19 +5747,19 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseMemberExpres
         bool isImportMeta = false;
         auto phase = ModulePhase::Evaluation;
         if (consume(DOT)) {
-            if (matchContextualKeyword(m_vm.propertyNames->builtinNames().metaPublicName().impl())) [[likely]] {
+            if (matchContextualKeyword(Identifiers::metaAtom().impl())) [[likely]] {
                 semanticFailIfFalse(m_scriptMode == JSParserScriptMode::Module, "import.meta is only valid inside modules");
-                base = context.createImportMetaExpr(location, createResolveAndUseVariable(context, m_vm.propertyNames->metaPrivateName.impl(), false, expressionStart, location));
+                base = context.createImportMetaExpr(location, createResolveAndUseVariable(context, Identifiers::metaPrivateName().impl(), false, expressionStart, location));
                 currentScope()->setUsesImportMeta();
                 isImportMeta = true;
                 next();
-            } else if (Options::useImportDefer() && matchContextualKeyword(m_vm.propertyNames->deferKeyword.impl())) {
+            } else if (Options::useImportDefer() && matchContextualKeyword(Identifiers::deferAtom().impl())) {
                 // ImportCall : import . defer ImportCallArguments
                 // https://tc39.es/proposal-defer-import-eval/#sec-import-call-runtime-semantics-evaluation
                 phase = ModulePhase::Defer;
                 next();
                 expressionEnd = lastTokenEndPosition();
-            } else if (Options::useSourcePhaseImports() && matchContextualKeyword(m_vm.propertyNames->source.impl())) {
+            } else if (Options::useSourcePhaseImports() && matchContextualKeyword(Identifiers::sourceAtom().impl())) {
                 // ImportCall : import . source ImportCallArguments
                 // https://tc39.es/proposal-source-phase-imports/#sec-import-call-runtime-semantics-evaluation
                 phase = ModulePhase::Source;
@@ -5744,7 +5790,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseMemberExpres
             base = context.createImportExpr(location, expr, optionExpression, phase, expressionStart, expressionEnd, lastTokenEndPosition());
         }
     } else {
-        const bool isAsync = matchContextualKeyword(m_vm.propertyNames->async.impl());
+        const bool isAsync = matchContextualKeyword(Identifiers::asyncAtom().impl());
 
         if (TreeExpression argumentsDotLengthExpression = tryParseArgumentsDotLengthForFastPath(context))
             base = argumentsDotLengthExpression;
@@ -5817,7 +5863,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseMemberExpres
                     size_t usedVariablesSize = currentScope()->currentUsedVariablesSize();
                     JSTextPosition expressionEnd = lastTokenEndPosition();
                     std::optional<CallOrApplyDepthScope> callOrApplyDepthScope;
-                    recordCallOrApplyDepth<TreeBuilder>(this, m_vm, callOrApplyDepthScope, base);
+                    recordCallOrApplyDepth<TreeBuilder>(this, callOrApplyDepthScope, base);
 
                     TreeArguments arguments = parseArguments(context);
 
@@ -5990,7 +6036,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseUnaryExpress
     bool isEvalOrArguments = false;
     if (strictMode()) {
         if (context.isResolve(expr))
-            isEvalOrArguments = m_parserState.lastIdentifier == m_vm.propertyNames->eval.impl() || m_parserState.lastIdentifier == m_vm.propertyNames->arguments.impl();
+            isEvalOrArguments = m_parserState.lastIdentifier == Identifiers::evalAtom().impl() || m_parserState.lastIdentifier == Identifiers::argumentsAtom().impl();
     }
     failIfTrueIfStrict(isEvalOrArguments && hasPrefixUpdateOp, "Cannot modify '", m_parserState.lastIdentifier, "' in strict mode");
     switch (m_token.m_type) {

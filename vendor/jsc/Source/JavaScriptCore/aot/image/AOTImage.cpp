@@ -8,6 +8,7 @@
 
 #if ENABLE(AOT)
 
+#include "AOTIdentifierTable.h"
 #include "AOTRegExpRecord.h"
 #include "AOTStubBlob.h"
 #include "AOTStubDescriptor.h"
@@ -107,12 +108,6 @@ static_assert(alignof(ImageHeader) <= imageSectionAlignment && alignof(ProgramTa
 
 static constexpr bool hasFixedInstructionSize = sizeOfNearCall == codeOffsetUnit;
 
-#if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-using ImageStringHeaderOrRecord = ImageStringRecord;
-#else
-using ImageStringHeaderOrRecord = ImageStringHeader;
-#endif
-
 static constexpr size_t elementSizes[] = {
 #define AOT_SIZE_OF_ELEMENT(name, Element) sizeof(Element),
     FOR_EACH_AOT_IMAGE_SECTION(AOT_SIZE_OF_ELEMENT)
@@ -131,6 +126,26 @@ static_assert(offsetof(ProgramTables, instanceSizes) + offsetof(InstanceSizes, s
 static uint64_t endOfCodePart(uint32_t offset, uint32_t size)
 {
     return static_cast<uint64_t>(offset) + size;
+}
+
+// Machine code probes this table by the sizes that its header gives, with no test of a bound. The numbers in its entries are not checked.
+static bool hasWellFormedIdentifiersByHash(const ProgramTables& tables, uint64_t sizeOfTables)
+{
+    TableRange range = tables.ranges[static_cast<unsigned>(ProgramTableIndex::identifiersByHash)];
+    if (!range.count)
+        return true;
+    uint64_t end = static_cast<uint64_t>(range.offset) + static_cast<uint64_t>(range.count) * sizeof(uint32_t);
+    if (range.offset < sizeof(ProgramTables) || range.offset % alignof(uint32_t) || end > sizeOfTables)
+        return false;
+    if (range.count < IdentifierTable::wordsInHeader)
+        return false;
+    const IdentifierTable::Header& header = IdentifierTable(tables.identifiersByHash()).header();
+    uint64_t wordsOfDisplacements = (static_cast<uint64_t>(header.numberOfBuckets) + header.numberOfBuckets % 2) / 2;
+    return header.numberOfSlots
+        && std::has_single_bit(header.numberOfBuckets)
+        && header.numberBits
+        && header.numberBits < 32
+        && IdentifierTable::wordsInHeader + static_cast<uint64_t>(header.numberOfSlots) + wordsOfDisplacements + 2 * static_cast<uint64_t>(header.numberOfOthers) == range.count;
 }
 
 static bool hasWellFormedTables(const ImageHeader& header, std::span<const uint8_t> bytes)
@@ -219,7 +234,8 @@ static bool hasWellFormedTables(const ImageHeader& header, std::span<const uint8
         && header.numbers.endOfIdentifiers <= header.numbers.endOfStringHeaders
         && ImageOtherIdentifier::isSizeOfSection(numberOfElements(ImageSection::Identifiers), header.numbers.endOfIdentifiers)
         && numberOfElements(ImageSection::Strings) >= header.numbers.numberOfStringWords
-        && numberOfElements(ImageSection::StringHeaders) >= header.numbers.endOfStringHeaders;
+        && numberOfElements(ImageSection::StringHeaders) >= header.numbers.endOfStringHeaders
+        && hasWellFormedIdentifiersByHash(tables, rangeOf(ImageSection::ProgramTables).size);
 }
 
 static bool hasStampOfThisRuntime(const ImageHeader& header, size_t size, const std::array<uint8_t, 16>& identity)
@@ -316,6 +332,8 @@ void Image::publish(std::unique_ptr<Image>&& unpublishedImage)
         Thread::setSurvivesFailedCreation();
     }
     RELEASE_ASSERT(JSCellButterfly::isOutsideHeap(std::bit_cast<const Butterfly*>(image->m_bytes.data())) && JSCellButterfly::isOutsideHeap(std::bit_cast<const Butterfly*>(image->m_bytes.data() + image->m_bytes.size() - 1)));
+    // In front of the stores that hand the image to other threads: they read what this sets with no lock.
+    image->m_text.willBePublished();
     t_currentImage = image.get();
     image->m_publishedBefore = s_lastPublished.load(std::memory_order_relaxed);
     s_lastPublished.store(image.get(), std::memory_order_release);

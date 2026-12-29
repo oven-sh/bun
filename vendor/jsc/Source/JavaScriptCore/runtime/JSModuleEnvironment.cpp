@@ -170,7 +170,7 @@ bool JSModuleEnvironment::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glo
                     throwVMError(globalObject, scope, createTDZError(globalObject, StringView(resolution.localName.string())));
                     return false;
                 }
-                value = resolution.localName == vm.propertyNames->starNamespacePrivateName
+                value = resolution.localName == Identifiers::starNamespacePrivateName()
                     ? JSValue(compiled->moduleNamespaceObject(globalObject, ModulePhase::Evaluation))
                     : compiled->readExport(globalObject, resolution.localName, resolution.compiledExportIndex);
                 RETURN_IF_EXCEPTION(scope, false);

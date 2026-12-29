@@ -813,13 +813,13 @@ bool Object::forEachFieldAsProperty(const ScopedLambda<bool(UniquedStringImpl&, 
     return true;
 }
 
-NEVER_INLINE void writeJSONKeys(VM& vm, CachedPropertyList& list)
+NEVER_INLINE void writeJSONKeys(VM&, CachedPropertyList& list)
 {
     constexpr size_t sizeAroundName = 4;
     size_t size = FieldAsProperty::jsonKeyBlockSize;
     bool areWrittenAsTheyAre = true;
     for (const PropertyListEntry& property : list.properties) {
-        list.hasToJSON |= property.name == vm.propertyNames->toJSON.impl();
+        list.hasToJSON |= property.name == Identifiers::toJSONAtom().impl();
         areWrittenAsTheyAre = areWrittenAsTheyAre && property.name->is8Bit() && std::ranges::all_of(property.name->span8(), [](Latin1Character character) {
             return character >= 0x20 && character < 0x7F && character != '"' && character != '\\';
         });

@@ -95,7 +95,7 @@ JSString* CaseConversions::convertedString(VM& vm, std::span<const Latin1Charact
         if (equalShortString(candidate->tryGetValueImpl(), characters))
             return candidate;
     }
-    JSString* made = jsNontrivialString(vm, String(characters));
+    JSString* made = jsNontrivialString(vm, String(characters).releaseImpl());
     if (std::bit_cast<uintptr_t>(made) - cageBase < MarkedBlockCage::maxSize)
         entry = static_cast<uint64_t>(hash) << 32 | MarkedBlockCage::encode(cageBase, made);
     return made;

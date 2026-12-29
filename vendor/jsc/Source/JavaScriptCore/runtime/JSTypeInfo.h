@@ -40,8 +40,9 @@ class LLIntOffsetsExtractor;
 // Inline flags.
 
 static constexpr unsigned MasqueradesAsUndefined = 1; // WebCore uses MasqueradesAsUndefined to make document.all undetectable.
-static constexpr unsigned ImplementsDefaultHasInstance = 1 << 1;
-static constexpr unsigned OverridesGetCallData = 1 << 2; // Need this flag if you implement [[Callable]] interface, which means overriding getCallData. The object may not be callable since getCallData can say it is not callable.
+// The JITs test MasqueradesAsUndefined | OverridesGetCallData together; adjacent bits make that mask an arm64 logical immediate.
+static constexpr unsigned OverridesGetCallData = 1 << 1; // Need this flag if you implement [[Callable]] interface, which means overriding getCallData. The object may not be callable since getCallData can say it is not callable.
+static constexpr unsigned ImplementsDefaultHasInstance = 1 << 2;
 static constexpr unsigned OverridesGetOwnPropertySlot = 1 << 3;
 static constexpr unsigned OverridesGetPrototype = 1 << 4;
 static constexpr unsigned HasStaticPropertyTable = 1 << 5;

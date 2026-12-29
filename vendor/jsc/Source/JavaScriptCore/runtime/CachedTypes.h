@@ -109,7 +109,7 @@ private:
     Vector<Ref<StringImpl>> m_strings;
 };
 
-// Decode side of EncoderStringTable: the mmapped serialize() blob and a demand-zero AtomStringImpl* slot per ordinal so each string goes through the atom table once. One per VM (per thread's atom table); the embedder owns it and returns it from VM::ClientData::decoderStringTable().
+// Decode side of EncoderStringTable: the mmapped serialize() blob and a demand-zero AtomStringImpl* slot per ordinal so each string goes through the atom table once. One per VM; the embedder owns it and returns it from VM::ClientData::decoderStringTable().
 class DecoderStringTable {
     WTF_MAKE_NONCOPYABLE(DecoderStringTable);
     WTF_MAKE_TZONE_ALLOCATED_EXPORT(DecoderStringTable, JS_EXPORT_PRIVATE);
@@ -117,16 +117,6 @@ public:
     JS_EXPORT_PRIVATE explicit DecoderStringTable(std::span<const uint8_t>);
     JS_EXPORT_PRIVATE ~DecoderStringTable();
     Ref<AtomStringImpl> atomFor(VM&, uint32_t ordinal);
-    // How many of `lookups` coming atomFor calls to expect to insert into the thread's atom table, going by the calls so
-    // far (all of them until there is a history). For AtomStringImpl::reserveCapacityForCurrentThread: reserving for
-    // every lookup once most are slot hits grows the table past what its key count keeps (HashTable shrinks on the next
-    // removal below 1/6 load, then regrows).
-    unsigned expectedAtomTableInserts(unsigned lookups) const
-    {
-        if (m_atomForCalls < 1024)
-            return lookups;
-        return static_cast<unsigned>(static_cast<uint64_t>(lookups) * (m_atomsPromoted + m_atomsCreated) / m_atomForCalls);
-    }
     // The atom for a slot EncoderStringTable::slotFor wrote, resolved as the Decoder resolves the same slot in a code
     // block; null for a malformed slot.
     JS_EXPORT_PRIVATE RefPtr<AtomStringImpl> atomForSlot(VM&, uint32_t slot);
@@ -152,8 +142,11 @@ public:
     // its misses overlap instead of queueing behind each other inside the decode:
     //   prefetchSlot   - the slot and its offsets[] entry; address arithmetic only, issue as early as the run is known;
     //   prefetchTarget - reads the slot: the StringImpl (For::Atom: or JSString) it holds, else (reads offsets[]) the record;
-    //   prefetchLookup - For::Atom only; reads that: a cell's StringImpl header, or an empty slot's atom-table bucket
-    //                    by stored hash.
+    //   prefetchLookup - For::Atom only; reads that: a cell's StringImpl header.
+    // The atom-table bucket of an empty slot is not prefetched. The table is the process's, in shards with a lock each,
+    // and a prefetch would have to take the lock of the shard. That costs more than the miss that it starts early,
+    // unless the table has outgrown the caches, and with several VMs it is one more write of the lock's cache line for
+    // each string.
     // noOrdinal (CachedRefPtr::externalStringOrdinal() for a non-table string), or any ordinal out of range, is ignored
     // by all three. Defined in CachedTypes.cpp, their only user.
     enum class PrefetchFor : uint8_t { Atom, JSString }; // atomFor / jsStringFor: the latter touches neither a held cell nor the atom table
@@ -161,7 +154,7 @@ public:
     static constexpr uint32_t noOrdinal = std::numeric_limits<uint32_t>::max();
     void prefetchSlot(uint32_t ordinal) const;
     template<PrefetchFor> void prefetchTarget(uint32_t ordinal) const;
-    void prefetchLookup(AtomStringTable&, uint32_t ordinal) const;
+    void prefetchLookup(uint32_t ordinal) const;
 #if USE(BUN_JSC_ADDITIONS)
     // Payload order file recording: from now on tell the recorder each ordinal whose record is read. The table's bytes
     // must outlive the recorder, that is the process.
@@ -170,7 +163,6 @@ public:
     uint64_t orderHashFor(uint32_t ordinal) const;
 #endif
 private:
-    static constexpr size_t recordHashOffset = sizeof(uint32_t); // EncoderStringTable::serialize's record layout
     struct Record {
         const uint8_t* characters;
         uint32_t length;
@@ -191,10 +183,6 @@ private:
     uintptr_t* m_slots { nullptr }; // demand-zero, one per ordinal
     size_t m_slotsReservation { 0 };
     uint32_t m_count { 0 };
-    // atomFor's outcomes so far (mutator only); expectedAtomTableInserts scales by them.
-    uint32_t m_atomForCalls { 0 };
-    uint32_t m_atomsPromoted { 0 };
-    uint32_t m_atomsCreated { 0 };
     Lock m_cellsLock;
     Vector<uint32_t> m_cellOrdinals WTF_GUARDED_BY_LOCK(m_cellsLock); // the slots that hold a cell, for visitStrongReferences
     size_t m_visitedCount WTF_GUARDED_BY_LOCK(m_cellsLock) { 0 };

@@ -31,7 +31,6 @@
 #include "ObjectConstructor.h"
 #include "StructuredClone.h"
 #include "TopExceptionScope.h"
-#include <mutex>
 #include <wtf/ThreadSpecific.h>
 
 namespace JSCShell {
@@ -40,13 +39,7 @@ using namespace JSC;
 
 static ThreadSpecific<WorkerChannel*>& currentWorkerSideStorage()
 {
-    static ThreadSpecific<WorkerChannel*>* result;
-    static std::once_flag flag;
-    std::call_once(
-        flag,
-        [] {
-            result = new ThreadSpecific<WorkerChannel*>();
-        });
+    static ThreadSpecific<WorkerChannel*>* result = new ThreadSpecific<WorkerChannel*>();
     return *result;
 }
 

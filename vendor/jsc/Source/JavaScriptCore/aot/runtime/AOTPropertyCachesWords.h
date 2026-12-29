@@ -568,6 +568,8 @@ struct PropertyCacheWords {
     UniquedStringImpl* prototypeUID;
     UniquedStringImpl* lengthUID;
     UniquedStringImpl* nameUID;
+    UniquedStringImpl* doneUID;
+    UniquedStringImpl* valueUID;
     const void* lookupOfOrdinaryObjects;
     const void* lookupOfArrays;
     const void* lookupOfFunctions;

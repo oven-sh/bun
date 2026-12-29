@@ -178,8 +178,10 @@ void onAssign(Zig::GlobalObject* globalObject, JSC::PropertyName propertyName, J
     NodeModuleModule__onRequireExtensionModify(globalObject, &ext, loader, value);
 }
 
+// These lock the object first, as some callers have. ModuleLocker alone can be lent between the two changes.
 bool JSCommonJSExtensions::defineOwnProperty(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, const JSC::PropertyDescriptor& descriptor, bool shouldThrow)
 {
+    JSC::CellLocker threadLocker { object };
     JSC::ModuleLocker moduleLocker;
     if (!isAllowedToMutateExtensions(globalObject)) return true;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -196,17 +198,22 @@ bool JSCommonJSExtensions::defineOwnProperty(JSC::JSObject* object, JSC::JSGloba
 
 bool JSCommonJSExtensions::put(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::JSValue value, JSC::PutPropertySlot& slot)
 {
-    JSC::ModuleLocker moduleLocker;
-    if (!isAllowedToMutateExtensions(globalObject)) return true;
+    JSC::CellLocker threadLocker { cell };
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    onAssign(defaultGlobalObject(globalObject), propertyName, value);
-    RETURN_IF_EXCEPTION(scope, false);
+    {
+        // Not held in Base::put(), which locks the receiver.
+        JSC::ModuleLocker moduleLocker;
+        if (!isAllowedToMutateExtensions(globalObject)) return true;
+        onAssign(defaultGlobalObject(globalObject), propertyName, value);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     scope.release();
     return Base::put(cell, globalObject, propertyName, value, slot);
 }
 
 bool JSCommonJSExtensions::deleteProperty(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::DeletePropertySlot& slot)
 {
+    JSC::CellLocker threadLocker { cell };
     JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

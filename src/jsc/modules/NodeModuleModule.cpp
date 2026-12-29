@@ -875,6 +875,7 @@ JSC_DEFINE_CUSTOM_SETTER(setModuleRunMain,
                 }
             }
         }
+        JSC::ModuleLocker moduleLocker;
         Bun__VirtualMachine__setOverrideModuleRunMain(globalObject->bunVM(), !isOriginal);
         globalObject->m_moduleRunMainFunction.set(
             lexicalGlobalObject->vm(), globalObject, value.asCell());

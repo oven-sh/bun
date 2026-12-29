@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
 import { names } from "./natives-fixture.js";
 
@@ -53,6 +53,108 @@ describe("bun --useJSThreads", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("import.meta.env of a test is first read by two threads", async () => {
+    const file = `
+      import { expect, test } from "bun:test";
+      test("a", () => {
+        const meta = import.meta, gate = { arrived: 0 };
+        function read() {
+          for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2;);
+          return meta.env;
+        }
+        expect(new Set([new Thread(read), new Thread(read)].map(thread => thread.join())).size).toBe(1);
+      });`;
+    const files = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`${i}.test.js`, file]));
+    const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate"], files);
+    expect(stderr.match(/\d+ (pass|fail)/g)).toEqual(["5 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a thread replaces Module.runMain in a preload", async () => {
+    const result = await run([bunExe(), "--useJSThreads", "--preload", "./preload.cjs", "main.cjs"], {
+      "preload.cjs": `new Thread(() => void (require("module").runMain = () => console.log("done"))).join();`,
+      "main.cjs": `console.log("not replaced");`,
+    });
+    expect(result).toEqual(passed);
+  });
+
+  test.concurrent("a spy that a thread makes in a preload lasts for all files", async () => {
+    const file = `test("a", () => expect(spied.f()).toBe("spy"));`;
+    const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--preload", "./preload.js"], {
+      "preload.js": `
+        import { spyOn } from "bun:test";
+        globalThis.spied = { f: () => "real" };
+        new Thread(() => void spyOn(spied, "f").mockReturnValue("spy")).join();`,
+      "a.test.js": file,
+      "b.test.js": file,
+    });
+    expect(stderr.match(/\d+ (pass|fail)/g)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    `Reflect.set(extensions, ".foo", a)`,
+    `Reflect.set(new Proxy(extensions, {}), ".foo", a)`,
+    `Object.defineProperty(extensions, ".foo", { value: a, writable: true, configurable: true })`,
+    `Reflect.deleteProperty(extensions, ".foo")`,
+  ])("require() uses the loader that is left in require.extensions after a race with %s", async change => {
+    const script = `
+      const { extensions } = require, path = __dirname + "/file.foo";
+      const [a, b] = [0, 1].map(() => function loader(module) { module.exports = { loader }; });
+      const stores = [() => ${change}, () => Object.assign(extensions, { ".foo": b })];
+      let wrong = 0;
+      for (let round = 0; round < 2 * process.env.STEPS; round++) {
+        const gate = { arrived: 0, done: 0 };
+        function repeat(store) {
+          for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2;);
+          for (let i = 0; i < 5 && !Atomics.load(gate, "done"); i++) store();
+          Atomics.store(gate, "done", 1);
+        }
+        for (const thread of stores.map(store => new Thread(repeat, store))) thread.join();
+        if (extensions[".foo"] !== require(path).loader) wrong++;
+        delete require.cache[require.resolve(path)];
+      }
+      console.log(wrong);`;
+    const result = await run([bunExe(), "--useJSThreads", "main.cjs"], { "main.cjs": script, "file.foo": "" });
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("process.exitCode is read during its first store", async () => {
+    const script = `
+      const { get, set } = Object.getOwnPropertyDescriptor(process, "exitCode"), gate = { reads: 0 };
+      const reader = new Thread(process => {
+        for (let code; ; Atomics.store(gate, "reads", 1)) if ((code = get.call(process)) !== undefined) return code;
+      }, process);
+      while (!Atomics.load(gate, "reads"));
+      set.call(process, 5);
+      console.log(reader.join());`;
+    for (let i = 0; i < (isDebug || isASAN ? 1 : 10); i++)
+      expect(await run([bunExe(), "--useJSThreads", "-e", script])).toEqual({ stdout: "5\n", stderr: "", exitCode: 5 });
+  });
+
+  test.concurrent("fetch() goes by NODE_TLS_REJECT_UNAUTHORIZED after a race", async () => {
+    // On Windows process.env is a proxy, whose traps do not see what the setter stores on it.
+    const assign = isWindows ? "env[name] = value" : "set.call(env, value)";
+    const script = `
+      const { env } = process, name = "NODE_TLS_REJECT_UNAUTHORIZED", set = env.__lookupSetter__(name);
+      using server = Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, fetch: () => new Response() });
+      let wrong = 0;
+      for (let round = 0; round < 2 * env.STEPS; round++) {
+        const gate = { arrived: 0, done: 0 };
+        function store(value) {
+          for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2;);
+          for (let i = 0; i < 30 && !Atomics.load(gate, "done"); i++) ${assign};
+          Atomics.store(gate, "done", 1);
+        }
+        for (const thread of [new Thread(store, "0"), new Thread(store, "1")]) thread.join();
+        const outcome = await fetch(server.url, { keepalive: false }).then(it => it.status, error => error.code);
+        if (outcome !== (env[name] === "0" ? 200 : "DEPTH_ZERO_SELF_SIGNED_CERT")) wrong++;
+      }
+      console.log(wrong);`;
+    const result = await run([bunExe(), "--useJSThreads", "main.js"], { "main.js": script });
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  });
+
   test.concurrent("expect() and done() on a thread", async () => {
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads"], {
       "a.test.js": `
@@ -98,3 +200,35 @@ describe("bun compile", () => {
     expect(await run([executable, name])).toEqual(passed);
   });
 });
+
+test.concurrent(
+  "the children of a compiled module are stored during their first read",
+  async () => {
+    const children = Array.from({ length: 20 }, (_, i) => `child${i}.cjs`);
+    const parents = Array.from({ length: 60 }, (_, i) => `parent${i}.cjs`);
+    const requireAll = (files: string[]) => files.map(file => `require("./${file}")`).join();
+    using dir = tempDir("threads-natives-first-reads", {
+      ...Object.fromEntries(children.map(file => [file, `module.exports = module;`])),
+      ...Object.fromEntries(parents.map(file => [file, `${requireAll(children)}; module.exports = module;`])),
+      "main.cjs": `
+        const parents = [${requireAll(parents)}], values = parents.map(() => []), gate = { arrived: 0 };
+        const visit = use => parents.map((parent, i) => {
+          Atomics.add(gate, "arrived", 1);
+          for (let spins = 0; spins < 100_000 && Atomics.load(gate, "arrived") < 2 * i + 2; spins++);
+          return use(parent, i);
+        });
+        function store(parent, i) {
+          for (let delay = i * 4; delay > 0; delay--) Atomics.load(gate, "arrived");
+          parent.children = values[i];
+        }
+        for (const thread of [new Thread(visit, parent => parent.children), new Thread(visit, store)]) thread.join();
+        console.log(parents.filter((parent, i) => parent.children === values[i] && !values[i].length).length);`,
+    });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const main = join(String(dir), "main.cjs");
+    expect(await run([bunExe(), "compile", main, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    for (let i = 0; i < 10; i++)
+      expect(await run([executable])).toEqual({ stdout: `${parents.length}\n`, stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

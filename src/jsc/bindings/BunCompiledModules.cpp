@@ -1835,7 +1835,7 @@ static void appendModuleChildren(JSGlobalObject* realm, JSObject* module, JSObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool hasLeftCompiledModule = parent->compiledModule == JSCommonJSModule::noCompiledModule;
     // m_children only has module objects. Stand-ins go into the array itself.
-    if (!parent->m_childrenValue && childOrNull && hasLeftCompiledModule && !childOrNull->inherits<JSCommonJSModule>()) {
+    if (CellLocker threadLocker { parent }; !parent->m_childrenValue && childOrNull && hasLeftCompiledModule && !childOrNull->inherits<JSCommonJSModule>()) {
         parent->createChildrenArray(realm);
         RETURN_IF_EXCEPTION(scope, void());
     }

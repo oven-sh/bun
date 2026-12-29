@@ -46,10 +46,11 @@
 using namespace JSC;
 extern "C" BunString BunString__fromBytes(const char* bytes, size_t length);
 
-// For the Rust-side inlined `deref()`, which has found the last reference.
-extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__destroy(WTF::StringImpl* impl)
+// For the Rust-side inlined `deref()`, which has found the last reference or a count that another thread has just written.
+// Not StringImpl::deref(): a compare-exchange right after a failed one mostly succeeds, and the contention would go unseen.
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__derefSlowCase(WTF::StringImpl* impl)
 {
-    WTF::StringImpl::destroy(impl);
+    WTF::StringImpl::derefSlowCase(impl);
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] bool BunString__fromJS(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue, [[ZIG_NONNULL]] BunString* bunString)

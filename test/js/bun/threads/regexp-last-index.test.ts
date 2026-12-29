@@ -43,6 +43,30 @@ describe("bun --useJSThreads", () => {
   test.each(cases)("%s", async (name, stdout) => {
     expect(await run(bunExe(), "--useJSThreads", fixture, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
+
+  test("the RegExp that a snapshot makes of expect.stringMatching()", async () => {
+    using dir = tempDir("threads-snapshot-regexp", {
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        test("it", () => {
+          let regExp, step = 0;
+          expect.addSnapshotSerializer({ test: value => void (value instanceof RegExp && (regExp = value)), serialize: String });
+          expect(expect.stringMatching("a")).toMatchInlineSnapshot("StringMatching /a/");
+          const other = new Thread(() => {
+            while (step < 1);
+            regExp.lastIndex = 5;
+            step = 2;
+          });
+          regExp.lastIndex = 1;
+          for (step = 1; step < 2; );
+          console.log("lastIndex", regExp.lastIndex);
+          other.join();
+        });`,
+    });
+    const { stdout, exitCode } = await run(bunExe(), "test", "--useJSThreads", join(String(dir), "a.test.js"));
+    expect(stdout).toEndWith("lastIndex 1");
+    expect(exitCode).toBe(0);
+  });
 });
 
 describe.each([

@@ -314,7 +314,7 @@ extern "C" EncodedJSValue SnapshotFormat__toRegExp(JSGlobalObject* globalObject,
     RegExp* regExp = RegExp::create(vm, string->get(), {});
     if (!regExp->isValid())
         return encodedPattern;
-    return JSValue::encode(RegExpObject::create(vm, globalObject->regExpStructure(), regExp));
+    return JSValue::encode(RegExpObject::create(vm, globalObject->regExpStructure(), regExp)->markAsSharedByThreads());
 }
 
 extern "C" bool SnapshotFormat__forEachOfCollection(JSGlobalObject* globalObject, EncodedJSValue encodedCollection, EncodedJSValue encodedMethod, uint32_t maxWidth, void* context, bool (*each)(void* context, EncodedJSValue first, EncodedJSValue second))

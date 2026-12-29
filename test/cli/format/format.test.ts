@@ -2540,6 +2540,35 @@ describe.concurrent("bun fmt", () => {
         "<style ...attributes>// a\nb { c: {{d}} }</style>",
         "<style ...attributes>// a b { c: {{d}} }</style>",
       ],
+      "comment-that-a-block-opens": [
+        '<script>{{#a}}/*{{/a}} b("c   d"); {{#a}}*/{{/a}}</script>',
+        '<script>{{#a}}/*{{/a}} b("c d"); {{#a}}*/{{/a}}</script>',
+      ],
+      "comment-that-a-block-starts-to-open": [
+        '<style>{{#a}}/{{/a}}* { b: "c   d" } /* */</style>',
+        '<style>{{#a}}/{{/a}}* { b: "c d" } /* */</style>',
+      ],
+      "comment-that-a-block-starts-to-close": [
+        '<style>/* {{#a}}b{{else}}*{{/a}}/ c { d: "e   f" } /* */</style>',
+        '<style>/* {{#a}}b{{else}}*{{/a}}/ c { d: "e f" } /* */</style>',
+      ],
+      "comment-without-an-end": [
+        '<style>a { b: {{c}}(/d/*.png); e: "f   g" }</style>',
+        '<style>a { b: {{c}}(/d/*.png); e: "f g" }</style>',
+      ],
+      "star-behind-a-comment": [
+        '<style>/* a */* { b: "c   d" {{e}} } /* */</style>',
+        '<style>/* a */* { b: "c d" {{e}} } /* */</style>',
+      ],
+      "blanks-in-an-interpolation": [
+        '<style lang="scss">a { b: "#{c("d   e")}" {{f}} }</style>',
+        '<style lang="scss">a { b: "#{c("d e")}" {{f}} }</style>',
+      ],
+      "blank-block-in-a-selector": ["<style>a{{#b}} {{/b}}c {}</style>", "<style>a{{#b}}{{/b}}c {}</style>"],
+      "line-break-behind-a-block": [
+        `<script>{{#a\n  }}b = c{{else}}${"d; ".repeat(21)}{{/a}}\ne;</script>`,
+        `<script>{{#a}}b = c{{else}}${"d; ".repeat(17)}d;\n    d; d; d;\n  {{/a}}\n  e;</script>`,
+      ],
       "blanks-in-single-quotes": [
         "<style>a { /* b */ c: 'd   e' {{f}} }</style>",
         "<style>a { /* b */ c: 'd e' {{f}} }</style>",
@@ -2684,9 +2713,9 @@ describe.concurrent("bun fmt", () => {
         "<script   >\na;\nb,\nc:\nd?\ne=\nf&\ng|\nh{\ni(\nj[\nk\n;l\n,m\n:n\n?o\n=p\n&q\n|r\n}s\n)t\n]u {{v}}\n</script>\n",
         "<script>\n  a; b, c: d? e= f& g| h{ i( j[ k ;l ,m :n ?o =p &q |r }s )t ]u\n  {{v}}\n</script>",
       ],
-      "quotes-that-both-branches-open": [
-        '<script   >a   = {{#b}}"c{{else}}"d{{/b}}";   e;</script>\n',
-        '<script>a = {{#b}}"c{{else}}"d{{/b}}"; e;</script>',
+      "block-in-quotes": [
+        '<script   >a   = "{{#b}}c{{else}}d{{/b}}";   e;</script>\n',
+        '<script>a = "{{#b}}c{{else}}d{{/b}}"; e;</script>',
       ],
       "comments-and-blocks-in-a-script": [
         "<script   >a   /* it's */ {{! b }} c{{#d}}{{/d}}e{{#f}}g{{/f}}h</script>\n",
@@ -2710,10 +2739,7 @@ describe.concurrent("bun fmt", () => {
         '<script language="JavaScript">a = 1;</script>',
       ],
       "script-behind-svg": ["<svg></svg><script>a  = 1</script>\n", "<svg></svg><script>a = 1;</script>"],
-      "keyword-in-a-style": [
-        "<style   >.page-break{{a}}   {} {{#b}} {{/b}}</style>\n",
-        "<style>.page-break{{a}} {} {{#b}}{{/b}}</style>",
-      ],
+      "keyword-in-a-style": ["<style   >.page-break{{a}}   {}</style>\n", "<style>.page-break{{a}} {}</style>"],
     };
     const all = Object.entries({ ...templates, ...refused, ...harmless });
     const files = Object.fromEntries(all.map(([name, it]) => [`${name}.hbs`, it[0]]));

@@ -578,15 +578,16 @@ impl<'a> Printer<'a> {
         self.token(">");
     }
 
-    /// `Scanner::is_changed_by_filling`, for `nodes` in a `<script>` or a `<style>`.
+    /// `Scanner::is_changed_by_filling`, for `nodes` in a `<script>` or a `<style>`. If they don't close what they open,
+    /// there's no telling what is code.
     fn is_changed_by_filling(
         &mut self,
         nodes: &[NodeId],
         scanner: &mut Scanner,
         language: embed::Language,
     ) -> bool {
-        let is_sensitive = self.is_white_space_sensitive;
-        (0..nodes.len()).any(|index| {
+        let (is_sensitive, open) = (self.is_white_space_sensitive, scanner.open);
+        let is_changed = (0..nodes.len()).any(|index| {
             let next = nodes.get(index + 1).map(|next| self.tree.kind(*next));
             let is_blank_next = matches!(next, Some(Kind::Text { chars })
                 if self.text(chars).first().is_some_and(u8::is_ascii_whitespace));
@@ -607,20 +608,30 @@ impl<'a> Printer<'a> {
                     let (program, inverse) = (self.body_of(program).0, self.body_of(inverse).0);
                     let before = *scanner;
                     !self.stack.has_room()
-                        || (language == embed::Language::JavaScript
-                            && !program.is_empty()
-                            && self.are_white_space(program))
+                        || (!program.is_empty() && self.are_white_space(program))
                         || !(is_sensitive || scanner.takes_line_break(false))
                         || [inverse, program].into_iter().any(|body| {
                             *scanner = before;
                             self.is_changed_by_filling(body, scanner, language)
+                                || (language == embed::Language::JavaScript
+                                    && self.ends_with_blanks(body))
                                 || !(is_sensitive
                                     || scanner.takes_line_break(is_blank_next || next.is_none()))
                         })
                 }
                 _ => true,
             }
-        })
+        });
+        is_changed || scanner.open != open
+    }
+
+    /// `a {{/b}}⏎c`: once the tag is alone on a line, Handlebars drops the line break behind it.
+    fn ends_with_blanks(&self, body: &[NodeId]) -> bool {
+        let Some(Kind::Text { chars }) = body.last().map(|it| self.tree.kind(*it)) else {
+            return false;
+        };
+        let end = &self.text(chars)[self.text(chars).trim_ascii_end().len()..];
+        !end.is_empty() && !strings::contains_char(end, b'\n')
     }
 
     /// Prints an attribute, a modifier or a comment in a tag.

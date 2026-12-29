@@ -924,7 +924,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Parses the expression between braces. `parseJsxExpression` stays in the element's context.
     fn jsx_expression(&mut self) -> ExprId {
-        match self.lx.is_in_ecmascript_file() {
+        match self.lx.is_in_ecmascript_file() || self.has_proposals() {
             true => self.expression_allowing_in(),
             false => self.expression(),
         }

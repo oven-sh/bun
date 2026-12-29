@@ -120,6 +120,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) recovers: bool,
     /// `skipJSDocLeadingAsterisks`: the lexer is inside a type in a JSDoc comment.
     pub(crate) skips_jsdoc_asterisks: bool,
+    /// `Parser::has_proposals`: `::` and `|>` are tokens.
+    pub(crate) reads_proposals: bool,
 }
 
 /// Outside a script: the position of the first `<!--` that was scanned as `<`, and of the first one preceded only by
@@ -334,6 +336,7 @@ impl<'a> Lexer<'a> {
             recovers: false,
             errors: Vec::new(),
             skips_jsdoc_asterisks: false,
+            reads_proposals: false,
             jsdoc_asterisks: Vec::new(),
             origins: Vec::new(),
             buffer: Vec::new(),
@@ -412,6 +415,13 @@ impl<'a> Lexer<'a> {
             self.reject(why);
             return false;
         }
+        self.add_error(code, (start, end), args);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_error(&mut self, code: u32, (start, end): (usize, usize), args: &[&[u8]]) {
         let at = match start == end {
             true => (start as u32, Diagnostic::NO_LENGTH),
             false => (start as u32, end as u32),
@@ -426,7 +436,6 @@ impl<'a> Lexer<'a> {
         self.origins.push(origin);
         self.errors
             .push(Diagnostic::new(DiagnosticKind::Parse, at, code, args));
-        true
     }
 
     /// Takes the reported errors. "Keywords cannot contain escape characters." about the current token stays behind,
@@ -713,6 +722,9 @@ impl<'a> Lexer<'a> {
                 First::CloseBracket => self.set(T::CloseBracket, pos, next),
                 First::Semicolon => self.set(T::Semicolon, pos, next),
                 First::Comma => self.set(T::Comma, pos, next),
+                First::Colon if self.reads_proposals && at(next) == b':' => {
+                    self.set(T::ColonColon, pos, pos + 2);
+                }
                 First::Colon => self.set(T::Colon, pos, next),
                 First::Tilde => self.set(T::Tilde, pos, next),
                 First::At => self.set(T::At, pos, next),
@@ -820,6 +832,7 @@ impl<'a> Lexer<'a> {
                     (b'|', b'=') => self.set(T::BarBarEquals, pos, pos + 3),
                     (b'|', _) => self.set(T::BarBar, pos, pos + 2),
                     (b'=', _) => self.set(T::BarEquals, pos, pos + 2),
+                    (b'>', _) if self.reads_proposals => self.set(T::BarGreaterThan, pos, pos + 2),
                     _ => self.set(T::Bar, pos, next),
                 },
                 First::Caret => match at(next) {
@@ -1216,12 +1229,16 @@ impl<'a> Lexer<'a> {
             return self.set(T::PrivateIdentifier, start, pos);
         }
         if self.has_escape && kind != T::Identifier {
+            let depends_on_context =
+                matches!(kind, T::Await | T::Yield) || kind == T::Async && !self.is_flow;
             // `GetIdentifierToken`. See `take_errors`.
-            if self.recovers {
-                self.report(1260, (start, pos), &[]);
+            if self.recovers
+                || self.reads_proposals && (depends_on_context || !self.is_in_ecmascript_file())
+            {
+                self.add_error(1260, (start, pos), &[]);
                 return self.set(kind, start, pos);
             }
-            if matches!(kind, T::Await | T::Yield) || kind == T::Async && !self.is_flow {
+            if depends_on_context {
                 return self.reject(Rejection::EscapedKeyword);
             }
             // It's an error wherever it's parsed as the keyword. TypeScript parses a contextual keyword as the keyword

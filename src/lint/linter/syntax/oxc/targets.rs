@@ -5,7 +5,8 @@
 
 use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{
-    Chain, Expr, ExprKind, ExprTag, File, List, Node, Prop, PropKind, StmtKind, StmtTag, UnOp,
+    Chain, Expr, ExprKind, ExprTag, File, List, Node, Prop, PropKind, Proposal, StmtKind, StmtTag,
+    UnOp,
 };
 use crate::span::Span;
 use crate::tokens::skip_trivia;
@@ -153,7 +154,7 @@ impl<'a> Targets<'a> {
                 let parentheses = it.parens().next().unwrap_or_else(|| it.span());
                 self.stop(parentheses, Problem::CannotAssign)
             }
-            _ if is_name_or_member(it) => true,
+            _ if is_name_or_member(it) || it.proposal() == Some(Proposal::VoidPattern) => true,
             ExprKind::As { expr, .. }
             | ExprKind::Satisfies { expr, .. }
             | ExprKind::AsConst(expr)

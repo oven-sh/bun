@@ -4,11 +4,11 @@ use crate::bind::{BindOptions, RuntimeBindOptions, bind};
 use crate::file_analysis::FileInputs;
 use crate::fold::{FoldError, FoldErrorKind, FoldInputs, FoldOptions, fold_file};
 use crate::hir::{
-    Call, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder, Flags,
-    FnBody, FnKind, Func, IdList, Import, ImportEquals, ImportEqualsTarget, ImportId, ImportPhase,
-    Jsx, Keyword, ListAt, Module, ModuleName, NameKind, NodeData, Param, ParamId, PatKind, Prop,
-    PropId, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange,
-    TypeNodeId, TypeNodeKind,
+    Call, Chain, Export, ExportId, ExportSpec, ExportSpecForm, ExprFlags, ExprId, ExprKind,
+    FileBuilder, Flags, FnBody, FnKind, Func, IdList, Import, ImportEquals, ImportEqualsTarget,
+    ImportId, ImportPhase, Jsx, Keyword, ListAt, Module, ModuleName, NameKind, NamespaceForm,
+    NodeData, Param, ParamId, PatKind, Prop, PropId, PropKey, PropKind, ResolutionMode, Span,
+    StmtId, StmtKind, Strictness, TextRange, TypeNodeId, TypeNodeKind,
 };
 use crate::module_format::{DeclaredModuleType, ModuleFormat, decide_module_format};
 use crate::session::Session;
@@ -223,6 +223,7 @@ fn add_import(file: &mut FileBuilder, default: Atom, attributes: ExprId) -> Stmt
         clause_start: 0,
         clause_end: 0,
         namespace_start: 0,
+        namespace_form: NamespaceForm::Star,
         named: Span::EMPTY,
         has_named_imports: false,
         type_only: false,
@@ -264,6 +265,7 @@ fn add_export_from(
         exported: name,
         pos: 0,
         type_only,
+        form: ExportSpecForm::InBraces,
         local_pos: 0,
         end: 0,
         export,

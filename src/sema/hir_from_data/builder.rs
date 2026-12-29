@@ -2,9 +2,10 @@ use super::{DataModule, DataModuleTree, DataValue, DatabasePlace, FOLDER_OF_DATA
 use crate::atom::{Atom, Interner, known};
 use crate::fold::slice_in;
 use crate::hir::{
-    Call, CallId, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder,
-    FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind, ResolutionMode, Span,
-    StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+    Call, CallId, Chain, Export, ExportId, ExportSpec, ExportSpecForm, ExprFlags, ExprId, ExprKind,
+    FileBuilder, FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind,
+    ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl,
+    VarKind,
 };
 use crate::resolve::ScriptKind;
 use crate::session::Arena;
@@ -449,6 +450,7 @@ impl<'s> Builder<'_, 's> {
             exported,
             pos: 0,
             type_only: false,
+            form: ExportSpecForm::InBraces,
             local_pos: 0,
             end: 0,
             export,

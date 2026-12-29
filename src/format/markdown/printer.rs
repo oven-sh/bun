@@ -166,6 +166,23 @@ enum Destination {
     Inline,
 }
 
+/// Prettier only does this in code. It prints `[a](b\|c)` without the `\`, which ends the cell.
+fn with_escaped_pipes(cell: Vec<u8>) -> Vec<u8> {
+    if !bun_core::strings::contains_char(&cell, b'|') {
+        return cell;
+    }
+    let mut escaped = Vec::with_capacity(cell.len() + 4);
+    let mut is_escaped = false;
+    for byte in cell {
+        if byte == b'|' && !is_escaped {
+            escaped.push(b'\\');
+        }
+        is_escaped = byte == b'\\' && !is_escaped;
+        escaped.push(byte);
+    }
+    escaped
+}
+
 /// True if the parentheses in `url` are balanced and at most three levels deep.
 fn has_balanced_parentheses(url: &[u8]) -> bool {
     let mut depth = 0i32;
@@ -1767,7 +1784,7 @@ impl<'a> Printer<'a, '_> {
                 docs![style, self.print_children(id), style]
             }
             Kind::Delete => docs!["~~", self.print_children(id), "~~"],
-            Kind::InlineCode => self.print_inline_code(id, node),
+            Kind::InlineCode => self.print_inline_code(node),
             Kind::WikiLink => {
                 let value = self.str(node.value);
                 let has_tab_or_line_break =
@@ -2026,7 +2043,7 @@ impl<'a> Printer<'a, '_> {
         }
     }
 
-    fn print_inline_code(&self, id: NodeId, node: &Node) -> Doc<'a> {
+    fn print_inline_code(&self, node: &Node) -> Doc<'a> {
         let value = self.str(node.value);
         let mut code = Cow::Borrowed(value);
         if self.options.prose_wrap != ProseWrap::Preserve
@@ -2038,19 +2055,6 @@ impl<'a> Printer<'a, '_> {
                     .map(|&byte| if byte == b'\n' { b' ' } else { byte })
                     .collect(),
             );
-        }
-        if self.parser == Parser::Markdown
-            && bun_core::strings::contains_char(&code, b'|')
-            && self.has_ancestor(id, |it| it.kind == Kind::TableCell)
-        {
-            let mut escaped = Vec::with_capacity(code.len() + 4);
-            for &byte in code.iter() {
-                if byte == b'|' {
-                    escaped.push(b'\\');
-                }
-                escaped.push(byte);
-            }
-            code = Cow::Owned(escaped);
         }
         let backticks = vec![b'`'; min_not_present_continuous_count(&code, b'`')];
         let is_space_or_line_break = |byte: &u8| matches!(byte, b'\n' | b' ');
@@ -2508,6 +2512,7 @@ impl<'a> Printer<'a, '_> {
                 if let Err(failure) = doc::print(doc, &cell_options, b"", &mut text) {
                     self.failure = Some(failure);
                 }
+                let text = with_escaped_pipes(text);
                 let width = crate::ir::width::string_width_as(&text, self.options.flavor) as usize;
                 if widths.len() <= column {
                     // `---`, `:--`, `:-:`, `--:`

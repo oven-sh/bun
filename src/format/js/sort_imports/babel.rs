@@ -235,8 +235,12 @@ struct Group {
 }
 
 impl<'a> Model<'a> {
-    /// Returns `None` if the file has no imports.
+    /// Returns `None` if the file has no imports, or a filtered one, which the plugins can't parse.
     pub(super) fn new(file: &'a File<'a>) -> Option<Model<'a>> {
+        let is_filtered = |it: Stmt<'a>| matches!(it.kind(), StmtKind::Import(it) if it.exports_filter().is_some());
+        if file.has_proposals() && file.body().iter().any(is_filtered) {
+            return None;
+        }
         let last_import = file
             .body()
             .iter()

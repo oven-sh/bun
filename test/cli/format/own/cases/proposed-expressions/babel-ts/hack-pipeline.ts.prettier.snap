@@ -1,0 +1,33 @@
+--------------------------------------
+{ parser: "babel-ts", printWidth: 80 }
+--------------------------------------
+a = b |> (% as C) |> (% as const) |> (% satisfies C) |> <C>% |> %! |> %<C>();
+// prettier-ignore
+a = b |> c<d> %;
+class A {
+  #a: B;
+  m() {
+    a |> #a in %;
+  }
+}
+// prettier-ignore
+a = b |> % + c<d>
+% e;
+
+---------------------------------------
+{ parser: "babel-ts", printWidth: 100 }
+---------------------------------------
+a = b |> (% as C) |> (% as const) |> (% satisfies C) |> <C>% |> %! |> %<C>();
+// prettier-ignore
+a = b |> c<d> %;
+class A {
+  #a: B;
+  m() {
+    a |> #a in %;
+  }
+}
+// prettier-ignore
+a = b |> % + c<d>
+% e;
+
+===================== End =====================

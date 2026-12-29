@@ -815,7 +815,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             member.ty = self.type_annotation();
             let cleared = ctx::YIELD | ctx::AWAIT | ctx::DISALLOW_IN | ctx::TOP_LEVEL;
-            let inner = self.enter_context(0, cleared);
+            let inner = self.enter_context(ctx::DISALLOW_RETURN, cleared);
             member.init = self.optional_initializer();
             self.context = inner;
             // `parseSemicolonAfterPropertyName`
@@ -890,7 +890,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let open = self.pos();
         // `parseClassStaticBlockBody`
         let suspensions = self.suspensions;
-        let context = ctx::AWAIT | self.context & ctx::OUTSIDE_BODIES;
+        let context = ctx::AWAIT | ctx::DISALLOW_RETURN | self.context & ctx::OUTSIDE_BODIES;
         let (body, _) = self.function_block(context, Prologue::None);
         if self.is_for_oxc() {
             oxc::returns_in_static_block(&mut self.f, body);

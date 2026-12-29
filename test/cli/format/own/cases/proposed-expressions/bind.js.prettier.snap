@@ -1,0 +1,171 @@
+------------------
+{ printWidth: 80 }
+------------------
+a = (-b)::c + (b + c)::d + (() => {})::b + b::(() => {});
+a = b::(c()) + b::(c().d) + b()::c + b::new C() + b::(import("c"));
+a = b::import.meta + b::c`d` + ::b.c`d`.e;
+async function* f() {
+  a = (await b)::c + (yield)::d;
+  yield ::a.b;
+  yield* ::a.b;
+}
+class A extends B {
+  m() {
+    a::super.b;
+    ::super[a];
+  }
+}
+class C extends ::a.b {}
+a::b
+  ::c(dddddddddddddddddddddddddddddd)
+  ::e(ffffffffffffffffffffffffffffff)
+  ::g(hhhhhhhhhhhhhhhhhhhhhhhhhhhhhh);
+a.b(c::d)
+  .e(f::g)
+  .h(i::j);
+a = b::do {} + b::module {};
+a = b ? ::c.d : e;
+a = b?.c::d().e;
+a = new (::b.c)() + new ((b()::c).d)();
+class E {
+  a = b
+    ::function () {
+      arguments;
+    };
+}
+f(
+  function () {
+    aaaaaaaaaa;
+  }::b,
+);
+a = /* prettier-ignore */ new B::c();
+class F extends module::b {}
+@module
+class G {}
+f?.(a::b);
+::a[b()];
+a =
+  ::b.c // d
+(e);
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccccc
+  ::d;
+a = aaaaaa
+  ::bbbbbbbb()
+  ::ccccccc()
+  ::ddddddd().eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee;
+function* g() {
+  yield*
+    ::aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+}
+function l() {
+  return (
+    a
+      ::(b
+        ::// g
+        c)
+  );
+}
+function m() {
+  return (
+    a
+      ::// h
+      b`c`
+  );
+}
+function n() {
+  return a
+    ::// i
+    b::c;
+}
+function o() {
+  return (// j
+  a + b)::c;
+}
+export default (::function () {}.a);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+a = (-b)::c + (b + c)::d + (() => {})::b + b::(() => {});
+a = b::(c()) + b::(c().d) + b()::c + b::new C() + b::(import("c"));
+a = b::import.meta + b::c`d` + ::b.c`d`.e;
+async function* f() {
+  a = (await b)::c + (yield)::d;
+  yield ::a.b;
+  yield* ::a.b;
+}
+class A extends B {
+  m() {
+    a::super.b;
+    ::super[a];
+  }
+}
+class C extends ::a.b {}
+a::b
+  ::c(dddddddddddddddddddddddddddddd)
+  ::e(ffffffffffffffffffffffffffffff)
+  ::g(hhhhhhhhhhhhhhhhhhhhhhhhhhhhhh);
+a.b(c::d)
+  .e(f::g)
+  .h(i::j);
+a = b::do {} + b::module {};
+a = b ? ::c.d : e;
+a = b?.c::d().e;
+a = new (::b.c)() + new ((b()::c).d)();
+class E {
+  a = b
+    ::function () {
+      arguments;
+    };
+}
+f(
+  function () {
+    aaaaaaaaaa;
+  }::b,
+);
+a = /* prettier-ignore */ new B::c();
+class F extends module::b {}
+@module
+class G {}
+f?.(a::b);
+::a[b()];
+a =
+  ::b.c // d
+(e);
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccccc
+  ::d;
+a = aaaaaa
+  ::bbbbbbbb()
+  ::ccccccc()
+  ::ddddddd().eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee;
+function* g() {
+  yield*
+    ::aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+}
+function l() {
+  return (
+    a
+      ::(b
+        ::// g
+        c)
+  );
+}
+function m() {
+  return (
+    a
+      ::// h
+      b`c`
+  );
+}
+function n() {
+  return a
+    ::// i
+    b::c;
+}
+function o() {
+  return (// j
+  a + b)::c;
+}
+export default (::function () {}.a);
+
+===================== End =====================

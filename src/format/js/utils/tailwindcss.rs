@@ -51,6 +51,10 @@ impl Collapse {
         start: true,
         end: true,
     };
+    const NONE: Collapse = Collapse {
+        start: false,
+        end: false,
+    };
 
     /// Intersects with `start` and `end`.
     fn and(self, start: bool, end: bool) -> Collapse {
@@ -323,7 +327,7 @@ fn collapse_by_plugin<'a>(leaf: Span, parent: AstNodes<'a>, f: &Formatter<'a>) -
         _ => Texts::Sorted,
     };
     enclosing.reverse();
-    Some(collapse_among(&enclosing, leaf, tailwind, (true, texts)))
+    Some(collapse_among(&enclosing, leaf, tailwind, texts))
 }
 
 /// How much of a template's texts the plugin sees when it decides about the expressions between them.
@@ -337,13 +341,13 @@ pub(crate) enum Texts {
 }
 
 /// Which ends of the string or template at `leaf` can lose their whitespace. `enclosing` is each `+` and each template
-/// around it, outermost first. With `every_plus` all the `+`s count, as in the plugin's `canCollapseWhitespaceIn`.
-/// Otherwise only the innermost does.
+/// around it, outermost first. The plugin's `canCollapseWhitespaceIn`. In Vue it only looks at the innermost `+`, which
+/// turns `a + " b " + c` into `a + " b" + c`.
 pub(crate) fn collapse_among(
     enclosing: &[Expr<'_>],
     leaf: Span,
     tailwind: &Tailwind,
-    (every_plus, texts): (bool, Texts),
+    texts: Texts,
 ) -> Collapse {
     let is_in = |span: Span| span.start <= leaf.start && leaf.end <= span.end;
     // `collapse` is what the plugin removes. `free` is where nothing touches the leaf.
@@ -358,9 +362,12 @@ pub(crate) fn collapse_among(
                 left,
                 right,
             } => {
-                let outer = if every_plus { collapse } else { Collapse::ALL };
-                collapse = outer.and(!is_in(right.span()), !is_in(left.span()));
+                collapse = collapse.and(!is_in(right.span()), !is_in(left.span()));
                 continue;
+            }
+            // `" b" |> a + %`
+            ExprKind::Binary { left, .. } if e.is_pipeline() && is_in(left.span()) => {
+                return Collapse::NONE;
             }
             ExprKind::Template(template) => template,
             _ => continue,
@@ -422,9 +429,17 @@ pub(crate) fn ends_in_template(
 /// Which ends of the node at `span` in `parent` can lose their whitespace inside `a + .. + b`: an end that something is
 /// concatenated to has to keep a space. The plugin's `canCollapseWhitespaceIn`.
 fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
+    let contains =
+        |operand: Expr<'_>| operand.span().start <= span.start && span.end <= operand.span().end;
     let mut collapse = Collapse::ALL;
     for ancestor in parent.ancestors() {
         match ancestor {
+            // `" b" |> a + %`
+            AstNodes::BinaryExpression(it)
+                if it.is_pipeline() && it.left().is_some_and(contains) =>
+            {
+                return Collapse::NONE;
+            }
             AstNodes::BinaryExpression(binary) => {
                 let ExprKind::Binary {
                     op: BinOp::Add,
@@ -432,25 +447,20 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
                     right,
                 } = binary.kind()
                 else {
-                    break;
-                };
-                let contains = |operand: Expr<'_>| {
-                    operand.span().start <= span.start && span.end <= operand.span().end
+                    continue;
                 };
                 collapse = collapse.and(!contains(right), !contains(left));
                 if !collapse.start && !collapse.end {
                     break;
                 }
             }
-            // oxfmt stops at `&&`, `||`, `??` and `,`: it prints `a + (b && " c")` as `a + (b && "c")`.
-            AstNodes::ConditionalExpression(_)
-            | AstNodes::LogicalExpression(_)
-            | AstNodes::SequenceExpression(_)
-            | AstNodes::TSAsExpression(_)
-            | AstNodes::TSSatisfiesExpression(_)
-            | AstNodes::TSNonNullExpression(_)
-            | AstNodes::TSTypeAssertion(_) => {}
-            _ => break,
+            // These start a context.
+            AstNodes::JSXAttribute(_)
+            | AstNodes::CallExpression(_)
+            | AstNodes::TaggedTemplateExpression(_)
+            | AstNodes::TemplateLiteral(_) => break,
+            // oxfmt stops at all but `?:` and casts: it prints `a + (b && " c")` as `a + (b && "c")`.
+            _ => {}
         }
     }
     collapse

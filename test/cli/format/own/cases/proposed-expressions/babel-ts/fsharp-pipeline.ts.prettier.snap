@@ -1,0 +1,19 @@
+--------------------------------------
+{ parser: "babel-ts", printWidth: 80 }
+--------------------------------------
+async function f() {
+  (a |> await) as B;
+  (a |> await) satisfies B;
+}
+a = b::c<D> |> e;
+
+---------------------------------------
+{ parser: "babel-ts", printWidth: 100 }
+---------------------------------------
+async function f() {
+  (a |> await) as B;
+  (a |> await) satisfies B;
+}
+a = b::c<D> |> e;
+
+===================== End =====================

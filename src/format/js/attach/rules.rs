@@ -102,11 +102,11 @@ fn member_access_or_is_name(e: Expr<'_>) -> Result<Expr<'_>, bool> {
     }
 }
 
-/// True for a function parameter other than `this`.
+/// True for a function parameter other than `this` and `void`.
 fn is_parameter(owner: Owner<'_>) -> bool {
     matches!(
         owner,
-        Owner::Node(N::FormalParameter(_) | N::FormalParameterRest(_))
+        Owner::Node(N::FormalParameter(it) | N::FormalParameterRest(it)) if !it.pat().is_void_pattern()
     )
 }
 
@@ -605,11 +605,14 @@ impl<'a> Rules<'_, 'a, '_> {
             N::ImportDeclaration(_) | N::ExportNamedDeclaration(_)
                 if text_position != Remaining =>
             {
-                let specifier = self.preceding_node.filter(|it| {
-                    matches!(
-                        it,
-                        Owner::Node(N::ImportSpecifier(_) | N::ExportSpecifier(_))
-                    )
+                let specifier = self.preceding_node.filter(|it| match it {
+                    // Prettier prints `export default from // a⏎"b"`, which is two statements without proposals.
+                    Owner::Node(N::ExportSpecifier(it)) => {
+                        it.standalone().is_none()
+                            || (it.exported().bytes() == b"default"
+                                && it.export().items().len() == 1)
+                    }
+                    _ => matches!(it, Owner::Node(N::ImportSpecifier(_))),
                 })?;
                 self.has_newline_after()
                     .then(|| Attachment::trailing(specifier))

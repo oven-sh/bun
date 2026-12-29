@@ -4,6 +4,7 @@ use crate::js::print::call_like_expression::arguments::FormatArguments;
 use crate::js::print::member_expression::{
     comments_in_member_access_stay, write_lookup, write_lookup_after_its_comments,
 };
+use crate::js::print::proposals::expressions::FormatBindExpressionCallee;
 use crate::js::print::type_parameters::type_arguments;
 use crate::js::utils::call_expression::{
     FormatCallee, keeps_comments_after_callee, write_comments_after_callee,
@@ -32,6 +33,8 @@ pub(crate) enum ChainMember<'a> {
     },
     /// `[b]`
     ComputedMember(Expr<'a>),
+    /// `::b`
+    Bind(Expr<'a>),
     /// `!`, `!!`
     TSNonNullExpression(Expr<'a>),
     /// The head of the chain.
@@ -43,12 +46,21 @@ impl<'a> ChainMember<'a> {
         matches!(self, Self::ComputedMember(_))
     }
 
+    /// Prettier's `isMemberish`.
+    pub(super) const fn is_memberish(&self) -> bool {
+        matches!(
+            self,
+            Self::StaticMember(_) | Self::ComputedMember(_) | Self::Bind(_)
+        )
+    }
+
     pub(crate) fn expr(&self) -> Expr<'a> {
         match *self {
             Self::StaticMember(e)
             | Self::TSNonNullExpression(e)
             | Self::CallExpression { expression: e, .. }
             | Self::ComputedMember(e)
+            | Self::Bind(e)
             | Self::Node(e) => e,
         }
     }
@@ -149,6 +161,7 @@ impl<'a> ChainMember<'a> {
                 true => write_lookup_after_its_comments(member, f),
                 false => write_lookup(member, f),
             },
+            Self::Bind(e) => write!(f, FormatBindExpressionCallee(e)),
             Self::TSNonNullExpression(e) => write!(f, FormatNonNullMarks(e)),
             Self::CallExpression { expression, .. } => write_call_without_callee(expression, f),
             Self::ComputedMember(member) => {

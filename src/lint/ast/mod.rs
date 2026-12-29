@@ -36,6 +36,7 @@ mod list;
 mod name;
 mod node;
 mod pat;
+mod proposals;
 mod reach;
 mod stmt;
 mod ty;
@@ -48,6 +49,7 @@ pub use list::{Iter as ListIter, List};
 pub use name::{Ident, Name};
 pub use node::{Ancestors, Node, Packed};
 pub use pat::*;
+pub use proposals::*;
 #[doc(hidden)]
 pub use reach::NOT_IN_TREE;
 pub use stmt::*;
@@ -55,7 +57,7 @@ pub use ty::*;
 
 pub use bun_sema::hir::{
     BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, ImportPhase, Keyword,
-    MappedModifier, MemberKind, PropKind, UnOp, VarKind,
+    MappedModifier, MemberKind, PropKind, Proposal, UnOp, VarKind,
 };
 
 use crate::language::{LanguageOptions, PrettierParser};
@@ -89,6 +91,7 @@ slices! {
         ids: u32,
         numbers: f64,
         exprs: hir::Expr,
+        expr_flags: hir::ExprFlags,
         stmts: hir::Stmt,
         types: hir::TypeNode,
         pats: hir::Pat,

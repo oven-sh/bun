@@ -407,7 +407,7 @@ pub(crate) fn can_avoid_parentheses<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> b
                 && param.ty().is_none()
                 && !param.is_optional()
                 && param.default().is_none()
-                && matches!(param.pat().kind(), PatKind::Ident(_))
+                && param.pat().is_identifier()
                 && !has_modifier(param)
                 && !parameter_has_comment(param, f)
         })
@@ -463,7 +463,7 @@ pub(crate) fn should_hug_function_parameters<'a>(
 pub(crate) fn has_only_simple_parameters(func: Func<'_>, allow_type_annotations: bool) -> bool {
     func.params_with_this().all(|parameter| {
         !parameter.is_rest()
-            && matches!(parameter.pat().kind(), PatKind::Ident(_))
+            && parameter.pat().is_identifier()
             && parameter.default().is_none()
             && (allow_type_annotations || parameter.ty().is_none())
     })

@@ -32,7 +32,7 @@ mod tests;
 mod trimmable;
 
 pub use crate::check::aot::DiagnosticClass;
-pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
+pub use expr_flags::{ExprFlags, MemberKey, Proposal, TemplatePart, kind_flags};
 pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
     is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, may_name_lexical_binding,
@@ -1064,6 +1064,10 @@ bitflags::bitflags! {
         const REPLACED_BODY = 1 << 28;
         /// A constant that a build has made of a variable, which nothing reads ahead of its declaration.
         const INITIALIZED_FIRST = 1 << 29;
+        /// With `Dialect::proposals`: a class that's declared with `struct`.
+        const STRUCT = 1 << 22;
+        /// With `Dialect::proposals`: the modifier of `export defer`.
+        const DEFER = 1 << 30;
     }
 }
 
@@ -1736,6 +1740,8 @@ pub mod rare {
     /// An `import` or an `export` in a JavaScript file may be inside a block, a function or the body of a statement.
     /// Only set for oxc's dialect.
     pub const NESTED_MODULE_SYNTAX: u32 = 1 << 13;
+    /// The text only parses with `Dialect::proposals`. Only a formatter gets such a file.
+    pub const PROPOSALS: u32 = 1 << 14;
     /// Something other than a plain name or member is assigned to, incremented or decremented (`[a] = b`, `a?.b = 1`,
     /// `a()++`), or the head of a `for-in` / `for-of` is an expression.
     pub const ODD_TARGET: u32 = 1 << 16;
@@ -2416,6 +2422,14 @@ pub struct SpecifierUse {
     pub mode: ResolutionMode,
 }
 
+/// What comes before the `as` of a namespace import.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum NamespaceForm {
+    Star,
+    /// With `Dialect::proposals`: `{ a, b } as c`
+    Filter,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Import {
     pub spec: Atom,
@@ -2429,6 +2443,7 @@ pub struct Import {
     pub clause_end: u32,
     /// Position of the `*` of `* as namespace`.
     pub namespace_start: u32,
+    pub namespace_form: NamespaceForm,
     pub named: Span<ImportSpecId>,
     /// `importClause.NamedBindings` is a `NamedImports`. `named` can still be empty.
     pub has_named_imports: bool,
@@ -2514,6 +2529,18 @@ pub struct Export {
     pub attributes: ExprId,
 }
 
+/// All but the first need `Dialect::proposals`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ExportSpecForm {
+    InBraces,
+    /// The `a` of `export a from "m"`
+    Default,
+    /// The `* as b` of `export a, * as b from "m"`
+    Namespace,
+    /// `{ a } as b`
+    FilteredNamespace,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct ExportSpec {
     /// Position of its first token: `type`, or `local_pos`.
@@ -2523,6 +2550,7 @@ pub struct ExportSpec {
     /// Position of `exported`.
     pub pos: u32,
     pub type_only: bool,
+    pub form: ExportSpecForm,
     pub local_pos: u32,
     /// `node.End()`
     pub end: u32,

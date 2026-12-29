@@ -96,7 +96,12 @@ fn is_simple(e: Expr<'_>, depth: u8, flavor: Flavor) -> bool {
                 {
                     call.callee()
                 }
-                ExprKind::ImportCall { args } if are_simple(args, depth, flavor) => break,
+                ExprKind::ImportCall { args }
+                    if e.is_import_expression() && are_simple(args, depth, flavor) =>
+                {
+                    break;
+                }
+                ExprKind::NewTarget if e.proposal() == Some(Proposal::ArgumentPlaceholder) => break,
                 _ => return false,
             };
         }

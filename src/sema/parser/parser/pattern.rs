@@ -33,6 +33,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[cold]
     #[track_caller]
     pub(crate) fn missing_binding_identifier(&mut self, code_of_private_name: u32) -> PatId {
+        if self.is_at_void_pattern() {
+            return self.void_pattern();
+        }
         let (full, end) = (self.full_start(), self.lx.end);
         let (name, pos) = self.missing_identifier(0, code_of_private_name);
         if name.is_none() {

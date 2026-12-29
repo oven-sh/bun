@@ -1,0 +1,7 @@
+export  * as a from "m"
+
+export  * from "m"
+
+export  b from "m"
+
+# c

@@ -2,6 +2,7 @@ use super::decorators::FormatDecorators;
 use super::import_declaration::{
     FormatSpecifiers, format_import_and_export_source_with_clause, module_export_name,
 };
+use super::proposals::declarations::{write_export_phase, write_standalone_specifiers};
 use super::semicolon::OptionalSemicolon;
 use crate::js::ast_nodes::inner_of_stmt;
 use crate::js::format::{FormatDeclaration, format_ignorable_name, format_node, write_declaration};
@@ -166,15 +167,9 @@ pub(crate) fn write_export_all_declaration<'a>(statement: Stmt<'a>, f: &mut Form
     else {
         return;
     };
-    write!(
-        f,
-        [
-            is_declared(statement).then_some("declare "),
-            "export",
-            space(),
-            type_only.then_some("type ")
-        ]
-    );
+    write!(f, [is_declared(statement).then_some("declare "), "export"]);
+    write_export_phase(statement, f);
+    write!(f, [space(), type_only.then_some("type ")]);
     let Some(name) = alias else {
         write!(f, ["*", space(), "from", space()]);
         format_import_and_export_source_with_clause(statement, f);
@@ -198,6 +193,7 @@ pub(crate) fn write_export_named_declaration<'a>(
     f: &mut Formatter<'a>,
 ) {
     write!(f, [is_declared(statement).then_some("declare "), "export"]);
+    write_export_phase(statement, f);
     // `export { /* comment */ };`
     let node = AstNodes::ExportNamedDeclaration(statement);
     if !f.is_quiet()
@@ -214,12 +210,15 @@ pub(crate) fn write_export_named_declaration<'a>(
     }
     write!(f, [" ", export.is_type_only().then_some("type ")]);
 
-    let specifiers = export.items();
+    let specifiers = export.grouped_specifiers();
+    let has_standalone_specifiers = write_standalone_specifiers(export, f);
     let needs_space = f.options().bracket_spacing.value();
     match specifiers.first() {
+        None if has_standalone_specifiers => {}
         None => write!(f, "{}"),
         Some(only)
             if specifiers.len() == 1
+                && !has_standalone_specifiers
                 && (f.is_quiet()
                     || !f.comments().has_comments(AstNodes::ExportSpecifier(only))) =>
         {

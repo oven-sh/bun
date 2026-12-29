@@ -1,0 +1,48 @@
+------------------
+{ printWidth: 80 }
+------------------
+import /* 1 */ {
+  /* 2 */ a /* 3 */,
+  /* 4 */ "b" /* 5 */ /* 6 */,
+} as /* 7 */ c /* 8 */ from "m";
+import {
+  // 9
+  d, // 10
+
+  e,
+} as // 11
+f from "m";
+import {} as /* 12 */ g from "m";
+import /* prettier-ignore */ {h,} as i from "m";
+import j, /* 13 */ { k } as l from "m";
+import defer /* 14 */ { m } as n from "m";
+
+import.sync(/* 15 */ /* 16 */ /* 17 */ /* 18 */ "a" /* 19 */);
+import.sync(
+  // 20
+  "a",
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+import /* 1 */ { /* 2 */ a /* 3 */, /* 4 */ "b" /* 5 */ /* 6 */ } as /* 7 */ c /* 8 */ from "m";
+import {
+  // 9
+  d, // 10
+
+  e,
+} as // 11
+f from "m";
+import {} as /* 12 */ g from "m";
+import /* prettier-ignore */ {h,} as i from "m";
+import j, /* 13 */ { k } as l from "m";
+import defer /* 14 */ { m } as n from "m";
+
+import.sync(/* 15 */ /* 16 */ /* 17 */ /* 18 */ "a" /* 19 */);
+import.sync(
+  // 20
+  "a",
+);
+
+===================== End =====================

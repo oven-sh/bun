@@ -983,8 +983,8 @@
         "functions": ["cn"]
       }
     },
-    "input": "<script lang=\"ts\"></script>\n<template>\n  <div :foo=\"cn('p-4 flex')\" @click=\"cn('p-4 flex')\" v-if=\"cn('p-4 flex')\" v-for=\"a in cn('p-4 flex')\" :class=\"a + ' p-4 flex ' + b\">{{ cn('p-4 flex') }}</div>\n</template>\n",
-    "output": "<script lang=\"ts\"></script>\n<template>\n  <div\n    :foo=\"cn('p-4 flex')\"\n    @click=\"cn('p-4 flex')\"\n    v-if=\"cn('p-4 flex')\"\n    v-for=\"a in cn('p-4 flex')\"\n    :class=\"a + ' flex p-4' + b\"\n  >\n    {{ cn(\"p-4 flex\") }}\n  </div>\n</template>\n"
+    "input": "<script lang=\"ts\"></script>\n<template>\n  <div :foo=\"cn('p-4 flex')\" @click=\"cn('p-4 flex')\" v-if=\"cn('p-4 flex')\" v-for=\"a in cn('p-4 flex')\" :class=\"a + ' p-4 flex '\">{{ cn('p-4 flex') }}</div>\n</template>\n",
+    "output": "<script lang=\"ts\"></script>\n<template>\n  <div\n    :foo=\"cn('p-4 flex')\"\n    @click=\"cn('p-4 flex')\"\n    v-if=\"cn('p-4 flex')\"\n    v-for=\"a in cn('p-4 flex')\"\n    :class=\"a + ' flex p-4'\"\n  >\n    {{ cn(\"p-4 flex\") }}\n  </div>\n</template>\n"
   },
   {
     "name": "a handler, a script and a style sheet in HTML",

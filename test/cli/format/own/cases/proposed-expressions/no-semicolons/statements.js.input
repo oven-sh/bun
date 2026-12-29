@@ -1,0 +1,6 @@
+a;
+(a |> b) |> c;
+::b.c::d;
+(do {})::a;
+(throw a);
+a = (void) => b;

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::fold::{FoldInputs, FoldOptions};
-use crate::hir::ImportPhase;
+use crate::hir::{ImportPhase, NamespaceForm};
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
     CaseSensitivity, CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead,
@@ -720,6 +720,7 @@ impl<'s> StatementParser<'_, '_, 's> {
             clause_start,
             clause_end,
             namespace_start: 0,
+            namespace_form: NamespaceForm::Star,
             named: Span::EMPTY,
             has_named_imports: false,
             type_only,

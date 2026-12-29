@@ -1,0 +1,8 @@
+import type {a} as b from "m"
+export type {a} as b from "m"
+export asyn\u0063 from "m"
+export aw\u{61}it from "m"
+export /* 0 */ defer * as c from "m"
+export declare struct A<T> extends B<T> implements C { a: string; m(): void }
+struct D<T> { constructor(private a: T) {} }
+namespace N { export struct E {} }

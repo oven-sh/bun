@@ -391,6 +391,7 @@ fn may_break_after_short_prefix<'a>(body: Expr<'a>, f: &Formatter<'a>) -> bool {
     match body.kind() {
         ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Jsx(_) => true,
         ExprKind::Fn(func) => func.is_arrow(),
+        ExprKind::ImportCall { .. } => body.proposal() == Some(Proposal::DoExpression),
         ExprKind::Template(_) | ExprKind::TaggedTemplate(_) => {
             let html = crate::html::in_js::label(body, f);
             html != Some(crate::html::in_js::Label::EmbedWithoutHug)
@@ -445,7 +446,7 @@ fn is_multiline_and_starts_on_same_line(expression: Expr<'_>, source_text: Sourc
 }
 
 /// Prettier's `shouldAddParensIfNotBreak`: `a => (b ? c : d)`, so it isn't mistaken for `a <= b ? c : d`. This doesn't
-/// apply if the condition starts with something that gets parentheses anyway.
+/// apply if the condition starts with something that gets parentheses anyway, or if all of it does.
 fn should_add_parens_if_not_break<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> bool {
     let Some(expression) = get_expression(arrow).filter(|it| it.tag() == ExprTag::Cond) else {
         return false;
@@ -454,7 +455,7 @@ fn should_add_parens_if_not_break<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> boo
         first.tag() != ExprTag::Object
             || first.is_assignment_target()
             || !(any_object_at_start_replaces_parentheses(f) || needs_parentheses(first, f))
-    })
+    }) && !needs_parentheses(expression, f)
 }
 
 /// `() => /** @type {T} */ ({}) ? a : b` for oxfmt, `() => (/** @type {T} */ ({}) ? a : b)` for Prettier.

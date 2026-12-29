@@ -1,0 +1,17 @@
+export aVeryLongDefaultExportName, { aVeryLongNamedExport1, aVeryLongNamedExport2, aVeryLongNamedExport3 } from "m";
+export a, { aVeryLongNamedExportThatIsTheOnlyOne as anotherVeryLongNameThatDoesNotFitOnTheLine1 } from "m";
+export b, {} from "m";
+export c, {} as d from "m";
+export {
+  e } as f from "m";
+export { g,
+  h } as i from "m";
+import {
+  j } as k from "m";
+import { aVeryLongNameInAFilterThatIsTheOnlyOne } as anotherVeryLongNameThatDoesNotFitOnTheLine2 from "m";
+export { l } as l from "m";
+export { l } as m from "m";
+import { n } as n from "m";
+import.sync(aVeryLongSpecifierNumberOne + aVeryLongSpecifierNumberTwo + aVeryLongSpecifierNumberThree);
+import(aVeryLongSpecifierNumberOne + aVeryLongSpecifierNumberTwo + aVeryLongSpecifierNumberThree + four);
+new (import.sync("a"))();

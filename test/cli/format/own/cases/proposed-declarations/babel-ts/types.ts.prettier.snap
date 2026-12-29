@@ -1,0 +1,39 @@
+--------------------------------------
+{ parser: "babel-ts", printWidth: 80 }
+--------------------------------------
+import type { a } as b from "m";
+export type { a } as b from "m";
+export asyn\u{63} from "m";
+export await from "m";
+export defer /* 0 */ * as c from "m";
+export declare struct A<T> extends B<T> implements C {
+  a: string;
+  m(): void;
+}
+struct D<T> {
+  constructor(private a: T) {}
+}
+namespace N {
+  export struct E {}
+}
+
+---------------------------------------
+{ parser: "babel-ts", printWidth: 100 }
+---------------------------------------
+import type { a } as b from "m";
+export type { a } as b from "m";
+export asyn\u{63} from "m";
+export await from "m";
+export defer /* 0 */ * as c from "m";
+export declare struct A<T> extends B<T> implements C {
+  a: string;
+  m(): void;
+}
+struct D<T> {
+  constructor(private a: T) {}
+}
+namespace N {
+  export struct E {}
+}
+
+===================== End =====================

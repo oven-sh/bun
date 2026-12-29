@@ -1,4 +1,5 @@
 use super::program::is_next_line_empty;
+use super::proposals::declarations::write_exports_filter;
 use super::semicolon::OptionalSemicolon;
 use crate::js::format::{format_ignorable_name, format_name, format_node, identifier};
 use crate::js::utils::object::FormatKey;
@@ -84,7 +85,11 @@ fn write_import_specifiers<'a>(import: Import<'a>, f: &mut Formatter<'a>) {
     }
     if let (Some(namespace), Some(span)) = (import.namespace(), import.namespace_span()) {
         format_ignorable_name(span, f, |f| {
-            write!(f, ["*", space(), "as", space(), identifier(namespace)])
+            match import.exports_filter() {
+                Some(names) => write_exports_filter(names.iter().map(|it| it.imported()), span, f),
+                None => write!(f, "*"),
+            }
+            write!(f, [space(), "as", space(), identifier(namespace)])
         });
         if !has_braces {
             return;
@@ -251,34 +256,40 @@ fn write_import_attributes<'a>(entries: List<'a, Prop<'a>>, braces: Span, f: &mu
             ]
         );
     }
+    let should_break = (f.source_text()).contains_newline(Span::before(braces.start, first.span()));
+    write_object(&entries.iter().map(FormatImportAttribute), should_break, f);
+}
 
-    let format_attributes = format_with(|f| {
+/// Prettier's `printObject` for braces in an import or export that aren't empty.
+pub(crate) fn write_object<'a>(
+    children: &(impl Iterator<Item: Format<'a> + Spanned> + Clone),
+    should_break: bool,
+    f: &mut Formatter<'a>,
+) {
+    let format_children = format_with(|f| {
         let trailing_separator = FormatTrailingCommas::ES5.trailing_separator(f.options());
-        let attributes = entries.iter().map(FormatImportAttribute);
         let mut previous_end = None;
-        for attribute in
-            FormatSeparatedIter::new(attributes, ",").with_trailing_separator(trailing_separator)
+        for child in FormatSeparatedIter::new(children.clone(), ",")
+            .with_trailing_separator(trailing_separator)
         {
             match previous_end {
                 Some(end) if is_next_line_empty(f.source_text(), end) => write!(f, empty_line()),
                 Some(_) => write!(f, soft_line_break_or_space()),
                 None => {}
             }
-            previous_end = Some(attribute.span().end);
-            write!(f, attribute);
+            previous_end = Some(child.span().end);
+            write!(f, child);
         }
     });
+    let needs_space = f.options().bracket_spacing.value();
     write!(
         f,
         group(&format_args!(
             "{",
-            soft_block_indent_with_maybe_space(&format_attributes, needs_space),
+            soft_block_indent_with_maybe_space(&format_children, needs_space),
             "}"
         ))
-        .should_expand(
-            f.source_text()
-                .contains_newline(Span::before(braces.start, first.span()))
-        )
+        .should_expand(should_break)
     );
 }
 

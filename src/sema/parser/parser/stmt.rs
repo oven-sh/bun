@@ -118,7 +118,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Let if self.is_let_declaration() => self.declaration(),
             T::Await if self.is_await_using_declaration() => self.declaration(),
             T::Using if self.is_using_declaration() => self.declaration(),
+            T::Function if self.is_at_function_sent() => self.expression_or_labeled_statement(),
             T::Function | T::Class | T::Enum | T::At => self.declaration(),
+            T::Identifier if self.is_at_struct() => self.declaration(),
+            T::Export if self.is_at_proposed_export() => self.proposed_export(),
             T::If => self.if_statement(),
             T::Do => self.do_statement(),
             T::While => self.while_statement(),
@@ -253,7 +256,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if disallow_of && self.token() == T::Of {
             return matches!(self.peek(), T::Equals | T::Semicolon | T::Colon);
         }
-        (self.is_binding_identifier() || self.token() == T::OpenBrace) && !self.newline_before()
+        (self.is_binding_identifier() || self.token() == T::OpenBrace || self.is_at_void_pattern())
+            && !self.newline_before()
     }
 
     fn is_using_declaration(&mut self) -> bool {
@@ -324,6 +328,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::Var | T::Let | T::Const | T::Function | T::Class | T::Enum => return true,
                 T::Using => return self.is_using_declaration(),
                 T::Await => return self.is_await_using_declaration(),
+                T::Identifier if self.is_at_struct() => return true,
                 // oxc accepts `type await = 1` and `interface await {}` in an async function.
                 T::Interface | T::Type if self.options.dialect.is_oxc() => {
                     self.next();
@@ -458,6 +463,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         match self.token() {
             T::Class | T::Function | T::At => true,
+            T::Identifier if self.is_at_struct() => true,
             // oxc requires the name on the same line.
             T::Interface => {
                 !self.options.dialect.is_oxc()
@@ -747,6 +753,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             T::Import => self.import_declaration_or_import_equals(start, base, flags),
             T::Export => {
+                if self.has_proposals()
+                    && self.s.modifiers.len() > base
+                    && !(flags == Flags::AMBIENT && self.is_flow())
+                {
+                    self.fail();
+                }
                 let export = self.pos();
                 self.next();
                 match self.token() {
@@ -755,9 +767,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     }
                     T::Default | T::Equals => self.export_assignment(start, base),
                     T::As => self.namespace_export_declaration(start, base),
-                    _ => self.export_declaration(start, base),
+                    _ => self.export_declaration(start, base, self.s.export_specs.len()),
                 }
             }
+            _ if self.is_at_struct() => self.struct_declaration(start, base, flags),
             _ if self.is_flow() => self.flow_declaration_at_word(start, base, flags),
             _ => self.missing_declaration(start, base),
         }
@@ -1031,6 +1044,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 && (!self.is_ecmascript
                     || self.options.dialect.is_oxc() && self.s.var_decls.len() > base)
                 && (self.can_parse_semicolon() || matches!(self.token(), T::In | T::Of))
+                && !self.is_at_void_pattern()
             {
                 self.f.rare_syntax |= rare::ODD_DECLARATION;
                 break;
@@ -1435,7 +1449,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => self.enter_context(0, ctx::TOP_LEVEL | self.cleared_in_types),
             false => self.context,
         };
-        self.context = self.context & !(ctx::IN_LOOP | ctx::IN_SWITCH) | ctx::IN_NAMESPACE;
+        self.context = self.context & !(ctx::IN_LOOP | ctx::IN_SWITCH)
+            | ctx::IN_NAMESPACE
+            | ctx::DISALLOW_RETURN;
         saved
     }
 
@@ -1761,6 +1777,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     fn return_statement(&mut self) -> StmtId {
+        if self.has_proposals() && self.has_context(ctx::DISALLOW_RETURN) {
+            self.fail();
+        }
         let start = self.start();
         self.next();
         let value = match self.can_parse_semicolon() {

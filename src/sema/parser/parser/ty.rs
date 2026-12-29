@@ -1192,10 +1192,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     return true;
                 }
                 p.next();
-                matches!(
-                    p.token(),
-                    T::Comma | T::OpenBrace | T::Extends | T::Implements
-                )
+                match p.token() {
+                    T::Comma | T::OpenBrace | T::Extends | T::Implements => true,
+                    // Babel reads `class A extends {}.b {}`.
+                    T::Dot | T::QuestionDot | T::OpenBracket | T::OpenParen | T::ColonColon => {
+                        p.has_proposals()
+                    }
+                    _ => false,
+                }
             }),
             T::Extends => false,
             // `isHeritageClauseExtendsOrImplementsKeyword`
@@ -1204,6 +1208,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 p.is_start_of_expression()
             }),
             T::LessThan if self.lx.is_in_ecmascript_file() => true,
+            T::Do | T::ColonColon | T::Percent if self.has_proposals() => true,
             T::Await | T::Yield if self.has_context(ctx::TYPE) && self.options.dialect.is_oxc() => {
                 true
             }

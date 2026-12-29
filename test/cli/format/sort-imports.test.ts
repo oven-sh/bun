@@ -982,6 +982,58 @@ describe.concurrent("sortImports sources", () => {
     }
   });
 
+  test("imports and exports that are proposals stay whole, whichever sorter runs", async () => {
+    const exports = `export u, { t, s } from "x";\nexport { r, q } as p from "x";\nexport defer { o, n } from "x";\n`;
+    const files = {
+      "filtered.js": `import d, { z, y } as x from "x";\nimport { c } from "x";\nimport { w } as v from "a";\nimport { b } from "x";\n${exports}`,
+      "plain.js": `import b from "b";\nimport a from "a";\n${exports}`,
+    };
+    const plain = (gap: string) => `import a from "a";\nimport b from "b";\n${gap}${exports}`;
+    const plugin = (name: string) => ({ ".prettierrc": JSON.stringify({ plugins: [name] }) });
+    const sorters: [config: Record<string, string>, expected: Record<string, string>][] = [
+      [
+        bunfig,
+        {
+          "filtered.js": `import { w } as v from "a";\nimport d, { z, y } as x from "x";\nimport { b, c } from "x";\n${exports}`,
+          "plain.js": plain(""),
+        },
+      ],
+      [
+        { "bunfig.toml": `[fmt.sortImports]\ngroups = ["named-import", "import"]\n` },
+        {
+          "filtered.js": `import { b, c } from "x";\n\nimport { w } as v from "a";\nimport d, { z, y } as x from "x";\n${exports}`,
+          "plain.js": plain(""),
+        },
+      ],
+      // The plugins' parsers don't know filters, and TypeScript's knows none of the proposals.
+      [plugin("@trivago/prettier-plugin-sort-imports"), { ...files, "plain.js": plain("\n") }],
+      [plugin("@ianvs/prettier-plugin-sort-imports"), { ...files, "plain.js": plain("\n") }],
+      [plugin("prettier-plugin-organize-imports"), files],
+    ];
+    const results = await Promise.all(sorters.map(([config]) => format({ ...config, ...files })));
+    for (const [at, result] of results.entries()) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0, files: sorters[at][1] });
+      expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: result.files });
+    }
+  });
+
+  test("a plugin sorts the imports of a Vue script with a proposal", async () => {
+    const result = await format({
+      ".prettierrc": `{ "plugins": ["@trivago/prettier-plugin-sort-imports"] }`,
+      "a.vue": `<script>\nimport b from "b";\nimport a from "a";\n\nc = do {};\n</script>\n`,
+    });
+    expect(result.files["a.vue"]).toBe(`<script>\nimport a from "a";\nimport b from "b";\n\nc = do {};\n</script>\n`);
+  });
+
+  test("a file that only looks like the start of a proposal is organized", async () => {
+    const code = (imports: string) => `${imports}using c = a(b);\nexport default from(c);\n`;
+    const result = await format({
+      ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
+      "a.js": code(`import b from "b";\nimport a from "a";\n`),
+    });
+    expect(result.files["a.js"]).toBe(code(`import a from "a";\nimport b from "b";\n`));
+  });
+
   test("a Flow file is still a Flow file after its imports are sorted", async () => {
     const code = (imports: string) =>
       `// @flow\n${imports}export function f(x: ?number): %checks {\n  return !!x;\n}\n`;

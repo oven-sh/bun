@@ -1,0 +1,17 @@
+import /* 1 */ { /* 2 */ a /* 3 */, /* 4 */ "b" /* 5 */ } /* 6 */ as /* 7 */ c /* 8 */ from "m";
+import { // 9
+  d, // 10
+
+  e
+  // 11
+} as f from "m";
+import { /* 12 */ } as g from "m";
+import /* prettier-ignore */ {h,} as i from "m";
+import j, /* 13 */ { k } as l from "m";
+import defer /* 14 */ { m } as n from "m";
+
+import /* 15 */ . /* 16 */ sync /* 17 */ (/* 18 */ "a" /* 19 */);
+import.sync(
+  // 20
+  "a"
+);

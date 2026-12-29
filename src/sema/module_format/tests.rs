@@ -6,8 +6,9 @@ use crate::file_analysis::{FileInputs, analyze_file};
 use crate::fold::{FoldError, FoldErrorKind, FoldInputs, FoldOptions};
 use crate::hir::{
     BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, FileKind, Flags, FnBody, FnKind, Func,
-    Import, ImportPhase, ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey,
-    PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, rare,
+    Import, ImportPhase, ListAt, NameKind, NamespaceForm, NodeData, Param, ParamId, PatKind, Prop,
+    PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId,
+    rare,
 };
 use crate::import_sites::JsxMode;
 use crate::resolve::ScriptKind;
@@ -142,6 +143,7 @@ fn add_import(file: &mut FileBuilder, spec: Atom, type_only: bool, attributes: E
         clause_start: 0,
         clause_end: 0,
         namespace_start: 0,
+        namespace_form: NamespaceForm::Star,
         named: Span::EMPTY,
         has_named_imports: false,
         type_only,

@@ -493,7 +493,11 @@ fn inner_node_count(e: Expr<'_>, max: u32, is_javascript: bool) -> u32 {
             op: BinOp::Comma, ..
         } => 0,
         ExprKind::PrivateIdentifier(_) => private_name,
-        ExprKind::ImportMeta | ExprKind::NewTarget => 2,
+        ExprKind::ImportMeta | ExprKind::NewTarget => {
+            2 * u32::from(e.meta_property_keyword().is_some())
+        }
+        ExprKind::Await(operand) if operand.is_missing() => 0,
+        ExprKind::ImportCall { .. } if e.block_of_proposal().is_some() => 1,
         ExprKind::Dot { obj, name, .. } => child(
             obj,
             1 + if name.bytes().starts_with(b"#") {

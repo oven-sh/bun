@@ -112,9 +112,11 @@ impl<'a> Format<'a> for FormatDecorator<'a> {
             // `@a`, `@a.b`, `@a.b()` are printed bare. Anything else gets parentheses.
             let needs_parentheses = match expression.as_ast_nodes() {
                 AstNodes::IdentifierReference(_) => false,
-                AstNodes::CallExpression(call) => !call
-                    .callee()
-                    .is_some_and(is_identifier_or_static_member_only),
+                // Prettier prints `@a(?)`, which Babel rejects.
+                AstNodes::CallExpression(call) => {
+                    !(call.callee()).is_some_and(is_identifier_or_static_member_only)
+                        || call.is_partial_application()
+                }
                 AstNodes::StaticMemberExpression(member) => !member
                     .object()
                     .is_some_and(is_identifier_or_static_member_only),

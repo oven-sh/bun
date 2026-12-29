@@ -1,0 +1,14 @@
+a = module { 'use strict'; "b" };
+a = module { export let b; export default c; await d };
+export let b;
+a = () => module { b };
+new Worker(module { aaaaaaaaaa; }, { type: "classic" });
+new Worker(module { aaaaaaaaaa; }, { kind: "module" });
+new Worker(/** @type {A} */ (module { aaaaaaaaaa; }), { type: "module" });
+new Worker(module { aaaaaaaaaa; }, /** @type {A} */ ({ type: "module" }));
+new Worker(do { aaaaaaaaaa; }, { type: "module" });
+module
+{ a }
+f(module {}, module { b });
+function g() { a = module { for await (b of c); } }
+class A { a = module { arguments } }

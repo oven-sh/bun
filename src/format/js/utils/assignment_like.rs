@@ -129,9 +129,20 @@ fn plain_expression_width<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<usize> {
                 return Some(width + f.source_text().span_width(current.span()));
             }
             ExprKind::ImportMeta => return Some(width + "import.meta".len()),
-            ExprKind::NewTarget => return Some(width + "new.target".len()),
+            ExprKind::NewTarget => {
+                let text = match current.proposal() {
+                    Some(Proposal::FunctionSent) => "function.sent",
+                    Some(_) => "%",
+                    None => "new.target",
+                };
+                return Some(width + text.len());
+            }
             // An operand with comments is in a group.
             ExprKind::Unary { operand, .. } if has_comments(operand, f) => return None,
+            ExprKind::Unary { operand, .. } if current.is_throw_expression() => {
+                width += "throw ".len();
+                operand
+            }
             ExprKind::Unary { op, operand } => {
                 width += op.as_str().len() + usize::from(op.is_keyword());
                 operand

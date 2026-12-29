@@ -252,7 +252,9 @@ fn should_inline_in<'a>(
         }
     }
     match outer {
-        Node::Expr(it) if !matches!(it.tag(), ExprTag::Assign | ExprTag::New) => return false,
+        Node::Expr(it) if !matches!(it.tag(), ExprTag::Assign | ExprTag::New) => {
+            return it.as_bind().is_some();
+        }
         Node::VarDecl(_) if is_in_member => return false,
         Node::Stmt(_) | Node::Prop(_) | Node::Func(_) => return false,
         _ => {}
@@ -347,8 +349,8 @@ fn is_member_chain_or_member_of_one(mut object: Expr<'_>, f: &Formatter<'_>) -> 
             ExprKind::NonNull(operand) if non_null_mark_keeps_label(f) => object = operand,
             ExprKind::Call(call) => {
                 return matches!(
-                    call.callee().kind(),
-                    ExprKind::Dot { .. } | ExprKind::Index { .. }
+                    call.callee().tag(),
+                    ExprTag::Dot | ExprTag::Index | ExprTag::ImportCall
                 );
             }
             _ => return false,

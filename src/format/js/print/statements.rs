@@ -107,6 +107,10 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
                 ExprKind::As { .. } | ExprKind::AsConst(_) => e.is_angle_bracket_assertion(),
                 ExprKind::Fn(func) => func.is_arrow(),
                 ExprKind::Unary { op, .. } => matches!(op, UnOp::Plus | UnOp::Minus),
+                // `::a.b`. Prettier forgets `%` and `%A()`.
+                ExprKind::ImportCall { .. } | ExprKind::NewTarget => {
+                    matches!(e.text().first(), Some(b':' | b'%'))
+                }
                 _ => false,
             }
     })
@@ -123,7 +127,7 @@ fn is_eligible_for_leading_semicolon<'a>(
         && end_of_expression_statement(statement, expression, f) == StatementEnd::Usual
 }
 
-const ASI_HAZARD_START_CHARACTERS: &[u8] = b"[(`+-/<:";
+const ASI_HAZARD_START_CHARACTERS: &[u8] = b"[(`+-/<:%";
 
 /// oxfmt guards an ignored statement as if it were formatted, so it prints `;a => b` and `++a`. Prettier prints `a => b`
 /// and `;++a`.

@@ -1,6 +1,7 @@
 //! `a + b`, `a && b`. Prettier's `printBinaryishExpression`.
 
 use super::flow::is_match_expression_case;
+use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::utils::typecast::{
     comments_of_expression, has_comments, has_leading_own_line_comment, is_cast_target,
     is_cast_target_that_hides_its_kind, is_chain_expression_without_comments,
@@ -34,6 +35,11 @@ impl<'a> BinaryLikeExpression<'a> {
         self.operator.is_logical()
     }
 
+    /// Prettier's `isHackStylePipeline`.
+    fn is_hack_style_pipeline(&self) -> bool {
+        self.operator == BinOp::UShr && self.expr.proposal() == Some(Proposal::HackPipeline)
+    }
+
     fn parent(&self) -> AstNodes<'a> {
         self.expr.ast_parent()
     }
@@ -58,7 +64,9 @@ impl<'a> BinaryLikeExpression<'a> {
     /// Returns the left side if it's printed as part of the same chain: the `a + b` in `a + b + c`.
     fn can_flatten(&self, f: &Formatter<'a>) -> Option<BinaryLikeExpression<'a>> {
         BinaryLikeExpression::new(self.left).filter(|left| {
-            should_flatten(self.operator, left.operator) && !is_cast_target(left.expr, f)
+            (should_flatten(self.operator, left.operator)
+                || (self.expr.is_pipeline() && left.expr.is_pipeline()))
+                && !is_cast_target(left.expr, f)
         })
     }
 
@@ -224,6 +232,15 @@ impl<'a> BinaryLikeExpression<'a> {
                 is_nested: false,
             };
             return format_flattened_logical_expression(*self, position, f);
+        }
+
+        if self.is_hack_style_pipeline() {
+            return write!(
+                f,
+                group(&format_with(|f| {
+                    format_flattened_logical_expression(*self, ChainPosition::default(), f)
+                }))
+            );
         }
 
         // Positions where it gets parentheses: `(a + b)()`, `!(a + b)`, `(a + b).c`.
@@ -476,7 +493,11 @@ impl<'a> Format<'a> for BinaryLeftOrRightSide<'a> {
             if is_angular_pipe(binary_like_expression.operator, f) {
                 return write_name_and_arguments_of_angular_pipe(right, f);
             }
-            write_operator_and_operand(binary_like_expression, &right, f);
+            let operand = format_with(|f| match binary_like_expression.is_hack_style_pipeline() {
+                true => write_hack_pipe_body(right, inside_parenthesis, f),
+                false => write!(f, right),
+            });
+            write_operator_and_operand(binary_like_expression, &operand, f);
             // `a && (b && c /* comment */)`: in the rebalanced tree the comment trails `c`.
             let mut in_parentheses = binary_like_expression.expr;
             while !f.is_quiet() && in_parentheses != outermost.expr {
@@ -527,6 +548,24 @@ impl<'a> Format<'a> for BinaryLeftOrRightSide<'a> {
         if is_nested && !f.is_quiet() {
             write!(f, trailing_comments(outermost.expr.as_ast_nodes()));
         }
+    }
+}
+
+/// The `b + %` of `a |> b + %` is written as a part of the chain. Prettier also does that if it needs parentheses, and
+/// drops them: `for (a |> (% in b); ; );`.
+fn write_hack_pipe_body<'a>(body: Expr<'a>, inside_condition: bool, f: &mut Formatter<'a>) {
+    if !f.context_mut().has_stack_left() {
+        return;
+    }
+    let chain = BinaryLikeExpression::new(body)
+        .filter(|_| !is_cast_target(body, f) && !needs_parentheses(body, f));
+    let position = ChainPosition {
+        inside_condition,
+        is_nested: true,
+    };
+    match chain {
+        Some(chain) => format_flattened_logical_expression(chain, position, f),
+        None => write!(f, group(&body)),
     }
 }
 
@@ -657,9 +696,12 @@ fn write_operator_and_operand<'a>(
 fn write_operator<'a>(binary: BinaryLikeExpression<'a>, f: &mut Formatter<'a>) {
     let (operator, right) = (binary.operator, binary.right);
     let is_operator_at_end = f.options().experimental_operator_position.is_end();
-    let is_before_vue_filter = is_before_vue_filter(operator, f);
+    let is_pipeline =
+        operator == BinOp::UShr && matches!(right.parent(), Node::Expr(it) if it.is_pipeline());
+    let text = if is_pipeline { "|>" } else { operator.as_str() };
+    let line_before_operator = is_pipeline || is_before_vue_filter(operator, f);
     // At the end of the line, the operator is written the same with and without comments.
-    let leading_comments = match f.is_quiet() || (is_operator_at_end && !is_before_vue_filter) {
+    let leading_comments = match f.is_quiet() || (is_operator_at_end && !line_before_operator) {
         true => SmallVec::new(),
         false => leading_comments_of_operand(operator, right, f),
     };
@@ -669,14 +711,16 @@ fn write_operator<'a>(binary: BinaryLikeExpression<'a>, f: &mut Formatter<'a>) {
             (leading_comments.iter().copied().flatten()).any(|comment| comment.has_newline_after())
         }
     };
-    if is_before_vue_filter && !has_leading_own_line_comment {
-        return write!(f, [soft_line_break_or_space(), operator.as_str(), space()]);
+    if line_before_operator && !has_leading_own_line_comment {
+        return write!(f, [soft_line_break_or_space(), text, space()]);
     }
     if is_operator_at_end {
-        return write!(
-            f,
-            [operator_after_space(operator), soft_line_break_or_space()]
-        );
+        let text = if is_pipeline {
+            " |>"
+        } else {
+            operator_after_space(operator)
+        };
+        return write!(f, [text, soft_line_break_or_space()]);
     }
     // A comment that ends its line stays before the operator.
     let has_comment_before_operator = has_leading_own_line_comment
@@ -693,7 +737,7 @@ fn write_operator<'a>(binary: BinaryLikeExpression<'a>, f: &mut Formatter<'a>) {
     } else {
         write!(f, soft_line_break_or_space());
     }
-    write!(f, [operator.as_str(), space()]);
+    write!(f, [text, space()]);
 }
 
 /// oxfmt has no such space.

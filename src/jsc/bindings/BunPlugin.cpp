@@ -6830,6 +6830,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 {
     if (lexicalGlobalObject->vm().isThreadVM()) [[unlikely]]
         return throwModuleMocksAreForMainThread(lexicalGlobalObject);
+    if (auto* realm = JSC::threadsEnabled() ? defaultGlobalObject(lexicalGlobalObject) : nullptr) [[unlikely]]
+        realm->prepareToOverrideExports();
     JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(lexicalGlobalObject);
     Zig::GlobalObject* globalObject = defaultGlobalObject(lexicalGlobalObject);

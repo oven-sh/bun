@@ -3066,6 +3066,10 @@ enum class SpyAccess : uint8_t {
 
 __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, bool isVitest)
 {
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (auto* moduleNamespace = dynamicDowncast<JSModuleNamespaceObject>(callframe->argument(0)))
+            moduleNamespace->realm()->prepareToOverrideExports();
+    }
     JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

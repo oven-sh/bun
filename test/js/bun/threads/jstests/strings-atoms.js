@@ -120,15 +120,17 @@ for (const make of [narrow, wide, text => narrow("." + text + ".").slice(1, -1)]
     shouldBe(result, text.replaceAll(",", ";"));
 }
 
-// An 8-bit string stays one if its atom is not.
+// The atom of a Latin-1 text is 8-bit, and the flat 16-bit string that it is made of keeps its width.
 for (const length of [20, 3000, 70000]) {
     const text = "w".repeat(length);
     const key = wide("<" + text.toUpperCase()).toLowerCase();
     const object = { [key]: true };
-    assert(!is8BitString(Object.keys(object)[0]));
+    assert(is8BitString(Object.keys(object)[0]));
+    assert(!is8BitString(key));
     for (const make of [() => "<" + text, () => narrow("<" + text), () => narrow("<" + text + ">").slice(0, -1)]) {
         for (const use of [string => object[string], string => string in object]) {
             const string = make();
+            assert(is8BitString(string));
             assert(use(string) && use(string));
             assert(is8BitString(string));
         }

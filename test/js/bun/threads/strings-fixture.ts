@@ -44,7 +44,7 @@ const cases: Record<string, () => unknown> = {
     ];
     const texts = Array.from({ length: steps }, (_, i) => makers[i % makers.length](i));
     const copies = texts.map((_, i) => narrow(`/${padding}/${i}`));
-    // A third of the atoms have 16 bits.
+    // A third of the atoms are made of 16-bit strings.
     const keys = Object.fromEntries(copies.map((text, i) => [i % 3 ? narrow(text) : wide(text), i]));
     const reader = (shift: number) => (text: string, i: number) => {
       const use = uses[(i + shift) % uses.length];

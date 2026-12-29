@@ -38,3 +38,40 @@ test.concurrent("the main thread and a Thread run Baseline code", async () => {
   const runs = stderr.split("the Thread").map(part => /^JIT .* op_ret .* hot#/m.test(part));
   expect({ runs, exitCode }).toEqual({ runs: [true, true], exitCode: 0 });
 });
+
+test.concurrent("Error.captureStackTrace() keeps the code of async callers while it waits", async () => {
+  const source = `
+    const error = new Error();
+    const state = { step: 0 };
+    const reach = step => (Atomics.store(state, "step", step), Atomics.notify(state, "step"));
+    const waitFor = step => {
+      for (let seen; (seen = Atomics.load(state, "step")) < step; ) Atomics.wait(state, "step", seen);
+    };
+    Error.prepareStackTrace = (_, sites) => {
+      if (state.step) Bun.gc(true);
+      else reach(1), waitFor(3);
+      return sites.map(site => site.getFunctionName()).join();
+    };
+    const formatter = new Thread(() => error.stack);
+    waitFor(1);
+
+    let chain = async function inner() {
+      await new Promise(setImmediate);
+      reach(2);
+      Error.captureStackTrace(error);
+    };
+    for (let i = 0; i < 8; i++) chain = new Function("next", "return async function f" + i + "() { await next(); }")(chain);
+    const capturer = new Thread(chain);
+    waitFor(2);
+    for (let i = 0; i < 5; i++) Bun.gc(true);
+    reach(3);
+    formatter.join();
+    await capturer.asyncJoin();
+    console.log(error.stack);`;
+  const env = { ...baseline, BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1" };
+  expect(await run([bunExe(), "--useJSThreads", "-e", source], {}, env)).toMatchObject({
+    stdout: "inner,f0,f1,f2,f3,f4,f5,f6,f7\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

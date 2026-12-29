@@ -471,6 +471,22 @@ describe("fd_read", () => {
     expect({ read: guest.read(0, [4]), pauses: guest.pauses }).toEqual({ read: "", pauses: [50] });
   });
 
+  it.each([
+    [{}, ""],
+    [{ code: "EIO", syscall: "read" }, errno.IO],
+  ])("of stdin reports what it has read before %j was thrown", (error, next) => {
+    using dir = tempDir("wasi-stdin-ends", { "data.txt": "0123" });
+    using guest = createGuest(dir);
+    guest.wasi.FD_MAP.get(0).real = guest.wasi.FD_MAP.get(guest.open("data.txt", rights.READ)).real;
+    const { readSync } = fs;
+    let calls = 0;
+    using patch = spyOn(fs, "readSync").mockImplementation((...args) => {
+      if (++calls > 1) throw Object.assign(new Error("no more"), error);
+      return readSync(...args);
+    });
+    expect([guest.read(0, [4, 4]), guest.read(0, [4, 4])]).toEqual(["0123", next]);
+  });
+
   it("of stdin ends if readSync() is a stub", () => {
     using dir = tempDir("wasi-stub-stdin", {});
     using guest = createGuest(dir, { fsOverrides: { ...everythingIs(S_IFCHR), readSync() {} } });
@@ -662,6 +678,10 @@ describe.each([
   ["a file system with descriptors of its own", { fsOverrides: shifted }],
 ])("the offset, on %s,", (_, options) => {
   const isCounted = options.fsOverrides === shifted;
+  function readAsHost(guest, real) {
+    const buffer = Buffer.alloc(16);
+    return buffer.toString("latin1", 0, guest.fs.readSync(real, buffer));
+  }
 
   it("starts at 0, and moves with fd_read and fd_write", () => {
     using dir = tempDir("wasi-offset", { "data.txt": "" });
@@ -729,12 +749,21 @@ describe.each([
     );
   });
 
-  it("of a file that the host has opened moves too", () => {
+  it("of a file that the host has opened moves with fd_write, if the system keeps it", () => {
     using dir = tempDir("wasi-offset-host", { "data.txt": "0123" });
     using guest = createGuest(dir, options);
     const real = guest.fs.openSync(path.join(String(dir), "data.txt"), "r+");
     guest.wasi.FD_MAP.set(9, { real, rights: { base: readWrite, inheriting: 0n } });
-    expect([guest.write(9, ["a"]), guest.read(9, [1]), guest.tell(9)]).toEqual([1, "1", 2]);
+    expect([guest.write(9, ["a"]), guest.read(9, [1]), guest.tell(9)]).toEqual([1, "1", isCounted ? 1 : 2]);
+  });
+
+  it("is where the host has stopped reading, also after a read into nothing", () => {
+    using dir = tempDir("wasi-offset-host-read", { "data.txt": "0123" });
+    using guest = createGuest(dir, options);
+    const real = guest.fs.openSync(path.join(String(dir), "data.txt"), "r");
+    guest.fs.readSync(real, Buffer.alloc(2));
+    guest.wasi.FD_MAP.set(9, { real, rights: { base: readWrite, inheriting: 0n } });
+    expect([guest.read(9, [0]), guest.read(9, [2])]).toEqual(["", "23"]);
   });
 
   it("starts where the host says", () => {
@@ -746,26 +775,95 @@ describe.each([
     expect(results).toEqual(["23", 4, 0, "01"]);
   });
 
-  it("of stdin is where the host has stopped reading", () => {
+  it.each([undefined, 0n, 5n])("of stdin is where the host has stopped reading, even if it says %p", offset => {
     using dir = tempDir("wasi-offset-stdin", { "data.txt": "0123456789" });
     using guest = createGuest(dir, options);
     const real = guest.fs.openSync(path.join(String(dir), "data.txt"), "r");
-    guest.fs.readSync(real, Buffer.alloc(2));
-    guest.wasi.FD_MAP.set(0, { real, rights: { base: readWrite, inheriting: 0n } });
-    const reads = [guest.read(0, [2]), guest.read(0, [2])];
-    guest.fs.closeSync(real);
-    expect(reads).toEqual(["23", "45"]);
+    try {
+      guest.fs.readSync(real, Buffer.alloc(2));
+      guest.wasi.FD_MAP.set(0, { real, offset, rights: { base: readWrite, inheriting: 0n } });
+      const reads = [guest.read(0, [2]), guest.read(0, [2]), readAsHost(guest, real)];
+      expect(reads).toEqual(["23", "45", "6789"]);
+    } finally {
+      guest.fs.closeSync(real);
+    }
   });
 
-  it("of stdin moves with fd_read and fd_seek", () => {
+  it.each([undefined, 0n])("of stdin moves with fd_seek, if the system keeps it, from %p", offset => {
     using dir = tempDir("wasi-offset-stdin-seek", { "data.txt": "0123456789" });
     using guest = createGuest(dir, options);
     const real = guest.fs.openSync(path.join(String(dir), "data.txt"), "r");
-    guest.wasi.FD_MAP.set(0, { real, rights: { base: readWrite, inheriting: 0n } });
-    const results = [guest.read(0, [3]), guest.read(0, [1]), guest.tell(0), guest.seek(0, 2n, whence.CUR)];
-    results.push(guest.read(0, [2]), guest.tell(0));
-    guest.fs.closeSync(real);
-    expect(results).toEqual(["012", "3", 4, 6, "67", 8]);
+    try {
+      guest.wasi.FD_MAP.set(0, { real, offset, rights: { base: readWrite, inheriting: 0n } });
+      const results = [guest.read(0, [3]), guest.read(0, [1]), guest.tell(0), guest.seek(0, 2n, whence.CUR)];
+      results.push(guest.read(0, [2]), guest.tell(0));
+      expect(results).toEqual(["012", "3", 4, 6, isCounted || offset === 0n ? "45" : "67", 8]);
+    } finally {
+      guest.fs.closeSync(real);
+    }
+  });
+
+  it.each(["guest", "host"])("of a file that becomes stdin is where the %s has stopped reading", reader => {
+    using dir = tempDir("wasi-offset-moved-entry", { "data.txt": "0123" });
+    using guest = createGuest(dir, options);
+    const fd = guest.open("data.txt", readWrite);
+    const entry = guest.wasi.FD_MAP.get(fd);
+    if (reader === "guest") guest.read(fd, [2]);
+    else guest.fs.readSync(entry.real, Buffer.alloc(2));
+    guest.wasi.FD_MAP.set(0, entry);
+    expect(guest.read(0, [2])).toBe("23");
+  });
+
+  it.each([
+    ["fd_tell", "ab", guest => guest.tell(9)],
+    ["a read at the end", "", guest => guest.read(9, [2])],
+  ])("of what the host has written is 0 after %s, unless the system keeps it", (_, before, call) => {
+    using dir = tempDir("wasi-offset-mailbox", {});
+    using guest = createGuest(dir, options);
+    const real = guest.fs.openSync(path.join(String(dir), "box.txt"), "w+");
+    guest.wasi.FD_MAP.set(9, { real, rights: { base: readWrite, inheriting: 0n } });
+    guest.fs.writeSync(real, before);
+    call(guest);
+    guest.fs.writeSync(real, "cd");
+    expect(guest.read(9, [4])).toBe(isCounted ? before + "cd" : "");
+  });
+
+  it.each([
+    ["getStdin", 0],
+    ["sendStdout", 1],
+    ["sendStderr", 2],
+  ])("of the host stays if %s() serves the guest", (name, fd) => {
+    using dir = tempDir("wasi-offset-callback", { "data.txt": "0123456789" });
+    let sent = "";
+    const callback = fd === 0 ? () => Buffer.from("abc") : bytes => (sent += Buffer.from(bytes));
+    using guest = createGuest(dir, { ...options, [name]: callback });
+    const { real } = guest.wasi.FD_MAP.get(guest.open("data.txt", readWrite));
+    guest.fs.readSync(real, Buffer.alloc(6));
+    guest.wasi.FD_MAP.set(fd, { real, rights: { base: readWrite, inheriting: 0n } });
+    expect({
+      served: fd === 0 ? guest.read(fd, [3]) : (guest.write(fd, ["abc"]), sent),
+      seeks: [guest.tell(fd), guest.seek(fd, 0n, whence.END), guest.seek(fd, 1n, whence.SET)],
+      left: readAsHost(guest, real),
+    }).toEqual({ served: "abc", seeks: [fd === 0 ? 3 : 0, 10, 1], left: "6789" });
+  });
+
+  it("is shared with a copy of the entry", () => {
+    using dir = tempDir("wasi-offset-copy", { "log.txt": "" });
+    using guest = createGuest(dir, options);
+    const fd = guest.open("log.txt", readWrite);
+    guest.write(fd, ["first "]);
+    guest.wasi.FD_MAP.set(1, { ...guest.wasi.FD_MAP.get(fd), offset: 0n });
+    guest.write(1, ["second"]);
+    expect(fs.readFileSync(path.join(String(dir), "log.txt"), "latin1")).toBe("first second");
+  });
+
+  it("of a file that the guest has opened moves with fd_seek only, if sendStdout() takes its writes", () => {
+    using dir = tempDir("wasi-offset-callback-own", { "data.txt": "0123456789" });
+    using guest = createGuest(dir, { ...options, sendStdout() {} });
+    const fd = guest.open("data.txt", readWrite);
+    guest.wasi.FD_MAP.set(1, guest.wasi.FD_MAP.get(fd));
+    const seeks = [guest.seek(fd, 5n, whence.SET), guest.seek(1, 1n, whence.CUR)];
+    expect([...seeks, guest.write(1, ["abc"]), guest.read(fd, [2])]).toEqual([5, 6, 3, "67"]);
   });
 
   it("is where the host has stopped writing, also after a read of nothing", () => {
@@ -830,6 +928,25 @@ describe.each([
     expect(seeks).toEqual([-errno.SPIPE, -errno.SPIPE, -errno.SPIPE]);
     expect([guest.write(writer, ["ab"]), guest.write(writer, ["c"]), guest.read(reader, [4])]).toEqual([2, 1, "abc"]);
   });
+});
+
+it("a pipe of the host has no offset", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const wasi = new (require("node:wasi").WASI)({});
+      wasi.setMemory(new WebAssembly.Memory({ initial: 1 }));
+      wasi.FD_MAP.get(0).rights.base |= ${readWrite}n;
+      console.log(wasi.wasiImport.fd_tell(0, 0), wasi.wasiImport.fd_seek(0, 0n, 2, 0));`,
+    ],
+    env: bunEnv,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${errno.SPIPE} ${errno.SPIPE}\n`, stderr: "", exitCode: 0 });
 });
 
 // Only Linux has /proc. The system call answers with the offset, so -4 reads as EINTR.
@@ -949,8 +1066,7 @@ describe("an offset that is counted", () => {
   });
 
   it.each([
-    // Windows has no block devices.
-    ["a block device", S_IFBLK, 0n, isWindows ? [null, null] : [0, 1]],
+    ["a block device", S_IFBLK, 0n, [0, 1]],
     ["a character device", S_IFCHR, 1n, [1, 2]],
     ["a character device", S_IFCHR, 0n, [null, null]],
   ])("is passed to %s, unless that may be a terminal", (_, mode, offset, positions) => {
@@ -973,6 +1089,27 @@ describe("an offset that is counted", () => {
     guest.wasi.FD_MAP.delete(fd);
     expect({ results, positions: guest.positions }).toEqual({ results: [1, read], positions });
   });
+
+  it.each([
+    ["a block device", S_IFBLK, [2, 1, [null, 1]]],
+    ["a character device", S_IFCHR, [0, -errno.INVAL, [null, null]]],
+  ])("moves with the reads of %s, unless that may be a terminal", (_, mode, expected) => {
+    using dir = tempDir("wasi-offset-device-tell", { "data.txt": "0123" });
+    using guest = createSpiedGuest(dir, "readSync", everythingIs(mode));
+    const fd = guest.open("data.txt", readWrite);
+    guest.read(fd, [2]);
+    const results = [guest.tell(fd), guest.seek(fd, -1n, whence.CUR)];
+    guest.read(fd, [1]);
+    expect([...results, guest.positions]).toEqual(expected);
+  });
+});
+
+it("the end of a file can be a BigInt", () => {
+  using dir = tempDir("wasi-bigint-size", { "log.txt": "abc" });
+  const fstatSync = fd => fs.fstatSync(fd, { bigint: true });
+  using guest = createGuest(dir, { fsOverrides: { fstatSync, writeSync: (...args) => fs.writeSync(...args) } });
+  const fd = guest.open("log.txt", readWrite, 0, WASI_FDFLAG_APPEND);
+  expect([guest.write(fd, ["d"]), guest.tell(fd), guest.seek(fd, -1n, whence.END)]).toEqual([1, 4, 3]);
 });
 
 it("an append that is counted writes nothing if the end of the file is unknown", () => {

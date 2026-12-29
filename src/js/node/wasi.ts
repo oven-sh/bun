@@ -44,11 +44,10 @@ interface WASIFileDescriptor {
   rights: { base: bigint; inheriting: bigint };
   path: string;
   fakePath?: string;
-  /** Only if the system doesn't keep it, from the first read or seek on. */
+  /** Unset as long as the system keeps it. Hosts rely on which calls set it and pass it for their own entries. */
   offset?: bigint;
-  /** Where the reads and writes before that have ended, if they began at 0. */
+  /** Where the calls without an offset have ended. Only known for a file on disk that the guest has opened. */
   moved?: number;
-  isOpenedByGuest?: boolean;
   append?: boolean;
   isKnownToSystem?: boolean;
   isOnDisk?: boolean;
@@ -728,26 +727,31 @@ class WASI {
     const isOnDisk = (stats: WASIFileDescriptor) =>
       (stats.isOnDisk ??= stats.filetype == WASI_FILETYPE_REGULAR_FILE || hasModeOfDisk(stats.real));
     let scratch: Buffer | undefined;
-    const readSome = (stats: WASIFileDescriptor, buffers: Uint8Array[], offset?: number) => {
+    const readSome = (
+      stats: WASIFileDescriptor,
+      buffers: Uint8Array[],
+      offset?: number,
+      onError: (err: unknown, read: number, stats: WASIFileDescriptor) => void = throwUnlessMoved,
+    ) => {
       // A second system call could block.
       const isOneCall = buffers.length > 1 && offset === void 0 && !isOnDisk(stats);
       let read = 0;
-      if (isOneCall && buffers[0].byteLength < SCRATCH_SIZE) {
-        let room = 0;
-        for (const iov of buffers) room += iov.byteLength;
-        const bytes = (scratch ??= Buffer.alloc(SCRATCH_SIZE)).subarray(0, room);
-        const r = fs.readSync(stats.real, bytes, 0, bytes.byteLength, null);
-        for (const iov of buffers) read += bytes.copy(iov, 0, read, r || 0);
-        return read;
-      }
       try {
+        if (isOneCall && buffers[0].byteLength < SCRATCH_SIZE) {
+          let room = 0;
+          for (const iov of buffers) room += iov.byteLength;
+          const bytes = (scratch ??= Buffer.alloc(SCRATCH_SIZE)).subarray(0, room);
+          const r = fs.readSync(stats.real, bytes, 0, bytes.byteLength, null);
+          for (const iov of buffers) read += bytes.copy(iov, 0, read, r || 0);
+          return read;
+        }
         for (const iov of buffers) {
           const r = fs.readSync(stats.real, iov, 0, iov.byteLength, getPosition(offset, read));
           read += r;
           if (r < iov.byteLength || isOneCall) break;
         }
       } catch (err) {
-        throwUnlessMoved(err, read);
+        onError(err, read, stats);
       }
       return read;
     };
@@ -785,12 +789,21 @@ class WASI {
       }
     };
     const isKnownToSystem = (stats: WASIFileDescriptor) => (stats.isKnownToSystem ??= askSystem(stats.real));
+    // Another file system need not have a stdin, and can throw anything for its end.
+    const throwUnlessStdinMayHaveEnded = (err: unknown, read: number, stats: WASIFileDescriptor) => {
+      if (read === 0 && (err as WASICaughtError)?.syscall && isKnownToSystem(stats)) throw err;
+    };
     const getOffsetIfSet = ({ offset }: WASIFileDescriptor) => (offset === void 0 ? void 0 : Number(offset));
-    const getOffsetUnlessSystemKeepsIt = (stats: WASIFileDescriptor) =>
-      getOffsetIfSet(stats) ?? (isKnownToSystem(stats) ? void 0 : (stats.moved ?? 0));
-    const seek = (stats: WASIFileDescriptor, offset: bigint, whence: number, newOffsetPtr: number) => {
+    const getSend = (fd: number) =>
+      fd == WASI_STDOUT_FILENO ? this.sendStdout : fd == WASI_STDERR_FILENO ? this.sendStderr : void 0;
+    const isOwnFile = (stats: WASIFileDescriptor) => stats.moved !== void 0;
+    const isHiddenByHost = (fd: number, stats: WASIFileDescriptor) =>
+      !isOwnFile(stats) && (fd == WASI_STDIN_FILENO ? this.getStdin : getSend(fd)) != null;
+    const getOffsetUnlessSystemKeepsIt = (fd: number, stats: WASIFileDescriptor) =>
+      getOffsetIfSet(stats) ?? (!isHiddenByHost(fd, stats) && isKnownToSystem(stats) ? void 0 : (stats.moved ?? 0));
+    const seek = (fd: number, stats: WASIFileDescriptor, offset: bigint, whence: number, newOffsetPtr: number) => {
       if (whence !== WASI_WHENCE_SET && whence !== WASI_WHENCE_CUR && whence !== WASI_WHENCE_END) return WASI_EINVAL;
-      const current = getOffsetUnlessSystemKeepsIt(stats);
+      const current = getOffsetUnlessSystemKeepsIt(fd, stats);
       if (current === void 0) {
         offset = lseek(stats.real, BigInt.asUintN(64, offset), whence);
       } else {
@@ -798,10 +811,10 @@ class WASI {
         const stays = whence == WASI_WHENCE_CUR && offset == BigInt(0);
         let position = Number(BigInt.asIntN(64, offset));
         if (whence == WASI_WHENCE_CUR) position += current;
-        if (whence == WASI_WHENCE_END) position += this.fstatSync(stats.real).size;
+        if (whence == WASI_WHENCE_END) position += Number(this.fstatSync(stats.real).size);
         if (!isPosition(position)) return WASI_EINVAL;
         offset = BigInt(position);
-        if (!stays) stats.offset = offset;
+        if (!stays || (!isOwnFile(stats) && stats.filetype == WASI_FILETYPE_REGULAR_FILE)) stats.offset = offset;
       }
       this.refreshMemory();
       this.view.setBigUint64(newOffsetPtr, offset, true);
@@ -1085,16 +1098,23 @@ class WASI {
       }),
       fd_write: wrap((fd: number, iovs: number, iovsLen: number, nwritten: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_WRITE);
-        const send = fd == WASI_STDOUT_FILENO ? this.sendStdout : fd == WASI_STDERR_FILENO ? this.sendStderr : void 0;
+        const send = getSend(fd);
         const buffers = getiovs(iovs, iovsLen);
+        if (send != null) {
+          const sent = writeAll(stats, buffers, void 0, send);
+          this.view.setUint32(nwritten, sent, true);
+          return WASI_ESUCCESS;
+        }
         let start = getOffsetIfSet(stats) ?? stats.moved ?? 0;
-        if (stats.append && buffers.length > 0 && !isKnownToSystem(stats)) start = this.fstatSync(stats.real).size;
+        if (stats.append && buffers.length > 0 && !isKnownToSystem(stats)) {
+          start = Number(this.fstatSync(stats.real).size);
+        }
         // A terminal and an empty log end at 0. The one takes no position, and the host may write to the other too.
-        const isPositioned = stats.offset !== void 0 && (start !== 0 || (stats.isOpenedByGuest && isOnDisk(stats)));
+        const isPositioned = stats.offset !== void 0 && (start !== 0 || isOwnFile(stats));
         const offset = isPositioned ? start : void 0;
-        const written = writeAll(stats, buffers, offset, send);
+        const written = writeAll(stats, buffers, offset);
         if (offset !== void 0) stats.offset = BigInt(offset + written);
-        else stats.moved = start + written;
+        else if (isOwnFile(stats)) stats.moved = start + written;
         this.view.setUint32(nwritten, written, true);
         return WASI_ESUCCESS;
       }),
@@ -1108,13 +1128,10 @@ class WASI {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READ);
         const buffers = getiovs(iovs, iovsLen);
         const getStdin = this.getStdin;
-        const counted =
-          fd != WASI_STDIN_FILENO && stats.filetype == WASI_FILETYPE_REGULAR_FILE
-            ? getOffsetUnlessSystemKeepsIt(stats)
-            : void 0;
-        let offset = fd != WASI_STDIN_FILENO || isOnDisk(stats) ? getOffsetIfSet(stats) : void 0;
-        // The host may have moved what it has opened.
-        if (stats.isOpenedByGuest) offset ??= counted;
+        const counted = stats.filetype == WASI_FILETYPE_REGULAR_FILE ? getOffsetUnlessSystemKeepsIt(fd, stats) : void 0;
+        let offset = fd != WASI_STDIN_FILENO || isOwnFile(stats) ? getOffsetIfSet(stats) : void 0;
+        // The host may have moved stdin, and what it has opened.
+        if (fd != WASI_STDIN_FILENO && isOwnFile(stats)) offset ??= counted;
         let read = 0;
         if (fd != WASI_STDIN_FILENO) {
           read = readSome(stats, buffers, offset);
@@ -1135,10 +1152,7 @@ class WASI {
             console.log("(cpu waiting for stdin: please define a way to sleep!) ");
           }
           try {
-            read = readSome(stats, buffers, offset);
-          } catch (err) {
-            // Another file system need not have a stdin.
-            if ((err as WASICaughtError)?.syscall && isKnownToSystem(stats)) throw err;
+            read = readSome(stats, buffers, offset, throwUnlessStdinMayHaveEnded);
           } finally {
             if (read == 0) {
               this.shortPause();
@@ -1147,9 +1161,13 @@ class WASI {
             }
           }
         }
-        if (offset !== void 0) stats.offset = BigInt(offset + read);
-        else if (counted !== void 0 && read > 0) stats.offset = BigInt(counted + read);
-        else stats.moved = (stats.moved ?? 0) + read;
+        if (!isOwnFile(stats)) {
+          if (counted !== void 0 && buffers.length > 0) stats.offset = BigInt(counted + read);
+        } else if (offset !== void 0) {
+          stats.offset = BigInt(offset + read);
+        } else {
+          stats.moved! += read;
+        }
         this.view.setUint32(nread, read, true);
         return WASI_ESUCCESS;
       }),
@@ -1231,10 +1249,10 @@ class WASI {
       }),
       fd_seek: wrap((fd: number, offset: bigint, whence: number, newOffsetPtr: number) => {
         if (this.isUnstable) whence = UNSTABLE_WHENCES[whence];
-        return seek(CHECK_FD(fd, WASI_RIGHT_FD_SEEK), BigInt(offset), whence, newOffsetPtr);
+        return seek(fd, CHECK_FD(fd, WASI_RIGHT_FD_SEEK), BigInt(offset), whence, newOffsetPtr);
       }),
       fd_tell: wrap((fd: number, offsetPtr: number) =>
-        seek(CHECK_FD(fd, WASI_RIGHT_FD_TELL), BigInt(0), WASI_WHENCE_CUR, offsetPtr),
+        seek(fd, CHECK_FD(fd, WASI_RIGHT_FD_TELL), BigInt(0), WASI_WHENCE_CUR, offsetPtr),
       ),
       fd_sync: wrap((fd: number) => {
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_SYNC);
@@ -1491,11 +1509,14 @@ class WASI {
                 inheriting: neededInheriting,
               },
               path: full,
-              isOpenedByGuest: true,
               append: (fsFlags & WASI_FDFLAG_APPEND) !== 0,
             });
             try {
-              stat(this, newfd);
+              const opened = stat(this, newfd);
+              if (opened.filetype == WASI_FILETYPE_REGULAR_FILE || opened.filetype == WASI_FILETYPE_BLOCK_DEVICE) {
+                // Not enumerable: a copy of the entry shares the descriptor, so it can't count for itself.
+                Object.defineProperty(opened, "moved", { value: 0, writable: true });
+              }
               this.view.setUint32(fdPtr, newfd, true);
             } catch (e) {
               this.FD_MAP.delete(newfd);

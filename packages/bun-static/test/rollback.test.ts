@@ -87,4 +87,7 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
   check("leaves no follower of a promise behind", "waiting", [PARTS], {
     "": [`fill ${FULL}`, "Out of memory settled"],
   });
+  check("is not one whose sweep lacks room for smaller tables", "sweeping", [CLOSED, OPEN], {
+    "": ["sweep 1", "identity true", "identities true"],
+  });
 });

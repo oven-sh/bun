@@ -543,8 +543,11 @@ function handleFor(id, isFunction) {
 function sweepTables() {
   "use reserve";
   "use shared";
-  for (let id; (id = $c_host_collected());)
-    id === -1 ? tidyTables() : (exposedIds.delete(exposed.get(id)), exposed.delete(id));
+  try {
+    for (let id; (id = $c_host_collected());) id === -1 ? tidyTables() : removeFromTables(exposed.get(id), id);
+  } catch {
+    // There is no room for a smaller table. The entry has gone all the same, and the others can wait.
+  }
   if (handleCount < sweepAt) return;
   ($c_host_tidy(), $c_weak_note_handles(handles));
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
@@ -566,6 +569,15 @@ function sweepTables() {
   $truncate(youngIds, 0);
   if (youngStep < 2 ** 18 && 4 * youngStep < handleCount) sweepAt = $min(sweepAt, handleCount + youngStep);
 }
+function removeFromTables(o, id) {
+  "use inline";
+  try {
+    exposedIds.delete(o);
+  } catch (error) {
+    throw (exposedIds.has(o) || exposed.delete(id), error);
+  }
+  exposed.delete(id);
+}
 let lastSettling = 0;
 /** Even a young collection reads all of a dictionary that has changed. Returns how many handles pay for the time, unless that was an exception. */
 function settleLargeHeap() {
@@ -583,10 +595,10 @@ function tidyTables() {
   if (!$c_weak_knows_tables()) return void noteTables();
   if (!__inParts) {
     for (let at = exposedIds.$$keys.length; (at = $c_weak_take_dead_key(at)) >= 0;) {
-      exposed.delete($at(exposedIds.$$values, at));
       unlink(exposedIds.$$table, exposedIds.$$buckets, at);
       exposedIds.$$size = (exposedIds.$$size - 1) & 536870911;
       $clear(exposedIds.$$keys, at);
+      exposed.delete($at(exposedIds.$$values, at));
     }
   }
   const dead = $c_weak_take_dead_handles();

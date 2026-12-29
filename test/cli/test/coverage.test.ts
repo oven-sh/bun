@@ -3774,6 +3774,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     check([
       ...allGive("3,1", [
         ["by its name", toThirdLine],
+        ["with the largest number", url([""], ";AAEA+/////D")],
         ["by its decoded text", url([null], ";AAEA", { sourcesContent: ["\uFFFD\n\na"] }), latin1("\xe4\xb8\n\na")],
         ["by its path", "data:application/json," + json.replace(`""`, "<path>")],
         ["by its URL", "data:application/json," + json.replace(`""`, "<url>")],
@@ -3831,7 +3832,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     ],
     [
       "it is invalid or an index map",
-      [`${reasons.invalidMap} and 12 more`],
+      [`${reasons.invalidMap} and 14 more`],
       [
         ["the file is too short", url([""], ";AAKA")],
         ["the code is", url([""], ";;;AAAA")],
@@ -3840,6 +3841,8 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["two fields", url([""], ";AA")],
         ["six", url([""], ";AAAAAA")],
         ["a number that does not end", url([""], ";AAAg")],
+        ["a number that is too large", url([""], ";AAAggggggE")],
+        ["what is not ASCII", url([""], ";AAAðA")],
         ["what is no digit", url([""], ";+BAAA,!AAAA")],
         ["no mappings", `data:application/json,{"sources":[""]}`],
         ["sections", `data:application/json,{"sections":[{"offset":{"line":0,"column":0},"map":${json}}]}`],

@@ -88,9 +88,6 @@ fn decode(
     code: &Positions<'_>,
     file: &Positions<'_>,
 ) -> Option<Vec<Segment>> {
-    // `vlq::decode` takes anything for a digit.
-    let is_valid = |it: &u8| it.is_ascii_alphanumeric() || matches!(it, b'+' | b'/' | b',' | b';');
-    mappings.iter().all(is_valid).then_some(())?;
     let (mut segments, mut on_line, mut starts_in_file) = (Vec::new(), Vec::new(), Vec::new());
     let mut fields = [0u32; 5];
     for (line, mappings) in strings::split(mappings, b";").enumerate() {
@@ -98,9 +95,10 @@ fn decode(
         for mut rest in strings::tokenize(mappings, b",") {
             let mut count = 0;
             while !rest.is_empty() {
-                let (field, delta) = (fields.get_mut(count)?, vlq::decode(rest, 0));
-                *field = field.checked_add_signed(delta.value)?;
-                rest = &rest[delta.start..];
+                let (delta, after) = vlq::decode_strict(rest)?;
+                let field = fields.get_mut(count)?;
+                *field = field.checked_add_signed(delta)?;
+                rest = after;
                 count += 1;
             }
             let [column, source, line_in_file, column_in_file, _] = fields;

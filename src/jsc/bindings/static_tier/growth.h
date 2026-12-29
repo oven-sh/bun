@@ -70,10 +70,13 @@ RARE void vacate_surplus(void) {
 using Natives::Memory::mi_unmap_free_groups;
 // Those of malloc. It returns whether there were any.
 RARE B unmap_free_groups(void) { return mi_unmap_free_groups(false) && (look_at_limits(), true); }
+// See addresses.h.
+RARE B gives_spare_piece(void);
 // For any other mapping. It does not collect.
 RARE B makes_room_beside_heap(u64 bytes) {
   if (bytes += 2 * HUGE_PAGE; 4 * bytes > growth.left ? look_at_limits() : look_unless_recent(10_ms), growth.left < bytes) vacate(bytes - growth.left, false);
   if (growth.left < bytes) unmap_free_groups();
+  while (is_collecting && growth.left + 2 * HUGE_PAGE < bytes && gives_spare_piece()) look_at_limits();
   // The caller is about to take it, so the next one has to look again.
   if (bytes > 2 * HUGE_PAGE + growth.left / 16) growth.looked_at = {};
   return growth.left >= bytes;
@@ -145,7 +148,7 @@ RARE B is_beyond_limit(u64 bytes, u64 margin) {
   if (!missing) return false;
   // Free pieces can make way, but not those that the cell takes itself.
   u64 wanted = missing + margin, gained = vacate(wanted, true, true, from, to);
-  return wanted > gained && wanted - gained > still_allowed().least() + mi_unmap_free_groups(true);
+  return wanted > gained && wanted - gained > still_allowed().least() + mi_unmap_free_groups(true) + spare_room();
 }
 RARE B map_pages(u64 from, u64 to) {
   if (!may_grow_to(to)) return false;
@@ -164,6 +167,7 @@ RARE B map_pages(u64 from, u64 to) {
   if (missing + LEAST_LEFT > growth.share) unmap_free_groups();
   if (2 * missing > growth.share) vacate(2 * missing - growth.share, false, true, from, to);
   B is_mapped = map() || (vacate(UNLIMITED, false, true, from, to) && map()) || (unmap_free_groups() && map());
+  while (!is_mapped && missing < still_allowed().least() + spare_room() && lends_spare_piece()) is_mapped = map();
   look_at_limits(), review_room_of_heap();
   // The last collection may have counted on more.
   if (i64 excess = until_collection - ((i64)(growth.last_end - HEAP) - (i64)(state.used_pages * PAGE)) / 2; excess > 0) until_collection -= excess, allowance -= excess;

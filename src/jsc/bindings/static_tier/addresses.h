@@ -5,6 +5,33 @@
 // - Before this heap refuses, it has the engine collected, and malloc unmaps what is free.
 // - Before malloc fails, this heap is collected, and vacates what is free.
 // - The engine cannot collect in malloc. So it does before its turn, once much of the room is gone.
+// - A long block that fails may throw, and the program may go on. So it must not take the last room, however much was made for it.
+
+// That room is mapped, in pieces which any thread can give to what cannot fail.
+NO_ROOT std::atomic<void*> spare_pieces[8];
+NO_ROOT u64 spare_piece_size;
+static u64 spare_count(void) { return std::ranges::count_if(spare_pieces, [](void* piece) { return piece; }); }
+static i64 spare_room(void) { return spare_count() * spare_piece_size; }
+static B is_spare_room_in_use(void) { return spare_piece_size && spare_count() < std::size(spare_pieces); }
+RARE B gives_spare_piece(void) {
+  for (auto& each : spare_pieces) if (void* piece = each.exchange(nullptr)) return munmap(piece, spare_piece_size), true;
+  return false;
+}
+// For a cell or a copy. Those could use up all of it before anything throws, so the next long string from the engine may have to.
+RARE B lends_spare_piece(void) { return gives_spare_piece() && (BRIDGE.has_borrowed_room = true); }
+RARE void map_spare_pieces(u64 count) {
+  SetForScope keeps(errno, +errno);
+  for (auto& each : spare_pieces)
+    if (!each && spare_count() < count)
+      if (void* piece = mmap(0, spare_piece_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); piece != MAP_FAILED) each = piece, growth.looked_at = {};
+}
+// The engine maps its cells, its code and the stacks of its threads without asking. So half goes back for whatever comes after an error.
+static void give_half_of_spare_room(void) { for (u64 count = (spare_count() + 1) / 2; count--;) gives_spare_piece(); }
+static void with_room_to_collect(auto collection) {
+  u64 count = spare_count();
+  while (!makes_room_beside_heap(0) && gives_spare_piece()) {}
+  collection(), map_spare_pieces(count);
+}
 
 // What either could have without a collection.
 RARE i64 room_under_limit(void) { return look_at_limits(), growth.left + vacate(UNLIMITED, true) + mi_unmap_free_groups(true); }
@@ -18,6 +45,7 @@ RARE B would_exhaust_limit(u64 bytes) {
 static i64 needed_to_collect_both(void) {
   return needed_to_collect() + BRIDGE.realm->vm().heap.objectSpace().capacity() / 4 + 64 * BRIDGE.wrappers.size() + 32 * BRIDGE.hosts.size() + (3 << 20);
 }
+static B suffices_to_collect_both(i64 room) { return room + spare_room() > needed_to_collect_both(); }
 // Takes a collection that returns whether it has helped. A program may go on asking for too much, so those in vain only get a tenth of the time.
 static B unless_in_vain(auto collection) {
   NO_ROOT MonotonicTime paid_at;
@@ -33,26 +61,40 @@ RARE B gets_pages_from_malloc(u64 bytes) {
   if (fits()) return true;
   if (!is_connected() || has_finished) return false;
   // As with "collect", not on the engine's stack. That is amid a message, whose cells may have no roots yet. See "program_has_room".
-  B may_collect = (u64)__builtin_frame_address(0) < HEAP && room_under_limit() > needed_to_collect_both();
-  if (may_collect && unless_in_vain([&] { return makes_room_beside_heap(0), collect_both(), fits(); })) return true;
+  // This heap has just had what its own part takes.
+  B may_collect = (u64)__builtin_frame_address(0) < HEAP && suffices_to_collect_both(room_under_limit() + needed_to_collect());
+  if (may_collect && unless_in_vain([&] { return with_room_to_collect([] { collect_both(); }), fits(); })) return true;
   // It may go as far as small cells would, look by look. Otherwise it could not get back what it has vacated for malloc.
   return !is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16) && fits_if_needed(bytes);
 }
 
-// Called by malloc, on any thread, for as long as it fails and this returns true.
-RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {
-  SetForScope error(errno, errno);
-  if (!attempt) return mi_unmap_free_groups(false), true;
+static void vacate_for_malloc(size_t bytes, B collects) {
   // The runtime itself may call malloc amid a change of the pages.
-  if (attempt > 2 || bytes >> 40 || !pthread_equal(pthread_self(), Natives::Memory::threadOfProgram) || !waiting_frame || is_in_malloc || is_collecting || has_finished) return false;
+  if (bytes >> 40 || !waiting_frame || is_in_malloc || is_collecting || has_finished) return;
   SetForScope is_inside(is_in_malloc, true);
   // If it is going to fail anyway, the pages are better left to the program, which may catch that.
   auto vacates = [&] {
     InHeap in_heap;
     return room_under_limit() > (i64)bytes && (makes_room_beside_heap(bytes), true);
   };
-  if (attempt == 1) return vacates(), true;
-  return !HAS_WASM && room_under_limit() > needed_to_collect() + (1 << 20) && unless_in_vain([&] { return collect_for_foreign_code(), vacates(); });
+  if (!collects) vacates();
+  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return collect_for_foreign_code(), vacates(); });
+}
+// Called by malloc, on any thread, for as long as it fails and this returns true.
+RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {
+  SetForScope error(errno, errno);
+  B is_for_program = pthread_equal(pthread_self(), Natives::Memory::threadOfProgram);
+  if (!attempt) return mi_unmap_free_groups(false), true;
+  if (attempt <= 2 && is_for_program) return vacate_for_malloc(bytes, attempt == 2), true;
+  // Not "mayBeGCThread", which allocates on a thread that the engine does not know.
+  auto* thread = is_connected() ? Thread::currentMayBeNull() : nullptr;
+  // Malloc is not told which blocks may fail.
+  B is_for_collector = is_for_program ? is_collecting || (is_connected() && BRIDGE.realm->vm().heap.mutatorState() == JSC::MutatorState::Collecting) : thread && thread->gcThreadType() != GCThreadType::None;
+  if (bytes <= MAX_SMALL || is_for_collector) return gives_spare_piece();
+  if (is_for_program && the_bridge && BRIDGE.is_copying_string) return lends_spare_piece();
+  // Some callers try another way instead of throwing.
+  if (is_for_program && is_spare_room_in_use()) BRIDGE.has_borrowed_room = true;
+  return give_half_of_spare_room(), false;
 }
 RARE void start_making_way(void) {
   static constexpr bool (*helper)(size_t, u32) = make_way_for_malloc;
@@ -67,33 +109,43 @@ static i64 note_room_under_limit(void) {
 }
 // After this heap has mapped pages. Small cells cannot be refused, and may take the rest before the engine's next turn.
 RARE void review_room_of_heap(void) {
-  if (3 * (i64)growth.left >= most_room_since_full || !is_connected() || has_finished || is_collecting) return;
-  if (i64 room = note_room_under_limit(); 3 * room < most_room_since_full && room > needed_to_collect_both()) most_room = most_room_since_full = room, begin_pressure(0, true);
+  if ((3 * (i64)growth.left >= most_room_since_full && !is_spare_room_in_use()) || !is_connected() || has_finished || is_collecting) return;
+  if (i64 room = note_room_under_limit(); (3 * room < most_room_since_full || room < LEAST_LEFT) && suffices_to_collect_both(room)) most_room = most_room_since_full = room, begin_pressure(0, true);
 }
 // The copy of a long string that is alive stays, or to make it again would lead to the next collection.
 RARE void collect_for_room(u32 extent) {
   for (auto& entry : BRIDGE.long_strings) if (entry.string && entry.text.impl()->isExternal()) forget_long(entry);
-  makes_room_beside_heap(0);
-  BRIDGE.keeps_long_strings = true, collect_jointly(extent | SWEEPING, AMID_OBJECT), BRIDGE.keeps_long_strings = false;
+  with_room_to_collect([&] { BRIDGE.keeps_long_strings = true, collect_jointly(extent | SWEEPING, AMID_OBJECT), BRIDGE.keeps_long_strings = false; });
   for (auto& entry : BRIDGE.long_strings) if (!entry.string && !entry.is_used_by_engine()) forget_long(entry);
+}
+// Before a long string crosses from the engine. It only says so once, since malloc may have room by now that it cannot unmap.
+RARE B cannot_return_room(void) {
+  auto can = [] { return room_under_limit() + spare_room() > i64(std::size(spare_pieces) * spare_piece_size + HUGE_PAGE); };
+  B is_returned = can() || (suffices_to_collect_both(room_under_limit()) && (collect_for_room(OLD_IN_PROGRAM | OLD_IN_ENGINE), can()));
+  if (is_returned) map_spare_pieces(std::size(spare_pieces));
+  return BRIDGE.has_borrowed_room = false, !is_returned;
 }
 // The next review comes once this heap uses more pages, the engine has allocated more bytes, or a message takes more.
 NO_ROOT u64 pages_of_next_review, bytes_of_next_review, message_of_next_review;
 // Takes the bytes that the message is about to take.
 RARE void review_room_of_engine(u64 coming) {
   constexpr u32 FULL = OLD_IN_PROGRAM | OLD_IN_ENGINE;
-  i64 room = note_room_under_limit(), gone = most_room - room, needed = needed_to_collect_both(), wanted = needed + coming;
+  i64 room = note_room_under_limit(), gone = most_room - room, wanted = needed_to_collect_both() + coming;
   auto gain_of = [&](u32 extent) {
     collect_for_room(extent);
     if (most_room = 0; extent == FULL) most_room_since_full = 0;
     i64 before = std::exchange(room, note_room_under_limit());
     return room - before;
   };
-  if (2 * gone > room - wanted && gone > i64_max(room / 8, 1 << 20) && room > needed) {
+  // After an error, the program may drop something at any time.
+  if (is_spare_room_in_use() && suffices_to_collect_both(room)) unless_in_vain([&] { return gain_of(FULL) > LEAST_LEFT; }), gone = most_room - room;
+  if (2 * gone > room - wanted && gone > i64_max(room / 8, 1 << 20) && suffices_to_collect_both(room)) {
     // After a third, old cells are only marked where the growth has paid for it. If that leaves two thirds gone, all of them are.
     gain_of((4 * marking_work() < gone) * OLD_IN_PROGRAM | (4 * (work_of_both() - marking_work()) < gone) * OLD_IN_ENGINE);
     if (gone = most_room_since_full - room; gone > i64_max(2 * (room - wanted), room / 8)) unless_in_vain([&] { return gain_of(FULL) > gone / 8; });
   }
+  if (!spare_piece_size && room > 4 * LEAST_LEFT) spare_piece_size = std::clamp<u64>(room / 64, MB, 8 * MB) / std::size(spare_pieces) & -PAGE;
+  if (room > 2 * LEAST_LEFT) map_spare_pieces(std::size(spare_pieces)), BRIDGE.has_borrowed_room = false;
   u64 step = i64_max(room / 32, 128 << 10);
   pages_of_next_review = state.used_pages + step / PAGE, bytes_of_next_review = BRIDGE.realm->vm().heap.totalBytesAllocated() + step, message_of_next_review = coming + step;
 }

@@ -13,6 +13,10 @@ function side() {
       for (let n = 0; n < count; n++) kept.push(text(megabytes, n));
       return kept.length;
     },
+    list: n => new Array(6000).fill(n + 0.5),
+    bytes: () => new Uint8Array(2e6),
+    json: n => JSON.stringify([String(n).padEnd(60_000)]),
+    work: () => JSON.stringify(Array.from({ length: 5000 }, (_, n) => ({ n, key: "k" + n }))).length,
     keep: text => kept.push(text),
     at: n => kept[n],
     isUniform: () => !/[^a]/.test(kept[0]),
@@ -21,6 +25,19 @@ function side() {
 }
 // The comment leaves the text to the engine.
 const [program, engine] = [side(), require("node:vm").runInThisContext("/* bun:jsc */ (" + side + ")()")];
+
+function overfill(kind) {
+  const results = [];
+  for (let round = 0; round < 2; round++) {
+    try {
+      for (let n = 0; ; n++) engine.keep(engine[kind](n));
+    } catch (error) {
+      engine.drop();
+      results.push(error.name, program.work() === engine.work());
+    }
+  }
+  return results;
+}
 
 const cases = {
   engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
@@ -52,6 +69,9 @@ const cases = {
     for (let n = 0; n < back.length; n++) back[n] = engine.at(n);
     return [program.drop(), back.findIndex((array, n) => array[0] !== n)];
   },
+  tooManyLists: () => overfill("list"),
+  tooManyBytes: () => overfill("bytes"),
+  tooManyTexts: () => overfill("json"),
   sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.

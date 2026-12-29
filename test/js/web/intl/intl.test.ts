@@ -10,7 +10,7 @@
 // links the unmodified libicudata.a.
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 
 // Snapshots are CLDR-version-specific. Only check them where Bun bundles the
 // ICU they were generated against; macOS uses Apple's libicucore, so snapshot
@@ -326,8 +326,240 @@ describe("Intl.getCanonicalLocales", () => {
       mo: Intl.getCanonicalLocales("mo")[0],
       ji: Intl.getCanonicalLocales("ji")[0],
     }).toEqual({ in: "id", iw: "he", mo: "ro", ji: "yi" });
-    // sh/tl/no are kept as-is (ICU ships bundles under both names)
-    expect(Intl.getCanonicalLocales(["sh", "tl", "no"])).toEqual(["sh", "tl", "no"]);
+    expect(Intl.getCanonicalLocales(["sh", "tl", "no"])).toEqual(["sr-Latn", "fil", "no"]);
+  });
+
+  // CLDR's alias tables (UTS #35 Annex C). Every row has been the same from ICU 70 to 79, and in the ICU of macOS.
+  describe("replaces aliases", () => {
+    const canonical: Record<string, string> = {
+      // A language.
+      "fre": "fr",
+      "tl-PH": "fil-PH",
+      "cmn-TW": "zh-TW",
+      "cmn-Hant-TW": "zh-Hant-TW",
+      // A language whose replacement has a script or a region. The tag's own script or region stays.
+      "sh": "sr-Latn",
+      "sh-Cyrl": "sr-Cyrl",
+      "sh-BA": "sr-Latn-BA",
+      "cnr": "sr-ME",
+      "cnr-BA": "sr-BA",
+      "prs": "fa-AF",
+      // A language with a region, and a language with a variant.
+      "sgn-BR": "bzs",
+      "sgn-DE": "gsg",
+      "no-bokmal": "nb",
+      "cel-gaulish": "xtg",
+      "hy-arevela": "hy",
+      "hy-arevmda": "hyw",
+      "und-aaland": "und-AX",
+      "sv-aaland": "sv-AX",
+      // A region.
+      "en-UK": "en-GB",
+      "de-DD": "de-DE",
+      "en-BU": "en-MM",
+      "en-840": "en-US",
+      // A region that several regions replace: the one the language is most likely in, or the first.
+      "en-SU": "en-RU",
+      "ru-SU": "ru-RU",
+      "hy-SU": "hy-AM",
+      "und-Armn-SU": "und-Armn-AM",
+      "sr-YU": "sr-RS",
+      "nl-AN": "nl-CW",
+      // A script, and a variant.
+      "und-Qaai": "und-Zinh",
+      "en-Qaai": "en-Zinh",
+      "ja-Latn-hepburn-heploc": "ja-Latn-alalc97",
+      "en-polytoni-fonipa": "en-fonipa-polyton",
+      // A subdivision in "rg" or "sd", and the language of a "t" extension.
+      "en-u-rg-no23-sd-cn11": "en-u-rg-no50-sd-cnbj",
+      "en-u-sd-fra": "en-u-sd-frges",
+      "und-t-sh-latn": "und-t-sr-latn",
+      "en-t-iw": "en-t-he",
+      // Several at once.
+      "sh-YU-polytoni-u-sd-cn11": "sr-Latn-RS-polyton-u-sd-cnbj",
+      "fre-UK-u-ca-gregory-nu-latn": "fr-GB-u-ca-gregory-nu-latn",
+      "sh-x-sh": "sr-Latn-x-sh",
+      // Nothing to replace.
+      "en": "en",
+      "de-DE": "de-DE",
+      "no": "no",
+      "zh-Hant-TW": "zh-Hant-TW",
+      "sr-Latn-RS": "sr-Latn-RS",
+      "ja-Latn-hepburn": "ja-Latn-hepburn",
+      "de-u-co-phonebk": "de-u-co-phonebk",
+      "und": "und",
+      "und-x-private": "und-x-private",
+    };
+
+    test("in Intl.getCanonicalLocales and Intl.Locale", () => {
+      const tags = Object.keys(canonical);
+      const forms = Object.values(canonical);
+      expect(tags.map(tag => Intl.getCanonicalLocales(tag)[0])).toEqual(forms);
+      expect(tags.map(tag => new Intl.Locale(tag).toString())).toEqual(forms);
+      // A canonical form is its own canonical form, also through a Locale object.
+      expect(forms.map(tag => Intl.getCanonicalLocales(tag)[0])).toEqual(forms);
+      expect(tags.map(tag => new Intl.Locale(new Intl.Locale(tag)).toString())).toEqual(forms);
+      // The second call of a tag and the 65th tag take other paths than the first one.
+      expect(tags.map(tag => Intl.getCanonicalLocales(tag)[0])).toEqual(forms);
+      const many = Array.from({ length: 70 }, (_, i) => `sh-x-${String(i).padStart(3, "0")}`);
+      expect(many.map(tag => Intl.getCanonicalLocales(tag)[0])).toEqual(many.map(tag => tag.replace("sh", "sr-Latn")));
+      expect(Intl.getCanonicalLocales("sh")).toEqual(["sr-Latn"]);
+    });
+
+    // uloc_toUnicodeLocaleType() knows "names" since CLDR 42.
+    snapshotIf("in the fields of a t extension", () => {
+      expect(Intl.getCanonicalLocales(["und-t-iw-m0-names", "en-t-hi-h0-hybrid-d0-fwidth"])).toEqual([
+        "und-t-he-m0-prprname",
+        "en-t-hi-d0-fwidth-h0-hybrid",
+      ]);
+    });
+
+    test("tags that differ only in an alias are one locale", () => {
+      expect(Intl.getCanonicalLocales(["fr", "fre", "FRE", "fra"])).toEqual(["fr"]);
+      expect(Intl.getCanonicalLocales(["sh", "sr-Latn", "en-UK", "en-GB"])).toEqual(["sr-Latn", "en-GB"]);
+    });
+
+    test("in the options of Intl.Locale", () => {
+      // The tag is canonicalized, the options are applied, and the result is canonicalized again.
+      expect([
+        new Intl.Locale("en", { region: "uk" }).toString(),
+        new Intl.Locale("fre", { region: "uk" }).toString(),
+        new Intl.Locale("und", { language: "sh" }).toString(),
+        new Intl.Locale("sh", { language: "en" }).toString(),
+        new Intl.Locale("sh", { region: "BA" }).toString(),
+        new Intl.Locale("und", { script: "Qaai" }).toString(),
+        new Intl.Locale("und-Armn-SU", { language: "ru" }).toString(),
+        new Intl.Locale("fre", { calendar: "gregory" }).toString(),
+      ]).toEqual(["en-GB", "fr-GB", "sr-Latn", "en-Latn", "sr-Latn-BA", "und-Zinh", "ru-Armn-AM", "fr-u-ca-gregory"]);
+    });
+
+    test("in what Intl.Locale derives from the tag", () => {
+      const { language, script, region, baseName } = new Intl.Locale("sh-YU");
+      expect({ language, script, region, baseName }).toEqual({
+        language: "sr",
+        script: "Latn",
+        region: "RS",
+        baseName: "sr-Latn-RS",
+      });
+      expect(new Intl.Locale("iw").language).toBe("he");
+      expect(new Intl.Locale("en-uk").region).toBe("GB");
+      expect(new Intl.Locale("en-uk").maximize().toString()).toBe("en-Latn-GB");
+      expect(new Intl.Locale("sh").maximize().toString()).toBe("sr-Latn-RS");
+      expect(new Intl.Locale("iw-Hebr-IL").minimize().toString()).toBe("he");
+    });
+
+    test("in what a formatter resolves", () => {
+      expect({
+        NumberFormat: new Intl.NumberFormat("cmn-TW").resolvedOptions().locale,
+        DateTimeFormat: new Intl.DateTimeFormat("sh").resolvedOptions().locale,
+        Collator: new Intl.Collator("iw").resolvedOptions().locale,
+        PluralRules: new Intl.PluralRules("tl").resolvedOptions().locale,
+        RelativeTimeFormat: new Intl.RelativeTimeFormat("mo").resolvedOptions().locale,
+        ListFormat: new Intl.ListFormat("fre-CA").resolvedOptions().locale,
+        DisplayNames: new Intl.DisplayNames("fre", { type: "region" }).resolvedOptions().locale,
+        Segmenter: new Intl.Segmenter("fre").resolvedOptions().locale,
+        supportedLocalesOf: Intl.NumberFormat.supportedLocalesOf(["fre", "sh", "en-UK"]),
+      }).toEqual({
+        NumberFormat: "zh-TW",
+        DateTimeFormat: "sr-Latn",
+        Collator: "he",
+        PluralRules: "fil",
+        RelativeTimeFormat: "ro",
+        ListFormat: "fr-CA",
+        DisplayNames: "fr",
+        Segmenter: "fr",
+        supportedLocalesOf: ["fr", "sr-Latn", "en-GB"],
+      });
+      const date = new Date(Date.UTC(2026, 11, 25));
+      const options = { timeZone: "UTC" } as const;
+      expect(date.toLocaleDateString("en-UK", options)).toBe(date.toLocaleDateString("en-GB", options));
+      expect(date.toLocaleDateString("en-UK", options)).not.toBe(date.toLocaleDateString("en-US", options));
+      expect((1234.5).toLocaleString("fre")).toBe((1234.5).toLocaleString("fr"));
+      expect(new Intl.DisplayNames("en", { type: "language" }).of("en-840")).toBe("American English");
+    });
+
+    // A tag of two-letter codes that CLDR never deprecated is answered without the tables. A keyword sends the
+    // same tag to the tables, and both must agree.
+    test("a tag that needs no table has no alias in the tables", () => {
+      const suffix = "-u-nu-latn";
+      const letters = "abcdefghijklmnopqrstuvwxyz";
+      const tags: string[] = [];
+      for (const first of letters) {
+        for (const second of letters) {
+          tags.push(first + second, "en-" + (first + second).toUpperCase(), "und-" + (first + second).toUpperCase());
+        }
+      }
+      for (const script of ["Arab", "Cyrl", "Deva", "Hans", "Hant", "Latn", "Qaai", "Zinh", "Grek"]) {
+        tags.push(`en-${script}`, `en-${script}-US`, `en-${script}-SU`, `sh-${script}`, `sh-${script}-YU`);
+      }
+      const different = tags.filter(
+        tag => Intl.getCanonicalLocales(tag)[0] + suffix !== Intl.getCanonicalLocales(tag + suffix)[0],
+      );
+      expect(different).toEqual([]);
+    });
+
+    // ICU_DATA is read by the ICU that Bun brings, not by the one of macOS. The directories are those of
+    // intl-golden/data-files.txt.
+    describe.skipIf(isMacOS || process.versions.icu !== SNAPSHOT_ICU_VERSION)(
+      "with the alias tables of ICU_DATA",
+      () => {
+        const tags = ["de", "de-DE", "sh", "en-UK", "iw", "cmn-TW", "eo-AD", "eo-QO", "eo-XB"];
+        const dataFiles: Record<string, Record<string, string>> = JSON.parse(
+          Buffer.from(
+            Bun.gunzipSync(readFileSync(new URL("./intl-golden/data-files.json.gz", import.meta.url))),
+          ).toString(),
+        );
+        const filesOf = (directory: string) =>
+          Object.fromEntries(
+            Object.entries(dataFiles[directory]).map(([path, bytes]) => [path, Buffer.from(bytes, "base64")]),
+          );
+
+        test.concurrent.each([
+          // The tables that are linked.
+          ["none", () => undefined, ["de", "de-DE", "sr-Latn", "en-GB", "he", "zh-TW", "eo-AD", "eo-QO", "eo-XB"]],
+          // A resource bundle without an "alias" table in the place of metadata.res: nothing is replaced.
+          [
+            "no tables",
+            () => ({
+              "icudt79l/metadata.res": readFileSync(
+                new URL("./intl-golden/zone-files/zoneinfo64.res", import.meta.url),
+              ),
+            }),
+            ["de", "de-DE", "sh", "en-UK", "he", "cmn-TW", "eo-AD", "eo-QO", "eo-XB"],
+          ],
+          // No "variant" table: nothing is replaced.
+          [
+            "unit-aliases",
+            () => filesOf("unit-aliases"),
+            ["de", "de-DE", "sh", "en-UK", "he", "cmn-TW", "eo-AD", "eo-QO", "eo-XB"],
+          ],
+          // Other tables, in which AD, QO and XB have replacements. The region of "eo-AD" stays: a tag of two-letter
+          // codes that CLDR never deprecated reads no table.
+          [
+            "regions",
+            () => filesOf("regions"),
+            ["de", "de-DE", "sh", "en-UK", "he", "cmn-TW", "eo-AD", "eo-US", "eo-nowhere"],
+          ],
+        ] as const)("%s", async (_, files, expected) => {
+          using dir = tempDir("intl-aliases", files() ?? {});
+          await using proc = Bun.spawn({
+            cmd: [
+              bunExe(),
+              "-e",
+              `console.log(JSON.stringify(${JSON.stringify(tags)}.map(tag => new Intl.Locale(tag).toString())))`,
+            ],
+            env: { ...bunEnv, ICU_DATA: files() ? String(dir) : undefined },
+            stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+            stdout: JSON.stringify(expected),
+            stderr: "",
+            exitCode: 0,
+          });
+        });
+      },
+    );
   });
 
   test("tags of a language, a script and a region", () => {

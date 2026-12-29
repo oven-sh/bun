@@ -208,6 +208,32 @@ const NUMBERING_SYSTEMS: Resource = Table(&[(
     )]),
 )]);
 
+/// A row of `metadata/alias`.
+macro_rules! replaced {
+    ($reason:literal, $replacement:literal) => {
+        Table(&[("reason", Str($reason)), ("replacement", Str($replacement))])
+    };
+}
+
+const METADATA: Resource = Table(&[(
+    "alias",
+    Table(&[
+        (
+            "language",
+            Table(&[
+                ("cmn", replaced!("macrolanguage", "zh")),
+                ("iw", replaced!("deprecated", "he")),
+                ("sh", replaced!("legacy", "sr_Latn")),
+            ]),
+        ),
+        (
+            "script",
+            Table(&[("Qaai", replaced!("deprecated", "Zinh"))]),
+        ),
+        ("territory", Table(&[("UK", replaced!("deprecated", "GB"))])),
+    ]),
+)]);
+
 const INDEX: Resource = Table(&[(
     "InstalledLocales",
     Table(&[("de", Str("")), ("en", Str(""))]),
@@ -282,6 +308,7 @@ pub(crate) fn install() {
             ("curr/root.res", bundle(CURRENCIES, 0)),
             ("de.res", COMPRESSED.to_vec()),
             ("frame.res", [0x28, 0xb5, 0x2f, 0xfd].repeat(4)),
+            ("metadata.res", bundle(METADATA, NO_FALLBACK)),
             ("nomagic.res", vec![0; 16]),
             (
                 "numberingSystems.res",

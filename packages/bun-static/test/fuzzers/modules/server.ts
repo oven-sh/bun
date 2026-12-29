@@ -56,13 +56,7 @@ for await (const line of console) {
     process.chdir(cwd);
     if (values.front) stdout = await front(entry, outfile, without);
     else {
-      const { inParts, reason } = await compile(entry, {
-        ...values,
-        outfile,
-        without,
-        noBundle: values["no-bundle"],
-        inlinesFiles: true,
-      });
+      const { inParts, reason } = await compile(entry, { ...values, outfile, without, noBundle: values["no-bundle"] });
       stdout = inParts !== undefined ? "in parts" : reason ? `are dynamic: ${reason}` : "";
     }
   } catch (error: any) {

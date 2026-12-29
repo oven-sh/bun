@@ -10,6 +10,7 @@ import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const PROGRAMS = join(import.meta.dir, "storage");
+const INLINE = ["--file-calls", "inline"];
 
 /** In an empty directory. What it leaves there is part of the result. */
 async function run(cmd: string[], variables = {}) {
@@ -762,7 +763,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run(["cc", "-shared", "-fPIC", `${directory}/slow.c`, "-o", LD_PRELOAD, "-ldl"])).toMatchObject({
       exitCode: 0,
     });
-    await build(`${output}.mjs`, output);
+    await build(`${output}.mjs`, output, ...INLINE);
     for (const size of [10, 2 ** 20 + 1]) {
       const { stderr, exitCode } = await run([output, `${size}`], { LD_PRELOAD });
       expect(stderr.length).toBeWithin(1, 200);
@@ -1131,7 +1132,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         console.log(JSON.stringify({ ...seen, after: await returnsToLoop() }));`,
     });
     const output = `${directory}/main`;
-    await build(`${output}.mjs`, output);
+    await build(`${output}.mjs`, output, ...INLINE);
     const stdout = JSON.stringify({ before: true, withTwo: false, withOne: false, after: true }) + "\n";
     for (const kind of ["serve", "listen", "http", "net", "engine"]) {
       const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
@@ -1187,7 +1188,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         }`,
     });
     const output = `${directory}/main`;
-    await build(`${output}.mjs`, output);
+    await build(`${output}.mjs`, output, ...INLINE);
     for (const kind of ["net", "http", "listen", "serve", "engine"]) {
       const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
       expect({ kind, ...result }).toMatchObject({ kind, stdout: "queued false\nold false\n", exitCode: 0 });
@@ -1292,7 +1293,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         console.log("done");`,
     });
     const output = `${directory}/main`;
-    await build(`${output}.mjs`, output, ...(flag ? [flag] : []));
+    await build(`${output}.mjs`, output, ...INLINE, ...(flag ? [flag] : []));
     const own = ["net", "tls", "http", "http2", "listen", "serve", "ws"];
     const beside = ["net", "serve"].flatMap(kind => ["first", "listening", "connected"].map(at => `${kind} ${at}`));
     const kinds = [...own, ...beside, "engine-serve", "engine-ws", "engine-serve-tls", "engine-listen-tls"];
@@ -1320,7 +1321,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         await Bun.file("missing").bytes().catch(error => console.log(error.code));`,
     });
     const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
-    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without, ...INLINE]);
     expect((built.stdout + built.stderr).includes("some objects are dynamic")).toBe(without !== "parts");
     const stdout = "true false true\nfalse true\nENOENT\n";
     expect(await run([output])).toMatchObject({ stdout, stderr: "", exitCode: 0 });
@@ -1338,7 +1339,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         console.log(await readsOnLoop(read));`,
     });
     const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
-    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without, ...INLINE]);
     expect((built.stdout + built.stderr).includes("some objects are dynamic")).toBe(without !== "parts");
     expect(await run([output])).toMatchObject({ stdout: "false 131072\nENOENT\ntrue\n", stderr: "", exitCode: 0 });
   });
@@ -1587,7 +1588,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
           });`,
     });
     const output = `${directory}/main`;
-    await build(`${output}.mjs`, output);
+    await build(`${output}.mjs`, output, ...INLINE);
     expect(await run([output])).toMatchObject({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
 

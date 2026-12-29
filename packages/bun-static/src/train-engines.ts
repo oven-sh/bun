@@ -19,9 +19,7 @@ try {
   clearOrders(profile);
   for (const name of readdirSync(ownFile("../bench/training")).filter(name => /(?<!^common)\.js$/.test(name))) {
     writeFileSync(entry, "import " + JSON.stringify(ownFile("../bench/training", name)));
-    const isBuilt = await compile(entry, { outfile, without: ["closed", "parts"], inlinesFiles: true }).catch(
-      () => false,
-    );
+    const isBuilt = await compile(entry, { outfile, without: ["closed", "parts"] }).catch(() => false);
     // Some cannot be open, or need an engine of their own.
     if (!isBuilt || !readFileSync(outfile).includes("bun-static-engine/main.js")) continue;
     const order = join(profile + ".engine", name + ".order");

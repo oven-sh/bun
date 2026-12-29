@@ -31,7 +31,7 @@ const SYNTAX = {
     "sealed": { type: "boolean" },
     "no-bundle": { type: "boolean" },
     "map-by-page": { type: "boolean" },
-    "file-calls": { type: "string", default: "inline" },
+    "file-calls": { type: "string", default: "threads" },
     "no-function-source": { type: "boolean" },
     "no-function-names": { type: "boolean" },
     "exec-argv": { type: "string", multiple: true },

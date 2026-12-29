@@ -1,4 +1,4 @@
-// With "--file-calls threads", the loop only makes the asynchronous calls on files that the kernel answers from its caches.
+// By default, the loop only makes the asynchronous calls on files that the kernel answers from its caches.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync, statfsSync } from "node:fs";
@@ -36,7 +36,7 @@ async function run(cmd: string[], variables = {}) {
 }
 async function build(name: string, flags: string) {
   const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(outputs + "", name + flags.replace(/\W/g, ""))];
-  const built = await run([bunExe(), cli, sourceOf(name), "-o", output, ...flags.split(" ")]);
+  const built = await run([bunExe(), cli, sourceOf(name), "-o", output, ...flags.split(" ").filter(Boolean)]);
   expect(built).toMatchObject({ exitCode: 0 });
   return output;
 }
@@ -52,8 +52,15 @@ const canLimit =
   canHold && !process.env.BUN_STATIC_TARGET && !isASAN && Bun.spawnSync([...withThreads(2), "true"]).success;
 const printed = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0 });
 
+test.concurrent.skipIf(!canHold).each(["", "--strict", "--sealed"])(
+  "a timeout wins against a read that hangs, with the flags %j",
+  async flags => {
+    expect(await run([hold, "1", await build("timeout.mjs", flags)])).toEqual(printed("timeout\ntext"));
+  },
+);
+
 describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"])("without %s", without => {
-  const flags = "--file-calls threads --without " + without;
+  const flags = "--without " + without;
   let built: Promise<string> | undefined;
   const many = () => (built ??= build("many.mjs", flags));
 
@@ -67,6 +74,11 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
       const stdout = "not " + expected.stdout;
       expect({ name, ...(await run([output, name])) }).toEqual({ name, ...expected, stdout });
     }
+  });
+
+  test("and while that of a handle or a stream does", async () => {
+    for (const cmd of [[bunExe(), sourceOf("handles.mjs")], [await build("handles.mjs", flags)]])
+      for (const variables of FILTERS) expect(await run([hold, "1", ...cmd], variables)).toEqual(printed("7 are held"));
   });
 
   test("other calls go on beside several that hang", async () => {
@@ -168,7 +180,7 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
 test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(
   "a busy server leaves its files to threads",
   async () => {
-    const output = await build("busy.mjs", "--without inference --file-calls threads");
+    const output = await build("busy.mjs", "--without inference");
     for (const size of ["small", "large"]) expect([size, await run([output, size])]).toEqual([size, printed("true")]);
   },
 );

@@ -385,33 +385,33 @@ function watchMemory() {
 }
 // Orphans may keep much. Once they have piled up with a good part of the memory, a collection ends each one, as with AOT.
 const [LEAST_PILE, ROOM_PER_BYTE] = [3, 8];
-let [endsOrphans, arrivals, sizeBefore, leastGrowth, orphanTimer, orphanPause] = [false, 0, Infinity, 0];
+/** That lasts until the timer has taken the rest of the pile. */
+let [arrivals, sizeBefore, leastGrowth, pileTimer] = [0, Infinity, 0];
 const collectAll = () => ($prelude.engineLeads() && $prelude.engine("collect"), $prelude.releaseUnused(true));
+const isMuch = growth => growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
 /** An upload goes on behind the head of its response. */
 function noteSender() {
   const size = $prelude.heapSize();
-  sizeBefore = Math.min(sizeBefore, size);
-  if (++arrivals >= LEAST_PILE && size - sizeBefore > Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) {
-    leastGrowth = 1.5 * (size - sizeBefore);
-    if (endsOrphans || $sys.isShortOfMemory(ROOM_PER_BYTE * (size - sizeBefore))) $prelude.soon(endOrphans);
+  const growth = size - (sizeBefore = Math.min(sizeBefore, size));
+  if (++arrivals < LEAST_PILE || growth <= Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) return;
+  leastGrowth = 1.5 * growth;
+  if (pileTimer || isMuch(growth)) $prelude.soon(() => endOrphans(!!pileTimer) && awaitRest());
+}
+function awaitRest() {
+  clearTimeout(pileTimer);
+  pileTimer = inBackground(() => ((pileTimer = undefined), endOrphans(true)), FAST_TICK);
+}
+/** Returns whether it has ended any. */
+function endOrphans(isOfPile) {
+  const [senders, least] = [usersWhere(user => user.mayBeOrphan), isOfPile ? 1 : LEAST_PILE];
+  if (senders.length >= least) {
+    findWith(collectAll, senders);
+    const orphans = senders.filter(sender => sender.isOrphan);
+    if (orphans.length < least || !(isOfPile || isMuch($prelude.heapSize() - sizeBefore))) return false;
+    for (const orphan of orphans) orphan.cut();
   }
-  if (endsOrphans && !(orphanTimer && orphanPause === FAST_TICK)) watchOrphans(FAST_TICK);
-}
-function watchOrphans(pause, least = 0) {
-  clearTimeout(orphanTimer);
-  orphanTimer = inBackground(endOrphans, Math.max((orphanPause = pause), least));
-}
-function endOrphans() {
-  const [senders, start] = [usersWhere(user => user.mayBeOrphan), $prelude.clock(1)];
-  orphanTimer = clearTimeout(orphanTimer);
-  if (senders.length < (endsOrphans ? 1 : LEAST_PILE)) return void ([sizeBefore, leastGrowth] = [Infinity, 0]);
-  findWith(collectAll, senders);
-  const [orphans, growth] = [senders.filter(sender => sender.isOrphan), $prelude.heapSize() - sizeBefore];
-  endsOrphans ||= orphans.length >= LEAST_PILE && growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
-  if (!endsOrphans) return;
-  for (const orphan of orphans) orphan.cut();
-  if (orphans.length) [sizeBefore, leastGrowth] = [Infinity, 0];
-  watchOrphans(orphans.length ? FAST_TICK : Math.min(2 * orphanPause, SLOW_TICK), 50 * ($prelude.clock(1) - start));
+  [sizeBefore, leastGrowth] = [Infinity, 0];
+  return senders.length >= least;
 }
 /** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
 function limitSenders(count) {

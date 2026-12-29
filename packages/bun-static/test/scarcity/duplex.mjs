@@ -210,10 +210,19 @@ const kinds = {
   },
   /** A few that keep much go long before the limit. */
   async "limited-few"() {
-    const wanted = await send("", r => r);
+    const wanted = await Promise.all(KEEPERS.map(keep => send("", keep)));
+    let wrong = await pileUp();
+    for (const { controller, text } of wanted) (controller.close(), (wrong += +(await text()) !== 1));
+    console.log(wrong);
+    process.exit();
+  },
+  /** One that comes when the pile has gone is left alone. */
+  async "limited-after"() {
     const left = await pileUp();
-    wanted.controller.close();
-    console.log(left + +(await wanted.text.text()) - 1);
+    await Bun.sleep(1500);
+    const upload = await send("", ignore);
+    await Bun.sleep(3500);
+    console.log(left + +!!upload.reasons);
     process.exit();
   },
   /** A function that waits keeps the response that it was given. */

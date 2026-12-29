@@ -10,7 +10,7 @@
 // That room is mapped, in pieces which any thread can give to what cannot fail.
 NO_ROOT std::atomic<void*> spare_pieces[8];
 NO_ROOT u64 spare_piece_size;
-// The turn of the bridge in which a piece last went for what may have thrown, or 0 once all are back.
+// The turn of the bridge in which a piece last went for what may have thrown, or 0 once all are back and a few turns have passed.
 NO_ROOT u64 turn_of_error;
 static u64 spare_count(void) { return std::ranges::count_if(spare_pieces, [](void* piece) { return piece; }); }
 static i64 spare_room(void) { return spare_count() * spare_piece_size; }
@@ -163,9 +163,11 @@ RARE void review_room_of_engine(u64 coming) {
   };
   // After an error, the program may drop something at any time, and mostly does at once.
   // But one that leaves much room has only refused too large a size, which a peer can ask for again and again.
-  if (is_spare_room_in_use() && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && suffices_to_collect_both(room + needed_for_bits())) {
+  // The garbage of the call that threw may bring the spare room back before anything has been dropped.
+  B has_just_thrown = turn_of_error && BRIDGE.turns - turn_of_error < 4;
+  if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && suffices_to_collect_both(room + needed_for_bits())) {
     auto helps = [&] { return gain_of(FULL) > LEAST_LEFT; };
-    turn_of_error && BRIDGE.turns - turn_of_error < 4 && room < 3 * LEAST_LEFT ? helps() : unless_in_vain(helps);
+    has_just_thrown && room < 3 * LEAST_LEFT ? helps() : unless_in_vain(helps);
     gone = most_room - room;
   }
   if (2 * gone > room - wanted && gone > i64_max(room / 8, 1 << 20) && suffices_to_collect_both(room)) {
@@ -179,7 +181,7 @@ RARE void review_room_of_engine(u64 coming) {
     });
   }
   if (!spare_piece_size && room > 4 * LEAST_LEFT) spare_piece_size = std::clamp<u64>(room / 64, MB, 8 * MB) / std::size(spare_pieces) & -PAGE;
-  if (room > 2 * LEAST_LEFT) map_spare_pieces(std::size(spare_pieces)), BRIDGE.has_borrowed_room = false, turn_of_error = 0;
+  if (room > 2 * LEAST_LEFT) map_spare_pieces(std::size(spare_pieces)), BRIDGE.has_borrowed_room = false, turn_of_error = has_just_thrown ? turn_of_error : 0;
   u64 step = i64_max(room / 32, 128 << 10);
   pages_of_next_review = state.used_pages + step / PAGE, bytes_of_next_review = BRIDGE.realm->vm().heap.totalBytesAllocated() + step, message_of_next_review = coming + step;
 }

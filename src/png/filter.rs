@@ -5,6 +5,9 @@
 use crate::error::{Error, Result};
 
 const NONE: u8 = 0;
+const SUB: u8 = 1;
+const UP: u8 = 2;
+const AVERAGE: u8 = 3;
 const PAETH: u8 = 4;
 
 /// What is above the first row.
@@ -35,24 +38,41 @@ pub(crate) fn unfilter(
     Ok(())
 }
 
-/// The alpha does not count: see `make_opaque()`.
-pub(crate) fn push_rgb_as_rgba(rgb: &[u8], rgba: &mut Vec<u8>) -> Result<()> {
-    rgba.try_reserve(rgb.len() / 3 * 4)?;
-    // Four pixels at a time.
-    let (fours, rest) = rgb.as_chunks::<12>();
-    for &[r0, g0, b0, r1, g1, b1, r2, g2, b2, r3, g3, b3] in fours {
-        rgba.extend_from_slice(&[r0, g0, b0, 0, r1, g1, b1, 0, r2, g2, b2, 0, r3, g3, b3, 0]);
+/// As `unfilter()` for 4-byte pixels, but the filtered row is at `from` in `rows`, and goes to the start.
+pub(crate) fn unfilter_from(
+    filter_type: u8,
+    rows: &mut [u8],
+    from: usize,
+    above: &[u8],
+) -> Result<()> {
+    if filter_type > PAETH {
+        return Err(Error::InvalidFilterType);
     }
-    for &[r, g, b] in rest.as_chunks().0 {
-        rgba.extend_from_slice(&[r, g, b, 0]);
+    if from > rows.len() || above.len() > rows.len() - from {
+        return Err(Error::Internal);
     }
+    bun_highway::png_unfilter_from(filter_type, 4, rows, from, above);
     Ok(())
 }
 
-pub(crate) fn make_opaque(rgba: &mut [u8]) {
-    for [.., alpha] in rgba.as_chunks_mut::<4>().0 {
-        *alpha = 255;
-    }
+/// Appends the filtered row `rgb` as one of 4-byte pixels. The fourth byte is what the filter would have made of an alpha
+/// of 255, so `unfilter()` leaves the row opaque if the one above is. `is_first` is for one with zeros above it.
+pub(crate) fn push_rgb_as_rgba(
+    filter_type: u8,
+    is_first: bool,
+    rgb: &[u8],
+    rgba: &mut Vec<u8>,
+) -> Result<()> {
+    // Of the first pixel, which has zeros to its left, and of the others.
+    let alphas = match (filter_type, is_first) {
+        (NONE, _) | (UP, true) => [255, 255],
+        (SUB, _) | (PAETH, true) => [255, 0],
+        (AVERAGE, true) => [255, 128],
+        (AVERAGE, false) => [128, 0],
+        // Another type is an error in `unfilter()`.
+        _ => [0, 0],
+    };
+    Ok(bun_highway::png_push_rgb_as_rgba(rgb, rgba, alphas)?)
 }
 
 /// A line for each filter type, to pick one from.

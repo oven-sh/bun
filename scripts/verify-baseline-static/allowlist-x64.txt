@@ -829,11 +829,12 @@ _ZN3bun6N_AVX2L20JpegInverseTransformEPKsmS2_mPhm                              [
 
 # ----------------------------------------------------------------------------
 # Bun PNG scanline filters (src/jsc/bindings/highway_png.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (3 symbols)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (4 symbols)
 # ----------------------------------------------------------------------------
-_ZN3bun6N_AVX211PngUnfilterEhmPhPKhm                                           [AVX, AVX2]
+_ZN3bun6N_AVX211PngUnfilterEhmPKhPhS2_m                                        [AVX, AVX2]
+_ZN3bun6N_AVX212PngRgbToRgbaEPKhmPhhh                                          [AVX, AVX2]
 _ZN3bun6N_AVX213PngFilterRgbaEPKhS2_mPhS3_S3_S3_Pm                             [AVX, AVX2]
-_ZN3bun6N_AVX2L10UnfilterUpEPhPKhm                                             [AVX, AVX2]
+_ZN3bun6N_AVX2L10UnfilterUpEPKhPhS2_m                                          [AVX, AVX2]
 
 
 # ----------------------------------------------------------------------------

@@ -803,9 +803,10 @@ bun::N_AVX2::JpegYccToRgba                                           [AVX, AVX2]
 
 # ----------------------------------------------------------------------------
 # Bun PNG scanline filters (src/jsc/bindings/highway_png.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (3 symbols)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (4 symbols)
 # ----------------------------------------------------------------------------
 bun::N_AVX2::PngFilterRgba                                           [AVX, AVX2]
+bun::N_AVX2::PngRgbToRgba                                            [AVX, AVX2]
 bun::N_AVX2::PngUnfilter                                             [AVX, AVX2]
 bun::N_AVX2::UnfilterUp                                              [AVX, AVX2]
 

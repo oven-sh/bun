@@ -4,6 +4,9 @@
 // Left of the row `a` and `c` are zero. A pixel has `bpp` bytes.
 //
 // No load or store leaves the `len` bytes of a row.
+//
+// Undoing a filter takes `x` from `filtered`. That is `row` itself, or further on in the same memory and may overlap it:
+// what a loop has stored must not reach the `x` that it has yet to load.
 
 // Undoing Average and Paeth is one long chain, each pixel waiting for the one before it, and a comparison that goes
 // through a mask register makes the chain half as long again. Nothing here gains much from more than 256 bits.
@@ -22,6 +25,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 HWY_BEFORE_NAMESPACE();
 namespace bun {
@@ -106,11 +110,11 @@ struct Pixel {
 
 // row[from..to), which holds whole pixels.
 template<size_t BPP>
-static HWY_INLINE void SubPixels(uint8_t* HWY_RESTRICT row, size_t from, size_t to)
+static HWY_INLINE void SubPixels(const uint8_t* filtered, uint8_t* row, size_t from, size_t to)
 {
     auto a = Pixel<BPP>::LoadBefore(row, from);
     for (size_t i = from; i + BPP <= to; i += BPP) {
-        a = hn::Add(a, Pixel<BPP>::Load(row + i));
+        a = hn::Add(a, Pixel<BPP>::Load(filtered + i));
         Pixel<BPP>::Store(a, row + i);
     }
 }
@@ -126,11 +130,11 @@ static HWY_INLINE hn::Vec<Block> RepeatBefore(const uint8_t* HWY_RESTRICT row, s
 
 // `a` is the pixel in front of `block`, repeated. Returns the last pixel of `block`, repeated.
 template<size_t BPP>
-static HWY_INLINE hn::Vec<Block> SubBlock(hn::Vec<Block> a, uint8_t* HWY_RESTRICT block)
+static HWY_INLINE hn::Vec<Block> SubBlock(hn::Vec<Block> a, const uint8_t* filtered, uint8_t* block)
 {
     const Block d;
     const hn::Repartition<hwy::UnsignedFromSize<BPP>, Block> pixels;
-    auto x = hn::LoadU(d, block);
+    auto x = hn::LoadU(d, filtered);
     x = hn::Add(x, hn::ShiftLeftBytes<BPP>(d, x));
     if constexpr (2 * BPP < kBlock) x = hn::Add(x, hn::ShiftLeftBytes<2 * BPP>(d, x));
     if constexpr (4 * BPP < kBlock) x = hn::Add(x, hn::ShiftLeftBytes<4 * BPP>(d, x));
@@ -140,68 +144,129 @@ static HWY_INLINE hn::Vec<Block> SubBlock(hn::Vec<Block> a, uint8_t* HWY_RESTRIC
     return hn::BitCast(d, hn::Broadcast<kBlock / BPP - 1>(hn::BitCast(pixels, x)));
 }
 
+// Adds to each pixel of `x` those in front of it, until it is the sum of as many as a block holds. Each lane is already
+// the sum of `BYTES` bytes, one from each pixel. `before` is what the block in front had at each step.
+template<size_t BYTES>
+static HWY_INLINE hn::Vec<Block> SumOfBlock(hn::Vec<Block> x, hn::Vec<Block>* HWY_RESTRICT before)
+{
+    if constexpr (BYTES == kBlock) {
+        return x;
+    } else {
+        const auto sum = hn::Add(x, hn::CombineShiftRightBytes<kBlock - BYTES>(Block(), x, *before));
+        *before = x;
+        return SumOfBlock<2 * BYTES>(sum, before + 1);
+    }
+}
+
 template<size_t BPP>
-static HWY_INLINE void UnfilterSub(uint8_t* HWY_RESTRICT row, size_t len)
+static HWY_INLINE void UnfilterSub(const uint8_t* filtered, uint8_t* row, size_t len)
 {
     size_t i = 0;
     if constexpr (kBlock % BPP == 0) {
-        auto a = hn::Zero(Block());
-        for (; i + kBlock <= len; i += kBlock)
-            a = SubBlock<BPP>(a, row + i);
+        // A block is the one two before it and the filtered pixels since. Those are added up beside the chain from block
+        // to block, which is left with one addition for two blocks.
+        const Block d;
+        hn::Vec<Block> before[4] = { hn::Zero(d), hn::Zero(d), hn::Zero(d), hn::Zero(d) };
+        auto sum_before = hn::Zero(d), even = hn::Zero(d), odd = hn::Zero(d);
+        for (; i + 2 * kBlock <= len; i += 2 * kBlock) {
+            const auto sum_even = SumOfBlock<BPP>(hn::LoadU(d, filtered + i), before);
+            const auto sum_odd = SumOfBlock<BPP>(hn::LoadU(d, filtered + i + kBlock), before);
+            even = hn::Add(even, hn::Add(sum_even, sum_before));
+            odd = hn::Add(odd, hn::Add(sum_odd, sum_even));
+            hn::StoreU(even, d, row + i);
+            hn::StoreU(odd, d, row + i + kBlock);
+            sum_before = sum_odd;
+        }
     }
-    SubPixels<BPP>(row, i, len);
+    SubPixels<BPP>(filtered, row, i, len);
 }
 
 // Shared by all sizes of pixel. What is not inlined has to be in scripts/verify-baseline-static/allowlist-x64*.txt.
-static HWY_NOINLINE void UnfilterUp(uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t len)
+static HWY_NOINLINE void UnfilterUp(const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t len)
 {
     const hn::ScalableTag<uint8_t> d;
     const size_t lanes = hn::Lanes(d);
-    if (len < lanes) return StoreFirst(hn::Add(hn::LoadN(d, row, len), hn::LoadN(d, above, len)), d, row, len);
+    if (len < lanes) return StoreFirst(hn::Add(hn::LoadN(d, filtered, len), hn::LoadN(d, above, len)), d, row, len);
     // The last vector may overlap the one before it, so it is added up before that one is stored.
-    const auto last = hn::Add(hn::LoadU(d, row + len - lanes), hn::LoadU(d, above + len - lanes));
+    const auto last = hn::Add(hn::LoadU(d, filtered + len - lanes), hn::LoadU(d, above + len - lanes));
     for (size_t i = 0; i + lanes < len; i += lanes) {
-        hn::StoreU(hn::Add(hn::LoadU(d, row + i), hn::LoadU(d, above + i)), d, row + i);
+        hn::StoreU(hn::Add(hn::LoadU(d, filtered + i), hn::LoadU(d, above + i)), d, row + i);
     }
     hn::StoreU(last, d, row + len - lanes);
 }
 
 template<size_t BPP>
-static HWY_INLINE void UnfilterAverage(uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t len)
+static HWY_INLINE void UnfilterAverage(const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t len)
 {
-    auto a = hn::Zero(typename Pixel<BPP>::Bytes());
+    // AverageRound() rounds up. The average of a and b rounded down is 255 less that of 255 - a and 255 - b rounded up, so
+    // with 255 - a going from pixel to pixel there are two steps between them.
+    auto not_a = hn::Set(typename Pixel<BPP>::Bytes(), 255);
     for (size_t i = 0; i + BPP <= len; i += BPP) {
-        const auto b = Pixel<BPP>::Load(above + i);
-        // AverageRound() rounds up, and rounded up and rounded down add up to a + b.
-        a = hn::Add(Pixel<BPP>::Load(row + i), hn::Sub(hn::Add(a, b), hn::AverageRound(a, b)));
-        Pixel<BPP>::Store(a, row + i);
+        const auto not_b = hn::Not(Pixel<BPP>::Load(above + i));
+        not_a = hn::Sub(hn::AverageRound(not_a, not_b), Pixel<BPP>::Load(filtered + i));
+        Pixel<BPP>::Store(hn::Not(not_a), row + i);
     }
 }
 
-// Turns the `x` at `pixel` into the next `a`. `three_c_minus_b` comes from outside so that it is not worked out on the
-// way from one `a` to the next.
+// What PaethPixel() needs of `b` and `c`, worked out ahead so that it is not on the way from one `a` to the next.
+template<class V>
+struct PaethAhead {
+    V b, c, three_c_minus_b;
+#if HWY_ARCH_ARM
+    // `a` is the nearest unless it is between these two, neither included.
+    V low, high;
+    // Then it is the greater of `b` and `c` if `a` is greater than this, else the lesser. (To swap the two by a mask
+    // would say the same, but clang moves that to where it holds up the next `a`.)
+    V middle;
+#endif
+};
+
+template<class V>
+static HWY_INLINE PaethAhead<V> LookAhead(V b, V c)
+{
+    const V three_c_minus_b = hn::Sub(hn::Add(c, hn::Add(c, c)), b);
+#if HWY_ARCH_ARM
+    const hn::DFromV<V> d;
+    // a + b - c is as far from `a` as from `c` where a = 3c - 2b, and from `b` as from `c` where 2a = 3c - b.
+    const V other = hn::Sub(three_c_minus_b, b);
+    // In the middle it is `b`: less by one where `b` is the greater. If b = c it does not matter.
+    const V b_is_less = hn::VecFromMask(d, hn::Gt(c, b));
+    const V middle = hn::ShiftRight<1>(hn::Add(three_c_minus_b, hn::Not(b_is_less)));
+    return { b, c, three_c_minus_b, hn::Min(other, b), hn::Max(other, b), middle };
+#else
+    return { b, c, three_c_minus_b };
+#endif
+}
+
+// Turns the `x` at `filtered` into the next `a`.
 template<size_t BPP, class V>
-static HWY_INLINE V PaethPixel(V a, V b, V c, V three_c_minus_b, uint8_t* HWY_RESTRICT pixel)
+static HWY_INLINE V PaethPixel(V a, PaethAhead<V> ahead, const uint8_t* filtered, uint8_t* pixel)
 {
     const typename Pixel<BPP>::Wide d;
     const hn::Repartition<uint8_t, decltype(d)> bytes;
     // The sum of two bytes without its carry.
     const auto add = [&](V x, V y) HWY_ATTR { return hn::BitCast(d, hn::Add(hn::BitCast(bytes, x), hn::BitCast(bytes, y))); };
-    const V x = Pixel<BPP>::LoadWide(pixel);
+    const V x = Pixel<BPP>::LoadWide(filtered);
+#if HWY_ARCH_ARM
+    // Each step takes two cycles and there is room for others beside it: more of them, but three from `a` to `a`, not four.
+    const V b_or_c = hn::IfThenElse(hn::Gt(a, ahead.middle), add(x, hn::Max(ahead.b, ahead.c)), add(x, hn::Min(ahead.b, ahead.c)));
+    a = hn::IfThenElse(hn::And(hn::Gt(a, ahead.low), hn::Gt(ahead.high, a)), b_or_c, add(x, a));
+#else
     // The one of a, b and c nearest to a + b - c, in fewer steps from `a` than by the three distances.
     // https://github.com/nothings/stb/blob/013ac3beddff3dbffafd5177e7972067cd2b5083/stb_image.h#L4657
-    const V threshold = hn::Sub(three_c_minus_b, a);
-    const V low = hn::Min(a, b);
-    const V high = hn::Max(a, b);
-    const V low_or_c = hn::IfThenElse(hn::Gt(high, threshold), add(x, c), add(x, low));
+    const V threshold = hn::Sub(ahead.three_c_minus_b, a);
+    const V low = hn::Min(a, ahead.b);
+    const V high = hn::Max(a, ahead.b);
+    const V low_or_c = hn::IfThenElse(hn::Gt(high, threshold), add(x, ahead.c), add(x, low));
     a = hn::IfThenElse(hn::Gt(threshold, low), low_or_c, add(x, high));
+#endif
     Pixel<BPP>::StoreWide(a, pixel);
     return a;
 }
 
 // row[from..to), which holds whole pixels, and at least one.
 template<size_t BPP>
-static HWY_INLINE void PaethPixels(uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t from, size_t to)
+static HWY_INLINE void PaethPixels(const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t from, size_t to)
 {
     if constexpr (BPP == 1) {
         // As in PaethPixel(). With one byte at a time a vector has nothing to gain, and its steps take longer.
@@ -213,25 +278,21 @@ static HWY_INLINE void PaethPixels(uint8_t* HWY_RESTRICT row, const uint8_t* HWY
             const int low = HWY_MIN(a, b);
             const int high = HWY_MAX(a, b);
             const int low_or_c = high > threshold ? c : low;
-            row[i] = static_cast<uint8_t>(row[i] + (threshold > low ? low_or_c : high));
+            row[i] = static_cast<uint8_t>(filtered[i] + (threshold > low ? low_or_c : high));
             a = row[i];
             c = b;
         }
     } else {
         const typename Pixel<BPP>::Wide d;
-        const auto three_c_minus_b = [&](auto b, auto c) HWY_ATTR { return hn::Sub(hn::Add(c, hn::Add(c, c)), b); };
         auto a = hn::PromoteTo(d, Pixel<BPP>::LoadBefore(row, from));
-        auto c = hn::PromoteTo(d, Pixel<BPP>::LoadBefore(above, from));
-        auto b = Pixel<BPP>::LoadWide(above + from);
-        auto ahead = three_c_minus_b(b, c);
+        auto ahead = LookAhead(Pixel<BPP>::LoadWide(above + from), hn::PromoteTo(d, Pixel<BPP>::LoadBefore(above, from)));
         size_t i = from;
         for (; i + 2 * BPP <= to; i += BPP) {
-            a = PaethPixel<BPP>(a, b, c, ahead, row + i);
-            c = b;
-            b = Pixel<BPP>::LoadWide(above + i + BPP);
-            ahead = three_c_minus_b(b, c);
+            const auto next_b = Pixel<BPP>::LoadWide(above + i + BPP);
+            a = PaethPixel<BPP>(a, ahead, filtered + i, row + i);
+            ahead = LookAhead(next_b, ahead.b);
         }
-        PaethPixel<BPP>(a, b, c, ahead, row + i);
+        PaethPixel<BPP>(a, ahead, filtered + i, row + i);
     }
 }
 
@@ -243,11 +304,38 @@ static HWY_INLINE bool IsFlat(const uint8_t* HWY_RESTRICT above, size_t at, size
     return at >= BPP && at + kBlock <= len && hn::AllTrue(d, hn::Eq(hn::LoadU(d, above + at), hn::LoadU(d, above + at - BPP)));
 }
 
+// IsFlat() for four blocks, which are all there and not at the start of the row.
 template<size_t BPP>
-static HWY_INLINE void UnfilterPaeth(uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t len)
+static HWY_INLINE bool AreFourFlat(const uint8_t* HWY_RESTRICT above)
+{
+    const Block d;
+    const auto change = [&](size_t at) HWY_ATTR { return hn::Xor(hn::LoadU(d, above + at), hn::LoadU(d, above + at - BPP)); };
+    const auto changes = hn::Or(hn::Or(change(0), change(kBlock)), hn::Or(change(2 * kBlock), change(3 * kBlock)));
+    return hn::AllTrue(d, hn::Eq(changes, hn::Zero(d)));
+}
+
+// SubBlock() for four blocks. Mostly they are zeros where the row above repeats a pixel: `a` goes on.
+template<size_t BPP>
+static HWY_INLINE hn::Vec<Block> SubFourBlocks(hn::Vec<Block> a, const uint8_t* filtered, uint8_t* blocks)
+{
+    const Block d;
+    const auto x = [&](size_t at) HWY_ATTR { return hn::LoadU(d, filtered + at); };
+    const auto any = hn::Or(hn::Or(x(0), x(kBlock)), hn::Or(x(2 * kBlock), x(3 * kBlock)));
+    if (HWY_LIKELY(hn::AllTrue(d, hn::Eq(any, hn::Zero(d))))) {
+        for (size_t at = 0; at < 4 * kBlock; at += kBlock)
+            hn::StoreU(a, d, blocks + at);
+        return a;
+    }
+    for (size_t at = 0; at < 4 * kBlock; at += kBlock)
+        a = SubBlock<BPP>(a, filtered + at, blocks + at);
+    return a;
+}
+
+template<size_t BPP>
+static HWY_INLINE void UnfilterPaeth(const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t len)
 {
     if constexpr (kBlock % BPP != 0) {
-        if (len >= BPP) PaethPixels<BPP>(row, above, 0, len);
+        if (len >= BPP) PaethPixels<BPP>(filtered, row, above, 0, len);
     } else {
         // From a block that is not flat to the next look, or a photo would pay for the looking.
         constexpr size_t kBusy = 4 * kBlock;
@@ -257,8 +345,10 @@ static HWY_INLINE void UnfilterPaeth(uint8_t* HWY_RESTRICT row, const uint8_t* H
             if (IsFlat<BPP>(above, i, len)) {
                 auto a = RepeatBefore<BPP>(row, i);
                 do {
-                    a = SubBlock<BPP>(a, row + i);
+                    a = SubBlock<BPP>(a, filtered + i, row + i);
                     i += kBlock;
+                    for (; i + 4 * kBlock <= len && AreFourFlat<BPP>(above + i); i += 4 * kBlock)
+                        a = SubFourBlocks<BPP>(a, filtered + i, row + i);
                 } while (IsFlat<BPP>(above, i, len));
                 continue;
             }
@@ -267,45 +357,76 @@ static HWY_INLINE void UnfilterPaeth(uint8_t* HWY_RESTRICT row, const uint8_t* H
                 end += kBusy;
             } while (end < len && !IsFlat<BPP>(above, end, len));
             end = HWY_MIN(end, len);
-            PaethPixels<BPP>(row, above, i, end);
+            PaethPixels<BPP>(filtered, row, above, i, end);
             i = end;
         }
     }
 }
 
 template<size_t BPP>
-static HWY_INLINE void Unfilter(uint8_t filter_type, uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t len)
+static HWY_INLINE void Unfilter(uint8_t filter_type, const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t len)
 {
     switch (filter_type) {
     case 1:
-        return UnfilterSub<BPP>(row, len);
+        return UnfilterSub<BPP>(filtered, row, len);
     case 2:
-        return UnfilterUp(row, above, len);
+        return UnfilterUp(filtered, row, above, len);
     case 3:
-        return UnfilterAverage<BPP>(row, above, len);
+        return UnfilterAverage<BPP>(filtered, row, above, len);
     case 4:
-        return UnfilterPaeth<BPP>(row, above, len);
+        return UnfilterPaeth<BPP>(filtered, row, above, len);
+    default:
+        if (filtered != row) memmove(row, filtered, len);
+    }
+}
+
+void PngUnfilter(uint8_t filter_type, size_t bpp, const uint8_t* filtered, uint8_t* row, const uint8_t* HWY_RESTRICT above, size_t len)
+{
+    switch (bpp) {
+    case 1:
+        return Unfilter<1>(filter_type, filtered, row, above, len);
+    case 2:
+        return Unfilter<2>(filter_type, filtered, row, above, len);
+    case 4:
+        return Unfilter<4>(filter_type, filtered, row, above, len);
+    case 6:
+        return Unfilter<6>(filter_type, filtered, row, above, len);
+    case 8:
+        return Unfilter<8>(filter_type, filtered, row, above, len);
     default:
         return;
     }
 }
 
-void PngUnfilter(uint8_t filter_type, size_t bpp, uint8_t* HWY_RESTRICT row, const uint8_t* HWY_RESTRICT above, size_t len)
+// Puts a fourth byte behind the three of each pixel: `alpha`, and `first_alpha` in the first pixel.
+void PngRgbToRgba(const uint8_t* HWY_RESTRICT rgb, size_t pixels, uint8_t* HWY_RESTRICT rgba, uint8_t first_alpha, uint8_t alpha)
 {
-    switch (bpp) {
-    case 1:
-        return Unfilter<1>(filter_type, row, above, len);
-    case 2:
-        return Unfilter<2>(filter_type, row, above, len);
-    case 4:
-        return Unfilter<4>(filter_type, row, above, len);
-    case 6:
-        return Unfilter<6>(filter_type, row, above, len);
-    case 8:
-        return Unfilter<8>(filter_type, row, above, len);
-    default:
-        return;
+    const Block d;
+    // A lane of 0x80 becomes zero.
+    alignas(kBlock) static constexpr uint8_t kSpread[kBlock] = { 0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80 };
+    const auto spread = hn::Load(d, kSpread);
+    const auto alphas = hn::BitCast(d, hn::Set(hn::Repartition<uint32_t, Block>(), uint32_t { alpha } << 24));
+    const auto store = [&](auto four_pixels, uint8_t* HWY_RESTRICT to) HWY_ATTR {
+        hn::StoreU(hn::Or(hn::TableLookupBytesOr0(four_pixels, spread), alphas), d, to);
+    };
+    size_t i = 0;
+    for (; i + kBlock <= pixels; i += kBlock) {
+        const uint8_t* HWY_RESTRICT from = rgb + 3 * i;
+        uint8_t* HWY_RESTRICT to = rgba + 4 * i;
+        const auto x0 = hn::LoadU(d, from);
+        const auto x1 = hn::LoadU(d, from + kBlock);
+        const auto x2 = hn::LoadU(d, from + 2 * kBlock);
+        store(x0, to);
+        store(hn::CombineShiftRightBytes<12>(d, x1, x0), to + kBlock);
+        store(hn::CombineShiftRightBytes<8>(d, x2, x1), to + 2 * kBlock);
+        store(hn::ShiftRightBytes<4>(d, x2), to + 3 * kBlock);
     }
+    HWY_DEFAULT_UNROLL
+    for (; i < pixels; i++) {
+        hwy::CopyBytes<3>(rgb + 3 * i, rgba + 4 * i);
+        rgba[4 * i + 3] = alpha;
+    }
+    if (pixels != 0) rgba[3] = first_alpha;
 }
 
 // How far the bytes are from zero, taken as signed, added up in lanes of 64 bits.
@@ -384,11 +505,19 @@ HWY_AFTER_NAMESPACE();
 namespace bun {
 HWY_EXPORT(PngUnfilter);
 HWY_EXPORT(PngFilterRgba);
+HWY_EXPORT(PngRgbToRgba);
 
-// `row` and `above` have `len` bytes. Does nothing for a `filter_type` other than 1 to 4 or a `bpp` other than 1, 2, 4, 6 and 8.
-extern "C" void highway_png_unfilter(uint8_t filter_type, size_t bpp, uint8_t* row, const uint8_t* above, size_t len)
+// `filtered`, `row` and `above` have `len` bytes. `filtered` is `row` or behind its start, and they may overlap.
+// Copies the row for a `filter_type` other than 1 to 4, and does nothing for a `bpp` other than 1, 2, 4, 6 and 8.
+extern "C" void highway_png_unfilter(uint8_t filter_type, size_t bpp, const uint8_t* filtered, uint8_t* row, const uint8_t* above, size_t len)
 {
-    BUN_HWY_DISPATCH(PngUnfilter)(filter_type, bpp, row, above, len);
+    BUN_HWY_DISPATCH(PngUnfilter)(filter_type, bpp, filtered, row, above, len);
+}
+
+// `rgb` has 3 bytes for each of the `pixels`, `rgba` has room for 4.
+extern "C" void highway_png_rgb_to_rgba(const uint8_t* rgb, size_t pixels, uint8_t* rgba, uint8_t first_alpha, uint8_t alpha)
+{
+    BUN_HWY_DISPATCH(PngRgbToRgba)(rgb, pixels, rgba, first_alpha, alpha);
 }
 
 // All six have `len` bytes, and `sums` has room for 5.

@@ -430,17 +430,16 @@ impl Expander {
 }
 
 /// The last row of `rows`, of 4-byte pixels.
-fn unfilter_last_row(filter_type: u8, rows: &mut [u8], stride: usize) -> Result<&mut [u8]> {
+fn unfilter_last_row(filter_type: u8, rows: &mut [u8], stride: usize) -> Result<()> {
     let start = rows.len().saturating_sub(stride);
     let (done, row) = rows.split_at_mut_checked(start).unwrap_or_default();
     match start.checked_sub(stride).and_then(|at| done.get(at..)) {
-        Some(above) => filter::unfilter(filter_type, 4, row, above)?,
-        None => filter::unfilter(filter_type, 4, row, &filter::zeros(stride)?)?,
+        Some(above) => filter::unfilter(filter_type, 4, row, above),
+        None => filter::unfilter(filter_type, 4, row, &filter::zeros(stride)?),
     }
-    Ok(row)
 }
 
-/// Inflates lines to the end of the image and moves each row up over the filter types: no copy to memory that is cold.
+/// Inflates lines to the end of the image and unfilters each row to where it belongs, over the filter types: no copy to memory that is cold.
 fn read_rgba8(header: Header, size: usize, idat: &mut Idat) -> Result<Vec<u8>> {
     let stride = header.width as usize * 4;
     let line_len = stride + 1;
@@ -463,9 +462,11 @@ fn read_rgba8(header: Header, size: usize, idat: &mut Idat) -> Result<Vec<u8>> {
             let Some(&[filter_type, ..]) = image.get(from..from + line_len) else {
                 return Err(Error::Internal);
             };
-            image.copy_within(from + 1..from + line_len, to);
-            let rows = image.get_mut(..to + stride).unwrap_or_default();
-            unfilter_last_row(filter_type, rows, stride)?;
+            let (done, rows) = image.split_at_mut_checked(to).unwrap_or_default();
+            match to.checked_sub(stride).and_then(|at| done.get(at..)) {
+                Some(above) => filter::unfilter_from(filter_type, rows, from + 1 - to, above)?,
+                None => filter::unfilter_from(filter_type, rows, 1, &filter::zeros(stride)?)?,
+            }
         }
         image.truncate(start + lines * stride);
     }
@@ -483,17 +484,17 @@ fn read_rgb8(
     let (line_len, stride) = (header.width as usize * 3 + 1, header.width as usize * 4);
     let mut line: Vec<u8> = Vec::new();
     line.try_reserve_exact(line_len)?;
-    for _ in 0..header.height {
+    for y in 0..header.height {
         line.clear();
         idat.read(&mut line, line_len)?;
         let Some((&filter_type, filtered)) = line.split_first() else {
             return Err(Error::Internal);
         };
-        filter::push_rgb_as_rgba(filtered, image)?;
-        let row = unfilter_last_row(filter_type, image, stride)?;
-        filter::make_opaque(row);
-        expander.apply_transparent_color(row);
+        filter::push_rgb_as_rgba(filter_type, y == 0, filtered, image)?;
+        unfilter_last_row(filter_type, image, stride)?;
     }
+    // Not row by row: the next one counts on an opaque row above it.
+    expander.apply_transparent_color(image);
     Ok(())
 }
 
@@ -556,8 +557,11 @@ fn read_any_layout(
             if is_rgb8 {
                 rgb_line.clear();
                 idat.read(&mut rgb_line, pass.row_bytes + 1)?;
-                line.extend(rgb_line.first());
-                filter::push_rgb_as_rgba(rgb_line.get(1..).unwrap_or_default(), &mut line)?;
+                let Some((&filter_type, filtered)) = rgb_line.split_first() else {
+                    return Err(Error::Internal);
+                };
+                line.push(filter_type);
+                filter::push_rgb_as_rgba(filter_type, y == 0, filtered, &mut line)?;
             } else {
                 idat.read(&mut line, pass.row_bytes + 1)?;
             }
@@ -574,9 +578,6 @@ fn read_any_layout(
             };
             let above = line_above.get(1..).unwrap_or_default();
             filter::unfilter(filter_type, bytes_per_pixel, row, above)?;
-            if is_rgb8 {
-                filter::make_opaque(row);
-            }
 
             let start = (pass.y_start + y * pass.y_step) * stride;
             if image.len() < start + stride {

@@ -224,9 +224,18 @@ unsafe extern "C" {
     fn highway_png_unfilter(
         filter_type: u8,
         bpp: usize,
+        filtered: *const u8,
         row: *mut u8,
         above: *const u8,
         len: usize,
+    );
+
+    fn highway_png_rgb_to_rgba(
+        rgb: *const u8,
+        pixels: usize,
+        rgba: *mut u8,
+        first_alpha: u8,
+        alpha: u8,
     );
 
     fn highway_png_filter_rgba(
@@ -1570,16 +1579,53 @@ pub fn xml_structural_index16_chunk(
 #[inline(always)]
 pub fn png_unfilter(filter_type: u8, bytes_per_pixel: usize, row: &mut [u8], above: &[u8]) {
     assert_eq!(row.len(), above.len());
-    // SAFETY: the kernel reads and writes `row.len()` bytes of `row` and reads as many of `above` (asserted above).
+    png_unfilter_from(filter_type, bytes_per_pixel, row, 0, above);
+}
+
+/// As `png_unfilter()`, but the filtered row is at `from` in `rows`, and goes to the start. The two may overlap, and what
+/// is behind the new row is not to be relied on. For another filter type the row is only moved.
+#[inline(always)]
+pub fn png_unfilter_from(
+    filter_type: u8,
+    bytes_per_pixel: usize,
+    rows: &mut [u8],
+    from: usize,
+    above: &[u8],
+) {
+    assert!(from <= rows.len() && above.len() <= rows.len() - from);
+    let row = rows.as_mut_ptr();
+    // SAFETY: the kernel reads `above.len()` bytes of `above` and at `row + from`, and writes as many at `row`: all of
+    // them are in `rows` (asserted above). It allows for the overlap, as both pointers come from the same borrow.
     unsafe {
         highway_png_unfilter(
             filter_type,
             bytes_per_pixel,
-            row.as_mut_ptr(),
+            row.add(from),
+            row,
             above.as_ptr(),
-            row.len(),
+            above.len(),
         );
     }
+}
+
+/// Appends the pixels of `rgb` to `rgba`, each with a fourth byte: `first_alpha` in the first, `alpha` in the others.
+/// Bytes behind the last whole pixel are left out.
+#[inline(always)]
+pub fn png_push_rgb_as_rgba(
+    rgb: &[u8],
+    rgba: &mut Vec<u8>,
+    [first_alpha, alpha]: [u8; 2],
+) -> Result<(), std::collections::TryReserveError> {
+    let pixels = rgb.len() / 3;
+    rgba.try_reserve(pixels * 4)?;
+    // SAFETY: the kernel reads `pixels * 3` bytes of `rgb`, and writes all of the `pixels * 4` bytes that there is now
+    // room for behind the end of `rgba`.
+    unsafe {
+        let end = rgba.as_mut_ptr().add(rgba.len());
+        highway_png_rgb_to_rgba(rgb.as_ptr(), pixels, end, first_alpha, alpha);
+        rgba.set_len(rgba.len() + pixels * 4);
+    }
+    Ok(())
 }
 
 /// Applies PNG's filter types 1 to 4 to `row`, whose pixels have 4 bytes: `filtered[t - 1]` is for type `t`.

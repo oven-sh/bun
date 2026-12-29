@@ -1151,7 +1151,9 @@ impl<'a> Printer<'a, '_> {
     /// True if a literal `*` or `_` in `sentence` touches an emphasis, or another one or the end of a word in it.
     fn has_marker_near_emphasis(&self, id: NodeId, sentence: &Node) -> bool {
         let has_marker = |text: &[u8]| matches!(text, [b'*' | b'_', ..] | [.., b'*' | b'_']);
-        let has_run = |word: &[u8]| word.windows(2).any(|it| matches!(it, b"**" | b"__"));
+        let has_run = |word: &[u8]| {
+            bun_core::strings::contains(word, b"**") || bun_core::strings::contains(word, b"__")
+        };
         let is_emphasis = |it: &Node| matches!(it.kind, Kind::Emphasis | Kind::Strong);
         let (siblings, tokens) = ([sentence.previous, sentence.next], self.tokens(sentence));
         // In MDX they're always escaped.

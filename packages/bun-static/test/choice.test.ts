@@ -1,10 +1,14 @@
 // How a program is compiled if no flag says, and what has to hold in parts because it does in an open program.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
+import { Trips } from "../src/computes";
+import { Inference } from "../src/infer";
 import { chunksOf, useChunks } from "../src/parts/chunks";
 import { outliner } from "../src/parts/outline";
 import { scan } from "../src/parts/scan";
+import { Plan } from "../src/plan";
+import { Snapshot } from "../src/snapshot";
 import { run, scratch } from "./fuzzers/parts/batch";
 import { hasTier } from "./tier";
 
@@ -434,6 +438,31 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     const { errors } = await compare("main.mjs", DYNAMIC + CHILD, "--signatures", directory.file("rules"));
     expect(errors).toContain("warning: rules about types");
   });
+});
+
+test.skipIf(!hasTier).each([
+  ["loop", "for (const item of node.items) sum += visit(item.node) * item.count"],
+  ["recursive call", "sum += visit(node.left) + visit(node.right)"],
+])("the choice does not read each function again for each %s", (_, step) => {
+  function readsOfVisitor(length: number) {
+    const names = MANY.slice(0, length);
+    const source = `${names.map(name => `function ${name}(node) { let sum = 1; ${step}; return sum; }`).join("\n")}
+    function visit(node) { ${names.map(name => `if (node.type === "${name}") return ${name}(node);`).join("")} return 0; }
+    console.log(visit(Bun.YAML.parse(process.argv[2])));`;
+    const origins = { finder: () => () => undefined } as never;
+    const inference = new Inference(
+      Snapshot.withMadeFunctions(source, { assumeEnv: false, signatures: "", mixed: true, script: "", origins }),
+    );
+    inference.run();
+    const plan = new Plan(inference, { without: [] });
+    const reads = spyOn(
+      plan.instances.find(f => !f.fn.prelude && f.fn.name === "visit")!,
+      "instrs",
+    );
+    expect(new Trips(plan).computes()).toBe(false);
+    return reads.mock.calls.length;
+  }
+  expect(readsOfVisitor(10)).toBe(readsOfVisitor(2));
 });
 
 const COLLECT = "for (let k = 0; k < 3; k++) (await new Promise(resolve => setTimeout(resolve)), Bun.gc(true));";

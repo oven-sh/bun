@@ -148,6 +148,10 @@ export function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
   for (const f of all) for (const other of next(f)) all.add(other);
   return all;
 }
+function oncePerFunction<T>(compute: (f: Instance) => T) {
+  const known = new Map<Instance, T>();
+  return (f: Instance) => known.getOrInsertComputed(f, compute);
+}
 
 /** Tells when a closed program leaves an operation to the engine. What a built-in does with unusual arguments does not count. */
 export class Trips {
@@ -176,7 +180,8 @@ export class Trips {
   }
   #regularIn = (f: Instance) => f.instrs().filter(i => f.fn.prelude || this.#isRegular(i));
 
-  #below = (first: Instance[]) => reachedFrom(first, f => f.instrs().flatMap(this.#callees));
+  #calleesOf = oncePerFunction(f => [...new Set(f.instrs().flatMap(this.#callees))]);
+  #below = (first: Instance[]) => reachedFrom(first, this.#calleesOf);
   #textOf = ({ start, end }: Node) => this.#source.slice(start, end);
 
   /** One that each run seems to get to. */
@@ -206,7 +211,7 @@ export class Trips {
     const server = this.#certainAmong(this.#own.filter(listens), f => [...this.#regularIn(f), ...startsOf(f)]);
     if (!server || OPTIONS_OF_ENGINE.test(this.#source)) return;
     if (CERTIFICATE.test(this.#source) && !this.#textOf(server.node.callee).includes("createServer")) return;
-    if (this.#computes()) return;
+    if (this.computes()) return;
 
     const { modules, members } = library();
     const provided = new Set([...modules, ...members]);
@@ -236,7 +241,7 @@ export class Trips {
   }
 
   /** Whether some loop, callback or recursion gains from inference. */
-  #computes() {
+  computes() {
     const [written, sent] = [writtenIn(this.plan), new Set(sentClasses(this.plan, "exposed"))];
     const { inference, owner } = this.plan;
     const { roots, snapshot } = inference;
@@ -262,7 +267,8 @@ export class Trips {
       const turn = this.#turnOf(n, written);
       if (!turn || gains(turn, hasWorkInside(n))) return true;
     }
-    return [...new Set(written.filter(this.#recurs).map(i => owner.get(i)!))].some(f => gains(f.instrs(), true));
+    const recursionGains = oncePerFunction(f => gains(f.instrs(), true));
+    return written.some(i => this.#recurs(i) && recursionGains(owner.get(i)!));
   }
   /** What a loop or a method like `map` repeats. That is not known of an iterator, a borrowed method or work of the build. */
   #turnOf(n: Node, written: Instr[]) {
@@ -276,18 +282,22 @@ export class Trips {
   }
   #startsOwnBody = (i: Instr) =>
     i.op === "call" && !i.node.callee && targets(i).some(({ fn }) => fn === this.plan.owner.get(i)!.fn);
-  #calledIn = (turn: Instr[]) => instrsWrittenIn(this.#below(turn.flatMap(this.#callees)));
+  #calledIn = (turn: Instr[]) => [...this.#below(turn.flatMap(this.#callees))].filter(f => !f.fn.prelude);
   /** All that `request.json()` returns may be. Closed code has to test each such value, and is about as fast as parts at best. */
   #worksOnValuesOfEngine(turn: Instr[]) {
-    const operations = [...turn, ...this.#calledIn(turn)].filter(i => i.arms.length || isArithmetic(i));
+    const all = [this.#operationsAmong(turn), ...this.#calledIn(turn).map(this.#operationsOf)];
+    return countSites(all.flatMap(x => x.tests)) > MAX_DYNAMIC_SHARE * countSites(all.flatMap(x => x.operations));
+  }
+  #operationsOf = oncePerFunction(f => this.#operationsAmong(f.instrs()));
+  #operationsAmong(instrs: Instr[]) {
+    const operations = instrs.filter(i => i.arms.length || isArithmetic(i));
     const isRare = (i: Instr) => {
       const loop = outward(i.node).find(isLoop);
       if (loop && outward(i.node).some(n => /^(Return|Throw)Statement/.test(n.type))) return true;
       // Such a call may only report an error.
       return isPartOfCall(i.node) && !this.#isRegular(i, loop);
     };
-    const tests = operations.filter(i => this.#mayBeTrip(i) && !isRare(i));
-    return countSites(tests) > MAX_DYNAMIC_SHARE * countSites(operations);
+    return { operations, tests: operations.filter(i => this.#mayBeTrip(i) && !isRare(i)) };
   }
 
   /** The functions in which the program seems to make a trip on each call. */

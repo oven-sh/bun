@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -22,6 +23,24 @@ async function compare(name: string, flags: string[], environments: object[], ar
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   for (const variables of environments)
     expect({ variables, ...(await run([output, ...args], variables)) }).toEqual({ variables, ...expected });
+}
+
+async function hasInMemory(pid: number, bytes: Buffer) {
+  await using memory = await open(`/proc/${pid}/mem`);
+  await using pages = await open(`/proc/${pid}/pagemap`);
+  const maps = await readFile(`/proc/${pid}/smaps`, "latin1");
+  const page = Buffer.alloc(1024 * +/KernelPageSize: +(\d+)/.exec(maps)![1]);
+  for (const [, from, to, resident] of maps.matchAll(/^(\w+)-(\w+) rw[^]*?^Rss: +(\d+)/gm)) {
+    if (!+resident) continue;
+    const [first, end] = [from, to].map(address => parseInt(address, 16) / page.length);
+    const { buffer: flags } = await pages.read(Buffer.alloc(8 * (end - first)), { position: 8 * first });
+    for (let n = first; n < end; n++) {
+      if (flags[8 * (n - first) + 7] < 128) continue;
+      await memory.read(page, { position: n * page.length });
+      if (page.includes(bytes)) return true;
+    }
+  }
+  return false;
 }
 
 describe.concurrent.skipIf(!hasTier)("cryptography", () => {
@@ -52,6 +71,19 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
   test("reads the members of a JWK as they are", () => compare("webkeys.js", [], [environments[0]]));
   test("wraps and unwraps a JWK whatever objects inherit", () => compare("wrapped.js", [], [environments[0]]));
   test("the same with unusual members", () => compare("wrapped.js", [], [{}], ["unusual"]));
+  // With ASAN, there are too many addresses to search.
+  test.skipIf(isASAN)("wipes its copies of a key", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    await build("wiped.js", directory + "/main", []);
+    const key = crypto.getRandomValues(Buffer.alloc(64));
+    const found = [];
+    for (const use of ["a Buffer", "ECDH", "a passphrase"]) {
+      await using proc = Bun.spawn([directory + "/main", use, key.toString("hex")], { env: bunEnv, stdin: "pipe" });
+      expect((await proc.stdout.getReader().read()).done).toBe(false);
+      if (await hasInMemory(proc.pid, key.subarray(32))) found.push(use);
+    }
+    expect(found).toEqual(["a Buffer"]);
+  });
   test("uses keys that are no longer parsed", () => compare("evicted.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
   test.skipIf(isASAN)("takes data and keys of 512 MB", () => compare("huge.js", [], [{}]));

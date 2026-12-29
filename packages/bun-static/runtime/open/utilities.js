@@ -332,6 +332,22 @@ Object.assign(SYSTEM, {
   endDigest: (state, size) => ($is(state, "typed") ? digestOf(state, numberOnly(size) | 0) : undefined),
   /** It leaves the bytes as they are for an encoding that is not one. */
   inEncoding: (bytes, encoding) => ($is(bytes, "typed") ? inEncoding(bytes, encoding) : bytes),
+  /** In one step, within the heap. */
+  copyOfKey(view) {
+    const bytes = bytesOf(view);
+    return resized(bytes, bytes.length);
+  },
+  /** As Buffer.from, with a known encoding. */
+  decodeKey(given, encoding) {
+    const text = textOnly(given);
+    const code = encodingOf(textOnly(encoding));
+    if (code < 5 || text.length > HUGE) return bytesOf(text, encoding);
+    const room = $typed("Buffer", text.length);
+    const bytes = $typed("Buffer", $c_bytes_encode(room, 0, room.length, text, code) >>> 0);
+    $c_bytes_move(bytes, 0, room, 0, bytes.length);
+    for (let n = 0; n < bytes.length; n++) room[n] = 0;
+    return bytes;
+  },
   /** It stands for an object with native state. */
   isNative(o) {
     // "inspect" asks this of each object, and may come to the same ones without end.

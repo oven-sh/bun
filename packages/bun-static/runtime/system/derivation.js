@@ -1,7 +1,8 @@
 // The functions of node:crypto that derive a key.
 // Spelled: pbkdf2|scrypt|hkdf|\bargon2(Sync)?\b
 
-const { DONE, MAX_INT32, cryptoFunction, inBackground, inputOf, isBetween, isRecord } = require("./cryptocommon");
+// prettier-ignore
+const { DONE, MAX_INT32, cryptoFunction, inBackground, inputOf, isBetween, isRecord, wipeIfDecoded } = require("./cryptocommon");
 const { kindOf } = require("./digests");
 
 /** The engine has longer keys, for which memory may run out. */
@@ -58,8 +59,10 @@ $provide("node:crypto.scrypt", cryptoFunction(scrypt, 5));
 function hkdfSync(digest, givenKey, givenSalt, givenInfo, length) {
   const key = inputOf(givenKey) ?? $optional("./keys")?.secretIn(givenKey);
   const [kind, salt, info] = [kindOf(digest), inputOf(givenSalt), inputOf(givenInfo)];
-  if (kind >= 0 && isInput(key) && isInput(salt) && info?.byteLength <= 1024 && isLength(length))
-    return $sys.deriveWithHKDF(kind, key, salt, info, length)?.buffer;
+  const isUsual = kind >= 0 && isInput(key) && isInput(salt) && info?.byteLength <= 1024 && isLength(length);
+  const derived = isUsual ? $sys.deriveWithHKDF(kind, key, salt, info, length) : undefined;
+  wipeIfDecoded(key, givenKey);
+  return derived?.buffer;
 }
 /** It takes less time than a thread would cost. */
 function hkdf(digest, key, salt, info, length, callback) {

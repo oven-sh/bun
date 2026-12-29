@@ -12,6 +12,7 @@
 #include "CryptoUtil.h"
 #include "JSPrivateKeyObject.h"
 #include "JSPublicKeyObject.h"
+#include "JSSecretKeyObject.h"
 #include "JSSign.h"
 #include "JSVerify.h"
 #include "KeyObject.h"
@@ -144,7 +145,7 @@ static Value keyWrite(Bytes sealed, bool isPrivate, EVPKeyPointer::PKFormatType 
     if (!written)
         return cryptoFailure(written.openssl_error.value_or(0), isPrivate ? "Failed to encode private key" : "Failed to encode public key");
     BUF_MEM* memory = written.value;
-    return Buffer(std::span(byteCast<uint8_t>(memory->data), memory->length));
+    return Crypto::asSecret(Buffer(std::span(byteCast<uint8_t>(memory->data), memory->length)));
 }
 
 static bool keysAreEqual(Bytes first, Bytes second)
@@ -274,6 +275,14 @@ static uint64_t keyOffer(Bytes sealed, bool isPrivate)
         if (isPrivate)
             return JSPrivateKeyObject::create(global->vm(), global->m_JSPrivateKeyObjectClassStructure.get(global), global, WTF::move(key));
         return JSPublicKeyObject::create(global->vm(), global->m_JSPublicKeyObjectClassStructure.get(global), global, WTF::move(key));
+    });
+}
+
+static uint64_t secretOffer(Bytes bytes)
+{
+    return offer([key = KeyObject::create(Buffer(bytes))](JSC::JSGlobalObject* realm) -> JSC::JSValue {
+        auto* global = defaultGlobalObject(realm);
+        return JSSecretKeyObject::create(global->vm(), global->m_JSSecretKeyObjectClassStructure.get(global), global, KeyObject(key));
     });
 }
 
@@ -444,7 +453,7 @@ static Value ecdhSecret(Bytes sealed, Bytes bytes)
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(keyParse), STATIC_NATIVE(keyWrite), STATIC_NATIVE(keysAreEqual),
-        STATIC_NATIVE(keyDetails), STATIC_NATIVE(keyNumbers), STATIC_NATIVE(keyOfNumbers), STATIC_NATIVE(curveExists), STATIC_NATIVE(keyGenerate), STATIC_NATIVE(keyOffer),
+        STATIC_NATIVE(keyDetails), STATIC_NATIVE(keyNumbers), STATIC_NATIVE(keyOfNumbers), STATIC_NATIVE(curveExists), STATIC_NATIVE(keyGenerate), STATIC_NATIVE(keyOffer), STATIC_NATIVE(secretOffer),
         STATIC_NATIVE(signatureOfData), STATIC_NATIVE(signatureOfDigest), STATIC_NATIVE(signatureOffer), STATIC_NATIVE(rsaTransform),
         STATIC_NATIVE(keysAgree), STATIC_NATIVE(ecdhKeyOf), STATIC_NATIVE(ecdhPoint), STATIC_NATIVE(ecdhConvertPoint), STATIC_NATIVE(ecdhSecret) };
     return natives;

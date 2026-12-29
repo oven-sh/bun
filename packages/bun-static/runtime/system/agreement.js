@@ -2,7 +2,7 @@
 // Spelled: ECDH\b|\bdiffieHellman\b
 
 // prettier-ignore
-const { DONE, cryptoFunction, encoded, fail, inBackground, isOutputEncoding, isRecord, nativeClass, viewOrText } = require("./cryptocommon");
+const { DONE, cryptoFunction, encoded, fail, inBackground, isOutputEncoding, isRecord, keyInputOf, nativeClass, viewOrText, wipeIfDecoded } = require("./cryptocommon");
 const { constructInEngine, tag, withOwnProperties } = require("./interfaces");
 const { stateOf } = require("./keys");
 
@@ -65,8 +65,9 @@ class Exchange {
   /** It is deprecated. */
   setPublicKey(key, encoding) {}
   setPrivateKey(key, encoding) {
-    const bytes = viewOrText(key, encoding);
+    const bytes = typeof key === "string" ? keyInputOf(key, encoding) : viewOrText(key);
     const made = bytes && $sys.ecdhKeyOf(this.#curve, bytes);
+    wipeIfDecoded(bytes, key);
     if (!made) return;
     [this.#key] = made;
     return this;

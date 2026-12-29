@@ -49,6 +49,15 @@ function inputOf(x, encoding) {
 }
 /** The same without buffers. */
 const viewOrText = (x, encoding) => (typeof x === "string" || ArrayBuffer.isView(x) ? inputOf(x, encoding) : undefined);
+/** As "inputOf", for a key. */
+const keyInputOf = (x, encoding) =>
+  typeof x === "string" && isEncoding(encoding) && !isHugeText(x, encoding)
+    ? $prelude.decodeKey(x, encoding)
+    : inputOf(x, encoding);
+/** For the bytes of a key once they have been used. Those that the program has passed stay as they are. */
+function wipeIfDecoded(bytes, given) {
+  if (typeof given === "string") $sys.secretWipe(bytes);
+}
 /** What "update" takes. It ignores an unknown encoding. */
 function chunkOf(x, encoding) {
   if (typeof x !== "string") return ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
@@ -142,4 +151,4 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
 }
 
 // prettier-ignore
-module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, nativeClass, nativeFunction, ofView, startJob, usualName, viewOrText, withCopies, writableBytesOf };
+module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, keyInputOf, nativeClass, nativeFunction, ofView, startJob, usualName, viewOrText, wipeIfDecoded, withCopies, writableBytesOf };

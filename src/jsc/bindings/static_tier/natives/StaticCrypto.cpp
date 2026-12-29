@@ -22,6 +22,19 @@ Value cryptoFailure(uint32_t error, const char* message)
 
 static Buffer bytesCopy(Bytes bytes) { return Buffer(bytes); }
 
+static void secretWipe(Bytes bytes) { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+
+Block asSecret(Buffer&& bytes)
+{
+    struct Secret {
+        Buffer bytes;
+        ~Secret() { secretWipe(bytes.mutableSpan()); }
+    };
+    auto owner = std::make_shared<Secret>();
+    owner->bytes = WTF::move(bytes);
+    return { { owner, owner->bytes.begin() }, owner->bytes.size() };
+}
+
 static Value callNumbered(Arguments given) { return call(given[0].as<unsigned>(), given.subspan(1)); }
 
 // It takes the same time wherever they differ.
@@ -453,7 +466,7 @@ static Value csrfVerify(std::string secret, std::string session, uint64_t durati
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(bytesCopy), STATIC_NATIVE(callNumbered), STATIC_NATIVE(secretsAreEqual), STATIC_NATIVE(randomBytes),
+    static constexpr Native natives[] = { STATIC_NATIVE(bytesCopy), STATIC_NATIVE(secretWipe), STATIC_NATIVE(callNumbered), STATIC_NATIVE(secretsAreEqual), STATIC_NATIVE(randomBytes),
         STATIC_NATIVE(digestNamed), STATIC_NATIVE(digestSize), STATIC_NATIVE(digestStart), STATIC_NATIVE(digestStartWithKey), STATIC_NATIVE(digestAdd), STATIC_NATIVE(digestEnd), STATIC_NATIVE(digestOf),
         STATIC_NATIVE(cipherStart), STATIC_NATIVE(cipherRelease), STATIC_NATIVE(cipherAdd), STATIC_NATIVE(cipherAddInto), STATIC_NATIVE(cipherOutput), STATIC_NATIVE(cipherEnd), STATIC_NATIVE(cipherSetPadding),
         STATIC_NATIVE(cipherSetTag), STATIC_NATIVE(cipherAddAssociated), STATIC_NATIVE(cipherOffer), STATIC_NATIVE(cipherFacts),

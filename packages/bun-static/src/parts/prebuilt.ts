@@ -32,6 +32,7 @@ const PURE = [
   "bytesAreText",
   "bytesOrder",
   "bytesCopy",
+  "secretWipe",
   "digestNamed",
   "digestSize",
   "digestStart",

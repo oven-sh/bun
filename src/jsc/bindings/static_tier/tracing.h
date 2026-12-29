@@ -307,9 +307,11 @@ static struct Overflow { Overflow* next; u64 size; }* scratch_overflow;
 NO_ROOT u64 scratch_dirty;
 NO_ROOT MonotonicTime scratch_purged_at;
 static void purge_scratch(void) { advise((u64)scratch + std::max(scratch_used, SEGMENT), (u64)scratch + std::exchange(scratch_dirty, 0), MADV_DONTNEED); }
+// During a move, which needs the most and gives all of it back anyway.
+NO_ROOT B frees_scratch;
 struct Scratch {
   static void* malloc(size_t size) {
-    if (size = (size + 15) & -16; scratch_used + size <= scratch_size) return scratch + std::exchange(scratch_used, scratch_used + size);
+    if (u64 total = (sizeof(Overflow) + size + 15) & -16; scratch_used + total <= scratch_size) return new (scratch + std::exchange(scratch_used, scratch_used + total)) Overflow { nullptr, total } + 1;
     return blank(size);
   }
   // Zeros that take no memory until they are written to.
@@ -322,7 +324,12 @@ struct Scratch {
   }
   static void* calloc(size_t size) { return memset(malloc(size), 0, size); }
   static void* tryMalloc(size_t size) { return malloc(size); }
-  static void free(void*) {}
+  static void free(void* p) { if (UNLIKELY(frees_scratch) && p) purge((Overflow*)p - 1); }
+  [[gnu::noinline]] static void purge(Overflow* block) {
+    u64 step = getpagesize(), from = roundUpToMultipleOf(step, (u64)(block + 1)), to = ((u64)block + block->size) & -step;
+    SetForScope keeps(errno, +errno);
+    if (to > from + (16 << 10)) madvise((P)from, to - from, MADV_DONTNEED);
+  }
   static constexpr size_t nextCapacity(size_t capacity) { return 2 * capacity; }
 };
 // The bits of large cells are mostly in pages that have never been written to.
@@ -336,6 +343,7 @@ RARE void drop_bits(u64* from, u64* to) {
   memset(from, 0, first - (P)from), memset(last, 0, (P)to - last);
 }
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
+#include "places.h"
 // Those of the stack that a search leaves out. Each word has a bit, from the outermost.
 struct SkippedWords {
   P innermost;
@@ -510,8 +518,7 @@ struct Marker {
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
   u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? room_for_move() : PLENTY;
   // Without all places, few pages can be emptied. So those may take three quarters of what is left.
-  u64 max_places = upper_size ? 1 : std::min(state.used_pages * PAGE / 16, room_for_lists * 3 / 8 + 1);
-  u32 *places = reason & MOVING ? (u32*)Scratch::malloc(max_places * sizeof(u32)) : 0, *end_of_places = places;
+  Places places { reason & MOVING && !upper_size ? std::min(state.used_pages * PAGE / 7 + SEGMENT, room_for_lists * 3 / 2) : 0 };
   u64* pin_bits = reason & MOVING ? new_bits() : 0;
   List<u32> hashed_tables, views;
   // For upper_moving.h, the words of those that it has read.
@@ -567,8 +574,8 @@ struct Marker {
   // Takes where a reference into the heap is, and returns that. Only the page tells the mover what a cell is, so it has to agree.
   u32 list_place(u32 place, B is_storage) {
     u32 p = UNTYPED(u32, R_P(place));
-    if (UNLIKELY(end_of_places == places + max_places || has_storage(*PAGE_OF(p)) != is_storage)) return pin(p), p;
-    return *end_of_places = place, end_of_places += PAGE_OF(p)->is_loose, p;
+    if (UNLIKELY(!places.has_room_for(place) || has_storage(*PAGE_OF(p)) != is_storage)) return pin(p), p;
+    return places.add_if(PAGE_OF(p)->is_loose, place), p;
   }
   void mark_at(P at) {
     if (V v = UNTYPED(V, at); is_inside(v)) mark_loosely(reason & MOVING && !upper_size ? list_place(P_R(at), false) : v);
@@ -1358,6 +1365,9 @@ static void mark_fixed_objects(Marker& m) {
 static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (!has_finished) m.search_stack(frame);
   diary.lap("t_stack");
+  // The lists that it would outgrow would stay.
+  NO_ROOT u64 last_found;
+  if (!m.is_young() && last_found && !lean.is_on) m.found.reserveCapacity(last_found + last_found / 2);
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
   diary.lap("t_image"), diary.note("n_imageCards", std::exchange(diary.cards, 0));
   if (m.reason & COMPLETELY) for (Address at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
@@ -1378,6 +1388,7 @@ static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (defers_owners) m.defer_owners();
   diary.lap("t_variables"), diary.note("n_found", m.found.size());
   for (Address word : m.found) m.guess(word);
+  if (!m.is_young()) last_found = m.found.size(), m.found = {};
   diary.lap("t_found");
   for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   // In a young collection of a check, this would hide a missing barrier.
@@ -1706,7 +1717,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
   Survivors old = !m.is_young() ? Survivors {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
-  if (reason & MOVING) upper_size ? UpperMover::loosen_pages() : Mover::loosen_pages(reason);
+  if ((frees_scratch = reason & MOVING)) upper_size ? UpperMover::loosen_pages() : Mover::loosen_pages(reason);
   auto& [debt, gain] = sifting[m.is_young()];
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
@@ -1750,6 +1761,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   i64 new_outside = outside ? sweep_outside(m) : 0;
   diary.lap("t_tables");
   if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
+  frees_scratch = false;
   diary.lap("t_move"), diary.note_memory("b_top");
   if (diary.tick) diary.note_deaths();
   if (HAS_WASM) follow_wasm_tables();

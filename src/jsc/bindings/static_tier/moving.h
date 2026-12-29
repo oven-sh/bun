@@ -126,18 +126,20 @@ class Mover {
     m.views.removeAllMatching([&](u32 view) { return has_bit(left_bits, view); });
     for (u32 view : m.views) start_of_cell(P_R(DATA(R_P(view)))) == owner_of(view) ? (void)(m.list_place(view + 8, false), m.list_place(view + 16, false)) : m.pin(owner_of(view));
   }
-  // Of equal strings, one stays. Each takes a single look at the table, so some are missed. Only a frame on the stack appends to one in place.
+  // Of equal strings, one stays. Only a frame on the stack appends to one in place.
   void merge_strings(void) {
     u64 count = 1;
     each_page([&](u64 n, Page& page) { count += page.is_loose && page.bin < BINS ? count_bits(live_bits, n) : 0; });
-    while (count > 1024 && !has_room_for(std::bit_ceil(2 * count) * sizeof(u32))) count /= 2;
-    std::span<u32> known((u32*)Scratch::calloc(std::bit_ceil(2 * count) * sizeof(u32)), std::bit_ceil(2 * count));
-    most_bytes -= known.size_bytes();
+    while (count > 1024 && !has_room_for(Namesakes::bytes_for(count))) count /= 2;
+    Namesakes known(count);
     each_page([&](u64 n, Page& page) {
       if (page.is_loose && page.bin < BINS) each_movable(n, [&](P s) {
         if (!is_flat_string(s, page)) return;
-        u32& other = known[(LEN(s) > 1024 ? hash_of_samples(DATA(s), bytes_of_text(s)) : str_hash(s)) & (known.size() - 1)];
-        if (P t = R_P(other); !other || LEN(t) != LEN(s) || (EXTRA(t) ^ EXTRA(s)) & 7 || !same_bytes(DATA(t), DATA(s), bytes_of_text(s))) return (void)(other = P_R(s));
+        u32 other = known.find_or_add(P_R(s), LEN(s) > 1024 ? hash_of_samples(DATA(s), bytes_of_text(s)) : str_hash(s), [&](u32 other) {
+          P t = R_P(other);
+          return LEN(t) == LEN(s) && !((EXTRA(t) ^ EXTRA(s)) & 7) && same_bytes(DATA(t), DATA(s), bytes_of_text(s));
+        });
+        if (!other) return;
         // Either may have its hash.
         EXTRA(R_P(other)) |= EXTRA(s), make_old(other), leave(P_R(s), other);
       });
@@ -203,6 +205,17 @@ class Mover {
     });
     return chosen;
   }
+  // Whether a cell has left is hard to predict, so the places are sorted out without a branch.
+  void mend(u32* first, u32* end) {
+    u32* out = first;
+    for (u32& place : std::span(first, end)) __builtin_prefetch(R_P(place = forwarded(place)), 1);
+    for (u32 place : std::span(first, end))
+      if (u32 p = UNTYPED(u32, R_P(place)); m.is_inside(p)) *out = place, out += PAGE_OF(p)->is_loose && has_bit(left_bits, start_of_cell(p));
+    for (u32* at = first; at < out; at++) {
+      if (at + 12 < out) __builtin_prefetch(R_P(UNTYPED(u32, R_P(at[12]))));
+      UNTYPED(u32, R_P(*at)) = forwarded(UNTYPED(u32, R_P(*at)));
+    }
+  }
   // The hash of an object is that of its address.
   B has_moved_key(V t) {
     P entries = R_P(forwarded(P_R(DATA(t))));
@@ -260,11 +273,7 @@ public:
     prepare(m);
     List<Kept> kept = m.reason & SHELVING ? shelve_cells() : (move_cells(), List<Kept>());
     for (u32& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
-    for (u32* at = m.places; at < m.end_of_places; at++) {
-      if (at + 24 < m.end_of_places) __builtin_prefetch(R_P(at[24]), 1), __builtin_prefetch(R_P(UNTYPED(u32, R_P(at[8]))));
-      P place = R_P(forwarded(*at));
-      UNTYPED(u32, place) = forwarded(UNTYPED(u32, place));
-    }
+    m.places.take_all([&](u32* first, u32* end) { mend(first, end); });
     for (auto [cell, head] : kept) UNTYPED(u64, R_P(cell)) = head, put_bit(left_bits, cell, false);
     for (u32 t : m.hashed_tables) if (t) index_again(t);
     for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);

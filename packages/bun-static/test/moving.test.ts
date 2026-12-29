@@ -63,6 +63,22 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     expect(await run(cwd, ["./main"])).toBe("true 1 7\n");
   });
 
+  test.skipIf(isASAN)("needs little memory for a move", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "places.mjs", "--sealed", "--without", "inference");
+    const [kilobytes, isIntact] = (await run(cwd, ["./main"])).split(" ");
+    expect(isIntact).toBe("true\n");
+    expect(Number(kilobytes)).toBeLessThan(12_000);
+  });
+
+  test.skipIf(isASAN)("merges equal strings that lie far apart", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "namesakes.mjs", "--sealed", "--without", "inference");
+    const [kilobytes, isIntact] = (await run(cwd, ["./main"])).split(" ");
+    expect(isIntact).toBe("true\n");
+    expect(Number(kilobytes)).toBeGreaterThan(60_000);
+  });
+
   test.skipIf(isASAN)("survives a full heap", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");

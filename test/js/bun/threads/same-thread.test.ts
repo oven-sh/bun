@@ -593,7 +593,7 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     const source = `
       let it;
       ${hook}(() => { send(); it = Bun.sleep(1).then(fail); });
-      test("own", () => (open(stop), expect(it).rejects.toThrow()));`;
+      test("own", () => (open(stop), expect(it).rejects.toThrow("lea" + "ked")));`;
     expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: false, exitCode: 0 });
   });
 
@@ -1419,7 +1419,7 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
   });
 
   test("can be joined by the first test", async () => {
-    const source = `const thread = await ${onThread("() => (done(Thread.current), Bun.sleepSync(500), fail())")}; test("joins", () => expect(() => thread.join()).toThrow());`;
+    const source = `const thread = await ${onThread("() => (done(Thread.current), Bun.sleepSync(500), fail())")}; test("joins", () => expect(() => thread.join()).toThrow("lea" + "ked"));`;
     expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: false, exitCode: 0 });
   });
 

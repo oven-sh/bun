@@ -3,7 +3,10 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
-import { HIDDEN } from "../src/scope";
+import { IMPORTS_STREAMS } from "../src/bundle";
+import { COMMON_JS_ENTRY } from "../src/loader";
+import { MODE } from "../src/modules/file";
+import { HIDDEN, PRIVATE } from "../src/scope";
 import { hasTier } from "./tier";
 
 async function spawn(cwd: string, ...cmd: string[]) {
@@ -15,8 +18,14 @@ const quote = JSON.stringify;
 const unspelled = (text: string) => `${quote([...text])}.join("")`;
 const KEYS = [HIDDEN + "mine", HIDDEN + "keys", HIDDEN + "error", `/*${HIDDEN}*/text`];
 const forKeys = (code: (key: string) => string) => KEYS.map(key => `{${code(key)}}`).join("\n");
-const SHOW = "const show = o => console.log(JSON.stringify(o), Object.keys(o).join(), String(o));";
+const SHOW = "function show(o) { console.log(JSON.stringify(o), Object.keys(o).join(), String(o)); }";
 const START = 'console.log("run time");';
+const ORDER = 'process.nextTick(() => console.log("tick")), queueMicrotask(() => console.log("job"));';
+const FILE = "two\u2028lines.json";
+const FILES = {
+  [FILE]: "1",
+  "count.cjs": "module.exports = Object.keys(require.cache).length && module.children.length;",
+};
 const PROGRAMS: Record<string, string> = {
   values:
     START +
@@ -45,6 +54,21 @@ const PROGRAMS: Record<string, string> = {
   "a string and a symbol that the build makes": `
     const key = ${unspelled(KEYS[1])}, symbol = Symbol(key), o = { [symbol]: 1 }; ${START}
     show({ [key]: o[symbol] }), console.log(typeof new Map()[key]);`,
+  "a key that the build makes with the name of a slot": `
+    const o = { [${unspelled(KEYS[2])}]: 1 }, map = new Map([[1, 2]]);
+    map[${unspelled(KEYS[1])}] = [3];
+    show(o), show(map), console.log(...map.keys());`,
+  "a key that the build reads": `const types = [typeof new Map().${HIDDEN}find, typeof new Map()[${unspelled(HIDDEN + "insert")}]]; show(types);`,
+  "a bound receiver": `const f = function () { show({ [this]: 1 }); }.bind("${KEYS[2]}"); ${START} f();`,
+  "a registered symbol": `
+    const key = Symbol.for("${PRIVATE}1_a"), o = { [key]: 1 };
+    class C { #own() { return 2; } [key]() { return this.#own(); } }
+    ${START} console.log(o[key], new C()[key]());`,
+  "the word for the mode": `const o = { ${MODE}: "${MODE}" }; show(o), console.log(o.${MODE}, {}.${MODE});`,
+  "the comment for streams": `console.log("${IMPORTS_STREAMS}"); ${ORDER}`,
+  "the comment for CommonJS": `import { Readable } from "node:stream"; console.log(typeof Readable, "${COMMON_JS_ENTRY}"); ${ORDER}`,
+  "the comment for a namespace": `const text = '__module("os")/*namespace*/;'; console.log(text);`,
+  "the name of a file": `import data from ${quote("./" + FILE)}; import count from "./count.cjs"; console.log(data, count);`,
   "an export of WebAssembly": `${START}
     const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0,
       7, ${KEYS[3].length + 4}, 1, ${KEYS[3].length}, ${[...Buffer.from(KEYS[3])]}, 0, 0, 10, 6, 1, 4, 0, 65, 7, 11]);
@@ -57,7 +81,7 @@ describe.skipIf(!hasTier).each(["", "--without=closed", "--without=inference", "
     test.concurrent.each(Object.keys(PROGRAMS))(
       "%s",
       async name => {
-        using directory = tempDir("static-strings", { "main.mjs": SHOW + PROGRAMS[name] });
+        using directory = tempDir("static-strings", { ...FILES, "main.mjs": PROGRAMS[name] + SHOW });
         const [cwd, cli] = [String(directory), join(import.meta.dir, "../cli.ts")];
         const built = await spawn(cwd, bunExe(), cli, "main.mjs", "-o", "program", ...(flag ? [flag] : []));
         expect(built).toMatchObject({ stderr: "", exitCode: 0 });

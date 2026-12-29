@@ -1447,7 +1447,7 @@ export class Lowering {
     const methods = members.filter(m => m.type === "MethodDefinition" && m.kind !== "constructor");
     if (!(n.prototypes ??= new Map()).has(root)) {
       const prototype = Object.create(snapshot.realm.Object.prototype, {
-        constructor: { get: snapshot.prelude("slotGetter")(classKey(n)) },
+        constructor: { get: snapshot.prelude("slotGetter")(snapshot.inRealm(classKey(n))) },
       });
       for (const {
         kind,
@@ -2273,7 +2273,11 @@ export class Lowering {
         values[keys.push(slot(p.kind)) - 1] = this.expr(p.value);
         shape.accessors.set(
           name,
-          this.snapshot.prelude("accessorFor")(...["get", "set"].map(kind => keys.find(key => key === slot(kind)))),
+          this.snapshot.prelude("accessorFor")(
+            ...["get", "set"].map(kind =>
+              keys.includes(slot(kind)) ? this.snapshot.inRealm(HIDDEN) + `${kind} ${name}` : undefined,
+            ),
+          ),
         );
         shape.open = true;
         continue;

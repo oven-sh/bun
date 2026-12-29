@@ -65,6 +65,7 @@ import {
   type Var,
 } from "./scope";
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
+import { hasComment } from "./skim";
 import { ProgramText, statedModules } from "./text";
 import { clock, ToolFailure } from "./tools";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH, MAX_TEXT } from "./types";
@@ -292,9 +293,9 @@ const SPELLINGS = {
   context: /"(node:)?(async_hooks|domain)"|\bModuleGraph\b/,
   leads: /\b__later\.leadsOf\b/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),
-  importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
+  importsStreams: (text: ProgramText) => text.has(IMPORTS_STREAMS) && hasComment(text.own.source, IMPORTS_STREAMS),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
-  commonJSEntry: new RegExp(RegExp.escape(COMMON_JS_ENTRY)),
+  commonJSEntry: (text: ProgramText) => text.has(COMMON_JS_ENTRY) && hasComment(text.own.source, COMMON_JS_ENTRY),
   reparentsGlobal: /setPrototypeOf\((global(This)?|self)\b|\b(global(This)?|self)\.__proto__ = /,
   sharesMeta: /\bimport\.meta\.(__askPlugins|\w+ (\?\?|\|\|)?= )/,
   namesCache: /(?<!this\.)\b_cache\b/,
@@ -338,7 +339,7 @@ export const mentionsOf = (text: ProgramText, smallSource = ""): Record<string, 
 /** The closure that made an object. It is only stored if something asks for `.constructor`. */
 export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
-const standsForPrivate = (key: symbol) => Symbol.keyFor(key)?.startsWith(PRIVATE);
+const SLOT_PREFIXES = new RegExp(`(?!${PRIVATE}\\d)${HIDDEN}`, "g");
 
 /** Data of the host that is the same in every process. */
 const CONSTANTS =
@@ -856,7 +857,7 @@ export class Snapshot {
     const preludeSource = (
       open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, top]) : read(...PRELUDE) + spelled
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
-    if (!runsNothing) this.#slots = new Set(preludeSource.match(new RegExp(HIDDEN + "\\w+", "g")));
+    if (!this.parts) this.#prefix += Bun.SHA256.hash(source, "hex").slice(0, 24);
     const prelude = load(preludeSource, true, open);
     this.runsScripts = runsScripts(source);
     this.seesGlobalObject =
@@ -867,7 +868,7 @@ export class Snapshot {
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));
     let program = load(source, false, open, namesForEngine(signatures));
     if (rulesOf(signatures).includes(EARLY_CLOCK)) this.#buildTime = Date.now();
-    const preludeScript = new vm.Script(prelude.script(prelude.statements));
+    const preludeScript = new vm.Script(this.inRealm(prelude.script(prelude.statements)));
     const run = (statements: Node[], timeout?: number, known = 0) =>
       this.#run(intrinsics, preludeScript, program.script(statements), timeout, known);
     const runAll = (fitting = 0) => {
@@ -1448,7 +1449,7 @@ export class Snapshot {
           if (isOfInterface && !described.set && member.set) member.set = undefined;
           if (isOfInterface && member.get) Object.defineProperty(member.get, "name", { value: described.get!.name });
           if ((isOfInterface || (own && own.get && own.configurable)) && member.get)
-            Object.defineProperty(member.get, HIDDEN + "isLazy", { value: true });
+            Object.defineProperty(member.get, this.inRealm(HIDDEN + "isLazy"), { value: true });
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
         }
       }
@@ -1598,9 +1599,10 @@ export class Snapshot {
         known.push({ value: f, suffix, members });
         if (read)
           privateFields.push((o: object, out: any) => read(o, (key: string, x: unknown) => (out[key + suffix] = x)));
+        const slots = new Set(privateMembers(functions[id].classNode).flatMap(m => (m.kind ? m.key.slot : [])));
         for (const home of [f, f.prototype])
           for (const key of Object.getOwnPropertySymbols(methods(home, env)))
-            if (standsForPrivate(key))
+            if (slots.has(Symbol.keyFor(key)))
               (members.set(key.description, Object.getOwnPropertyDescriptor(home, key)), delete home[key]);
       },
       __build_private: (id: number, isMarked: Function, slot: string) =>
@@ -1745,7 +1747,7 @@ export class Snapshot {
   /** For `new` on a closure, whose `.prototype` the program cannot get at. */
   prototypeFor(fn: Fn): object | undefined {
     if (fn.prelude || fn.node.async || fn.node.type === "ArrowFunctionExpression" || fn.node.parent.method) return;
-    const get = this.prelude("slotGetter")(MAKER);
+    const get = this.prelude("slotGetter")(this.inRealm(MAKER));
     if (!this.#prototypeFor.has(fn))
       this.#prototypeFor.set(fn, Object.create(this.realm.Object.prototype, { constructor: { get } }));
     return this.#prototypeFor.get(fn);
@@ -1787,7 +1789,7 @@ export class Snapshot {
   /** The value of a variable, which does not become a global by that. */
   peek(v: Var, env?: Env) {
     try {
-      return env ? env(v.name) : this.#readTopLevel(v);
+      return env ? env(this.#nameInRealm(v)) : this.#readTopLevel(v);
     } catch {}
   }
   global(v: Var, env: Env): Global {
@@ -1798,10 +1800,11 @@ export class Snapshot {
     let value: unknown;
     let initialized = !v.isUndeclared || this.#declared.has(v.id);
     try {
-      value = key === v ? this.#readTopLevel(v) : env(v.name);
+      value = key === v ? this.#readTopLevel(v) : env(this.#nameInRealm(v));
     } catch {
       initialized = false;
     }
+    if (v.fn.prelude) value = this.#fromRealm(value);
     const isSet = v.scope !== this.main.scope || v.kind === "function" || !declaredIn(v, this.rest);
     const constant = initialized && !v.reassigned && isSet;
     const made = { id: this.#nextGlobal++, v, env, value, initialized, constant };
@@ -1858,11 +1861,23 @@ export class Snapshot {
     const keys = Reflect.ownKeys(list);
     return keys.slice(0, keys.indexOf("length")).map(Number);
   }
-  /** Those that the prelude names, if any of the program has run. */
-  #slots?: Set<string>;
-  /** During the build, internal slots are properties like any other. */
-  #mayBeOfProgram(key: string) {
-    return this.#slots && (!this.#slots.has(key) || this.text.has(key));
+  /** If the program may run during the build, the names of internal slots have its hash there. */
+  #prefix = HIDDEN;
+  inRealm(text: string) {
+    return this.#prefix === HIDDEN ? text : text.replace(SLOT_PREFIXES, this.#prefix);
+  }
+  #withoutHash<T>(x: T) {
+    return typeof x === "string" && x.startsWith(this.#prefix) ? HIDDEN + x.slice(this.#prefix.length) : x;
+  }
+  keysOf(model: object) {
+    return Object.keys(model).map(key => this.#withoutHash(key));
+  }
+  #nameInRealm = (v: Var) => (v.fn.prelude ? this.inRealm(v.name) : v.name);
+  /** For what becomes a key or a constant of the prelude. */
+  #fromRealm<T>(x: T) {
+    if (isReserved(x) && !(x as string).startsWith(this.#prefix))
+      this.refuse("a key made during the build that is like those of the compiler");
+    return this.#withoutHash(x);
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
@@ -1934,10 +1949,9 @@ export class Snapshot {
         if (key === "lastIndex" && types.isRegExp(o)) continue;
         // The build cannot delete it.
         if (key === "prototype" && this.closures.get(o)?.fn.prelude && !this.#needsPrototype(o)) continue;
-        const name = typeof key === "symbol" && standsForPrivate(key) ? key.description! : key;
+        const name = source === visible ? this.#fromRealm(key) : this.#withoutHash(key);
         const d = Object.getOwnPropertyDescriptor(source, key)!;
-        if (source === visible && isReserved(key) && this.#mayBeOfProgram(key as string))
-          this.refuse("a key made during the build that is like those of the compiler");
+        if (key === "name" && d.value) d.value = this.#withoutHash(d.value);
         // The stand-in for a global is made when it is first read.
         const isLazy =
           source === this.realm &&

@@ -1110,7 +1110,12 @@ class ModuleLinker {
     if (entry.format === "cjs" && (this.#features.RELATIVES || makes.get(entry) || this.#required.has(entry)))
       this.#self(entry);
 
-    const heading = (file: File) => out.add(`\n// ${quote(relative("", file.path)).slice(1, -1)}\n`);
+    const heading = (file: File) =>
+      out.add(
+        `\n// ${quote(relative("", file.path))
+          .slice(1, -1)
+          .replace(/[\u2028\u2029]/g, " ")}\n`,
+      );
     const emitWrapped = (file: File) => {
       heading(file);
       if (isWrapped(file)) this.#emitWrapped(file);

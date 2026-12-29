@@ -377,7 +377,11 @@ export class OpenInference extends Inference {
   protected override class(key: string, name: string, kind: Class["kind"], proto: unknown): Class {
     const isNew = !this.classes.has(key);
     const c = super.class(key, name, kind, proto);
-    if (isNew && this.snapshot.realm.__mentions.iteratorPrototypes && (proto as any)?.[HIDDEN + "ownNext"])
+    if (
+      isNew &&
+      this.snapshot.realm.__mentions.iteratorPrototypes &&
+      (proto as any)?.[this.snapshot.inRealm(HIDDEN + "ownNext")]
+    )
       this.#escapeClass(c, "the program may change its prototype");
     if (!isNew || !proto || !canEscape(c) || this.#isBuiltin(proto)) return c;
     this.#heirs.get(proto)?.push(c) ?? this.#heirs.set(proto, [c]);

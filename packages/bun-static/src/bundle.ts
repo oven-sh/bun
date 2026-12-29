@@ -87,7 +87,7 @@ import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
-import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
+import { cutsOf, findInCode, hasComment, hasInCode, matchesInCode, testForCode } from "./skim";
 import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
 import { failOnMacro, ToolFailure } from "./tools";
 
@@ -702,7 +702,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
               if (file) return { path: revealer.addWorker(file), namespace: "worker" };
             })
             .onLoad({ filter: /./, namespace: "worker" }, ({ path }) => ({
-              contents: `export default function WorkerWrapper(options) { return new Worker("${path}", options); }`,
+              contents: `export default function WorkerWrapper(options) { return new Worker(${JSON.stringify(path)}, options); }`,
               loader: "js",
             })),
       },
@@ -1218,12 +1218,14 @@ function withDefaultMode(source: string, origins: Origins) {
   // Positions come from comparing the two texts, which fails between edits that look alike.
   origins.text = origins.text.replaceAll(`process.env.${MODE}`, '(process.env.NODE_ENV ?? "production")');
   const [hasMode, edits] = [mentions(source, RegExp(MODE, "g")), [] as Edit[]];
+  const before = "process.env" in GIVEN_DEFINES ? "" : ".env.";
   function visit(n: Node) {
-    if (n.property?.name !== MODE) for (const c of children(n).filter(hasMode)) visit(Object.assign(c, { parent: n }));
+    if (n.property?.name !== MODE || !source.endsWith(before + MODE, n.end))
+      for (const c of children(n).filter(hasMode)) visit(Object.assign(c, { parent: n }));
     else if (!isTarget(n)) edits.push([n.start, n.end, `(${source.slice(n.start, n.end)} ?? "production")`]);
   }
   statementsOf(source, 0, source.lastIndexOf(MODE)).forEach(visit);
-  return applyEdits(source, edits).replaceAll(MODE, "NODE_ENV");
+  return applyEdits(source, edits).replaceAll(before + MODE, before + "NODE_ENV");
 }
 
 /** `made` has what the closed attempt got from the bundler. */
@@ -1254,7 +1256,7 @@ export async function flatten(
     );
     at = s.end;
   }
-  const isCommonJS = source.includes(COMMON_JS_ENTRY);
+  const isCommonJS = hasComment(source, COMMON_JS_ENTRY);
   // The bundler drops an import that nothing uses. Bun only does that in TypeScript.
   const written = Object.entries(files.metafile?.inputs ?? {})
     .flatMap(([name, input]) => (/\.m?jsx?$/.test(name) ? input.imports : []))
@@ -1387,9 +1389,12 @@ const DECLARED_IMPORT =
  * In a program that calls `syncBuiltinESMExports`, named imports become variables that it sets again.
  */
 export function withNamespaces(source: string, program = source) {
-  source = source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports =>
-    imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, "=$1.__namespace"),
-  );
+  source = source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports => {
+    const isCode = testForCode(imports);
+    return imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, (all, module, at) =>
+      isCode(at + all.lastIndexOf(")")) ? `=${module}.__namespace` : all,
+    );
+  });
   if (!syncsExports(program)) return source;
   return source.replace(DECLARED_IMPORT, (all, name, value) =>
     name ? `let ${name};__later.andOnSync(()=>{${name}=${value}});` : all,

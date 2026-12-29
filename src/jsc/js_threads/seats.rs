@@ -854,7 +854,7 @@ pub fn visit_others(f: &mut dyn FnMut()) {
 }
 
 /// Calls `f` with each other seat that has a uSockets loop in the VM.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) fn visit_others_that_poll(f: &mut dyn FnMut()) {
     for seat in others().filter(|seat| seat.poller.get().is_some()) {
         visit(seat.id, f);

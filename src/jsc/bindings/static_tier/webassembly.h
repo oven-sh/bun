@@ -487,7 +487,7 @@ static B map_code(World& made) {
   if (fd < 0) return false;
   auto closing = makeScopeExit([fd] { close(fd); });
   // The link may lead to ld.so.
-  if (JSC::AOT::ImageHeader read; pread(fd, &read, sizeof read, header_at) != sizeof read || memcmp(&read, header, offsetof(JSC::AOT::ImageHeader, address))) return false;
+  if (JSC::AOT::ImageHeader read; pread(fd, &read, sizeof read, header_at) != sizeof read || memcmp(&read, header, offsetof(JSC::AOT::ImageHeader, unused))) return false;
   u64 size = lseek(fd, 0, SEEK_END);
   auto* file = (u8*)mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (file == MAP_FAILED) return false;

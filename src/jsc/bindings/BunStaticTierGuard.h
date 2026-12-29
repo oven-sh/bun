@@ -186,12 +186,12 @@ private:
             JSC::JSValue value = scope.exception() ? JSC::JSValue() : error->get(main, key);
             return scope.exception() ? String() : value.getString(main);
         };
-        String name = read(vm.propertyNames->name), message = read(vm.propertyNames->message);
+        String name = read(JSC::Identifiers::nameAtom()), message = read(JSC::Identifiers::messageAtom());
         if (!scope.tryClearException())
             return {};
         if (message.isEmpty())
             return JSC::throwStackOverflowError(caller, scope), JSC::EncodedJSValue();
-        return name == "RangeError"_s ? JSC::throwVMRangeError(caller, scope, message) : JSC::throwVMTypeError(caller, scope, message);
+        return name == "RangeError"_s ? JSC::throwVMRangeError(caller, scope, message.impl()) : JSC::throwVMTypeError(caller, scope, message.impl());
     }
 
     template<unsigned index> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES otherTrap(JSC::JSGlobalObject* caller, JSC::CallFrame* frame)

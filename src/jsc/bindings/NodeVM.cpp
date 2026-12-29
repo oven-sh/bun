@@ -1497,7 +1497,7 @@ static ALWAYS_INLINE bool isStaticTierWrapper(JSObject* object)
 // Empty unless the static tier can tell without running code.
 static JSValue peekAtWrapper(VM& vm, JSObject* wrapper, PropertyName name, decltype(Bun__StaticTier__peek)* peek)
 {
-    return name.isSymbol() ? JSValue() : JSValue::decode(peek(wrapper, JSValue::encode(jsOwnedString(vm, String(name.uid())))));
+    return name.isSymbol() ? JSValue() : JSValue::decode(peek(wrapper, JSValue::encode(jsOwnedString(vm, name.uid()))));
 }
 
 // Whether reading a property of an object may find more than its own ones and those of its prototypes.

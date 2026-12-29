@@ -684,7 +684,7 @@ extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject* globalObject, cons
     if (!likenessOf || !observer || observer->globalObject() != globalObject)
         return;
     JSC::MarkedArgumentBuffer args;
-    args.append(JSC::jsString(globalObject->vm(), name));
+    args.append(JSC::jsString(globalObject->vm(), name.impl()));
     args.append(JSC::JSValue::decode(module));
     args.append(JSC::jsBoolean(isNested));
     KeepLastMatch kept { globalObject };

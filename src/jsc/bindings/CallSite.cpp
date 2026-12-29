@@ -65,8 +65,8 @@ CallSite* CallSite::create(JSGlobalObject* globalObject, const String& functionN
     callSite->Base::finishCreation(vm);
     callSite->m_thisValue.setUndefined();
     callSite->m_function.setUndefined();
-    callSite->m_functionName.set(vm, callSite, jsString(vm, functionName));
-    callSite->m_sourceURL.set(vm, callSite, jsString(vm, sourceURL));
+    callSite->m_functionName.set(vm, callSite, jsString(vm, functionName.impl()));
+    callSite->m_sourceURL.set(vm, callSite, jsString(vm, sourceURL.impl()));
     callSite->m_flags = flags.toRaw();
     return callSite;
 }

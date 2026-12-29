@@ -33,7 +33,7 @@ struct Search {
   static B lacks_own_method(JSObject* o) {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
     JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::VMInquiry, &o->vm());
-    B lacks_it = is_ordinary(o) && !o->methodTable()->getOwnPropertySlot(o, BRIDGE.realm, o->vm().propertyNames->toJSON, slot) && !slot.isTaintedByOpaqueObject();
+    B lacks_it = is_ordinary(o) && !o->methodTable()->getOwnPropertySlot(o, BRIDGE.realm, JSC::Identifiers::toJSONAtom(), slot) && !slot.isTaintedByOpaqueObject();
     return !scope.exception() && lacks_it;
   }
   B inherits_no_method(JSObject* prototype, B is_list) {
@@ -82,7 +82,7 @@ struct Search {
   B date(JSObject* o) {
     if (o->structure() != BRIDGE.realm->dateStructure() || !crosses_as_handle(o)) return false;
     u32 n = 0;
-    for (auto* names = vm.propertyNames; auto* key : { &names->toJSON, &names->toISOString, &names->valueOf, &names->toPrimitiveSymbol })
+    for (auto* key : { &JSC::Identifiers::toJSONAtom(), &JSC::Identifiers::toISOStringAtom(), &JSC::Identifiers::valueOfAtom(), &JSC::Identifiers::toPrimitiveSymbol() })
       if (JSC::asObject(o->getPrototypeDirect())->getDirect(vm, *key) != PART(DateMethods)->getIndexQuickly(n++)) return false;
     return room -= DATE_TEXT, true;
   }
@@ -108,7 +108,7 @@ struct Search {
 // The engine only has a fast path for the arrays of the realm that it is asked in.
 static JSC::JSGlobalObject* realm_of(JSObject* o) { return o->structure()->realm() ?: BRIDGE.realm; }
 static JSValue indented(const String& text, const String& indent) {
-  return JSC::jsString(BRIDGE.realm->vm(), indent.length() > 1 ? makeStringByReplacingAll(text, '\n', indent) : text);
+  return JSC::jsString(BRIDGE.realm->vm(), indent.length() > 1 ? makeStringByReplacingAll(text, '\n', indent).impl() : text.impl());
 }
 
 }

@@ -342,7 +342,7 @@ OUTLINE Bridge::Constant* find_constant(P s) {
   if (auto* known = BRIDGE.constants.get(P_R(s))) return known;
   auto& vm = BRIDGE.realm->vm();
   AtomString text(text_of(s));
-  JSC::Strong<JSC::JSString> string(vm, JSC::jsString(vm, text.string()));
+  JSC::Strong<JSC::JSString> string(vm, JSC::jsString(vm, text.impl()));
   BRIDGE.atoms.add(string->tryGetValueImpl(), P_R(s));
   return BRIDGE.constants.add(P_R(s), new Bridge::Constant { string, (Word)(std::ranges::find_if(WORDS, [&](auto word) { return text == word; }) - WORDS), {} }).iterator->value;
 }
@@ -901,7 +901,7 @@ OUTLINE void repeat_changes(void) {
     auto* query = o && !url ? dynamicDowncast<JSURLSearchParams>(o) : nullptr;
     if (!url && !query) continue;
     u64 added = 64ul + change.name.length() + change.text.length();
-    JSValue kind = JSC::jsNumber(change.kind), name = JSC::jsString(vm, WTF::move(change.name)), text = JSC::jsString(vm, WTF::move(change.text));
+    JSValue kind = JSC::jsNumber(change.kind), name = JSC::jsString(vm, change.name.releaseImpl()), text = JSC::jsString(vm, change.text.releaseImpl());
     follow_text(o, 0);
     url ? url->repeatChange(BRIDGE.realm, kind, name, text) : query->repeatChange(BRIDGE.realm, kind, name, text);
     follow_text(o, change.id), weigh_text(o, change.id, added);
@@ -987,10 +987,10 @@ struct Message {
   JSC::JSString* string() { return string(pointer()); }
   static JSC::JSString* string(P s) {
     if ((u64)s < HEAP) return constant(s).string.get();
-    if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s));
+    if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
     // The engine has the last few lengths only as ropes.
     if (std::span units((const char16_t*)DATA(s), LEN(s)); IS_WIDE(s) && !StringImpl::isValidLength<char16_t>(units.size()))
-      return JSC::jsString(BRIDGE.realm, String(units.first(1024)), String(units.subspan(1024)));
+      return JSC::jsString(BRIDGE.realm, String(units.first(1024)).impl(), String(units.subspan(1024)).impl());
     auto& all = BRIDGE.long_strings;
     auto* found = std::ranges::find_if(all, [&](auto& entry) { return entry.string == s; });
     if (found == std::end(all)) {
@@ -1000,7 +1000,7 @@ struct Message {
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
-    return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text) : JSC::jsString(BRIDGE.realm->vm(), all->text);
+    return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text.impl()) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
   }
   JSValue value() {
     Tag tag = (Tag)number();
@@ -1236,14 +1236,15 @@ OUTLINE P long_without_copy(const String& text) {
   return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
 }
 OUTLINE P big_of_magnitude(std::span<const uintptr_t>, B is_negative);
-static void put_text(const String& text, B may_recur = is_frugal) {
+static void put_text(StringImpl& text, B may_recur = is_frugal) {
   // Keys are atoms on both sides.
-  B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
-  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() > MAX_COPIED ? long_without_copy(text) : nullptr;
-  if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.impl()->isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
+  B is_key = text.length() - 1 < 64 && text.isAtom();
+  P s = is_key ? R_P(BRIDGE.atoms.get(&text)) : text.length() > MAX_COPIED ? long_without_copy(text) : nullptr;
+  if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });
 }
+INLINE void put_text(const String& text, B may_recur = is_frugal) { put_text(*(text.impl() ?: StringImpl::empty()), may_recur); }
 // This runs code, so it comes before the message is started.
 static void prepare_symbol(JSC::Symbol* symbol) {
   if (BRIDGE.symbol_ids.contains(symbol)) return;
@@ -1351,7 +1352,7 @@ static void put_value(JSValue x) {
   if (!is_new) return;
   // The program may have lost it since "prepare_symbol".
   String key = BRIDGE.unsent_symbols.take(symbol);
-  put_text(key.isNull() && symbol->uid().symbolRegistry() ? makeString('@', StringView(&symbol->uid())) : key);
+  put_text(key.isNull() && symbol->uid().isRegistered() ? makeString('@', StringView(&symbol->uid())) : key);
   symbol->uid().isNullSymbol() ? put(Tag::Undefined) : (put(Tag::String), put_text(&symbol->uid()));
 }
 INLINE void start_message(void) {
@@ -1479,7 +1480,7 @@ static void* serve(void) {
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !is_question) adopt_changes();
   if (UNLIKELY(BRIDGE.changes) && !is_question) tell_changes();
   if (UNLIKELY(is_too_long(result)))
-    throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
+    throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s).releaseImpl())) : JSC::createOutOfMemoryError(BRIDGE.realm);
   if (JSObject* o = result.getObject(); o && (hand_back(o), UNLIKELY(o->isErrorInstance())) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
   if (UNLIKELY(result.isSymbol())) prepare_symbol(JSC::asSymbol(result));
   if (JSObject* o = result.getObject(); o && o != BRIDGE.gift) prepare_object(o);
@@ -1623,7 +1624,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   RETURN_IF_EXCEPTION(scope, {});
   // An error would give a script the main realm.
   if (UNLIKELY(late_since) && !is_stopping()) late_since = 0;
-  if (UNLIKELY(room) && !program_has_room(room)) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s))) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
+  if (UNLIKELY(room) && !program_has_room(room)) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s).releaseImpl())) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
   start_message();
   JSValue id = count && value_at(0).isObject() ? static_id(JSC::asObject(value_at(0))) : JSC::jsUndefined();
   B is_shown = id.isNumber() && id.asNumber() < 0;
@@ -1632,7 +1633,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
     JSValue x = value_at(n);
     // It is usually the receiver too.
     if (id.isInt32() && x == value_at(0) && !BRIDGE.gift) put(Tag::Static), put_id(Tag::Static, id.asInt32());
-    else if (x.isString() && !JSC::asString(x)->isRope()) put(Tag::String), put_text(JSC::asString(x)->tryGetValue(false));
+    else if (x.isString() && !JSC::asString(x)->isRope()) put(Tag::String), put_text(*JSC::asString(x)->tryGetValue(false).data);
     else put_value(x);
   }
   scope.release();
@@ -1738,7 +1739,7 @@ static JSValue give_outcome(JSC::JSGlobalObject* realm, JSC::JSFunctionWithField
   // An error of this read is of the function's realm too.
   auto is_read_here = [](JSObject* o) { return o->type() == JSC::ProxyObjectType ? !handler_of(o) : o->structure()->realm() != BRIDGE.realm && !static_id(o).isNumber(); };
   if (JSObject* o = value.getObject(); o && outcome == Outcome::Resolved && is_read_here(o)) {
-    outcome = Outcome::Inspected, then = o->get(realm, vm.propertyNames->then);
+    outcome = Outcome::Inspected, then = o->get(realm, JSC::Identifiers::thenAtom());
     if (auto* exception = scope.exception()) {
       if (!scope.tryClearException()) return {};
       outcome = Outcome::Rejected, value = exception->value(), then = JSC::jsUndefined();
@@ -1970,7 +1971,7 @@ BINDING(queryOfCopy) {
   u32 id = ARGUMENT(0).asNumber();
   JSObject* url = wrapper_at(id);
   if (!url || !url->inherits<Bun::Bindgen::Generated::JSURL>()) return JSC::jsUndefined();
-  JSValue query = JSValue::decode(jsURLPrototypeGetter_searchParams(realm, JSValue::encode(url), vm.propertyNames->emptyIdentifier));
+  JSValue query = JSValue::decode(jsURLPrototypeGetter_searchParams(realm, JSValue::encode(url), JSC::Identifiers::emptyIdentifier()));
   RETURN_IF_EXCEPTION(scope, {});
   weigh_text(url, id, UINT32_MAX);
   return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, JSC::asObject(query), url), query;
@@ -1987,7 +1988,7 @@ BINDING(isUntold) {
 }
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
 // One with no frames of its own. Takes its ErrorType.
-BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
+BINDING(blankError) { return JSC::ErrorInstance::create(realm, nullptr, static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, nullptr, nullptr); }
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return allow_whole_stack(), JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 // The keys of a copy, but for those that its class makes.
@@ -2012,7 +2013,7 @@ static void note_source(const String& text) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   KeepLastMatch kept { BRIDGE.realm };
   if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty() || CHANGES.wants_texts || text.contains("ze(Object.prototype)"_s) || has_part(text, "LSSocket"_s)) && !scope.exception())
-    call_part(PART(ExpectChanges), { JSC::jsString(BRIDGE.realm->vm(), text) }), scope.clearExceptionExceptTermination();
+    call_part(PART(ExpectChanges), { JSC::jsString(BRIDGE.realm->vm(), text.impl()) }), scope.clearExceptionExceptTermination();
   expect_elements();
 }
 BINDING(expectElements) { return expect_elements(), JSC::jsUndefined(); }
@@ -2053,7 +2054,7 @@ BINDING(shareTimers) {
       if (!is_static.isTrue()) return false;
     }
     JSC::MarkedArgumentBuffer values;
-    values.append(JSC::jsNumber(PASS_TIMER_OP)), values.append(BRIDGE.realm->globalThis()), values.append(JSC::jsString(BRIDGE.realm->vm(), String(name)));
+    values.append(JSC::jsNumber(PASS_TIMER_OP)), values.append(BRIDGE.realm->globalThis()), values.append(JSC::jsString(BRIDGE.realm->vm(), String(name).releaseImpl()));
     for (u32 n = 0; n < frame->argumentCount(); n++) values.append(frame->uncheckedArgument(n));
     return *result = JSValue::encode(call_part(PART(Request), values)), true;
   };
@@ -2345,7 +2346,7 @@ static void tell_steps(const Bridge::ChangedText& change) {
   auto& vm = BRIDGE.realm->vm();
   JSC::MarkedArgumentBuffer values;
   values.append(change.object.get()), values.append(JSC::jsNull());
-  for (auto& step : change.steps) values.append(JSC::jsNumber(step.kind)), values.append(JSC::jsString(vm, step.name)), values.append(JSC::jsString(vm, step.text));
+  for (auto& step : change.steps) values.append(JSC::jsNumber(step.kind)), values.append(JSC::jsString(vm, step.name.impl())), values.append(JSC::jsString(vm, step.text.impl()));
   if (values.hasOverflowed()) die("out of memory");
   uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, change.object.get(), JSC::jsBoolean(true));
   Binding::make_request(BRIDGE.realm, RENEW_OP, values.size(), [&](u64 n) -> JSValue { return values.at(n); });

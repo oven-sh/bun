@@ -139,7 +139,6 @@ static B host_is_stream_step(u64 method, u64 source) {
 static B host_is_usual_iterator(u64 id) {
   JSObject* o = BRIDGE.hosts[id].get();
   if (!o || !o->inherits<WebCore::JSReadableStreamAsyncIterator>() || o->structure()->didTransition()) return false;
-  auto& names = *o->vm().propertyNames;
   JSObject* prototype = o->getPrototypeDirect().getObject();
   auto offset_of = [&](auto& name) { return prototype->structure()->getConcurrently(name.impl()); };
   auto is_native = [&](auto& name) {
@@ -147,7 +146,7 @@ static B host_is_usual_iterator(u64 id) {
     auto* f = JSC::isValidOffset(offset) ? dynamicDowncast<JSC::JSFunction>(prototype->getDirect(offset)) : nullptr;
     return f && f->isNonBoundHostFunction();
   };
-  return prototype && is_native(names.next) && is_native(names.returnKeyword) && !JSC::isValidOffset(offset_of(names.throwKeyword));
+  return prototype && is_native(JSC::Identifiers::nextAtom()) && is_native(JSC::Identifiers::returnAtom()) && !JSC::isValidOffset(offset_of(JSC::Identifiers::throwAtom()));
 }
 
 static B host_is_form_step(u64 next) { return BRIDGE.step_in_form && BRIDGE.hosts[next].object == BRIDGE.step_in_form; }

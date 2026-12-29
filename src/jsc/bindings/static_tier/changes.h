@@ -174,8 +174,8 @@ static void compare_members(Changes::Followed& f) {
   for (auto& member : f.members) if (added.contains(member.key.impl())) note({ member.key, {} });
   // See "passState" in engine.js.
   JSObject* shown = o == BRIDGE.realm ? BRIDGE.realm->globalThis() : o;
-  if (f.prototype.get() != o->getPrototypeDirect()) f.prototype.set(o->vm(), o->getPrototypeDirect()), note_store(shown, o->vm().propertyNames->underscoreProto);
-  if (f.is_extensible && !(f.is_extensible = is_still_extensible(o))) note_store(shown, o->vm().propertyNames->emptyIdentifier);
+  if (f.prototype.get() != o->getPrototypeDirect()) f.prototype.set(o->vm(), o->getPrototypeDirect()), note_store(shown, JSC::Identifiers::underscoreProtoAtom());
+  if (f.is_extensible && !(f.is_extensible = is_still_extensible(o))) note_store(shown, JSC::Identifiers::emptyIdentifier());
 }
 OUTLINE void find_changes(void) {
   B has_fired = CHANGES.alarm->hasBeenInvalidated();
@@ -261,7 +261,7 @@ static JSValue note_module(JSValue module, const String& name) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   KeepLastMatch kept { BRIDGE.realm };
   SetForScope own(CHANGES.switches_with_elements, 0);
-  JSValue result = call_part(PART(FollowModule), { module, JSC::jsString(BRIDGE.realm->vm(), name) });
+  JSValue result = call_part(PART(FollowModule), { module, JSC::jsString(BRIDGE.realm->vm(), name.impl()) });
   if (scope.exception()) return scope.clearExceptionExceptTermination(), JSC::jsUndefined();
   return result;
 }

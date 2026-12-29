@@ -30,7 +30,7 @@ inline bool peekElement(JSC::JSObject* self, JSC::JSValue key, JSC::PropertySlot
 
 inline bool peekElement(JSC::JSObject* self, JSC::PropertyName name, JSC::PropertySlot& slot)
 {
-    return name == self->vm().propertyNames->length && peekElement(self, JSC::jsUndefined(), slot);
+    return name == JSC::Identifiers::lengthAtom() && peekElement(self, JSC::jsUndefined(), slot);
 }
 
 // The error for a number that is no length belongs to the realm of the caller.
@@ -38,7 +38,7 @@ inline bool putThroughProxy(JSC::JSCell* self, JSC::ProxyObject* proxy, JSC::JSG
 {
     auto& vm = caller->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (name == vm.propertyNames->length && value.isNumber() && !value.isUInt32AsAnyInt() && value.asNumber() && self->type() == JSC::DerivedArrayType && slot.thisValue() == self) [[unlikely]] {
+    if (name == JSC::Identifiers::lengthAtom() && value.isNumber() && !value.isUInt32AsAnyInt() && value.asNumber() && self->type() == JSC::DerivedArrayType && slot.thisValue() == self) [[unlikely]] {
         JSC::PropertyDescriptor length;
         asObject(self)->getOwnPropertyDescriptor(caller, name, length);
         RETURN_IF_EXCEPTION(scope, false);

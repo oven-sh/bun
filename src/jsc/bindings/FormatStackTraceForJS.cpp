@@ -872,10 +872,10 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         callFrame->setArgument(0, heir);
         errorConstructorFuncCaptureStackTrace(lexicalGlobalObject, callFrame);
         RETURN_IF_EXCEPTION(scope, {});
-        JSValue stack = heir->get(lexicalGlobalObject, vm.propertyNames->stack);
+        JSValue stack = heir->get(lexicalGlobalObject, JSC::Identifiers::stackAtom());
         RETURN_IF_EXCEPTION(scope, {});
         scope.release();
-        asObject(objectArg)->methodTable()->defineOwnProperty(asObject(objectArg), lexicalGlobalObject, vm.propertyNames->stack, PropertyDescriptor(stack, PropertyAttribute::DontEnum | 0), false);
+        asObject(objectArg)->methodTable()->defineOwnProperty(asObject(objectArg), lexicalGlobalObject, JSC::Identifiers::stackAtom(), PropertyDescriptor(stack, PropertyAttribute::DontEnum | 0), false);
         return JSValue::encode(jsUndefined());
     }
     // A WebAssembly GC object can't get a property and its Structure has no global object. V8 rejects it too.

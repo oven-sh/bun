@@ -525,7 +525,7 @@ static String waiting_returns(void) {
 static void note_capture(JSC::JSObject* error) {
   auto& vm = error->vm();
   // A StaticTierError has its proxy under that name.
-  if (auto noted = error->getDirect(vm, trace_name(vm)); noted && noted.isString()) error->putDirect(vm, trace_name(vm), JSC::jsString(vm, waiting_returns()), (unsigned)JSC::PropertyAttribute::DontEnum);
+  if (auto noted = error->getDirect(vm, trace_name(vm)); noted && noted.isString()) error->putDirect(vm, trace_name(vm), JSC::jsString(vm, waiting_returns().impl()), (unsigned)JSC::PropertyAttribute::DontEnum);
 }
 static String engine_text(const u8* at) {
   u32 length = next_number(at);
@@ -533,7 +533,7 @@ static String engine_text(const u8* at) {
 }
 static String returns_of(JSC::JSObject* error) {
   JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
-  return noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  return noted && noted.isString() ? String(JSC::asString(noted)->tryGetValue().data.get()) : waiting_returns();
 }
 // Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
 template<typename Action> static void each_static_frame(String keys, u32 limit, u32 kept, B is_cut, B shows_ticks, Action action) {
@@ -573,7 +573,7 @@ static String with_static_frames(JSC::JSObject* error, const String& stack, u32 
 // The same for Error.prepareStackTrace.
 static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& sites) {
   using enum Zig::CallSite::Flags;
-  auto text = [](JSC::JSValue x) { return x.isString() ? JSC::asString(x)->tryGetValue().data : emptyString(); };
+  auto text = [](JSC::JSValue x) { return x.isString() ? String(JSC::asString(x)->tryGetValue().data.get()) : emptyString(); };
   u32 count = sites.size(), kept = 0;
   B shows_ticks = false;
   for (; kept < count; kept++) {
@@ -616,7 +616,7 @@ struct EarlyFrames final : JSC::HeapObserver {
   static void complete(JSC::VM& vm, JSC::ErrorInstance* error, Place& last) {
     auto& rare = error->*&Error::m_rareData;
     if (!rare || error->hasMaterializedErrorInfo() || error->framesBesideReturnAddresses() || error->returnAddresses()) return;
-    String& text = rare->stackString;
+    String text = rare->stackString.get();
     if (text.isNull() || (text.length() && !text.startsWith(FRAME_START))) return;
     auto& [structure, offset] = last;
     if (structure != error->structure()) structure = error->structure(), offset = structure->getConcurrently(trace_name(vm).impl());
@@ -625,9 +625,9 @@ struct EarlyFrames final : JSC::HeapObserver {
     u32 count = 0;
     for (size_t at = 0; (at = text.find(FRAME_START, at)) != notFound; at++) count++;
     // Asking for the limit may allocate.
-    String whole = with_frames_of(JSC::asString(keys)->tryGetValue().data, latest_trace_limit, text, count, true);
+    String whole = with_frames_of(JSC::asString(keys)->tryGetValue().data.get(), latest_trace_limit, text, count, true);
     Locker locker { error->cellLock() };
-    text = WTF::move(whole), error->putDirectWithoutBarrier(offset, JSC::jsEmptyString(vm));
+    rare->stackString = whole.releaseImpl(), error->putDirectWithoutBarrier(offset, JSC::jsEmptyString(vm));
   }
   void willGarbageCollect(void) final {}
   // The program's thread is stopped.
@@ -642,7 +642,7 @@ OUTLINE void note_crossing(JSC::JSObject* o, B is_new) {
   auto& vm = o->vm();
   auto* error = uncheckedDowncast<JSC::ErrorInstance>(o);
   if (error->hasMaterializedErrorInfo() || error->getDirect(vm, trace_name(vm))) return;
-  error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
+  error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns().impl() : StringImpl::empty()), (unsigned)JSC::PropertyAttribute::DontEnum);
   EarlyFrames::Place none {};
   EarlyFrames::complete(vm, error, none);
 }

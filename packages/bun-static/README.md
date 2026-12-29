@@ -617,6 +617,8 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 
 ## Limits
 
+- **Some servers need more memory, or sustain a lower request rate, than with Bun or `bun compile`, so load-test yours first.** Servers that use `node:vm` are the likeliest to.
+  So are servers whose flags force the open mode: `--without closed`, `--signatures` with an `aot` rule and, for one that cannot be closed, `--without parts`, `--without system` or `--without modules`.
 - **Refused by `--strict`:** Bun, Node and Web APIs other than those in `HOST` of `runtime/`. `eval`, `Proxy`, `BigInt`,
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,

@@ -109,13 +109,20 @@ fn number_option(
 }
 
 /// Config set by a preload applies to every test file, like config set by a Vitest setup file.
-fn commit(global: &JSGlobalObject, config: Config) {
+fn commit(global: &JSGlobalObject, config: Config) -> JsResult<()> {
+    if global.bun_vm().is_js_thread() {
+        return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+            global,
+            "vi.setConfig() and vi.resetConfig() can only be used on the main thread",
+        ));
+    }
     if let Some(runner) = Jest::runner() {
         runner.vi_config.set(config);
         if global.bun_vm().is_in_preload.get() {
             runner.vi_config_of_preload.set(config);
         }
     }
+    Ok(())
 }
 
 #[optimize(size)]
@@ -139,12 +146,11 @@ pub(crate) fn set_config(cx: &mut JsScope<'_>, config: JsLocal<'_>) -> JsResult<
     for (merged, reset) in merged.resets.iter_mut().zip(resets) {
         *merged = reset.or(*merged);
     }
-    commit(global, merged);
-    Ok(())
+    commit(global, merged)
 }
 
-pub(crate) fn reset_config(cx: &mut JsScope<'_>) {
-    commit(cx.global(), Config::default());
+pub(crate) fn reset_config(cx: &mut JsScope<'_>) -> JsResult<()> {
+    commit(cx.global(), Config::default())
 }
 
 const FNS: &[(&str, u32, JSHostFn)] = &[

@@ -6059,6 +6059,21 @@ ${packages["node_modules/prettier/index.cjs"]}`;
     );
 
     test(
+      "what the config and the plugins print goes to stderr",
+      async () => {
+        const prints = `console.log(1), console.info(2), console.write("3\\n"), process.stdout.write("4\\n");
+${packages["node_modules/prettier/index.cjs"]}`;
+        const result = await format(
+          { ...files, "node_modules/prettier/index.cjs": prints },
+          ["--stdin-filepath", "a.astro"],
+          { stdin: files["a.astro"] },
+        );
+        expect(result).toMatchObject({ raw: "<p >a</p>\n", stderr: "1\n2\n3\n4", exitCode: 0 });
+      },
+      timeout,
+    );
+
+    test(
       "shows an error thrown by Prettier the way Prettier shows it",
       async () => {
         const result = await format({ ...files, "a.astro": "broken\n" }, [], { reads });

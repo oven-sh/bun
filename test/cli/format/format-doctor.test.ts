@@ -327,7 +327,8 @@ Still needed:   prettier, prettier-plugin-astro, prettier-plugin-packagejson, pr
     [[sql], ["prettier", sql], ["--allow-unsupported"], 5, {}, [], ["prettier", sorter, own, sql]],
     [[`${own}/index.js`], ["prettier", own], [], 0, { "*.md": 3, "*.json": 2 }, [], [sorter, sql]],
     [[`file:///node_modules/${own}/index.js`], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], [sorter, sql]],
-    [["./a.md"], [], [], 0, {}, ["prettier"], [sorter, own, sql]],
+    [["./a.md"], [], [], 0, {}, ["prettier"], []],
+    [["./a.md"], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], []],
     [[own, sorter], [own, sorter], [], 0, {}, ["prettier"], [sql]],
     [[own], ["prettier", own], ["--allow-unsupported"], 5, {}, [], ["prettier", sorter, sql]],
   ])("%j in the config, %j installed, %j", async (listed, names, flags, ...expected) => {

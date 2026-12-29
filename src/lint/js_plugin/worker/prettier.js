@@ -112,6 +112,12 @@ async function formatWithPrettier() {
   }
 }
 
+// An editor saves whatever `bun fmt` prints to stdout.
+function printToStderr() {
+  Object.assign(console, new console.Console(process.stderr), { write: text => process.stderr.write(text) });
+  Object.defineProperty(process, "stdout", { value: process.stderr });
+}
+
 // What `handle` does with the kinds of calls from `FORMAT_WITH_PRETTIER` on.
 function handleForPrettier() {
   // As `handleError` of Prettier's command line shows it.

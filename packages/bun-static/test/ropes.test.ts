@@ -460,6 +460,17 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
   test("a sum that nothing reads is not copied", () => agrees(LOOPS, flags, [{}], "true\n".repeat(14)));
 });
 
+test.concurrent.skipIf(!hasTier)("the characters of a rope get a fence", async () => {
+  using directory = scratch();
+  const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+  const text = `let sum = 0; for (let n = 0; n < 2000; n++) sum += flat("ab", 600 + 3 * n).length; console.log(sum);`;
+  await Bun.write(source, PRELUDE + text);
+  const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--check"];
+  expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
+  const { errors } = await run([exe], { BUN_STATIC_FENCES: "1", BUN_STATIC_STATS: "1" }, 600);
+  expect(Number(/fences: (\d+)/.exec(errors)?.[1])).toBeGreaterThan(2000);
+});
+
 describe.concurrent.skipIf(!hasTier)("a search goes through the pieces of a rope", () => {
   for (const [mode, flags] of Object.entries(MODES))
     test(mode, () =>

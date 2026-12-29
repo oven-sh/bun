@@ -93,8 +93,9 @@ static P string_in_hole(u64 length, u32 wide) {
 // Short ropes would take a page each. To take one of the last pages for cells may collect, which only parts allow here.
 static P string_for_rope(u64 length, u32 wide) {
   B shares_page = HAS_PARTS || (length > MAX_COPIED && !is_prebuilding && page_top * PAGE + (2 << 20) < heap_end());
-  u64 size = 16 + (length << wide), pages = state.used_pages;
-  P s = !shares_page ? long_string(length, wide) : size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting ? string_in_hole(length, wide) : string_apart(length, wide);
+  u64 size = with_fence(16 + (length << wide)), room = FENCING ? (size - 16) >> wide : length, pages = state.used_pages;
+  P s = !shares_page ? long_string(room, wide) : size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting ? string_in_hole(room, wide) : string_apart(room, wide);
+  if (FENCING) LEN(s) = length, fenced(s, 16 + (length << wide), 16);
   // The next read could not collect for its room, as "str_new" would.
   if (state.used_pages > pages && UNLIKELY(is_short_of(2 * size + ROOM_FOR_ERROR) || lacks_pages_for(size)) && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
   return s;

@@ -247,21 +247,23 @@ crypto_exports.parsePKCS12 = function parsePKCS12(
     throw $ERR_INVALID_ARG_TYPE("bundle", ["ArrayBuffer", "TypedArray", "DataView", "Buffer"], bundle);
   }
 
-  let passphraseBytes: Uint8Array | undefined;
-  if (options !== undefined) {
-    validateObject(options, "options");
-    const { passphrase } = options;
-    if (passphrase !== undefined) {
-      // A number is refused with an error that would print it.
-      const input = typeof passphrase === "number" ? 0 : typeof passphrase === "bigint" ? 0n : passphrase;
-      passphraseBytes = toBytes(getArrayBufferOrView(input as string | BufferSource, "options.passphrase", "utf8"));
-      if (passphraseBytes.includes(0)) {
-        throw $ERR_INVALID_ARG_VALUE("options.passphrase", "(redacted)", "must not contain null bytes");
-      }
-    }
-  }
+  if (options !== undefined) validateObject(options, "options");
+  const passphrase = options?.passphrase;
+  if (passphrase === undefined) return _parsePKCS12(toBytes(bundle), undefined);
 
-  return _parsePKCS12(toBytes(bundle), passphraseBytes);
+  // A number is refused with an error that would print it.
+  const input = typeof passphrase === "number" ? 0 : typeof passphrase === "bigint" ? 0n : passphrase;
+  const source = getArrayBufferOrView(input as string | BufferSource, "options.passphrase", "utf8");
+  const isDecoded = typeof input === "string";
+  const passphraseBytes = isDecoded ? (source as Uint8Array) : toBytes(source);
+  try {
+    if (passphraseBytes.includes(0)) {
+      throw $ERR_INVALID_ARG_VALUE("options.passphrase", "(redacted)", "must not contain null bytes");
+    }
+    return _parsePKCS12(toBytes(bundle), passphraseBytes);
+  } finally {
+    if (isDecoded) passphraseBytes.fill(0);
+  }
 };
 
 var webcrypto = crypto;

@@ -1,6 +1,7 @@
 use bun_collections::smallvec::SmallVec;
 use bun_core::SharedString;
 use bun_removable_features::removable_body_behind_value;
+use bun_webcrypto::Secret;
 
 use super::deserializer::{self, Envelope, Receiver};
 use super::format::{Writer, tag};
@@ -40,6 +41,8 @@ enum Bytes {
     /// What follows the value means nothing.
     Few(FewBytes),
     Many(Vec<u8>),
+    /// However few they are: each move of a `Few` leaves a copy behind.
+    Secret(Secret),
 }
 
 impl Bytes {
@@ -49,12 +52,18 @@ impl Bytes {
 
     #[inline]
     fn take_from(&mut self, writer: &mut Writer) {
-        if let (Self::Few(few), Some(written)) = (&mut *self, writer.padded(Self::PADDING)) {
+        if let (Self::Few(few), Some(written)) = (&mut *self, writer.padded(Self::PADDING))
+            && !writer.holds_secret
+        {
             let few: &mut [u8; Self::FEW] = few;
             *few = *written;
         } else {
             writer.u64(0);
-            *self = Self::Many(writer.take());
+            let bytes = writer.take();
+            *self = match writer.holds_secret {
+                true => Self::Secret(bytes.into()),
+                false => Self::Many(bytes),
+            };
         }
     }
 
@@ -63,6 +72,7 @@ impl Bytes {
         match self {
             Self::Few(few) => few.as_slice(),
             Self::Many(many) => many,
+            Self::Secret(secret) => secret,
         }
     }
 }

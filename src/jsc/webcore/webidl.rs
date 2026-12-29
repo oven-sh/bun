@@ -155,6 +155,11 @@ impl Room {
     }
 }
 
+pub(super) fn not_a_sequence<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+    let message = format_args!("Value is not a sequence");
+    heap.error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message)
+}
+
 /// `sequence<T>`, which fails where a `WTF::Vector` of elements of that size would.
 pub(super) fn for_each_in_sequence<'a>(
     cx: &mut JsScope<'a>,
@@ -163,9 +168,7 @@ pub(super) fn for_each_in_sequence<'a>(
     mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
 ) -> JsResult<()> {
     if sequence.downcast::<JSObject>().is_none() {
-        let message = format_args!("Value is not a sequence");
-        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
-        return Err(error.into_js_error(cx.global()));
+        return Err(not_a_sequence(&cx.heap).into_js_error(cx.global()));
     }
     let mut room = Room::for_elements_of(element_size);
     sequence.try_for_each(cx, |cx, element| {
@@ -179,7 +182,7 @@ pub(super) fn for_each_in_sequence_or<'a>(
     cx: &mut JsScope<'a>,
     sequence: JsLocal<'a>,
     element_size: usize,
-    not_a_sequence: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    error: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
     each: &mut dyn FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
 ) -> Result<'a, ()> {
     let mut room = Room::for_elements_of(element_size);
@@ -195,7 +198,7 @@ pub(super) fn for_each_in_sequence_or<'a>(
         }
         return Ok(());
     }
-    let missing = |cx: &JsScope<'a>| not_a_sequence(&cx.heap);
+    let missing = |cx: &JsScope<'a>| error(&cx.heap);
     let iterable = sequence.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
     let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
     let method = method.ok_or_else(|| missing(cx))?;

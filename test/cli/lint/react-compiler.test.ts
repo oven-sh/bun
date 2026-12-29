@@ -533,6 +533,91 @@ describe.concurrent(
       expect(exitCode).toBe(1);
     });
 
+    // https://github.com/oven-sh/bun/issues/51812
+    describe("the option of exhaustive-effect-dependencies", () => {
+      const rule = "react-hooks/exhaustive-effect-dependencies";
+      const setting = (mode: unknown) => ["error", { environment: { validateExhaustiveEffectDependencies: mode } }];
+      const heading = `import { useEffect } from "react";
+export function Heading({ title, unread }) {
+  useEffect(() => { document.title = title; }, []);
+  useEffect(() => { document.title = title; }, [title, unread]);
+  return <h1>{unread}</h1>;
+}
+`;
+      const missing = `${rule} 3:38-3:43 Error: Found missing effect dependencies`;
+      const extra = `${rule} 4:56-4:62 Error: Found extra effect dependencies`;
+      const withRules = (rulesByFile: Record<string, object>) => {
+        const overrides = Object.entries(rulesByFile).map(([name, rules]) => ({ files: [name], rules }));
+        return {
+          "base.mjs": eslintConfig,
+          "eslint.config.js": `import base from "./base.mjs";\nexport default [...base, ...${JSON.stringify(overrides)}];\n`,
+          ...Object.fromEntries(Object.keys(rulesByFile).map(name => [name, heading])),
+        };
+      };
+
+      test("turns the check on with an ESLint config", async () => {
+        const { files, exitCode } = await messages(
+          withRules({
+            "all.jsx": { [rule]: setting("all"), "react-hooks/refs": setting("off") },
+            "missing-only.jsx": { [rule]: setting("missing-only") },
+            "extra-only.jsx": { [rule]: setting("extra-only") },
+            "off.jsx": { [rule]: setting("off") },
+            "unset.jsx": { [rule]: setting(undefined) },
+            "on-another-rule.jsx": { "react-hooks/refs": setting("all") },
+          }),
+        );
+        expect(briefly(files)).toEqual({
+          "all.jsx": [missing, extra],
+          "missing-only.jsx": [missing],
+          "extra-only.jsx": [extra],
+        });
+        expect(exitCode).toBe(1);
+      });
+
+      test.each([
+        ["missing-only", [3]],
+        ["extra-only", [4]],
+        ["off", []],
+      ])("%s narrows the check in bunfig.toml", async (mode, lines) => {
+        const bunfig = `[lint.rules]\n"${rule}" = ["error", { environment = { validateExhaustiveEffectDependencies = "${mode}" } }]\n`;
+        const { raw, exitCode } = await lint({ "bunfig.toml": bunfig, "a.jsx": heading }, ["-f", "json"]);
+        expect(JSON.parse(raw)[0].messages).toMatchObject(lines.map(line => ({ ruleId: rule, line })));
+        expect(exitCode).toBe(lines.length ? 1 : 0);
+      });
+
+      test("only reports a global in the list without an ESLint config", async () => {
+        const code = `export function Heading({ title }) {
+  useEffect(() => { store.set(title); }, [store, title]);
+  useEffect(() => { store.set(title); }, [store]);
+}
+`;
+        const labels = (all: { line: number; message: string }[]) =>
+          all.map(it => [it.line, ...it.message.match(/\w+ dependency `\w+`/g)!]);
+        const { files, exitCode } = await messages({
+          ...withRules({ "a.jsx": { [rule]: setting("all") } }),
+          "a.jsx": code,
+        });
+        expect(labels(files["a.jsx"].messages)).toEqual([[3, "Missing dependency `title`"]]);
+        expect(exitCode).toBe(1);
+
+        const bunfig = `[lint.rules]\nno-undef = "off"\n"${rule}" = "error"\n`;
+        const own = await lint({ "bunfig.toml": bunfig, "a.jsx": code }, ["-f", "json"]);
+        expect(labels(JSON.parse(own.raw)[0].messages)).toEqual([
+          [2, "Unnecessary dependency `store`"],
+          [3, "Missing dependency `title`", "Unnecessary dependency `store`"],
+        ]);
+        expect(own.exitCode).toBe(1);
+      });
+
+      test("ends the run if its value is invalid", async () => {
+        const { stderr, exitCode } = await lint(withRules({ "a.jsx": { [rule]: setting(true) } }), []);
+        expect(stderr).toContain(
+          `"environment.validateExhaustiveEffectDependencies" must be "off", "all", "missing-only" or "extra-only", not true`,
+        );
+        expect(exitCode).toBe(2);
+      });
+    });
+
     // The value is one of two values, so it has both of their reasons, and so does anything read from it.
     test("when a value is frozen for two reasons, the message uses the one the compiler prefers, whichever came first", async () => {
       const component = (first: string, second: string) => `function Component(props) {

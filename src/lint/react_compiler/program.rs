@@ -13,7 +13,7 @@
 //!
 //! Nothing here recurses. Where oxc and Babel walk recursively, this keeps a worklist.
 
-use crate::compile::{Compiler, Flavor};
+use crate::compile::{Compiler, EffectDependencies, Flavor};
 use crate::finding::Finding;
 use crate::suppression::{
     ProgramSuppressions, find_program_suppressions, remove_flow_suppressed,
@@ -1287,6 +1287,7 @@ pub(crate) fn compile_program<'a>(
     file: &'a File<'a>,
     flavor: Flavor,
     wanted: Categories,
+    effect_dependencies: EffectDependencies,
 ) -> Vec<Finding> {
     if has_memo_cache_function_import(file, REACT_COMPILER_RUNTIME_MODULE, flavor) {
         return Vec::new();
@@ -1305,7 +1306,7 @@ pub(crate) fn compile_program<'a>(
 
     let mut context = ProgramContext {
         flavor,
-        compiler: Compiler::new(file, flavor, wanted),
+        compiler: Compiler::new(file, flavor, wanted, effect_dependencies),
         // The plugin validates hooks and memoization dependencies itself, and in that mode the compiler doesn't look
         // for suppression comments.
         suppressions: match flavor {

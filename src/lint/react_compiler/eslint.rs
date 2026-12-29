@@ -71,6 +71,15 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     let Some(Detail::Error { span: Some(at), .. }) = details.get(first) else {
         return None;
     };
+    // The plugin has no location for a global in an effect's dependency list.
+    if finding.category == ErrorCategory::EffectExhaustiveDependencies
+        && !file.language().has_no_foreign_config()
+    {
+        if is_unnecessary_global(details.get(first)?) {
+            return None;
+        }
+        details.retain(|it| !is_unnecessary_global(it));
+    }
     let at = plugin_span(file, finding, *at);
     let reason = plugin_reason(file, finding, at);
     let is_error_detail = is_error_detail(finding, reason);
@@ -252,6 +261,11 @@ fn missing_dependency(detail: &Detail) -> Option<&[u8]> {
     };
     let rest = message.strip_prefix("Missing dependency `")?.as_bytes();
     rest.get(..strings::index_of_char_usize(rest, b'`')?)
+}
+
+fn is_unnecessary_global(detail: &Detail) -> bool {
+    matches!(detail, Detail::Error { message: Some(message), .. }
+        if message.ends_with("as the component will not re-render if they change"))
 }
 
 /// The variable and properties of `a.b?.c`, each with a flag for whether it follows a `?.`.

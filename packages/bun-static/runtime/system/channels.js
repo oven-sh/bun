@@ -225,6 +225,7 @@ class Channel {
       while (this.fd >= 0) ($sys.setContext(this.watch.context), this.#onReset(), $prelude.runJobs());
       return;
     }
+    if (events !== READABLE && this.unsent && has(this.owner, "onProgress")) this.owner.onProgress();
     const status = events !== READABLE && this.unsent && this.#flush(true);
     if (status) (this.#update(), this.owner.onDrain(status === true ? 0 : status));
     if (events === WRITABLE) return;

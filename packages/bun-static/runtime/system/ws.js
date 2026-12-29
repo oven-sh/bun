@@ -119,6 +119,10 @@ class Served extends Peer {
     ((this.#isBehind = false), this.#handle.onDrain(0));
     if (!this.hasStopped) this.tell(this.handlers.drain);
   }
+  /** As long as anything is left, the handler only restarts the timeout of the socket. */
+  onProgress() {
+    if (!this.hasStopped) this.tell(this.handlers.drain);
+  }
   onFailure() {
     this.terminate();
   }

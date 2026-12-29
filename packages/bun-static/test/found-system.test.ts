@@ -64,6 +64,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
 
   test("a slow upload does not time out", () => expectSameAsBun("found/system/slow-uploads.js"), 600_000);
 
+  test("a slow message does not time out", () => expectSameAsBun("found/system/slow-messages.js"), 600_000);
+
   async function printed(text: string, flags: string[], ...variables: string[]) {
     using directory = tempDir("bun-static-found", { "main.js": text });
     const [source, output] = [`${directory}/main.js`, `${directory}/main`];

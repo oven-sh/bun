@@ -1,4 +1,5 @@
-// A short substring that becomes a key of a Map or a Set has characters of its own.
+// With threads, a short substring that becomes a key of a Map or a Set has characters of its own.
+// Flags: --compile-exec-argv=--useJSThreads
 import { heapStats } from "bun:jsc";
 const map = new Map();
 const set = new Set();

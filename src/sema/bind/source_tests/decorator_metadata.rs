@@ -53,7 +53,7 @@ const ANNOTATIONS: &[(&str, &str, &[&str])] = &[
 
 const READ_ANNOTATIONS: &[(&str, &[&str])] = &[
     ("class E { @d a: Foo; b: Bar; }", &["Foo"]),
-    ("class E { @d declare a: Foo; }", &[]),
+    ("class E { @d declare a: Foo; }", &["Foo"]),
     ("class E { @d get a(): Foo { return 0 as any; } }", &["Foo"]),
     ("class E { @d set a(v: Foo) {} }", &["Foo"]),
     (
@@ -74,7 +74,7 @@ const READ_ANNOTATIONS: &[(&str, &[&str])] = &[
     ),
     (
         "@d class E { constructor(a: Foo); constructor(a: any) {} }",
-        &[],
+        &["Foo"],
     ),
     ("const E = class { @d a: Foo; };", &["Foo"]),
 ];
@@ -92,11 +92,15 @@ const DECORATED_MEMBERS: &[(&str, bool)] = &[
     ("static {}", false),
 ];
 
-fn analyzed_with_options(
+fn analyzed_with_option(
     text: &str,
-    runtime: RuntimeBindOptions,
+    emits_decorator_metadata: bool,
     test: impl for<'s> FnOnce(&Analyzed<'s>) + Send,
 ) {
+    let runtime = RuntimeBindOptions {
+        emits_decorator_metadata,
+        ..Default::default()
+    };
     let source = Source {
         experimental_decorators: true,
         runtime,
@@ -108,20 +112,7 @@ fn analyzed_with_options(
 }
 
 fn analyzed_metadata(text: &str, test: impl for<'s> FnOnce(&Analyzed<'s>) + Send) {
-    let runtime = RuntimeBindOptions {
-        emits_decorator_metadata: true,
-        ..Default::default()
-    };
-    analyzed_with_options(text, runtime, test);
-}
-
-fn analyzed_preserving_imports(text: &str, test: impl for<'s> FnOnce(&Analyzed<'s>) + Send) {
-    let runtime = RuntimeBindOptions {
-        emits_decorator_metadata: true,
-        preserves_imports_not_used_as_values: true,
-        ..Default::default()
-    };
-    analyzed_with_options(text, runtime, test);
+    analyzed_with_option(text, true, test);
 }
 
 fn import_spec(s: &Analyzed<'_>, index: u32) -> SymbolId {
@@ -185,22 +176,10 @@ fn annotation_metadata_matches_js_parser() {
 }
 
 #[test]
-fn binder_records_serialized_name() {
-    for &(annotation, serialized, visits) in ANNOTATIONS {
-        let text = format!("{IMPORTS}class C<T> {{ @d a: {annotation}; }}");
-        let is_name = serialized != "Object" && visits.contains(&serialized);
-        analyzed_metadata(&text, |s| {
-            let expected = is_name.then_some(serialized);
-            assert_eq!(recorded_type_names(s), expected.as_slice(), "{annotation}");
-        });
-    }
-}
-
-#[test]
-fn binder_records_every_visited_name_to_preserve_imports() {
+fn binder_records_every_visited_name() {
     for &(annotation, _, expected_visits) in ANNOTATIONS {
         let text = format!("{IMPORTS}class C<T> {{ @d a: {annotation}; }}");
-        analyzed_preserving_imports(&text, |s| {
+        analyzed_metadata(&text, |s| {
             let mut expected: Vec<&str> = expected_visits.to_vec();
             let mut recorded = recorded_type_names(s);
             expected.sort_unstable();
@@ -214,7 +193,7 @@ fn binder_records_every_visited_name_to_preserve_imports() {
 fn recorded_names_are_sorted_by_type_node() {
     let class = "class C { @d a: Foo | Bar; @d m(x: Bar[]): Foo { return 0 as any; } }";
     let text = format!("{IMPORTS}{class}");
-    analyzed_preserving_imports(&text, |s| {
+    analyzed_metadata(&text, |s| {
         let references = s.bound.runtime.implicit_references();
         assert_eq!(references.len(), 4);
         for reference in references {
@@ -272,20 +251,19 @@ fn members_serialize_in_js_parser_order() {
 }
 
 #[test]
-fn serialized_names_keep_imports() {
+fn visited_names_keep_imports() {
     let assert_unused_imports = |class: &str, expected: [bool; 2]| {
         analyzed_metadata(&format!("{IMPORTS}{class}"), |s| {
             let unused = [0, 1].map(|index| is_unused(s, import_spec(s, index)));
             assert_eq!(unused, expected, "{class}");
         });
     };
-    assert_unused_imports("class C { @d a: Foo | null; }", [false, true]);
-    assert_unused_imports("class C { @d a: Foo | string; }", [true, true]);
-    assert_unused_imports("class C { @d a: Foo[]; }", [true, true]);
+    assert_unused_imports("class C { @d a: Foo | string; }", [false, true]);
+    assert_unused_imports("class C { @d a: Foo[]; }", [false, true]);
     assert_unused_imports("class C { @d a: any | Foo; }", [true, true]);
     assert_unused_imports("class C { m(a: Foo, @d b: Bar) {} }", [true, false]);
     let overloads = "@d class C { constructor(a: Foo); constructor(a: any) {} }";
-    assert_unused_imports(overloads, [true, true]);
+    assert_unused_imports(overloads, [false, true]);
 }
 
 #[test]
@@ -317,7 +295,7 @@ fn references_name_annotated_node() {
     });
 
     let overloads = "@d class E { constructor(p: Foo); constructor(p: Foo) {} }";
-    analyzed_preserving_imports(&format!("{IMPORTS}{overloads}"), |s| {
+    analyzed_metadata(&format!("{IMPORTS}{overloads}"), |s| {
         let references = s.bound.runtime.implicit_references().iter();
         let has_body_by_reference: Vec<bool> = references
             .map(|reference| {
@@ -410,7 +388,7 @@ fn unserialized_globals_are_not_recorded() {
 fn nothing_is_recorded_without_option() {
     let import = "import { Foo } from \"./m\"; ";
     let text = format!("{import}{STRING_IMPORT}class A {{ @d x: string; @d y: Foo; }}");
-    analyzed_with_options(&text, RuntimeBindOptions::default(), |s| {
+    analyzed_with_option(&text, false, |s| {
         assert_eq!(s.bound.runtime.implicit_references(), []);
     });
 }

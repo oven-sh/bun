@@ -575,6 +575,14 @@ impl ArrayIterator {
 // raw-ptr returns). Those drafts were dropped; only the methods without a live
 // counterpart remain.
 impl Expr {
+    #[inline]
+    pub fn as_string_literal<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
+        let Data::EString(s) = &self.data else {
+            return None;
+        };
+        Some(s.string(bump))
+    }
+
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
     /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.
@@ -1124,12 +1132,7 @@ impl Expr {
 
     #[inline]
     pub fn has_value_for_this_in_call(&self) -> bool {
-        match self.data {
-            Data::EDot(_) | Data::EIndex(_) => true,
-            // "with (a) b()" can be "a.b()"
-            Data::EIdentifier(id) => id.must_keep_due_to_with_stmt(),
-            _ => false,
-        }
+        matches!(self.data, Data::EDot(_) | Data::EIndex(_))
     }
 
     /// The given "expr" argument should be the operand of a "!" prefix operator
@@ -1212,8 +1215,7 @@ impl Expr {
                 }
             }
             Data::ENumber(num) => num.to_string(bump).map(|s| s.slice()),
-            // "/a/ig" turns into "/a/gi"
-            Data::ERegExp(regexp) if regexp.flags().is_sorted() => Some(regexp.value.slice()),
+            Data::ERegExp(regexp) => Some(regexp.value.slice()),
             Data::EDot(dot) => 'brk: {
                 // This is dumb but some JavaScript obfuscators use this to generate string literals
                 if dot.name == b"constructor" {

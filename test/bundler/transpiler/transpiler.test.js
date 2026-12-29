@@ -420,11 +420,6 @@ describe("Bun.Transpiler", () => {
       exp("x = a ? async (b) : c => d : e", "x = a ? async (b) => d : e;\n");
       exp("x = a ? async (b) : c => await d : e", "x = a ? async (b) => await d : e;\n");
       exp("x = a ? async (b) : c => d ? e : f", "x = a ? async(b) : (c) => d ? e : f;\n");
-      exp("x = a ? async(...b) : c", "x = a ? async(...b) : c;\n");
-      exp("x = a ? async(b, ...c, ...d) : e", "x = a ? async(b, ...c, ...d) : e;\n");
-      exp("x = a ? 1 + async(b) : c", "x = a ? 1 + async(b) : c;\n");
-      exp("x = a ? !async(...b) : c", "x = a ? !async(...b) : c;\n");
-      exp("x = a ? async (...b): c => d : e", "x = a ? async (...b) => d : e;\n");
 
       // https://github.com/evanw/esbuild/issues/4241
       exp("x = a ? (b = c) : d", "x = a ? b = c : d;\n");
@@ -3446,39 +3441,6 @@ export default class {
       expect(stdout).toBe('["m2","_m2"]\n');
       expect(exitCode).toBe(0);
     });
-
-    it.each([
-      "namespace a { export let x = 1; export function f(a) { return x } } report(a.f({ x: 0 }))",
-      "namespace a { export let x = 0; export function f(a) { x++ } } a.f({ x: 5 }); report(a.x)",
-      "namespace a { export let x = 1; export function f() { { const a = { x: 0 }; return [a, x][1] } } } report(a.f())",
-      "namespace a { export let x = 1; export function f() { { var a } return x } } report(a.f())",
-      "namespace a { export let x = 1; try { throw 0 } catch (a) { report(x) } }",
-      "namespace a { export let x = 1; export const f = function a() { return x } } report(a.f())",
-      "namespace a { export let x = 1; export const K = class a { static y = x } } report(a.K.y)",
-      "namespace a { export let x = 1; export function f(a, _a) { return x } } report(a.f(0, 0))",
-      "namespace a { export let x = 1; export namespace b.a { report(x) } }",
-      "namespace a { export let x = 1; export namespace a { export let a = x } } report(a.a.a)",
-      "namespace a { for (var a of [0]); export function f() { return 1 } } report(a.f())",
-      "namespace a { export let x = 1 } namespace a { export function f(a) { return x } } report(a.f({ x: 0 }))",
-      "namespace a { export let x = 1 } namespace a.a.a { report(x) }",
-      "let _a = 1; namespace a { export let a = _a } report(a.a)",
-      "let _a = 1; namespace a { export let x = 0; export function f(a) { return x + _a } } report(a.f())",
-      "enum a { x = [0].length, y = (a => x)({ x: 0 }) } report(a.y)",
-      "enum a { x = [0].length, y = (a => x)({ x: 0 }), z = a.y } report(a.z)",
-      "enum a { x = [0].length } enum a { y = (a => x)({ x: 0 }) } report(a.y)",
-      "enum a { a = [0].length, y = (_a => a)({ a: 0 }) } report(a.y)",
-      "let _a = 1; enum a { a, y = _a } report(a.y)",
-    ])("closure argument beside another binding of its name: %s", code => {
-      for (const out of [ts.parsed(code), ts.parsedMin(code)]) {
-        let reported;
-        new Function("report", out)(value => (reported = value));
-        expect(reported).toBe(1);
-      }
-    });
-
-    it("namespace argument keeps its name beside a binding that no export is read under", () => {
-      expect(ts.parsed("namespace a { export function f(a) { return a } }")).toContain("((a) => {");
-    });
   });
 
   describe("exports.replace", () => {
@@ -5782,17 +5744,6 @@ console.log(foo, array);
       );
     });
 
-    it("leaves constructors that a with statement can shadow", () => {
-      const transpiler = new Bun.Transpiler({ loader: "js", minify: { syntax: true } });
-      const code = transpiler.transformSync(
-        "with (scope) result = [new Array(1, 2), new Object(), new Error(), (new Set(), 0)];",
-      );
-      const made = [];
-      const fake = name => class { constructor() { made.push(name); } }; // prettier-ignore
-      new Function("scope", "result", code)({ Array: fake("A"), Object: fake("O"), Error: fake("E"), Set: fake("S") });
-      expect(made).toEqual(["A", "O", "E", "S"]);
-    });
-
     it("constant folding scopes", () => {
       var transpiler = new Bun.Transpiler({
         inline: true,
@@ -5907,26 +5858,6 @@ console.log(foo, array);
       check("let x = fn(); return x || arg0", "return fn() || arg0;");
       check("let x = fn(); return [x]", "return [fn()];");
     });
-
-    it.each([{}, { syntax: true }, { restructure: true }])(
-      "keeps the this of a call in a with statement %j",
-      minify => {
-        const transpiler = new Bun.Transpiler({ loader: "js", inline: true, minify });
-        const run = body =>
-          new Function("scope", transpiler.transformSync(`function f() { with (scope) { ${body} } }`) + "; return f()")(
-            {
-              m() {
-                "use strict";
-                return typeof this;
-              },
-            },
-          );
-        expect(run("return [m(), (m)(), m?.(), m``]")).toEqual(Array(4).fill("object"));
-        expect(run("return [(0, m)(), (true ? m : 0)(), (null ?? m)(), (0, m)``]")).toEqual(Array(4).fill("undefined"));
-        expect(run("const a = m; return a()")).toBe("undefined");
-        expect(run("const a = m; return a``")).toBe("undefined");
-      },
-    );
 
     it("comma operator transforms", () => {
       const expectPrinted = (code, out) => {
@@ -6125,20 +6056,8 @@ console.log(foo, array);
       expectPrinted("x + 'a' + 'b'", 'x + "ab"');
       expectPrinted("x + 'a' + 'bc'", 'x + "abc"');
       expectPrinted("x + 'ab' + 'c'", 'x + "abc"');
-      // x is converted to a primitive before y is called
-      expectPrinted("x + 'a' + `b${y()}`", 'x + "a" + `b${y()}`');
-      expectPrinted("x + `${y()}` + `${y()}`", "x + `${y()}` + `${y()}`");
-      expectPrinted("x + '' + typeof y()", 'x + "" + typeof y()');
-      expectPrinted("x + z + 'a' + `b${y()}`", "x + z + `ab${y()}`");
-      expectPrinted("typeof x + 'a' + `b${y()}`", "typeof x + `ab${y()}`");
-      expectPrinted("x + `${y()}` + 'a' + 1", "x + `${y()}a1`");
       expectPrinted("'a' + 1", '"a1"');
       expectPrinted("x * 'a' + 'b'", 'x * "a" + "b"');
-
-      // the flags of a regular expression are sorted
-      expectPrinted("/a/gi + ''", '"/a/gi"');
-      expectPrinted("/a/ig + ''", '/a/ig + ""');
-      expectPrinted("'' + /a/yg", '"" + /a/yg');
 
       // rope string push another rope string
       expectPrinted("'a' + ('b' + 'c') + 'd'", '"abcd"');

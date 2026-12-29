@@ -243,12 +243,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) symbols: ListManaged<'a, js_ast::Symbol<'a>>,
     pub(crate) ts_use_counts: List<'a, u32>,
     /// How many of the `ts_use_counts` of an import item come from `emitDecoratorMetadata`.
-    /// It also has the constants that are read there.
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
-    /// What the types that `emitDecoratorMetadata` reads were bound to in the parse pass.
-    pub(crate) is_named_by_metadata_type: SymbolSet,
-    /// What an `import a = b.c` declares.
-    pub(crate) is_import_equals: SymbolSet,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -2317,23 +2312,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.note_import_use(ref_, used_as);
                 return self.new_expr(E::ImportIdentifier::new(ident.ref_), loc);
             }
-        } else if TYPESCRIPT
-            && let symbol = &self.symbols[ref_.inner_index() as usize]
-            && symbol.kind != js_ast::symbol::Kind::Import
-            && let Some(alias) = &symbol.namespace_alias
-        {
-            // "namespace a { export let b } namespace a { b = 1 }"
-            let (ns_ref, name) = (alias.namespace_ref, symbol.original_name);
-            self.record_usage(ns_ref);
-            return self.new_expr(
-                E::Dot {
-                    target: Expr::init_identifier(ns_ref, loc),
-                    name: name.into(),
-                    name_loc: loc,
-                    ..Default::default()
-                },
-                loc,
-            );
         }
 
         // Substitute an EImportIdentifier now if this is an import item
@@ -2382,7 +2360,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(ns_ref) = self.is_exported_inside_namespace.get(&ref_).copied() {
                 let name = self.symbols[ref_.inner_index() as usize].original_name;
 
-                self.rename_namespace_arg_if_shadowed(ns_ref);
                 self.record_usage(ns_ref);
                 let target = self.new_expr(E::Identifier::init(ns_ref), loc);
                 let prop = self.new_expr(
@@ -3650,14 +3627,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         );
     }
 
-    /// "./foo.js" => "import_foo"
-    pub(crate) fn import_namespace_name(&self, path: &[u8]) -> &'a [u8] {
-        let base = fs::PathName::init(path).non_unique_name_string_base();
-        bun_alloc::arena_format!(in self.arena, "import_{}", bun_core::fmt::fmt_identifier(base))
-            .into_bump_str()
-            .as_bytes()
-    }
-
     pub(crate) fn process_import_statement(
         &mut self,
         stmt_: S::Import,
@@ -3815,7 +3784,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // TODO: not sure how to handle macro remappings for namespace imports
         } else {
-            let name = self.import_namespace_name(path.text);
+            let path_name = fs::PathName::init(path.text);
+            let name: &'a [u8] = bun_alloc::arena_format!(
+                in self.arena,
+                "import_{}",
+                bun_core::fmt::fmt_identifier(path_name.non_unique_name_string_base())
+            )
+            .into_bump_str()
+            .as_bytes();
             stmt.namespace_ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
             VecExt::append(&mut self.current_scope.generated, stmt.namespace_ref);
         }
@@ -4134,7 +4110,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         exported_members: &mut js_ast::TSNamespaceMemberMap,
         binding: Binding,
-        data: js_ast::ts::Data,
     ) {
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
@@ -4145,19 +4120,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     name,
                     js_ast::TSNamespaceMember {
                         loc: binding.loc,
-                        data,
+                        data: js_ast::ts::Data::Property,
                     },
                 );
-                self.ref_to_ts_namespace_member.insert(id.r#ref, data);
+                self.ref_to_ts_namespace_member
+                    .insert(id.r#ref, js_ast::ts::Data::Property);
             }
             js_ast::b::B::BObject(obj) => {
                 for prop in obj.properties.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.value, data);
+                    self.define_exported_namespace_binding(exported_members, prop.value);
                 }
             }
             js_ast::b::B::BArray(obj) => {
                 for prop in obj.items.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.binding, data);
+                    self.define_exported_namespace_binding(exported_members, prop.binding);
                 }
             }
         }
@@ -6583,44 +6559,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// `namespace a { export let b; function f(a) { b } }`: without a renamer, `a.b` would read the parameter.
-    #[inline(never)]
-    pub(crate) fn rename_namespace_arg_if_shadowed(&mut self, arg_ref: Ref) {
-        if self.will_use_renamer() {
-            return;
-        }
-        let name = self.load_name_from_ref(arg_ref);
-        let hash = Scope::get_member_hash(name);
-        let is_shadowed = self.open_scopes().find_map(|scope| {
-            if (scope.get_member_with_hash(name, hash)).is_some_and(|it| it.ref_ != arg_ref) {
-                return Some(true);
-            }
-            let ts = scope.ts_namespace.as_ref()?;
-            (ts.arg_ref == arg_ref).then_some(false)
-        });
-        if is_shadowed == Some(true) {
-            let renamed = self.temp_var_name(name);
-            self.symbols[arg_ref.inner_index() as usize].original_name = renamed;
-        }
-    }
-
-    /// `let _a; namespace a { export let a = _a }`: without a renamer, an argument `_a` would be read in its place.
-    fn rename_namespace_arg_if_it_shadows(&mut self, name_ref: Ref, arg_ref: Ref) {
-        let name = self.load_name_from_ref(arg_ref);
-        if self.will_use_renamer() || name == self.load_name_from_ref(name_ref) {
-            return;
-        }
-        let shadows = self.open_scopes().any(|scope| {
-            scope.members.contains_key(name)
-                || (scope.ts_namespace.as_ref())
-                    .is_some_and(|ts| self.load_name_from_ref(ts.arg_ref) == name)
-        });
-        if shadows {
-            let renamed = self.temp_var_name(name);
-            self.symbols[arg_ref.inner_index() as usize].original_name = renamed;
-        }
-    }
-
     // Large TS namespace/enum lowering body — cold for already-transpiled JS.
     #[cold]
     #[inline(never)]
@@ -6639,7 +6577,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let name_ref = js_ast::symbol::follow_symbols(&self.symbols, original_name_ref);
         let symbol_kind = self.symbols[name_ref.inner_index() as usize].kind;
         let arena = self.arena;
-        self.rename_namespace_arg_if_it_shadows(name_ref, arg_ref);
 
         // Make sure to only emit a variable once for a given namespace, since there
         // can be multiple namespace blocks for the same namespace
@@ -6930,106 +6867,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
         // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
-        if (self.options.bundle && self.is_import_item.contains(ref_))
-            // "import a = b.c" declares a constant.
-            || self.symbols[ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
-        {
+        if self.options.bundle && self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
-    }
-
-    /// The lookup of a name missed a declaration below its class, which so lacks this use.
-    /// It counts where a type below names it too: without that, an import of a type would stop linking.
-    fn count_use_of_name_declared_below(&mut self, ref_: Ref) {
-        if (self.symbols[ref_.inner_index() as usize].namespace_alias).is_some() {
-            return;
-        }
-        let name = self.load_name_from_ref(ref_);
-        let hash = js_ast::scope::Members::hash(name);
-        let declared = (self.open_scopes())
-            .find_map(|scope| scope.get_member_with_hash(name, hash))
-            .map(|member| member.ref_);
-        if let Some(declared) = declared
-            && declared != ref_
-            && self.is_named_by_metadata_type.contains(declared)
-        {
-            self.ts_use_counts[declared.inner_index() as usize] += 1;
-            self.note_metadata_use(declared);
-            if !self.is_control_flow_dead {
-                self.symbols[declared.inner_index() as usize].use_count_estimate += 1;
-            }
-        }
-    }
-
-    /// `namespace a { function f() { class C { @d e: B } } import B = g.B }`: the parse pass had not seen `B` yet.
-    fn use_alias_declared_below(&mut self, ref_: Ref) -> Option<Ref> {
-        let name = self.load_name_from_ref(ref_);
-        let (scope, alias) =
-            (self.open_scopes()).find_map(|scope| Some((scope, scope.members.get(name)?.ref_)))?;
-        // At the top level it stays unused, or an import of a type that it starts with would stop linking.
-        if alias == ref_ || scope.ts_namespace.is_none() || !self.is_import_equals.contains(alias) {
-            return None;
-        }
-        self.record_usage(alias);
-        self.note_metadata_use(alias);
-        Some(alias)
-    }
-
-    /// `namespace a { export class B {} } namespace a { class C { @d e: B } }` reads `a.B`.
-    fn serialize_export_of_namespace(&mut self, root: Ref, members: &[Ref]) -> Option<Expr> {
-        use js_ast::ts::Data;
-        let name = self.load_name_from_ref(root);
-        let hash = Scope::get_member_hash(name);
-        let (arg_ref, data) = self.open_scopes().find_map(|scope| {
-            if let Some(member) = scope.get_member_with_hash(name, hash)
-                && !self.is_exported_inside_namespace.contains_key(&member.ref_)
-            {
-                return Some(None);
-            }
-            let ts = scope.ts_namespace.as_ref()?;
-            let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
-            let data = exported.get(name)?.data;
-            (data.is_enum() == ts.is_enum_scope).then_some(Some((ts.arg_ref, data)))
-        })??;
-        let loc = bun_ast::Loc::EMPTY;
-        let no = Expr::init_identifier(self.find_symbol(loc, b"Object").r#ref, loc);
-        let (mut data, mut unknown_members) = (data, members);
-        while let (Data::Namespace(map), [member, rest @ ..]) = (data, unknown_members)
-            && let Some(member) = (*map).get(self.load_name_from_ref(*member))
-        {
-            (data, unknown_members) = (member.data, rest);
-        }
-        match data {
-            Data::Class | Data::Alias | Data::Namespace(_) => {}
-            // It's merged with a namespace.
-            Data::Function if !unknown_members.is_empty() => {}
-            // A type can have the name of a variable or a function.
-            _ => return Some(no),
-        }
-        self.rename_namespace_arg_if_shadowed(arg_ref);
-        self.record_usage(arg_ref);
-
-        // `typeof a.B?.C === "function" && a.B?.C?.prototype ? a.B?.C : Object`
-        let dot = |target, name: &[u8], optional_chain| E::Dot {
-            target,
-            name: name.into(),
-            name_loc: loc,
-            optional_chain,
-            ..Default::default()
-        };
-        let optional = Some(js_ast::OptionalChain::Start);
-        let mut yes = self.new_expr(dot(Expr::init_identifier(arg_ref, loc), name, None), loc);
-        for &member in members {
-            yes = self.new_expr(dot(yes, self.load_name_from_ref(member), optional), loc);
-        }
-        let test = E::Binary {
-            op: js_ast::OpCode::BinLogicalAnd,
-            left: self.check_type_of_helper(yes, b"function"),
-            right: self.new_expr(dot(yes, b"prototype", optional), loc),
-        };
-        let test = self.new_expr(test, loc);
-        Some(self.new_expr(E::If { test, yes, no }, loc))
     }
 
     /// Unlike `find_symbol`, this has no side effects.
@@ -7093,14 +6934,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
-                if let Some(export) = self.serialize_export_of_namespace(ref_, &[]) {
-                    return export;
-                }
-                if let Some(alias) = self.use_alias_declared_below(ref_) {
-                    let alias = Expr::init_identifier(alias, bun_ast::Loc::EMPTY);
-                    return self.maybe_defined_helper(alias);
-                }
-                self.count_use_of_name_declared_below(ref_);
                 self.record_usage(ref_);
                 self.note_metadata_use(ref_);
                 let e = if self.is_import_item.contains(ref_) {
@@ -7123,16 +6956,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some((&root, members)) = refs.split_first() else {
                     return ident!(b"Object");
                 };
-                if let Some(export) = self.serialize_export_of_namespace(root, members) {
-                    return export;
-                }
-                self.count_use_of_name_declared_below(root);
                 let mut value = Expr::init_identifier(root, loc);
-                if let Some(alias) = self.use_alias_declared_below(root) {
-                    value = Expr::init_identifier(alias, loc);
-                } else if self.is_import_equals.contains(root) {
-                    self.record_usage(root);
-                } else if self.is_import_item.contains(root) {
+                if self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
                     value = self.new_expr(E::ImportIdentifier::new(root), loc);
@@ -7820,21 +7645,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if (hook_call.args.len_u32() as usize) <= arg_index {
                     break 'hash_arg;
                 }
-                let args = hook_call.args.slice();
-                let arg = args[arg_index];
+                let arg = hook_call.args.slice()[arg_index];
                 arg.data.write_to_hasher(&mut ctx.hasher, &self.symbols);
-
-                // That leaves out objects, calls and functions. An inlined value is written elsewhere.
-                let call = hook_call.target.loc.start..=hook_call.close_paren_loc.start;
-                let end = (args.get(arg_index + 1).map(|next| next.loc))
-                    .filter(|next| call.contains(&next.start))
-                    .unwrap_or(hook_call.close_paren_loc);
-                if !arg.is_primitive_literal()
-                    && call.contains(&arg.loc.start)
-                    && let Some(text) = self.source.contents.get(arg.loc.i()..end.i())
-                {
-                    ctx.hasher.update(strings::trim_right(text, b" \t\r\n,"));
-                }
             }
         } else {
             match &hook_call.target.data {
@@ -8155,12 +7967,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 part.stmts = bun_ast::StoreSlice::new_mut(result.stmts);
                 if part.stmts.is_empty() {
                     continue;
-                }
-
-                // Nothing links these to what they imported, which would become "Foo2" if they got the name first.
-                if !result.removed_names.is_empty() {
-                    let mut removed = result.removed_names.iter().peekable();
-                    (part.declared_symbols).retain(|ref_| removed.next_if_eq(&&ref_).is_none());
                 }
 
                 if self.module_scope().contains_direct_eval && part.declared_symbols.len() > 0 {
@@ -8851,8 +8657,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),
-            is_named_by_metadata_type: Default::default(),
-            is_import_equals: Default::default(),
             exports_ref: Ref::NONE,
             require_ref: Ref::NONE,
             leaves_out_var_require: false,

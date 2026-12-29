@@ -78,7 +78,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(*stmt);
             }
 
-            StmtData::SEnum(mut sr) if TYPESCRIPT => {
+            StmtData::SEnum(mut sr) => {
                 Self::s_enum(p, stmts, stmt, &mut *sr, was_after_after_const_local_prefix)
             }
             StmtData::SLocal(mut sr) => {
@@ -109,10 +109,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             StmtData::SForOf(mut sr) => Self::s_for_of(p, stmts, stmt, &mut *sr),
             StmtData::STry(mut sr) => Self::s_try(p, stmts, stmt, &mut *sr),
             StmtData::SSwitch(mut sr) => Self::s_switch(p, stmts, stmt, &mut *sr),
-            StmtData::SNamespace(mut sr) if TYPESCRIPT => {
-                Self::s_namespace(p, stmts, stmt, &mut *sr)
-            }
-            StmtData::SEnum(_) | StmtData::SNamespace(_) => unreachable!(),
+            StmtData::SNamespace(mut sr) => Self::s_namespace(p, stmts, stmt, &mut *sr),
 
             // Only used by the bundler for lazy export ASTs.
             StmtData::SLazyExport(_) => unreachable!(),
@@ -2149,47 +2146,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// "typeof Enum['Previous'] === 'number' ? Enum['Previous'] + 1 : void 0"
-    fn number_after_enum_member(
-        &mut self,
-        arg: Ref,
-        previous: &'a [u8],
-        loc: bun_ast::Loc,
-    ) -> Expr {
-        let [tested, counted] = [(); 2].map(|()| {
-            self.record_usage(arg);
-            let index = E::String::init_re_encode_utf8(previous, self.arena);
-            let read = E::Index {
-                target: Expr::init_identifier(arg, loc),
-                index: self.new_expr(index, loc),
-                optional_chain: None,
-                is_import_property_use: false,
-            };
-            self.new_expr(read, loc)
-        });
-        let type_of = E::Unary {
-            op: js_ast::OpCode::UnTypeof,
-            value: tested,
-            flags: E::UnaryFlags::empty(),
-        };
-        let is_number = E::Binary {
-            op: js_ast::OpCode::BinStrictEq,
-            left: self.new_expr(type_of, loc),
-            right: self.new_expr(E::String::init(b"number"), loc),
-        };
-        let sum = E::Binary {
-            op: js_ast::OpCode::BinAdd,
-            left: counted,
-            right: self.new_expr(E::Number::new(1.0), loc),
-        };
-        let choice = E::If {
-            test: self.new_expr(is_number, loc),
-            yes: self.new_expr(sum, loc),
-            no: self.new_expr(E::Undefined {}, loc),
-        };
-        self.new_expr(choice, loc)
-    }
-
     fn s_enum(
         p: &mut Self,
         stmts: &mut StmtList<'a>,
@@ -2232,10 +2188,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // without initializers are initialized to undefined.
         let mut next_numeric_value: Option<f64> = Some(0.0);
 
-        // The previous member, if its value is only known at run time. tsc knows
-        // it in "const base = 1; enum Foo { A = base, B }".
-        let mut computed_member: Option<&'a [u8]> = None;
-
         let mut value_exprs: BumpVec<'a, Expr> = BumpVec::with_capacity_in(values.len(), p.arena);
 
         let mut all_values_are_pure = true;
@@ -2257,7 +2209,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let name: &'a [u8] = value.name.slice();
 
             let mut has_string_value = false;
-            let previous_computed_member = computed_member.take();
             if let Some(enum_value) = value.value {
                 next_numeric_value = None;
 
@@ -2297,8 +2248,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => {
                         if visited.known_primitive() == js_ast::expr::PrimitiveType::String {
                             has_string_value = true;
-                        } else {
-                            computed_member = Some(name);
                         }
 
                         if !p.expr_can_be_removed_if_unused(&visited) {
@@ -2316,9 +2265,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 p.ref_to_ts_namespace_member
                     .insert(value.ref_, js_ast::ts::Data::EnumNumber(num));
-            } else if let Some(previous) = previous_computed_member {
-                value.value = Some(p.number_after_enum_member(data.arg, previous, value.loc));
-                computed_member = Some(name);
             } else {
                 value.value = Some(p.new_expr(E::Undefined {}, value.loc));
             }
@@ -2444,8 +2390,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.enclosing_namespace_arg_ref = Some(data.arg);
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Entry, stmt.loc);
         p.record_declared_symbol(data.arg);
-        // A `var` in a block became a member after the argument was named.
-        p.rename_namespace_arg_if_shadowed(data.arg);
         p.visit_stmts_and_prepend_temp_refs(&mut prepend_list, &mut prepend_temp_refs);
         p.pop_scope();
         p.enclosing_namespace_arg_ref = old_enclosing_namespace_arg_ref;

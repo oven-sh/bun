@@ -526,13 +526,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if opts.ts_decorators.len() > 0 {
                     decorators = p.written_class_decorators();
 
-                    // A "declare" field or class gets no metadata
-                    if property.kind != js_ast::g::PropertyKind::Declare
-                        && !class_opts.is_type_script_declare
-                    {
-                        p.record_metadata_use(property.ts_metadata);
-                    }
-
                     // Forbid decorators on class constructors
                     if let Some(key) = property.key {
                         if let js_ast::expr::Data::EString(str_) = &key.data {

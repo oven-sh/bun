@@ -1352,17 +1352,6 @@ void JSCommonJSModule::forgetCompiledModulesAmongChildren()
     recordsBesideModuleObjects().find(this)->value.compiledModulesAmongChildren.clear();
 }
 
-// For a Proxy or the global object of a node:vm context the lookup is the read. A name whose read throws is not exported.
-static bool lookUpExport(JSC::JSGlobalObject* globalObject, JSObject* exports, const Identifier& name, PropertySlot& slot)
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    bool has = exports->getPropertySlot(globalObject, name, slot);
-    if (!scope.exception()) [[likely]]
-        return has;
-    TRY_CLEAR_EXCEPTION(scope, false);
-    return false;
-}
-
 JSCommonJSModule::~JSCommonJSModule()
 {
     if (!hasRecordBesideCell) [[likely]]
@@ -1462,7 +1451,7 @@ void populateESMExports(
                         continue;
 
                     JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
-                    auto has = lookUpExport(globalObject, exports, property, slot);
+                    auto has = exports->getPropertySlot(globalObject, property, slot);
                     RETURN_IF_EXCEPTION(scope, );
                     if (!has) continue;
 
@@ -1505,7 +1494,7 @@ void populateESMExports(
                     continue;
 
                 JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
-                auto has = lookUpExport(globalObject, exports, property, slot);
+                auto has = exports->getPropertySlot(globalObject, property, slot);
                 RETURN_IF_EXCEPTION(scope, );
                 if (!has) continue;
 

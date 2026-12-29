@@ -113,8 +113,7 @@ fn alias_evaluation(hir: &File<'_>, bound: &Bound<'_>, alias: ImportEqualsId) ->
         Parent::None => AliasEvaluation::Never,
         Parent::File if !import.flags.contains(Flags::EXPORT) => AliasEvaluation::WhenUsed,
         Parent::Module(namespace) => match bound.makes_namespace_object(hir, namespace) {
-            true if import.flags.contains(Flags::EXPORT) => AliasEvaluation::Always,
-            true => AliasEvaluation::WhenUsed,
+            true => AliasEvaluation::Always,
             false => AliasEvaluation::Never,
         },
         _ => AliasEvaluation::Always,

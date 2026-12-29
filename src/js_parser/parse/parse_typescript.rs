@@ -26,9 +26,6 @@ use bun_core::strings;
 fn clone_ts_member_data(d: &TSNamespaceMemberData) -> TSNamespaceMemberData {
     match d {
         TSNamespaceMemberData::Property => TSNamespaceMemberData::Property,
-        TSNamespaceMemberData::Function => TSNamespaceMemberData::Function,
-        TSNamespaceMemberData::Class => TSNamespaceMemberData::Class,
-        TSNamespaceMemberData::Alias => TSNamespaceMemberData::Alias,
         TSNamespaceMemberData::Namespace(m) => TSNamespaceMemberData::Namespace(*m),
         TSNamespaceMemberData::EnumNumber(n) => TSNamespaceMemberData::EnumNumber(*n),
         TSNamespaceMemberData::EnumString(s) => TSNamespaceMemberData::EnumString(*s),
@@ -309,11 +306,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             fn_name,
                             TSNamespaceMember {
                                 loc: locref.loc,
-                                data: TSNamespaceMemberData::Function,
+                                data: TSNamespaceMemberData::Property,
                             },
                         );
                         p.ref_to_ts_namespace_member
-                            .insert(ref_, TSNamespaceMemberData::Function);
+                            .insert(ref_, TSNamespaceMemberData::Property);
                     }
                 }
                 StmtData::SClass(class) => {
@@ -325,11 +322,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             class_name,
                             TSNamespaceMember {
                                 loc: locref.loc,
-                                data: TSNamespaceMemberData::Class,
+                                data: TSNamespaceMemberData::Property,
                             },
                         );
                         p.ref_to_ts_namespace_member
-                            .insert(ref_, TSNamespaceMemberData::Class);
+                            .insert(ref_, TSNamespaceMemberData::Property);
                     }
                 }
                 StmtData::SNamespace(ns) => {
@@ -368,15 +365,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 StmtData::SLocal(local) => {
                     if local.is_export {
-                        let data = match local.origin.is_ts_import_equals() {
-                            true => TSNamespaceMemberData::Alias,
-                            false => TSNamespaceMemberData::Property,
-                        };
                         for decl in local.decls.slice() {
                             p.define_exported_namespace_binding(
                                 &mut exported_members,
                                 decl.binding,
-                                data,
                             );
                         }
                     }
@@ -565,7 +557,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let ref_ = p.declare_symbol(SymbolKind::Constant, default_name_loc, default_name);
-        p.is_import_equals.insert(ref_);
         let binding = p.b(B::Identifier { r#ref: ref_ }, default_name_loc);
         let decls = G::DeclList::init_one(G::Decl {
             binding,

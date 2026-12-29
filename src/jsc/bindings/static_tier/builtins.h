@@ -362,7 +362,11 @@ SHORTCUT(array_sort) {
   if (is_changeable(self) && is_tagged(a, FUNCTION_TAG, FUNCTION_TAG) && is_in_part(INFO(a)->direct + 1) && INFO(a)->kind()->direction && LEN(self) > 1) TAIL sort_numbers(f, self, a, b, c, d);
   NEED(is_changeable(self) && (a ? is_callable(a) : LEN(self) < 256));
   if (a && LEN(self) > 1) TAIL sort_by_function(f, self, a, b, c, d);
-  for (u32 n = 0; LEN(self) > 1 && n < LEN(self); n++) NEED(is_text(ELEMENT(self, n)));
+  for (u32 n = 0; LEN(self) > 1 && n < LEN(self); n++) {
+    V s = ELEMENT(self, n);
+    NEED(is_text(s));
+    flatten_in_turn(V_P(s));
+  }
   if (LEN(self) < 2) return self;
   // The first characters, above the reference, mostly decide.
   u64 keys[256], count = LEN(self), wide = 0;
@@ -463,6 +467,16 @@ MAKER(array_flat) {
       if (V value = nests ? ELEMENT(item, at) : item; value != HOLE) ELEMENT(out, LEN(out)++) = value;
   return out;
 }
+// Each item of its length may be a rope.
+template<B wants_index> OUTLINE V array_search_long_text(SIX) {
+  for (u32 n = 0; n < LEN(self); n++) {
+    V item = ELEMENT(self, n);
+    if (!is_text(item) || LEN(item) != LEN(a)) continue;
+    if (str_equals(V_P(a), V_P(item))) return wants_index ? f64_V(n) : 3;
+    collect_between_items();
+  }
+  return wants_index ? f64_V(-1) : 2;
+}
 template<B wants_index> OUTLINE V array_search_any(SIX) {
   NEED(is_regular(self) && !b);
   if (!a && !wants_index) {
@@ -474,6 +488,7 @@ template<B wants_index> OUTLINE V array_search_any(SIX) {
     i64 at = dyn_find(V_P(self), a, 0, 1);
     return wants_index ? f64_V(at) : boolean(at >= 0);
   }
+  if (!is_unique && is_text(a) && UNLIKELY(LEN(a) > MAX_COPIED)) TAIL array_search_long_text<wants_index>(f, self, a, b, c, d);
   for (u32 n = 0; n < LEN(self); n++)
     if (V item = ELEMENT(self, n); is_unique ? item == a : wants_index ? part_seq(a, item) : same_value_zero(a, item)) return wants_index ? f64_V(n) : 3;
   return wants_index ? f64_V(-1) : 2;

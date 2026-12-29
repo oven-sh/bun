@@ -72,7 +72,7 @@ struct JSONWriter {
   }
   [[gnu::noinline]] P any_string(P at, P s) {
     // A compressed one stays as it is.
-    if (is_rope(s) && !is_compressed(s)) flatten(s);
+    if (is_rope(s) && !is_compressed(s)) flatten_in_turn(s);
     return *at = '"', *(at = characters(at + 1, s)) = '"', at + 1;
   }
   ALWAYS_INLINE P string(P at, P s) {

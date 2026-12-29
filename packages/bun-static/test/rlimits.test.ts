@@ -281,6 +281,37 @@ describe.skipIf(!hasTier || isASAN)("repetitions that are read one after another
   });
 });
 
+describe.skipIf(!hasTier || isASAN).each([MODES.open, MODES["in parts"]])("so do many at once, with %s", flag => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  const reads = {
+    sort: "texts.reverse().sort()[0] === others[0]",
+    toSorted: "texts.toSorted()[0] === others[0]",
+    includes: "!texts.includes(absent)",
+    deepEquals: "Bun.deepEquals(texts, others)",
+    Set: "new Set(texts).size === texts.length",
+    Map: "new Map(pairs).size === texts.length",
+    fromEntries: "Object.keys(Object.fromEntries(pairs)).length === texts.length",
+    groupBy: "Map.groupBy(texts, s => s).size === texts.length",
+    stringify: "JSON.stringify(texts).length > 4e7",
+  };
+  const source = `
+    const [name, size] = process.argv.slice(2), make = n => (1e8 + n + "-").repeat(size / 10), absent = make(9e7), ballast = [];
+    const texts = Array.from({ length: 5e7 / size }, (_, n) => make(n)), others = texts.map((_, n) => make(n)), pairs = texts.map(s => [s, ""]);
+    const reads = { ${Object.entries(reads).map(([name, read]) => `${name}: () => ${read}`)} };
+    for (const megabytes of [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    ballast.fill(null);
+    console.log(reads[name]());`;
+  beforeAll(async () => void (cwd = await build(source, flag)), 600_000);
+  afterAll(() => cwd[Symbol.dispose]());
+
+  test.concurrent.each(Object.keys(reads))("%s", async name => {
+    for (const size of [3e3, 5e4, 9e5]) expect(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
+  });
+});
+
 // Under stress, half of them would share their text, and a later read could not throw.
 test.skipIf(!hasTier || isASAN)("an edit that does not fit in a full heap throws", async () => {
   using cwd = await build(

@@ -54,3 +54,8 @@ RARE UNSANITIZED B collect_on_return(u32 reason) {
 #endif
   return innermost;
 }
+[[clang::preserve_most]] RARE void collect_before_return(void) {
+  if (collections == collections_at_detour && !(detour_reason & (IF_NEW | BEFORE_CELL))) collect(detour_reason);
+}
+// For an operation that reads many ropes, and may collect between them. The way back would be too late for all that follow. The detour then has nothing left to do.
+INLINE void collect_between_items(void) { if (UNLIKELY(detoured_address)) collect_before_return(); }

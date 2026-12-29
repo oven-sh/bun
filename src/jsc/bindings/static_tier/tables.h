@@ -377,7 +377,7 @@ template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   if (home == IN_REGION && count <= MAX_UNINDEXED) set_field(o, 0, empty_table<home>(kind, MAX_UNINDEXED << width));
   else if (!is_copy && count > 4) rebuild_table(o, kind, i64_min(count, 1024));
   if (is_copy) return copy_table<kind>(o, a);
-  for (u32 n = 0; n < LEN(items); n++)
+  for (u32 n = 0; n < LEN(items); n++, collect_between_items())
     if (V item = element_or_undefined(items, n); width ? !put_entry(o, kind, element_or_undefined(item, 0), element_or_undefined(item, 1)) : (UNLIKELY(n >> 16) && is_stuck(FIELD(o, 0), item)) || !put_entry(o, kind, item, 0)) {
       too_long();
       PROPAGATE;
@@ -403,7 +403,7 @@ MAKER(from_entries) {
   NEED(is_usual(a) && has_only_pairs(a));
   for (u32 n = 0; n < LEN(a); n++) NEED(is_text(ELEMENT(ELEMENT(a, n), 0)) || V_is_number(ELEMENT(ELEMENT(a, n), 0)));
   V o = new_object<home>(REALM->empty_shape, std::clamp(+LEN(a), 4u, 96u), with());
-  for (u32 n = 0; n < LEN(a); n++) put_member(o, ELEMENT(ELEMENT(a, n), 0), element_or_undefined(ELEMENT(a, n), 1));
+  for (u32 n = 0; n < LEN(a); n++, collect_between_items()) put_member(o, ELEMENT(ELEMENT(a, n), 0), element_or_undefined(ELEMENT(a, n), 1));
   return o;
 }
 template<TableKind kind> static V owned_table(SIX) {

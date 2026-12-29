@@ -24,6 +24,8 @@ INLINE void flatten_first(auto s) {
   if (UNLIKELY(is_rope(s))) flatten_rope_first((P)s);
   if (is_rope(s)) __builtin_unreachable();
 }
+// One of many, between which the operation may collect.
+INLINE void flatten_in_turn(P s) { if (UNLIKELY(is_rope(s))) flatten(s), collect_between_items(); }
 #define CHARS(s) (flatten(s), DATA(s))
 
 INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }
@@ -498,7 +500,7 @@ static P str_extend(P a, P b, P own) {
 }
 
 [[clang::preserve_most]] RARE B lacks_room_to_compare(P s, P part) {
-  auto is_plain = [](P s) { return !is_rope(s) || is_sum(s); };
+  auto is_plain = [](P s) { return !is_rope(s) || is_sum(s) || is_repeat(s); };
   auto stays = [](P s) { return is_rope(s) && !flattens_in_place(s); };
   return is_plain(s) && is_plain(part) && cannot_get_pages_for(is_rope(s) * size_when_flat(s) + is_rope(part) * size_when_flat(part) + ROOM_FOR_ERROR) && (stays(s) || stays(part));
 }
@@ -517,7 +519,7 @@ OUTLINE B str_matches_any(P s, P part, i64 at) {
   Sequence window { {}, LEN(part), P_R(DESK.window), IS_WIDE(s) };
   if (UNLIKELY(is_rope(s)) && fills_window(s, at, LEN(part))) s = (P)&window, at = 0;
   if (UNLIKELY(stays_shelved(s) || stays_shelved(part))) return matches_on_shelf(s, part, at);
-  if (UNLIKELY(is_rope(s) || is_rope(part)) && (lacks_room_to_compare(s, part) || (STRESSING && stress.seed && is_sum(s) && !is_rope(part) && !stress.below(4)))) return matches_in_pieces(s, part, at);
+  if (UNLIKELY(is_rope(s) || is_rope(part)) && (lacks_room_to_compare(s, part) || (STRESSING && stress.seed && !is_rope(part) && (is_sum(s) || is_repeat(s)) && !stress.below(4)))) return matches_in_pieces(s, part, at);
   flatten(s), flatten(part);
   if (IS_WIDE(s) == IS_WIDE(part)) return same_bytes(DATA(s) + (at << IS_WIDE(s)), DATA(part), LEN(part) << IS_WIDE(s));
   for (u64 n = 0; n < LEN(part); n += 8)

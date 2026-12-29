@@ -8,6 +8,11 @@
 
 // What either could have without a collection.
 RARE i64 room_under_limit(void) { return look_at_limits(), growth.left + vacate(UNLIMITED, true) + mi_unmap_free_groups(true); }
+// Whether so many bytes would leave too little.
+RARE B would_exhaust_limit(u64 bytes) {
+  if (STRESSING && stress.seed) return !stress.below(4);
+  return look_unless_recent(1_ms), growth.left < 4 * (bytes + LEAST_LEFT) && room_under_limit() < (i64)bytes + LEAST_LEFT;
+}
 // A collection ends the program if it finds no memory for itself, so none of these starts with less.
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
 static i64 needed_to_collect_both(void) {

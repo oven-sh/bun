@@ -1032,6 +1032,8 @@ INLINE B takes_address(JSValue x) {
 
 // From the program
 
+// Whether a limit leaves no room for a copy of a long string.
+INLINE B fits_only_once(u64 bytes) { return UNLIKELY(lean.is_on) && bytes >= (STRESSING ? 2 : 256) << 10 && would_exhaust_limit(bytes); }
 struct Message {
   u64 from { BRIDGE.start }, at { from }, end { BRIDGE.start = BRIDGE.outgoing.size() };
   ~Message() {
@@ -1053,7 +1055,7 @@ struct Message {
       for (auto& entry : all) if (!entry.string && !entry.is_used_by_engine()) forget_long(*(found = &entry));
       // A rope that has just been flattened is a view of all of its owner.
       B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
-      B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
+      B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && (is_much(LEN(s) << IS_WIDE(s)) || fits_only_once((u64)LEN(s) << IS_WIDE(s))));
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);

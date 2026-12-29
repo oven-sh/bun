@@ -56,5 +56,6 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     ]);
     check("a copy that is still in use is not made again", "sameSlice", [31457279900096]);
     check("nothing is collected amid a message of the engine", "views", [0, -1], 400);
+    check("a slice crosses although its copy would not fit", "sliceFitsOnce", [96]);
   });
 });

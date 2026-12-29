@@ -52,6 +52,7 @@ const cases = {
     for (let n = 0; n < back.length; n++) back[n] = engine.at(n);
     return [program.drop(), back.findIndex((array, n) => array[0] !== n)];
   },
+  sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.
   async textOutlivesTwin() {

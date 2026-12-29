@@ -117,7 +117,7 @@ private:
     NEVER_INLINE JSValue readByName(JSObject* frame, ModuleGraphFrameOffset offset) const
     {
         auto& names = WebCore::builtinNames(m_vm);
-        const Identifier* identifiers[] = { &names.storagePublicName(), &m_vm.propertyNames->value, &names.prevPublicName(), &names.maskedPublicName() };
+        const Identifier* identifiers[] = { &names.storagePublicName(), &JSC::Identifiers::valueAtom(), &names.prevPublicName(), &names.maskedPublicName() };
         JSValue value = frame->getDirect(m_vm, *identifiers[offset]);
         return value ? value : jsUndefined();
     }
@@ -299,12 +299,13 @@ extern "C" void Bun__Telemetry__forEachAttribute(JSGlobalObject* globalObject, E
     PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
     if (!readPlainAttributes(vm, object, keys, values)) {
         keys.shrink(0);
+        values.overflowCheckNotNeeded();
         values.clear();
         object->methodTable()->getOwnPropertyNames(object, globalObject, names, DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(scope, );
         for (const Identifier& name : names) {
             JSValue value = object->get(globalObject, name);
-            RETURN_IF_EXCEPTION(scope, );
+            RETURN_IF_EXCEPTION(scope, values.overflowCheckNotNeeded());
             keys.append(name.impl());
             values.append(value);
         }
@@ -323,7 +324,7 @@ extern "C" void Bun__Telemetry__forEachAttribute(JSGlobalObject* globalObject, E
 
 extern "C" BunString Bun__Telemetry__borrowString(EncodedJSValue string)
 {
-    auto* impl = asString(JSValue::decode(string))->tryGetValue().data.impl();
+    auto* impl = asString(JSValue::decode(string))->tryGetValue().data.get();
     return impl ? Bun::toString(impl) : BunString { BunStringTag::Empty };
 }
 
@@ -338,7 +339,7 @@ extern "C" EncodedJSValue Bun__Telemetry__arrayElement(EncodedJSValue encodedArr
     auto* array = uncheckedDowncast<JSArray>(JSValue::decode(encodedArray));
     if (JSValue value = array->tryGetIndexQuickly(index); value || !array->hasSparseMap())
         return JSValue::encode(value);
-    // Where a frozen, sealed or non-extensible array has its elements.
+    // Where a sealed or non-extensible array has its elements, and some frozen ones.
     auto* map = array->butterfly()->arrayStorage()->m_sparseMap.get();
     auto entry = map->find(index);
     if (entry == map->notFound() || entry->get().isGetterSetter())
@@ -387,13 +388,13 @@ static __attribute__((minsize)) String readString(JSGlobalObject* globalObject, 
             value = holder->getDirect(vm, name);
             if (value)
                 break;
-            if (auto* error = name == vm.propertyNames->stack ? dynamicDowncast<ErrorInstance>(holder) : nullptr)
+            if (auto* error = name == JSC::Identifiers::stackAtom() ? dynamicDowncast<ErrorInstance>(holder) : nullptr)
                 RELEASE_AND_RETURN(scope, formatFrames(globalObject, error));
         }
     }
     if (!value || !value.isString())
         return {};
-    RELEASE_AND_RETURN(scope, asString(value)->value(globalObject));
+    RELEASE_AND_RETURN(scope, String { asString(value)->value(globalObject)->get() });
 }
 
 // The type is the `code`, or else the `name`. A primitive has none: it is the message.
@@ -405,18 +406,18 @@ extern "C" __attribute__((minsize)) void Bun__Telemetry__describeError(JSGlobalO
     String type, message, stack;
     if (JSObject* object = error.getObject()) {
         if (auto* domException = dynamicDowncast<Bindgen::Generated::JSDOMException>(object)) {
-            type = domException->m_name->value(globalObject);
+            type = domException->m_name->value(globalObject)->get();
             RETURN_IF_EXCEPTION(scope, );
-            message = domException->m_message->value(globalObject);
+            message = domException->m_message->value(globalObject)->get();
             RETURN_IF_EXCEPTION(scope, );
         } else {
             type = readString(globalObject, object, WebCore::builtinNames(vm).codePublicName(), runsGetters);
             RETURN_IF_EXCEPTION(scope, );
             if (type.isEmpty()) {
-                type = readString(globalObject, object, vm.propertyNames->name, runsGetters);
+                type = readString(globalObject, object, JSC::Identifiers::nameAtom(), runsGetters);
                 RETURN_IF_EXCEPTION(scope, );
             }
-            message = readString(globalObject, object, vm.propertyNames->message, runsGetters);
+            message = readString(globalObject, object, JSC::Identifiers::messageAtom(), runsGetters);
             RETURN_IF_EXCEPTION(scope, );
         }
         if (type.isEmpty())
@@ -428,7 +429,7 @@ extern "C" __attribute__((minsize)) void Bun__Telemetry__describeError(JSGlobalO
         }
         out->type = Bun::toStringRef(type);
         out->message = Bun::toStringRef(message);
-        stack = readString(globalObject, object, vm.propertyNames->stack, runsGetters);
+        stack = readString(globalObject, object, JSC::Identifiers::stackAtom(), runsGetters);
         RETURN_IF_EXCEPTION(scope, );
         out->stack = Bun::toStringRef(stack);
         return;
@@ -561,7 +562,7 @@ extern "C" EncodedJSValue Bun__Telemetry__adoptThenable(JSGlobalObject* globalOb
     // The query of Bun.sql is a Promise that starts in a then() of its own.
     if (auto* promise = dynamicDowncast<JSPromise>(object); promise ? promise->isThenFastAndNonObservable() : isDefinitelyNonThenable(object, globalObject))
         return value;
-    JSValue then = object->get(globalObject, vm.propertyNames->then);
+    JSValue then = object->get(globalObject, JSC::Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (!then.isCallable())
         return value;
@@ -662,7 +663,7 @@ static __attribute__((minsize)) bool isEntryPointOfApi(const String& path)
     return file == "/dist/index.cjs"_s || file == "/dist/index.mjs"_s || file == "/build/src/index.js"_s || file == "/build/esm/index.js"_s || file == "/build/esnext/index.js"_s;
 }
 
-static void collectLoadedCopiesOfApi(Zig::GlobalObject* globalObject, MarkedArgumentBuffer& copies)
+static void collectLoadedCopiesOfApi(Zig::GlobalObject* globalObject, MarkedVector<JSValue>& copies)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -673,7 +674,7 @@ static void collectLoadedCopiesOfApi(Zig::GlobalObject* globalObject, MarkedArgu
         auto* module = dynamicDowncast<JSCommonJSModule>(value);
         if (!module || !key.isString())
             continue;
-        String path = asString(key)->value(globalObject);
+        String path { asString(key)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, );
         if (!isEntryPointOfApi(path))
             continue;
@@ -738,7 +739,7 @@ static Providers providers(Zig::GlobalObject* globalObject)
 static void registerWithLoadedCopiesOfApi(Zig::GlobalObject* globalObject, const Identifier& registryKey)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    MarkedArgumentBuffer copies;
+    MarkedVector<JSValue> copies;
     collectLoadedCopiesOfApi(globalObject, copies);
     RETURN_IF_EXCEPTION(scope, );
     if (copies.isEmpty())
@@ -811,14 +812,14 @@ static constexpr auto versionGetterField = static_cast<JSFunctionWithFields::Fie
 // The key as a Symbol, `true` behind an assignment, or `false` while registerGlobal() is being asked.
 static constexpr auto keyField = static_cast<JSFunctionWithFields::Field>(1);
 
-static Identifier registryKey(VM& vm)
+static Identifier registryKey()
 {
-    return Identifier::fromUid(vm.symbolRegistry().symbolForKey("opentelemetry.js.api.1"_s));
+    return Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"opentelemetry.js.api.1"_si));
 }
 
 static Symbol* registrySymbol(VM& vm)
 {
-    return Symbol::create(vm, static_cast<SymbolImpl&>(*registryKey(vm).impl()));
+    return Symbol::create(vm, static_cast<SymbolImpl&>(*registryKey().impl()));
 }
 
 static JSFunctionWithFields* createAccessorFunction(JSGlobalObject* globalObject, NativeFunction body)
@@ -878,7 +879,7 @@ static __attribute__((minsize)) JSValue versionBehind(JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!logged.isString())
         return jsUndefined();
-    String text = asString(logged)->value(globalObject);
+    String text { asString(logged)->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
     size_t start = text.find(words);
     if (start == notFound)
@@ -889,7 +890,7 @@ static __attribute__((minsize)) JSValue versionBehind(JSGlobalObject* globalObje
         ++end;
     if (end > start && text[end - 1] == '.')
         --end;
-    return jsString(vm, text.substring(start, end - start));
+    return jsString(vm, text.substring(start, end - start).releaseImpl());
 }
 
 static __attribute__((minsize)) JSValue askForVersion(JSFunction* registerGlobal)
@@ -905,7 +906,7 @@ static __attribute__((minsize)) JSValue askForVersion(JSFunction* registerGlobal
         return version;
 
     // An older release only names it when it succeeds, which it does where there is no registry yet.
-    Identifier key = registryKey(vm);
+    Identifier key = registryKey();
     JSValue registry = globalObject->get(globalObject, key);
     RETURN_IF_EXCEPTION(scope, {});
     bool isDeleted = registry.isObject() && JSCell::deleteProperty(globalObject, globalObject, key);
@@ -990,15 +991,15 @@ JSC_DEFINE_HOST_FUNCTION(jsGetApiVersion, (JSGlobalObject * globalObject, CallFr
             JSObject* registry = asObject(getter->getField(registryField));
             registry->methodTable()->defineOwnProperty(registry, globalObject, Identifier::fromString(vm, "version"_s), PropertyDescriptor(version, 0), false);
             RETURN_IF_EXCEPTION(scope, {});
-            if (hasRegistryAccessor(globalObject, registryKey(vm))) {
-                globalObject->methodTable()->defineOwnProperty(globalObject, globalObject, registryKey(vm), PropertyDescriptor(registry, 0), false);
+            if (hasRegistryAccessor(globalObject, registryKey())) {
+                globalObject->methodTable()->defineOwnProperty(globalObject, globalObject, registryKey(), PropertyDescriptor(registry, 0), false);
                 RETURN_IF_EXCEPTION(scope, {});
             }
             return JSValue::encode(version);
         }
     }
     static NeverDestroyed<String> suitsEveryMinor { MAKE_STATIC_STRING_IMPL("1.999.0") };
-    return JSValue::encode(jsStringWithCache(vm, suitsEveryMinor.get()));
+    return JSValue::encode(jsStringWithCache(vm, suitsEveryMinor.get().impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsGetApiRegistry, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -1031,7 +1032,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSetApiRegistry, (JSGlobalObject * globalObject, CallF
             versionGetter->setField(vm, keyField, jsBoolean(true));
         return JSValue::encode(jsUndefined());
     }
-    globalObject->methodTable()->defineOwnProperty(globalObject, globalObject, registryKey(vm), PropertyDescriptor(value, 0), false);
+    globalObject->methodTable()->defineOwnProperty(globalObject, globalObject, registryKey(), PropertyDescriptor(value, 0), false);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
 }
@@ -1041,7 +1042,7 @@ extern "C" __attribute__((minsize)) void Bun__Telemetry__registerWithApi(JSGloba
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    Identifier key = registryKey(vm);
+    Identifier key = registryKey();
 
     // The compiler has not seen these calls, so it may have left out what they would call.
     if (!vm.hasCompiledCode()) {

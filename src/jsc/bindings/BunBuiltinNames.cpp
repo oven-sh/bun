@@ -1,8 +1,8 @@
 #include "root.h"
 #include "BunBuiltinNames.h"
-#include "BunAOTCompile.h"
-#include <JavaScriptCore/AOTHost.h>
+#include <wtf/NeverDestroyed.h>
 #include <algorithm>
+#include <mutex>
 #include <string_view>
 
 namespace WebCore {
@@ -46,28 +46,24 @@ static WTF::SymbolImpl::StaticSymbolImpl* const builtinPrivateNames[BunBuiltinNa
 };
 
 BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
-    : m_vm(vm)
 {
     for (size_t i = 0; i < count; ++i) {
-#if ENABLE(AOT)
-        m_publicNames[i] = JSC::AOT::identifierOfNameOfHost(vm, i, builtinNameStrings[i]);
-#else
         m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
-#endif
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
-    for (size_t i = 0; i < count; ++i)
-        m_vm.propertyNames->appendExternalName(m_publicNames[i], m_privateNames[i]);
+
+    // The private names are the same symbols in every VM, so the VMs look them up in one set. The engine fills it with
+    // its own tables, at the first lookup of a name by its text: a start that looks none up adds none.
+    static LazyNeverDestroyed<JSC::BuiltinNames::PrivateNameSet> privateNameSet;
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [] {
+        privateNameSet.construct();
+        privateNameSet->reserveInitialCapacity(2 * count);
+        JSC::BuiltinNames::singleton().registerExternalNames(privateNameSet.get(), builtinPrivateNames);
+    });
+    vm.setExternalPrivateNameSet(privateNameSet.get());
 }
 
 BunBuiltinNames::~BunBuiltinNames() = default;
 
 } // namespace WebCore
-
-#if ENABLE(AOT)
-extern "C" void Bun__AOT__setNamesOfHost()
-{
-    static constexpr uint32_t fingerprint = JSC::AOT::fingerprintOfNames(WebCore::builtinNameStrings);
-    JSC::AOT::setNamesOfHost(WebCore::builtinNameStrings, fingerprint);
-}
-#endif

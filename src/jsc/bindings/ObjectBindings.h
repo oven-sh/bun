@@ -1,6 +1,7 @@
 #pragma once
 #include "root.h"
 #include "headers-handwritten.h"
+#include "helpers.h"
 #include <JavaScriptCore/IteratorOperations.h>
 #include <utility>
 
@@ -53,14 +54,6 @@ ALWAYS_INLINE bool putDirectOrThrow(JSC::JSGlobalObject* globalObject, JSC::JSOb
 void markAsUncloneable(JSC::VM&, JSC::JSObject&);
 void markAsUntransferable(JSC::VM&, JSC::JSObject&);
 
-// Whether a name gets a place in the cache of identifiers. What it replaces can run the finalizer of an addon.
-enum class NameIs : uint8_t {
-    Common,
-    Rare,
-};
-
-JSC::Identifier toIdentifier(JSC::VM&, const EncodedSlice&, NameIs);
-
 // Whether `getIteratorResult` runs `get(value)` on a result whose `done` is true. IteratorStepValue never does.
 enum class IteratorDoneValue : uint8_t {
     Read,
@@ -75,11 +68,11 @@ ALWAYS_INLINE std::pair<JSC::JSValue, JSC::JSValue> getIteratorResult(JSC::JSGlo
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue done = result->get(globalObject, vm.propertyNames->done);
+    JSC::JSValue done = result->get(globalObject, JSC::Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (doneValue == IteratorDoneValue::Skip && done.toBoolean(globalObject))
         return { done, JSC::jsUndefined() };
-    JSC::JSValue value = result->get(globalObject, vm.propertyNames->value);
+    JSC::JSValue value = result->get(globalObject, JSC::Identifiers::valueAtom());
     RETURN_IF_EXCEPTION(scope, {});
     return { done, value };
 }

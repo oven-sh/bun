@@ -656,6 +656,22 @@ describe("@opentelemetry/api", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("start() tells each of ten loaded copies of @opentelemetry/api about the provider", async () => {
+    const copies = Array.from({ length: 10 }, (_, i) => `${i}/node_modules/@opentelemetry/api/dist/index.cjs`);
+    using dir = tempDir("otel-ten-api-copies", {
+      ...Object.fromEntries(
+        copies.map((file, i) => [file, `exports.trace = { setGlobalTracerProvider: () => console.write("${i}") };`]),
+      ),
+      "index.cjs": `
+        for (const file of ${JSON.stringify(copies)}) require("./" + file);
+        Bun.otel.start({ exporters: [] });
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0123456789", stderr: "", exitCode: 0 });
+  });
+
   test("the api global is only installed when telemetry is enabled", async () => {
     const script = `
       const { trace } = require("@opentelemetry/api");

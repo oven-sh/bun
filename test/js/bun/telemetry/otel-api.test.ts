@@ -868,6 +868,20 @@ describe("Bun.otel", () => {
     expect((await collect()).map(s => [s.name, s.attributes, s.events])).toEqual([["ended-by-getter", {}, []]]);
   });
 
+  test("a getter behind many attributes may throw", async () => {
+    const attributes = Object.fromEntries(Array.from({ length: 20 }, (_, i) => ["a" + i, i]));
+    Object.defineProperty(attributes, "last", {
+      enumerable: true,
+      get() {
+        throw new Error("from the getter");
+      },
+    });
+    const span = tracer.startSpan("getter-throws");
+    expect(() => span.setAttributes(attributes)).toThrow("from the getter");
+    span.end();
+    expect((await collect()).map(s => [s.name, s.attributes])).toEqual([["getter-throws", {}]]);
+  });
+
   test("an attribute is what its value was when it was set, and what is no attribute value is left out", async () => {
     const list = ["a"];
     const span = tracer.startSpan("values").setAttribute("list", list);

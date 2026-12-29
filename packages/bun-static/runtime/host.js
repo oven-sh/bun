@@ -231,6 +231,7 @@ function sender(objects, ids, writes) {
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
     else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
+    else if (writes && $is(o, "plain") && $c_host_is_record(o)) ($c_host_text("record"), $c_host_record(o));
     else $c_host_text(typeof o === "function" ? "function" : isRealError(o) ? "error" : "object");
   }
   return x => {
@@ -1395,9 +1396,32 @@ function newFromCopies(F, args) {
   if (first < 0 || args.length > 2 || !$is(first === Argument.BODY ? args[1] : args[0], "object")) return;
   // That is no body, and its members are read.
   if (__mentions.newRequest && F === Request && $is(args[0], "object")) return;
+  if (first === Argument.BODY && isFlatRecord(args[1], 1) && isInertPart(args[0]))
+    return newFromRecord(F, args[1], true, args[0]);
+  if (first === Argument.RECORD && args.length < 2 && isFlatRecord(args[0], 0)) return newFromRecord(F, args[0], false);
   const items = [];
   if (pushArgument(items, args[0], first) && (args.length < 2 || pushArgument(items, args[1], Argument.INIT)))
     return engine("newFromCopies", F, ...items);
+}
+/** Whether static_tier/records.h can copy it, which takes no reflection. */
+const isFlatRecord = (x, areOptions) =>
+  !__open &&
+  engineLeads &&
+  $is(x, "plain") &&
+  !(Symbol.iterator in Object.prototype) &&
+  $c_host_can_copy(x, areOptions);
+function newFromRecord(F, record, hasBody, body) {
+  "use reserve";
+  "use shared";
+  $c_host_text("new");
+  try {
+    send(F);
+    if (hasBody) send(body);
+    if ($is(record, "plain")) $c_host_copy(record);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 const isInertPart = x => $is(x, "typed") || (!$is(x, "object") && typeof x !== "symbol");
 /** Appends undefined and a leaf, the complement of a length and the elements, or a count and the keys with their values. */

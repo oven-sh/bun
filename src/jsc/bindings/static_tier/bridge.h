@@ -6,12 +6,12 @@
 using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
-enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower };
+enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower, Bare };
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
-enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
-static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "new"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
+enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Record, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
+static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "new"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "record"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
 enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Operations, UsualClasses, RunJob, Count };
 // What a wrapper is taken to keep alive.
@@ -109,7 +109,7 @@ struct Bridge {
 
   JSC::JSGlobalObject* realm { nullptr };
   JSObject* parts[(int)Part::Count];
-  JSC::Structure *handler_structure, *target_structure, *array_structure, *error_structure, *function_structure = nullptr;
+  JSC::Structure *handler_structure, *target_structure, *array_structure, *error_structure, *function_structure = nullptr, *record_structure = nullptr;
   const JSC::ClassInfo* function_info;
   // The second is how many copies may have been changed by the requests that are running.
   u64 turns { 0 }, lent { 0 };
@@ -173,6 +173,8 @@ struct Bridge {
   JSObject* environment { nullptr };
   // See peeking.h.
   V exposed { 0 }, exposed_ids { 0 };
+  // See records.h. The wrapper is only compared.
+  struct { JSObject* wrapper; P object; u64 collections; } sent_records[16] {};
   // Parsers pass the same few long strings over and over. The latest is first. See "sweep_long_strings".
   struct {
     P string { nullptr };
@@ -1078,6 +1080,9 @@ INLINE B takes_address(JSValue x) {
 
 // Whether a limit leaves no room for so many more copies of a long string.
 INLINE B fits_only_once(u64 bytes, u64 copies = 1) { return UNLIKELY(lean.is_on) && bytes >= (STRESSING ? 2 : 256) << 10 && would_exhaust_limit(copies * bytes); }
+RARE JSC::Structure* new_record_structure(JSC::Structure* usual);
+static void note_record(JSObject* wrapper, P o);
+static B read_record(JSObject* wrapper, JSC::PropertyName, JSValue& value);
 struct Message {
   u64 from { BRIDGE.start }, at { from }, end { BRIDGE.start = BRIDGE.outgoing.size() };
   ~Message() {
@@ -1162,7 +1167,21 @@ struct Message {
     }
     return made.at(0);
   }
+  // What "host_copy" has written. It has no prototype, so no code can come by it.
+  JSValue bare() {
+    auto& vm = BRIDGE.realm->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* o = JSC::constructEmptyObject(vm, BRIDGE.realm->nullPrototypeObjectStructure());
+    while (P key = pointer()) {
+      JSValue x = value();
+      RETURN_IF_EXCEPTION(scope, {});
+      if ((u64)key < HEAP) o->putDirect(vm, atom_of(constant(key).string.get()), x);
+      else o->putDirect(vm, JSC::Identifier::fromString(vm, text_of(key)), x);
+    }
+    return o;
+  }
   NEVER_INLINE JSValue other(Tag tag) {
+    if (tag == Tag::Bare) return bare();
     if (tag == Tag::Record || tag == Tag::List) return at--, literal();
     if (tag == Tag::Borrower) {
       i32 id = number();
@@ -1236,9 +1255,11 @@ struct Message {
       RETURN_IF_EXCEPTION(scope, {});
       o = new_wrapper(JSC::asObject(target), id, word == Word::Error);
       RETURN_IF_EXCEPTION(scope, {});
+      if (word == Word::Record) o->setStructureIDDirectly((BRIDGE.record_structure ?: new_record_structure(o->structure()))->id());
       // The guard would ask. Its count is 0, so this only holds until any exposed object has changed its prototype.
       if (BRIDGE.has_realms && (word == Word::UsualObject || word == Word::UsualArray)) handler_of(o)->putDirectOffset(realm->vm(), 2, JSC::asObject(target)->getPrototypeDirect());
     }
+    if (word == Word::Record) note_record(o, pointer());
     if (word == Word::UsualArray || word == Word::Array) downcast<StaticTierArray>(o)->setKnownLength(number());
     return o == known ? o : add_wrapper(id, o, weight);
   }
@@ -1850,6 +1871,8 @@ BINDING(connect) {
     return reader;
   };
   optionOf = [](JSObject* o, JSValue key, JSValue receiver) {
+    auto* text = o->structure() == BRIDGE.record_structure && key.isString() ? JSC::asString(key)->tryGetValueImpl() : nullptr;
+    if (JSValue own; text && text->isAtom() && read_record(o, atom_of(JSC::asString(key)), own)) return own;
     JSValue found = call_part(PART(Option), { o, key, receiver });
     return found == PART(Inherited) ? JSValue() : found;
   };

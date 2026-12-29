@@ -30,6 +30,8 @@ const Tag = {
   BYTES: 42,
   /** Only static_tier/borrowers.h writes this. */
   BORROWER: 43,
+  /** Only static_tier/records.h writes this. */
+  BARE: 44,
 };
 const Gift = {
   LIST: 0,

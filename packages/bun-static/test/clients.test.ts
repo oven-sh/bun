@@ -1,6 +1,7 @@
 // What decides where a client connects and whom it trusts. Each program has to print what plain Bun does.
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -108,6 +109,38 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
         checkServerIdentity: () => new Error(), sessionKey: "key", encoding: "gzip" };
       for (const [key, value] of Object.entries(added)) (${addition}, await use());`);
     await program.compare([secure.url.href, `http://127.0.0.1:${plain.port}/`]);
+  });
+
+  test("the native parts of node:http, ws and fs.Stats store names that Object.prototype has as constants", async () => {
+    using program = await built(`import http from "node:http";
+      import WebSocket, { WebSocketServer } from "ws";
+      import fs from "node:fs";
+      Object.defineProperty(Object.getPrototypeOf({}), process.argv[2], { value: 1 });
+      await fs.promises.stat(".");
+      const server = http.createServer();
+      new WebSocketServer({ server }).on("connection", socket => socket.send("answer"));
+      server.listen(0, "127.0.0.1", () =>
+        new WebSocket("ws://127.0.0.1:" + server.address().port).on("message", text => (console.log("" + text), process.exit())),
+      );`);
+    for (const key of ["onRequest", "owner", "blksize"]) expect(await program.compare([key])).toBe("answer\n");
+  });
+
+  test("each file of the network is in FILES_WITHOUT_ADDED_NAMES", async () => {
+    const { FILES_WITHOUT_ADDED_NAMES } = await import("../src/frames");
+    const listed = new Set(Array.from(FILES_WITHOUT_ADDED_NAMES, file => basename(file) + ".js"));
+    const directory = join(import.meta.dir, "../runtime/system");
+    const files = readdirSync(directory).filter(name => name.endsWith(".js"));
+    expect([...listed].filter(name => !files.includes(name))).toEqual([]);
+    const natives = /\$sys\.(socket|tls|server|exchange|peer|udp|h2|frames|upload|fetch|(request|response)Parser)/;
+    const modules =
+      /"\.\/(acceptors|channels|connections|contexts|exchanges?|fetch|frames|handles|handshake|heads|serving|sockets|upgrades)"/;
+    const ofNetwork = files.filter(name => {
+      const code = readFileSync(join(directory, name), "utf8");
+      return natives.test(code) || modules.test(code);
+    });
+    expect(ofNetwork).toContain("exchange.js");
+    // These only pass on classes and the settings of the engine.
+    expect(ofNetwork.filter(name => !listed.has(name)).sort()).toEqual(["network.top.js", "nodefetch.js"]);
   });
 
   test("a module that is imported does not see the names that are added later", async () => {

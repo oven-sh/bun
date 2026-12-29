@@ -914,9 +914,9 @@ DEFINE_NATIVE_MODULE(NodeConstants)
                              "!SRP:"
                              "!CAMELLIA"_s);
     put(Identifier::fromString(vm, "defaultCoreCipherList"_s),
-        jsString(vm, cipherList));
+        jsString(vm, cipherList.impl()));
     put(Identifier::fromString(vm, "defaultCipherList"_s),
-        jsString(vm, cipherList));
+        jsString(vm, cipherList.impl()));
     static constexpr NumericConstant kConstants4[] = {
 #ifdef TLS1_VERSION
         { "TLS1_VERSION", static_cast<double>(TLS1_VERSION) },

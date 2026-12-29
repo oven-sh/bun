@@ -142,6 +142,8 @@ Each thread has its own event loop. It finishes when `fn` has returned, the prom
 
 An SQL query only starts when its own thread awaits it. To return one, make `fn` async: ``new Thread(async () => sql`SELECT 1`)``. Otherwise the query never runs, and `asyncJoin()` rejects with a `ConcurrentAccessError`. A `Bun.$` command that `fn` returns starts when you call `asyncJoin()`. Call methods such as `text()` inside `fn`.
 
+Only the thread that ran a PostgreSQL or MySQL query can be the first to read `columns` or `statement` of its result, unless the client keeps the statement prepared. That affects `simple()`, `prepare: false`, and `unsafe()` and `sql.file()` without parameters. Other threads get a `ConcurrentAccessError`, also after that thread has ended, so read one of the two before you share or return the result.
+
 `new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
 ### Run many jobs
@@ -1021,6 +1023,19 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`. A thread that uses a getter or setter while another restores its spy gets the spy or the original. For that reason, calling such a spy yourself after another thread has restored it can call the original without recording the call. A method's spy that a thread has already read acts as any restored spy does, so don't restore one while threads call it.
 
 Threads share the dates of an `fs.Stats`. If you call a date getter of `Stats.prototype` yourself, it doesn't replace the object's own property, and returns its value if that is a `Date`.
+
+Most other properties that are made at the first read also give every thread the same object and keep what another thread assigns. If that object is a stream, it belongs to the thread that reads first. These first uses can race, so make them before you share the object:
+
+- The first read of an export such as `fs.ReadStream` keeps a value that another thread assigns or defines. It can undo a deletion or a new accessor that comes just as the read begins. In a compiled program it can undo the value too, if an object inherits from the module.
+- The first assignment to a built-in accessor that turns into a value, such as `fs.ReadStream` or `util.inspect`, can overwrite another thread's `Object.defineProperty()`. So can one to `stats.mtime` or `require.cache` through a `Proxy`, if a function lies between the target and the accessor in the prototype chain.
+- The first read of the following can undo or miss another thread's change, or give a different or incomplete value:
+  - the headers, trailers and `signal` of an HTTP message, and `socket` of an HTTP/2 request or response and `originSet`. If you wrap or restrict `rawHeaders`, or use a `Proxy`, a read that throws a `ConcurrentAccessError` can leave the headers empty.
+  - `stdin`, `stdout`, `stderr` and `stdio` of a child process, also of one that has started
+  - the stream state of a `Hash`, an `Hmac` or a cipher, if another thread reads or changes it at that moment
+  - `body` in `node-fetch`
+  - a module in a REPL, and the `require.cache` entry of an ES module that is being required
+  - `stats` of a QUIC stream that is closing, and on ARM64 `statement` and `columns` of an SQL result
+  - `socket` of an HTTP response, `ssl` of a TLS socket and `dependencySpecifiers` of a `vm.SourceTextModule`, if you read them through a `Proxy`
 
 A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. On another thread, methods that return a promise, such as `pipeTo()` and `cancel()`, throw a `ConcurrentAccessError` instead of rejecting, so `.catch()` doesn't see it. Its callbacks always run on that thread, even when another thread settles a promise that they returned. The promises of `read()`, `write()`, `close()`, `abort()` and `cancel()` settle there too, so they wait while that thread is blocked. If it has ended, they settle on the thread that takes its place. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But once that thread has ended, code in such a context that awaits a promise continues on the thread that settles it, outside of any evaluation and its `timeout`.
 

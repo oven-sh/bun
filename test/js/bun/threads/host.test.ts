@@ -1411,6 +1411,55 @@ describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name
   },
 );
 
+describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "an addon's cleanup at an exit",
+  () => {
+    function loaderOf(fixture: string) {
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      return `
+        const path = ${JSON.stringify(compileFixture(join(import.meta.dir, fixture), { flags }))};
+        const fs = require("fs"), { dlopen, JSCallback } = require("bun:ffi");
+        const nativeOf = path => (name, ...args) => dlopen(path, { [name]: { args, returns: "int" } }).symbols[name];
+        const native = nativeOf(path), kept = (globalThis.kept = []), keep = value => (kept.push(value), value);
+        function load(path) {
+          const addon = keep({ exports: {} });
+          process.dlopen(addon, path);
+          return addon.exports;
+        }`;
+    }
+
+    const parent = `
+      const { Worker } = require("worker_threads"), worker = new Worker("./worker.js");
+      worker.on("message", () => worker.terminate()).on("error", error => error === 0 || console.error(error));`;
+    const inWorker = (worker: string, options?: Options) =>
+      run(parent, { ...options, files: { ...options?.files, "worker.js": worker } });
+
+    describe("with external strings", () => {
+      let prelude: string;
+      beforeAll(() => {
+        prelude = `${loaderOf("exit-strings-fixture.c")} const addon = load(path);`;
+      });
+
+      test.each(["latin1", "utf16"])("may free the characters that a Thread goes on to read as %s", async name => {
+        const worker = `${prelude}
+          const text = addon.${name};
+          new Thread(() => (fs.writeSync(addon.fd, Buffer.alloc(1 << 20)), text[100]));
+          for (const isWriting = native("is_writing"); !isWriting(); ) Bun.sleepSync(1);
+          process.exit();`;
+        expect(await inWorker(worker)).toEqual({ stdout: [""], stderr: "", exitCode: 0 });
+      });
+
+      test("which stay the addon's until then", async () => {
+        const main = `${prelude}
+          const { latin1, utf16, finalized, stillOwnsCharacters } = addon, bytes = Buffer.alloc(1 << 16, "a");
+          console.log(latin1 === bytes.toString(), utf16 === bytes.toString("utf16le"), finalized, stillOwnsCharacters);`;
+        expect(await run(main)).toEqual({ stdout: ["true true finalized true"], stderr: "", exitCode: 0 });
+      });
+    });
+  },
+);
+
 test.concurrent(
   "a test environment's process that a thread used first works in the next file of --isolate",
   async () => {

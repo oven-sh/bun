@@ -96,6 +96,7 @@ static void sys_pause(void) {
   loop_turns++, pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewTurn();
 }
 static void sys_before_input(void) { Natives::Loop::beforeInput(); }
+OUTLINE void clear_litter(void);
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);
@@ -108,6 +109,7 @@ static void sys_rest(void) {
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
   rest_tracing();
+  clear_litter();
   forget_source();
   rest_patterns();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);

@@ -473,6 +473,12 @@ pub extern "C" fn mi_on_thread_idle() {
     scavenger::sweep_this_thread();
 }
 
+/// For a process that has gone idle. A thread's free buffers otherwise stay until it has been swept many more times.
+#[unsafe(no_mangle)]
+pub extern "C" fn mi_stop_keeping_buffers() {
+    crate::sweep::stop_keeping_buffers();
+}
+
 /// For a thread that is about to block: the scavenger does `mi_on_thread_idle` for it, unless this returns false.
 ///
 /// # Safety

@@ -10,8 +10,8 @@ use crate::list::List;
 use crate::options::Opt;
 use crate::page::{Kind, Page};
 use crate::shard::Shard;
-use crate::thread::Thread;
-use crate::{bits, orphans, os};
+use crate::thread::{THREADS, Thread};
+use crate::{bits, orphans, os, scavenger};
 
 /// By all threads, of `purge_holes_large_floor`.
 static BYTES_KEPT: AtomicUsize = AtomicUsize::new(0);
@@ -30,6 +30,16 @@ pub(crate) fn forget(thread: &Thread) {
     BYTES_KEPT.fetch_sub(thread.bytes_kept.swap(0, Relaxed), Relaxed);
     thread.allocated_buffers.set(false);
     thread.buffer_epochs.set(0);
+}
+
+/// Each thread has to earn that again. One that sleeps is swept, and any other gives them back with its next sweep.
+pub(crate) fn stop_keeping_buffers() {
+    for thread in THREADS.all() {
+        thread.buffer_epochs.set(0);
+        if thread.bytes_kept.get() > 0 {
+            scavenger::sweep_again(thread);
+        }
+    }
 }
 
 struct Sweep {

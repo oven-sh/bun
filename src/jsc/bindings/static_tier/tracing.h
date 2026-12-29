@@ -1969,6 +1969,7 @@ static void start_tracing(void) {
   advise(CODE + program.code_size, STATE, MADV_NOHUGEPAGE);
   until_collection = allowance = headroom = program.prebuilt == PREBUILDS ? 0 : least_heap();
 }
+#include "litter.h"
 static void rest_tracing(void) { advise((u64)mark_stack, (u64)mark_stack + mark_stack_size, MADV_DONTNEED), purge_scratch(); }
 // What the build has dropped must not get into the executable, so it only hands out cells that are wiped.
 // That leaves what a copy in chunks has put behind a string, and the elements that an array no longer has.

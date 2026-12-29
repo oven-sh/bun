@@ -210,6 +210,28 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
 }
 
 #[test]
+fn a_sleeping_thread_can_be_made_to_give_back_the_buffers_that_it_keeps() {
+    in_own_process(|| {
+        Opt::PurgeHolesMinInterval.set(0);
+        // Or their page would be empty.
+        allocate(1, 128 * KIB);
+        let mut buffers = Vec::new();
+        for _ in 0..4 {
+            buffers = allocate(2, 128 * KIB);
+            free(&buffers);
+            mi_on_thread_idle();
+        }
+        // SAFETY: this thread allocates and frees nothing before the end.
+        assert!(unsafe { mi_on_thread_idle_start() });
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(count_resident(&buffers), 2);
+        on_another_thread(|| mi_stop_keeping_buffers());
+        assert!(is_given_back_soon(&buffers));
+        mi_on_thread_idle_end();
+    });
+}
+
+#[test]
 fn what_is_freed_in_a_swept_orphan_is_given_back() {
     in_own_process(|| {
         let mut blocks = allocate(256, 16 * KIB);

@@ -61,8 +61,10 @@ function hrefOf(url) {
   "use shared";
   const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
   if (!query?.$$isChanged) return href;
+  // This may throw, so it comes first.
+  const text = textOfQuery(query);
   query.$$isChanged = false;
-  return (url.$$href = $c_url_part(href, SEARCH, 1, textOfQuery(query)));
+  return (url.$$href = $c_url_part(href, SEARCH, 1, text));
 }
 function changeURL(url, href) {
   const isOtherQuery = __open && sharesURLs && url.$$query?.$$isCopied === TextCopy.CURRENT && changesQuery(url, href);

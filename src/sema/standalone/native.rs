@@ -900,7 +900,7 @@ extern "C" fn simdutf__base64_decode_from_binary(
     _p: *const u8,
     _len: usize,
     _out: *mut u8,
-    _out_len: usize,
+    _out_len: *mut usize,
     _url: c_int,
 ) -> SimdutfResult {
     SimdutfResult {

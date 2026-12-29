@@ -1,3 +1,4 @@
+// Runs alone: it judges by the memory that a check holds.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 

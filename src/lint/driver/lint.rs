@@ -856,7 +856,9 @@ impl Context<'_, '_> {
         FileResult {
             path,
             counts,
-            text: (is_fixed || (self.keeps_text && is_reported)).then_some(text),
+            // `lint_again` can't read piped text again.
+            text: (is_fixed || self.options.stdin || (self.keeps_text && is_reported))
+                .then_some(text),
             line_starts: result.line_starts.filter(|_| !is_fixed && is_reported),
             messages: result.messages,
             suppressed: result.suppressed,

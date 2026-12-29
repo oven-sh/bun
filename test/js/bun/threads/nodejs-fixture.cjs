@@ -1383,6 +1383,36 @@ const cases = {
     await new Thread(connectOnBoth, hostnames[1]).asyncJoin();
   },
 
+  async "a PerformanceObserver of an ended thread does not silence one of its later callbacks"() {
+    const { PerformanceObserver, performance } = require("node:perf_hooks");
+    function observeCalls() {
+      const names = [];
+      const observer = new PerformanceObserver(list => names.push(...list.getEntries().map(entry => entry.name)));
+      observer.observe({ type: "function" });
+      return { observer, names };
+    }
+    for (const [change, expected] of [
+      [left => left.disconnect(), { left: [], own: ["work"] }],
+      [left => left.observe({ entryTypes: ["net"] }), { left: [], own: ["work"] }],
+      [(left, own) => (left.observe({ type: "function" }), own.disconnect()), { left: ["work"], own: [] }],
+    ]) {
+      const later = new AbortController();
+      const { promise, resolve } = Promise.withResolvers();
+      await new Thread(() => {
+        const left = observeCalls();
+        const ended = Thread.current;
+        later.signal.addEventListener("abort", () => {
+          const own = observeCalls();
+          change(left.observer, own.observer);
+          performance.timerify(function work() {})();
+          setImmediate(resolve, { left: left.names, own: own.names, isHeir: Thread.current !== ended });
+        });
+      }).asyncJoin();
+      later.abort();
+      assert.deepStrictEqual(await promise, { ...expected, isHeir: true });
+    }
+  },
+
   async "a connection emits an error for the SecureContext of another thread"() {
     const [tls, https, http2] = [require("node:tls"), require("node:https"), require("node:http2")];
     const { once } = require("node:events");

@@ -34,6 +34,7 @@
 extern "C" bool Bun__thisThreadHasVM();
 extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
+extern "C" void Bun__napi_threadsafe_function_close(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
 extern "C" void Bun__crashHandler(FfiSlice<char> message);
@@ -206,6 +207,18 @@ public:
     // Only the JS thread reads and writes it.
     const Box<HashCountedSet<const void*>> charactersOfAddons;
 
+    // Only with threads. By the address of their data, since transfer() moves that to another ArrayBuffer.
+    WTF::Lock externalBuffersLock;
+    HashCountedSet<const void*> externalBuffers WTF_GUARDED_BY_LOCK(externalBuffersLock);
+    // What addons still get for those that an exit has detached. The keys are protected.
+    struct FormerBuffer {
+        void* data;
+        size_t byteLength;
+        size_t length;
+        size_t byteOffset;
+    };
+    HashMap<JSC::JSCell*, FormerBuffer> formerBuffers;
+
     void cleanup()
     {
         // The VM can already have a pending exception when cleanup starts:
@@ -320,6 +333,18 @@ public:
     {
         WTF::Locker locker { m_threadSafeFunctionsLock };
         m_threadSafeFunctions.remove(tsfn);
+    }
+
+    // Their finalizers are left to cleanup().
+    void closeThreadSafeFunctions()
+    {
+        WTF::Locker locker { m_threadSafeFunctionsLock };
+        auto tsfns = WTF::copyToVector(m_threadSafeFunctions);
+        locker.unlockEarly();
+        clearExceptionsBetweenFinalizers();
+        for (void* tsfn : tsfns) {
+            Bun__napi_threadsafe_function_close(this, tsfn);
+        }
     }
 
     void abortThreadSafeFunctions()

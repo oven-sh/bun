@@ -1578,9 +1578,10 @@ extern "C" fn napi_get_arraybuffer_info(
     ungated!(env, env_);
     env.check_gc();
     let arraybuffer = arraybuffer_.get();
-    let Some(array_buffer) = arraybuffer.as_array_buffer(env.to_js()) else {
+    let Some(mut array_buffer) = arraybuffer.as_array_buffer(env.to_js()) else {
         return NapiEnv::set_last_error(Some(env), NapiStatus::invalid_arg);
     };
+    restore_former_buffer(env, arraybuffer, &mut array_buffer);
     if array_buffer.typed_array_type != jsc::JSType::ArrayBuffer {
         return NapiEnv::set_last_error(Some(env), NapiStatus::invalid_arg);
     }
@@ -1623,9 +1624,10 @@ extern "C" fn napi_get_typedarray_info(
         return env.generic_failure();
     }
 
-    let Some(array_buffer) = typedarray.as_array_buffer(env.to_js()) else {
+    let Some(mut array_buffer) = typedarray.as_array_buffer(env.to_js()) else {
         return env.invalid_arg();
     };
+    let former_offset = restore_former_buffer(env, typedarray, &mut array_buffer);
     if let Some(ty) = maybe_type {
         // The `ArrayBuffer.typed_array_type` field is already a `JSType`, so map it
         // straight to `napi_typedarray_type`.
@@ -1645,7 +1647,8 @@ extern "C" fn napi_get_typedarray_info(
     }
 
     if let Some(byte_offset) = maybe_byte_offset {
-        byte_offset.write(typedarray.get_array_buffer_view_byte_offset());
+        byte_offset
+            .write(former_offset.unwrap_or_else(|| typedarray.get_array_buffer_view_byte_offset()));
     }
     env.ok()
 }
@@ -1695,16 +1698,18 @@ extern "C" fn napi_get_dataview_info(
     if dataview.is_empty() {
         return env.invalid_arg();
     }
-    let Some(array_buffer) = dataview.as_array_buffer(env.to_js()) else {
+    let Some(mut array_buffer) = dataview.as_array_buffer(env.to_js()) else {
         return NapiEnv::set_last_error(Some(env), NapiStatus::object_expected);
     };
+    let former_offset = restore_former_buffer(env, dataview, &mut array_buffer);
     write_out(maybe_bytelength, array_buffer.byte_len);
     write_out(maybe_data, array_buffer.ptr);
     if let Some(arraybuffer) = maybe_arraybuffer {
         arraybuffer.set(env, dataview.get_array_buffer_view_buffer(env.to_js()));
     }
     if let Some(byte_offset) = maybe_byte_offset {
-        byte_offset.write(dataview.get_array_buffer_view_byte_offset());
+        byte_offset
+            .write(former_offset.unwrap_or_else(|| dataview.get_array_buffer_view_byte_offset()));
     }
 
     env.ok()
@@ -2277,9 +2282,10 @@ extern "C" fn napi_get_buffer_info(
     if data.is_some() && !value.materialize_array_buffer_view_buffer() {
         return env.generic_failure();
     }
-    let Some(array_buf) = value.as_array_buffer(env.to_js()) else {
+    let Some(mut array_buf) = value.as_array_buffer(env.to_js()) else {
         return NapiEnv::set_last_error(Some(env), NapiStatus::invalid_arg);
     };
+    restore_former_buffer(env, value, &mut array_buf);
     // node::Buffer::HasInstance is IsArrayBufferView: reject a bare ArrayBuffer.
     if array_buf.typed_array_type == jsc::JSType::ArrayBuffer {
         return NapiEnv::set_last_error(Some(env), NapiStatus::invalid_arg);
@@ -2503,14 +2509,95 @@ unsafe extern "C" {
 /// `env` lives until its VM has run its cleanup hooks.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
-    unsafe extern "C" {
-        fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
-    }
     let rare_data = env.to_js().bun_vm().rare_data();
+    let clean_up = if bun_core::js_threads::enabled() {
+        clean_up_env_with_threads
+    } else {
+        Bun__napi_cleanup_env_cpp
+    };
+    // SAFETY: fn contract.
+    unsafe { rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), clean_up) };
+}
+
+unsafe extern "C" {
+    fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
+    fn NapiEnv__hasExternalBuffers(env: *mut c_void) -> bool;
+    fn NapiEnv__tryDetachExternalBuffers(env: *mut c_void) -> bool;
+    fn NapiEnv__findFormerBuffer(env: *mut NapiEnv, cell: JSValue) -> *const FormerBuffer;
+    fn NapiEnv__closeThreadSafeFunctions(env: *mut c_void);
+}
+
+/// `NapiEnv::FormerBuffer`.
+#[repr(C)]
+struct FormerBuffer {
+    data: *mut u8,
+    byte_length: usize,
+    length: usize,
+    byte_offset: usize,
+}
+
+/// Addons don't see that an exit has detached `value`. Returns its byte offset if so.
+#[inline]
+fn restore_former_buffer(
+    env: &NapiEnv,
+    value: JSValue,
+    buffer: &mut jsc::ArrayBuffer,
+) -> Option<usize> {
+    if !bun_core::js_threads::enabled() || buffer.byte_len != 0 {
+        return None;
+    }
+    // SAFETY: `value` is the cell of `buffer`, and only this thread changes the table.
+    let former = unsafe { NapiEnv__findFormerBuffer(env.as_mut_ptr(), value).as_ref() }?;
+    (buffer.ptr, buffer.byte_len, buffer.len) = (former.data, former.byte_length, former.length);
+    Some(former.byte_offset)
+}
+
+/// Any hook or finalizer can free the memory of an external buffer, and the Threads have only been asked to end.
+///
+/// # Safety
+/// `env` is a live `NapiEnv` of this thread.
+unsafe fn try_clean_up_env(env: *mut c_void, patience_ms: u64) -> bool {
+    let patience = core::time::Duration::from_millis(patience_ms);
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
-    };
+        if NapiEnv__hasExternalBuffers(env)
+            && !VirtualMachine::get().try_wait_for_js_threads(patience)
+            && !NapiEnv__tryDetachExternalBuffers(env)
+        {
+            return false;
+        }
+        Bun__napi_cleanup_env_cpp(env);
+    }
+    true
+}
+
+/// # Safety
+/// As [`try_clean_up_env`], until it is cleaned up.
+unsafe extern "C" fn clean_up_env_with_threads(env: *mut c_void) {
+    unsafe extern "C" fn after_other_envs(env: *mut c_void) {
+        let vm = VirtualMachine::get();
+        let has_teardown = vm.worker_ref().is_some() || vm.should_destruct_main_thread_on_exit();
+        // SAFETY: as the caller's.
+        unsafe {
+            if !([50, 150, 300, 500].into_iter()).any(|ms| try_clean_up_env(env, ms))
+                && has_teardown
+            {
+                // The call that has the buffer may be waiting for one.
+                NapiEnv__closeThreadSafeFunctions(env);
+                vm.rare_data()
+                    .push_cleanup_hook_after_js_threads(env, Bun__napi_cleanup_env_cpp);
+            }
+        }
+    }
+    // SAFETY: fn contract.
+    unsafe {
+        // Time for running script to unwind, which is cheaper than a walk of the heap.
+        if !try_clean_up_env(env, 10) {
+            VirtualMachine::get()
+                .rare_data()
+                .push_cleanup_hook(env, after_other_envs);
+        }
+    }
 }
 
 /// # Safety
@@ -3060,6 +3147,12 @@ impl ThreadSafeFunction {
     /// alive but the VirtualMachine is about to be destroyed. Mirrors Node's
     /// ThreadSafeFunction::Cleanup -> Finalize -> MaybeDelete.
     fn env_teardown(&self, env: &NapiEnv) {
+        self.close_for_teardown(env);
+        self.run_finalizer_and_release(self.js_side(env.to_js().bun_vm()), env);
+    }
+
+    /// Does nothing the second time.
+    fn close_for_teardown(&self, env: &NapiEnv) {
         let vm = env.to_js().bun_vm();
         let js = self.js_side(vm);
 
@@ -3102,7 +3195,6 @@ impl ThreadSafeFunction {
                 _ => self.hand_back(queued),
             }
         }
-        self.run_finalizer_and_release(js, env);
     }
 
     /// Node's `Ref` and `Unref`, which take effect on any thread.
@@ -3179,6 +3271,11 @@ unsafe extern "C" fn Bun__napi_threadsafe_function_env_teardown(
 ) {
     // SAFETY: fn contract.
     unsafe { Arc::from_raw(tsfn) }.env_teardown(env);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__napi_threadsafe_function_close(env: &NapiEnv, tsfn: &ThreadSafeFunction) {
+    tsfn.close_for_teardown(env);
 }
 
 /// # Safety

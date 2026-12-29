@@ -1411,6 +1411,180 @@ describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name
   },
 );
 
+describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "an addon's cleanup at an exit",
+  () => {
+    let load: string;
+    beforeAll(() => {
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      load = `
+        const path = ${JSON.stringify(compileFixture(join(import.meta.dir, "exit-addon-fixture.c"), { flags }))};
+        const fs = require("fs"), { dlopen } = require("bun:ffi"), { parentPort } = require("worker_threads");
+        const native = (name, ...args) => dlopen(path, { [name]: { args, returns: "int" } }).symbols[name];
+        process.dlopen(globalThis.addon = { exports: {} }, path);`;
+    });
+
+    /** After `start()`, a Thread is in the native `call`. */
+    const prelude = (call: string, buffer = "addon.exports") => `${load}
+      const { promise, resolve } = Promise.withResolvers(), isStarted = native("is_started"), buffer = ${buffer};
+      const { port } = globalThis.server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      server.unref();
+      new Thread(async () => {
+        await promise;
+        for (const call = native("${call}", "ptr", "int"); ; ) call(buffer, port);
+      });
+      function start() {
+        for (resolve(); !isStarted(); ) Bun.sleepSync(1);
+      }`;
+    const all = ["hook", "async hook", "function", "wrap", "buffer", "instance data", "posted"];
+    const cleanedUp = { stdout: all, stderr: "", exitCode: 0 };
+    const withoutTeardown = { env: { BUN_DESTRUCT_VM_ON_EXIT: "0" }, exitsWithLiveVM: true };
+
+    function inWorker(worker: string, options?: Options) {
+      const main = `
+        const worker = new (require("worker_threads").Worker)("./worker.js");
+        worker.on("message", () => worker.terminate()).on("error", error => error === 0 || console.error(error));`;
+      return run(main, { ...options, files: { "worker.js": worker } });
+    }
+
+    describe("waits for a call that has its buffer", () => {
+      describe.each(["briefly", "until_closed", "until_refused"])("%s", call => {
+        test.each(["parentPort.postMessage(0)", "process.exit()", "throw 0"])(
+          "in a Worker that ends with %s",
+          async end => {
+            expect(await inWorker(`${prelude(call)} start(); ${end}`)).toEqual(cleanedUp);
+          },
+        );
+      });
+
+      test.each(["until_refused", "until_called"])("%s, with an unbounded queue", async call => {
+        expect(await inWorker(`${prelude(call)} start(); process.exit()`, { env: { UNBOUNDED: "1" } })).toEqual(
+          cleanedUp,
+        );
+      });
+
+      test("after transfer()", async () => {
+        const { stdout, ...rest } = await inWorker(
+          `${prelude("briefly", "new Uint8Array(addon.exports.buffer.transfer())")} start(); process.exit()`,
+        );
+        expect({ stdout: stdout.filter(line => line !== "detached"), ...rest }).toEqual(cleanedUp);
+      });
+
+      test.each([
+        ["briefly", withoutTeardown, all],
+        ["until_closed", withoutTeardown, [""]],
+        ["until_closed", { env: { BUN_DESTRUCT_VM_ON_EXIT: "1" } }, all],
+      ])("%s on the main thread, with %j", async (call, options, stdout) => {
+        expect(await run(`${prelude(call)} process.on("exit", start);`, options)).toEqual({ ...cleanedUp, stdout });
+      });
+
+      test("in the REPL, which ends while Threads run", async () => {
+        const args = ["--useJSThreads", "repl", "-e", `require("./main.js"); throw 0`];
+        expect(await run(`${prelude("briefly")} start();`, { args })).toMatchObject({ stdout: all, exitCode: 1 });
+      });
+    });
+
+    describe("does not wait for anything else", () => {
+      test.each([
+        ["until_hook", "PRODUCES"],
+        ["until_closed", "PRODUCES"],
+        ["until_closed", "DETACHES"],
+        ["until_refused", "UNBOUNDED"],
+        ["until_called", "UNBOUNDED"],
+      ])("a call %s, with %s", async (call, variable) => {
+        expect(
+          await inWorker(`${prelude(call, "null")} start(); process.exit()`, { env: { [variable]: "1" } }),
+        ).toEqual(cleanedUp);
+      });
+
+      test("a call that never returns, on the main thread", async () => {
+        expect(await run(`${prelude("until_closed", "null")} process.on("exit", start);`, withoutTeardown)).toEqual(
+          cleanedUp,
+        );
+      });
+
+      test("a read of a pipe that a finalizer closes", async () => {
+        const worker = `${load}
+          const { promise, resolve } = Promise.withResolvers();
+          new Thread(() => resolve(fs.read(native("end_of_pipe")(), Buffer.alloc(1), 0, 1, null, () => {})));
+          promise.then(() => parentPort.postMessage(0));`;
+        expect(await inWorker(worker)).toEqual(cleanedUp);
+      });
+
+      test("writes that are queued behind async work that a hook ends", async () => {
+        const worker = `${prelude("until_appended", "null")}
+          const queued = Promise.withResolvers();
+          new Thread(() => queued.resolve(Array.from({ length: 20 }, () => fs.appendFile("appended", "a", () => {}))));
+          queued.promise.then(() => (start(), process.exit()));`;
+        const { stdout, ...rest } = await inWorker(worker, { env: { FILLS_POOL: "1" } });
+        expect({ stdout: stdout.filter(line => line !== "posted"), ...rest }).toEqual({
+          ...cleanedUp,
+          stdout: all.slice(0, -1),
+        });
+      });
+
+      test("a Worker and a response that a waiting Thread has open", async () => {
+        using endless = Bun.serve({
+          port: 0,
+          fetch: () => new Response(new ReadableStream({ pull: stream => stream.enqueue(new Uint8Array(65536)) })),
+        });
+        const main = `${load}
+          new Thread(async () => {
+            new Worker("./worker.js").unref();
+            globalThis.unread = await fetch("${endless.url}");
+            await new Promise(() => {});
+          });`;
+        expect(await run(main, { ...withoutTeardown, files: { "worker.js": "setInterval(() => {}, 1000)" } })).toEqual(
+          cleanedUp,
+        );
+      });
+    });
+
+    test("keeps a Thread from its buffer when a blocking call returns afterwards", async () => {
+      const files = {
+        "worker.js": `${load}
+          const { workerData: state } = require("worker_threads"), buffer = addon.exports, fd = native("end_of_pipe")();
+          new Thread(() => {
+            const byte = Buffer.alloc(1);
+            state[0] = 1;
+            fs.readSync(fd, byte);
+            state[1] = buffer[1] ?? 2;
+          });
+          do Bun.sleepSync(10); while (!Atomics.load(state, 0));
+          process.exit();`,
+      };
+      const main = `
+        const workerData = new Uint8Array(new SharedArrayBuffer(2));
+        new (require("worker_threads").Worker)("./worker.js", { workerData }).on("exit", () => console.log(workerData[1]));`;
+      // It is 0 if the Thread was terminated before the read, and 1 if it has seen what the hook stored.
+      expect(await run(main, { files })).toEqual({ ...cleanedUp, stdout: [...all, expect.stringMatching(/^[02]$/)] });
+    });
+
+    test("keeps a listener that an ended Thread has left from its buffer", async () => {
+      // Whenever the hook begins, several come due while it waits for one.
+      const main = `${load}
+        const [HAS_HOOK_BEGUN, HOOK_WAITS] = [1, 2];
+        function listener() {
+          if (!addon.exports[HAS_HOOK_BEGUN]) return;
+          console.log("too late");
+          addon.exports[HOOK_WAITS] = 0;
+        }
+        addon.exports[HOOK_WAITS] = 1;
+        await new Thread(() => {
+          globalThis.signals = Array.from({ length: 200 }, (_, i) => AbortSignal.timeout(30 * ++i));
+          for (const signal of signals) signal.onabort = listener;
+        }).asyncJoin();`;
+      expect(await run(main)).toEqual(cleanedUp);
+    });
+
+    test("may free the characters of its external strings", async () => {
+      const main = `${load} native("overwrite_characters")(); console.log(addon.exports.string);`;
+      expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["external", ...all] });
+    });
+  },
+);
+
 test.concurrent(
   "a test environment's process that a thread used first works in the next file of --isolate",
   async () => {

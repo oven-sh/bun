@@ -60,7 +60,7 @@ reentry-points = [
     "Bun__SecretsJobOptions__runFromJS", "Bun__FakeTimers__createPerformance",
     "Bun__FakeTimers__loadNodeTimers", "Zig__GlobalObject__utilInspectFunction",
     "JSMock__jsModuleMock", "JSMock__releaseHeldImports", "JSMock__re*",
-    "JSMock__didFinishTestFile", "ViUtils__stub*", "ViUtils__unstub*", "NapiEnv__runFinalizers",
+    "JSMock__didFinishTestFile", "ViUtils__stub*", "ViUtils__unstub*", "NapiEnv__runFinalizers", "NapiEnv__tryDetachExternalBuffers", "NapiEnv__closeThreadSafeFunctions",
     "Bun__napi_cleanup_env_cpp", "napi_call_function", "napi_new_instance", "napi_run_script",
     "napi_coerce_to_*", "napi_get_all_property_names", "napi_get_element", "napi_has_element",
     "napi_set_element", "napi_instanceof", "node_api_set_prototype",

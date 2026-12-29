@@ -93,6 +93,7 @@ unsafe extern "C" {
 pub struct Group {
     root: Root,
     root_handle: VmHandle,
+    thread_handles: Guarded<Vec<VmHandle>>,
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
     root_outlives_errors: bool,
@@ -172,6 +173,7 @@ impl Group {
         Self {
             root: Root(NonNull::from(root)),
             root_handle: root.handle(),
+            thread_handles: Guarded::new(Vec::new()),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
             root_runs_no_compiled_program: bun_core::runs_no_compiled_program(),
@@ -394,6 +396,22 @@ impl VirtualMachine {
             Bun__JSThreads__terminate(self.jsc_vm());
             self.send_last_messages_of_threads();
         }
+    }
+
+    /// After that. True if the Threads are done within `patience`. No other runs script from here on.
+    pub fn try_wait_for_js_threads(&self, patience: Duration) -> bool {
+        let Some(group) = self.js_thread_group() else {
+            return true;
+        };
+        let are_done = || {
+            !Bun__JSThreads__areTerminating(self.jsc_vm())
+                && (group.thread_handles.lock().iter()).all(|vm| vm.tickets_outstanding() == 0)
+        };
+        wait_until(patience, &are_done);
+        // A task for an idle VM starts another Thread.
+        group.thread_handles.lock().iter().for_each(VmHandle::stop);
+        Bun__JSThreads__terminate(self.jsc_vm());
+        are_done()
     }
 
     /// Before an exit, where no task would get to them. See `JSC::DeferredErrors`.
@@ -979,6 +997,9 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
 pub fn did_create_vm(vm: &VirtualMachine) {
+    if let Some(group) = vm.js_thread_group() {
+        group.thread_handles.lock().push(vm.handle());
+    }
     // Outside of its event loop the VM counts as entered, so that a Thread's function needs no scope.
     vm.event_loop().enter();
     vm.is_idle_js_thread.store(true, Ordering::Release);

@@ -19,6 +19,7 @@
 
 #include "helpers.h"
 #include <JavaScriptCore/FrameTracers.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/JSCellInlines.h>
@@ -1245,6 +1246,25 @@ extern "C" napi_status napi_delete_reference(napi_env env, napi_ref ref)
     return napi_clear_last_error(env);
 }
 
+extern "C" const NapiEnv::FormerBuffer* NapiEnv__findFormerBuffer(napi_env env, EncodedJSValue value)
+{
+    for (auto& owner : env->globalObject()->m_napiEnvs) {
+        if (auto found = owner->formerBuffers.find(JSValue::decode(value).asCell()); found != owner->formerBuffers.end())
+            return &found->value;
+    }
+    return nullptr;
+}
+
+static void forgetFormerBuffer(napi_env env, JSArrayBuffer* wrapper)
+{
+    for (auto& owner : env->globalObject()->m_napiEnvs) {
+        owner->formerBuffers.removeIf([&](auto& entry) {
+            auto* view = dynamicDowncast<JSArrayBufferView>(entry.key);
+            return view ? view->possiblySharedBuffer() == wrapper->impl() : entry.key == wrapper;
+        });
+    }
+}
+
 extern "C" napi_status napi_is_detached_arraybuffer(napi_env env,
     napi_value arraybuffer,
     bool* result)
@@ -1258,6 +1278,8 @@ extern "C" napi_status napi_is_detached_arraybuffer(napi_env env,
     // napi_ok; a non-ArrayBuffer (including SharedArrayBuffer) yields false.
     JSC::JSArrayBuffer* jsArrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(toJS(arraybuffer));
     *result = jsArrayBuffer && !jsArrayBuffer->isShared() && jsArrayBuffer->impl()->isDetached();
+    if (*result && JSC::threadsEnabled()) [[unlikely]]
+        *result = !NapiEnv__findFormerBuffer(env, JSValue::encode(jsArrayBuffer));
     NAPI_RETURN_SUCCESS(env);
 }
 
@@ -1283,6 +1305,8 @@ extern "C" napi_status napi_detach_arraybuffer(napi_env env,
         // It stays attached if another thread has pinned it since the test above.
         NAPI_RETURN_EARLY_IF_FALSE(env, !JSC::threadsEnabled() || arrayBuffer->isDetached(), napi_detachable_arraybuffer_expected);
     }
+    if (JSC::threadsEnabled()) [[unlikely]]
+        forgetFormerBuffer(env, jsArrayBuffer);
     NAPI_RETURN_SUCCESS(env);
 }
 
@@ -1510,11 +1534,24 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
     bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString && !JSC::threadsEnabled();
     if (isLong)
         env->charactersOfAddons->add(str);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
-        finalizeExternalString(WTF::move(env), finalize_callback, str, hint, isLong);
-    });
+    std::span<const ExternalChar> characters { reinterpret_cast<const ExternalChar*>(str), length };
+    RefPtr<WTF::ExternalStringImpl> impl;
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // A cleanup hook can free the addon's characters while a Thread still reads the string.
+        std::span<ExternalChar> own;
+        RefPtr copy = WTF::StringImpl::tryCreateUninitialized(length, own);
+        NAPI_RETURN_EARLY_IF_FALSE(env, copy, napi_generic_failure);
+        memcpySpan(own, characters);
+        impl = WTF::ExternalStringImpl::create(std::span<const ExternalChar> { own }, finalize_hint, [finalize_callback, env = Ref { *env }, str, copy = WTF::move(copy)](void* hint, void*, unsigned) mutable {
+            finalizeExternalString(WTF::move(env), finalize_callback, str, hint, false);
+        });
+    } else {
+        impl = WTF::ExternalStringImpl::create(characters, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
+            finalizeExternalString(WTF::move(env), finalize_callback, str, hint, isLong);
+        });
+    }
 
-    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)).releaseImpl());
+    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(impl.releaseNonNull()).releaseImpl());
     ensureStillAliveHere(out);
     *result = toNapi(out, globalObject);
     ensureStillAliveHere(out);
@@ -2398,6 +2435,14 @@ public:
     {
     }
 
+    ~NapiExternalBufferDestructor()
+    {
+        if (m_listedData) [[unlikely]] {
+            WTF::Locker locker { m_env->externalBuffersLock };
+            m_env->externalBuffers.remove(m_listedData);
+        }
+    }
+
     // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
@@ -2422,6 +2467,10 @@ public:
         m_armed = true;
         if (m_cb)
             m_bound = &m_env->addFinalizer(finalizeAtEnvCleanup, this, data);
+        if (JSC::threadsEnabled() && HashSet<const void*>::isValidValue(data)) [[unlikely]] {
+            WTF::Locker locker { m_env->externalBuffersLock };
+            m_env->externalBuffers.add(m_listedData = data);
+        }
     }
 
 private:
@@ -2439,6 +2488,7 @@ private:
     napi_finalize m_cb;
     void* m_hint;
     const NapiEnv::BoundFinalizer* m_bound { nullptr };
+    const void* m_listedData { nullptr };
     bool m_armed { false };
     bool m_finalized { false };
 };
@@ -3458,6 +3508,63 @@ extern "C" void NapiEnv__asyncWorkEnteredThreadPool(napi_env env)
 extern "C" void NapiEnv__asyncWorkLeftThreadPool(napi_env env)
 {
     env->asyncWorkLeftThreadPool();
+}
+
+// A terminated Thread goes on to its next poll when its blocking call returns. Does nothing if one of them is pinned.
+extern "C" bool NapiEnv__tryDetachExternalBuffers(void* pointer)
+{
+    auto* env = static_cast<napi_env>(pointer);
+    VM& vm = env->vm();
+    WTF::Locker locker { env->externalBuffersLock };
+    auto addresses = env->externalBuffers;
+    locker.unlockEarly();
+
+    bool isAnyPinned = false;
+    vm.group()->runWithOtherThreadsStopped(vm, [&] {
+        HashSet<Ref<ArrayBuffer>> buffers;
+        HashMap<JSCell*, NapiEnv::FormerBuffer> cells;
+        auto note = [&](JSCell* cell, ArrayBuffer* buffer, NapiEnv::FormerBuffer former) {
+            if (!buffer || !buffer->byteLength() || buffer->isShared() || buffer->isWasmMemory() || buffer->dataIsInHeap() || !addresses.contains(buffer->data()))
+                return;
+            buffers.add(*buffer);
+            cells.add(cell, former);
+            isAnyPinned |= !buffer->isDetachable();
+        };
+        vm.heap.forEachLiveCellOfGroup([&](HeapCell* heapCell, HeapCell::Kind kind) {
+            if (!isJSCellKind(kind))
+                return IterationStatus::Continue;
+            auto* cell = static_cast<JSCell*>(heapCell);
+            if (auto* wrapper = dynamicDowncast<JSArrayBuffer>(cell))
+                note(cell, wrapper->impl(), { wrapper->impl()->data(), wrapper->impl()->byteLength(), wrapper->impl()->byteLength(), 0 });
+            else if (auto* view = dynamicDowncast<JSArrayBufferView>(cell); view && view->hasArrayBuffer())
+                note(cell, view->possiblySharedBuffer(), { view->vector(), view->byteLength(), view->length(), view->byteOffset() });
+            return IterationStatus::Continue;
+        });
+        if (isAnyPinned)
+            return;
+
+        for (JSCell* cell : cells.keys())
+            gcProtect(cell);
+        env->formerBuffers = WTF::move(cells);
+        // The contents live as long as the heap, so no finalizer runs earlier for this.
+        for (auto& buffer : buffers) {
+            if (ArrayBufferContents contents; buffer->transferTo(vm, contents))
+                gcProtect(JSArrayBuffer::create(vm, env->globalObject()->arrayBufferStructure(ArrayBufferSharingMode::Default), ArrayBuffer::create(WTF::move(contents))));
+        }
+    });
+    return !isAnyPinned;
+}
+
+extern "C" bool NapiEnv__hasExternalBuffers(void* pointer)
+{
+    auto* env = static_cast<napi_env>(pointer);
+    WTF::Locker locker { env->externalBuffersLock };
+    return !env->externalBuffers.isEmpty();
+}
+
+extern "C" void NapiEnv__closeThreadSafeFunctions(void* env)
+{
+    static_cast<napi_env>(env)->closeThreadSafeFunctions();
 }
 
 extern "C" void NapiEnv__runFinalizers(void* env)

@@ -1661,16 +1661,6 @@ const darwinBetaQueue = "test-darwin-beta";
  * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
  */
 function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
-  // TEMPORARY: two jobs for a diagnosis. It goes out with the next commit.
-  if (/TEMPORARY/.test(getCommitMessage() ?? "")) {
-    const isWanted = ({ os, arch }: Platform) => os === "windows" && arch === "x64";
-    return {
-      buildPlatforms: buildPlatforms.filter(isWanted),
-      testPlatforms: testPlatforms
-        .filter(isWanted)
-        .map(it => ({ ...it, tests: ["aot/engine/temporary-diagnosis.test"] })),
-    };
-  }
   const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
   const runsEverything =
     !isBuildManual() &&
@@ -2009,14 +1999,6 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       stepsByGroup.set(step.group, step);
       mergedSteps.push(step);
     }
-  }
-
-  if (/TEMPORARY/.test(getCommitMessage() ?? "")) {
-    const groups = [...stepsByGroup.values()];
-    for (const group of groups) {
-      group.steps = group.steps.filter(step => /^windows-x64.*-(build|test)-bun$/.test(String(step.key)));
-    }
-    return { priority, steps: groups.filter(group => group.steps.length) };
   }
 
   return { priority, steps: mergedSteps };

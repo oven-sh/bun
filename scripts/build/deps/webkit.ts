@@ -6,13 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1091-017a3e6b";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1091-3f52d389";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
  * first 8 characters. Undefined for every other version.
  */
-export const WEBKIT_PREVIEW_COMMIT: string | undefined = "017a3e6b5014f282c33c0a9788b15780bd849c19";
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "3f52d38991e166fc8b0f5d9b46b7b8a4a5917a21";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -2185,7 +2185,6 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
         ...standaloneExeLinkFlags(cfg),
         ...(cfg.darwin ? (name === "jsc" ? ["-ledit"] : []) : cfg.windows ? [] : ["-Wl,--strip-debug"]),
         ...(hasCompressedData ? [icuHook] : []),
-        ...(cfg.windows ? [`/map:${resolve(cfg.buildDir, `${name}.map`)}`] : []),
       ],
       libs: [programObjects(cfg, name), ...prebuiltIcuLibs(cfg).code].map(lib => resolve(prebuiltDestDir(cfg), lib)),
     }));

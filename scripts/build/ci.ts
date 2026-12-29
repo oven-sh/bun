@@ -243,7 +243,6 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
       testTools.push(program);
     }
   }
-  testTools.push("testaot.map");
   const engineTests = webkitAotFile(cfg, "tests");
   if (existsSync(engineTests)) {
     // makeZip names an entry by its base name, and this folder's is `tests`.

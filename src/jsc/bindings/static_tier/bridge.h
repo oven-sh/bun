@@ -2230,6 +2230,27 @@ extern "C" JSC::EncodedJSValue Bun__networkSymbolForStaticTier(JSC::JSGlobalObje
 BINDING(networkSymbol) { return JSValue::decode(Bun__networkSymbolForStaticTier(realm, ARGUMENT(0).getString(realm))); }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__copySecureContext(JSC::JSGlobalObject*, JSC::EncodedJSValue options, bool isPrivate, bool hasDefaultCA);
 BINDING(copySecureContext) { return JSValue::decode(Bun__StaticTier__copySecureContext(realm, JSValue::encode(ARGUMENT(0)), ARGUMENT(1).isTrue(), ARGUMENT(2).isTrue())); }
+// Takes the name of a class of UNEXPORTED in open/system.js, and for FileHandle, node:fs/promises.
+BINDING(unexportedPrototype) {
+  auto& vm = realm->vm();
+  auto* global = defaultGlobalObject(realm);
+  String name = ARGUMENT(0).getString(realm);
+#define X(C) if (name == #C ""_s) return global->m_bindgenAdditions.m_classes[Bun::Bindgen::Generated::JS##C::classIndex].prototype(global);
+  X(HTTPServer) X(HTTPSServer) X(Listener) X(ServerWebSocket) X(Subprocess) X(TCPSocket) X(UDPSocket)
+#undef X
+#define X(C) if (name == #C ""_s) return global->m_JS##C##ClassStructure.prototype(global);
+  X(PrivateKeyObject) X(PublicKeyObject) X(SecretKeyObject)
+#undef X
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  JSValue found = ARGUMENT(1);
+  JSC::Identifier keys[] = { WebCore::builtinNames(vm).dataPrivateName(), JSC::Identifier::fromString(vm, "FileHandle"_s), JSC::Identifier::fromString(vm, "prototype"_s) };
+  for (auto& key : keys) {
+    if (!found.isObject()) return JSC::jsUndefined();
+    found = JSC::asObject(found)->get(realm, key);
+    RETURN_IF_EXCEPTION(scope, {});
+  }
+  return found;
+}
 // Whether one of Bun's modules has called the function that asks.
 BINDING(isCalledByModule) {
   u32 count = 0;
@@ -2320,7 +2341,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(rememberObject) X(takeChangedObject) X(rememberFinding) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
-  X(isInPreload) X(holdEntry) X(isLoopAlive)
+  X(isInPreload) X(holdEntry) X(isLoopAlive) X(unexportedPrototype)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(addedKeys) X(release) X(releaseBytes) X(copySecureContext)
 #undef X

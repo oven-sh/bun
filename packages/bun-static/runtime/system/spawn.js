@@ -342,6 +342,7 @@ class Subprocess {
 }
 // A method with a computed key is printed without its name.
 Object.defineProperty(Subprocess.prototype[Symbol.asyncDispose], "displayName", { value: "[Symbol.asyncDispose]" });
+$prelude.addUnexported("Subprocess", Subprocess.prototype);
 
 /** Gives the child descriptors in place of what the program has named. The result reads as it does with those. */
 function spawnWith(first, options, stdio, members) {

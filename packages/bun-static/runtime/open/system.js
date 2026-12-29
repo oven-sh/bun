@@ -88,7 +88,22 @@ function knownModule(name) {
   if (hasOtherCode) resumePairs(id);
   return module;
 }
-const ownModule = name => knownModule(name);
+const ownModule = name => (name ? knownModule(name) : UNEXPORTED);
+/** The library's classes that code only reaches through an instance. They count as the members of a module without a name. */
+const UNEXPORTED = Object.create(null);
+function addUnexported(name, prototype) {
+  "use shared";
+  "use rare";
+  UNEXPORTED[name] = $any({ __proto__: null, prototype });
+  if (hasOtherCode) pairUnexported(name);
+}
+function pairUnexported(name) {
+  try {
+    engine("followUnexported", name);
+  } catch {
+    // The stack is full.
+  }
+}
 const namesOfOwnModules = () =>
   [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
 const FIRST_EXPORTS = Object.create(null);
@@ -117,6 +132,7 @@ function resumePairs(id) {
 /** The library's object for a pair. That is not made for it, unless it takes the getter of a module to tell. */
 function versionOfPair(pair) {
   const [name, [key, inner]] = [textOnly(pair.name), textOnly(pair.path).split(".")];
+  if (!name) return UNEXPORTED[key].prototype;
   const waitFor = id => void ((pair.earlier = WAITING_PAIRS[id]), (WAITING_PAIRS[id] = pair));
   const [id, parent] = [SYSTEM_MODULES[name], SYSTEM_MODULES[name.split("/")[0]]];
   const path = name === "globalThis" ? key : `${name.replace("node:process", "process")}.${key}`;
@@ -164,6 +180,7 @@ function pairVersions() {
   "use rare";
   hasOtherCode = true;
   for (const path in SUPPLIED) pairVersion(path);
+  for (const name in UNEXPORTED) pairUnexported(name);
 }
 function pairVersion(path) {
   "use shared";
@@ -1846,6 +1863,7 @@ const SYSTEM = {
   crossed: o => o.$$real,
   isInBoth: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$twinAt"),
   awaitInstance: (path, prototype) => void (awaitedClasses = { path, prototype, earlier: awaitedClasses }),
+  addUnexported,
   showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),

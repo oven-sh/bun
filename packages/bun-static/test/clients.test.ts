@@ -2500,6 +2500,80 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(["--without=inference", "--sealed --allow-code-from-disk"])(
+    "a hook of an unexported class warns, %s",
+    async flags => {
+      const isFromDisk = flags.includes("disk");
+      const uses = `const address = { hostname: "127.0.0.1", port: 0, socket: { data() {} } };
+      const pair = () => require("node:crypto").generateKeyPairSync("ed25519");
+      const makers = {
+        FileHandle: () => require("node:fs").promises.open("ca.pem"),
+        Subprocess: () => Bun.spawn(["true"]),
+        Listener: () => Bun.listen(address),
+        TCPSocket: () => Bun.connect({ ...address, port: Bun.listen(address).port }),
+        UDPSocket: () => Bun.udpSocket(address),
+        ServerWebSocket: () => new Promise(open => new WebSocket("ws://127.0.0.1:" +
+          Bun.serve({ ...address, fetch: (request, server) => void server.upgrade(request), websocket: { open, message() {} } }).port)),
+        SecretKeyObject: () => require("node:crypto").createSecretKey("a"),
+        PublicKeyObject: () => pair().publicKey,
+        PrivateKeyObject: () => pair().privateKey,
+      };
+      const steps = {
+        use: async (name, key) => (await makers[name]())[key](key === "export" ? { format: "jwk" } : undefined),
+        async hook(name, key) {
+          const prototype = Object.getPrototypeOf(steps.kept = await makers[name]()), method = prototype[key];
+          prototype[key] = function (x) { return method.call(this, x); };
+        },
+      };`;
+      const source = `${uses} const [, , , name, key, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? (${isFromDisk ? required : evaluated})[step.toLowerCase()])(name, key);
+      process.nextTick(process.exit);`;
+      using program = await built(source, flags.split(" "), {
+        "loaded.cjs": uses + "module.exports = steps;",
+      });
+      const members = `FileHandle.close Subprocess.kill Listener.stop TCPSocket.end UDPSocket.close ServerWebSocket.close
+      SecretKeyObject.export PublicKeyObject.export PrivateKeyObject.export`;
+      for (const [name, key] of members.split(/\s+/).map(member => member.split("."))) {
+        // Such a program only has the engine's.
+        if (isFromDisk && name === "UDPSocket") continue;
+        // The other code takes the steps in capitals.
+        const output = (order: string) =>
+          withWarnings(program, ["/loaded.cjs", name, key, ...order.split(" ")], { NODE_ENV: "production" });
+        expect(await output("use USE use")).toBe("");
+        expect(await output("hook use")).toBe("");
+        for (const order of ["hook USE", "USE hook USE"])
+          expect(await output(order)).toContain(`what the program has done to "${key}" of ${name}.prototype`);
+        for (const order of ["HOOK use", "use HOOK use"])
+          expect(await output(order)).toContain(`warn: ${name}.prototype.${key} was replaced by code outside`);
+      }
+    },
+  );
+
+  test("each tier can run its own copy of a patch of an unexported class", async () => {
+    const uses = `const open = () => require("node:fs").promises.open("data.txt"), handles = [];
+      const wrap = (p, first) => (p.readFile = async function (x) { return (await first(this).call(this, x)).toUpperCase(); });
+      const patches = {
+        mark: (p, f) => p.isPatched || ((p.isPatched = true), wrap(p, () => f)),
+        fixed: (p, f) => p[Symbol.for("mark")] || wrap(Object.defineProperty(p, Symbol.for("mark"), { value: 1 }), () => f),
+        alias: (p, f) => ((p[Symbol.for("first")] ??= f), wrap(p, o => o[Symbol.for("first")])),
+      };
+      const steps = {
+        open: async () => handles.unshift(await open()),
+        hook: async name => (await steps.open(), patches[name](Object.getPrototypeOf(handles[0]), handles[0].readFile)),
+        use: async () => (await steps.open(), console.log(await handles[0].readFile("utf8"))),
+      };`;
+    const source = `${uses} const [, , , name, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? ${required}[step.toLowerCase()])(name);
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], {
+      "loaded.cjs": uses + "module.exports = steps;",
+      "data.txt": "text",
+    });
+    for (const name of ["mark", "fixed", "alias"])
+      for (const order of ["hook HOOK", "HOOK hook", "OPEN hook HOOK", "open HOOK hook"])
+        expect(await program.compare(["/loaded.cjs", name, ...order.split(" "), "use", "USE"])).toBe("TEXT\nTEXT\n");
+  });
+
   test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
     const source = `const { spawnSync } = Bun;
       if (process.argv[2]) Bun.spawnSync = (...args) => spawnSync(...args);

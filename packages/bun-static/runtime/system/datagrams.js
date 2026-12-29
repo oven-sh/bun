@@ -267,6 +267,7 @@ class UDPSocket {
 }
 Object.defineProperty(UDPSocket.prototype.sendMany, "length", { value: 3 });
 $likeNativeClass(UDPSocket);
+$prelude.addUnexported("UDPSocket", UDPSocket.prototype);
 
 function nameOf(fd, ofPeer) {
   const name = $sys.socketName(fd, ofPeer);

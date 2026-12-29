@@ -124,6 +124,9 @@ const CLASSES = {
   public: halfOfPair("public"),
   private: halfOfPair("private"),
 };
+$prelude.addUnexported("SecretKeyObject", CLASSES.secret.prototype);
+$prelude.addUnexported("PublicKeyObject", CLASSES.public.prototype);
+$prelude.addUnexported("PrivateKeyObject", CLASSES.private.prototype);
 const newKey = state => state && new CLASSES[state.type](OURS, state);
 const newSecret = bytes => newKey({ type: "secret", bytes, family: undefined });
 /** Takes what "describe" returns in C++. */

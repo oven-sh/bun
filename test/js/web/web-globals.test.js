@@ -623,7 +623,8 @@ test.concurrent("what alert, confirm and prompt print, and when prompt converts 
   await using proc = spawn({ cmd: [bunExe(), "-e", script], stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "A [Enter] B [y/N] C converts\n[d] ",
+    // threads-on.test.ts runs this file with threads, where a question is printed whole, in its turn.
+    stdout: "A [Enter] B [y/N] " + (bunEnv.BUN_JSC_useJSThreads === "1" ? "converts\nC [d] " : "C converts\n[d] "),
     stderr: "",
     exitCode: 0,
   });

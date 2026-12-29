@@ -102,7 +102,7 @@ OUTLINE void unpack(P);
 INLINE Body* own_body(P o) { return is_guessed(o) ? unpack(o) : void(), body_of(o); }
 // Of a program that records.
 static struct Facts* fact_rows;
-RARE void note_change(const Shape*);
+RARE void note_change(const Shape*), note_written(const Body*);
 struct Field;
 INLINE const Field* field_of(P, Key);
 static V list_field(P, const Field*);
@@ -656,7 +656,7 @@ INLINE B goes_on_ascending(const Shape* s, u32 n, Key key) {
 OUTLINE Shape* make_unique(Body* b) {
   Shape* from = SHAPE(b);
   if (from->flags & UNIQUE) return from;
-  if (UNLIKELY(fact_rows)) note_change(from);
+  if (UNLIKELY(fact_rows)) note_change(from), note_written(b);
   b->shape = P_R(alloc(sizeof(Shape)));
   is_framed((V)b) ? vector_push(&shapes_of_owned, b->shape) : (release_region(), vector_push(unique_bodies, P_R((P)b)));
   B ascends = HAS_PARTS;
@@ -704,6 +704,7 @@ NO_ROOT struct Fitting { u16 place; u8 extra, made, outgrown; B is_on_trial; } f
 NO_ROOT Body* last_fitted;
 OUTLINE void grow_slots(Body* b) {
   if (UNLIKELY(b == last_fitted)) last_fitting->outgrown++, last_fitting->is_on_trial = false, last_fitted = nullptr;
+  if (UNLIKELY(fact_rows)) note_written(b);
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
   P slots = alloc_slots(b, capacity);
@@ -1301,7 +1302,7 @@ static void dyn_set_prototype(P o, V proto) {
   Body* b = own_body(o);
   if (b->proto != proto) {
     if (is_declared(o) && is_unchangeable(o, 0)) return;
-    if (UNLIKELY(fact_rows)) note_change(SHAPE(b));
+    if (UNLIKELY(fact_rows)) note_change(SHAPE(b)), note_written(b);
     if (SHAPE(b)->flags & ABOVE_STRUCT) changes_above_struct(b, 0);
     b->shape = undeclared(SHAPE(b));
   }

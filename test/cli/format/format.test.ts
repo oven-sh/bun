@@ -4894,6 +4894,14 @@ exports.format = async (text, options) => {
       timeout,
     );
 
+    test("a file that is not UTF-8 is left as it is", async () => {
+      const before = (dir: string) => writeFileSync(join(dir, "a.astro"), Buffer.from("é   a\n", "latin1"));
+      const result = await format(files, ["a.astro"], { before, reads: ["a.astro"] });
+      expect(result.files).toEqual({ "a.astro": "\ufffd   a\n" });
+      expect(result.stderr).toContain("a.astro: This file is not UTF-8");
+      expect(result.exitCode).toBe(2);
+    });
+
     test("a file that gets the parser from bunfig.toml, which Prettier doesn't read, is left unformatted", async () => {
       const bunfig = `[[fmt.overrides]]\nfiles = ["c.html"]\noptions = { parser = "astro" }\n`;
       const project = { ...files, "bunfig.toml": bunfig, "c.html": "c   d\n" };

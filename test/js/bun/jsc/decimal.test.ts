@@ -677,6 +677,27 @@ describe("Decimal", () => {
         ]
       `);
     });
+
+    test("node:util inspect in other realms", async () => {
+      const values = `[new Decimal("1.5"), Reflect.construct(Decimal, ["2"], Object)]`;
+      const setup = `
+        const { inspect } = require("node:util");
+        const inWorker = code => new Promise((resolve, reject) => {
+          let result = "no message";
+          new (require("node:worker_threads").Worker)(code, { eval: true })
+            .on("message", message => (result = message))
+            .on("error", reject)
+            .on("exit", () => resolve(result));
+        });
+      `;
+      const printed = "[ [Decimal: 1.5], [Decimal (Object): 2] ]";
+      expect(
+        await evaluate(setup, [
+          `inspect(require("node:vm").runInNewContext('${values}'))`,
+          `await inWorker('require("node:worker_threads").parentPort.postMessage(require("node:util").inspect(${values}))')`,
+        ]),
+      ).toEqual([printed, printed]);
+    });
   });
 });
 

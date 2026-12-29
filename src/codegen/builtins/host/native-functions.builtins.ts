@@ -195,6 +195,12 @@ export default b.declarations(
     capability: "heap",
     returns: b.union(b.string, b.undefined),
   }),
+  b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsDecimalEnabled"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   // It looks for @@toStringTag without running a getter, and asks for the prototype, which a proxy answers with its trap.
   b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsError"), {
     ...operandCodeOnly,

@@ -391,6 +391,18 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     ["that answers and asks for it", answering("body"), ["--without", "parts"]],
     ["that may serve", `if (n > 9) ${serving("n")}`, []],
     ["whose default export is no server", `export default { n }; if (n > 9) fetch("data:,");`, []],
+    ...["serve", "createServer"].map((name): [string, string, string[]] => [
+      `that has a method named ${name}`,
+      `class Teller { ${name}(work) { console.log(work); } }
+      const { tellers, customers } = Bun.YAML.parse(\`{ tellers: [1, 2], customers: [{ items: \${n} }] }\`);
+      for (const teller of tellers.map(() => new Teller())) {
+        let work = 0;
+        for (const customer of customers) work += customer.items;
+        teller.${name}(work);
+      }
+      ${RARE_CHILD}`,
+      [],
+    ]),
     ["that may start a child process", RARE_CHILD, []],
     [
       "that may call what starts one",

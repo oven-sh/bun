@@ -205,10 +205,11 @@ export class Trips {
 
   /** The call that makes a server which has nothing to gain from inference, not even in a package or during the build. */
   lightServer(library: () => SystemLibrary) {
-    const listens = (i: Instr) => this.#callsEngine(i) && LISTENS.test(this.#textOf(i.node.callee));
+    const listening = this.#own.filter(i => this.#callsEngine(i) && LISTENS.test(this.#textOf(i.node.callee)));
+    if (listening.every(i => this.#mayBeOwnMethod(i.args[0]))) return;
     // An asynchronous function calls its own body. That call has the position of the last statement, even in a branch.
     const startsOf = (f: Instance) => f.instrs().filter(i => targets(i).some(({ fn }) => fn.node === f.fn.node));
-    const server = this.#certainAmong(this.#own.filter(listens), f => [...this.#regularIn(f), ...startsOf(f)]);
+    const server = this.#certainAmong(listening, f => [...this.#regularIn(f), ...startsOf(f)]);
     if (!server || OPTIONS_OF_ENGINE.test(this.#source)) return;
     if (CERTIFICATE.test(this.#source) && !this.#textOf(server.node.callee).includes("createServer")) return;
     if (this.computes()) return;
@@ -217,6 +218,9 @@ export class Trips {
     const provided = new Set([...modules, ...members]);
     if (!writtenIn(this.plan).some(i => this.#usesOtherThan(provided, i))) return server;
   }
+  /** A call of that counts as a trip too, if the engine has seen its object. */
+  #mayBeOwnMethod = ({ op, args }: Instr) =>
+    op === "get" && args[0].type.cls.some(c => !this.plan.inference.snapshot.paths.has(c.singleton));
   #writtenCallees = (i: Instr) => this.#callees(i).filter(f => !f.fn.prelude);
   /** Not just by way of the engine, which is inferred to call any handler. */
   #recurs = (i: Instr) =>

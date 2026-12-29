@@ -229,9 +229,17 @@ pub(crate) struct FSEventsLoop {
     thread: Guarded<Option<std::thread::JoinHandle<()>>>,
 }
 
+#[derive(PartialEq)]
+enum Phase {
+    Idle,
+    Scheduled,
+    ShutDown,
+}
+
 struct FSEventsLoopState {
-    has_scheduled_watchers: bool,
-    streams: Vec<StartedStream>,
+    phase: Phase,
+    /// `None` while the CF thread rebuilds them. Those calls wait for fseventsd, which may never answer.
+    streams: Option<Vec<StartedStream>>,
 }
 
 /// The array does not retain the strings in it.
@@ -347,8 +355,8 @@ impl FSEventsLoop {
             tasks: UnboundedQueue::default(),
             thread: Guarded::new(None),
             state: Guarded::new(FSEventsLoopState {
-                has_scheduled_watchers: false,
-                streams: Vec::new(),
+                phase: Phase::Idle,
+                streams: Some(Vec::new()),
             }),
         });
         // SAFETY: leaked once the CF thread has it, and not used after an early return.
@@ -502,16 +510,32 @@ impl FSEventsLoop {
 
     // Runs on CF Thread
     fn schedule(&self) {
+        if self.state.lock().phase == Phase::ShutDown {
+            return;
+        }
+        // Before `streams` is taken, so that the process does not exit in the middle of `dlopen`.
+        CoreServices::get();
         // Not held while the streams are rebuilt, which is slow: `reschedule` takes it on the JS thread.
         let mut state = self.state.lock();
-        state.has_scheduled_watchers = false;
-        let previous = core::mem::take(&mut state.streams);
+        if state.phase == Phase::ShutDown {
+            return;
+        }
+        state.phase = Phase::Idle;
+        let previous = state.streams.take();
         drop(state);
         drop(previous);
 
         let count = PathWatcherManager::lock().stream_count();
         let streams = (0..count).filter_map(|i| self.start_stream(i)).collect();
-        self.state.lock().streams = streams;
+        let mut state = self.state.lock();
+        if state.phase == Phase::ShutDown {
+            // `shutdown` did not wait, so no callback may run any more.
+            drop(state);
+            loop {
+                std::thread::park();
+            }
+        }
+        state.streams = Some(streams);
     }
 
     fn start_stream(&self, index: usize) -> Option<StartedStream> {
@@ -612,11 +636,10 @@ impl FSEventsLoop {
 
     fn reschedule(&'static self) {
         let mut state = self.state.lock();
-        if !state.has_scheduled_watchers {
-            state.has_scheduled_watchers = true;
-        } else {
+        if state.phase != Phase::Idle {
             return;
         }
+        state.phase = Phase::Scheduled;
         self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::schedule));
     }
 
@@ -627,15 +650,21 @@ impl FSEventsLoop {
         unsafe { (cf.run_loop_stop)(self.loop_.load(Ordering::Relaxed)) };
     }
 
+    /// No callback runs after this returns. A CF thread that is rebuilding the streams is left running, and parks afterwards.
     fn shutdown(&'static self) {
         let Some(thread) = self.thread.lock().take() else {
             return; // already shut down
         };
+        let mut state = self.state.lock();
+        // From here on `reschedule` returns before it signals `signal_source` and `loop_`, released below.
+        state.phase = Phase::ShutDown;
+        if state.streams.is_none() {
+            return;
+        }
+        drop(state);
         // signal close and wait
         self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::stop));
         let _ = thread.join();
-        // From here on `reschedule` returns before it signals `signal_source` and `loop_`, released below.
-        self.state.lock().has_scheduled_watchers = true;
 
         let cf = CoreFoundation::get();
         let loop_ = self.loop_.swap(ptr::null_mut(), Ordering::Relaxed);

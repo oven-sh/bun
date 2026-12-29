@@ -2922,3 +2922,54 @@ describe.concurrent.skipIf(!isWindows)("fs.watch on Windows", () => {
     }
   });
 });
+
+describe.skipIf(!isMacOS || !Bun.which("cc"))("the process exits while fseventsd does not answer", () => {
+  // Not concurrent: the runner only kills the child of a test that times out if it runs alone.
+  test.each([
+    ["FSEventStreamStart", "process.exit()"],
+    ["FSEventStreamStart", "watcher.close()"],
+    ["FSEventStreamStop", "process.exit()"],
+    ["FSEventStreamStop", "watcher.close()"],
+  ])("in %s, after %s", async (call, end) => {
+    using dir = tempDir("fs-watch-stuck", {
+      "other": {},
+      "shim.c": /* c */ `
+        #include <sys/stat.h>
+        #include <unistd.h>
+        void ${call}(void);
+        static void stuck(void) {
+          mkdir("stuck", 0700);
+          for (;;) pause();
+        }
+        __attribute__((used, section("__DATA,__interpose"))) static void (*const interpose[])(void) = {stuck, ${call}};
+      `,
+      "main.js": `
+        import fs from "node:fs";
+        const watcher = fs.watch(".");
+        while (!fs.existsSync("stuck")) {
+          if (performance.now() > 20_000) throw new Error("${call} was not called");
+          fs.watch("other").close();
+          await Bun.sleep(5);
+        }
+        console.log("stuck");
+        ${end};
+      `,
+    });
+    await Bun.$`cc -shared -framework CoreServices -o shim.dylib shim.c`.cwd(String(dir)).env(bunEnv).quiet();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, DYLD_INSERT_LIBRARIES: path.join(String(dir), "shim.dylib") },
+      stderr: "pipe",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: "stuck\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+});

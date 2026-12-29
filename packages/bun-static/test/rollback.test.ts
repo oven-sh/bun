@@ -125,6 +125,9 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
       "endless threw Script execution timed out after 100ms",
     ],
   });
+  check("leaves no object unwatched", "watching", [PARTS], {
+    "": ["script threw Script execution timed out after 100ms", "1 2"],
+  });
   check("leaves no URL behind its query", "urls", [OPEN, PARTS], {
     "": ["short 17", `long ${FULL}`, "long 6291476,6291476"],
   });

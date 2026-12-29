@@ -3,17 +3,8 @@
 
 // prettier-ignore
 const { OURS, bytesIn, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
-const {
-  Fields,
-  nameOf,
-  fieldsFrom,
-  fieldsIn,
-  fieldsOfEngine,
-  headersOf,
-  moveHeaders,
-  refilled,
-  initOf,
-} = require("./headers");
+// prettier-ignore
+const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, refilled, initOf } = require("./headers");
 const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
   NULL,

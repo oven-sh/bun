@@ -6,10 +6,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // The test turns concurrent compilation off and lowers the thresholds, so that these calls are enough for the last tier.
 function optimize(func, ...args) {
   noInline(func);
-  for (let i = 0; i < 2000; i++) func(...args);
+  // A thread does not wait for another that is compiling the same function.
+  const deadline = performance.now() + 30_000;
+  let calls = 0;
+  do {
+    for (let i = 0; i < 2000; i++, calls++) func(...args);
+  } while (!numberOfDFGCompiles(func) && performance.now() < deadline);
   const compiles = numberOfDFGCompiles(func);
   // It gives a million without the JIT.
   assert(compiles > 0 && compiles < 100, `${compiles} compilations of ${func}`);
+  return calls;
 }
 
 async function onEachThread(func) {
@@ -44,10 +50,11 @@ const scenarios = {
       assert(paths.includes(url.pathname));
       params.append("a", "b");
     };
+    const total = { calls: 0 };
     await onEachThread(index => {
-      for (let i = 0; i < 5; i++) optimize(use, index);
+      for (let i = 0; i < 5; i++) Atomics.add(total, "calls", optimize(use, index));
     });
-    assert.equal(params.size, 3 * 5 * 2000);
+    assert.equal(params.size, total.calls);
   },
 
   async "a getter is asked again in a loop"() {

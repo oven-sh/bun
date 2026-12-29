@@ -817,7 +817,12 @@ pub(crate) mod command {
             positionals += usize::from(name_ahead.is_none() && !word.starts_with(b"-"));
             let is_own = match tag {
                 // They pass no arguments on.
-                Tag::BuildCommand | Tag::ExecCommand => true,
+                Tag::BuildCommand
+                | Tag::ExecCommand
+                | Tag::AddCommand
+                | Tag::InstallCommand
+                | Tag::RemoveCommand
+                | Tag::UpdateCommand => true,
                 // Its parser checks them: only that knows where the arguments of the package start.
                 Tag::BunxCommand => false,
                 _ => positionals < 2,
@@ -844,6 +849,42 @@ pub(crate) mod command {
         if is_permission_flag(word) {
             Output::err_generic("--permission can't be used with this command", ());
             Global::exit(1);
+        }
+        let option = super::node_options::without_value(word);
+        if let Some(value) = word.get(option.len() + 1..) {
+            refuse_restrictions_for_node(option, value);
+        }
+    }
+
+    /// npm and pnpm hand the values of these options to Node.js. Bun skips them.
+    pub(crate) fn refuse_restrictions_for_node(option: &[u8], value: &[u8]) {
+        use super::node_options::{
+            REMOVED_RESTRICTIONS, normalize, split_environment_variable, without_value,
+        };
+        if !matches!(
+            option,
+            b"--node-arg" | b"--node-options" | b"--config.node-options" | b"--config.nodeOptions"
+        ) {
+            return;
+        }
+        let words = split_environment_variable(value);
+        for name in REMOVED_RESTRICTIONS
+            .into_iter()
+            .chain([b"permission".as_slice()])
+        {
+            let is_given = match &words {
+                Ok(words) => words
+                    .iter()
+                    .any(|it| normalize(without_value(it)).strip_prefix(b"--") == Some(name)),
+                Err(_) => strings::contains(value, name),
+            };
+            if is_given {
+                Output::err_generic(
+                    "--{} can't be used with this command",
+                    (bstr::BStr::new(name),),
+                );
+                Global::exit(1);
+            }
         }
     }
 

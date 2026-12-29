@@ -298,6 +298,7 @@ impl Options {
             // By now it can be the value of a flag: `--node-arg --permission`.
             if let Some(word) = argv.get(i) {
                 Command::refuse_if_permission_flag(word.as_bytes());
+                Command::refuse_restrictions_for_node(positional, word.as_bytes());
             }
             i += 1;
         }

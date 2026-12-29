@@ -268,6 +268,12 @@ JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, E
     return withOwnCode(vm, JSC::ErrorInstance::create(vm, structure, messageString.impl(), cause, nullptr, JSC::RuntimeType::TypeNothing, data.type, true), data.code);
 }
 
+bool isCreatedWithCode(JSGlobalObject* globalObject, JSObject* error, ErrorCode code)
+{
+    JSValue structure = errorCache(defaultGlobalObject(globalObject))->internalField(static_cast<unsigned>(code)).get();
+    return structure && uncheckedDowncast<Structure>(structure)->storedPrototype() == error->getPrototypeDirect();
+}
+
 NEVER_INLINE JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, const String& message)
 {
     return errorCache(globalObject)->createError(vm, globalObject, code, jsString(vm, message.impl()), jsUndefined());

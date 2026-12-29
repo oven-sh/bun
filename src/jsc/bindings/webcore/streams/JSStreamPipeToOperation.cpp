@@ -406,25 +406,12 @@ void JSStreamPipeToOperation::onSignalAbort(JSGlobalObject* globalObject, JSValu
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     // The AbortError of the node: modules becomes a DOMException, as in Node.js.
-    if (auto* error = dynamicDowncast<ErrorInstance>(reason)) {
-        auto dataProperty = [&](PropertyName name) -> String {
-            PropertySlot slot(error, PropertySlot::InternalMethodType::VMInquiry, &vm);
-            bool found = error->getPropertySlot(globalObject, name, slot);
-            slot.disallowVMEntry.reset();
-            RETURN_IF_EXCEPTION(scope, {});
-            if (!found || !slot.isValue())
-                return {};
-            JSValue value = slot.getPureResult();
-            RELEASE_AND_RETURN(scope, value.isString() ? value.toWTFString(globalObject) : String());
-        };
-        String code = dataProperty(builtinNames(vm).codePublicName());
+    if (auto* error = dynamicDowncast<ErrorInstance>(reason); error && Bun::isCreatedWithCode(globalObject, error, Bun::ErrorCode::ABORT_ERR)) {
+        JSValue value = error->getDirect(vm, JSC::Identifiers::messageAtom());
+        String message = value && value.isString() ? value.toWTFString(globalObject) : String();
         RETURN_IF_EXCEPTION(scope, );
-        if (code == "ABORT_ERR"_s) {
-            String message = dataProperty(JSC::Identifiers::messageAtom());
-            RETURN_IF_EXCEPTION(scope, );
-            reason = createDOMExceptionObject(globalObject, ExceptionCode::AbortError, message);
-            RETURN_IF_EXCEPTION(scope, );
-        }
+        reason = createDOMExceptionObject(globalObject, ExceptionCode::AbortError, message);
+        RETURN_IF_EXCEPTION(scope, );
     }
     RELEASE_AND_RETURN(scope, shutdownWithAction(globalObject, ShutdownAction::AbortBoth, reason, true));
 }

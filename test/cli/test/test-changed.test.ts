@@ -13,7 +13,7 @@ import {
   tmpdirSync,
   untilEveryThreadIs,
 } from "harness";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
@@ -539,6 +539,122 @@ describe.concurrent("bun test --changed", () => {
     const testNames = ["alias.test.ts", "relative.test.ts", "unrelated.test.ts"];
     expect(ranFiles(stderr, testNames)).toEqual(["alias.test.ts", "relative.test.ts"]);
     expect(exitCode).toBe(0);
+  });
+
+  // https://github.com/oven-sh/bun/issues/44162
+  describe.each(["hoisted", "isolated"])("bare specifiers, %s linker", linker => {
+    const names = ["exports", "hash", "installed", "self", "transitive", "unrelated"];
+    const testFile = (specifier: string) =>
+      `import { test, expect } from "bun:test";\nimport { value } from "${specifier}";\ntest("t", () => expect(value).toBe(1));\n`;
+
+    function setup() {
+      const dir = tempDir(`test-changed-workspace-${linker}`, {
+        ".gitignore": "node_modules\n",
+        "package.json": JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] }),
+        "vendor/installed/package.json": JSON.stringify({ name: "installed", version: "1.0.0", main: "index.js" }),
+        "vendor/installed/index.js": `export const value = 1;\n`,
+        "packages/lib/package.json": JSON.stringify({
+          name: "@repo/lib",
+          version: "1.0.0",
+          sideEffects: false,
+          exports: { "./value": "./src/value.ts" },
+        }),
+        "packages/lib/src/value.ts": `export const value = 1;\n`,
+        "packages/mid/package.json": JSON.stringify({
+          name: "@repo/mid",
+          version: "1.0.0",
+          main: "index.ts",
+          dependencies: { "@repo/lib": "workspace:*" },
+        }),
+        "packages/mid/index.ts": `export { value } from "@repo/lib/value";\n`,
+        "packages/app/package.json": JSON.stringify({
+          name: "@repo/app",
+          version: "1.0.0",
+          exports: { "./own": "./src/own.ts" },
+          imports: { "#own": "./src/own.ts" },
+          dependencies: { "@repo/lib": "workspace:*", "@repo/mid": "workspace:*" },
+        }),
+        "packages/app/src/own.ts": `export const value = 1;\n`,
+        "packages/app/exports.test.ts": testFile("@repo/lib/value"),
+        "packages/app/transitive.test.ts": testFile("@repo/mid"),
+        "packages/app/hash.test.ts": testFile("#own"),
+        "packages/app/self.test.ts": testFile("@repo/app/own"),
+        "packages/app/installed.test.ts": testFile("installed"),
+        "packages/app/unrelated.test.ts": `import { test } from "bun:test";\ntest("t", () => {});\n`,
+      });
+      const install = spawnSync({
+        cmd: [bunExe(), "install", "--linker", linker],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(install.stderr.toString()).not.toContain("error:");
+      expect(install.exitCode).toBe(0);
+      // A registry package is a real folder in node_modules.
+      cpSync(join(String(dir), "vendor/installed"), join(String(dir), "node_modules/installed"), { recursive: true });
+      initRepo(String(dir));
+      return dir;
+    }
+
+    test.each([
+      ["packages/lib/src/value.ts", ["exports", "transitive"]],
+      ["packages/mid/index.ts", ["transitive"]],
+      ["packages/app/src/own.ts", ["hash", "self"]],
+      ["vendor/installed/index.js", []],
+    ])("a change to %s", async (file, expected) => {
+      using dir = setup();
+      appendFileSync(join(String(dir), file), "// touched\n");
+
+      const { stderr, exitCode } = await runTestChanged(String(dir));
+      expect(
+        ranFiles(
+          stderr,
+          names.map(name => `${name}.test.ts`),
+        ),
+      ).toEqual(expected.map(name => `${name}.test.ts`));
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["main", { main: "./bun.ts", browser: "./browser.ts" }],
+      ["exports", { exports: { browser: "./browser.ts", default: "./bun.ts" } }],
+    ])("follows the file that the test run loads, not the browser one: %s", async (_, entry) => {
+      using dir = setup();
+      const lib = join(String(dir), "packages/lib");
+      writeFileSync(join(lib, "package.json"), JSON.stringify({ name: "@repo/lib", version: "1.0.0", ...entry }));
+      writeFileSync(join(lib, "bun.ts"), "export const value = 1;\n");
+      writeFileSync(join(lib, "browser.ts"), "export const value = 2;\n");
+      writeFileSync(join(String(dir), "packages/app/exports.test.ts"), testFile("@repo/lib"));
+      git(String(dir), "add", "-A");
+      git(String(dir), "commit", "-q", "-m", "a package with a browser file");
+      appendFileSync(join(lib, "bun.ts"), "// touched\n");
+
+      const { stderr, exitCode } = await runTestChanged(String(dir));
+      expect(
+        ranFiles(
+          stderr,
+          names.map(name => `${name}.test.ts`),
+        ),
+      ).toEqual(["exports.test.ts"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("does not read a package that is installed in node_modules", async () => {
+      using dir = setup();
+      const installed = join(String(dir), "node_modules/installed/index.js");
+      git(String(dir), "add", "-f", installed);
+      git(String(dir), "commit", "-q", "-m", "track an installed package");
+      appendFileSync(installed, "// touched\n");
+
+      const { stderr } = await runTestChanged(String(dir));
+      expect(
+        ranFiles(
+          stderr,
+          names.map(name => `${name}.test.ts`),
+        ),
+      ).toEqual([]);
+    });
   });
 
   test.skipIf(!isLinux)("a scan that cannot start ends the threads it started", async () => {

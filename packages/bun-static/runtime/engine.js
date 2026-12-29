@@ -379,10 +379,19 @@ function bridge(roots, units, open) {
   /** The library has no use for the original of this method, so it is replaced in a built-in too. */
   function replaceToJSON(method, given) {
     if (typeof method !== "function") return;
-    const isBack = ownValue(replaceForStatic(method, "toJSON", given), "toJSON") === method;
-    if (isBack) replacements.delete(method);
+    const isBack = replaceLocked(method, "toJSON", given);
     if (method === dateToJSON) DATE_METHODS[0] = isBack ? method : null;
   }
+  /** Returns whether that puts back the original. */
+  function replaceLocked(method, key, given) {
+    const members = replaceForStatic(method, key, given);
+    const isBack = key => ownValue(members, key) === method;
+    // It may have two keys, as "entries" does.
+    if (Reflect.ownKeys(members).every(isBack)) replacements.delete(method);
+    return isBack(key);
+  }
+  /** The tags of locked prototypes whose instances are all the engine's, unless there is the system library. */
+  const LOCKED_INTERFACES = ["Blob", "CookieMap", "Headers", "Request", "Response"];
   const firstPrototypeOf = o =>
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
@@ -3912,7 +3921,11 @@ function bridge(roots, units, open) {
         return (Reflect.set(o, key, orDefaultHook(o, key, value)), forgetChange(o, key), true);
       },
       change(o, key, given, old, isOfInterface) {
+        const method =
+          !isOfInterface && LOCKED_INTERFACES.includes(ownValue(o, Symbol.toStringTag)) && ownValue(o, key);
         withoutSearch(isOfInterface ? OPERATIONS.changeInterface : OPERATIONS.changeMember)(o, key, given, old);
+        if (typeof method === "function" && key !== "constructor" && ownValue(o, key) === method)
+          replaceLocked(method, key, given);
       },
       changeMember(o, key, given, old, isOfLibrary) {
         if (key === "constructor") changeConstructor(o, given);

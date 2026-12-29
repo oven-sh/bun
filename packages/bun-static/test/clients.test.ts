@@ -2555,6 +2555,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     );
   });
 
+  test.each(["system", "system,inference"])("hooks of headers and bodies apply without %s", async without => {
+    const source = `const [{ get }, { text }] = [Headers.prototype, Response.prototype];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => new Response(request.headers.get("user")) });
+      const ask = async () => console.log(await (await fetch(server.url, { headers: { user: "name" } })).text());
+      await ask();
+      Headers.prototype.get = function (name) { return get.call(this, name).toUpperCase(); };
+      Response.prototype.text = async function () { return await text.call(this) + "!"; };
+      await ask();
+      [Headers.prototype.get, Response.prototype.text] = [get, text];
+      await ask();
+      const { entries } = Headers.prototype;
+      Headers.prototype.entries = Headers.prototype[Symbol.iterator] = () => "hooked";
+      Headers.prototype[Symbol.iterator] = entries;
+      console.log(new Headers().entries());
+      server.stop(true);`;
+    using program = await built(source, ["--without", without]);
+    expect(await program.compare([])).toBe("name\nNAME!\nname\nhooked\n");
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

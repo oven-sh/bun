@@ -33,6 +33,14 @@ struct RegExpFlags {
     is_global: bool,
 }
 
+impl RegExpFlags {
+    fn new(flags: &[u8]) -> RegExpFlags {
+        RegExpFlags {
+            is_global: bun_core::strings::contains_char(flags, b'g'),
+        }
+    }
+}
+
 /// The flags and span of the regular expression that `e` is, or that the variable `e` holds. `None` if that can't be
 /// determined.
 fn resolve_regex_flags(e: Expr) -> Option<(RegExpFlags, Span)> {
@@ -41,9 +49,7 @@ fn resolve_regex_flags(e: Expr) -> Option<(RegExpFlags, Span)> {
     let mut seen = rustc_hash::FxHashSet::default();
     while seen.insert(at) {
         let flags = match at.kind() {
-            ExprKind::Regex(regex) => Some(RegExpFlags {
-                is_global: bun_core::strings::contains_char(regex.flags(), b'g'),
-            }),
+            ExprKind::Regex(regex) => Some(RegExpFlags::new(regex.flags())),
             ExprKind::New(call) if is_regexp_callee(call.callee()) => {
                 extract_regex_flags(call.args())
             }
@@ -75,7 +81,18 @@ fn resolve_regex_flags(e: Expr) -> Option<(RegExpFlags, Span)> {
 
 fn extract_regex_flags<'a>(args: List<'a, Expr<'a>>) -> Option<RegExpFlags> {
     let Some(flag_arg) = args.get(1) else {
-        return Some(RegExpFlags { is_global: false });
+        // `new RegExp(regex)` copies the flags of `regex`. This follows oxlint 1.94: 1.87 assumes there are none.
+        return match args.first().map(get_inner_expression) {
+            Some(pattern) if let ExprKind::Regex(regex) = pattern.kind() => {
+                Some(RegExpFlags::new(regex.flags()))
+            }
+            Some(pattern)
+                if !ast_utils::is_literal(pattern) && pattern.tag() != ExprTag::Template =>
+            {
+                None
+            }
+            _ => Some(RegExpFlags { is_global: false }),
+        };
     };
     let flags = match flag_arg.kind() {
         _ if flag_arg.is_parenthesized() => return None,
@@ -87,9 +104,7 @@ fn extract_regex_flags<'a>(args: List<'a, Expr<'a>>) -> Option<RegExpFlags> {
     flags
         .iter()
         .all(|flag| matches!(flag, b'g' | b'i' | b'm' | b's' | b'u' | b'y' | b'd' | b'v'))
-        .then(|| RegExpFlags {
-            is_global: bun_core::strings::contains_char(flags, b'g'),
-        })
+        .then(|| RegExpFlags::new(flags))
 }
 
 /// `RegExp`, `globalThis.RegExp`, `window["RegExp"]`, `global.RegExp`

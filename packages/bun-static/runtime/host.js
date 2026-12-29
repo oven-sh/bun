@@ -1096,8 +1096,11 @@ function serveThen(o, name, id, isLate) {
   return void (isJob || tell());
 }
 /** An error would lead a context of node:vm to the main realm. */
-const reasonFor = error =>
-  __open && $c_host_has_realms() ? textOnly($is(error, "object") ? error.message : error) : copyOfError(error);
+function reasonFor(error) {
+  "use shared";
+  "use rare";
+  return __open && $c_host_has_realms() ? textOnly($is(error, "object") ? error.message : error) : copyOfError(error);
+}
 function handleCopy(promise) {
   engine("handle", promise);
 }

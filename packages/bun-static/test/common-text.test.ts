@@ -80,6 +80,10 @@ describe.concurrent.skipIf(!hasTier)("a string of the program that crosses again
   );
 });
 
+test.concurrent.skipIf(!hasTier)("a call with many long sums can collect between them", () =>
+  compare("many-sums.cjs", "--without=inference --check", [], { BUN_STATIC_READS: "1", BUN_STATIC_STRESS: "0" }),
+);
+
 describe.concurrent.skipIf(!hasTier)("a long key", () => {
   const sizes = isASAN ? [String(length), "8000"] : [String(2 ** 24), "400000"];
   test.each(["argument", "kept"])("is not read each time that it comes from the engine, %s", kind =>

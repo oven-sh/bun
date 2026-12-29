@@ -250,6 +250,16 @@ RARE void make_room_for_sums(void) {
     if (P s = item.pointer; (u64)s >= HEAP && TAG(s) == STRING_TAG && LEN(s) > HUGE_TEXT && OwnRopes::has_pieces(s)) coming += size_when_flat(s);
   make_room_for_flat(coming);
 }
+// As it joins a message. A long sum stays a rope for now. If it then does not cross in its pieces, it is flattened where nothing can collect.
+// So only a few of each message wait, and the room for those is made here.
+RARE void prepare_for_engine(P rope) {
+  NO_ROOT u64 turns, count, bytes;
+  if (!the_bridge || !may_be_common(LEN(rope), IS_WIDE(rope)) || !OwnRopes::has_pieces(rope)) return flatten_first(rope);
+  if (crossed_sums(); std::exchange(turns, BRIDGE.turns) != BRIDGE.turns) count = bytes = 0;
+  if (++count > 8) return (void)gets_flat(rope);
+  is_collection_overdue() ? collect(AMID_OBJECT | FULLY) : collect_between_items();
+  if (bytes += size_when_flat(rope); lacks_pages_for(bytes) && is_rope(rope) && !flattens_in_place(rope)) finds_room(bytes);
+}
 RARE JSC::JSString* sum_for_engine(P s) {
   if (!OwnRopes::has_pieces(s) || !StringImpl::isValidLength<char16_t>(LEN(s))) return nullptr;
   InHeap in_heap;

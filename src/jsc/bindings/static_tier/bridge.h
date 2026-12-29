@@ -328,6 +328,7 @@ static u64 pages_of_program(void);
 // See common_ropes.h. These are null if it has to cross as a flat string.
 RARE JSC::JSString* sum_for_engine(P);
 OUTLINE P sum_from_engine(JSC::JSString*);
+RARE void prepare_for_engine(P rope);
 INLINE B has_crossed_sums(void) { return the_bridge && UNLIKELY(BRIDGE.crossed_sums); }
 RARE void sweep_crossed_sums(struct Marker&);
 RARE void release_crossed_sums(void), make_room_for_sums(void), make_room_for_flat(i64 coming);
@@ -2407,7 +2408,8 @@ static void host_bytes(P bytes) {
 // On the engine's stack, nothing could make room for a rope, or collect on the way back.
 static void host_text(P s) {
   if (STRESSING && (u64)s >= HEAP) provoke_detour();
-  flatten_first(s), host_bytes(s);
+  if (UNLIKELY(is_rope(s))) prepare_for_engine(s);
+  host_bytes(s);
 }
 // A note comes ahead of the next message to be read. It is for news that only goes once, and must not be lost with a message.
 static void host_note_instance(P path) {

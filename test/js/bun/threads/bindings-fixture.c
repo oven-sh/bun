@@ -52,3 +52,7 @@ napi_value make_external_string(napi_env env) {
   node_api_create_external_string_latin1(env, text, sizeof(text), finalize, 0, &result, &copied);
   return result;
 }
+
+int detach(napi_env env, napi_value buffer) {
+  return napi_detach_arraybuffer(env, buffer);
+}

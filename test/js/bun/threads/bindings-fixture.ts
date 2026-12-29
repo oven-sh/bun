@@ -6,8 +6,9 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { KeyObject, createCipheriv, createHash, createHmac } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
-import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
+import { devNull } from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
@@ -502,6 +503,40 @@ const cases: Record<string, () => unknown> = {
     assert.equal(counter(), 0);
     race(thread => holders.forEach((it, i) => i % THREADS === thread && it.delete("name")));
     await collectUntil(() => counter() >= holders.length / 2);
+  },
+
+  "Node-API reports whether it has detached a buffer that another thread pins"() {
+    const [ok, detachableExpected] = [0, 20];
+    const symbols = { detach: { args: ["napi_env", "napi_value"], returns: "int" } } as const;
+    const { detach } = cc({ source: "addon.c", symbols }).symbols as any;
+    const views = Array.from({ length: STEPS }, () => new Uint8Array(new ArrayBuffer(64)));
+    const state = { wanted: 0, started: -1 };
+
+    // Each write pins the buffer while it lasts.
+    const writer = new Thread(() => {
+      try {
+        const fd = openSync(devNull, "w");
+        for (let step; (step = Atomics.load(state, "wanted")) < STEPS;) {
+          if (Atomics.exchange(state, "started", step) !== step) Atomics.notify(state, "started");
+          writeSync(fd, views[step]);
+        }
+        closeSync(fd);
+      } finally {
+        Atomics.store(state, "started", STEPS);
+        Atomics.notify(state, "started");
+      }
+    });
+    const statuses = views.map(({ buffer }, step) => {
+      for (let seen; (seen = Atomics.load(state, "started")) < step;) Atomics.wait(state, "started", seen);
+      const status = detach(null, buffer);
+      Atomics.add(state, "wanted", 1);
+      return status;
+    });
+    writer.join();
+
+    views.forEach(({ buffer }, step) => assert.equal(statuses[step], buffer.detached ? ok : detachableExpected));
+    for (const { buffer } of [...views, new Uint8Array(64)])
+      assert.deepEqual([detach(null, buffer), buffer.detached, detach(null, buffer)], [ok, true, ok]);
   },
 
   async "the metafile of a build is parsed once"() {

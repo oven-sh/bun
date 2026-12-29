@@ -106,7 +106,7 @@ bun_output::declare_scope!(dns, hidden);
 bun_output::declare_scope!(DNSResolver, visible);
 
 // ──────────────────────────────────────────────────────────────────────────
-// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, no per-lookup threads.
+// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, or on the pool for Threads.
 // ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
@@ -228,7 +228,7 @@ mod lib_c {
         bun_jsc::Job::<LibcLookup>::schedule(&cx, lookup, request);
     }
 
-    /// The blocking `getaddrinfo` of one libc-backend lookup, run on the pool.
+    /// One blocking lookup, run on the pool: `getaddrinfo`, or dns_sd for a Thread on macOS.
     struct LibcLookup {
         backend: LibcBackend,
     }
@@ -253,6 +253,12 @@ mod lib_c {
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
         ) -> Option<bun_jsc::Completion<Self>> {
+            #[cfg(target_os = "macos")]
+            if bun_core::js_threads::enabled()
+                && this.backend.run_dns_sd(&|| done.ticket().script_allowed())
+            {
+                return Some(done);
+            }
             this.backend.run();
             Some(done)
         }
@@ -262,12 +268,13 @@ mod lib_c {
             _: &bun_jsc::JsThread<'_>,
         ) -> bun_jsc::JsResult<()> {
             bun_output::scoped_log!(DNSLookup, "then");
-            let query = request.0.take().expect("query");
-            query.complete_native(match this.backend {
+            let result = match this.backend {
                 LibcBackend::Success(list) => Ok(list),
                 LibcBackend::Err(status) => Err(status),
-                LibcBackend::Query(_) => unreachable!(),
-            });
+                // Abandoned because the VM is stopping.
+                LibcBackend::Query(_) => return Ok(()),
+            };
+            request.0.take().expect("query").complete_native(result);
             Ok(())
         }
     }
@@ -290,6 +297,26 @@ mod lib_c {
     }
 
     impl LibcBackend {
+        /// `false` leaves the lookup to `run`.
+        #[cfg(target_os = "macos")]
+        fn run_dns_sd(&mut self, is_wanted: &dyn Fn() -> bool) -> bool {
+            let LibcBackend::Query(query) = self else {
+                unreachable!()
+            };
+            if !matches!(query.options.backend, GetAddrInfoBackend::System)
+                || !dns_sd::can_answer(query)
+            {
+                return false;
+            }
+            let protocol = dns_sd::protocol_for_family(query.options.family);
+            *self = match dns_sd::lookup_blocking(protocol, &query.name, is_wanted) {
+                Some(results) if results.is_empty() => LibcBackend::Err(AddrInfoError::NOT_FOUND),
+                Some(results) => LibcBackend::Success(results),
+                None => return !is_wanted(),
+            };
+            true
+        }
+
         fn run(&mut self) {
             let LibcBackend::Query(query) = self else {
                 unreachable!()
@@ -1322,6 +1349,16 @@ pub(crate) mod internal {
     }
 
     fn work_pool_callback(req: Arc<Request>) {
+        #[cfg(target_os = "macos")]
+        if bun_core::js_threads::enabled()
+            && !is_dns_sd_disabled()
+            && let Some(host) = &req.key.host
+            && bun_core::ip_address::to_ip_address(host.as_bytes()).is_none()
+            && let protocol = dns_sd::protocol_for_hints(&get_hints())
+            && let Some(mut results) = dns_sd::lookup_blocking(protocol, host.as_bytes(), &|| true)
+        {
+            return dns_sd_complete(req, &mut results);
+        }
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
@@ -1358,13 +1395,17 @@ pub(crate) mod internal {
     }
 
     #[cfg(target_os = "macos")]
+    fn is_dns_sd_disabled() -> bool {
+        env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
+            .get()
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
     fn lookup_dns_sd(req: Arc<Request>, loop_: &Loop) -> Result<(), Arc<Request>> {
         use bun_uws::InternalLoopDataExt as _;
 
-        if env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
-            .get()
-            .unwrap_or(false)
-        {
+        if is_dns_sd_disabled() {
             return Err(req);
         }
         // Others wait for this entry of the cache, and a script may block its loop until one of them has connected.
@@ -1646,14 +1687,14 @@ pub(crate) mod internal {
 
         bun_output::scoped_log!(
             dns,
-            "getaddrinfo({}) = cache miss (libc)",
+            "getaddrinfo({}) = cache miss (pool)",
             bstr::BStr::new(host.unwrap_or(b""))
         );
         run_on_work_pool(req);
         caller_ref.map(Lookup::Pending)
     }
 
-    /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
+    /// A lookup on `getaddrinfo_pool()`; the result reaches every waiter through
     /// the global cache, whichever thread asked. Also how a lookup whose
     /// per-thread mDNSResponder connection went away with its thread is
     /// finished (see `SharedConnection::close_for_terminate`).

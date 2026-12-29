@@ -156,6 +156,20 @@ function pushAtomically<T>(list: T[], value: T) {
   ArrayPrototypePush.$call(list, value);
 }
 
+const nextNumbers = new SafeWeakMap<object, number>();
+
+/** For a counter in a property of the program's object, which cannot be read under a lock: `seen`, or the next one that is free. */
+function claimNumber(object: object, seen: number): number {
+  // A Proxy can answer with anything, and to convert that would call the program.
+  if (typeof seen !== "number") return seen;
+  return exclusively(() => {
+    const next = WeakMapPrototypeGet.$call(nextNumbers, object);
+    const number = next > seen ? next : seen;
+    WeakMapPrototypeSet.$call(nextNumbers, object, number + 1);
+    return number;
+  });
+}
+
 const givenWarnings: Record<string, true | null> = { __proto__: null };
 
 /** False for only one of the threads that have found a module's own flag unset. */
@@ -496,6 +510,7 @@ export default {
   unlock,
   exclusively,
   pushAtomically,
+  claimNumber,
   hasWarned,
   checkOwner,
   checkSecureContext,

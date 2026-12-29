@@ -341,7 +341,18 @@ describe.concurrent("Thread.restrict", () => {
       let edit;
       require("node:diagnostics_channel").subscribe("undici:request:create", ({ request }) => edit(request));
       const send = async callback => ((edit = callback), (await fetch(server.url)).text());
+      async function build(hook, messages) {
+        const filter = hook === "onResolve" || hook === "onLoad" ? [{ filter: /found/ }] : [];
+        const plugin = { name: "plugin", setup: builder => void builder[hook](...filter, () => messages) };
+        const { success, logs } = await Bun.build({ entrypoints: [dir + "/found.js"], plugins: [plugin], throw: false });
+        return ["built", hook, success, ...logs.map(log => log.level + ":" + log.message)].join(" ");
+      }
       const uses = [
+        ...["onStart", "onResolve", "onLoad", "onEnd"].flatMap(hook => [
+          () => build(hook, { errors: list({ text: "e" }) }),
+          () => build(hook, { warnings: list("w"), errors: false }),
+          () => build(hook, { errors: new Proxy(list("e"), {}), warnings: new Proxy(list("w"), {}), contents: "" }),
+        ]),
         () => util.styleText(list("red"), "x", { validateStream: false }),
         () => util.diff(list("a"), list("b")),
         () => util.inspect(Object.assign(new AggregateError([]), { stack: "", errors: list(1) })),
@@ -366,7 +377,31 @@ describe.concurrent("Thread.restrict", () => {
     const [plain, restricted] = await Promise.all([run(source("")), run(source("Thread.restrict"))]);
     expect(restricted).toEqual(prints(plain.stdout));
     expect(plain.stdout.match(/^threw .*/gm)).toEqual(["threw expect(received).toMatchObject(expected)"]);
+    expect(plain.stdout.match(/(?<=^built ).*/gm)).toEqual(
+      ["onStart", "onResolve", "onLoad", "onEnd"].flatMap(hook => [
+        `${hook} false error:e`,
+        `${hook} true warn:w`,
+        `${hook} true`,
+      ]),
+    );
   });
+
+  test.each(["onStart", "onResolve", "onLoad", "onEnd"])(
+    "fails a build whose %s returns errors of another thread",
+    async hook => {
+      using dir = tempDir("thread-restricted-errors", { "entry.js": "" });
+      expect(
+        await run(`
+        const errors = new Thread(() => Thread.restrict(["e"])).join();
+        const filter = ${hook === "onResolve" || hook === "onLoad"} ? [{ filter: /entry/ }] : [];
+        await Promise.try(Bun.build, {
+          entrypoints: [${JSON.stringify(join(String(dir), "entry.js"))}],
+          plugins: [{ name: "plugin", setup: builder => void builder.${hook}(...filter, () => ({ errors, contents: "" })) }],
+        }).catch(error => console.log((error.errors?.[0] ?? error).message));
+      `),
+      ).toEqual(prints("Object is restricted to another thread"));
+    },
+  );
 
   test("keeps other threads from inspecting the errors of an AggregateError", async () => {
     expect(

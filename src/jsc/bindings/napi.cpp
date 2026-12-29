@@ -1267,8 +1267,6 @@ extern "C" napi_status napi_detach_arraybuffer(napi_env env,
     NAPI_PREAMBLE_NO_PENDING_CHECK(env);
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, arraybuffer);
-    Zig::GlobalObject* globalObject = toJS(env);
-    JSC::VM& vm = JSC::getVM(globalObject);
 
     JSC::JSArrayBuffer* jsArrayBuffer = dynamicDowncast<JSC::JSArrayBuffer>(toJS(arraybuffer));
     // V8's IsArrayBuffer() is false for SharedArrayBuffer; JSC uses the same
@@ -1281,7 +1279,9 @@ extern "C" napi_status napi_detach_arraybuffer(napi_env env,
     // is a no-op in both engines, so treat that as success.
     NAPI_RETURN_EARLY_IF_FALSE(env, arrayBuffer->isDetached() || arrayBuffer->isDetachable(), napi_detachable_arraybuffer_expected);
     if (!arrayBuffer->isDetached()) {
-        arrayBuffer->detach(vm);
+        arrayBuffer->detach(JSC::getVM(toJS(env)));
+        // It stays attached if another thread has pinned it since the test above.
+        NAPI_RETURN_EARLY_IF_FALSE(env, !JSC::threadsEnabled() || arrayBuffer->isDetached(), napi_detachable_arraybuffer_expected);
     }
     NAPI_RETURN_SUCCESS(env);
 }

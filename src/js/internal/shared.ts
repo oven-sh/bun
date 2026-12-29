@@ -413,6 +413,8 @@ class NodeEntryObserver {
   }
 
   observe(types: Iterable<string>) {
+    // The counts of a thread end with it, and its heir has its own.
+    if (USES_THREADS && !observersOfThread().all.has(this)) this.types.clear();
     const counts = USES_THREADS ? observersOfThread().counts : observerCounts;
     for (const type of this.types) {
       counts.set(type, (counts.get(type) ?? 1) - 1);
@@ -425,6 +427,7 @@ class NodeEntryObserver {
   }
 
   disconnect() {
+    if (USES_THREADS && !observersOfThread().all.has(this)) this.types.clear();
     const counts = USES_THREADS ? observersOfThread().counts : observerCounts;
     for (const type of this.types) {
       counts.set(type, (counts.get(type) ?? 1) - 1);

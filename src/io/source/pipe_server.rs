@@ -166,16 +166,20 @@ struct ConnectQueue {
     last_progress: Cell<Instant>,
 }
 
-/// The waiting clients of one port.
+/// The waiting clients of one VM. Each of its Threads has a port of its own.
 #[derive(Default)]
 pub struct ConnectQueues(RefCell<Vec<Weak<ConnectQueue>>>);
 
 impl ConnectQueues {
-    fn find(&self, path: &[u16]) -> Option<Rc<ConnectQueue>> {
+    fn find(&self, port: &Rc<Port>, path: &[u16]) -> Option<Rc<ConnectQueue>> {
         let mut queues = self.0.borrow_mut();
         queues.retain(|queue| queue.strong_count() > 0);
         let mut queues = queues.iter().filter_map(Weak::upgrade);
-        queues.find(|queue| queue.inflight_wait.is_some() && queue.path == path)
+        queues.find(|queue| {
+            queue.inflight_wait.is_some()
+                && queue.path == path
+                && Rc::ptr_eq(queue.npfs_root.port(), port)
+        })
     }
 
     fn add(&self, queue: Rc<ConnectQueue>) -> Rc<ConnectQueue> {
@@ -198,7 +202,7 @@ impl PipeConnect {
             on_connect(pipe.map_err(|err| sys::Error::from_win32(err, Tag::connect)));
         };
         let queue = match named_pipe::connect(WStr::from_slice_with_nul(&path)) {
-            Err(Win32Error::PIPE_BUSY) => match queues.find(&path) {
+            Err(Win32Error::PIPE_BUSY) => match queues.find(port, &path) {
                 Some(queue) => Ok(queue),
                 None => ConnectQueue::new(port, path)
                     .map(|queue| queues.add(queue))

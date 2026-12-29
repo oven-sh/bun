@@ -18,16 +18,9 @@ async function pollUntil(isTrue) {
     assert(Date.now() < deadline, String(isTrue));
 }
 
-// Bun.connect() caches names, and answers localhost itself. Only on macOS does the resolver behind that use an event loop.
-// Its /etc/hosts has one other name, at which nothing can listen.
-const isMacOS = process.platform === "darwin";
-const hostnames = ["host", "Host", "HOst", "HOST"].map(host => (isMacOS ? "broadcast" : "local") + host);
-
-async function tryConnecting(hostname, port) {
-  const connecting = Bun.connect({ hostname, port: isMacOS ? 0 : port, socket: { data() {} } });
-  if (isMacOS) await assert.rejects(connecting);
-  else (await connecting).end();
-}
+// Bun.connect() answers these itself. resolve-dns.test.ts has the same cases with names that go to mDNSResponder.
+const hostnames = [..."abcd"].map(label => `${label}.localhost`);
+const tryConnecting = async (hostname, port) => (await Bun.connect({ hostname, port, socket: { data() {} } })).end();
 
 function collectWarnings() {
   const codes = [];
@@ -1383,6 +1376,36 @@ const cases = {
     await new Thread(connectOnBoth, hostnames[1]).asyncJoin();
   },
 
+  async "a PerformanceObserver of an ended thread does not silence one of its later callbacks"() {
+    const { PerformanceObserver, performance } = require("node:perf_hooks");
+    function observeCalls() {
+      const names = [];
+      const observer = new PerformanceObserver(list => names.push(...list.getEntries().map(entry => entry.name)));
+      observer.observe({ type: "function" });
+      return { observer, names };
+    }
+    for (const [change, expected] of [
+      [left => left.disconnect(), { left: [], own: ["work"] }],
+      [left => left.observe({ entryTypes: ["net"] }), { left: [], own: ["work"] }],
+      [(left, own) => (left.observe({ type: "function" }), own.disconnect()), { left: ["work"], own: [] }],
+    ]) {
+      const later = new AbortController();
+      const { promise, resolve } = Promise.withResolvers();
+      await new Thread(() => {
+        const left = observeCalls();
+        const ended = Thread.current;
+        later.signal.addEventListener("abort", () => {
+          const own = observeCalls();
+          change(left.observer, own.observer);
+          performance.timerify(function work() {})();
+          setImmediate(resolve, { left: left.names, own: own.names, isHeir: Thread.current !== ended });
+        });
+      }).asyncJoin();
+      later.abort();
+      assert.deepStrictEqual(await promise, { ...expected, isHeir: true });
+    }
+  },
+
   async "a connection emits an error for the SecureContext of another thread"() {
     const [tls, https, http2] = [require("node:tls"), require("node:https"), require("node:http2")];
     const { once } = require("node:events");
@@ -1995,6 +2018,33 @@ const cases = {
     const { SyntheticModule } = require("node:vm");
     const all = await race(() => Array.from({ length: 1500 }, () => new SyntheticModule([], () => {}).identifier));
     assert.strictEqual(new Set(all.flat()).size, 6000);
+  },
+
+  async "vm modules of one context get distinct default identifiers"() {
+    const { createContext, SyntheticModule } = require("node:vm");
+    const identifierIn = context => new SyntheticModule([], () => {}, { context }).identifier;
+    const upTo = length => Array.from({ length }, (_, id) => `vm:module(${id})`).sort();
+
+    const context = createContext({});
+    const all = await race(() => Array.from({ length: 1500 }, () => identifierIn(context)));
+    assert.deepStrictEqual(all.flat().sort(), upTo(6000));
+
+    // No thread goes on until all have found that the context has no counter yet.
+    const gate = { waiting: 4 };
+    function defineProperty(...args) {
+      if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+      for (let waiting; (waiting = Atomics.load(gate, "waiting")) > 0;) Atomics.wait(gate, "waiting", waiting);
+      return Reflect.defineProperty(...args);
+    }
+    const fresh = createContext(new Proxy({}, { defineProperty }));
+    const first = await race(() => identifierIn(fresh));
+    assert.deepStrictEqual([...first.sort(), identifierIn(fresh)], upTo(5));
+
+    // As without threads, the counter can be inherited, or not be a number.
+    const parent = createContext({});
+    assert.deepStrictEqual([parent, createContext({ __proto__: parent })].map(identifierIn), upTo(2));
+    const answersText = createContext(new Proxy({}, { get: () => "7" }));
+    assert.deepStrictEqual([answersText, answersText].map(identifierIn), ["vm:module(7)", "vm:module(7)"]);
   },
 
   async "url.parse() warns once"() {

@@ -1,4 +1,4 @@
-//! macOS DNSServiceQueryRecord backend: all lookups share one mDNSResponder connection (see dns.rs banner).
+//! macOS DNSServiceQueryRecord backend: the lookups of an event loop share one mDNSResponder connection (see dns.rs banner).
 
 use super::*;
 use crate::timer::OwnedTimer;
@@ -138,6 +138,12 @@ fn addrconfig_flags(protocol: DNSServiceProtocol) -> DNSServiceFlags {
 
 /// libinfo-style bound on waiting for the second family once the first has answered.
 const SECOND_FAMILY_EXTRA_MS: i64 = 2000;
+
+/// Twice the timeout of the daemon itself.
+const STALLED_DAEMON_MS: i64 = 60_000;
+
+/// How often a lookup that waits for replies checks whether it is still wanted.
+const POLL_SLICE_MS: i64 = 100;
 
 /// The suppressed query always asked for both families.
 fn protocol_for_pending(_q: &QueryState) -> DNSServiceProtocol {
@@ -347,7 +353,7 @@ impl Inflight {
     }
 }
 
-/// Records a reply; `on_readable` completes. SAFETY: `context` is the `query` of an `Inflight`; `rdata` spans `rdlen` bytes.
+/// Records a reply; `on_readable` completes. SAFETY: `context` is the `query` of an `Inflight` or of `lookup_blocking`; `rdata` spans `rdlen` bytes.
 unsafe extern "C" fn on_reply(
     sd_ref: DNSServiceRef,
     flags: DNSServiceFlags,
@@ -364,7 +370,7 @@ unsafe extern "C" fn on_reply(
     SharedConnection::note_reply(context);
     // SAFETY: caller contract; the slice is only read before this callback returns.
     let rdata = unsafe { bun::ffi::slice(rdata.cast::<u8>(), rdlen as usize) };
-    // SAFETY: caller contract; event-loop thread, and no other borrow of the query is live here.
+    // SAFETY: caller contract; the thread of the connection, and no other borrow of the query is live here.
     let query = unsafe { bun_ptr::callback_ctx::<QueryState>(context) };
     query.record_reply(
         sd_ref,
@@ -377,13 +383,173 @@ unsafe extern "C" fn on_reply(
     );
 }
 
+/// A connection to mDNSResponder, without a way to wait for its replies.
+struct PrimaryRef(OwnedServiceRef);
+
+impl PrimaryRef {
+    /// With its socket.
+    fn open() -> Option<(Self, c_int)> {
+        let mut main_ref: DNSServiceRef = ptr::null_mut();
+        // SAFETY: FFI; `main_ref` is stack-local.
+        let err = unsafe { DNSServiceCreateConnection(&raw mut main_ref) };
+        let (ERR_NO_ERROR, Some(main_ref)) = (err, NonNull::new(main_ref)) else {
+            bun_output::scoped_log!(dns, "DNSServiceCreateConnection failed: {}", err);
+            return None;
+        };
+        let main_ref = OwnedServiceRef(main_ref);
+        // SAFETY: FFI; `main_ref` is the live ref just returned above.
+        let raw_fd = unsafe { DNSServiceRefSockFD(main_ref.0.as_ptr()) };
+        if raw_fd < 0 {
+            bun_output::scoped_log!(dns, "DNSServiceRefSockFD returned {}", raw_fd);
+            return None;
+        }
+        Some((Self(main_ref), raw_fd))
+    }
+
+    fn as_ptr(&self) -> DNSServiceRef {
+        self.0.0.as_ptr()
+    }
+
+    /// Sends the queries. `None` if the daemon refused.
+    fn start(
+        &self,
+        protocol: DNSServiceProtocol,
+        hostname: bun::ZBox,
+    ) -> Option<AliasableBox<QueryState>> {
+        let suppress = addrconfig_flags(protocol);
+        let attempt = if suppress != 0 {
+            Attempt::Suppressed
+        } else {
+            Attempt::Plain
+        };
+        let mut query = AliasableBox::new(QueryState::new(protocol, attempt, hostname));
+        query.sd_refs = self.issue(&query, protocol, suppress)?;
+        Some(query)
+    }
+
+    /// One query per family in `protocol`, as libinfo does; `None`, with none left running, if the daemon refused one.
+    fn issue(
+        &self,
+        query: &AliasableBox<QueryState>,
+        protocol: DNSServiceProtocol,
+        suppress: DNSServiceFlags,
+    ) -> Option<FamilyRefs> {
+        let flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
+        // Sent as given: the daemon tries search domains only for a name with no trailing dot.
+        let name = query.hostname.as_ptr().cast::<c_char>();
+        let context = query.as_ptr().cast();
+        let mut sd_refs = FamilyRefs::default();
+        let families = [(PROTOCOL_IPV4, TYPE_A), (PROTOCOL_IPV6, TYPE_AAAA)];
+        for (i, (family, rrtype)) in families.into_iter().enumerate() {
+            if protocol & family == 0 {
+                continue;
+            }
+            // ShareConnection requires `sub` to start as a copy of the primary ref.
+            let mut sub: DNSServiceRef = self.as_ptr();
+            // SAFETY: FFI; `name` is NUL-terminated (copied by dns_sd); `context` is only stored.
+            let err = unsafe {
+                match query_record_allowing_failover() {
+                    Some((query_record, allow_failover)) => query_record(
+                        &raw mut sub,
+                        flags,
+                        0,
+                        name,
+                        rrtype,
+                        CLASS_IN,
+                        allow_failover,
+                        on_reply,
+                        context,
+                    ),
+                    None => DNSServiceQueryRecord(
+                        &raw mut sub,
+                        flags,
+                        0,
+                        name,
+                        rrtype,
+                        CLASS_IN,
+                        on_reply,
+                        context,
+                    ),
+                }
+            };
+            if err != ERR_NO_ERROR {
+                bun_output::scoped_log!(dns, "DNSServiceQueryRecord failed: {}", err);
+                return None;
+            }
+            sd_refs[i] = NonNull::new(sub).map(OwnedServiceRef);
+        }
+        Some(sd_refs)
+    }
+
+    /// Reissue `q` without SuppressUnusable; `false` if it couldn't be reissued.
+    fn retry_unsuppressed(&self, q: &mut AliasableBox<QueryState>) -> bool {
+        let protocol = protocol_for_pending(q);
+        q.reset_for_retry(protocol);
+        let Some(sd_refs) = self.issue(q, protocol, 0) else {
+            return false;
+        };
+        bun_output::scoped_log!(
+            dns,
+            "retrying {} without SuppressUnusable",
+            bstr::BStr::new(q.hostname.as_bytes())
+        );
+        q.sd_refs = sd_refs;
+        true
+    }
+}
+
+/// With threads, the pool runs this: getaddrinfo() lacks the unsuppressed retry. `None` if mDNSResponder failed, or once it is not wanted.
+pub(crate) fn lookup_blocking(
+    protocol: DNSServiceProtocol,
+    hostname: &[u8],
+    is_wanted: &dyn Fn() -> bool,
+) -> Option<bun_dns::ResultList> {
+    if !is_wanted() {
+        return None;
+    }
+    let (primary, fd) = PrimaryRef::open()?;
+    let mut query = primary.start(protocol, bun::ZBox::from_bytes(hostname))?;
+    // Not from the clock, which goes on while the machine sleeps.
+    let mut silence_ms = 0;
+    while silence_ms < STALLED_DAEMON_MS {
+        let early_out = query.early_out_deadline_ms();
+        let timeout = early_out.map_or(POLL_SLICE_MS, |at| (at - now_ms()).clamp(0, POLL_SLICE_MS));
+        let socket = sys::posix::PollFd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let is_done = if sys::posix::poll(&mut [socket], timeout as c_int).ok()? == 0 {
+            silence_ms += timeout;
+            timeout == 0
+        } else {
+            silence_ms = 0;
+            // SAFETY: FFI; the only callback is `on_reply`, and nothing borrows `query`.
+            if unsafe { DNSServiceProcessResult(primary.as_ptr()) } != ERR_NO_ERROR {
+                return None;
+            }
+            query.is_ready()
+        };
+        if !is_wanted() {
+            return None;
+        }
+        if is_done {
+            query.sd_refs = FamilyRefs::default();
+            if !query.should_retry_unsuppressed() || !primary.retry_unsuppressed(&mut query) {
+                break;
+            }
+        }
+    }
+    Some(query.take_results())
+}
+
 /// One per event loop: owns the primary `DNSServiceRef` + `FilePoll`; lookups are ShareConnection subordinates.
 pub(crate) struct SharedConnection {
     /// Before `main_ref`: it holds the subordinate refs, which have to drop first.
     inflight: Vec<Inflight>,
     file_poll: bun_io::OwnedFilePoll,
     /// After `file_poll`, whose fd it closes.
-    main_ref: OwnedServiceRef,
+    main_ref: PrimaryRef,
     /// `context` of the previous reply (a different one ends the prior request's contiguous run).
     last_ctx: *mut c_void,
     /// Early-out timer (JS threads only; the daemon timeout backstops other loops).
@@ -421,7 +587,7 @@ impl SharedConnection {
         Self::take().map(Self::put_back_on_drop)
     }
 
-    /// Lazily connect; `None` (caller falls back to getaddrinfo) on a Thread, or if mDNSResponder is unreachable.
+    /// Lazily connect; `None` (caller falls back to the pool) on a Thread, or if mDNSResponder is unreachable.
     pub(crate) fn get(
         ctx: bun_io::EventLoopCtx,
     ) -> Option<impl DerefMut<Target = AliasableBox<Self>>> {
@@ -435,20 +601,7 @@ impl SharedConnection {
         if VirtualMachine::get_or_null().is_some_and(VirtualMachine::is_js_thread) {
             return None;
         }
-        let mut main_ref: DNSServiceRef = ptr::null_mut();
-        // SAFETY: FFI; `main_ref` is stack-local.
-        let err = unsafe { DNSServiceCreateConnection(&raw mut main_ref) };
-        let (ERR_NO_ERROR, Some(main_ref)) = (err, NonNull::new(main_ref)) else {
-            bun_output::scoped_log!(dns, "DNSServiceCreateConnection failed: {}", err);
-            return None;
-        };
-        let main_ref = OwnedServiceRef(main_ref);
-        // SAFETY: FFI; `main_ref` is the live ref just returned above.
-        let raw_fd = unsafe { DNSServiceRefSockFD(main_ref.0.as_ptr()) };
-        if raw_fd < 0 {
-            bun_output::scoped_log!(dns, "DNSServiceRefSockFD returned {}", raw_fd);
-            return None;
-        }
+        let (main_ref, raw_fd) = PrimaryRef::open()?;
         let fd = sys::Fd::from_native(raw_fd);
         let owner = bun_io::Owner::new(bun_io::PollTag::GetAddrInfoRequest, ptr::null_mut());
         let this = AliasableBox::new(Self {
@@ -472,15 +625,7 @@ impl SharedConnection {
         protocol: DNSServiceProtocol,
         hostname: bun::ZBox,
     ) -> Option<AliasableBox<QueryState>> {
-        let suppress = addrconfig_flags(protocol);
-        let attempt = if suppress != 0 {
-            Attempt::Suppressed
-        } else {
-            Attempt::Plain
-        };
-        let mut query = AliasableBox::new(QueryState::new(protocol, attempt, hostname));
-        query.sd_refs = self.issue(&query, protocol, suppress)?;
-        Some(query)
+        self.main_ref.start(protocol, hostname)
     }
 
     /// Adds the query to `inflight`, which keeps the process alive while it is not empty.
@@ -489,60 +634,6 @@ impl SharedConnection {
             self.file_poll.enable_keeping_process_alive();
         }
         self.inflight.push(Inflight { query, request });
-    }
-
-    /// One query per family in `protocol`, as libinfo does; `None`, with none left running, if the daemon refused one.
-    fn issue(
-        &mut self,
-        query: &AliasableBox<QueryState>,
-        protocol: DNSServiceProtocol,
-        suppress: DNSServiceFlags,
-    ) -> Option<FamilyRefs> {
-        let flags = FLAGS_SHARE_CONNECTION | FLAGS_TIMEOUT | FLAGS_RETURN_INTERMEDIATES | suppress;
-        // Sent as given: the daemon tries search domains only for a name with no trailing dot.
-        let name = query.hostname.as_ptr().cast::<c_char>();
-        let context = query.as_ptr().cast();
-        let mut sd_refs = FamilyRefs::default();
-        let families = [(PROTOCOL_IPV4, TYPE_A), (PROTOCOL_IPV6, TYPE_AAAA)];
-        for (i, (family, rrtype)) in families.into_iter().enumerate() {
-            if protocol & family == 0 {
-                continue;
-            }
-            // ShareConnection requires `sub` to start as a copy of the primary ref.
-            let mut sub: DNSServiceRef = self.main_ref.0.as_ptr();
-            // SAFETY: FFI; `name` is NUL-terminated (copied by dns_sd); `context` is only stored.
-            let err = unsafe {
-                match query_record_allowing_failover() {
-                    Some((query_record, allow_failover)) => query_record(
-                        &raw mut sub,
-                        flags,
-                        0,
-                        name,
-                        rrtype,
-                        CLASS_IN,
-                        allow_failover,
-                        on_reply,
-                        context,
-                    ),
-                    None => DNSServiceQueryRecord(
-                        &raw mut sub,
-                        flags,
-                        0,
-                        name,
-                        rrtype,
-                        CLASS_IN,
-                        on_reply,
-                        context,
-                    ),
-                }
-            };
-            if err != ERR_NO_ERROR {
-                bun_output::scoped_log!(dns, "DNSServiceQueryRecord failed: {}", err);
-                return None;
-            }
-            sd_refs[i] = NonNull::new(sub).map(OwnedServiceRef);
-        }
-        Some(sd_refs)
     }
 
     /// Called first from every reply callback: a different `context` ends the previous request's `MoreComing` run.
@@ -563,7 +654,7 @@ impl SharedConnection {
 
     /// Socket readable: drain every buffered reply (callbacks fire inline), then finish complete queries.
     pub(crate) fn on_readable() {
-        let Some(main_ref) = Self::current().map(|this| this.main_ref.0.as_ptr()) else {
+        let Some(main_ref) = Self::current().map(|this| this.main_ref.as_ptr()) else {
             return;
         };
         // One scope across `finish()` so the microtask drain runs after the last one.
@@ -662,7 +753,7 @@ impl SharedConnection {
         inf.query.sd_refs = FamilyRefs::default();
         if inf.query.should_retry_unsuppressed()
             && let Some(mut this) = Self::current()
-            && this.retry_unsuppressed(&mut inf.query)
+            && this.main_ref.retry_unsuppressed(&mut inf.query)
         {
             this.track(inf.query, inf.request);
             return None;
@@ -675,22 +766,6 @@ impl SharedConnection {
         inf.query.sd_refs = FamilyRefs::default();
         inf.query.results.clear();
         inf.complete()
-    }
-
-    /// Reissue `q` without SuppressUnusable; `false` if it couldn't be reissued.
-    fn retry_unsuppressed(&mut self, q: &mut AliasableBox<QueryState>) -> bool {
-        let protocol = protocol_for_pending(q);
-        q.reset_for_retry(protocol);
-        let Some(sd_refs) = self.issue(q, protocol, 0) else {
-            return false;
-        };
-        bun_output::scoped_log!(
-            dns,
-            "retrying {} without SuppressUnusable",
-            bstr::BStr::new(q.hostname.as_bytes())
-        );
-        q.sd_refs = sd_refs;
-        true
     }
 
     /// VM teardown: fail in-flight requests (like the client's EDESTRUCTION) and release the fd/FilePoll.
@@ -719,12 +794,15 @@ fn event_loop_scope() -> Option<bun_jsc::event_loop::EventLoopEnterGuard<'static
     VirtualMachine::get_or_null().map(VirtualMachine::enter_event_loop_scope)
 }
 
+/// mDNSResponder answers names; numeric hosts are a parse and AI_V4MAPPED/AI_ALL need getaddrinfo's semantics.
+pub(crate) fn can_answer(query: &GetAddrInfo) -> bool {
+    !getaddrinfo_only_flags(query.options.flags)
+        && bun_core::ip_address::to_ip_address(query.name.as_ref()).is_none()
+}
+
 /// Gives `pending` back if mDNSResponder cannot answer it.
 pub(crate) fn start(query: &GetAddrInfo, pending: PendingQuery) -> Result<(), PendingQuery> {
-    // mDNSResponder answers names; numeric hosts are a parse and AI_V4MAPPED/AI_ALL need getaddrinfo's semantics.
-    if getaddrinfo_only_flags(query.options.flags)
-        || bun_core::ip_address::to_ip_address(query.name.as_ref()).is_some()
-    {
+    if !can_answer(query) {
         return Err(pending);
     }
 

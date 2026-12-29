@@ -634,8 +634,8 @@ pub fn has_warned() -> bool {
 fn warn_once(err: &sys::Error) {
     let errno = err.get_errno();
     let mut warned = WARNED.lock();
-    // Callers also name virtual modules, and files that they only look for.
-    if matches!(errno, E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG) || warned.contains(&errno) {
+    // No error about the path: callers also name virtual modules, and files that they only look for.
+    if !matches!(errno, E::ENOSPC | E::EMFILE | E::ENFILE | E::ENOMEM) || warned.contains(&errno) {
         return;
     }
     warned.push(errno);

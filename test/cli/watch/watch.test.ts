@@ -343,7 +343,7 @@ int inotify_add_watch(int fd, const char *path, uint32_t mask) {
     });
     env.LD_PRELOAD = [await compileShim(String(shimDir)), bunEnv.LD_PRELOAD].filter(Boolean).join(":");
   });
-  const { EACCES, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR } = constants.errno;
+  const { EACCES, EMFILE, ENAMETOOLONG, ENFILE, ENOENT, ENOMEM, ENOSPC, ENOTDIR } = constants.errno;
 
   it.each([
     [["--watch", "main.js"], "first"],
@@ -351,8 +351,8 @@ int inotify_add_watch(int fd, const char *path, uint32_t mask) {
     [["test", "--watch", "./main.js"], "first"],
     [["build", "--watch", "--outdir=out", "main.js"], "Bundled"],
     [["server.js"], "Listening"],
-  ])("%j warns once for each cause", async (args, done) => {
-    const imports = [ENOSPC, EACCES, EMFILE, ENOENT, ENOTDIR, ENAMETOOLONG].flatMap(errno => [
+  ])("%j warns once for each limit", async (args, done) => {
+    const imports = [ENOSPC, EACCES, EMFILE, ENFILE, ENOMEM, ENOENT, ENOTDIR, ENAMETOOLONG].flatMap(errno => [
       `errno-${errno}-a.js`,
       `errno-${errno}-b.js`,
     ]);
@@ -370,7 +370,8 @@ int inotify_add_watch(int fd, const char *path, uint32_t mask) {
     expect(lines.filter(line => /^(warn|note):/.test(line)).sort()).toEqual([
       "note: Raise fs.inotify.max_user_watches with sysctl, then restart",
       "note: Raise the limit on open files with ulimit -n, then restart",
-      expect.stringMatching(/^warn: Failed to watch ".*\/errno-13-[ab]\.js": EACCES: Permission denied \(watch\(\)\)$/),
+      expect.stringMatching(/^warn: Failed to watch ".*\/errno-12-[ab]\.js": ENOMEM: /),
+      expect.stringMatching(/^warn: Failed to watch ".*\/errno-23-[ab]\.js": ENFILE: /),
       expect.stringMatching(/^warn: Failed to watch ".*\/errno-24-[ab]\.js": EMFILE: /),
       expect.stringMatching(
         /^warn: Failed to watch ".*\/errno-28-[ab]\.js": ENOSPC: System limit for number of file watchers reached$/,

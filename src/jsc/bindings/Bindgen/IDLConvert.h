@@ -202,7 +202,11 @@ private:
         auto& converted = m_converted.emplace();
         for (size_t index = 0; index < m_size; ++index) {
             converted.append(stringOfStringObject(globalObject, at(index)));
-            RETURN_IF_EXCEPTION(scope, void());
+            RETURN_IF_EXCEPTION(scope, converted.overflowCheckNotNeeded());
+        }
+        if (converted.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(&globalObject, scope);
+            return;
         }
         m_values = converted.data();
     }
@@ -390,7 +394,7 @@ private:
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (value.isString() && JSC::asString(value)->tryGetValueImpl() == string.impl())
             return JSC::asString(value);
-        return JSC::jsString(vm, WTF::move(string));
+        return JSC::jsString(vm, string.releaseImpl());
     }
 };
 

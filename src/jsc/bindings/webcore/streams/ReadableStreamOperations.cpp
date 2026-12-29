@@ -848,10 +848,10 @@ static IterationRecord getIteratorAsync(JSC::VM& vm, JSGlobalObject* globalObjec
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue asyncMethod = getMethodOnValue(vm, globalObject, iterable, vm.propertyNames->asyncIteratorSymbol);
+    JSValue asyncMethod = getMethodOnValue(vm, globalObject, iterable, JSC::Identifiers::asyncIteratorSymbol());
     RETURN_IF_EXCEPTION(scope, {});
     if (asyncMethod.isUndefined()) {
-        JSValue syncMethod = getMethodOnValue(vm, globalObject, iterable, vm.propertyNames->iteratorSymbol);
+        JSValue syncMethod = getMethodOnValue(vm, globalObject, iterable, JSC::Identifiers::iteratorSymbol());
         RETURN_IF_EXCEPTION(scope, {});
         if (syncMethod.isUndefined()) {
             throwNotIterable(globalObject, scope, iterable);
@@ -933,7 +933,7 @@ JSPromise* fromIterableCancelAlgorithm(JSGlobalObject* globalObject, JSReadableS
         // JSC's wrapper tracks one step at a time, and a next() can still be pending here.
         if (auto* wrapper = dynamicDowncast<JSAsyncFromSyncIterator>(iterator))
             iterator = JSAsyncFromSyncIterator::create(vm, wrapper->structure(), wrapper->syncIterator(), wrapper->nextMethod(), wrapper->iterationMode());
-        JSValue returnMethod = iterator->get(globalObject, vm.propertyNames->returnKeyword);
+        JSValue returnMethod = iterator->get(globalObject, JSC::Identifiers::returnAtom());
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (returnMethod.isUndefinedOrNull())
             RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));

@@ -93,7 +93,7 @@ JSPromise* JSAsyncIteratorSourceOperation::closeIterator(JSGlobalObject* globalO
     // Emptied before return() runs, so a teardown that re-enters finds nothing to call.
     abandonIterator();
     MarkedArgumentBuffer noArgs;
-    JSValue returned = invokeOptionalMethod(globalObject, iterator, vm.propertyNames->returnKeyword, noArgs);
+    JSValue returned = invokeOptionalMethod(globalObject, iterator, JSC::Identifiers::returnAtom(), noArgs);
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (!returned)
         return nullptr;
@@ -306,7 +306,7 @@ static void driveAsyncIterator(JSGlobalObject* globalObject, JSAsyncIteratorSour
         }
         MarkedArgumentBuffer nextArgs;
         nextArgs.append(op->controller() ? JSValue(op->controller()) : jsUndefined());
-        JSValue nextFunction = iterator->get(globalObject, vm.propertyNames->next);
+        JSValue nextFunction = iterator->get(globalObject, JSC::Identifiers::nextAtom());
         if (scope.exception()) [[unlikely]] {
             op->abandonIterator();
             return;
@@ -518,7 +518,7 @@ JSReadableStream* readableStreamFromAsyncIterator(JSGlobalObject* globalObject, 
     JSValue target = jsUndefined();
     JSValue iteratorFn = asyncIterableOrGeneratorFn;
     if (JSObject* object = asyncIterableOrGeneratorFn.getObject(); object && !isNonHostAsyncGeneratorFunction(object)) {
-        iteratorFn = object->get(globalObject, vm.propertyNames->asyncIteratorSymbol);
+        iteratorFn = object->get(globalObject, JSC::Identifiers::asyncIteratorSymbol());
         RETURN_IF_EXCEPTION(scope, nullptr);
         target = object;
     }
@@ -532,7 +532,7 @@ JSReadableStream* readableStreamFromAsyncIterator(JSGlobalObject* globalObject, 
     JSValue iteratorValue = JSC::call(globalObject, iteratorFn, callData, target, noArgs);
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSObject* iterator = iteratorValue.getObject();
-    JSValue nextMethod = iterator ? iterator->get(globalObject, vm.propertyNames->next) : jsUndefined();
+    JSValue nextMethod = iterator ? iterator->get(globalObject, JSC::Identifiers::nextAtom()) : jsUndefined();
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (!nextMethod.isCallable()) {
         throwTypeError(globalObject, scope, "Expected an async generator"_s);

@@ -1176,7 +1176,9 @@ impl FFI {
                 function.symbol_from_dynamic_library,
             );
             // `cb` is rooted by the `symbolsValue` cached own-property set below.
-            obj.put(global_this, symbol_name, cb);
+            // Symbol names are user input: this entry gives them no place in the VM's cache of identifiers, which `put` would.
+            let key = bun_core::StringView::borrow_utf8(function_name.as_bytes());
+            obj.put_may_be_index(global_this, &key, cb)?;
             functions.put_index(global_this, i, cb)?;
         }
 

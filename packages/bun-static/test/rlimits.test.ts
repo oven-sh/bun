@@ -261,6 +261,45 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a rope in a ful
   ])("%s", async steps => expect(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
 });
 
+describe.skipIf(!hasTier || isASAN)("repetitions that are read one after another get the room of garbage", () => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  const source = `
+    const [name, size] = process.argv.slice(2), make = n => (1e8 + n + "-").repeat(size / 10);
+    const texts = Array.from({ length: 5e7 / size }, (_, n) => make(n)), others = texts.map((_, n) => make(n)), ballast = [];
+    const reads = { find: s => s.lastIndexOf("#") < 0, same: (s, n) => s === others[n], less: s => s < "a", number: s => isNaN(s) };
+    for (const megabytes of [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    ballast.fill(null);
+    console.log(texts.every(reads[name]));`;
+  beforeAll(async () => void (cwd = await build(source, "--without=inference")), 600_000);
+  afterAll(() => cwd[Symbol.dispose]());
+
+  test.concurrent.each(["find", "same", "less", "number"])("%s", async name => {
+    for (const size of [3e3, 5e4, 9e5]) expect(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
+  });
+});
+
+// Under stress, half of them would share their text, and a later read could not throw.
+test.skipIf(!hasTier || isASAN)("an edit that does not fit in a full heap throws", async () => {
+  using cwd = await build(
+    `const half = "x".repeat(process.argv.length * 2e5), text = [half, half].join("@"), ballast = [], edits = [];
+    for (const megabytes of [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    for (let n = 0; n < 200; n++)
+      try {
+        edits.push(text.replace("@", () => "" + n));
+      } catch {}
+    console.log(edits.every(s => /^x/.test(s)) && edits.length < 50 && ballast.length > 0);`,
+    "--check",
+  );
+  const command = `ulimit -v ${(800 + surplusIn(cwd)) << 10}; BUN_STATIC_STRESS=2 exec ./main`;
+  expect(await run(cwd, "sh", "-c", command)).toEqual(prints(true));
+});
+
 test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
   using cwd = await build(SERVER, "--sealed");
   for (let megabytes = 448; megabytes < 800; megabytes += 16)

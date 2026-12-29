@@ -1022,8 +1022,8 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
   if (!more && (!from || !rest)) return without_owner(from ? str_slice(s, 0, from) : str_slice(s, to, LEN(s)));
   if (!from && !rest) return without_owner(unowned(piece));
   if (length > MAX_COPIED || IS_WIDE(s) | IS_WIDE(piece) || is_rope(s)) {
-    if (is_shared_by_edits(s, from + rest, more)) return spliced_rope(s, from, to, piece);
     if (is_tight_sum(length, s, piece)) return tight_sum(str_slice(s, 0, from), piece, str_slice(s, to, LEN(s)));
+    if (is_shared_by_edits(s, from + rest, more)) return spliced_rope(s, from, to, piece);
     return str_add(str_add(str_slice(s, 0, from), piece), str_slice(s, to, LEN(s)));
   }
   P out = str_in(roomy_bin(length), length);

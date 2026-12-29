@@ -91,8 +91,11 @@ static P string_in_hole(u64 length, u32 wide) {
 // Short ropes would take a page each. To take one of the last pages for cells may collect, which only parts allow here.
 static P string_for_rope(u64 length, u32 wide) {
   B shares_page = HAS_PARTS || (length > MAX_COPIED && !is_prebuilding && page_top * PAGE + (2 << 20) < heap_end());
-  if (u64 size = 16 + (length << wide); shares_page && size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting) return string_in_hole(length, wide);
-  return shares_page ? string_apart(length, wide) : long_string(length, wide);
+  u64 size = 16 + (length << wide), pages = state.used_pages;
+  P s = !shares_page ? long_string(length, wide) : size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting ? string_in_hole(length, wide) : string_apart(length, wide);
+  // The next read could not collect for its room, as "str_new" would.
+  if (state.used_pages > pages && UNLIKELY(is_short_of(2 * size + ROOM_FOR_ERROR) || lacks_pages_for(size)) && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
+  return s;
 }
 // The longer piece of a sum, of that piece and so on, while they are a good part of it. These are the earlier states of a string that grows.
 struct Spine {

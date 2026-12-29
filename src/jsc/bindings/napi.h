@@ -291,7 +291,8 @@ public:
     {
         runBoundFinalizers();
         if (instanceDataFinalizer.callback()) {
-            Bun::NapiHandleScope handle_scope(m_globalObject);
+            // Not m_globalObject, which can be the global of a collected ShadowRealm.
+            Bun::NapiHandleScope handle_scope(defaultGlobalObject(m_vm));
             instanceDataFinalizer.call(this, std::exchange(instanceData, nullptr), true);
         }
         instanceDataFinalizer.clear();

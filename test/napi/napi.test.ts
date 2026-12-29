@@ -431,6 +431,27 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       expect(await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())])).toEqual([expected, expected]);
     });
 
+    it("the instance data of a collected ShadowRealm is finalized", async () => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_after_worker_exit.node"));
+      const inRealm = `const m = { exports: {} }; process.dlopen(m, ${addon}); m.exports.setInstanceData();`;
+      const code = `
+        const countGlobals = () => require("bun:jsc").heapStats().objectTypeCounts.GlobalObject;
+        (() => void new ShadowRealm().evaluate(${JSON.stringify(inRealm)}))();
+        for (let i = 0; i < 100 && countGlobals() > 1; i++) {
+          await new Promise(setImmediate);
+          Bun.gc(true);
+        }
+        console.log(countGlobals());
+      `;
+      await using proc = spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim().split(/\r?\n/), stderr, exitCode }).toEqual({
+        stdout: ["1", "instance data finalized"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
     // Elsewhere, static destructors do not run at exit.
     it.skipIf(!isWindows && !isMacOS && !isASAN)(
       "a static destructor deletes a reference after the main VM is destroyed",

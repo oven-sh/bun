@@ -70,8 +70,29 @@ static napi_value describe_weak_ref(napi_env env, napi_callback_info info) {
   return describe_ref(env, weak_ref);
 }
 
+static void finalize_instance_data(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+  puts("instance data finalized");
+  fflush(stdout);
+}
+
+// The reference keeps the env, but not its realm.
+static napi_value set_instance_data(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value weak;
+  napi_create_object(env, &weak);
+  napi_create_reference(env, weak, 0, &weak_ref);
+  napi_set_instance_data(env, &weak_ref, finalize_instance_data, NULL);
+  return NULL;
+}
+
 NAPI_MODULE_INIT() {
   napi_value function;
+  napi_create_function(env, "setInstanceData", NAPI_AUTO_LENGTH,
+                       set_instance_data, NULL, &function);
+  napi_set_named_property(env, exports, "setInstanceData", function);
   napi_create_function(env, "describeWeakRef", NAPI_AUTO_LENGTH,
                        describe_weak_ref, NULL, &function);
   napi_set_named_property(env, exports, "describeWeakRef", function);

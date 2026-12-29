@@ -153,11 +153,12 @@ fn method_of(func: Func<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// Returns the statement after `statement` in its program, block or namespace, skipping empty statements.
+/// Returns the statement after `statement` in its program, block, namespace or `case`, skipping empty statements.
 pub(crate) fn statement_after(statement: Stmt<'_>) -> Option<Stmt<'_>> {
     let statements = match statement.parent() {
         Node::File(file) => file.body(),
         Node::Func(func) => func.body_statements()?,
+        Node::Case(case) => case.body(),
         Node::Stmt(parent) => match parent.kind() {
             StmtKind::Block(statements) => statements,
             StmtKind::Module(module) => module.innermost().body(),

@@ -411,6 +411,9 @@ pub(crate) fn skip(
         if !note.is_undefined() {
             result.put(global, b"note", note);
         }
+        if note.is_string() {
+            sequence.skip_reason.set(Some(note.to_utf8(global)?[..].into()));
+        }
         TestContext::sync_result(this_value, global, buntest, sequence)?;
         Err(global.throw(format_args!("test is skipped; abort execution")))
     })

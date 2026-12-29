@@ -595,6 +595,27 @@ pub(crate) fn node_test_mark_result(todo: bool, done: JsLocal<'_>) {
     }
 }
 
+/// Reached only from `node:test`. The reason is for the running test that `done` belongs to, or without `done`, for the test it has just registered.
+pub(crate) fn node_test_set_skip_reason(reason: &[u8], done: JsLocal<'_>) {
+    let Some(buntest) = bun_test::clone_active_strong() else {
+        return;
+    };
+    let done = done.to_js();
+    if done.is_undefined() {
+        let last = buntest.active_scope().entries.with_taken(|entries| entries.last().copied());
+        if let Some(bun_test::TestScheduleEntry::TestCallback(test)) = last {
+            buntest.entry(test).skip_reason.get_or_init(|| reason.into());
+        }
+        return;
+    }
+    let wrapper = bun_jsc::cpp::Bun__JSBoundFunction__boundThis(done);
+    if let Some(dcb) = wrapper.as_class_ref::<bun_test::DoneCallback>()
+        && let Some(sequence) = dcb.running_sequence(&buntest)
+    {
+        sequence.skip_reason.set(Some(reason.into()));
+    }
+}
+
 pub(crate) mod on_unhandled_rejection {
     use super::*;
 

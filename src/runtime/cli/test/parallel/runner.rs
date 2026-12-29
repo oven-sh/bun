@@ -827,6 +827,7 @@ fn encode_test_case(wf: &mut Frame, t: &test_command::TestCaseReport<'_>) {
     wf.u64(t.elapsed_ns);
     wf.u32(t.line_number);
     wf.str(t.name);
+    wf.str(&t.skip_reason);
     wf.u32(u32::try_from(t.scopes.len()).expect("int cast"));
     for &(name, line) in &t.scopes {
         wf.str(name);
@@ -856,6 +857,7 @@ pub(crate) fn decode_test_case<'a>(
     let elapsed_ns = rd.u64();
     let line_number = rd.u32();
     let name = rd.str();
+    let skip_reason = rd.str().to_vec();
     let n = rd.u32() as usize;
     if n > 64 {
         return None;
@@ -879,6 +881,7 @@ pub(crate) fn decode_test_case<'a>(
         scopes,
         name,
         status,
+        skip_reason,
         assertions,
         elapsed_ns,
         line_number,

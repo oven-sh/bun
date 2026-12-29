@@ -833,6 +833,8 @@ pub(crate) struct TestCaseReport<'a> {
     pub scopes: Vec<(&'a [u8], u32)>,
     pub name: &'a [u8],
     pub status: bun_test::Execution::Result,
+    /// Why the test is skipped or todo. Empty if it doesn't say.
+    pub skip_reason: Vec<u8>,
     pub assertions: u32,
     pub elapsed_ns: u64,
     pub line_number: u32,
@@ -1570,26 +1572,25 @@ impl JunitReporter {
                 self.contents.extend_from_slice(indent);
                 self.contents.extend_from_slice(b"</testcase>\n");
             }
-            R::SkippedBecauseLabel | R::Skip => {
+            R::SkippedBecauseLabel | R::Skip | R::Todo => {
                 if !self.suite_stack.is_empty() {
                     let last = self.suite_stack.len() - 1;
                     self.suite_stack[last].metrics.skipped += 1;
                 }
                 self.contents.extend_from_slice(b">\n");
                 self.contents.extend_from_slice(indent);
-                self.contents.extend_from_slice(b"  <skipped />\n");
-                self.contents.extend_from_slice(indent);
-                self.contents.extend_from_slice(b"</testcase>\n");
-            }
-            R::Todo => {
-                if !self.suite_stack.is_empty() {
-                    let last = self.suite_stack.len() - 1;
-                    self.suite_stack[last].metrics.skipped += 1;
+                self.contents.extend_from_slice(b"  <skipped");
+                if !t.skip_reason.is_empty() && status != R::SkippedBecauseLabel {
+                    self.contents.extend_from_slice(b" message=\"");
+                    if status == R::Todo {
+                        self.contents.extend_from_slice(b"TODO: ");
+                    }
+                    escape_xml(&t.skip_reason, &mut self.contents)?;
+                    self.contents.push(b'"');
+                } else if status == R::Todo {
+                    self.contents.extend_from_slice(b" message=\"TODO\"");
                 }
-                self.contents.extend_from_slice(b">\n");
-                self.contents.extend_from_slice(indent);
-                self.contents
-                    .extend_from_slice(b"  <skipped message=\"TODO\" />\n");
+                self.contents.extend_from_slice(b" />\n");
                 self.contents.extend_from_slice(indent);
                 self.contents.extend_from_slice(b"</testcase>\n");
             }
@@ -2006,11 +2007,18 @@ impl CommandLineReporter {
         }
         scopes.reverse();
 
+        let mut skip_reason = Vec::new();
+        let of_attempt = sequence.skip_reason.take();
+        if let Some(reason) = of_attempt.as_ref().or_else(|| test_entry.skip_reason.get()) {
+            push_stripping_ansi(&mut skip_reason, reason);
+        }
+
         TestCaseReport {
             file,
             scopes,
             name: test_entry.base.name.as_deref().unwrap_or(b"(unnamed)"),
             status,
+            skip_reason,
             assertions: sequence.expect_call_count.get(),
             elapsed_ns,
             line_number: test_entry.base.line_no,
@@ -2026,6 +2034,7 @@ impl CommandLineReporter {
             scopes: Vec::new(),
             name: b"(unhandled error)",
             status: bun_test::Execution::Result::Fail,
+            skip_reason: Vec::new(),
             assertions: 0,
             elapsed_ns: 0,
             line_number: 0,

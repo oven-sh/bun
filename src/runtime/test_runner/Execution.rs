@@ -170,6 +170,8 @@ pub(crate) struct ExecutionSequence {
     pub(crate) failure: Cell<Option<test_command::TestFailure>>,
     /// Failures from earlier attempts, for the JUnit report.
     pub(crate) earlier_failures: Cell<Vec<test_command::TestFailure>>,
+    /// The reason this attempt gave while it ran, which replaces `ExecutionEntry::skip_reason`.
+    pub(crate) skip_reason: Cell<Option<Box<[u8]>>>,
 }
 
 impl ExecutionSequence {
@@ -200,6 +202,7 @@ impl ExecutionSequence {
             counted_snapshots: Cell::default(),
             failure: Cell::new(None),
             earlier_failures: Cell::default(),
+            skip_reason: Cell::new(None),
         }
     }
 
@@ -845,6 +848,7 @@ impl Execution {
             counted_snapshots,
             failure,
             earlier_failures: _,
+            skip_reason,
         } = sequence;
         active_entry.set(*first_entry);
         attempt.update(|attempt| attempt.wrapping_add(1));
@@ -856,6 +860,7 @@ impl Execution {
         pending_matchers.set(0);
         callback_done.set(false);
         failure.set(None);
+        skip_reason.set(None);
 
         // Snapshot counters are keyed by full test name and incremented on every
         // toMatchSnapshot() call. Without this, retries / repeats would

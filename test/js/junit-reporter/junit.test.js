@@ -1260,6 +1260,119 @@ describe("only block", () => {
     });
   });
 
+  async function skippedElements(cwd, flags, env) {
+    await using proc = spawn([bunExe(), "test", ...flags, "--reporter=junit", "--reporter-outfile=junit.xml"], {
+      cwd,
+      env: { ...bunEnv, ...env },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 0 fail");
+    expect(exitCode).toBe(0);
+    const xml = await file(join(String(cwd), "junit.xml")).text();
+    return Object.fromEntries(xml.matchAll(/<testcase name="(.*?)".*\n\s*(<skipped.*)/g).map(match => match.slice(1)));
+  }
+
+  it.concurrent.each(["--no-isolate", "--concurrent", "--parallel=2"])(
+    "says why a test was skipped: %s",
+    async flag => {
+      await using tmpDir = tempDir("junit-skip-reason", {
+        "a.test.js": `
+        import { describe, test } from "node:test";
+        test("skip option", { skip: "needs POSIX" }, () => {});
+        test("no reason", { skip: true }, () => {});
+        test("t.skip", async t => {
+          t.skip("needs a shell");
+          await new Promise(resolve => setImmediate(resolve));
+        });
+        test("t.skip with no reason", t => t.skip());
+        test("t.skip with an empty reason", t => t.skip(""));
+        test("todo option", { todo: "not written" }, () => {});
+        test("todo with no reason", { todo: true }, () => {});
+        test("t.todo", t => t.todo("half written"));
+        test("escaped", { skip: '<a> & "b"\\n\\0é😀' }, () => {});
+        test("colored", { skip: "\\x1b[33mneeds docker\\x1b[0m" }, () => {});
+        test("filtered out", { skip: "not why it was left out" }, () => {});
+        describe("suite", () => {
+          test("nested", { skip: "in a suite" }, () => {});
+        });
+      `,
+        "b.test.js": `
+        import { test } from "vitest";
+        test("context.skip", ({ skip }) => skip("a note"));
+        test("context.skip with a condition", ({ skip }) => skip(true, "another note"));
+        test("context.skip with no note", ({ skip }) => skip());
+      `,
+      });
+      expect(await skippedElements(tmpDir, [flag, "-t", "^(?!filtered)"])).toEqual({
+        "skip option": `<skipped message="needs POSIX" />`,
+        "no reason": `<skipped />`,
+        "t.skip": `<skipped message="needs a shell" />`,
+        "t.skip with no reason": `<skipped />`,
+        "t.skip with an empty reason": `<skipped />`,
+        "todo option": `<skipped message="TODO: not written" />`,
+        "todo with no reason": `<skipped message="TODO" />`,
+        "t.todo": `<skipped message="TODO: half written" />`,
+        "escaped": `<skipped message="&lt;a&gt; &amp; &quot;b&quot;&#10;é😀" />`,
+        "filtered out": `<skipped />`,
+        "nested": `<skipped message="in a suite" />`,
+        "context.skip": `<skipped message="a note" />`,
+        "context.skip with a condition": `<skipped message="another note" />`,
+        "context.skip with no note": `<skipped />`,
+        "colored": `<skipped message="needs docker" />`,
+      });
+    },
+  );
+
+  it.concurrent.each([
+    ["--todo", ["--todo"], {}],
+    ["as a child of node:test's run()", [], { NODE_TEST_CONTEXT: "child-v8" }],
+  ])("reports the last reason a skipped test gave: %s", async (_, flags, env) => {
+    await using tmpDir = tempDir("junit-last-skip-reason", {
+      "a.test.js": `
+        import { describe, test } from "node:test";
+        const failsAsTodo = reason => t => {
+          t.todo(reason);
+          throw new Error();
+        };
+        test("declared", { skip: "declared" }, () => {});
+        test("todo, then t.skip", { todo: "first" }, t => t.skip("second"));
+        test("todo, then t.skip with no reason", { todo: "first" }, t => t.skip());
+        test("todo, then t.todo", { todo: "first" }, failsAsTodo("second"));
+        test.todo("test.todo, then t.todo", failsAsTodo("only"));
+        describe("suite", { todo: true }, () => {
+          test("t.todo in a todo suite", failsAsTodo("own"));
+        });
+      `,
+      "b.test.js": `
+        import { test } from "vitest";
+        test("context.skip twice", ({ skip }) => {
+          try {
+            skip("first");
+          } catch {}
+          skip("second");
+        });
+      `,
+      "c.test.js": `
+        import { afterEach, test } from "vitest";
+        let attempt = 0;
+        afterEach(() => (attempt === 1 ? new Promise(() => {}) : undefined), 500);
+        test("retried", { retry: 1 }, ({ skip }) => (++attempt === 1 ? skip("first attempt") : skip()));
+      `,
+    });
+    expect(await skippedElements(tmpDir, flags, env)).toEqual({
+      "declared": `<skipped message="declared" />`,
+      "todo, then t.skip": `<skipped message="second" />`,
+      "todo, then t.skip with no reason": `<skipped />`,
+      "todo, then t.todo": `<skipped message="TODO: second" />`,
+      "test.todo, then t.todo": `<skipped message="TODO: only" />`,
+      "t.todo in a todo suite": `<skipped message="TODO: own" />`,
+      "context.skip twice": `<skipped message="second" />`,
+      "retried": `<skipped />`,
+    });
+  });
+
   it("file= is the full path for a sibling directory that starts with the name of the cwd", async () => {
     await using tmpDir = tempDir("junit-sibling", {
       "proj/package.json": "{}",

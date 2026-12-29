@@ -7252,6 +7252,8 @@ describe.concurrent("a search that goes outside an eslint.config.js project", ()
     ["<w>/**/x.js", { files: { "w/x.js": "debugger;\n" } }, "x.js"],
     // ESLint doesn't treat a link to a directory as a directory.
     ["..", { links: { "linked": "theirs" } }, "linked"],
+    // The name is escaped, and the helper turns the `\` into a `/`.
+    ...(isWindows ? [] : [["..", { files: { "w/a\nb": "" } }, "a/nb"] as const]),
   ])("a file with no config file ends the run: %s %j", async (argument, more, file) => {
     const { ran, files, stderr, exitCode } = await run("mine", [argument], more);
     expect(stderr).toContain(`Could not find config file.\n  No eslint.config.* was found next to <dir>/w/${file} or`);

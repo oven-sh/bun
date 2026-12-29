@@ -214,7 +214,7 @@ fn eslint_8_stat_error(error: &bun_sys::Error, path: &[u8]) -> Option<Fatal> {
 
 /// ESLint's `assertConfigurationExists`, for the file at `path`.
 fn config_file_missing(path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
+    let path = paths::escaped(&paths::to_native(path.to_vec()));
     let start: &[u8] = b"Could not find config file.\n  No eslint.config.* was found next to ";
     Fatal([start, &path[..], b" or in a parent directory."].concat())
 }

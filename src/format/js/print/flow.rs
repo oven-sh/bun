@@ -10,15 +10,16 @@ use super::function_type::{write_accessor_keyword, write_ts_call_signature_decla
 use super::import_declaration::FormatStringLiteral;
 use super::object_like::ObjectLike;
 use super::parameters::FormatFormalParameters;
-use super::semicolon::OptionalSemicolon;
+use super::semicolon::{OptionalSemicolon, SemicolonForBody};
 use super::ts_types::{write_ts_interface_signatures, write_ts_signatures};
 use super::type_parameters::{type_arguments, type_parameters};
-use crate::js::attach::Marker;
+use crate::js::attach::{Marker, statement_after};
 use crate::js::format::{
     ExprOptions, FormatTypeAnnotation, format_name, format_node, identifier, name_without_comments,
     write_expression,
 };
 use crate::js::utils::assignment_like::AssignmentLike;
+use crate::js::utils::expression::left_edge;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::object::{format_computed_or_property_key, key_requires_quotes};
 use crate::js::utils::typescript::is_simple_type;
@@ -289,6 +290,7 @@ fn is_before_operator(mut ty: TypeNode<'_>) -> bool {
         match parent.kind() {
             TypeKind::Union(types) | TypeKind::Intersection(types) => {
                 return types.last() != Some(ty)
+                    || is_before_upper_bound(parent)
                     || matches!(parent.parent(), Node::Type(outer)
                         if matches!(outer.kind(), TypeKind::Cond { check, .. } if check == parent));
             }
@@ -297,7 +299,20 @@ fn is_before_operator(mut ty: TypeNode<'_>) -> bool {
             _ => return false,
         }
     }
-    false
+    is_before_upper_bound(ty)
+}
+
+/// The `B` of `opaque type A super B extends C`
+fn is_before_upper_bound(ty: TypeNode<'_>) -> bool {
+    matches!(ty.parent().as_stmt().map(Stmt::kind), Some(StmtKind::Interface(it))
+        if it.extends().first() == Some(ty) && it.extends().len() > 1)
+}
+
+/// True if `word` is the token before `bound`, a bound of an opaque type.
+fn follows(bound: TypeNode<'_>, word: &[u8]) -> bool {
+    let file = bound.file();
+    let end = file.end_of_token_before(bound.outer_span().start) as usize;
+    file.text().get(..end).is_some_and(|it| it.ends_with(word))
 }
 
 /// `ty`, the type that it ends with unless that one is in parentheses, and so on.
@@ -418,6 +433,7 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
             Node::TypeParam(param) => {
                 param.constraint() == Some(ty) && param.flow_token_after_name() == b"extends"
             }
+            Node::Stmt(statement) => is_flow_opaque_type(statement) && follows(ty, b"super"),
             _ => false,
         },
         TypeTag::Fn => match ty.kind() {
@@ -1077,12 +1093,7 @@ pub(crate) fn write_opaque_type<'a>(
             type_parameters(interface.type_params(), Node::Stmt(statement))
         ]
     );
-    let (bounds, file) = (interface.extends(), f.file());
-    // Checks the token before a bound: `:`, `super` or `extends`.
-    let follows = |bound: TypeNode<'a>, word: &[u8]| {
-        let end = file.end_of_token_before(bound.outer_span().start) as usize;
-        file.text().get(..end).is_some_and(|it| it.ends_with(word))
-    };
+    let bounds = interface.extends();
     match bounds.first() {
         Some(supertype) if follows(supertype, b":") => write!(f, [": ", supertype]),
         Some(_) => {
@@ -1412,7 +1423,7 @@ pub(crate) fn write_component_or_keyword<'a>(
             write!(f, [" %checks(", expr, ")"]);
         }
         write_comments_after_signature(func, f);
-        write!(f, OptionalSemicolon);
+        write_semicolon_of_signature(func, f);
         return None;
     }
     write!(
@@ -1428,9 +1439,25 @@ pub(crate) fn write_component_or_keyword<'a>(
     write_component_parameters_and_renders(func, f);
     match func.has_body() {
         true => write!(f, FormatFunctionBody(func)),
-        false => write!(f, OptionalSemicolon),
+        false => write_semicolon_of_signature(func, f),
     }
     None
+}
+
+/// Prettier prints `function a(): B; is(c)` as `function a(): B⏎is(c)`, which is a type guard.
+fn write_semicolon_of_signature<'a>(func: Func<'a>, f: &mut Formatter<'a>) {
+    let statement = func.owner().as_stmt();
+    let is_before_is = || {
+        matches!(statement.and_then(statement_after).map(Stmt::kind), Some(StmtKind::Expr(e))
+            if left_edge(e).any(|it| it.text() == b"is"))
+    };
+    if func.return_type().is_some_and(takes_is) && is_before_is() {
+        write!(f, ";");
+    } else if statement.is_some_and(|it| is_declared(it.modifiers()) || is_declare_export(it, f)) {
+        write!(f, OptionalSemicolon);
+    } else {
+        write!(f, SemicolonForBody(func.owner()));
+    }
 }
 
 /// See [`Marker::AfterSignature`].

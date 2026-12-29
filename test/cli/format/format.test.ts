@@ -2271,6 +2271,11 @@ describe.concurrent("bun fmt", () => {
         "interface A {\n  get;\n  a(): B\n  set;\n  b(c)\n}\n",
         "interface A {\n  get\n  a(): B\n  set\n  b(c)\n}\n",
       ],
+      "block-behind-a-signature.ts": [
+        'function a();\n{\n  b;\n}\ndeclare module "c";\n{\n  d;\n}\n',
+        'function a();\n{\n  b\n}\ndeclare module "c";\n{\n  d\n}\n',
+        'function a()\n{\n  b\n}\ndeclare module "c"\n{\n  d\n}\n',
+      ],
       "ignored-property.js": [
         'class A {\n  // prettier-ignore\n  a  = 1;\n  "in"() {}\n  b = 2;\n  // prettier-ignore\n  "in"() {}\n}\n',
         'class A {\n  // prettier-ignore\n  a  = 1;\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
@@ -8722,6 +8727,15 @@ class E {}
       "class A { /* prettier-ignore */ a(): B; is: C }",
       "class A {\n  /* prettier-ignore */ a(): B;\n  is: C\n}",
     ],
+    [[...noSemi, "--quote-props=preserve"], 'class A { "declare"; a }', 'class A {\n  "declare"\n  a\n}'],
+    [noSemi, "function a(): B; { c }", "function a(): B;\n{\n  c\n}"],
+    [noSemi, "component A(); { b }", "component A();\n{\n  b\n}"],
+    [noSemi, "declare function a(): B; { c }", "declare function a(): B\n{\n  c\n}"],
+    [noSemi, "declare function a(): B; is(c)", "declare function a(): B;\nis(c)"],
+    [noSemi, "declare function a(): void; is(b)", "declare function a(): void\nis(b)"],
+    [flow, "opaque type A super (B extends C ? D : E) = F", "opaque type A super (B extends C ? D : E) = F;"],
+    [flow, "opaque type A super (() => B) extends C = D", "opaque type A super (() => B) extends C = D;"],
+    [flow, "opaque type A super (() => B) = C", "opaque type A super () => B = C;"],
     [flow, "x = (writeonly satisfies A).b", "x = (writeonly satisfies A).b;"],
     [noSemi, "switch (a) { case b: c = abstract; d }", "switch (a) {\n  case b:\n    c = abstract\n    d\n}"],
     [

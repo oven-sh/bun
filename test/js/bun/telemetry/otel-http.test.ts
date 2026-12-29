@@ -493,11 +493,67 @@ describe("Bun.serve", () => {
       for (const { attributes, status, events } of spans)
         console.log(attributes["http.response.status_code"], status.code, status.message, attributes["error.type"], events.map(e => e.attributes["exception.type"]).join());
     `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "ignore" });
-    expect((await proc.stdout.text()).trim().split("\n")).toEqual([
-      ...Array(7).fill("500 2 first RangeError RangeError"),
-      ...Array(3).fill("500 2 second SyntaxError RangeError,SyntaxError"),
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().split("\n"), reported: stderr.match(/^\w*[eE]rror: .*/gm), exitCode }).toEqual({
+      stdout: [
+        ...Array(7).fill("500 2 first RangeError RangeError"),
+        ...Array(3).fill("500 2 second SyntaxError RangeError,SyntaxError"),
+      ],
+      reported: [...Array(7).fill("RangeError: first"), ...Array(3).fill("SyntaxError: second")],
+      exitCode: 1,
+    });
+  });
+
+  test("a body that fails behind the head of the response is the error of the span", async () => {
+    const script = `
+      import net from "node:net";
+      const spans = [];
+      Bun.otel.start({ exporters: [{ export: batch => spans.push(...batch) }], instrumentations: ["http"] });
+      let began, cut;
+      const upstream = net.createServer(socket => {
+        cut = () => socket.destroy();
+        socket.once("data", () => socket.write("HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\n<p>a</p>"));
+      });
+      await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
+      const proxied = () => fetch("http://127.0.0.1:" + upstream.address().port);
+      const fails = () => { throw new RangeError("body"); };
+      using server = Bun.serve({
+        port: 0,
+        development: false,
+        routes: {
+          "/proxied": proxied,
+          "/rewritten": async () => new HTMLRewriter().transform(await proxied()),
+          "/direct": () => new Response(new ReadableStream({ type: "direct", pull: fails })),
+          "/direct-later": () => new Response(new ReadableStream({ type: "direct", async pull(c) { c.write("a"); await c.flush(); await began.promise; fails(); } })),
+          "/default": () => new Response(new ReadableStream({ start: c => c.enqueue("a"), pull: () => began.promise.then(fails) })),
+          "/echo": req => new Response(req.body),
+        },
+      });
+      for (const path of ["proxied", "rewritten", "direct", "direct-later", "default"]) {
+        began = Promise.withResolvers();
+        await fetch(server.url + path).then(res => (began.resolve(), cut?.(), res.text())).catch(() => {});
+      }
+      const leaves = net.connect(server.port, "127.0.0.1");
+      leaves.write("POST /echo HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 10\\r\\n\\r\\na");
+      leaves.once("data", () => leaves.destroy());
+      while (spans.length < 6) await Bun.otel.forceFlush().then(() => new Promise(setImmediate));
+      upstream.close();
+      for (const { attributes, status, events } of spans)
+        console.log(attributes["url.path"], attributes["http.response.status_code"], status.code, attributes["error.type"], events.map(e => e.name).join());
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout.split("\n").sort(), stderr).toEqual([
+      "",
+      "/default 200 2 RangeError exception",
+      "/direct 200 2 RangeError exception",
+      "/direct-later 200 2 RangeError exception",
+      "/echo 200 2 aborted ",
+      "/proxied 200 2 ECONNRESET exception",
+      "/rewritten 200 2 ECONNRESET exception",
     ]);
+    expect(exitCode).toBe(0);
   });
 
   test("incoming traceparent is honoured and tracestate/baggage forwarded on outgoing fetch", async () => {

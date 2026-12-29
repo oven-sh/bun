@@ -921,6 +921,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             if !value.is_empty_or_undefined_or_null()
                 && let Some(server) = self.try_server()
             {
+                self.span.fail(server.global_this(), value);
                 server.vm().run_error_handler(value, None);
             }
             self.close_incomplete_stream();
@@ -2654,7 +2655,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         stream_log!("onReject()");
-        self.span.fail(global_this, err);
 
         // `resp` must not be dereferenced once the sink has already ended the
         // response (see `end_already_responded_stream`).
@@ -2680,10 +2680,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// committed. Under a bake dev server the error page ends the response:
     /// returns `true`, and `resp` must not be touched again.
     fn report_committed_body_error(&self, err: JSValue, resp_writable: bool) -> bool {
+        let server = self.server();
+        self.span.fail(server.global_this(), err);
         if err.is_empty_or_undefined_or_null() {
             return false;
         }
-        let server = self.server();
         if !self.flags.is_development() || !resp_writable || server.dev_server().is_none() {
             server.vm().run_error_handler(err, None);
             return false;

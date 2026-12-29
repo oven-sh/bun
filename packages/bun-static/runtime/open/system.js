@@ -1734,6 +1734,15 @@ const SYSTEM = {
     }
     return second();
   },
+  /** For a Message of bodies.js, whose own handlers would let such a timeout pass. */
+  moveMessage(message, o, name, make) {
+    const { body } = message;
+    try {
+      return message.move(o, name, make);
+    } catch (error) {
+      throw (message.finishMoveLater(o, name, body), error);
+    }
+  },
   uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
   requiresLibrary: (f, name) =>

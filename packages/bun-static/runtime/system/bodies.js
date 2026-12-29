@@ -79,14 +79,6 @@ class Message {
   }
   /** Makes the engine's object with the function, which takes the body and the headers. */
   move(o, name, make) {
-    const { body } = this;
-    let real;
-    return $prelude.despiteTimeout(
-      () => (real = this.moveNow(o, name, make)),
-      () => real ?? (this.real && this.finishMoveLater(o, name, body.stream)),
-    );
-  }
-  moveNow(o, name, make) {
     const headersOf = real => readInEngine(name, "headers", real);
     const { body, fields, headers } = this;
     body.showFailure();
@@ -117,8 +109,9 @@ class Message {
     return withOwnProperties(real, o);
   }
   /** After a throw. The engine's object may have taken the body, so it stays. The headers may change until they next cross. */
-  finishMoveLater(o, name, stream) {
+  finishMoveLater(o, name, { stream }) {
     const { real, fields, headers } = this;
+    if (!real) return;
     if (fieldsIn(headers))
       $prelude.crossesAs(headers, () => moveHeaders(headers, refilled(readInEngine(name, "headers", real), fields)));
     $prelude.crossesAs(o, () => {
@@ -300,7 +293,7 @@ function makeRealResponse() {
   if (state.real) return state.real;
   const { status, statusText, method, url, redirected } = state;
   const { facts, sizeHint } = state.body;
-  return state.move(this, "Response", (body, headers) => {
+  return $prelude.moveMessage(state, this, "Response", (body, headers) => {
     const real = $prelude.engine("newResponse", body, statusText, headers, method);
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
@@ -547,7 +540,7 @@ function makeRealRequest() {
   const state = stateOfRequest(this);
   if (state.real) return state.real;
   const { url, method, redirect, signal, cache, mode, arrival } = state;
-  const real = state.move(this, "Request", (body, headers) => {
+  const real = $prelude.moveMessage(state, this, "Request", (body, headers) => {
     const make = (...args) => newInEngine("Request", ...args);
     const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
     // A server may have got no host. An address is not checked if all else is from another request.

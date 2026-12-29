@@ -2,10 +2,12 @@
 
 #include "JSFFICString.h"
 
+#include "JSFFIFunction.h"
 #include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <cmath>
 
 extern "C" JSC::EncodedJSValue Bun__FFI__CString__transcode(JSC::JSGlobalObject*, JSC::EncodedJSValue ptr, JSC::EncodedJSValue byteOffset, JSC::EncodedJSValue byteLength);
@@ -75,6 +77,21 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructFFICString, NEVER_INLINE, (JSG
     JSValue transcoded = JSValue::decode(Bun__FFI__CString__transcode(globalObject, JSValue::encode(ptrValue), JSValue::encode(offsetArgument), JSValue::encode(lengthArgument)));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(transcoded);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsReturningCString, (JSGlobalObject * realm, CallFrame* callFrame))
+{
+    VM& vm = getVM(realm);
+    auto* function = dynamicDowncast<Zig::JSFFIFunction>(callFrame->argument(0));
+    if (!function)
+        return JSValue::encode(callFrame->argument(0));
+    auto* receiver = Symbol::create(vm, PrivateSymbolImpl::create(*StringImpl::empty()).get());
+    auto call = [function, receiver](JSGlobalObject* globalObject, CallFrame* frame) {
+        frame->setCallee(function);
+        frame->setThisValue(receiver);
+        return Zig::JSFFIFunction::trampoline(globalObject, frame);
+    };
+    return JSValue::encode(JSNativeStdFunction::create(vm, realm, 0, emptyString(), WTF::move(call), function, receiver));
 }
 
 }

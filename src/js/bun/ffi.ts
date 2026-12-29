@@ -118,8 +118,9 @@ function toCString(v: number) {
 }
 
 function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
-  // With `true` as `this` it copies the string itself, before another thread can free it: Bun__FFI__encodeCString().
-  const functionToCall: $Node.FFIFunction = USES_THREADS ? (...args) => symbol.$apply(true, args) : symbol;
+  const functionToCall: $Node.FFIFunction = USES_THREADS
+    ? $newCppFunction("JSFFICString.cpp", "jsReturningCString", 1)(symbol)
+    : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it

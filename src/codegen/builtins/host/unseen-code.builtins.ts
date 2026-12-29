@@ -275,6 +275,7 @@ const nativeFiles = [
   "InternalThreads.cpp",
   "IsolatedModuleCache.cpp",
   "JSCTestingHelpers.cpp",
+  "JSFFICString.cpp",
   "JSInspectorProfiler.cpp",
   "JSSQLStatement.cpp",
   "NoOpForTesting.cpp",

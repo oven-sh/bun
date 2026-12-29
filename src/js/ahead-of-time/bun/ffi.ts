@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 44df5a59fb3b137356c66b3599cdf2ad1b7f971589df3cf559fbb0cbccb836d9.
+// Written against that file with the SHA-256 5989f668b494f29ee5867213061604a89efebfee4b57d1b4610129260bee455a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -117,8 +117,9 @@ function toCString(v: number) {
 }
 
 function FFIBuilder(params: unknown[], symbol: $Node.FFIFunction, name: string) {
-  // With `true` as `this` it copies the string itself, before another thread can free it: Bun__FFI__encodeCString().
-  const functionToCall: $Node.FFIFunction = USES_THREADS ? (...args) => symbol.$apply(true, args) : symbol;
+  const functionToCall: $Node.FFIFunction = USES_THREADS
+    ? $newCppFunction("JSFFICString.cpp", "jsReturningCString", 1)(symbol)
+    : symbol;
   // variadic arguments can be expensive
   // most FFI functions are going to be < 5 arguments
   // so we just inline it

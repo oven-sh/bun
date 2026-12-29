@@ -252,8 +252,9 @@ extern "C" void Bun__FFI__encodeCString([[maybe_unused]] JSC::CallFrame* callFra
     uintptr_t address = *result;
     *result = JSC::JSValue::encode(address ? JSC::jsDoubleNumber(address) : JSC::jsNull());
     RETURN_IF_EXCEPTION(scope, );
-    // A call of `.native` gives the address.
-    if (!address || !callFrame->thisValue().isTrue())
+    // A call of `.native` gives the address. See jsReturningCString().
+    JSC::JSValue receiver = callFrame->thisValue();
+    if (!address || !receiver.isSymbol() || !asSymbol(receiver)->uid().isPrivate())
         return;
     scope.release();
     *result = Bun__FFI__CString__transcode(globalObject, *result, JSC::encodedJSUndefined(), JSC::encodedJSUndefined());

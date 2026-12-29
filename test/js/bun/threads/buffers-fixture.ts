@@ -49,6 +49,18 @@ async function fillWhileOwnerGrows(fill: (view: Uint8Array, callback: (error: Er
   return results;
 }
 
+// For a Thread that the main thread waits for in a loop or in C, where it would never see an error.
+function threadOrExit<T>(run: () => T) {
+  return new Thread(() => {
+    try {
+      return run();
+    } catch (error) {
+      console.error(error);
+      process.kill(process.pid, "SIGKILL");
+    }
+  });
+}
+
 function resultLibrary() {
   writeFileSync(
     "result.c",
@@ -76,7 +88,7 @@ function resultLibrary() {
 async function detachResult(nativeFunction: Function, view: Uint8Array, meanwhile: () => unknown) {
   const step = new Int32Array(1);
   using callback = new JSCallback(() => view, { returns: "ptr" });
-  const thread = new Thread(() => nativeFunction(callback, step));
+  const thread = threadOrExit(() => nativeFunction(callback, step));
   while (!Atomics.load(step, 0)) {}
   try {
     (view.buffer as ArrayBuffer).transfer(0);
@@ -334,11 +346,14 @@ export const cases: Record<string, () => unknown> = {
     assert.deepEqual(results, [null, "", "é"]);
     assert.deepEqual([same.name, same.native(1234, null), same.ptr], ["same (same.c)", 1234, same.native.ptr]);
     assert.throws(() => same({}, null), TypeError);
+    for (const receiver of [true, Symbol(), same, same.native])
+      assert.equal(same.native.call(receiver, 1234, null), 1234);
+    Object.setPrototypeOf(same.native, null);
 
     for (let i = 0; i < 60; i++) {
       const view = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 4 })).fill(65, 0, 3);
       const step = new Int32Array(1);
-      const thread = new Thread(() => {
+      const thread = threadOrExit(() => {
         for (Atomics.store(step, 0, 1); Atomics.load(step, 0) === 1;) {}
         // Shrinking unmaps the bytes unless they are pinned.
         do view.buffer.resize(view.length ? 0 : 4);
@@ -356,27 +371,25 @@ export const cases: Record<string, () => unknown> = {
     writeFileSync("wait.c", "char* same(char* p, volatile int* step) { for (*step = 2; *step == 2;) {} return p; }");
     const { same } = cc({ source: "wait.c", symbols: { same: { args: ["ptr", "ptr"], returns: "cstring" } } }).symbols;
     const step = new Int32Array(1);
-    let view: Uint8Array | undefined;
+    let view!: Uint8Array;
     function growDuringCall() {
       const memory = new WebAssembly.Memory({ initial: 1, maximum: 3 });
       const address = ptr(memory.buffer);
       memory.grow(1);
-      // It does not stay in place in every build.
-      if (ptr(memory.buffer) !== address) return;
+      assert.equal(ptr(memory.buffer), address);
       view = new Uint8Array(memory.buffer).fill(65, 0, 3);
       for (Atomics.store(step, 0, 1); Atomics.load(step, 0) === 1;) {}
       memory.grow(1);
     }
-    const owner = new Thread(
+    const owner = threadOrExit(
       () => (growDuringCall(), void setImmediate(() => (Bun.gc(true), Atomics.store(step, 0, 3)))),
     );
     while (!Atomics.load(step, 0)) {}
-    if (view) assert.equal(same(view, step), "AAA");
+    assert.equal(same(view, step), "AAA");
     owner.join();
   },
 
   async "ffi: a mapping goes at once when it is detached, or else with the call whose callback has returned it"() {
-    if (process.platform !== "linux") return;
     const isMapped = (name: string) => readFileSync("/proc/self/maps", "latin1").includes(name);
     const [unused, result] = ["unused.bin", "result.bin"].map(name => Bun.mmap(fileOf(name)));
     await detachResult(resultLibrary().first_word, result, () => {

@@ -1,11 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 import { cases } from "./buffers-fixture";
 
+// That takes the engine's fault handler.
+const memoryGrowsInPlace = !isASAN || bunEnv.ASAN_OPTIONS!.includes("allow_user_segv_handler=1");
+
 function testCase(name: string, title = name, env = {}) {
   const needsPosix = name.startsWith("ffi:");
-  test.concurrent.skipIf(isWindows && needsPosix)(title, async () => {
+  // It reads /proc/self/maps.
+  const needsLinux = name.startsWith("ffi: a mapping goes");
+  const needsGrowthInPlace = name.endsWith("the WebAssembly.Memory that it points into");
+  const skip = (isWindows && needsPosix) || (!isLinux && needsLinux) || (!memoryGrowsInPlace && needsGrowthInPlace);
+  test.concurrent.skipIf(skip)(title, async () => {
     using dir = tempDir("threads-buffers", {});
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "buffers-fixture.ts"), name],

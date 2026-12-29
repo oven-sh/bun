@@ -27,6 +27,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["inherited.js", ["--without", "parts"]],
     ["network.js", ["--without", "inference"]],
     ["connections.js", ["--without", "inference", "--check"]],
+    ["emitted.js", ["--without", "inference", "--check"]],
+    ["emitted.js", []],
     ["computed-modules.js", ["--without", "inference"]],
     ["other-ws.js", ["--without", "inference,sharing", "--allow-code-from-disk"]],
     ["full-stack.js", ["--without", "inference"]],

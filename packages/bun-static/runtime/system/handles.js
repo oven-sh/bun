@@ -380,4 +380,15 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };
+let initInEngine;
+/** Calls the engine's initAcceptedTLSSocket, after which its socket reports the handshake to this server. */
+function acceptInEngine(server, socket) {
+  if (!initInEngine) {
+    const { prototype } = $inEngine("node:net.Server");
+    const key = Object.getOwnPropertySymbols(prototype).find(key => key.description === "kArmHandshakeTimeout");
+    initInEngine = prototype[key];
+  }
+  Reflect.apply(initInEngine, server, [socket]);
+}
+
+module.exports = { Handle, acceptInEngine, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };

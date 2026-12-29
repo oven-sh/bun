@@ -26,7 +26,7 @@ pub use self::shared::{
     EngineModuleId, ExecutableIdentity, RegExpLiteralCreation, RejectedOptionWord, StoredStrings,
     StoredStringsForm, TargetRuntime, classify_regexp_literal, describe_difference_of_runtime,
     describe_regexp_construction_error, describe_regexp_syntax_error, has_compiler,
-    read_stored_strings, relocate_image,
+    read_stored_strings,
 };
 #[cfg(test)]
 use self::tests::{

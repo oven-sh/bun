@@ -5,6 +5,8 @@ await import("../parallel/gc/a-timeout-stops-loops-and-recursions-of-setters.mjs
 await import("../parallel/regexp/wide-subjects-of-patterns.cjs");
 await import("../parallel/regexp/patterns-of-many-groups.cjs");
 await import("../parallel/remainders-of-numbers/numbers-of-every-kind.ts");
+await import("../parallel/strings/words-found-by-compiled-code.cjs");
+await import("../parallel/a-text-that-is-only-compared-with-written-texts-is-told-by-its-atom/a-switch-in-a-loop.ts");
 await import("../parallel/webassembly/branch-tables/main.ts");
 await import("../parallel/webassembly/exceptions/main.ts");
 await import("../parallel/webassembly/gc-objects/main.ts");

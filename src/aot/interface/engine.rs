@@ -4,7 +4,6 @@ pub mod shared;
 pub use self::shared::{
     EngineModuleId, ExecutableIdentity, RejectedOptionWord, StoredStrings, StoredStringsForm,
     TargetRuntime, describe_difference_of_runtime, has_compiler, read_stored_strings,
-    relocate_image,
 };
 use crate::Opaque;
 use crate::linked;

@@ -569,13 +569,15 @@ for (const path of [shared, vectors]) console.log(WebAssembly.validate(await Bun
     const [folder, name] = [String(dir), isWindows ? "out.exe" : "out"];
     // The engine turns these off by itself: on macOS without a JIT, and where the processor lacks AVX.
     const unable = { ...env, BUN_JSC_useWasmFaultSignalHandler: "0", BUN_JSC_useWasmSIMD: "0" };
+    const noTier = { ...env, BUN_JSC_useWasmIPIntSIMD: "0", BUN_JSC_useBBQJIT: "0" };
     const build = (outdir: string, env: Record<string, string | undefined>) =>
       spawned([bunExe(), "compile", ...withoutDebugInformation, "main.ts", `--outfile=${outdir}/${name}`], folder, env);
-    const builds = await Promise.all([build("able", env), build("unable", unable)]);
+    const builds = await Promise.all([build("able", env), build("unable", unable), build("no-tier", noTier)]);
     for (const { stderr } of builds) expect(stderr).not.toContain("TS100058");
     builds.forEach(built);
     const hashOf = (outdir: string) => Bun.hash(readImage(join(folder, outdir, name)).image);
     expect(hashOf("unable")).toBe(hashOf("able"));
+    expect(hashOf("no-tier")).toBe(hashOf("able"));
 
     const { stdout, stderr, exitCode } = await spawned([join(folder, "unable", name)], folder, unable);
     expect({ stdout, stderr }).toEqual({ stdout: "false\nfalse\n", stderr: "" });

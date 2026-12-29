@@ -98,7 +98,6 @@ const compilerFlags = [
   "-D_GLIBCXX_ASSERTIONS=1",
   "-fPIE",
   "-DBUN_HARDENED=1",
-  "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
 // Written out a second time on purpose: a name that prints, writes a file or changes what is checked does not get in by one edit.
 const namesOfSizesAndPace = [

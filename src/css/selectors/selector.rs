@@ -299,6 +299,26 @@ pub(crate) fn is_list_with_vendor_prefix(selectors: &[Selector]) -> bool {
         })
 }
 
+/// `::after:hover`, which the parser takes and browsers drop.
+pub(crate) fn has_misplaced_pseudo_class(selector: &parser::Selector) -> bool {
+    matches!(
+        selector.components.as_slice(),
+        [
+            Component::PseudoElement(
+                PseudoElement::Before
+                    | PseudoElement::After
+                    | PseudoElement::FirstLine
+                    | PseudoElement::FirstLetter
+                    | PseudoElement::Marker
+                    | PseudoElement::Selection(_)
+                    | PseudoElement::Backdrop(_),
+            ),
+            next,
+            ..,
+        ] if !next.is_combinator()
+    )
+}
+
 pub(crate) fn is_compatible(selectors: &[parser::Selector], targets: &Targets) -> bool {
     use Feature as F;
     for selector in selectors {

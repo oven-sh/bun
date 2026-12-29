@@ -36,6 +36,8 @@ const plainPrograms = [
   "regexp/wide-subjects-of-patterns.cjs",
   "regexp/patterns-of-many-groups.cjs",
   "remainders-of-numbers/numbers-of-every-kind.ts",
+  "strings/words-found-by-compiled-code.cjs",
+  "a-text-that-is-only-compared-with-written-texts-is-told-by-its-atom/a-switch-in-a-loop.ts",
   "webassembly/branch-tables/main.ts",
   "webassembly/exceptions/main.ts",
   "webassembly/gc-objects/main.ts",

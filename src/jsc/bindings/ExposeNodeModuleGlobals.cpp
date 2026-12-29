@@ -157,7 +157,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__applyStackTraceLimitOption(Zig::Glo
         RETURN_IF_EXCEPTION(scope, );
         if (auto* object = errorConstructor.getObject()) {
             PutPropertySlot slot(object, true);
-            object->methodTable()->put(object, globalObject, vm.propertyNames->stackTraceLimit, jsNumber(limit), slot);
+            object->methodTable()->put(object, globalObject, JSC::Identifiers::stackTraceLimitAtom(), jsNumber(limit), slot);
         }
     };
     apply();
@@ -179,8 +179,8 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__REPL__setupGlobalRequire(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     auto cwdStr = WTF::String::fromUTF8(std::span { cwdPtr, cwdLen });
-    auto* filename = jsString(vm, makeString(cwdStr, PLATFORM_SEP_s, "[repl]"_s));
-    auto* dirname = jsString(vm, WTF::String(cwdStr));
+    auto* filename = jsString(vm, makeString(cwdStr, PLATFORM_SEP_s, "[repl]"_s).releaseImpl());
+    auto* dirname = jsString(vm, cwdStr.impl());
 
     auto* moduleObject = Bun::JSCommonJSModule::create(vm,
         globalObject->CommonJSModuleObjectStructure(),
@@ -199,7 +199,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__REPL__setupGlobalRequire(
         makeSource("require"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
     RETURN_IF_EXCEPTION(scope, );
 
-    requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
+    requireFunction->putDirect(vm, JSC::Identifiers::resolveAtom(), resolveFunction, 0);
     moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
 
     globalObject->putDirect(vm, WebCore::builtinNames(vm).requirePublicName(), requireFunction, 0);

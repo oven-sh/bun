@@ -628,14 +628,10 @@ fn build_program(
         with_executable_image(&path, |file| find_file_identity(file).is_ok()).unwrap_or(false)
             || is_program_file(&path)
     };
-    let other_file;
-    let replaced_file = match outfile.as_deref() {
-        Some(path) if is_earlier_output(path) => Some(ReplacedFile::Executable(path)),
-        path => {
-            other_file = path.and_then(find_replaced_file);
-            other_file.as_deref().map(ReplacedFile::Other)
-        }
-    };
+    let replaced_file = outfile.and_then(|path| match is_earlier_output(&path) {
+        true => Some(ReplacedFile::EarlierOutput(path)),
+        false => find_replaced_file(&path).map(ReplacedFile::Other),
+    });
     let built = bun_bundler::aot::build(AotBuildRequest {
         transpiler: bundler.transpiler,
         entry_points: request.entry_points,
@@ -644,7 +640,7 @@ fn build_program(
         executable_identity: target.identity,
         target_runtime: target.runtime(),
         module_prefix,
-        replaced_file,
+        replaced_file: replaced_file.as_ref(),
         arena: bundler.arena,
         event_loop: bundler.event_loop,
         worker_pool: bundler.worker_pool,

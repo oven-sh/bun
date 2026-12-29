@@ -439,7 +439,10 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
                     break;
                 }
             }
+            // oxfmt stops at `&&`, `||`, `??` and `,`: it prints `a + (b && " c")` as `a + (b && "c")`.
             AstNodes::ConditionalExpression(_)
+            | AstNodes::LogicalExpression(_)
+            | AstNodes::SequenceExpression(_)
             | AstNodes::TSAsExpression(_)
             | AstNodes::TSSatisfiesExpression(_)
             | AstNodes::TSNonNullExpression(_)

@@ -135,7 +135,6 @@ static void ensureHostBindings()
 {
     static std::once_flag onceFlag;
     std::call_once(onceFlag, [] {
-        Bun__AOT__setNamesOfHost();
         if (!JSC::AOT::BuiltinBindings::hasHost())
             Bun__AOT__registerHostBindings();
     });
@@ -192,11 +191,6 @@ extern "C" BunAOTTarget Bun__AOT__readTarget(BunAOTBytes description)
 {
     JSC::AOT::TargetRuntime target = targetRuntimeOf(description);
     return { target.imagePageSize, nameOfPlatform(target.platform), target.architecture == Wire::Architecture::ARM64 ? "arm64" : "x64" };
-}
-
-extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address)
-{
-    JSC::AOT::relocateImage({ image, size }, address);
 }
 
 extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, BunAOTBytes strings, BunAOTBytes report))

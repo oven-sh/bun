@@ -35,7 +35,7 @@ JSC_HOST_CALL_ATTRIBUTES JSC::EncodedJSValue NapiClass_ConstructorFunction(JSC::
 
     if constexpr (ConstructCall) {
         // Use ::get instead of ::getIfPropertyExists here so that DontEnum is ignored.
-        auto prototypeValue = napi->get(globalObject, vm.propertyNames->prototype);
+        auto prototypeValue = napi->get(globalObject, JSC::Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, {});
         NapiPrototype* prototype = dynamicDowncast<NapiPrototype>(prototypeValue);
 
@@ -112,7 +112,7 @@ napi_status NapiClass::finishCreation(VM& vm, const String& name, napi_callback 
     this->m_constructor = constructor;
     auto globalObject = static_cast<Zig::GlobalObject*>(this->globalObject());
 
-    this->putDirect(vm, vm.propertyNames->name, jsString(vm, name), JSC::PropertyAttribute::DontEnum | 0);
+    this->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, name.impl()), JSC::PropertyAttribute::DontEnum | 0);
 
     NapiPrototype* prototype = NapiPrototype::create(vm, globalObject->NapiPrototypeStructure());
 
@@ -136,8 +136,8 @@ napi_status NapiClass::finishCreation(VM& vm, const String& name, napi_callback 
         }
     }
 
-    this->putDirect(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | 0);
-    prototype->putDirect(vm, vm.propertyNames->constructor, this, JSC::PropertyAttribute::DontEnum | 0);
+    this->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | 0);
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), this, JSC::PropertyAttribute::DontEnum | 0);
     return result;
 }
 

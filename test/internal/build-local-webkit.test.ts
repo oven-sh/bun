@@ -473,6 +473,8 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       "B/JavaScriptCore/DerivedSources/aot",
       "JSC/aot/ir",
       "WTF/",
+      // <wtf/text/AtomStrings.h>, which a step writes.
+      "B/WTF/DerivedSources",
       "B/bmalloc/Headers",
       "B/bmalloc/Headers/bmalloc",
     ]);
@@ -498,6 +500,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
           "-mllvm=-unroll-runtime=false",
           "-Werror=switch",
           "-Werror=dangling",
+          "-fconstexpr-steps=4000000",
           "-Xclang=-funique-internal-linkage-names",
         ],
       },
@@ -682,8 +685,16 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
         "JSC/inspector/scripts/codegen/preprocess.pl",
       ]),
     );
+    // The static atoms of WTF: one header that the engine's sources and Bun's include, and the data of AtomStrings.cpp.
+    const atoms = spec.steps!.find((s): s is GenStep => s.kind !== "exe" && s.desc === "AtomStrings.h")!;
+    expect(atoms.outputs.map(short)).toEqual([
+      "B/WTF/DerivedSources/wtf/text/AtomStrings.h",
+      "B/WTF/DerivedSources/AtomStringsData.h",
+    ]);
+    expect(atoms.inputs.map(short)).toEqual(["WTF/Scripts/GenerateAtomStrings.ts", "WTF/wtf/text/AtomStrings.yaml"]);
     // bun's own compiles wait for the generated headers, not for the LLInt chain or any object.
     expect(spec.consumerOutputs!.map(short)).toContain("B/JavaScriptCore/DerivedSources/Bytecodes.h");
+    expect(spec.consumerOutputs!.map(short)).toContain("B/WTF/DerivedSources/wtf/text/AtomStrings.h");
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");
   });
 
@@ -701,6 +712,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       "LLIntDesiredSettings.h": "JSC/offlineasm/generate_settings_extractor.ts",
       "LLIntDesiredOffsets.h": "JSC/offlineasm/generate_offset_extractor.ts",
       "LLIntAssembly.h": "JSC/offlineasm/asm.ts",
+      "AtomStrings.h": "WTF/Scripts/GenerateAtomStrings.ts",
     });
   });
 

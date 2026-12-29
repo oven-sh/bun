@@ -91,6 +91,8 @@ constexpr u32 ABSENT = 255, COLUMN = 2048, COLUMN_ABSENT = 127;
 // Where the header of a packed object has the number of its struct, and whether it has no Body of its own. See declared.h.
 // The bias is added to that number. Anything less is the marks of a promise. See promises.h.
 constexpr u32 STRUCT_SHIFT = 17, STRUCT_BIAS = 256, MAX_DECLARED = (1 << 14) - STRUCT_BIAS, PACKED_BITS = MAX_DECLARED << STRUCT_SHIFT, IS_BODILESS = 1 << 16;
+// See sleep.h. A program with so many structs that they need this bit has no sleepers.
+constexpr u32 IS_ASLEEP = 1 << 30;
 // In the header of a typed array: whether it owns its bytes. A detached one keeps the allocation that it points into, whoever owns that by now.
 constexpr i32 OWNS_BYTES = 1 << 17, KEEPS_BYTES = 1 << 18;
 // What a claim says besides the position of a key. See structs.h.
@@ -107,7 +109,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(sees_deaths) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(reads_drafts) X(has_berths) X(trims) X(stows) X(tidies) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(jobs) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(coverage) X(reads) X(maps_by_page) X(unmaps) X(inlines_files) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(reads_drafts) X(has_berths) X(trims) X(stows) X(tidies) X(sleep_rules) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(jobs) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(coverage) X(reads) X(maps_by_page) X(unmaps) X(inlines_files) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -415,7 +417,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(COVERAGE) X(COVERAGE_SIZE) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(SHAPES) X(MAX_IMAGE_SHAPES) X(MAX_SYSTEM_PAGE) X(LOWER_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.molds) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
-  X(STRUCT_SHIFT) X(STRUCT_BIAS) X(PACKED_BITS) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
+  X(STRUCT_SHIFT) X(STRUCT_BIAS) X(PACKED_BITS) X(MAX_DECLARED) X(IS_BODILESS) X(IS_ASLEEP) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(FREELY_PADDED) X(MAX_PADDED) X(MIN_THINNED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.heap_end) X(&state.sure_elements) X(&state.shapes_end) X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.own_stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.

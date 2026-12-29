@@ -31,6 +31,7 @@
 
 namespace Bun::StaticSolver {
 
+#include "static_tier/first_keys.h"
 #include "static_tier/solver/input.h"
 #include "static_tier/solver/bodies.h"
 

@@ -482,6 +482,9 @@ INLINE B is_number(P at) {
 // See tour.h.
 INLINE B ends_slice(Marker&), admit_to_slice(Marker&, Address);
 INLINE void read_frame_in_slice(Marker&, P);
+#include "sleep.h"
+// See attic.h.
+OUTLINE void mark_crates(Marker&, P sleeper);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
@@ -516,7 +519,7 @@ struct Marker {
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
-  u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? room_for_move() : PLENTY;
+  u64 room_for_lists = reason & STOWING ? 0 : (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? room_for_move() : PLENTY;
   // Without all places, few pages can be emptied. So those may take three quarters of what is left.
   Places places { reason & MOVING && !upper_size ? std::min(state.used_pages * PAGE / 7 + SEGMENT, room_for_lists * 3 / 2) : 0 };
   u64* pin_bits = reason & MOVING ? new_bits() : 0;
@@ -527,6 +530,14 @@ struct Marker {
   u32 idle_limit = 0, idle_frames = 0;
   struct Idle { Address place, value; };
   List<Idle> idle;
+  // For stowing.h: whether it leaves sleepers unread, and the marks from before it has read any.
+  B stops_at_sleepers = reason & STOWING;
+  u64* warm_bits = nullptr;
+  List<u32> sleepers;
+  // Otherwise all links of the attic are roots.
+  B reads_crates = false;
+  // The positions of those that are marked, but have not been read.
+  List<u32> crates;
   // Those of the gap would only take memory.
   u64* cleared(u64* bits) {
     if (low < first_own()) memset((P)bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
@@ -578,11 +589,11 @@ struct Marker {
     return places.add_if(PAGE_OF(p)->is_loose, place), p;
   }
   void mark_at(P at) {
-    if (V v = UNTYPED(V, at); is_inside(v)) mark_loosely(reason & MOVING && !upper_size ? list_place(P_R(at), false) : v);
+    if (V v = UNTYPED(V, at); is_inside(v)) reason & STOWING ? mark(v) : mark_loosely(reason & MOVING && !upper_size ? list_place(P_R(at), false) : v);
   }
   // For the pointer to the slots or the elements of an object.
   void list_storage(P o, u32& at, B owns_it) {
-    if (!is_inside(at)) return;
+    if (!is_inside(at) || (reason & STOWING && owns_it && has_storage(*PAGE_OF(at)))) return;
     owns_it ? (void)list_place(P_R((P)&at), true) : at - P_R(o) > PAGE_OF(o)->size ? pin(at) : (void)0;
   }
   // Only these kinds move, and their storage. Native code may have the bytes of a typed array, and caches have the addresses of prototypes.
@@ -591,6 +602,7 @@ struct Marker {
     if (tag == CELL_TAG || tag == STRING_TAG) return;
     if (tag != OBJECT_TAG && tag != FUNCTION_TAG && tag != ARRAY_TAG) pin(P_V(o));
     if (!is_object(P_V(o))) return;
+    if (is_asleep(o)) return sleeps_packed(o) ? (void)0 : list_storage(o, BODY(o)->slots.word, body_of_sleeper(o).room & 1);
     list_storage(o, body_of(o)->slots.word, body_of(o)->room & 1);
     if (tag == ARRAY_TAG && !(EXTRA(o) & SHIFTED)) list_storage(o, ((Sequence*)o)->data_word, EXTRA(o) & OWNS_DATA);
     else if (tag >= I8_TAG) pin(bytes_kept_by(o) ?: P_V(BYTES_OF(o)));
@@ -652,7 +664,8 @@ struct Marker {
     for (u32* at = edges + 4 * step; at < end; at++) *at = mark(*at);
   }
   [[gnu::noinline]] u32* flush(u32* end) {
-    if (reason & MOVING) for (u32& edge : std::span(edges, end)) edge = list_place(edge, false);
+    if (reason & STOWING) for (u32& edge : std::span(edges, end)) edge = UNTYPED(u32, R_P(edge));
+    else if (reason & MOVING) for (u32& edge : std::span(edges, end)) edge = list_place(edge, false);
     else end = append_inside(edges, end);
     if (STRESSING) {
       for (u32 p : std::span(edges, end))
@@ -760,8 +773,8 @@ struct Marker {
       if (STRESSING && verifies) return add_all(at, UNTYPED(u32, count));
       __builtin_prefetch(at), __builtin_prefetch(count), *end_of_later++ = { P_R(at), P_R((P)count) };
     };
-    auto add_body = [&](Body* b) __attribute__((always_inline)) {
-      if (STRESSING && !may_have_shape(b, SHAPE(b))) die("an object does not fit its struct");
+    auto add_body = [&](Body* b, B sleeps = false) __attribute__((always_inline)) {
+      if (STRESSING && !sleeps && !may_have_shape(b, SHAPE(b))) die("an object does not fit its struct");
       u32 shape = b->shape.word, proto = b->proto.word, slots = b->slots.word, room = b->room;
       if (UNLIKELY(proto - low < size)) add(proto);
       if (room & 1) set_loosely(slots);
@@ -806,9 +819,16 @@ struct Marker {
           for (P at = DATA(p), end = at + 4 * LEN(p); at < end; at += 4) add(UNTYPED(u32, at));
           if (work += 4 * LEN(p); UNLIKELY(out >= full)) out = flush(out);
         } else if (tag - OBJECT_TAG < 2) {
-          if (!is_bodiless(p)) add_body((Body*)(p + 4));
+          if (!lacks_body(p)) add_body((Body*)(p + 4));
           if (!has_fields(p)) continue;
-          FieldRange d = range_of_fields(p);
+          FieldRange d;
+          if (!in_slice && is_asleep(p)) {
+            if (moves && reason & STOWING) sleepers.append(P_R(p));
+            if (stops_at_sleepers) continue;
+            if (reads_crates && has_tickets(p) && !verifies) mark_crates(*this, p);
+            if (WordsOfBody b; !sleeps_packed(p)) { add_body((Body*)&(b = body_of_sleeper(p)), true); continue; }
+            add(prototype_of_sleeper(p)), d = fields_of_sleeper(p);
+          } else d = range_of_fields(p);
 #pragma nounroll
           for (u32 k = 0; k < d.halves; k++) add_at(p + d.start + 8 * d.values + 4 * k);
           if (add_all(p + d.start, d.values); UNLIKELY(parts.observations) && !prebuild && is_packed(p)) observe_survivor(declaration_for(p));
@@ -957,7 +977,7 @@ struct Marker {
   UNSANITIZED B is_spelled(P at) {
     if (LIKELY(!(reason & MOVING)) || ((u64)at - IMAGE >= program.data_size && !(reason & SHELVING))) return false;
     Page& page = *PAGE_OF(UNTYPED(u32, at));
-    if (!page.is_loose || page.size || UNTYPED(u32, at) <= page.head * PAGE + 16) return false;
+    if (!page.is_loose || page.size || !state.pages[page.head].is_string || UNTYPED(u32, at) <= page.head * PAGE + 16) return false;
     // In the heap only a view does, next to the address of its owner.
     return (u64)at - IMAGE < program.data_size || (u64)at - HEAP < HEAP_END - HEAP || is_stray(page.head * PAGE, UNTYPED(u32, at), at);
   }
@@ -1118,6 +1138,8 @@ struct Marker {
       // The stores that fill a new cell have no barrier.
       if (cell >= first_own()) note_stores(R_P(cell), PAGE_OF(cell)->size);
       if (!(reason & AMID_OBJECT) || !has_objects(*PAGE_OF(cell))) continue;
+      // A new cell may still have the header of an earlier one.
+      if (HAS_PARTS && has_survived(cell) && is_asleep(R_P(cell))) *top++ = cell;
       Address data = guess_storage(R_P(cell));
       if (data) keep_cell(data);
       if (data >= first_own() && TAG(R_P(cell)) < I8_TAG && program.realm) note_store(R_P(data));
@@ -1245,7 +1267,7 @@ struct Marker {
     auto has_much = [&](P o) {
       if (!is_dynamic(o))
         if (u32 at = OUTLINE_OF(o).tables[0]; at && UNTYPED(R, o + at) && TABLE((TableRef*)(o + at))->length > 64) return !is_dead(UNTYPED(R, o + at));
-      return (is_indexed(o) && LEN(o) > MAX_RESCANNED) || (program.realm && is_object(P_V(o)) && body_of(o)->room > 128 && !is_dead(body_of(o)->slots));
+      return (is_indexed(o) && LEN(o) > MAX_RESCANNED) || (program.realm && is_object(P_V(o)) && !lacks_body(o) && body_of(o)->room > 128 && !is_dead(body_of(o)->slots));
     };
     for (u32 *at = mark_stack, *end = std::exchange(top, mark_stack); at < end; at++) {
       P o = R_P(address_for(*at));
@@ -1443,7 +1465,10 @@ static void sweep_build(void) {
       if (!has_bit(live_bits, cell) && PAGE_OF(cell)->used != FOREVER) page.size ? memset(R_P(cell), 0, page.size) : memset(R_P(at), 0, CARD);
   }
 }
+// At rest, all survivors are taken for old. Until the next collection, the marks then say all that there is to know.
+static B are_ages_forgotten;
 #include "cold.h"
+#include "attic.h"
 #include "moving.h"
 #include "owners.h"
 #include "upper_moving.h"
@@ -1454,8 +1479,6 @@ static void review_survivors(B again) {
     else for (u64 at = n * Marker::CARD_WORDS, end = at + Marker::CARD_WORDS * state.pages[n].has_young; at < end; at++)
       again ? live_bits[at] = older_bits[at] & ripe_bits[at] : older_bits[at] = ripe_bits[at] = live_bits[at];
 }
-// At rest, all survivors are taken for old. Until the next collection, the marks then say all that there is to know.
-static B are_ages_forgotten;
 static void forget_ages(Marker& m) {
   auto forget = [](void* table) {
     u64 from = (u64)table + first_own() / CARD, to = (u64)table + page_top * PAGE / CARD, step = getpagesize(), middle = (from + step - 1) & -step;
@@ -1641,6 +1664,7 @@ INLINE B is_starting_up(void) { return timed_collections < 64; }
 INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.code_size / 16, (2 + is_starting_up()) << 20) : 192 << 10; }
 #include "patience.h"
 #include "pacing.h"
+#include "stowing.h"
 #include "tour.h"
 #include "upper.h"
 #include "recursion.h"
@@ -1689,6 +1713,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
   if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);
   if (shelf.text && has_shelf() && !upper_size && !has_finished) plan_shelving(room);
+  if (program.sleep_rules && !is_prebuilding && !has_finished) is_attic_due = suits_attic() && (is_sleep_worthwhile(false) || is_stowing_worthwhile(false));
   least_allowance = i64_min(((i64)((page_top - FIRST_PAGE - pages_in_gap) * PAGE) - (1 << 30)) / 256, room / 4);
   allowance = i64_max(allowance, least_allowance);
   // Each collection reads all of the stack.
@@ -1698,9 +1723,9 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
 OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   Survivors &once = survived_once, &twice = survived_twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
-  is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
+  is_due |= trimmed_bytes > (4 << 20) + 2 * full_work || has_attic_lost_much();
   if ((reason & FOR_OWNERS && settling_work <= 0 && !(is_marking_long() && may_settle_later())) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
-  if (reason & FULLY && !(reason & TOURED) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
+  if (reason & FULLY && !(reason & (TOURED | STOWING)) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
   Address low = reason & COMPLETELY ? HEAP : first_own();
@@ -1713,6 +1738,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (UNLIKELY(has_berths)) open_berths();
   // An even seed tests the skipping.
   if (STRESSING && stress.seed & 1) poison_stale_words();
+  if (attic.tables && !can_have_attic()) empty_attic();
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
@@ -1723,7 +1749,8 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
   Survivors old = !m.is_young() ? Survivors {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
-  if ((frees_scratch = reason & MOVING)) upper_size ? UpperMover::loosen_pages() : Mover::loosen_pages(reason);
+  if ((frees_scratch = reason & MOVING)) upper_size ? UpperMover::loosen_pages() : reason & STOWING ? Stower::loosen_pages() : Mover::loosen_pages(reason);
+  if (attic.tables && !m.is_young()) choose_reading_of_crates(m);
   auto& [debt, gain] = sifting[m.is_young()];
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
@@ -1736,6 +1763,8 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
+  if (reason & STOWING) Stower::mark_beyond_sleepers(m);
+  if (attic.tables && !m.reads_crates) mark_links(m);
   diary.lap("t_large"), m.finish(), diary.lap("t_drain"), settle_weakly(m), show_weak_lists(m), diary.lap("t_weak"), diary.note("n_shapes", unique_bodies[0].length - old.bodies), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
@@ -1765,14 +1794,15 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (shelf.length) sweep_shelf(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
+  if (attic.tables && !m.is_young()) m.reads_crates ? sweep_attic(m) : review_samples(m);
   diary.lap("t_tables");
-  if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
+  if (reason & MOVING) upper_size ? UpperMover(m).run() : reason & STOWING ? Stower(m).run() : Mover(m).run();
   frees_scratch = false;
   diary.lap("t_move"), diary.note_memory("b_top");
   if (diary.tick) diary.note_deaths();
   if (HAS_WASM) follow_wasm_tables();
-  if (STRESSING) verify_marks(m);
-  if (reason & SHELVING) reason &= ~MOVING;
+  if (STRESSING) verify_marks(m), verify_attic(m);
+  if (reason & (SHELVING | STOWING)) reason &= ~MOVING;
   m.reason = reason;
 
   if (reason & COMPLETELY) sweep_build(), memset((P)lone_bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
@@ -1786,6 +1816,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   diary.lap("t_sweep");
   if (outside) count_outside(usage, new_outside);
   if (UNLIKELY(has_berths)) fill_berths(reason);
+  if (attic.tables && !m.is_young()) review_growth_beside_attic(m, usage.live);
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
@@ -1904,13 +1935,17 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (STRESSING && stress.seed && !reason && provoke_tour()) return;
   B is_provoked = STRESSING && stress.seed && (stress.moving_credit += stress.effort) > 0 && !is_touring;
   if (!reason && !is_provoked && grace && until_collection >= 0 && !is_shelving_due) return;
-  if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
+  B is_early = !reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2);
+  if (is_early && !is_attic_due) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
   if (UNLIKELY(upper_size) && move_in_upper_heap(reason, is_provoked)) return;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
   u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + 2 * state.used_pages * PAGE / FINER_HALF + shunned_count) * PAGE;
   B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
+  B wants_attic = (std::exchange(is_attic_due, false) && !grace) || is_provoked || reason & TIGHTLY;
+  if (wants_attic && may_move && !is_move_needed && !shelf.length && tend_attic(reason & TIGHTLY, is_provoked) && !reason && !shelves && !is_move_overdue) return;
+  if (is_early) return;
   if (is_move_needed) is_move_needed = is_move_overdue = may_move && (purge(), room_for_move());
   B is_needed = is_move_needed;
   if (is_needed) reason |= FULLY | TIGHTLY;

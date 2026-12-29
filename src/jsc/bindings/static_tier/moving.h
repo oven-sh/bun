@@ -61,6 +61,7 @@ class Mover {
   static void point_at_itself(P p, u32 from, const Page& page) {
     auto follow = [&](u32& at) { at += at - from <= page.size ? P_R(p) - from : 0; };
     if (has_storage(page) || TAG(p) == CELL_TAG) return;
+    if (is_asleep(p)) return sleeps_packed(p) || body_of_sleeper(p).room & 1 ? (void)0 : follow(BODY(p)->slots.word);
     if (TAG(p) == STRING_TAG ? !(EXTRA(p) & VIEW) : TAG(p) == ARRAY_TAG && !(EXTRA(p) & OWNS_DATA)) follow(((Sequence*)p)->data_word);
     if (TAG(p) != STRING_TAG && !is_bodiless(p) && !(body_of(p)->room & 1)) follow(body_of(p)->slots.word);
   }
@@ -267,6 +268,7 @@ public:
     // Caches have the addresses of their slots.
     for (auto& bodies : unique_bodies) for (Address b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
     Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
+    pin_prototypes_of_crates(m);
     if (state.cold_key) state.cold_key = 0;
   }
   void run(void) {
@@ -274,6 +276,7 @@ public:
     List<Kept> kept = m.reason & SHELVING ? shelve_cells() : (move_cells(), List<Kept>());
     for (u32& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
     m.places.take_all([&](u32* first, u32* end) { mend(first, end); });
+    each_address_in_attic([&](u32& p) { p = forwarded(p); });
     for (auto [cell, head] : kept) UNTYPED(u64, R_P(cell)) = head, put_bit(left_bits, cell, false);
     for (u32 t : m.hashed_tables) if (t) index_again(t);
     for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);

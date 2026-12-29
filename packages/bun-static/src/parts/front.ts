@@ -68,6 +68,8 @@ export interface PartOptions {
   withStowing?: boolean;
   /** Make the shapes that the profile has seen. They tell which of the program's names its objects have had, also from input. See static_tier/foreseen_shapes.h. */
   withShapes?: boolean;
+  /** Objects that are left alone take less memory, at the price of some time. See static_tier/attic.h. */
+  withAttic?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */
@@ -156,6 +158,7 @@ export class Front {
   get isSmall() {
     return !!this.options.withFloor || this.source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE;
   }
+  solving?: ReturnType<typeof solve>;
   /** Whether a profile only adds fast paths to those that the program would have without it. */
   get hasFloor() {
     const { profile, record, without } = this.options;
@@ -373,6 +376,7 @@ export class Front {
       lowered.map(part => part.exported.hints),
       this.trusts,
     );
+    this.solving = solving;
     const withFacts = solving.then(proven => {
       progress("solved the program");
       for (const helper of all) helper.tell("useFacts", proven);

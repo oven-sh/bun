@@ -8,7 +8,7 @@ struct Targets {
   void add(i32 target) { if (is_known && !std::ranges::contains(all, target)) all.push_back(target), is_known = all.size() <= MAX_TARGETS; }
 };
 struct Known { u32 may = 0, kind = 0, packed = 0, why = 0, origins = 0; B is_plain = true, is_tracked = true; Targets functions; };
-struct Fact { Known result, subject; Targets callees; u32 slot = 0; B is_inline = true, is_absent = true, is_reached = false, is_barren = false; };
+struct Fact { Known result, subject; Targets callees; u32 slot = 0; B is_inline = true, is_absent = true, is_reached = false, is_barren = false; List<B*> proofs; };
 static void agree(u32& known, u32 value) { known = !known || known == value ? value : MIXED; }
 
 List<u8> plain;
@@ -81,6 +81,7 @@ void note_property(Fact& fact, Value v, Key key, B stores) {
   // The runtime has to see a store to what an heir finds, which may be the method of a struct.
   B is_fixed = born && slot < o.layout->ordered && (!has_escaped(v) || o.is_frozen) && !o.is_disordered && !o.has_accessors && !o.is_home && !(stores && (o.is_restricted || born->is_assigned || (f && f->inherited)));
   agree(fact.slot, is_fixed ? slot + 1 : MIXED), fact.is_inline &= is_fixed && !has_escaped(v) && !o.has_grown && o.layout->entries.size() <= o.layout->room;
+  if (fact.slot != MIXED) fact.proofs.push_back(o.layout->is_proven + (has_escaped(v) || o.has_grown || o.layout->is_mixed || o.layout->entries.size() > o.layout->ordered));
   if (!f || o.is_view || (stores && o.has_accessors) || f->may_trap || is_wholly_lost(v, key)) return (void)(fact.callees.is_known = fact.is_absent = false);
   auto look = [&](u32 node) {
     fact.is_absent &= !(nodes[node].bits & ~ABSENT) && !nodes[node].count && !is_private(key);
@@ -151,6 +152,7 @@ Fact fact_at(const Body& body, u32 index) {
     }
   }
   if (fact.slot == MIXED || !is_access) fact.slot = 0;
+  if (fact.slot) for (B* is_proven : fact.proofs) std::atomic_ref(*is_proven).store(true, std::memory_order_relaxed);
   fact.callees.is_known &= is_covered, fact.is_inline &= !!fact.slot, fact.is_absent &= is_access && fact.callees.is_known && fact.subject.may & FOREIGN;
   return fact;
 }
@@ -251,4 +253,16 @@ void write_facts(FILE* out) {
     fwrite(sheet.functions.data(), 4, sheet.functions.size(), out), base += sheet.words.size();
   }
   for (Sheet& sheet : sheets) fwrite(sheet.words.data(), 4, sheet.words.size(), out);
+  // For sleep.h, and then how many those are.
+  List<u32> hashes;
+  for (const Body& body : bodies)
+    for (const Layout& layout : body.layouts) {
+      if (!layout.is_proven[0] && !layout.is_proven[1]) continue;
+      FirstKeys keys;
+      for (auto& entry : layout.entries | std::views::take(std::min(layout.ordered, FirstKeys::MAX)))
+        keys.add(entry.key >= FIRST_NAME && names[entry.key].text && names[entry.key].text->starts_with('.') ? std::string_view(*names[entry.key].text).substr(1) : "");
+      if (!layout.is_proven[1]) keys.end();
+      hashes.push_back(keys.hash);
+    }
+  hashes.push_back(hashes.size()), fwrite(hashes.data(), 4, hashes.size(), out);
 }

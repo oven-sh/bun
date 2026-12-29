@@ -209,6 +209,8 @@ enum {
   ON_SUSPICION = 131072,
   // It is as thorough as ON_REQUEST, but the program only goes on allocating.
   AMID_WORK = 262144,
+  // With MOVING. See stowing.h.
+  STOWING = 1 << 24,
 };
 // For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
 NO_ROOT u64 awaited_cell;
@@ -235,7 +237,9 @@ OUTLINE void collect_between_jobs(u32 reason);
 static B is_move_overdue, is_shelving_due, is_touring;
 // Whether memory is running out, so that the next pause is to move as much as a rest would.
 NO_ROOT B is_move_needed;
-INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due | is_touring); }
+// See "tend_attic".
+NO_ROOT B is_attic_due;
+INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due | is_attic_due | is_touring); }
 INLINE void pause_between_jobs(i64 bytes) {
   if (wants_pause(bytes) || STRESSING) collect_between_jobs(0);
 }

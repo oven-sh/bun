@@ -25,6 +25,8 @@ export const TYPES: Record<string, number> = {
 export const MAX_FIELDS = 90;
 /** Flags of shapes. */
 const [DECLARED, DECOY] = [512, 1024];
+/** The words of a shape without keys that no cache takes. */
+export const decoyShape = () => [DECOY | UNIQUE, ...Array(8).fill(0)];
 
 export interface Typed {
   name: string;

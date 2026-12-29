@@ -32,6 +32,8 @@ struct Layout {
   B is_seen = false, is_mixed = false;
   // An assignment may run a setter early, even if its key has no entry.
   B has_assignments = false;
+  // Whether code may use a slot of its objects without a test, and of those that may get more keys than the ordered ones.
+  mutable B is_proven[2] {};
   static constexpr u32 MAX_KEYS = 256;
   const Entry* find(Key key) const { for (auto& e : entries) if (e.key == key) return &e; return nullptr; }
 };

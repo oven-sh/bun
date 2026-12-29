@@ -44,6 +44,7 @@ import { clearOrders } from "./orders";
 import { FIRST_FUNCTION, positionOfId } from "./outline";
 import { FINDS_DANGLING } from "./owned";
 import { allStructs } from "./packing";
+import { placeSleepRules } from "./sleep";
 import type { Plan } from "./prebuilt";
 import type { Stages } from "./prelude";
 import {
@@ -755,6 +756,7 @@ export class Linker {
     await new Promise(setImmediate);
     const { recordCoverage } = options;
     const coverage = recordCoverage ? image.bytes(Buffer.from(`${resolve(recordCoverage)}\0`)) : 0;
+    const sleep_rules = system ? placeSleepRules(image, await this.front.solving, options) : 0;
     this.#section("atoms");
     const isPlanned = this.#profile && this.#savesPages && image.reserve(0) - RUNTIME.IMAGE >= MIN_PLANNED;
     const reads = isPlanned ? image.reserve(12 * MAX_READS) : 0;
@@ -799,6 +801,7 @@ export class Linker {
         trims: +!this.front.options.without?.includes("trimming"),
         stows: +!!this.front.options.withStowing,
         tidies: +!this.front.options.without?.includes("tidying"),
+        sleep_rules,
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,

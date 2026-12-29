@@ -59,6 +59,7 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(Address),
   };
   scan(frame, (P)state.stack_top);
   scan((P)IMAGE, NEW_SYMBOLS);
+  scan((P)links_of_attic().data(), (P)std::to_address(links_of_attic().end()));
   auto scan_heap = [&](B of_text) {
     for (u64 n = FIRST_PAGE; (n = past_gap(n)) < page_top; n++)
       if (Page& page = state.pages[n]; page_state[n] == USED && is_searched && page.size) {

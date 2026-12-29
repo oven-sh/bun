@@ -982,6 +982,7 @@ INLINE void copy_values(V to, const CopyPlan* plan, P values) {
 // The keys of "shape", for a literal or an instance.
 COUNTED(define_all, V to, V shape, V count, V values, V spare) {
   Body* b = BODY(to);
+  wakes_up(V_P(to));
   if (R filled = b->shape == REALM->empty_shape ? R(shape) : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : R(0)) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
   else if (CopyPlan* plan = SHORT_TAG(to) == OBJECT_TAG ? plan_of(b->shape, shape, FIELDS) : 0; LIKELY(plan && plan->result && (b->proto == object_prototype || plan->after <= b->room >> 1)))
     begin_copy(b, plan->result, plan->before, plan->after, spare), copy_values(to, plan, V_P(values));
@@ -1061,6 +1062,8 @@ OUTLINE V spread_again(V to, V from, V except, V spare);
 ONLY_COUNTED(spread, V to, V from, V except, V spare) {
   Body *b = BODY(to), *source = BODY(from);
   if (!V_is_ref(from) || source->shape == REALM->empty_shape) return 0;
+  // Its function may have waited since.
+  wakes_up(V_P(to));
   if (SHORT_TAG(from) == OBJECT_TAG && UNLIKELY(SHAPE(source)->flags & UNIQUE) && spread_dictionary(to, from, (Shape*)except, spare)) return 0;
   CopyPlan* plan = SHORT_TAG(from) == OBJECT_TAG ? plan_of(b->shape, source->shape, except) : 0;
   if (V copy = UNLIKELY(plan && (!plan->result || plan->has_getters)) ? unpacked(from) : from; copy != from) return spread_again(to, copy, except, spare);

@@ -49,8 +49,13 @@ struct Sieve {
     // As in "drain_as".
     for (R* next = start; P p = R_P(root); root = next < end ? *next++ : R(0)) {
       if (u32 tag = TAG(p); tag - OBJECT_TAG < 2) {
-        if (!is_bodiless(p)) reach_body((Body*)(p + 4));
+        if (!lacks_body(p)) reach_body((Body*)(p + 4));
         if (!has_fields(p)) continue;
+        if (is_asleep(p)) {
+          if (has_tickets(p)) held.append(P_R(p));
+          reach(prototype_of_sleeper(p)), each_value_of_sleeper(p, [&](V v, P) __attribute__((always_inline)) { reach(v); });
+          continue;
+        }
         FieldRange d = range_of_fields(p);
         for (u32 k = 0; k < d.halves; k++) reach(UNTYPED(R, p + d.start + 8 * d.values + 4 * k));
         reach_all(p + d.start, d.values);

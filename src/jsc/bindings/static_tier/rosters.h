@@ -72,6 +72,7 @@ static B inherits_member(Shape* s, Roster* roster, R& entry) {
   return f;
 }
 OUTLINE void enroll(V v, Roster* roster) {
+  if (wakes_up(V_P(v))) return;
   R& entry = roster->entry_for(v);
   Shape* s = SHAPE((Body*)(v + 4));
   if (entry == NO_ENTRY) entry = REFUSED_ENTRY;

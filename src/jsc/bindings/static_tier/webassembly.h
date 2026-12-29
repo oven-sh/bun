@@ -602,6 +602,9 @@ RARE i64 review_wasm(Marker& m) {
 }
 static u64 pages_of_windows(void) { return world->window_bytes.used / PAGE; }
 RARE void follow_wasm_tables(void) { for (Table* table : world->lists) table->follow_values(); }
+RARE void put_bits_of_wasm_records(u64* bits) {
+  for (auto& thing : world->things) if (P record = marked_object_at(P_R(thing->record))) put_bit(bits, P_R(record), true);
+}
 // The engine must not transfer the buffer of a memory, and has to lose it when that grows.
 RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&& buffer) {
   for (Memory* memory : world->memories) {

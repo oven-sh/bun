@@ -102,7 +102,7 @@ struct ImageSearch {
     if (tag == STRING_TAG) is_rope(o) ? (mark(ROPE(o)->left), mark(ROPE(o)->right)) : EXTRA(o) & VIEW ? mark(OWNER(o)) : void();
     else if (tag == CELL_TAG) read_values(o + 8, LEN(o));
     else if (tag >= OBJECT_TAG && !is_dynamic(o)) read_inferred(o);
-    else if (tag >= OBJECT_TAG && !is_bodiless(o) && !has_fields(o)) read_dynamic(o);
+    else if (tag >= OBJECT_TAG && !lacks_body(o) && !has_fields(o)) read_dynamic(o);
     else scan(o, o + size_of_cell(cell));
   }
 
@@ -148,6 +148,7 @@ struct ImageSearch {
     scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
     scan(KEPT(start, bss), KEPT(stop, bss)), scan(KEPT(start, data), KEPT(stop, data)), scan(state.pair, &state.region);
     scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(remains);
+    for (R link : attic.links()) work += 4, reach(link.word);
     // The "weak_lists" are no roots: one that has been cleared stays listed, and is empty. But "drop_symbol_entries" has yet to read these entries.
     if (symbol_search) for (Waiting w : symbol_search->entries) work += 8, reach(w.keys), reach(w.values);
     for (auto& list : target_lists) for (Target t : std::span(list.all.items, list.all.length)) work += 4, reach(t.object);

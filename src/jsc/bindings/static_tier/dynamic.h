@@ -87,12 +87,14 @@ INLINE B has_tag(V v, u32 first, u32 last) { return V_is_ref(v) && TAG(V_P(v)) -
 INLINE B is_object(V v) { return has_tag(v, OBJECT_TAG, BYTES_TAG); }
 INLINE B is_function(V v) { return has_tag(v, FUNCTION_TAG, HOST_FUNCTION_TAG); }
 INLINE B is_list(P o) { return TAG(o) - ARRAY_TAG < 2u; }
-// Of an object. A string has another use for that bit.
-INLINE B is_bodiless(P o) { return UNLIKELY(HEADER(o) & IS_BODILESS); }
+#include "waking.h"
+// Of an object. A string has another use for that bit. The first is for collections, and true of any sleeper.
+INLINE B lacks_body(P o) { return UNLIKELY(HEADER(o) & IS_BODILESS); }
+INLINE B is_bodiless(P o) { return lacks_body(o) && (!wakes_up(o) || lacks_body(o)); }
 INLINE Body* body_of(P o) { return (Body*)(is_bodiless(o) ? R_P(loaded<4>(*(R*)(o + 4))) + sizeof(Shape) : o + (TAG(o) < ARRAY_TAG ? 4 : 16)); }
 INLINE Shape* shape_of(P o) { return SHAPE(body_of(o)); }
 INLINE u32 struct_bits(P o) { return HEADER(o) & (STRUCT_BIAS + MAX_DECLARED - 1) << STRUCT_SHIFT; }
-INLINE B is_packed(P o) { return UNLIKELY(HEADER(o) & PACKED_BITS) && TAG(o) == OBJECT_TAG; }
+INLINE B is_packed(P o) { return UNLIKELY(HEADER(o) & PACKED_BITS) && TAG(o) == OBJECT_TAG && (!wakes_up(o) || HEADER(o) & PACKED_BITS); }
 // These refuse any change to the Body, also in a build where they have their own.
 INLINE B is_packed_literal(P o) { return is_packed(o) && body_of(o)->proto == REALM->object; }
 INLINE B is_declared(P o) { return UNLIKELY(shape_of(o)->flags & DECLARED); }

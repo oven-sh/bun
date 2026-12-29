@@ -95,6 +95,9 @@ struct Scout {
       if (o.element_size) add_storage(p);
       for (auto step : std::span(steps + o.fields, o.element_steps)) if (!is_weak(p)) add_all(DATA(p) + step.offset, LEN(p), o.element_size, step.shift);
       for (u32 offset : o.tables) if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) add_table(t);
+    } else if (is_asleep(p)) {
+      if (add(prototype_of_sleeper(p)); !sleeps_packed(p) && body_of_sleeper(p).room & 1) count(BODY(p)->slots);
+      each_value_of_sleeper(p, [&](V v, P) { add(v); });
     } else if (tag - OBJECT_TAG < 2) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));
       if (!has_fields(p)) return;
@@ -141,6 +144,7 @@ struct Scout {
   [[gnu::noinline]] void add_roots(void) {
     end_runs();
     for (Address list : std::span(weak_lists.items, weak_lists.length)) put_bit(seen, list + GRANULE, true);
+    for (R link : attic.links()) add(link.word);
     {
       std::optional<ImageSearch> image;
       if (program.piece_count) image.emplace().run_without_heap();

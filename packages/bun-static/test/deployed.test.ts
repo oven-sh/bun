@@ -1,7 +1,7 @@
 // What an executable does where it is run: when it crashes, loses its parent, cannot start or is traced.
 
 import { describe, expect, test } from "bun:test";
-import { readFileSync, truncateSync } from "node:fs";
+import { chmodSync, readFileSync, truncateSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
@@ -198,6 +198,29 @@ describe.concurrent.skipIf(!hasTier || isASAN || !!process.env.BUN_STATIC_TARGET
         BUN_STATIC_STATS: "requests",
       });
       expect([stdout, stderr.replace(/^collections.*\n/, ""), exitCode]).toEqual(["1\n1\n2\n2\n", "", 0]);
+    });
+
+    test.skipIf(!process.getuid!())("still knows its dead variables after it was unpacked into memory", async () => {
+      using cwd = await build(
+        "unpack.c",
+        `const make = count => Array.from({ length: count }, (_, n) => ({ n }));
+      function drop(count) {
+        const all = [make(count), make(count), make(count)], [a, b, c] = [make(count), make(count), make(count)];
+        Bun.gc(true);
+        console.log(all.length, a.length + b.length + c.length);
+        Bun.gc(true);
+        console.log(process.memoryUsage().heapUsed < 4e6);
+      }
+      Bun.gc(true);
+      drop(+process.argv[2]);`,
+      );
+      // Otherwise it would map itself from the file again.
+      chmodSync(join(String(cwd), "main"), 0o111);
+      expect(await run(cwd, ["./main", "1e6"], PRELOADED)).toEqual({
+        stdout: "3 3000000\ntrue\n",
+        stderr: "",
+        exitCode: 0,
+      });
     });
   },
 );

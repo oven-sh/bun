@@ -71,6 +71,7 @@ Once the engine runs the event loop, most of the asynchronous ones, the start of
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
 The same goes for a server. One that is not in parts listens in the engine, with about twice the memory.
+Inference takes what `request.json()` returns, and what `Response.json()` is given, for values that may be the engine's. Loops over those are slow, so a server that has no other loops is usually in parts. In one that stays closed, `JSON.parse(await request.text())` can make them several times faster.
 Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:

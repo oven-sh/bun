@@ -5,6 +5,7 @@ import type { Class, Instance } from "./infer";
 import { parse } from "./parse";
 import { targets, type Plan } from "./plan";
 import { children, isFunction, type Node } from "./scope";
+import { isHidden } from "./snapshot";
 import type { Instr } from "./ssa";
 import type { SystemLibrary } from "./system";
 import { NUMBER } from "./types";
@@ -30,7 +31,8 @@ const isLoop = (n: Node) => /^(For|While|DoWhile)/.test(n.type);
 export const loopsAround = ({ node }: Instr) => [...outward(node)].filter(isLoop).length;
 const countSites = (instrs: Instr[]) => new Set(instrs.map(i => i.node)).size;
 
-export const writtenIn = ({ instances }: Plan) => instances.filter(f => !f.fn.prelude).flatMap(f => f.instrs());
+const instrsWrittenIn = (all: Iterable<Instance>) => [...all].filter(f => !f.fn.prelude).flatMap(f => f.instrs());
+export const writtenIn = ({ instances }: Plan) => instrsWrittenIn(instances);
 /** Most of a package never runs, or only once. */
 function outsideOfPackages(plan: Plan) {
   const { origins, source } = plan.inference.snapshot;
@@ -78,17 +80,20 @@ export function mostlyComputes(plan: Plan, mayNeedLibraryOften: boolean) {
 /** Whether a file is the entry, or its default export the options of a server (`SERVE` in loader.ts). */
 const HOLDS_IN_ENTRY = /^true$|\.main\b|\.stop !== "function"$/;
 const STARTS_SERVER = /\b(serve|createServer)\d*$/;
-const LISTENS = /\b(serve|createServer|Bun\.listen)\d*$/;
+const LISTENS = /\b(serve|createServer|Bun\.listen|WebSocketServer)\d*$/;
 /** A server with one of these may be the engine's in any case. */
 const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
 /** Bun's own servers also take it outside of `tls`. */
 const CERTIFICATE = /\bcert(File)? *[:,}\n]/;
-const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
+/** Other than those that sort, which gain little from inference. */
+const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|groupBy)/;
 /** Other than `++`, `--` and sums of strings. */
 const isArithmetic = ({ node, type }: Instr) =>
   /^([-*/%^&|]|\*\*|<<|>>>?)=?$/.test(node?.operator) ||
   (/^\+=?$/.test(node?.operator) && !!(type.bits & NUMBER || type.cls.length)) ||
   node?.callee?.object?.name === "Math";
+/** Other than a sign, or the conversion in `+id`. */
+const calculates = (i: Instr) => isArithmetic(i) && i.node.type !== "UnaryExpression";
 
 const leaves = (n: Node): boolean =>
   n?.type === "BlockStatement" ? leaves(n.body.at(-1)) : /^(Continue|Return)Statement/.test(n?.type);
@@ -105,6 +110,11 @@ function isBranch(n: Node, source: string) {
 function isMethodOfData({ property, computed }: Node) {
   const types = [String, Number, Array, Buffer, DataView, Date, Map, Set];
   return computed || (property && property.name !== "write" && types.some(type => property.name in type.prototype));
+}
+/** Whether it is a call or its callee, other than of a method of data. */
+function isPartOfCall(n: Node) {
+  const callee = n?.parent?.callee === n ? n : n?.callee;
+  return callee && !isMethodOfData(callee);
 }
 const unwrapped = (n: Node) => (n?.type === "BlockStatement" && n.body.length === 1 ? n.body[0] : n);
 const nameOfMember = (n: Node): string => (n?.callee ?? n)?.property?.name ?? "";
@@ -131,6 +141,8 @@ function repeatsWork(n: Node) {
   return REPEATS.test(name) && !isChore(n.callee.object, n.arguments[0]?.body);
 }
 const workIn = (n: Node) => [...reachedFrom([n], children)].filter(repeatsWork);
+const hasWorkInside = (n: Node) => (isLoop(n) ? [n.body] : n.arguments).some((inner: Node) => workIn(inner).length);
+const isIn = ({ start, end }: Node, { node }: Instr) => node?.start >= start && node.end <= end;
 export function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
   const all = new Set(first);
   for (const f of all) for (const other of next(f)) all.add(other);
@@ -194,12 +206,11 @@ export class Trips {
     const server = this.#certainAmong(this.#own.filter(listens), f => [...this.#regularIn(f), ...startsOf(f)]);
     if (!server || OPTIONS_OF_ENGINE.test(this.#source)) return;
     if (CERTIFICATE.test(this.#source) && !this.#textOf(server.node.callee).includes("createServer")) return;
-    const sent = new Set(sentClasses(this.plan, "exposed"));
-    if (!workIn(parse(this.#source)).every(n => this.#searches(n, sent))) return;
+    if (this.#computes()) return;
 
     const { modules, members } = library();
     const provided = new Set([...modules, ...members]);
-    if (!writtenIn(this.plan).some(i => this.#recurs(i) || this.#usesOtherThan(provided, i))) return server;
+    if (!writtenIn(this.plan).some(i => this.#usesOtherThan(provided, i))) return server;
   }
   #writtenCallees = (i: Instr) => this.#callees(i).filter(f => !f.fn.prelude);
   /** Not just by way of the engine, which is inferred to call any handler. */
@@ -207,6 +218,8 @@ export class Trips {
     this.plan.recursions.has(i) && this.#below(this.#writtenCallees(i)).has(this.plan.owner.get(i)!);
   #usesOtherThan(provided: Set<string>, i: Instr) {
     const { paths } = this.plan.inference.snapshot;
+    // A value from the engine is inferred to be any built-in that the program names, as Bun in `body.color`.
+    if (i.args[0]?.type.cls.some(c => c.host)) return false;
     const used = this.#usesIn(i).flatMap(arm => arm.type.cls.map(c => paths.get(c.singleton)?.map(String) ?? []));
     return used.some(([root, , key = nameOfMember(i.node)]) => !provided.has(root) && !provided.has(`${root}.${key}`));
   }
@@ -218,8 +231,63 @@ export class Trips {
     const inside = this.#own.filter(({ node }) => node.start >= body.start && node.end <= body.end);
     return (
       inside.some(i => i.op === "get" && i.node.object?.name === item && i.args[0].type.cls.some(c => sent.has(c))) &&
-      !inside.some(i => (isArithmetic(i) && i.node.type !== "UnaryExpression") || this.#writtenCallees(i).length)
+      !inside.some(i => calculates(i) || this.#writtenCallees(i).length)
     );
+  }
+
+  /** Whether some loop, callback or recursion gains from inference. */
+  #computes() {
+    const [written, sent] = [writtenIn(this.plan), new Set(sentClasses(this.plan, "exposed"))];
+    const { inference, owner } = this.plan;
+    const { roots, snapshot } = inference;
+    const isRecord = ({ kind, proto }: Class) =>
+      kind === "object" && (proto === snapshot.realm.Object.prototype || !snapshot.paths.has(proto));
+    const isOwn = (c: Class) => isRecord(c) && !c.singleton && !sent.has(c);
+    const readsOwnRecord = (i: Instr) =>
+      i.op === "get" && !isHidden(i.args[1].x) && i.args[0].type.cls.some(isOwn) && !this.#mayBeTrip(i);
+    // A job also resumes a handler that awaits.
+    const outsideOfHandlers = reachedFrom(Object.values(roots), f =>
+      f.instrs().flatMap(i => this.#callees(i).filter(({ fn }) => !f.fn.prelude || !fn.node?.async)),
+    );
+
+    const gains = (turn: Instr[], nests: boolean) => {
+      if (!turn.length) return false;
+      if (turn.some(readsOwnRecord)) return true;
+      const isPlain = !nests && !turn.some(calculates) && !this.#calledIn(turn).length;
+      if (isPlain && !turn.some(i => outsideOfHandlers.has(owner.get(i)!))) return false;
+      return !this.#worksOnValuesOfEngine(turn);
+    };
+    for (const n of workIn(parse(this.#source))) {
+      if (this.#searches(n, sent)) continue;
+      const turn = this.#turnOf(n, written);
+      if (!turn || gains(turn, hasWorkInside(n))) return true;
+    }
+    return [...new Set(written.filter(this.#recurs).map(i => owner.get(i)!))].some(f => gains(f.instrs(), true));
+  }
+  /** What a loop or a method like `map` repeats. That is not known of an iterator, a borrowed method or work of the build. */
+  #turnOf(n: Node, written: Instr[]) {
+    const inside = written.filter(i => isIn(n, i) && !this.#startsOwnBody(i));
+    // It matters little if only the list or the bound may be the engine's.
+    if (isLoop(n)) return inside.length ? inside.filter(i => isIn(n.body, i) || !this.#mayBeTrip(i)) : undefined;
+    const calls = inside.filter(({ node }) => node.callee && node.start === n.start && node.end === n.end);
+    if (!calls.length || nameOfMember(n) === "call") return;
+    const calledByBuiltin = (f: Instance) => (f.fn.prelude ? f.instrs().flatMap(this.#callees) : []);
+    return instrsWrittenIn(reachedFrom(calls.flatMap(this.#callees), calledByBuiltin));
+  }
+  #startsOwnBody = (i: Instr) =>
+    i.op === "call" && !i.node.callee && targets(i).some(({ fn }) => fn === this.plan.owner.get(i)!.fn);
+  #calledIn = (turn: Instr[]) => instrsWrittenIn(this.#below(turn.flatMap(this.#callees)));
+  /** All that `request.json()` returns may be. Closed code has to test each such value, and is about as fast as parts at best. */
+  #worksOnValuesOfEngine(turn: Instr[]) {
+    const operations = [...turn, ...this.#calledIn(turn)].filter(i => i.arms.length || isArithmetic(i));
+    const isRare = (i: Instr) => {
+      const loop = outward(i.node).find(isLoop);
+      if (loop && outward(i.node).some(n => /^(Return|Throw)Statement/.test(n.type))) return true;
+      // Such a call may only report an error.
+      return isPartOfCall(i.node) && !this.#isRegular(i, loop);
+    };
+    const tests = operations.filter(i => this.#mayBeTrip(i) && !isRare(i));
+    return countSites(tests) > MAX_DYNAMIC_SHARE * countSites(operations);
   }
 
   /** The functions in which the program seems to make a trip on each call. */

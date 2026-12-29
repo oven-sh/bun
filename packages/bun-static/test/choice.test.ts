@@ -37,12 +37,18 @@ const LINES = `require("node:readline").createInterface({ input: require("node:f
   .on("line", line => (pairs[0].x += parseFloat(line))).on("close", () => console.log(pairs[0].x));`;
 const serving = (value: string, first = "") =>
   `Bun.serve({ port: 0, fetch(request) { ${first} return Response.json(${value}); } }).stop();`;
-const answering = (value: string) => `Bun.serve({ port: 0, async fetch(request) {
+const answering = (value: string, first = "const body = await request.json();") =>
+  `Bun.serve({ port: 0, async fetch(request) {
   if (request.method !== "POST") return new Response("ok");
-  const body = await request.json();
+  ${first}
   return Response.json(${value});
 } }).stop();`;
 const RECORDS = "const records = [{ id: n }, { id: 1 }];";
+const SUMS = `function sums(rows) {
+  let sum = 0;
+  for (let i = 0; i < rows.length; i++) for (let k = 0; k < rows[i].length; k++) sum += rows[i][k] * k;
+  return sum;
+}`;
 const SETTINGS = `for (const name of ["A", "B"]) if (process.env[name] === "?") console.log(name);`;
 const DIE = "[1, 2, 3, 4, 5, 6]";
 const rolling = (dice: number) => `let rolls = 0; ${`for (const eyes of ${DIE}) `.repeat(dice)} rolls += eyes * n;`;
@@ -193,6 +199,36 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       ["with an asynchronous handler", answering("body")],
       ["the number of the next page", answering("{ next: body.page + 1 }")],
       ["records that it looks up", RECORDS + answering("records.find(record => record.id === +body.id)")],
+      ["the sum of what it gets", answering("body.items.reduce((sum, item) => sum + item.price * item.count, 0)")],
+      ["a table of what it gets", answering("body.items.map(a => body.items.map(b => a.price * b.count))")],
+      ["a member that Bun has too", SUMS + answering("sums(body.color)")],
+      ["what nested loops make of a request", SUMS + answering("sums(body.rows)")],
+      [
+        "what a recursion makes of a request",
+        `const size = tree => (tree ? 1 + size(tree.left) + size(tree.right) : 0); ${answering("size(body)")}`,
+      ],
+      [
+        "a checksum of the bytes that it gets",
+        answering(
+          "sum",
+          `const bytes = await request.bytes();
+          let sum = 0; for (let k = 0; k < bytes.length; k++) sum = (sum * 31 + bytes[k]) | 0;`,
+        ),
+      ],
+      ["a sorted list", answering("process.argv.toSorted((a, b) => a.length - b.length)")],
+      [
+        "a list after a wait",
+        answering("text", `await n; let text = ""; for (let k = 0; k < n; k++) text += "<li>" + k;`),
+      ],
+      [
+        "and deletes the oldest entries",
+        "const seen = new Map([[n, n]]);" +
+          answering("n", "await n; for (const key of seen.keys()) { if (seen.size < 9) break; seen.delete(key); }"),
+      ],
+      [
+        "with ws",
+        `import { WebSocketServer } from "ws"; ${SETTINGS} new WebSocketServer({ port: 0 }, () => process.exit());`,
+      ],
       ["and deletes old entries", sweeping("") + serving("seen.size")],
       ["after a loop over constants", SETTINGS + serving("n")],
       ["with a few turns of nested loops over constants", serving("rolls", rolling(3))],
@@ -291,7 +327,7 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     ]),
     [
       "that serves with a loop in a callback",
-      serving("process.argv.filter(word => { for (const letter of word) if (letter === request.url) return true; })"),
+      serving("process.argv.filter(word => { for (const letter of word) if (letter === word) return true; })"),
       [],
     ],
     ["that serves with many turns of nested loops over constants", serving("rolls", rolling(5)), []],
@@ -322,6 +358,21 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
         RECORDS + answering("records.some(record => record.id === body.id)"),
       "arithmetic on records": RECORDS + answering("records.filter(record => record.id * n > 2)"),
       "a table": `const table = Array.from({ length: 9 }, (_, k) => k * k); ${answering("table[n]")}`,
+      "what nested loops make of its own numbers": SUMS + answering("sums([[+body.a, n], [n, +body.b]])"),
+      "what nested loops make of a text that it parses":
+        SUMS + answering("sums(body.rows)", "const body = JSON.parse(await request.text());"),
+      "a sum up to a bound from the request": `function total(body) {
+        let sum = 0;
+        for (let k = 0; k < body.count; k++) sum += k;
+        return sum;
+      } ${answering("total(body)")}`,
+      "what a short loop of calls has counted": `class Meter { count = 0; add() { this.count++; } }
+        function measure(turns) { const meter = new Meter(); while (turns--) meter.add(); return meter.count; }
+        ${answering("measure(+body.turns)")}`,
+      "a sum that it seldom refuses": answering(
+        "sum",
+        `await n; let sum = 0; for (let k = 0; k < n; k++) if ((sum += k) > 9) return new Response(request.url);`,
+      ),
       "a borrowed method": answering("[].reduce.call(String(body.text), (sum, c) => sum * 31 + c.charCodeAt(0), 0)"),
       "what an iterator computes": `const squares = k => ({
         [Symbol.iterator]: () => ({ next: () => ({ done: --k < 0, value: k * k }) }),

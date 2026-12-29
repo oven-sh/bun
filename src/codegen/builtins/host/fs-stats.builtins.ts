@@ -2,6 +2,7 @@ import * as b from "bun-builtins-table";
 import { datesOfStatsCell } from "./native-cells.ts";
 
 // NodeFSStatBinding.cpp getDateField(): it reads `<name>Ms` off the object that it is entered with, makes a Date of it and puts the Date on that object under its own name, whatever the object is.
+// With threads it can return any Date that the object has under that name. That is sound while the result is not `fresh` and definesName lets the object escape.
 const date = (name: string) =>
   ({
     this: b.any,

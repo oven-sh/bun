@@ -2,6 +2,8 @@
 
 #include "root.h"
 
+JSC_DECLARE_HOST_FUNCTION(functionEsmNamespaceForCjs);
+
 // The native half of src/js/internal/threads.ts.
 namespace Bun {
 
@@ -9,6 +11,23 @@ namespace Bun {
 // so on that Thread it is never uncaught. Zero stands for the current thread.
 extern "C" bool Bun__JSThreads__isExcusedError(JSC::EncodedJSValue errorOrException, uint64_t failedThreadID = 0);
 
+// For the getter of a CustomValue, which no program can call by hand. Stores the value, unless another thread has changed the property.
+// Returns what the getter should. That can be any value of the property, which its entry in the table of built-ins has to allow for.
+enum class IsInStaticTable : bool { No,
+    Yes };
+JSC::JSValue defineIfStillLazy(JSC::JSObject* holder, JSC::PropertyName, JSC::JSValue, unsigned attributes, IsInStaticTable = IsInStaticTable::No);
+
+void throwIfRestrictedToAnotherThread(JSC::JSGlobalObject*, JSC::JSObject*);
+
+// For a setter that calls putDirect(), which does not ask whether another thread has restricted the object.
+bool setUnlessRestricted(JSC::JSGlobalObject*, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue, JSC::PropertyName, bool (*set)(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::PropertyName));
+
+// Private globals, because the compiler keeps every export of a module that is passed to any other native function.
+JSC_DECLARE_HOST_FUNCTION(jsHashOfProperty);
+JSC_DECLARE_HOST_FUNCTION(jsDefineIfStillLazy);
+
+JSC_DECLARE_HOST_FUNCTION(jsStoreIfEmpty);
+JSC_DECLARE_HOST_FUNCTION(jsAddToRequireCacheIfAbsent);
 JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
 JSC_DECLARE_HOST_FUNCTION(jsIsThreadEnding);
 JSC_DECLARE_HOST_FUNCTION(jsExcuseError);

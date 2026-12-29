@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5512b9563c81aa8acfea2af66f69fc81a682d827ef5820c0743c5adbc1c167a9.
+// Written against that file with the SHA-256 9eb8b25a94fffb1ac9fde109699d3d15a7bc1d4f7696801b4b3d2be8b9d7b33c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -5056,6 +5056,10 @@ Object.defineProperty(ServerResponse.prototype, "socket", {
   get(this: $Node.ServerResponse) {
     // null while the response is queued behind a pipelined one, like Node.js.
     const socket = this[fakeSocketSymbol];
+    if (USES_THREADS)
+      return socket !== undefined
+        ? socket
+        : require("internal/threads").storeIfEmpty(this, fakeSocketSymbol, undefined, new FakeSocket(this));
     return socket !== undefined ? socket : (this[fakeSocketSymbol] = new FakeSocket(this));
   },
   set(this: $Node.ServerResponse, value: $Node.HttpSocket | null) {

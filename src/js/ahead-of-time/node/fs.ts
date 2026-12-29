@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aa9d44aa8e0c513af112d53612a9729fa1588e6d5b69e0a0eb388aa094967f47.
+// Written against that file with the SHA-256 3c2a43d31003f13f8089d9913ece2e0f0540e0813ac6a62671195eae440e810e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1342,6 +1342,15 @@ function materializeStream<T>(name: string, value: T): T {
   return value;
 }
 
+const loadExport = USES_THREADS
+  ? function <T>(name: string, load: () => T): T {
+      const before = $hashOfProperty(exports, name);
+      const value = load();
+      $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, before);
+      return value;
+    }
+  : (undefined as never);
+
 var exports = {
   appendFile,
   appendFileSync,
@@ -1447,30 +1456,35 @@ var exports = {
   Dir,
   Stats,
   get ReadStream() {
+    if (USES_THREADS) return loadExport("ReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("ReadStream", require("internal/fs/streams").ReadStream);
   },
   set ReadStream(value) {
     materializeStream("ReadStream", value);
   },
   get WriteStream() {
+    if (USES_THREADS) return loadExport("WriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("WriteStream", require("internal/fs/streams").WriteStream);
   },
   set WriteStream(value) {
     materializeStream("WriteStream", value);
   },
   get FileReadStream() {
+    if (USES_THREADS) return loadExport("FileReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("FileReadStream", require("internal/fs/streams").ReadStream);
   },
   set FileReadStream(value) {
     materializeStream("FileReadStream", value);
   },
   get Utf8Stream() {
+    if (USES_THREADS) return loadExport("Utf8Stream", () => require("internal/streams/fast-utf8-stream"));
     return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream"));
   },
   set Utf8Stream(value) {
     materializeStream("Utf8Stream", value);
   },
   get FileWriteStream() {
+    if (USES_THREADS) return loadExport("FileWriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("FileWriteStream", require("internal/fs/streams").WriteStream);
   },
   set FileWriteStream(value) {

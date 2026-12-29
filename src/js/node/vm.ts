@@ -663,6 +663,10 @@ class SourceTextModule extends Module {
 
   get dependencySpecifiers() {
     validateModule(this, "SourceTextModule");
+    if (USES_THREADS && this[kDependencySpecifiers] === undefined) {
+      const made = ArrayPrototypeMap.$call(this.#moduleRequests, (request: ModuleRequest) => request.specifier);
+      require("internal/threads").storeIfEmpty(this, kDependencySpecifiers, undefined, ObjectFreeze(made));
+    }
     this[kDependencySpecifiers] ??= ObjectFreeze(
       ArrayPrototypeMap.$call(this.#moduleRequests, (request: ModuleRequest) => request.specifier) as string[],
     );

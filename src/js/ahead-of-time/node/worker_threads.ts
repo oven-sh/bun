@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 739689d7be7ab972ef1334758a8a2830af916fb0551358a94b4da869b79402cc.
+// Written against that file with the SHA-256 7519ead27516c22a0779653629a7a54a61cb77899f94f0ad0602974cbaa63b73.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1096,6 +1096,15 @@ class Worker extends EventEmitter {
   }
 
   get performance() {
+    if (USES_THREADS && !this.#performance) {
+      const made = {
+        eventLoopUtilization() {
+          warnNotImplementedOnce("worker_threads.Worker.performance");
+          return { idle: 0, active: 0, utilization: 0 };
+        },
+      };
+      require("internal/threads").storeUnderLock(this, made, it => (this.#performance ??= it));
+    }
     return (this.#performance ??= {
       eventLoopUtilization() {
         warnNotImplementedOnce("worker_threads.Worker.performance");

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 97b98576bdd743e02f8a1c05b8a15c6eab05e128cf3114a55f10d52d080813bd.
+// Written against that file with the SHA-256 b56912d8244072acf68826588c4ecc8001f3369da503417d1f94593ef43b39c2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -728,7 +728,13 @@ var https = {
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
   get Server() {
-    if (USES_THREADS || !serverClassLinked) linkServerClass();
+    if (USES_THREADS) {
+      const before = $hashOfProperty(https, "Server");
+      linkServerClass();
+      $defineIfStillLazy(https, "Server", { value: Server, writable: true, configurable: true }, before);
+      return Server;
+    }
+    if (!serverClassLinked) linkServerClass();
     return materializeServerExport(Server);
   },
   set Server(value) {

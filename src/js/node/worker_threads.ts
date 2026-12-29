@@ -1057,6 +1057,15 @@ class Worker extends EventEmitter {
   }
 
   get performance() {
+    if (USES_THREADS && !this.#performance) {
+      const made = {
+        eventLoopUtilization() {
+          warnNotImplementedOnce("worker_threads.Worker.performance");
+          return { idle: 0, active: 0, utilization: 0 };
+        },
+      };
+      require("internal/threads").storeUnderLock(this, made, it => (this.#performance ??= it));
+    }
     return (this.#performance ??= {
       eventLoopUtilization() {
         warnNotImplementedOnce("worker_threads.Worker.performance");

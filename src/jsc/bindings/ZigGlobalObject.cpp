@@ -2908,15 +2908,9 @@ JSC_DEFINE_CUSTOM_GETTER(getDebugIDs, (JSGlobalObject * globalObject, EncodedJSV
 
 static NEVER_INLINE EncodedJSValue getDebugIDsWithThreads(JSGlobalObject* globalObject, JSObject* holder, PropertyName property)
 {
-    auto& vm = JSC::getVM(globalObject);
     // Without a holder, the getter only makes the object.
     JSValue debugIDs = JSValue::decode(getDebugIDs(globalObject, JSValue::encode(jsUndefined()), property));
-    CellLocker threadLocker { holder };
-    // Another thread may have made its object first, or replaced or deleted the property.
-    if (JSValue current = holder->getDirect(vm, property); !current || !current.isCustomGetterSetter())
-        return JSValue::encode(current && !current.isGetterSetter() ? current : debugIDs);
-    holder->putDirect(vm, property, debugIDs, PropertyAttribute::DontEnum | 0);
-    return JSValue::encode(debugIDs);
+    return JSValue::encode(defineIfStillLazy(holder, property, debugIDs, PropertyAttribute::DontEnum | 0));
 }
 #endif
 
@@ -3576,19 +3570,12 @@ void GlobalObject::didCreateDOMStructure(JSC::Structure* structure)
         JSC::AOT::hostDidCreateStructure(this, structure);
 }
 
-// Making the value has run JavaScript, so another thread may have made, replaced or deleted the member meanwhile.
 static JSValue keepLazyMemberOfConsole(VM& vm, JSObject* console, PropertyName property, JSValue made, unsigned attributes)
 {
-    CellLocker threadLocker { console };
-    if (threadsEnabled()) [[unlikely]] {
-        JSValue current = console->getDirect(vm, property);
-        if (!current || current.isGetterSetter())
-            return made;
-        if (!current.isCustomGetterSetter())
-            return current;
-    }
     // A program compiled ahead of time may have made the member immutable.
     AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
+    if (threadsEnabled()) [[unlikely]]
+        return defineIfStillLazy(console, property, made, attributes);
     console->putDirect(vm, property, made, attributes);
     return made;
 }
@@ -3958,8 +3945,13 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     if (JSC::threadsEnabled()) {
-        staticGlobals.append(GlobalPropertyInfo(builtinNames.asyncContextOfThisThreadPrivateName(), JSFunction::create(vm, this, 0, String(), Bun::jsAsyncContextOfThisThread, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-        staticGlobals.append(GlobalPropertyInfo(builtinNames.threadBehindStandInPrivateName(), JSFunction::create(vm, this, 1, String(), Bun::jsThreadBehindStandIn, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+        auto add = [&](const Identifier& name, unsigned length, NativeFunction function) {
+            staticGlobals.append(GlobalPropertyInfo(name, JSFunction::create(vm, this, length, String(), function, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+        };
+        add(builtinNames.asyncContextOfThisThreadPrivateName(), 0, Bun::jsAsyncContextOfThisThread);
+        add(builtinNames.threadBehindStandInPrivateName(), 1, Bun::jsThreadBehindStandIn);
+        add(builtinNames.hashOfPropertyPrivateName(), 2, Bun::jsHashOfProperty);
+        add(builtinNames.defineIfStillLazyPrivateName(), 4, Bun::jsDefineIfStillLazy);
     }
     addStaticGlobals(staticGlobals.mutableSpan());
 

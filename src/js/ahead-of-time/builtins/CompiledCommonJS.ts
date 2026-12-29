@@ -41,9 +41,16 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
-          // Another thread has just imported it, and it is a CommonJS module.
-          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
+          // Another thread may have just stored an entry, or imported a CommonJS module.
+          if (USES_THREADS)
+            return $newCppFunction("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent", 5)(
+              key,
+              owner,
+              namespace,
+              requireMap,
+              mod,
+            );
           requireMap.$set(key, mod);
           return mod;
         }

@@ -1267,6 +1267,15 @@ function materializeStream<T>(name: string, value: T): T {
   return value;
 }
 
+const loadExport = USES_THREADS
+  ? function <T>(name: string, load: () => T): T {
+      const before = $hashOfProperty(exports, name);
+      const value = load();
+      $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, before);
+      return value;
+    }
+  : (undefined as never);
+
 var exports = {
   appendFile,
   appendFileSync,
@@ -1372,30 +1381,35 @@ var exports = {
   Dir,
   Stats,
   get ReadStream() {
+    if (USES_THREADS) return loadExport("ReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("ReadStream", require("internal/fs/streams").ReadStream);
   },
   set ReadStream(value) {
     materializeStream("ReadStream", value);
   },
   get WriteStream() {
+    if (USES_THREADS) return loadExport("WriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("WriteStream", require("internal/fs/streams").WriteStream);
   },
   set WriteStream(value) {
     materializeStream("WriteStream", value);
   },
   get FileReadStream() {
+    if (USES_THREADS) return loadExport("FileReadStream", () => require("internal/fs/streams").ReadStream);
     return materializeStream("FileReadStream", require("internal/fs/streams").ReadStream);
   },
   set FileReadStream(value) {
     materializeStream("FileReadStream", value);
   },
   get Utf8Stream() {
+    if (USES_THREADS) return loadExport("Utf8Stream", () => require("internal/streams/fast-utf8-stream"));
     return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream"));
   },
   set Utf8Stream(value) {
     materializeStream("Utf8Stream", value);
   },
   get FileWriteStream() {
+    if (USES_THREADS) return loadExport("FileWriteStream", () => require("internal/fs/streams").WriteStream);
     return materializeStream("FileWriteStream", require("internal/fs/streams").WriteStream);
   },
   set FileWriteStream(value) {

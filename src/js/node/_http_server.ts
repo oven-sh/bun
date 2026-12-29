@@ -3696,6 +3696,10 @@ Object.defineProperty(ServerResponse.prototype, "socket", {
   get() {
     // null while the response is queued behind a pipelined one, like Node.js.
     const socket = this[fakeSocketSymbol];
+    if (USES_THREADS)
+      return socket !== undefined
+        ? socket
+        : require("internal/threads").storeIfEmpty(this, fakeSocketSymbol, undefined, new FakeSocket(this));
     return socket !== undefined ? socket : (this[fakeSocketSymbol] = new FakeSocket(this));
   },
   set(value) {

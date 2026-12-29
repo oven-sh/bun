@@ -67,6 +67,7 @@ using namespace JSC;
     macro(data) \
     macro(decode) \
     macro(defaultTimeout) \
+    macro(defineIfStillLazy) \
     macro(dest) \
     macro(detail) \
     macro(dirname) \
@@ -97,6 +98,7 @@ using namespace JSC;
     macro(globScan) \
     macro(globScanSync) \
     macro(handleEvent) \
+    macro(hashOfProperty) \
     macro(headers) \
     macro(highWaterMark) \
     macro(host) \
@@ -106,7 +108,6 @@ using namespace JSC;
     macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
-    macro(initialExports) \
     macro(internal) \
     macro(internalMessage) \
     macro(internalModuleRegistry) \
@@ -145,7 +146,6 @@ using namespace JSC;
     macro(nodeType) \
     macro(normalize) \
     macro(onClose) \
-    macro(onDrain) \
     macro(onEndCallbacks) \
     macro(opensUnrefed) \
     macro(originalColumn) \

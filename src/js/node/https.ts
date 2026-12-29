@@ -724,7 +724,13 @@ var https = {
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
   get Server() {
-    if (USES_THREADS || !serverClassLinked) linkServerClass();
+    if (USES_THREADS) {
+      const before = $hashOfProperty(https, "Server");
+      linkServerClass();
+      $defineIfStillLazy(https, "Server", { value: Server, writable: true, configurable: true }, before);
+      return Server;
+    }
+    if (!serverClassLinked) linkServerClass();
     return materializeServerExport(Server);
   },
   set Server(value) {

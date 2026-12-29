@@ -149,6 +149,25 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
+let callStoreIfEmpty: typeof storeIfEmpty | undefined;
+
+/** `object[key] = value`, unless another thread has replaced `empty`, which the caller has read there. Then it returns that thread's value. */
+function storeIfEmpty<T>(object: object, key: symbol, empty: unknown, value: T): T {
+  // At module scope, its access by key would make every compiled program with threads much larger.
+  callStoreIfEmpty ??= $newCppFunction("InternalThreads.cpp", "jsStoreIfEmpty", 4);
+  return callStoreIfEmpty!(object, key, empty, value);
+}
+
+/** Calls `store` under the lock of `object`. Only for private fields: the program can make any other an accessor. */
+function storeUnderLock<O extends object, T, R>(object: O, value: T, store: (value: T, object: O) => R): R {
+  lock(object);
+  try {
+    return store(value, object);
+  } finally {
+    unlock(object);
+  }
+}
+
 const ArrayPrototypePush = Array.prototype.push;
 
 /** `$arrayPush` reads the length and then stores, so two threads can overwrite each other. */
@@ -509,6 +528,8 @@ export default {
   lock,
   unlock,
   exclusively,
+  storeIfEmpty,
+  storeUnderLock,
   pushAtomically,
   claimNumber,
   hasWarned,

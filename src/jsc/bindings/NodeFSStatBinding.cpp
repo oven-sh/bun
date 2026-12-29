@@ -20,6 +20,7 @@
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/JSCustomGetterFunction.h>
 #include "ZigGlobalObject.h"
+#include "InternalThreads.h"
 #include "ObjectBindings.h"
 #include "JavaScriptCore/DateInstance.h"
 #if ENABLE(AOT)
@@ -312,7 +313,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_atime, (JSGlobalObject * g
     return JSValue::encode(getDateField<DateFieldType::atime, true>(globalObject, thisValue, propertyName));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))
+static ALWAYS_INLINE bool putDate(JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -324,6 +325,13 @@ JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * 
         RELEASE_AND_RETURN(scope, putDirectOrThrow(globalObject, thisObject, propertyName, JSValue::decode(encodedValue), 0));
     // putDirect needs a structure transition, which a WebAssembly GC object doesn't support.
     RELEASE_AND_RETURN(scope, thisObject->createDataProperty(globalObject, propertyName, JSValue::decode(encodedValue), true));
+}
+
+JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName name))
+{
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return setUnlessRestricted(globalObject, thisValue, value, name, putDate);
+    return putDate(globalObject, thisValue, value, name);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsStatsPrototypeFunction_isBlockDevice, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))

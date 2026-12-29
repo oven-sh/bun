@@ -8,6 +8,7 @@
 
 const { jest } = Bun;
 const { kEmptyObject, throwNotImplemented, builtinChannel } = require("internal/shared");
+const storeUnderLock = USES_THREADS ? require("internal/threads").storeUnderLock : (undefined as never);
 const AsyncContextFrame = require("internal/async_context_frame");
 const {
   validateBoolean,
@@ -1290,7 +1291,8 @@ class MockTracker {
     this.#syncEntryFile();
     if (this.#timers === undefined) {
       const { MockTimers } = require("internal/test_runner/mock_timers");
-      this.#timers = new MockTimers();
+      if (USES_THREADS) storeUnderLock(this, new MockTimers(), it => (this.#timers ??= it));
+      else this.#timers = new MockTimers();
     }
     return this.#timers;
   }
@@ -1638,10 +1640,11 @@ class TestNode {
       } else {
         const merged = new Set<string>(parentTags);
         for (const tag of own) merged.add(tag);
-        this.#tags = Object.freeze(Array.from(merged));
+        if (USES_THREADS) storeUnderLock(this, Object.freeze(Array.from(merged)), it => (this.#tags ??= it));
+        else this.#tags = Object.freeze(Array.from(merged));
       }
     }
-    return this.#tags;
+    return this.#tags!;
   }
 
   get fullName(): string {
@@ -1728,9 +1731,10 @@ class TestContext {
 
   get signal(): AbortSignal {
     if (this.#abortController === undefined) {
-      this.#abortController = new AbortController();
+      if (USES_THREADS) storeUnderLock(this, new AbortController(), it => (this.#abortController ??= it));
+      else this.#abortController = new AbortController();
     }
-    return this.#abortController.signal;
+    return this.#abortController!.signal;
   }
 
   get name(): string {
@@ -1778,12 +1782,15 @@ class TestContext {
   }
 
   get assert() {
+    if (USES_THREADS && !this.#assert)
+      storeUnderLock(this, buildContextAssert(this.#node, this), it => (this.#assert ??= it));
     this.#assert ??= buildContextAssert(this.#node, this);
     return this.#assert;
   }
 
   get mock(): MockTracker {
     const node = this.#node;
+    if (USES_THREADS && !node.mockTracker) storeUnderLock(node, new MockTracker(), it => (node.mockTracker ??= it));
     node.mockTracker ??= new MockTracker();
     return node.mockTracker;
   }
@@ -1889,9 +1896,10 @@ class SuiteContext {
 
   get signal(): AbortSignal {
     if (this.#abortController === undefined) {
-      this.#abortController = new AbortController();
+      if (USES_THREADS) storeUnderLock(this, new AbortController(), it => (this.#abortController ??= it));
+      else this.#abortController = new AbortController();
     }
-    return this.#abortController.signal;
+    return this.#abortController!.signal;
   }
 
   get name(): string {

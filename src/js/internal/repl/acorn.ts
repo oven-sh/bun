@@ -54,6 +54,8 @@ function load() {
       module: object,
     ) => void
   )(exportsObj, moduleObj);
+  // The parser of one copy does not know the token types of another.
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (_acorn ??= moduleObj.exports as $Node.Acorn));
   return (_acorn = moduleObj.exports as $Node.Acorn);
 }
 export default {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5f1762ef22729be91c2efecac65f511b67a02876b494b9ca4593e2d09dd6ecd7.
+// Written against that file with the SHA-256 b5eecdd5b9fea888ecab1c05fe486de43cdd08305f2827d44c634ac2d3ddcff1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -832,7 +832,7 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
     let shim = this[kSSLShim];
     if (!shim) {
       const sock = this;
-      shim = this[kSSLShim] = {
+      shim = {
         verifyError() {
           return sock[kVerifyError] ?? null;
         },
@@ -840,6 +840,9 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
           return sock._handle?.fd;
         },
       };
+      if (USES_THREADS)
+        return require("internal/threads").storeIfEmpty(this, kSSLShim, undefined, shim) || (this[kSSLShim] = shim);
+      this[kSSLShim] = shim;
     }
     return shim;
   },

@@ -396,6 +396,33 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent"), {
+    args: { key: b.any, owner: b.any, namespace: b.any, requireMap: b.any, module: b.any },
+    returns: b.any,
+    capability: "js",
+    throws: true,
+    uses: {
+      key: b.retainedByNativeCode,
+      owner: b.inspected,
+      namespace: b.inspected,
+      requireMap: b.retainedByNativeCode,
+      module: b.retainedByNativeCode,
+    },
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsStoreIfEmpty"), {
+    args: { object: b.any, key: b.symbol, empty: b.any, value: b.any },
+    returns: b.any,
+    capability: "js",
+    throws: true,
+    uses: {
+      object: [b.readByKey(b.keyFrom("key")), b.storedByKey(b.keyFrom("key"), b.operand("value"))],
+      key: b.inspected,
+      empty: b.inspected,
+      value: [b.returned],
+    },
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsTakeOwnership"), {
     args: { object: b.any },
     returns: b.undefined,

@@ -1146,6 +1146,15 @@ function materialize<T>(name: string, value: T): T {
   return value;
 }
 
+const loadExport = USES_THREADS
+  ? function <T>(name: string, load: () => T): T {
+      const before = $hashOfProperty(zlib, name);
+      const value = load();
+      $defineIfStillLazy(zlib, name, { __proto__: null, value }, before);
+      return value;
+    }
+  : (undefined as never);
+
 const zlib = {
   crc32,
   Deflate,
@@ -1224,12 +1233,15 @@ const zlib = {
   },
 
   get ZipEntry() {
+    if (USES_THREADS) return loadExport("ZipEntry", () => require("internal/zip").ZipEntry);
     return materialize("ZipEntry", require("internal/zip").ZipEntry);
   },
   get ZipFile() {
+    if (USES_THREADS) return loadExport("ZipFile", () => require("internal/zip").ZipFile);
     return materialize("ZipFile", require("internal/zip").ZipFile);
   },
   get ZipBuffer() {
+    if (USES_THREADS) return loadExport("ZipBuffer", () => require("internal/zip").ZipBuffer);
     return materialize("ZipBuffer", require("internal/zip").ZipBuffer);
   },
   createZipArchive: function (entries, options?) {

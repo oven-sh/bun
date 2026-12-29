@@ -10,6 +10,7 @@ export default {
   clearInterval: globalThis.clearInterval,
   clearImmediate: globalThis.clearImmediate,
   get promises() {
+    if (USES_THREADS) return timersPromisesValue ?? require("node:timers/promises");
     return (timersPromisesValue ??= require("node:timers/promises"));
   },
   set promises(value) {

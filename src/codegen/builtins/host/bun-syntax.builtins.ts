@@ -14,6 +14,7 @@ const directive = (name: string, kind: b.DirectiveKind) =>
 const privateGlobalFunctions = [
   "createCommonJSModule",
   "createFIFO",
+  "defineIfStillLazy",
   "esmLoadSync",
   "esmNamespaceForCjs",
   "esmRegistryDelete",
@@ -21,6 +22,7 @@ const privateGlobalFunctions = [
   "esmRegistryHasEvaluated",
   "evaluateCommonJSModule",
   "evictIsolationSourceProviderCache",
+  "hashOfProperty",
   "internalRequire",
   "isHiddenFromRequireCache",
   "requireCacheCompiledEntry",

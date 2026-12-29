@@ -917,6 +917,8 @@ impl<'a, 's> FileScan<'a, 's> {
                     BuiltinId::ObjectDefineProperty
                         | BuiltinId::ObjectDefineProperties
                         | BuiltinId::ReflectDefineProperty
+                        | BuiltinId::PrivateGlobalsDefineIfStillLazy
+                        | BuiltinId::PrivateGlobalsHashOfProperty
                         | BuiltinId::ObjectKeys
                         | BuiltinId::ObjectGetOwnPropertyNames
                         | BuiltinId::ReflectOwnKeys

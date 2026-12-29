@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2e45bc6688340df94936d37c933ba31366b796fab77410bf3d04797aa42ae7b9.
+// Written against that file with the SHA-256 c2190b0ec5241e06a5876285e31b12e3b93d8c591fdfaf4a6f62ae12d1425942.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -295,9 +295,16 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
-          // Another thread has just imported it, and it is a CommonJS module.
-          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
+          // Another thread may have just stored an entry, or imported a CommonJS module.
+          if (USES_THREADS)
+            return $newCppFunction("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent", 5)(
+              key,
+              owner,
+              namespace,
+              requireMap,
+              mod,
+            );
           requireMap.$set(key, mod);
           return mod;
         }

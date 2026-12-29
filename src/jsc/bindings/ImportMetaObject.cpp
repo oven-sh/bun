@@ -5,6 +5,7 @@
 #include "ImportMetaObject.h"
 #include "BunJSThreads.h"
 #include "ZigGlobalObject.h"
+#include "InternalThreads.h"
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
 #include "IDLTypes.h"
@@ -642,17 +643,6 @@ JSC_DEFINE_CUSTOM_SETTER(jsImportMetaObjectSetter_require, (JSGlobalObject * jsG
     return true;
 }
 
-// Another thread may have made its object first.
-static NEVER_INLINE JSValue keepEnvWithThreads(JSObject* holder, PropertyName propertyName, JSObject* env)
-{
-    auto& vm = holder->vm();
-    JSC::CellLocker threadLocker { holder };
-    if (JSValue current = holder->getDirect(vm, propertyName); current && !current.isCustomGetterSetter())
-        return current.isGetterSetter() ? env : current;
-    holder->putDirect(vm, propertyName, env, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete);
-    return env;
-}
-
 // Registered as a CustomValue, so `thisValue` is the prototype that holds the property, not `import.meta`.
 JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_env, (JSGlobalObject * jsGlobalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
 {
@@ -666,7 +656,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_env, (JSGlobalObject * jsGloba
 
     JSObject* env = Bun::createImportMetaEnvForTests(globalObject);
     if (JSC::threadsEnabled()) [[unlikely]]
-        return JSValue::encode(keepEnvWithThreads(asObject(JSValue::decode(thisValue)), propertyName, env));
+        return JSValue::encode(Bun::defineIfStillLazy(asObject(JSValue::decode(thisValue)), propertyName, env, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete, Bun::IsInStaticTable::Yes));
     asObject(JSValue::decode(thisValue))->putDirect(JSC::getVM(globalObject), propertyName, env, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete);
     return JSValue::encode(env);
 }

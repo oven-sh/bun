@@ -751,6 +751,8 @@ fn platforms() {
         BuiltinId::ThreadLocal,
         BuiltinId::ConcurrentAccessError,
         BuiltinId::PrivateGlobalsAsyncContextOfThisThread,
+        BuiltinId::PrivateGlobalsDefineIfStillLazy,
+        BuiltinId::PrivateGlobalsHashOfProperty,
         BuiltinId::PrivateGlobalsThreadBehindStandIn,
         BuiltinId::EffectsOfExports,
     ];

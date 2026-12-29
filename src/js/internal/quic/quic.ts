@@ -1713,8 +1713,9 @@ class QuicStream {
     isLocal: false,
     state: undefined as unknown as QuicStreamState,
     stats: undefined,
-    pendingClose: undefined,
-    pendingOpen: undefined,
+    // Two threads could each make their own at a first read.
+    pendingClose: USES_THREADS ? PromiseWithResolvers() : undefined,
+    pendingOpen: USES_THREADS ? { promise: PromiseResolve(), resolve: undefined, reject: undefined } : undefined,
     reader: undefined,
     destroying: false,
     iteratorLocked: false,
@@ -2076,6 +2077,13 @@ class QuicStream {
     assertIsQuicStream(this);
     const inner = this.#inner;
     const handle = this.#handle;
+    if (USES_THREADS && inner.stats === undefined) {
+      const stats =
+        handle == null
+          ? (QuicStreamStats[kCreateDisconnected] as () => QuicStreamStats)()
+          : new QuicStreamStats(kPrivateConstructor, handle.stats, handle.statsByteOffset);
+      return require("internal/threads").storeUnderLock(this, stats, it => (inner.stats ??= it));
+    }
     return (inner.stats ??=
       handle == null
         ? (QuicStreamStats[kCreateDisconnected] as () => QuicStreamStats)()
@@ -2301,6 +2309,12 @@ class QuicStream {
     let totalBytesWritten = 0;
     let drainWakeup: PromiseWithResolvers<unknown> | null = null;
 
+    // Refuses another thread before that replaces the callbacks of the owner's writer.
+    if (USES_THREADS) {
+      closed = !handle || this.destroyed || !!inner.state.writeEnded || isReceiveOnlyQuicStream(this);
+      if (!closed) handle!.initStreamingSource();
+    }
+
     stream[kDrain] = () => {
       if (drainWakeup) {
         drainWakeup.resolve(true);
@@ -2476,12 +2490,13 @@ class QuicStream {
       },
     };
 
-    if (!handle || this.destroyed || inner.state.writeEnded || isReceiveOnlyQuicStream(this)) {
+    if (USES_THREADS ? closed : !handle || this.destroyed || inner.state.writeEnded || isReceiveOnlyQuicStream(this)) {
       closed = true;
+      if (USES_THREADS) return require("internal/threads").storeUnderLock(this, writer, it => (inner.writer ??= it));
       return (inner.writer = writer);
     }
 
-    handle.initStreamingSource();
+    if (!USES_THREADS) handle!.initStreamingSource();
     initStreamingBackpressure(this);
 
     return (inner.writer = writer);

@@ -9,17 +9,161 @@
 #include "RemovableFeatures.h"
 #include "SharedNative.h"
 #include "streams/JSReadableStream.h"
+#include <JavaScriptCore/AOTObject.h>
+#include <JavaScriptCore/AOTRedefinition.h>
+#include <JavaScriptCore/GetterSetter.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 #include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
 
 namespace Bun {
 
 using namespace JSC;
+
+NEVER_INLINE JSValue defineIfStillLazy(JSObject* holder, PropertyName name, JSValue value, unsigned attributes, IsInStaticTable isInStaticTable)
+{
+    auto& vm = holder->vm();
+    CellLocker locker { holder };
+    JSValue current = holder->getDirect(vm, name);
+    if (current ? !current.isCustomGetterSetter() : isInStaticTable == IsInStaticTable::No)
+        return current && !current.isGetterSetter() ? current : value;
+    holder->putDirect(vm, name, value, attributes);
+    return value;
+}
+
+NEVER_INLINE void throwIfRestrictedToAnotherThread(JSGlobalObject* globalObject, JSObject* object)
+{
+    // Each internal method of such an object checks the thread.
+    if (object && isRestrictedToThread(object))
+        object->isExtensible(globalObject);
+}
+
+NEVER_INLINE bool setUnlessRestricted(JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName name, bool (*set)(JSGlobalObject*, EncodedJSValue, EncodedJSValue, PropertyName))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSObject* object = JSValue::decode(thisValue).getObject();
+    CellLocker locker { object };
+    throwIfRestrictedToAnotherThread(globalObject, object);
+    RETURN_IF_EXCEPTION(scope, false);
+    RELEASE_AND_RETURN(scope, set(globalObject, thisValue, value, name));
+}
+
+static NEVER_INLINE unsigned hashOfProperty(JSValue current)
+{
+    auto hash = [](JSValue value) { return WTF::intHash(static_cast<uint64_t>(JSValue::encode(value))); };
+    auto* accessor = current ? dynamicDowncast<GetterSetter>(current) : nullptr;
+    return accessor ? WTF::pairIntHash(hash(accessor->getter()), hash(accessor->setter())) : hash(current);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsHashOfProperty, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto name = callFrame->argument(1).toPropertyKey(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSObject* object = asObject(callFrame->argument(0));
+    CellLocker locker { object };
+    return JSValue::encode(jsNumber(hashOfProperty(object->getDirect(vm, name))));
+}
+
+static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, unsigned hash)
+{
+    auto& vm = globalObject->vm();
+    CellLocker locker { object };
+    JSValue current = object->getDirect(vm, name);
+    // A value can have come between the lookup of the getter and its hash.
+    if ((current && !current.isGetterSetter()) || hashOfProperty(current) != hash)
+        return;
+#if ENABLE(AOT)
+    // A stop lets go of the lock, so the test has to be inside it.
+    if (AOT::replacingAccessorStopsOtherThreads(vm, object, name))
+        return vm.group()->runWithOtherThreadsStopped(vm, [&] { replaceAccessor(globalObject, object, name, descriptor, hash); });
+#endif
+    object->methodTable()->defineOwnProperty(object, globalObject, name, descriptor, false);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto name = callFrame->argument(1).toPropertyKey(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    PropertyDescriptor descriptor;
+    toPropertyDescriptor(globalObject, callFrame->argument(2), descriptor);
+    RETURN_IF_EXCEPTION(scope, {});
+    scope.release();
+    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3).asNumber());
+    return encodedJSUndefined();
+}
+
+// Not Atomics.compareExchange(), which needs an own data property and makes the thread drop its own lastIndex of each RegExp.
+JSC_DEFINE_HOST_FUNCTION(jsStoreIfEmpty, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue base = callFrame->argument(0);
+    PropertyName name(&asSymbol(callFrame->argument(1))->uid());
+    JSValue empty = callFrame->argument(2);
+    JSValue value = callFrame->argument(3);
+    JSObject* object = base.getObject();
+    CellLocker locker { object };
+
+    // Machine code overwrites a field without the lock.
+#if ENABLE(AOT)
+    if (auto* compiled = AOT::compiledObjectOrNull(base)) {
+        while (auto* field = compiled->writableFieldInSlot(name)) {
+            JSValue current = compiled->read(*field);
+            if (current != empty)
+                return JSValue::encode(current);
+            bool isStored = compiled->tryReplaceAtomically(vm, *field, current, value);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (isStored)
+                return JSValue::encode(value);
+        }
+    }
+#endif
+    unsigned attributes = 0;
+    JSValue current = object ? object->getDirect(vm, name, attributes) : JSValue();
+    if (current && !(attributes & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue)) {
+        if (current != empty)
+            return JSValue::encode(current);
+        Structure* structure = object->structure();
+        if (structure->classInfoForCells() == JSFinalObject::info() && !structure->mayBePrototype() && !structure->mayHaveImmutableProperties()) {
+            PropertyOffset offset = structure->getForLockedObject(vm, name, attributes);
+            structure->didReplaceProperty(offset);
+            EncodedJSValue found = WTF::atomicCompareExchangeStrong(std::bit_cast<EncodedJSValue*>(object->locationForOffset(offset)->slot()), JSValue::encode(current), JSValue::encode(value));
+            vm.writeBarrier(object, value);
+            return found == JSValue::encode(current) ? JSValue::encode(value) : found;
+        }
+    }
+
+    // A setter or a trap runs without the lock.
+    PutPropertySlot slot(base, true);
+    base.put(globalObject, name, value, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(value);
+}
+
+// (key, owner, namespace, requireMap, module). Returns the entry, or `module` if another thread has deleted the key.
+JSC_DEFINE_HOST_FUNCTION(jsAddToRequireCacheIfAbsent, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    ModuleLocker moduleLocker;
+    JSValue moduleNamespace = JSValue::decode(functionEsmNamespaceForCjs(globalObject, callFrame));
+    RETURN_IF_EXCEPTION(scope, {});
+    auto* requireMap = dynamicDowncast<JSMap>(callFrame->argument(3));
+    JSValue module = callFrame->argument(4);
+    if (!threadsEnabled() || !requireMap || moduleNamespace != callFrame->argument(2))
+        return JSValue::encode(module);
+    RELEASE_AND_RETURN(scope, JSValue::encode(requireMap->getOrInsert<false>(globalObject, callFrame->argument(0), [=] { return module; })));
+}
 
 JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
 {

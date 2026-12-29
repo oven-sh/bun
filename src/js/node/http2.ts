@@ -27,6 +27,7 @@
  * Modifications were made to the original code.
  */
 const { isTypedArray } = require("node:util/types");
+const storeUnderLock = USES_THREADS ? require("internal/threads").storeUnderLock : (undefined as never);
 const {
   hideFromStack,
   hasObserver,
@@ -4208,6 +4209,8 @@ function getOrigin(origin: any, isAltSvc: boolean): string {
 function initOriginSet(session: Http2Session, socket: TLSSocket | Socket) {
   let originSet = session[bunHTTP2OriginSet];
   if (originSet === undefined) {
+    // If that thread is refused, it must not have stored an empty set.
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(socket._handle)) void socket.remotePort;
     session[bunHTTP2OriginSet] = originSet = new Set<string>();
     let hostName = socket.servername;
     if (!hostName) {
@@ -4399,7 +4402,8 @@ class ServerHttp2Session extends Http2Session {
     remoteSettings(self: ServerHttp2Session, settings: Settings) {
       if (!self) return;
       if (self[kTimeout]) self[kTimeout].refresh();
-      self.#remoteSettings = settings;
+      if (USES_THREADS) storeUnderLock(self, settings, it => (self.#remoteSettings = it));
+      else self.#remoteSettings = settings;
       self.emit("remoteSettings", settings);
     },
     ping(self: ServerHttp2Session, payload: Buffer, isACK: boolean) {
@@ -4749,6 +4753,8 @@ class ServerHttp2Session extends Http2Session {
 
   get remoteSettings() {
     if (this[bunHTTP2Socket] === null || this.connecting) return {};
+    if (USES_THREADS && !this.#remoteSettings)
+      storeUnderLock(this, getDefaultSettings(), it => (this.#remoteSettings ??= it));
     return (this.#remoteSettings ??= getDefaultSettings());
   }
 
@@ -4771,7 +4777,8 @@ class ServerHttp2Session extends Http2Session {
     const socket = this[bunHTTP2Socket];
     if (!socket) return undefined;
     if (this.#socket_proxy) return this.#socket_proxy;
-    this.#socket_proxy = new Proxy(this, proxySocketHandler);
+    if (USES_THREADS) storeUnderLock(this, new Proxy(this, proxySocketHandler), it => (this.#socket_proxy ??= it));
+    else this.#socket_proxy = new Proxy(this, proxySocketHandler);
     return this.#socket_proxy;
   }
   get state() {
@@ -5467,7 +5474,8 @@ class ClientHttp2Session extends Http2Session {
     remoteSettings(self: ClientHttp2Session, settings: Settings) {
       if (!self) return;
       if (self[kTimeout]) self[kTimeout].refresh();
-      self.#remoteSettings = settings;
+      if (USES_THREADS) storeUnderLock(self, settings, it => (self.#remoteSettings = it));
+      else self.#remoteSettings = settings;
       self.emit("remoteSettings", settings);
       // The peer may have raised maxConcurrentStreams: queued requests might fit now.
       self.#flushPendingRequests();
@@ -5734,6 +5742,8 @@ class ClientHttp2Session extends Http2Session {
 
   get remoteSettings() {
     if (this[bunHTTP2Socket] === null || this.connecting) return {};
+    if (USES_THREADS && !this.#remoteSettings)
+      storeUnderLock(this, getDefaultSettings(), it => (this.#remoteSettings ??= it));
     return (this.#remoteSettings ??= getDefaultSettings());
   }
 
@@ -5807,7 +5817,8 @@ class ClientHttp2Session extends Http2Session {
     const socket = this[bunHTTP2Socket] ?? closingSockets?.get(this);
     if (!socket) return undefined;
     if (this.#socket_proxy) return this.#socket_proxy;
-    this.#socket_proxy = new Proxy(this, proxySocketHandler);
+    if (USES_THREADS) storeUnderLock(this, new Proxy(this, proxySocketHandler), it => (this.#socket_proxy ??= it));
+    else this.#socket_proxy = new Proxy(this, proxySocketHandler);
     return this.#socket_proxy;
   }
   get state() {

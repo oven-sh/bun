@@ -686,7 +686,7 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
     let shim = this[kSSLShim];
     if (!shim) {
       const sock = this;
-      shim = this[kSSLShim] = {
+      shim = {
         verifyError() {
           return sock[kVerifyError] ?? null;
         },
@@ -694,6 +694,9 @@ Object.defineProperty(TLSSocket.prototype, "ssl", {
           return sock._handle?.fd;
         },
       };
+      if (USES_THREADS)
+        return require("internal/threads").storeIfEmpty(this, kSSLShim, undefined, shim) || (this[kSSLShim] = shim);
+      this[kSSLShim] = shim;
     }
     return shim;
   },

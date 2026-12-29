@@ -2,6 +2,7 @@
 
 #include "FormatStackTraceForJS.h"
 #include "ZigGlobalObject.h"
+#include "InternalThreads.h"
 #include "helpers.h"
 
 #include "JavaScriptCore/ErrorSettings.h"
@@ -933,6 +934,8 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
     JSC::CellLocker locker { errorObject };
     // Another thread can have replaced this getter with its result, and taken the frames.
     if (JSC::threadsEnabled()) [[unlikely]] {
+        throwIfRestrictedToAnotherThread(globalObject, errorObject);
+        RETURN_IF_EXCEPTION(scope, {});
         // As a lookup of `stack` does. It formats any frames, and other threads wait for that.
         errorObject->materializeErrorInfoIfNeeded(vm);
         RETURN_IF_EXCEPTION(scope, {});
@@ -963,7 +966,7 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
     return JSValue::encode(result);
 }
 
-JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, PropertyName))
+static ALWAYS_INLINE bool putLazyStack(JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, PropertyName)
 {
     auto& vm = JSC::getVM(globalObject);
     JSValue decodedValue = JSValue::decode(thisValue);
@@ -972,6 +975,13 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
     }
 
     return true;
+}
+
+JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName name))
+{
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return setUnlessRestricted(globalObject, thisValue, value, name, putLazyStack);
+    return putLazyStack(globalObject, thisValue, value, name);
 }
 
 bool isImportMetaEnvForTests(JSC::JSObject*);

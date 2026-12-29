@@ -103,12 +103,28 @@ class SQLResultArray<T> extends PublicArray<T> {
   get statement() {
     const number = this.#undescribed;
     if (number !== -1) {
+      if (USES_THREADS) {
+        const { storeUnderLock, synchronize } = require("internal/threads");
+        const describer = this.#statement as ResultDescriber;
+        synchronize(this);
+        const made = this.#undescribed === -1 ? null : describer.describeResult(number);
+        // Capturing `this` would allocate a scope at every read.
+        return storeUnderLock(this, made, (it, self) => {
+          if (self.#undescribed !== -1) self.#statement = it;
+          self.#undescribed = -1;
+          return self.#statement as SQLStatementDescription | null;
+        });
+      }
       this.#statement = (this.#statement as ResultDescriber).describeResult(number);
       this.#undescribed = -1;
     }
     return this.#statement as SQLStatementDescription | null;
   }
   set statement(value) {
+    if (USES_THREADS) {
+      require("internal/threads").storeUnderLock(this, value, it => ((this.#statement = it), (this.#undescribed = -1)));
+      return;
+    }
     this.#statement = value;
     this.#undescribed = -1;
   }

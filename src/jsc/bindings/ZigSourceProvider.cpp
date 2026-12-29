@@ -55,11 +55,11 @@ SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin)
 
     if (isBuiltin) {
         if (sourceURL.startsWith("node:"_s)) {
-            return SourceOrigin(WTF::URL(makeString("builtin://node/"_s, sourceURL.substring(5))));
+            return SourceOrigin(WTF::URL(makeString("builtin://node/"_s, sourceURL.substring(5)).releaseImpl()));
         } else if (sourceURL.startsWith("bun:"_s)) {
-            return SourceOrigin(WTF::URL(makeString("builtin://bun/"_s, sourceURL.substring(4))));
+            return SourceOrigin(WTF::URL(makeString("builtin://bun/"_s, sourceURL.substring(4)).releaseImpl()));
         } else {
-            return SourceOrigin(WTF::URL(makeString("builtin://"_s, sourceURL)));
+            return SourceOrigin(WTF::URL(makeString("builtin://"_s, sourceURL).releaseImpl()));
         }
     }
     return SourceOrigin(WTF::URL::fileURLWithFileSystemPath(sourceURL));
@@ -434,7 +434,7 @@ void CountedText::start()
     m_counters = { { counters.places, counters.placeCount }, { counters.counts, counters.count } };
 }
 
-bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source)
+bool hasStringTooLongForBytecodeCache(JSC::VM&, const JSC::SourceCode& source)
 {
     constexpr unsigned limit = 1u << 27;
     if (static_cast<unsigned>(source.length()) < limit)
@@ -442,12 +442,9 @@ bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source
     auto& provider = *source.provider();
     if (provider.sourceURLDirective().length() >= limit || provider.sourceMappingURLDirective().length() >= limit)
         return true;
-    // Every other string in the unlinked code is a parser identifier, so it's in the atom table.
-    for (auto& atom : vm.atomStringTable()->table()) {
-        if (atom->length() >= limit)
-            return true;
-    }
-    return false;
+    // Every other string in the unlinked code is a parser identifier, so it's in the atom table. The table is the
+    // process's: a long atom of another thread answers true as well, and this code then goes without a cache.
+    return WTF::AtomStringImpl::hasAtomOfLengthAtLeast(limit);
 }
 
 // bun:internal-for-testing: whether the source of a function knows where its lines start. Before anything asked for a
@@ -488,7 +485,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCheckCoverageCounters, (JSC::JSGlobalObject * lexical
         return throwVMError(globalObject, scope, error.toErrorObject(globalObject, source));
 
     MarkedArgumentBuffer result;
-    result.append(jsString(vm, provider->source().toString()));
+    result.append(jsString(vm, provider->source()));
     result.append(jsNumber(provider->coverageCounters()->counts.size() - 1));
     result.append(jsNumber(provider->coverageCounters()->places.size()));
     for (auto& place : places)

@@ -79,7 +79,11 @@ def WTFStringImpl_SummaryProvider(value, _=None):
             struct = value
         
         m_length = struct.GetChildMemberWithName('m_length').GetValueAsUnsigned()
-        m_hashAndFlags = struct.GetChildMemberWithName('m_hashAndFlags').GetValueAsUnsigned()
+        # An atomic has no scalar value: read the 64 bits of m_state, whose low 32 are the hash and flags.
+        error = lldb.SBError()
+        m_hashAndFlags = struct.GetChildMemberWithName('m_state').GetData().GetUnsignedInt64(error, 0) & 0xffffffff
+        if error.Fail():
+            return '<error>'
         m_ptr = struct.GetChildMemberWithName('m_ptr')
         
         # Check if it's 8-bit (latin1) or 16-bit (utf16) string

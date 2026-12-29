@@ -865,8 +865,8 @@ mod _impl {
             }
 
             // Does this entry already exist?
-            // The OS picks the interface name, so it can be an array index like "0".
-            let key = bun_core::StringView::from_bytes(interface_name);
+            // The OS picks the interface name, so it can be an array index like "0". A string of its own, unlike lent characters, takes no place in the VM's cache of identifiers.
+            let key = BunString::clone_utf8(interface_name);
             if let Some(array) = ret.get_own(global_this, &key)? {
                 // Add this interface entry to the existing array
                 let next_index: u32 =

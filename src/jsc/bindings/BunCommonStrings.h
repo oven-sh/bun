@@ -11,13 +11,13 @@
     macro(flush, flush) \
     macro(write, write)
 
-// macro(name, propertyName, literal): strings that are also JSC common identifiers (vm.propertyNames).
+// macro(name, propertyName, literal): strings that are also static atoms of JSC (JSC::Identifiers::propertyName()).
 #define BUN_COMMON_STRINGS_EACH_VM_PROPERTY_NAME(macro) \
-    macro(fetchError, error, "error") \
-    macro(keyTypePrivate, privateKeyword, "private") \
-    macro(keyTypePublic, publicKeyword, "public") \
-    macro(mockResultReturn, returnKeyword, "return") \
-    macro(mockResultThrow, throwKeyword, "throw")
+    macro(fetchError, errorAtom, "error") \
+    macro(keyTypePrivate, privateAtom, "private") \
+    macro(keyTypePublic, publicAtom, "public") \
+    macro(mockResultReturn, returnAtom, "return") \
+    macro(mockResultThrow, throwAtom, "throw")
 
 // These ones don't need to be in BunBuiltinNames.h
 // If we don't use it as an identifier name, but we want to avoid allocating the string frequently, put it in this list.

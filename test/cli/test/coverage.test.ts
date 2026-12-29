@@ -2422,6 +2422,48 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent("the debugger finds a function by the property that it is assigned to", async () => {
+  using dir = tempDir("cov-symbolic-breakpoint", {
+    "lib.ts": `namespace N { export const a = 1, found = function () {}; } N.found();`,
+    "a.test.js": `import "./lib.ts";`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage", "--inspect-wait=127.0.0.1:0"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const seen: string[] = [];
+  let stderr = "";
+  let socket: WebSocket | undefined;
+  for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+    stderr += chunk;
+    const url = Bun.stripANSI(stderr).match(/ws:\/\/\S+(?=\s)/)?.[0];
+    if (socket || !url) continue;
+    let id = 0;
+    const send = (method: string, params?: object) => socket!.send(JSON.stringify({ id: ++id, method, params }));
+    socket = new WebSocket(url);
+    socket.onclose = () => seen.length || proc.kill();
+    socket.onopen = () => {
+      send("Debugger.enable");
+      send("Debugger.setBreakpointsActive", { active: true });
+      send("Debugger.addSymbolicBreakpoint", { symbol: "found" });
+      send("Inspector.initialized");
+    };
+    socket.onmessage = ({ data }) => {
+      const { method, params, error } = JSON.parse(data);
+      if (error) seen.push(error.message);
+      if (method !== "Debugger.paused") return;
+      send("Debugger.resume");
+      seen.push(params.data?.name ?? params.reason);
+    };
+  }
+  socket?.close();
+  expect(seen).toEqual(["found"]);
+  expect(stderr).toMatch(/lib\.ts +\| +100\.00/);
+  expect(await proc.exited).toBe(0);
+});
+
 test.concurrent("the last tier of the JIT waits for code that is very hot", async () => {
   using dir = tempDir("cov-last-tier", { "a.test.js": "" });
   const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"], { BUN_JSC_dumpOptions: "2" });

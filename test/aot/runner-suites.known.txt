@@ -33,6 +33,7 @@ test/cli/test/coverage.test.ts: a file with ? in its name is not left out of cov
 test/cli/test/coverage.test.ts: a preload is listed if test files are: "[test]\ncoverageSkipTestFiles = true\n" ["--preload=file://./setup.ts"]
 # --aot refuses --inspect and reports no transpiled code, as docs/compiler/debugging.mdx says.
 test/cli/test/coverage.test.ts: brackets are read as in a file that is not covered: --coverage --inspect=127.0.0.1:0
+test/cli/test/coverage.test.ts: the debugger finds a function by the property that it is assigned to
 test/cli/test/coverage.test.ts: the source map at the end of what a plugin returns > is ignored with coverageIgnoreSourcemaps
 test/cli/test/coverage.test.ts: what is counted > up to the end of a file, if text is added to what is printed: mjs
 # These ask for the text of a function or of an error message, which differ as docs/compiler/compatibility.mdx says.

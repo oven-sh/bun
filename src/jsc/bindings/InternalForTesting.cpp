@@ -583,7 +583,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_threadIsolatedCopyRefCountDelta, (
     return JSValue::encode(jsNumber(static_cast<int32_t>(after) - static_cast<int32_t>(before)));
 }
 
-// Same for BunString__makeThreadShareable on an atom: it must swap in an
+// Same for BunString__makeThreadShareable on a short atom: it must swap in an
 // isolated copy and release exactly the one ref the BunString held on the atom.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableRefCountDelta, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {

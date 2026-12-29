@@ -1166,10 +1166,9 @@ test("transferred FileHandles are not neutered when name/filename validation rej
 });
 
 test("worker name survives parent-side GC and terminate cycles", async () => {
-  // options.name is materialized as a worker-heap JSString, so it must not
-  // share a (possibly atomized) parent-heap StringImpl — both threads would
-  // ref/deref a non-atomic refcount. Stress the path in a subprocess so
-  // ASAN/debug assertions fail the test loudly.
+  // options.name is materialized as a worker-heap JSString, which has to stay
+  // valid whichever thread collects its string first. Stress the path in a
+  // subprocess so ASAN/debug assertions fail the test loudly.
   const fixture = `
     const { Worker } = require("node:worker_threads");
     const src = \`

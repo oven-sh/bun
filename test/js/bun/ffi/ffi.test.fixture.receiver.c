@@ -279,16 +279,9 @@ static EncodedJSValue DOUBLE_TO_JSVALUE(double val) {
    return res;
 }
 
+// Only for a value that passed JSVALUE_IS_INT32.
 static int32_t JSVALUE_TO_INT32(EncodedJSValue val) {
-  if (JSVALUE_IS_INT32(val)) {
-    return (int32_t)val.asInt64;
-  }
-  // Decode a double-encoded integer (JIT tier-up, Math.* provenance, etc.);
-  // int64_t intermediate keeps u32 callers (uint32_t)JSVALUE_TO_INT32(...) defined.
-  val.asInt64 -= DoubleEncodeOffset;
-  // NaN check also catches undefined/null/bool, whose decoded bits are all NaNs.
-  if (val.asDouble != val.asDouble) return 0;
-  return (int32_t)(int64_t)val.asDouble;
+  return (int32_t)val.asInt64;
 }
 
 static EncodedJSValue INT32_TO_JSVALUE(int32_t val) {
@@ -299,7 +292,7 @@ static EncodedJSValue INT32_TO_JSVALUE(int32_t val) {
 
 static EncodedJSValue UINT32_TO_JSVALUE(uint32_t val) {
   EncodedJSValue res;
-  if(val <= MAX_INT32) {
+  if(val < MAX_INT32) {
     res.asInt64 = NumberTag | val;
     return res;
   } else {
@@ -383,7 +376,7 @@ static EncodedJSValue UINT64_TO_JSVALUE(void* jsGlobalObject, uint64_t val) {
 }
 
 static EncodedJSValue INT64_TO_JSVALUE(void* jsGlobalObject, int64_t val) {
-  if (val >= -MAX_INT32 && val <= MAX_INT32) {
+  if (val >= -MAX_INT32 && val < MAX_INT32) {
     return INT32_TO_JSVALUE((int32_t)val);
   }
 
@@ -405,7 +398,7 @@ float not_a_callback(float arg0);
 ZIG_REPR_TYPE JSFunctionCall(void* JS_GLOBAL_OBJECT, void* callFrame) {
   LOAD_ARGUMENTS_FROM_CALL_FRAME(1);
   EncodedJSValue arg0;
-  arg0.asInt64 = *argsPtr;
+  arg0.asInt64 = *argsPtr++;
     float return_value = not_a_callback(    JSVALUE_TO_FLOAT(arg0));
 
     return FLOAT_TO_JSVALUE(return_value).asZigRepr;

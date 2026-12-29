@@ -21,7 +21,6 @@ enum class JSPromiseRejectionOperation : unsigned;
 
 namespace WebCore {
 class ScriptExecutionContext;
-class DOMGuardedObject;
 class EventLoopTask;
 class DOMWrapperWorld;
 class JSBuiltinInternalFunctions;
@@ -90,8 +89,6 @@ namespace Zig {
 
 class JSCStackTrace;
 
-using DOMGuardedObjectSet = HashSet<WebCore::DOMGuardedObject*>;
-
 class GlobalObject : public Bun::GlobalScope {
     using Base = Bun::GlobalScope;
 
@@ -131,19 +128,6 @@ public:
     GlobalObject(JSC::VM& vm, JSC::Structure* structure, const JSC::GlobalObjectMethodTable*);
     GlobalObject(JSC::VM& vm, JSC::Structure* structure, uint32_t, const JSC::GlobalObjectMethodTable*);
 
-    DOMGuardedObjectSet& guardedObjects() WTF_REQUIRES_LOCK(m_gcLock) { return m_guardedObjects; }
-
-    const DOMGuardedObjectSet& guardedObjects() const WTF_IGNORES_THREAD_SAFETY_ANALYSIS
-    {
-        ASSERT(!Thread::mayBeGCThread());
-        return m_guardedObjects;
-    }
-    DOMGuardedObjectSet& guardedObjects(NoLockingNecessaryTag) WTF_IGNORES_THREAD_SAFETY_ANALYSIS
-    {
-        ASSERT(!vm().heap.mutatorShouldBeFenced());
-        return m_guardedObjects;
-    }
-
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure);
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure, uint32_t scriptExecutionContextId);
     static GlobalObject* create(JSC::VM& vm, JSC::Structure* structure, const JSC::GlobalObjectMethodTable* methodTable);
@@ -181,10 +165,6 @@ public:
     WebCore::ScriptExecutionContext* currentScriptExecutionContext();
 
     WebCore::DOMConstructors& constructors() { return *m_constructors; }
-
-    Lock& gcLock() WTF_RETURNS_LOCK(m_gcLock) { return m_gcLock; }
-
-    void clearDOMGuardedObjects();
 
     static void reportUncaughtExceptionAtEventLoop(JSGlobalObject*, JSC::Exception*);
 #if !defined(BUN_DISABLE_SHADOW_REALM)
@@ -613,7 +593,6 @@ private:
 
     friend class WebCore::JSBuiltinInternalFunctions;
     JSC::WriteBarrier<JSC::Structure> m_domStructures[static_cast<size_t>(WebCore::DOMStructureSlot::Count)];
-    Lock m_gcLock;
     Ref<WebCore::DOMWrapperWorld> m_world;
 
 public:
@@ -653,8 +632,6 @@ public:
     void addDerivedRealm(JSC::JSGlobalObject*);
 
 private:
-    DOMGuardedObjectSet m_guardedObjects WTF_GUARDED_BY_LOCK(m_gcLock);
-
     // Promises rejected while they had no handler, awaiting handleRejectedPromises()
     // after the microtask drain, each with whose rejection it is as decided when it
     // happened: a Bun.ModuleGraph, or null for the global object's own code.

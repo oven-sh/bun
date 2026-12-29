@@ -430,14 +430,15 @@ impl<'a> Scanner<'a> {
     /// Returns true if the given path matches any of the path ignore patterns.
     /// The path is matched as a relative path from the project root.
     #[optimize(size)]
-    pub(crate) fn matches_path_ignore_pattern(&self, abs_path: &[u8]) -> bool {
+    pub(crate) fn matches_path_ignore_pattern(&self, abs_path: &[u8], kind: fs::EntryKind) -> bool {
         if self.path_ignore_patterns.is_empty() {
             return false;
         }
+        let is_dir = matches!(kind, fs::EntryKind::Dir);
         let mut relative = Path::relative(self.top_level_dir(), abs_path);
         relative.extend_from_slice(b"/");
         let rel_path = &relative[..relative.len() - 1];
-        let rel_with_slash = (!rel_path.is_empty()).then_some(relative.as_bytes());
+        let rel_with_slash = (is_dir && !rel_path.is_empty()).then_some(relative.as_bytes());
 
         for pattern in self.path_ignore_patterns {
             if pattern.r#match(rel_path).matches() {
@@ -460,7 +461,7 @@ impl<'a> Scanner<'a> {
     pub(crate) fn is_test_file(&self, name: &[u8]) -> bool {
         self.could_be_test_file::<false>(name)
             && self.does_path_match_filter(name)
-            && !self.matches_path_ignore_pattern(name)
+            && !self.matches_path_ignore_pattern(name, fs::EntryKind::File)
     }
 
     fn next(&mut self, entry: &fs::Entry) {
@@ -484,7 +485,7 @@ impl<'a> Scanner<'a> {
                     return;
                 };
                 // Prune ignored directory trees early so we never traverse them.
-                if self.matches_path_ignore_pattern(&dir_path) {
+                if self.matches_path_ignore_pattern(&dir_path, fs::EntryKind::Dir) {
                     return;
                 }
 
@@ -524,7 +525,7 @@ impl<'a> Scanner<'a> {
                     return;
                 }
 
-                if self.matches_path_ignore_pattern(path) {
+                if self.matches_path_ignore_pattern(path, fs::EntryKind::File) {
                     return;
                 }
 

@@ -2362,7 +2362,7 @@ impl BlobExt for Blob {
             && !bun_removable_features::is_removed(bun_removable_features::Feature::S3Client)
         {
             if let PathOrFileDescriptor::Path(p) = path_or_fd {
-                if p.slice().starts_with(b"s3://") {
+                if p.as_written().starts_with(b"s3://") {
                     let vm = global_this.bun_vm();
                     // `bun_dotenv::Loader` (T2) returns its local POD mirror by
                     // reference; lift it into the refcounted
@@ -3350,7 +3350,7 @@ pub(crate) fn write_file_internal(
     }
 
     let destination: Option<&PathOrFileDescriptor> = match &*path_or_blob {
-        PathOrBlob::Path(path) => Some(path),
+        PathOrBlob::Path(path) => (!is_s3_path(path)).then_some(path),
         PathOrBlob::Blob(blob) => match blob.store.get().as_ref().map(|store| &store.data) {
             Some(store::Data::File(file)) => Some(&file.pathlike),
             _ => None,
@@ -3412,7 +3412,7 @@ pub(crate) fn write_file_internal(
     let mut destination_blob: Blob = match path_or_blob {
         PathOrBlob::Path(path) => {
             // What is written lies on the disk from then on, which is asked first.
-            let new_blob = match is_held_at_source_path(path) {
+            let new_blob = match !is_s3_path(path) && is_held_at_source_path(path) {
                 true => {
                     let empty = PathOrFileDescriptor::Path(PathLike::default());
                     let path = core::mem::replace(path, empty);
@@ -3814,7 +3814,7 @@ pub(crate) fn write(
 
 /// The program writes to the file of `blob`, so the size that somebody has asked for is out of date. A page that is rewritten in place once
 /// more would lose its end. A stream or body that was made of `blob` before keeps the old store, as it ends at that size.
-fn forget_size_of_file(blob: &Blob) {
+pub(crate) fn forget_size_of_file(blob: &Blob) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
     };
@@ -4044,7 +4044,7 @@ pub(crate) fn file(
     let options = (!options.is_undefined()).then(|| options.to_js());
 
     if let PathOrFileDescriptor::Path(ref p) = path {
-        if p.slice().starts_with(b"s3://") {
+        if p.as_written().starts_with(b"s3://") {
             // The clone owns a copy of a buffer's bytes; `path` unpins at scope exit.
             return bun_removable_features::call_removable_or!(
                 S3Client,
@@ -4126,7 +4126,7 @@ fn is_held_at_source_path(path: &PathOrFileDescriptor<'static>) -> bool {
 }
 
 fn is_s3_path(path: &PathOrFileDescriptor<'_>) -> bool {
-    matches!(path, PathOrFileDescriptor::Path(path) if path.slice().starts_with(b"s3://"))
+    matches!(path, PathOrFileDescriptor::Path(path) if path.as_written().starts_with(b"s3://"))
 }
 
 /// `find_or_create_file_from_path` with `check_s3`.

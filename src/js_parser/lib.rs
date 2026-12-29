@@ -102,7 +102,7 @@ pub use defines::{Define, DefineData};
 // the full `NumberRenamer`/`MinifyRenamer` machinery stays in `bun_js_printer`
 // (it depends on the printer's name-buffer and reserved-names tables).
 pub mod renamer {
-    use bun_ast::scope::Scope;
+    use bun_ast::scope::{Kind, Scope};
     use bun_ast::symbol::{INVALID_NESTED_SCOPE_SLOT, SlotNamespace, Symbol};
     use bun_ast::{CharFreq, SlotCounts};
     use bun_collections::VecExt;
@@ -183,8 +183,14 @@ pub mod renamer {
             // not already assigned. Nested scopes have copies of symbols from parent
             // scopes and we want to use the slot from the parent scope, not child scopes.
             for &inner_index in sorted_members.iter() {
-                let symbol = &mut symbols[inner_index as usize];
+                let mut symbol = &mut symbols[inner_index as usize];
                 subtract_name(freq, symbol, symbol.use_count_estimate);
+                // In `function f(a, b = c => a) { var a }` the parameter is printed as the `var`,
+                // which needs its slot here so that `c` does not get the same one.
+                while scope.kind == Kind::FunctionArgs && symbol.has_link() {
+                    let link = symbol.link.get();
+                    symbol = &mut symbols[link.inner_index() as usize];
+                }
                 let ns = symbol.slot_namespace();
                 if ns != SlotNamespace::MustNotBeRenamed && symbol.nested_scope_slot().is_none() {
                     symbol.nested_scope_slot = slot.slots[ns];

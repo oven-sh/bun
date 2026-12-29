@@ -197,6 +197,11 @@ impl PostgresSQLConnection {
     pub(super) fn flush_copy_out(&self, global: &JSGlobalObject) {
         if !self.deliver_copy_out(global) {
             self.set_reading(false);
+        } else if self.flags.get().contains(ConnectionFlags::COPY_OUT_PAUSED)
+            && self.copying(CopyStream::ReadableOpen).is_none()
+        {
+            // TLS hands over the rest of a read after a pause, and the COPY can end in it.
+            self.set_reading(true);
         }
     }
 

@@ -43,6 +43,7 @@ class Mover {
   void leave(u32 from, u32 to) {
     // What holds an old cell needs no card.
     if (STRESSING && is_old(from) && !is_old(to)) report_misuse("a young cell takes the place of an old one", R_P(to));
+    if (diary.tick) diary.births[to / 16] = std::exchange(diary.births[from / 16], 0);
     *(FreeCell*)R_P(from) = { 0, to }, put_bit(left_bits, from, true);
   }
   u32 take_hole(u32 bin) {

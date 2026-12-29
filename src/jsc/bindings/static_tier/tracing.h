@@ -169,6 +169,8 @@ INLINE u64 marks_of_run(Address first, u32 size, u64 count) {
 }
 // Since the last collection for a bulky cell.
 static u64 runs_after_bulk;
+// See diary.h.
+static i64 small_bytes, collection_at = INT64_MAX;
 OUTLINE void search_run(u32 bin) {
   runs_after_bulk++;
   if (UNLIKELY(HAS_PARTS && zones)) zones->before_cell(bin);
@@ -181,6 +183,7 @@ OUTLINE void search_run(u32 bin) {
     u64 marked = page->used ? marks_of_run(first, size, count) : 0;
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
     if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bin < NUMBERS_APART && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
+    if (HAS_PARTS && (small_bytes += std::popcount(state.runs[bin].free) * size) + state.allocated > collection_at) until_collection = i64_min(until_collection, -1);
     if (HAS_PARTS) continue;
     count_bytes(std::popcount(state.runs[bin].free) * size);
     u64 end = (first & -PAGE) + page->carved, at = page->used ? (first + count * size) / 512 : end;
@@ -236,7 +239,7 @@ OUTLINE void next_run(u32 bin, u32 reason) {
 static void end_runs(void) {
   std::ranges::fill(clear_until, 0);
   for (u32 bin = 0; bin < ALL_BINS; bin++)
-    if (Run run = std::exchange(state.runs[bin], {}); run.free) SWEPT(*state.current[bin]) = run.first % PAGE + __builtin_ctzl(run.free) * run.size;
+    if (Run run = std::exchange(state.runs[bin], {}); run.free) small_bytes -= std::popcount(run.free) * run.size, SWEPT(*state.current[bin]) = run.first % PAGE + __builtin_ctzl(run.free) * run.size;
 }
 #include "spans.h"
 RARE void recycle_wiped(P p) { recycle((P)memset(p, 0, PAGE_OF(p)->size)); }
@@ -479,6 +482,7 @@ static B awaits_marks(void);
 RARE void check_nothing_pending(u32 reason);
 // A move that makes room starts with little of it, so its two more sets of marks count.
 static i64 room_for_move(void) { return i64_max(memory_to_spare() - is_move_needed * 2 * state.used_pages * PAGE / GRANULE / 8, 0); }
+#include "diary.h"
 struct Marker {
   // What is collected. All else counts as marked.
   u64 low, size;
@@ -768,6 +772,7 @@ struct Marker {
       if (UNLIKELY(long_lists.size()) && (top < mark_stack + ROUND || long_lists.size() > 4 * ROUND)) add_long_lists<moves>();
       length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
+      diary.drained += length;
       auto fetch = [&](u64 n) { for (u32 offset : { 0, 56, 120 }) if (is_large || offset < 64) __builtin_prefetch(R_P(batch[n]) + offset); };
       for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
       if (length > AHEAD) copy_chunks((P)(batch + AHEAD), (P)(top + AHEAD), 4 * (length - AHEAD));
@@ -1145,6 +1150,7 @@ struct Marker {
     each_word(from, to, [&](Address word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at)) && may_refer(word, at)) found.append(word); });
   }
   void scan_card(Address from) {
+    diary.cards++;
     work += 32;
     if (from < HEAP) return scan_words(R_P(from), R_P(from) + CARD);
     if (has_no_references(*PAGE_OF(from))) return;
@@ -1211,6 +1217,7 @@ struct Marker {
       memcpy(written, card_of(n * PAGE), PAGE / CARD), page_contents[n] = UNSEARCHED;
       if (ages || !has_survivors) memset(card_of(n * PAGE), 0, PAGE / CARD), card_ages[n] = 0;
       if (!has_survivors) return;
+      diary.written_pages++;
       u64* earlier = (u64*)earlier_cards + n * CARD_WORDS;
       for (u32 k = 0; k < CARD_WORDS * HAS_PARTS; k++) any |= written[k], written[k] |= (ages ? std::exchange(earlier[k], +written[k]) : earlier[k]) & wanted;
       if (any && ages) card_ages[n] = RECENT_CARD;
@@ -1350,10 +1357,14 @@ static void mark_fixed_objects(Marker& m) {
 // The stack is searched from that frame on. The collector's own variables are below it, among words that the program has left there.
 static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (!has_finished) m.search_stack(frame);
+  diary.lap("t_stack");
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
+  diary.lap("t_image"), diary.note("n_imageCards", std::exchange(diary.cards, 0));
   if (m.reason & COMPLETELY) for (Address at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
   else m.scan_fixed_cards(HEAP, HEAP + program.heap_size);
-  m.scan_own_cards(), m.unpin_weak_tables(), m.skip_old_storage(), m.keep_pinned();
+  diary.lap("t_build"), diary.note("n_buildCards", std::exchange(diary.cards, 0)), diary.note("n_buildObjects", m.top - mark_stack);
+  m.scan_own_cards(), diary.lap("t_cards"), diary.note("n_longCards", diary.cards), diary.note("n_writtenPages", diary.written_pages), diary.note("n_writtenObjects", m.top - mark_stack);
+  m.unpin_weak_tables(), m.skip_old_storage(), diary.lap("t_skip"), m.keep_pinned(), diary.lap("t_pinned"), diary.note("n_pinned", m.pinned.size());
   HAS_PARTS ? m.guess(UNTYPED(V, R_P(parts.thrown))) : mark_regions(m);
   if (m.is_young()) for (Address p : recent_prototypes) m.mark(p);
   mark_variables(m);
@@ -1365,7 +1376,9 @@ static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (prebuild && !has_finished) mark_prebuild(m);
   // Before anything drains, which would mark most owners. The rest is the program's own data, which has no address of characters.
   if (defers_owners) m.defer_owners();
+  diary.lap("t_variables"), diary.note("n_found", m.found.size());
   for (Address word : m.found) m.guess(word);
+  diary.lap("t_found");
   for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
@@ -1677,6 +1690,8 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   Address low = reason & COMPLETELY ? HEAP : first_own();
   // Inferred code fills an object before it allocates again.
   if (!program.realm) reason &= ~AMID_OBJECT;
+  if (diary.tick) reason = (reason | FULLY) & ~AGAIN;
+  diary.begin(reason);
   auto start = HAS_PARTS || state.used_pages > (16 << 20) / PAGE ? MonotonicTime::now() : MonotonicTime();
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
   // An even seed tests the skipping.
@@ -1696,6 +1711,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
+  diary.lap("t_prepare");
   frame = std::max(frame, end_of_native);
   // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
   B may_copy_views = (reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING;
@@ -1703,9 +1719,10 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
-  m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
+  diary.lap("t_large"), m.finish(), diary.lap("t_drain"), settle_weakly(m), show_weak_lists(m), diary.lap("t_weak"), diary.note("n_shapes", unique_bodies[0].length - old.bodies), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
+  diary.lap("t_shapes");
   if (the_bridge) sweep_long_strings(m);
   if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
@@ -1731,7 +1748,10 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (shelf.length) sweep_shelf(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
+  diary.lap("t_tables");
   if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
+  diary.lap("t_move"), diary.note_memory("b_top");
+  if (diary.tick) diary.note_deaths();
   if (HAS_WASM) follow_wasm_tables();
   if (STRESSING) verify_marks(m);
   if (reason & SHELVING) reason &= ~MOVING;
@@ -1745,6 +1765,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   u64 used_before = pages_in_use();
   Usage usage = sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
+  diary.lap("t_sweep");
   if (outside) count_outside(usage, new_outside);
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;
@@ -1761,6 +1782,10 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();
   review_reads_if_due();
+  diary.lap("t_after"), diary.note("n_drained", diary.drained), diary.note("n_work", m.work), diary.note("n_leisure", has_leisure), diary.note("n_amidEpoch", !!(reason & AMID_EPOCH));
+  diary.note("b_used", usage.used), diary.note("b_live", usage.live), diary.note("b_young", usage.young), diary.note("b_newcomers", usage.newcomers), diary.note("b_bulk", marked_bulk);
+  diary.note("b_allowance", allowance), diary.note("b_headroom", headroom), diary.note("b_haste", haste), diary.note("b_fullAt", full_at);
+  diary.note("b_image", program.data_size), diary.note("b_build", program.heap_size), diary.end();
 }
 // Takes the bytes that were in use before the collection.
 RARE void stay_below_ceiling(i64 before) {

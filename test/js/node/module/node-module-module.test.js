@@ -2433,6 +2433,37 @@ describe.concurrent("errors and flags of Node's loader", () => {
   });
 });
 
+test.concurrent.each(["a.cts", "a.mts"])(
+  "bun, node and their Workers all find %s transpiled in the compile cache",
+  async file => {
+    using dir = tempDir("compile-cache-worker", {
+      [file]: `const a: number = 1; if (a) { console.log("ran"); }`,
+      "main.cjs": `require("./${file}"); new Worker("./${file}");`,
+    });
+    const [miss, hit] = ["no transpile cache", "retrieving transpile cache"];
+    for (const [argv0, ...lookups] of [
+      ["node", miss, miss],
+      ["bun", miss, hit],
+      ["node", hit, hit],
+      ["bun", hit, hit],
+    ]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.cjs"],
+        argv0,
+        cwd: String(dir),
+        env: { ...bunEnv, NODE_COMPILE_CACHE: path.join(String(dir), "cache"), NODE_DEBUG_NATIVE: "COMPILE_CACHE" },
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, lookups: stderr.match(/\w+ transpile cache/g), exitCode }).toEqual({
+        stdout: "ran\nran\n",
+        lookups,
+        exitCode: 0,
+      });
+    }
+  },
+);
+
 test.concurrent("as node, --require-module finds export names in code, and not in comments or literals", async () => {
   using dir = tempDir("static-exports", {
     "a.cjs": [

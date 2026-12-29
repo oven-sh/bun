@@ -637,6 +637,7 @@ pub struct RuntimeTranspilerCache {
 
 #[derive(Default)]
 struct Key {
+    variant: u64,
     input_hash: u64,
     input_byte_length: u64,
     /// For a file that transpiles the same with and without `bun test`.
@@ -885,7 +886,11 @@ impl RuntimeTranspilerCache {
             .encode(&mut bun_io::FixedBufferStream::new_mut(&mut metadata[..]))
             .map_err(|_| bun_js_printer::Error::WriteFailed)?;
             let bytes = [&metadata[..], output_code, sourcemap, &esm_record].concat();
-            crate::node_compile_cache::save_transpiled(path, bytes.into_boxed_slice());
+            crate::node_compile_cache::save_transpiled(
+                path,
+                self.key.variant,
+                bytes.into_boxed_slice(),
+            );
             return Ok(());
         }
         let result = Self::to_file(
@@ -962,6 +967,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         features_hasher.update(b"vitest");
         let vitest_features_hash = features_hasher.final_();
         self.key = Key {
+            variant,
             input_hash,
             input_byte_length: source.contents.len() as u64,
             features_hash,
@@ -971,10 +977,12 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
 
         let feature_hashes = [features_hash, test_features_hash, vitest_features_hash];
         if let Some(path) = &self.node_compile_cache_path {
-            self.entry =
-                crate::node_compile_cache::fetch_transpiled(path, &source.contents, |bytes| {
-                    Entry::from_bytes(bytes, &self.key, feature_hashes)
-                });
+            self.entry = crate::node_compile_cache::fetch_transpiled(
+                path,
+                variant,
+                &source.contents,
+                |bytes| Entry::from_bytes(bytes, &self.key, feature_hashes),
+            );
             return match self.entry {
                 Some(_) => CacheLookup::Hit,
                 None => self.miss(),

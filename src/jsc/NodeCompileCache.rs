@@ -262,6 +262,11 @@ fn key_for(state: &CacheState, filename: &[u8], kind: CacheKind) -> u64 {
     cache_key(filename, kind)
 }
 
+/// Unlike bytecode, transpiled TypeScript has an entry for each `variant` of a file.
+fn transpiled_key(state: &CacheState, filename: &[u8], variant: u64) -> u64 {
+    key_for(state, filename, CacheKind::StrippedTypeScript).wrapping_add(variant)
+}
+
 /// Node's `$VERSION-$ARCH-$CACHE_DATA_VERSION_TAG-$UID`. The third part changes with
 /// every Bun build, so a stale JSC bytecode format can never be loaded.
 fn version_tag(portable: bool) -> String {
@@ -712,6 +717,7 @@ pub fn note_parse_failure(filename: &[u8], system: ModuleSystem) {
 /// What `read` makes of the transpiled form of the TypeScript `source` (`kStrippedTypeScript`). After a miss, `save_transpiled` takes it.
 pub(crate) fn fetch_transpiled<T>(
     filename: &[u8],
+    variant: u64,
     source: &[u8],
     read: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Option<T> {
@@ -721,7 +727,7 @@ pub(crate) fn fetch_transpiled<T>(
 
     let mut guard = STATE.lock();
     let state = guard.as_mut()?;
-    let key = key_for(state, filename, kind);
+    let key = transpiled_key(state, filename, variant);
 
     let mut entry = match state.entries.remove(&key) {
         Some(entry) if entry.code_hash == code_hash && entry.code_size == code_size => entry,
@@ -755,11 +761,11 @@ pub(crate) fn fetch_transpiled<T>(
     result
 }
 
-pub(crate) fn save_transpiled(filename: &[u8], transpiled: Box<[u8]>) {
+pub(crate) fn save_transpiled(filename: &[u8], variant: u64, transpiled: Box<[u8]>) {
     let kind = CacheKind::StrippedTypeScript;
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
-    let key = key_for(state, filename, kind);
+    let key = transpiled_key(state, filename, variant);
     let Some(entry) = state.entries.get_mut(&key) else {
         return;
     };

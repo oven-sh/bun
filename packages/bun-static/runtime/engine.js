@@ -141,8 +141,14 @@ function bridge(roots, units, open) {
    */
   const GLOBALS = "*";
   const isOfGlobals = ([root, ...steps]) =>
-    /^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) &&
+    (/^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) || isAlsoGlobal(root, steps)) &&
     steps.every(([how, key]) => how === "value" && (key === "prototype" || isCapital(key[0])));
+  /**
+   * The paths of these classes start at a module, but a preload has them without that.
+   * MessagePort cannot be among them, since its module wraps "close" when it loads.
+   */
+  const isAlsoGlobal = (root, [[, key] = []]) =>
+    root.startsWith("node:") && ["TextDecoder", "TextEncoder"].includes(key);
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
     const left = unnamed.get(mark);
@@ -310,7 +316,8 @@ function bridge(roots, units, open) {
     if (shared.has(path)) return shared.get(path);
     const [root, ...steps] = parse(path);
     // By now, a global may be the system library's version, which is asking for this one.
-    let o = firstValues.get(globalThis)?.get(root) ?? loaded(root, roots.get(root)());
+    let o = isInPreload && isAlsoGlobal(root, steps) ? globalThis : firstValues.get(globalThis)?.get(root);
+    o ??= loaded(root, roots.get(root)());
     // `process` only inherits from EventEmitter once that has been loaded.
     if (open && root === "process" && steps[0]?.[0] === "prototype" && steps[1]?.[0] === "prototype")
       require("node:events");

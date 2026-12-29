@@ -2543,6 +2543,26 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
   });
 
+  test.each(["inference", "inference,system"])("a preload hooks the coders of text, without %s", async without => {
+    const source = `const { port1 } = new (require("node:worker_threads").MessageChannel)();
+      const [encoder, decoder] = [new TextEncoder(), new TextDecoder()];
+      console.log(decoder.decode(encoder.encode("text")));
+      port1.close(() => console.log("closed"));`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+      "preload.cjs": `for (const [{ prototype }, key] of [[TextEncoder, "encode"], [TextDecoder, "decode"]]) {
+        const method = prototype[key];
+        prototype[key] = function (x) { return console.log(key), method.call(this, x); };
+      }
+      // This one takes no callback yet.
+      const { close } = MessagePort.prototype;
+      MessagePort.prototype.close = function (...args) { return close.apply(this, args); };
+      require("node:fs");`,
+    });
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+      "encode\ndecode\ntext\nclosed\n",
+    );
+  });
+
   test("a server refuses an object of the engine that only inherits from Response", async () => {
     const source = `const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: ${required} });
       console.log((await fetch(server.url)).status);

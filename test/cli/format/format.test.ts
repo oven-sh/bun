@@ -2515,6 +2515,11 @@ describe.concurrent("bun fmt", () => {
         "class A {\n  a = 1;\n  in() {}\n  b = 2;\n  instanceof() {}\n  c;\n  in() {}\n}\n",
         "class A {\n  a = 1\n  in() {}\n  b = 2\n  instanceof() {}\n  c\n  in() {}\n}\n",
       ],
+      "modifier-without-quotes.js": [
+        'class A {\n  "get";\n  a() {}\n  "set";\n  b(c) {}\n  "static";\n  d = 1;\n}\n',
+        "class A {\n  get;\n  a() {}\n  set;\n  b(c) {}\n  static;\n  d = 1\n}\n",
+        "class A {\n  get\n  a() {}\n  set\n  b(c) {}\n  static\n  d = 1\n}\n",
+      ],
       "ignored-property.js": [
         'class A {\n  // prettier-ignore\n  a  = 1;\n  "in"() {}\n  b = 2;\n  // prettier-ignore\n  "in"() {}\n}\n',
         'class A {\n  // prettier-ignore\n  a  = 1;\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
@@ -2548,7 +2553,7 @@ describe.concurrent("bun fmt", () => {
       const files = {
         "babel-flow.js": "// @flow\nclass A {\n  a = 1\n  as\n}\n",
         "typescript.ts": "class A {\n  a = 1\n  as\n}\n",
-        "quotes.js": 'class A {\n  a = 1\n  "in"() {}\n}\n',
+        "quotes.js": 'class A {\n  a = 1\n  "in"() {}\n  "get"\n  b() {}\n}\n',
       };
       expect(await different(files, ["--no-semi", "--quote-props=preserve"], { env: formatsAll })).toEqual([]);
     });
@@ -2748,6 +2753,17 @@ describe.concurrent("bun fmt", () => {
         '<script type="{{a}}">\nb\nc\n</script>',
         '<script type="{{a}}">\n  b\n  c\n</script>',
       ],
+      "type-in-capitals": [
+        '<script TYPE="text/template"><li>a</li></script>',
+        '<script TYPE="text/template"><li>a</li>;</script>',
+      ],
+      "json-in-capitals": [
+        '<script Type="application/json">["a","b"]</script>',
+        '<script Type="application/json">["a", "b"];</script>',
+      ],
+      "lang-in-capitals": ['<script LANG="ts">a<b>(c)</script>', '<script LANG="ts">(a < b) > c;</script>'],
+      "type-in-a-mustache": ["<script {{a}}><li>b</li></script>", "<script {{a}}><li>b</li>;</script>"],
+      "type-from-the-caller": ['<script ...attributes>["a"]</script>', '<script ...attributes>["a"];</script>'],
       "blanks-in-single-quotes": [
         "<style>a { /* b */ c: 'd   e' {{f}} }</style>",
         "<style>a { /* b */ c: 'd e' {{f}} }</style>",
@@ -3569,14 +3585,21 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
-    test("known issue: a line break in a title ends the row of a table, but is written once", async () => {
-      const table = '| [a](b "c&#10;d") |\n| - |\n';
-      const [alone, inCode] = await Promise.all([
-        format({ "a.md": table }, ["--end-of-line=crlf"], { reads: ["a.md"] }),
-        format({ "a.md": "```md\n" + table + "```\n" }, [], { reads: ["a.md"] }),
-      ]);
-      expect(alone.files).toEqual({ "a.md": '| [a](b "c\r\nd") |\r\n| ----------- |\r\n' });
-      expect(inCode.files).toEqual({ "a.md": '```md\n| [a](b "c\nd") |\n| ----------- |\n```\n' });
+    test("a line break in a title or behind a fence stays a character reference", async () => {
+      // Prettier 3.10.3 prints the line break, which ends the row, the heading, the link or the fence's line.
+      const texts = [
+        '| [a](b "c&#10;d") |\n| ---------------- |\n',
+        '# ![a](b "c&#10;d")\n',
+        '[a](b "c&#10;&#10;d") [e](f "g\nh&#13;") [i](j "k\n\\&#10;")\n',
+        '[a]: b "c&#10;# d"\n',
+        "```a&#10;b c&#13;d\ne\n```\n",
+      ];
+      const files = Object.fromEntries(texts.map((text, index) => [`${index}.md`, text]));
+      expect(await different(files, [])).toEqual([]);
+      const mixed = await format({ "a.md": '[a](b "c\r\nd&NewLine;&#xA;e") [f](g "h\r\ni")\r\n' }, [], {
+        reads: ["a.md"],
+      });
+      expect(mixed.files).toEqual({ "a.md": '[a](b "c&#10;d&#10;&#10;e") [f](g "h\ni")\n' });
     });
 
     describe("a `*` or `_` that is text, in or next to an emphasis", () => {

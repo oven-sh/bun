@@ -227,7 +227,7 @@ mod oxc_text {
 
 impl SyntaxError {
     /// The message without the regular expression: `Unterminated group`.
-    pub fn reason(&self) -> &str {
+    pub(crate) fn reason(&self) -> &str {
         self.message.get(self.reason as usize..).unwrap_or_default()
     }
 

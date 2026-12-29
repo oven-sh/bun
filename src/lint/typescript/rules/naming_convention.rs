@@ -1059,11 +1059,11 @@ impl Rule for NamingConvention {
         NamingConvention { options, validators }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         options.all().iter().map(|it| Object::of(Some(it))).try_for_each(|option| {
-            options.validate_patterns(option.object("custom"), &["regex"], "u")?;
-            options.validate_patterns(option, &["filter"], "u")?;
-            options.validate_patterns(option.object("filter"), &["regex"], "u")
+            option.object("custom").validate_patterns(&["regex"], "u")?;
+            option.validate_patterns(&["filter"], "u")?;
+            option.object("filter").validate_patterns(&["regex"], "u")
         })
     }
 

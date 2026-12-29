@@ -3,7 +3,7 @@
 use bun_core::strings;
 use bun_lint::options::Object;
 use bun_lint::regex::Regex;
-use bun_lint::rule::Meta;
+use bun_lint::rule::OptionsError;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -274,21 +274,18 @@ pub(crate) fn lines(value: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// A regex from a rule's options, or `None` for `""`. Upstream compiles it in `create()`, so an invalid pattern ends the run.
-/// `Err` is the error ESLint prints then. The rule returns it from `validate`, and never sees a file.
-pub(crate) type PatternOption = Result<Option<Regex>, Vec<u8>>;
+/// The rule returns the `Err` from `validate`, and never sees a file.
+pub(crate) type PatternOption = Result<Option<Regex>, OptionsError>;
 
 /// `pattern === "" ? null : new RegExp(pattern, flags)`
-pub(crate) fn pattern_option(rule: &Meta, pattern: &str, flags: &str) -> PatternOption {
+pub(crate) fn pattern_option(pattern: &str, flags: &'static str) -> PatternOption {
     if pattern.is_empty() {
         return Ok(None);
     }
-    Regex::new(pattern, flags).map(Some).map_err(|error| {
-        format!(
-            "SyntaxError: Error while loading rule 'markdown/{}': Invalid regular expression: /{pattern}/{flags}: {}",
-            rule.name,
-            error.reason()
-        )
-        .into_bytes()
+    (Regex::new(pattern, flags).map(Some)).map_err(|error| OptionsError::NewRegExp {
+        pattern: pattern.as_bytes().into(),
+        flags,
+        error: Box::new(error),
     })
 }
 
@@ -297,11 +294,11 @@ const FRONT_MATTER_TITLE: &str =
     "^(?!\\s*['\"]title[:=]['\"])\\s*\\{?\\s*['\"]?title['\"]?\\s*[:=]";
 
 /// `frontmatterTitle === "" ? null : new RegExp(frontmatterTitle, "iu")`
-pub(crate) fn front_matter_title(rule: &Meta, options: Object<'_>) -> PatternOption {
+pub(crate) fn front_matter_title(options: Object<'_>) -> PatternOption {
     let pattern = options
         .str("frontmatterTitle")
         .unwrap_or(FRONT_MATTER_TITLE);
-    pattern_option(rule, pattern, "iu")
+    pattern_option(pattern, "iu")
 }
 
 /// `frontmatterHasTitle(value, pattern)`

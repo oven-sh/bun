@@ -110,8 +110,8 @@ impl Rule for NoInlineComments {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["ignorePattern"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["ignorePattern"], "u")
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {

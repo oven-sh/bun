@@ -2192,7 +2192,7 @@ impl Rule for NoUnusedVars {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Base::validate(options)
     }
 

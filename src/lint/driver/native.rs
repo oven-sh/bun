@@ -362,7 +362,7 @@ fn check(
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
             return Err(Mistake {
-                message: [b"Invalid options for ", &id[..], b"\n  ", &thrown].concat(),
+                message: [b"Invalid options for ", &id[..], b"\n  ", &thrown.message()].concat(),
                 at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
             });
         }

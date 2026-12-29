@@ -598,8 +598,8 @@ impl Rule for IdLength {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["exceptionPatterns"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["exceptionPatterns"], "u")
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

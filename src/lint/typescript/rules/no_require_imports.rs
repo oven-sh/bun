@@ -69,8 +69,8 @@ impl Rule for NoRequireImports {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["allow"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["allow"], "u")
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

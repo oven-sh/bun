@@ -16,11 +16,11 @@ impl Rule for HeadingIncrement {
 
     fn new(options: &Options) -> Self {
         HeadingIncrement {
-            title: util::front_matter_title(&Self::META, options.object(0)),
+            title: util::front_matter_title(options.object(0)),
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Self::new(options).title.map(|_| ())
     }
 }

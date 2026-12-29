@@ -1,5 +1,6 @@
 //! The resolved config of one file.
 
+use super::LoadError;
 use super::config::Written;
 use super::instances::Instance;
 use super::registry::{Deprecated, Registry, formatting_rule, parse_rule_id};
@@ -66,7 +67,7 @@ pub struct ConfiguredRule {
     /// The error ESLint's rule throws for these options even though its schema accepts them, from
     /// [`Rule::validate`](crate::rule::Rule::validate). ESLint stops at the first file the rule runs on (see
     /// [`LintStatus::Thrown`](super::LintStatus::Thrown)). Computed the first time a linter runs the rule.
-    pub(super) options_error: OnceLock<Option<Arc<[u8]>>>,
+    pub(super) options_error: OnceLock<Option<Arc<LoadError>>>,
     /// See [`ConfiguredRule::reported_as`].
     reported_as: &'static Meta,
     /// See [`ConfiguredRule::written_options`].
@@ -225,9 +226,9 @@ pub(super) struct Prepared {
     /// The rule instances, indexed like `order`. The linter builds this list and knows its concrete type.
     pub(super) rules: Arc<dyn std::any::Any + Send + Sync>,
     /// The error thrown by the first rule that rejects its options.
-    pub(super) options_error: Option<Arc<[u8]>>,
+    pub(super) options_error: Option<Arc<LoadError>>,
     /// The same among the rules that don't need types.
-    pub(super) options_error_without_types: Option<Arc<[u8]>>,
+    pub(super) options_error_without_types: Option<Arc<LoadError>>,
     /// The enabled rules that need types.
     pub(super) typed: Box<[&'static Meta]>,
     /// True if an enabled rule needs the module graph, which means a file may be linted again.

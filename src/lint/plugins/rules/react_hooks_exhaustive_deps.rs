@@ -508,8 +508,8 @@ impl Rule for ExhaustiveDeps {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["additionalHooks"], "")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["additionalHooks"], "")
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

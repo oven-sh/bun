@@ -63,7 +63,7 @@ impl Rule for NoRestrictedImports {
         rule
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Restrictions::validate(options)
     }
 

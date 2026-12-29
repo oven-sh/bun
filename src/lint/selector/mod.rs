@@ -82,7 +82,7 @@ impl Error {
 
     /// The message of the error that ESLint throws.
     #[inline]
-    pub fn message(&self) -> &[u8] {
+    pub(crate) fn message(&self) -> &[u8] {
         &self.message
     }
 }

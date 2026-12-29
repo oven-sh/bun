@@ -67,8 +67,8 @@ impl Rule for NoVarRequires {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["allow"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["allow"], "u")
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {

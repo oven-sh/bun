@@ -710,10 +710,10 @@ impl Restrictions {
         Restrictions { all }
     }
 
-    pub fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    pub fn validate(options: &Options) -> Result<(), OptionsError> {
         restricted_patterns(options).iter().map(|it| Object::of(Some(it))).try_for_each(|pattern| {
             let flags = if pattern.bool_or("caseSensitive", false) { "u" } else { "iu" };
-            options.validate_patterns(pattern, &["regex"], flags)
+            pattern.validate_patterns(&["regex"], flags)
         })
     }
 
@@ -895,7 +895,7 @@ impl Rule for NoRestrictedImports {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Restrictions::validate(options)
     }
 

@@ -223,9 +223,9 @@ impl Rule for NewCap {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         let keys = ["newIsCapExceptionPattern", "capIsNewExceptionPattern"];
-        options.validate_patterns(options.object(0), &keys, "u")
+        options.object(0).validate_patterns(&keys, "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

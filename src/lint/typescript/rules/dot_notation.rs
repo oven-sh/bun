@@ -161,7 +161,7 @@ impl Rule for DotNotation {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         BaseRule::validate(options)
     }
 

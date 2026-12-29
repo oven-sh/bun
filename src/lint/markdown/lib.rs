@@ -34,7 +34,7 @@ pub(crate) mod prelude {
     pub(crate) use bun_lint::context::Cx;
     pub(crate) use bun_lint::options::Options;
     pub(crate) use bun_lint::regex::Regex;
-    pub(crate) use bun_lint::rule::{Fixable, Message, Meta, On, Rule};
+    pub(crate) use bun_lint::rule::{Fixable, Message, Meta, On, OptionsError, Rule};
     pub(crate) use bun_lint::span::Span;
     pub(crate) use bun_lint::utils::text::to_lower_case;
     pub(crate) use rustc_hash::{FxHashMap, FxHashSet};

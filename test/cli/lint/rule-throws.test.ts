@@ -730,11 +730,16 @@ describe.concurrent("a pattern in a rule's options", () => {
   test.each([
     ["id-match", `"("`, "/(/u"],
     ["import/no-absolute-path", `{ ignore = ["("] }`, "/(/"],
+    ["import/dynamic-import-chunkname", `{ webpackChunknameFormat = "(" }`, `/webpackChunkName: ["'](["'],? /`],
+    ["react/boolean-prop-naming", `{ rule = "(" }`, "/(/"],
+    ["react/jsx-handler-names", `{ eventHandlerPrefix = "(" }`, "/^((props\\.on)|((.*\\.)?())[0-9]*[A-Z].*$/"],
+    ["react/sort-comp", `{ order = ["/(/"] }`, "/(/"],
+    ["bun/react-no-local-render-helpers", `{ pattern = "(" }`, "/(/u"],
   ])("is an error in bunfig.toml: %s %s", async (rule, options, regex) => {
     const bunfig = `[lint.rules]\n"${rule}" = ["warn", ${options}]\n`;
-    const { stdout, stderr, exitCode } = await lint({ "bunfig.toml": bunfig, "a.js": "export {};\n" }, ["a.js"]);
+    const { stdout, stderr, exitCode, tidy } = await lint({ "bunfig.toml": bunfig, "a.js": "export {};\n" }, ["a.js"]);
     expect(stderr).toContain(
-      `error: Invalid options for ${rule}\n  Invalid regular expression: ${regex}: Unterminated group\n` +
+      `error: Invalid options for ${rule}\n  Invalid regular expression: ${tidy(regex)}: Unterminated group\n` +
         `    at bunfig.toml:2:${rule.length + 15}\n`,
     );
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 2 });

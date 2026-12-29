@@ -435,8 +435,8 @@ impl Rule for ObjectShorthand {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(1), &["methodsIgnorePattern"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(1).validate_patterns(&["methodsIgnorePattern"], "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

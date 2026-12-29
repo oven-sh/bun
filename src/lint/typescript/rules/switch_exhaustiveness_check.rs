@@ -326,8 +326,8 @@ impl Rule for SwitchExhaustivenessCheck {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["defaultCaseCommentPattern"], "u")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["defaultCaseCommentPattern"], "u")
     }
 
     fn stmt<'a>(&self, node: Stmt<'a>, cx: &mut Cx<'a, Self>) {

@@ -1,4 +1,5 @@
 use bun_core::strings;
+use bun_lint::options::validate_pattern;
 use bun_lint::prelude::*;
 use bun_lint::utils::string_utils::is_letter;
 use bun_lint::utils::{ast_utils, text};
@@ -225,9 +226,9 @@ impl Rule for CapitalizedComments {
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         (["line", "block"].iter().filter_map(|it| ignore_pattern(options_for(options.object(1), it))))
-            .try_for_each(|it| options.validate_pattern(it.as_bytes(), "u"))
+            .try_for_each(|it| validate_pattern(it.as_bytes(), "u"))
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {

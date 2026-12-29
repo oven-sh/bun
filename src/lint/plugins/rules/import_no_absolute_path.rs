@@ -23,8 +23,8 @@ impl Rule for NoAbsolutePath {
         NoAbsolutePath { visitor }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["ignore"], "")
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["ignore"], "")
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {

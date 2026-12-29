@@ -241,10 +241,31 @@ extern "C" void Bun__FFI__ensureContext([[maybe_unused]] JSC::JSGlobalObject* gl
 #endif
 }
 
-extern "C" void Bun__FFI__callWithThreads([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] void (*invoke)(void*), [[maybe_unused]] void* call)
+extern "C" JSC::EncodedJSValue Bun__FFI__CString__transcode(JSC::JSGlobalObject*, JSC::EncodedJSValue ptr, JSC::EncodedJSValue byteOffset, JSC::EncodedJSValue byteLength);
+
+// With threads, replaces the cstring result of a cc() function with its JSValue. It can point into a buffer, so no poll may come before the copy.
+extern "C" void Bun__FFI__encodeCString([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] JSC::EncodedJSValue* result)
 {
 #if !defined(BUN_DISABLE_FFI)
-    JSC::FFI::callWithThreads(callFrame, [&] { invoke(call); });
+    auto* globalObject = callFrame->jsCallee()->realm();
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    uintptr_t address = *result;
+    *result = JSC::JSValue::encode(address ? JSC::jsDoubleNumber(address) : JSC::jsNull());
+    RETURN_IF_EXCEPTION(scope, );
+    // A call of `.native` gives the address.
+    if (!address || !callFrame->thisValue().isTrue())
+        return;
+    scope.release();
+    *result = Bun__FFI__CString__transcode(globalObject, *result, JSC::encodedJSUndefined(), JSC::encodedJSUndefined());
+#endif
+}
+
+extern "C" void Bun__FFI__callWithThreads([[maybe_unused]] JSC::CallFrame* callFrame, [[maybe_unused]] void (*invoke)(void*), [[maybe_unused]] void* call, [[maybe_unused]] JSC::EncodedJSValue* cstringResult)
+{
+#if !defined(BUN_DISABLE_FFI)
+    auto encodeResult = [&] { Bun__FFI__encodeCString(callFrame, cstringResult); };
+    ScopedLambda<void()> didReturn { encodeResult };
+    JSC::FFI::callWithThreads(callFrame, [&] { invoke(call); }, cstringResult ? &didReturn : nullptr);
 #endif
 }
 

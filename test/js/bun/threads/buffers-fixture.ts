@@ -57,12 +57,15 @@ function resultLibrary() {
        for (*step = 1; *step == 1;) {}
        return bytes;
      }
+     char* past_result(char* (*get)(void)) { return get() + 1; }
      long long first_word(void* get, int* step) { return *(long long*)pass_on(get, step); }
      static void count(int* bytes) { ++*bytes; }
      void* counter(void) { return count; }`,
   );
   const args = ["function", "ptr"] as const;
   const symbols = {
+    pass_on: { args, returns: "cstring" },
+    past_result: { args: ["function"], returns: "cstring" },
     first_word: { args, returns: "i64" },
     counter: { returns: "ptr" },
   } as const;
@@ -308,11 +311,17 @@ export const cases: Record<string, () => unknown> = {
     writeFileSync(
       "same.c",
       `char* same(char* p, volatile int* step) {
-         if (step) *step = 2;
+         if (step) for (*step = 2; *step == 2;) {}
          for (volatile int i = 0; i < 100000; i++) {}
          return p;
        }
-       char* with_env(void* env, char* p, int* step) { return same(p, step); }`,
+       // It holds up a resize, so it cannot wait for one.
+       int usleep(unsigned);
+       char* with_env(void* env, char* p, volatile int* step) {
+         *step = 2;
+         usleep(1000);
+         return p;
+       }`,
     );
     const { same, with_env } = cc({
       source: "same.c",
@@ -332,11 +341,12 @@ export const cases: Record<string, () => unknown> = {
       const thread = new Thread(() => {
         for (Atomics.store(step, 0, 1); Atomics.load(step, 0) === 1;) {}
         // Shrinking unmaps the bytes unless they are pinned.
-        while (Atomics.load(step, 0) === 2) view.buffer.resize(view.length ? 0 : 4);
+        do view.buffer.resize(view.length ? 0 : 4);
+        while (Atomics.compareExchange(step, 0, 2, 3) !== 4);
       });
       while (!Atomics.load(step, 0)) {}
       const result = i % 4 ? same(view, step) : with_env(null, view, step);
-      Atomics.store(step, 0, 3);
+      Atomics.store(step, 0, 4);
       assert.match(result, /^(AAA)?$/);
       thread.join();
     }
@@ -384,6 +394,14 @@ export const cases: Record<string, () => unknown> = {
       await detachResult(first_word, new Uint8Array(bytes.buffer ?? bytes), () => assert.equal(calls[0], 1));
       assert.equal(calls[0], 1);
     }
+  },
+
+  async "ffi: a cstring that compiled C returns can point into a callback's result that has been detached"() {
+    const { pass_on, past_result } = resultLibrary();
+    const view = Bun.mmap(fileOf("text")).fill(65, 0, 3);
+    assert.equal(await detachResult(pass_on, view, () => {}), "AAA");
+    using throwing = new JSCallback(() => assert.fail("no result"), { returns: "ptr" });
+    assert.throws(() => past_result(throwing), /no result/);
   },
 
   "ffi: compiled C does not get the ptr property of an object that is restricted to another thread"() {

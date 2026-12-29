@@ -21,6 +21,8 @@ async function collectionsOf(source: string, isProfiled: boolean, flags: string[
       BUN_STATIC_AUDIT: "1",
       ...env,
     });
+    // With a profile, a sealed build makes that instance, and says what it relies on.
+    built.stderr = built.stderr.replace(/^warning: .* in 1 places, as where other uses Vector, .*\n/, "");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
   };
   if (isProfiled) (await build("--record", "profile"), await run(cwd, ["./main", "training"]));

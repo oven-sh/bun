@@ -1367,6 +1367,10 @@ pub(crate) mod internal {
         {
             return Err(req);
         }
+        // Others wait for this entry of the cache, and a script may block its loop until one of them has connected.
+        if bun_core::js_threads::enabled() && VirtualMachine::is_loaded() {
+            return Err(req);
+        }
         let Some(host) = &req.key.host else {
             // Null host: fall through to getaddrinfo(NULL, service) on the work pool.
             return Err(req);

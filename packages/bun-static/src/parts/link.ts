@@ -791,6 +791,7 @@ export class Linker {
         compresses: +!this.front.options.without?.includes("compression"),
         compresses_at_work: +!this.front.options.without?.includes("cold"),
         reads_drafts: +!this.front.options.without?.includes("drafts"),
+        has_berths: +!!this.front.options.withBerths,
         ...HEAP_FIELDS,
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),

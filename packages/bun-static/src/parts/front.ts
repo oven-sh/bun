@@ -58,6 +58,8 @@ export interface PartOptions {
   withRecords?: boolean;
   /** Give a large program the fast paths of a small one. */
   withFloor?: boolean;
+  /** Keeps pages for long buffers and texts that grow slowly and are replaced often. See static_tier/berths.h. */
+  withBerths?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** See static_tier/unmapping.h. */

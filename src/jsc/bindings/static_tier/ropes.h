@@ -65,7 +65,7 @@ static P string_apart(u64 length, u32 wide);
 static P long_string(u64 length, u32 wide) {
   is_flattening = true;
   u64 size = 16 + (length << wide);
-  P s = (suits_span(size) ? take_from_span(size) : 0) ?: alloc_pages(size, false);
+  P s = (suits_span(size) ? take_from_span(size) : 0) ?: alloc_pages(size, false, true);
   is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = !PAGE_OF(s)->size;
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }

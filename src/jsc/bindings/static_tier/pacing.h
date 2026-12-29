@@ -182,7 +182,7 @@ static i64 slack_for(i64 live) {
 }
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
-  static i64 newcomers, streak, young_work, patience, last_old, least_room;
+  static i64 newcomers, streak, patience, last_old, least_room;
   // Whether an eighth of what got old between the last two full collections has died.
   static B old_cells_die;
   i64 died = before + usage.newcomers - usage.live, were_young = std::exchange(young_bytes, usage.young), many = 4 << 20;
@@ -190,7 +190,11 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   // What gets old and then dies takes a full collection. The more that costs, the more often the survivors are marked instead.
   // Long strings and buffers take no time to mark again, however many survive, and in a cache they still die before long.
   B is_dear = 32 * young_work > full_work;
-  rest_of_epoch = is_dear && were_young > 8 * died + many ? 0 : m.reason & AMID_EPOCH ? rest_of_epoch - 1 : i64_min(full_work / (4 * young_work + 1), 7);
+  // Not so those of berths.h. A bulky one only counts once it survives again, and then hides the death of the one that it replaces.
+  NO_ROOT i64 plain_bytes;
+  i64 were_plain = std::exchange(plain_bytes, young_plain_bytes);
+  B mostly_survive = were_young > 8 * died + many && (!has_berths || were_young - were_plain > many);
+  rest_of_epoch = is_dear && mostly_survive ? 0 : m.reason & AMID_EPOCH ? rest_of_epoch - 1 : i64_min(full_work / (4 * young_work + 1), 7);
   if (m.reason & AGAIN) trust = streak = is_dear && 8 * died < newcomers && newcomers > 1 << 20 && were_young > many ? i64_min(2 * streak + 1, 15) : 0;
   else trust -= !!trust;
   newcomers = usage.newcomers, is_growing = trust && 4 * newcomers > 3 * young && 2 * (usage.live - before) > young && 4 * usage.live > 3 * usage.used;

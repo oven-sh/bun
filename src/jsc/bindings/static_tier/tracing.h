@@ -1547,10 +1547,14 @@ OUTLINE u64 sweep_span(Marker& m, u64 last, Usage& usage) {
   }
   return usage.live += live, usage.used += count * PAGE - purged, first;
 }
+// Of "Usage::young", the bytes in long strings and buffers.
+NO_ROOT i64 young_plain_bytes;
+// The average of the latest young collections.
+static i64 young_work;
 static Usage sweep_pages(Marker& m) {
   Usage usage {}, of_spans {};
   close_spans();
-  allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
+  allocate_from(first_own() / PAGE), young_bulk = marked_bulk = young_plain_bytes = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
   if (HAS_PARTS) std::ranges::fill(pages_in_bin, 0);
@@ -1573,6 +1577,7 @@ static Usage sweep_pages(Marker& m) {
       if (size <= MAX_MEDIUM && has_no_references(head)) medium_pages += head.count;
       if (!cells.newcomers) IS_BULK(head) = false;
       if (!IS_BULK(head)) usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+      if (!IS_BULK(head) && is_bulky(size) && has_no_references(head)) young_plain_bytes += cells.young * size;
       IS_BULK(head) ? marked_bulk += size : (usage.used += size, usage.live += size);
       continue;
     }
@@ -1705,6 +1710,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   diary.begin(reason);
   auto start = HAS_PARTS || state.used_pages > (16 << 20) / PAGE ? MonotonicTime::now() : MonotonicTime();
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
+  if (UNLIKELY(has_berths)) open_berths();
   // An even seed tests the skipping.
   if (STRESSING && stress.seed & 1) poison_stale_words();
   fit_mark_stack(), recall_ages();
@@ -1779,6 +1785,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   usage.used -= windows, usage.live -= windows;
   diary.lap("t_sweep");
   if (outside) count_outside(usage, new_outside);
+  if (UNLIKELY(has_berths)) fill_berths(reason);
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
@@ -1928,6 +1935,8 @@ OUTLINE void collect_between_jobs(u32 reason) {
 static void settle_all(void) { collect(FULLY | FOR_OWNERS | ON_REQUEST); }
 static void collect_for_bulk(i64 bytes) {
   if (bytes > (16 << 20) + 4 * full_work && bytes > marked_bytes / 8) return collect(AMID_OBJECT | FULLY);
+  // A collection takes less time than to fill fresh pages.
+  if (UNLIKELY(has_berths) && young_bulk >= bytes && bytes > i64_max(bulk_budget(), 1 << 20) && bytes > 2 * young_work && lacks_berth(bytes)) return collect(AMID_OBJECT), (void)(runs_after_bulk = 0);
   // Up to three that follow at once are mostly made from the last, as bytes are from a text. A collection would only make that old.
   if (std::exchange(runs_after_bulk, runs_after_bulk + 32) < 96 && young_bulk + marked_bulk < (16 << 20) + headroom && until_collection > -headroom / 2)
     return (void)(extra_bulk = young_bulk);

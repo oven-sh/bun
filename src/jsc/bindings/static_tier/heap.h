@@ -643,15 +643,20 @@ INLINE B count_large_cell(i64 size) {
   else largest_allocation = i64_max(largest_allocation, size), large_since_joint += size;
   return is_bulk;
 }
-OUTLINE P alloc_pages(u64 bytes, B zeroed) {
+#include "berths.h"
+// A plain cell has no references and keeps its size.
+OUTLINE P alloc_pages(u64 bytes, B zeroed, B is_plain = false) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(false);
   i64 size = (bytes + PAGE - 1) & -PAGE;
   B is_bulk = count_large_cell(size);
-  P start = take_large_cell(bytes, zeroed);
+  P start = (is_plain && suits_berth(size) ? take_berth(bytes, zeroed) : 0) ?: take_large_cell(bytes, zeroed);
   IS_BULK(*PAGE_OF(start)) = is_bulk;
   if (!zeroed) advise_size((u64)start, bytes, MADV_HUGEPAGE);
   return census ? count_allocation(start, size) : start;
+}
+INLINE void note_free_pages(u64 start) {
+  for (u32 n = 0; n < std::size(first_fits); n++) first_fits[n] = std::min(first_fits[n], std::max<u32>(start - n, first_own_page));
 }
 OUTLINE void free_pages(u64 start, u64 count) {
   if (UNLIKELY(twins) && count > 1) end_twin(start);
@@ -660,7 +665,7 @@ OUTLINE void free_pages(u64 start, u64 count) {
   advise_size(start * PAGE, count * PAGE, MADV_NOHUGEPAGE);
   if (STRESSING) return close_pages(start, count);
   memset(page_state + start, DIRTY, count);
-  if (!is_collecting) for (u32 n = 0; n < std::size(first_fits); n++) first_fits[n] = std::min(first_fits[n], std::max<u32>(start - n, first_own_page));
+  if (!is_collecting) note_free_pages(start);
   if (dirty_pages += count; !is_collecting && all_dirty_pages() > most_dirty_bytes() / PAGE) purge_surplus(count);
 }
 
@@ -741,19 +746,19 @@ static u32 move_fence(P cell);
 INLINE u32 room_of_cell(P cell) { return FENCING ? move_fence(cell) : PAGE_OF(cell)->size; }
 INLINE u64 with_fence(u64 size) { return !FENCING ? size : size <= MAX_SMALL ? std::min(size + FENCE, MAX_SMALL) : size + FENCE; }
 INLINE P fenced(P cell, u64 asked, u64 used = 0) { return FENCING ? fence_cell(cell, used, asked) : cell; }
-OUTLINE P alloc_pages_of_storage(u64 size, B zeroed) {
+OUTLINE P alloc_pages_of_storage(u64 size, B zeroed, B is_plain = false) {
   if (UNLIKELY(until_collection < 0) || STRESSING) catch_up_on_return();
-  return alloc_pages(size, zeroed);
+  return alloc_pages(size, zeroed, is_plain);
 }
-INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false) {
-  P p = alloc_pages_of_storage(size, zeroed);
+INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false, B is_plain = false) {
+  P p = alloc_pages_of_storage(size, zeroed, is_plain);
   if (kind == OF_NUMBERS) PAGE_OF(p)->has_only_numbers = true;
   if (kind == OF_VALUES) PAGE_OF(p)->bin = OF_VALUES;
   return p;
 }
 INLINE P alloc(u64 size, StorageKind kind = OF_WORDS) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size)), kind) : alloc_long_storage(with_fence(size), kind), size); }
 OUTLINE P alloc_long_text(u64 size, B is_string) {
-  P p = (collect_before(size), alloc_pages(size, false));
+  P p = (collect_before(size), alloc_pages(size, false, true));
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
 }
 INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <= MAX_SMALL) ? take_cell(bin_of(with_fence(size))) : alloc_long_text(with_fence(size), is_string), size); }
@@ -768,7 +773,7 @@ INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
   StorageKind kind = is_typed ? OF_NUMBERS : kind_of_elements(array);
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
-  P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed), size, is_typed * size);
+  P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed, is_typed), size, is_typed * size);
   if (kind == OF_WORDS) note_rows(p, TAG(array));
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }

@@ -259,6 +259,15 @@ public:
     // The mover fills holes.
     each_page([&](u64 n, Page&) { each_bit(n, [&](u64 at) { return poisoned[at] & (reason & MOVING ? ~0ul : skipped[at]); }, [&](u32 cell) { spoil(cell); }); });
   }
+  // See berths.h. They are no cells to the collection, whatever points at them.
+  void remove_fillers(void) {
+    for (Berth& berth : berths)
+      if (u64 n = berth.filler, cell = n * PAGE; n) {
+        need(page_state[n] == USED && !state.pages[n].size && state.pages[n].head == n && n + state.pages[n].count == berth.end() && !has_bit(live_bits, cell), "a berth has lost its filler", cell);
+        put_bit(used, cell, false);
+      }
+    if (has_berths) open_berths();
+  }
   void close_books(void) {
     for (u64 n = first_own() / PAGE, words = WORDS_OF_PAGE; n < page_top; n++) {
       Page& page = state.pages[n];
@@ -780,7 +789,7 @@ public:
     looks_after = looking_credit > (always_looks ? -16 * looking_cost : has_shadow || reason & (MOVING | COMPLETELY) ? 0 : 4 * looking_cost), looks_before = has_shadow || looks_after;
     compares = looks_after && HAS_PARTS && !question && !(the_bridge && BRIDGE.joint) && chance(reason & MOVING ? 2 : 16);
     if (the_bridge) BRIDGE.keeps_tables = compares;
-    check_pages(), open_books(), find_roots(frame);
+    check_pages(), remove_fillers(), open_books(), find_roots(frame);
     if (looks_before) check_objects(), check_image();
     if (has_shadow && HAS_PARTS) check_other_storage();
     if (HAS_PARTS && stale_words && !end_of_native && chance(8) && !UNTYPED(u32, frame)) UNTYPED(u32, frame) = forge_storage();

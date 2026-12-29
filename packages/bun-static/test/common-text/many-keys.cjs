@@ -17,6 +17,8 @@ function side() {
     (key, row, n) => Object.keys(table).at(-n % 5),
     (key, row, n) => Object.keys(row).at(-n % 5),
     (key, row, n) => kept[n % 4],
+    (key, row, n) => ((table[key] = 2), key.slice(n, -n)),
+    (key, row, n) => kept[n % 4]?.slice(n),
     (key, row, n, other) => other.pick(n, ...Object.keys(table), key),
     (key, row, n, other) => other.run(n % 12, key, table, n),
   ];

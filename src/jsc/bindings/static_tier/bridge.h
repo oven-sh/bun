@@ -152,6 +152,9 @@ struct Bridge {
     String text;
     // See "take_back_long".
     B has_returned { false };
+    // See "shared_string". The first counts from the last use as a key.
+    u32 crossings { 0 }, uses_as_key { 0 };
+    JSC::Weak<JSC::JSString> latest {};
     B is_used_by_engine(void) const { return !text.isNull() && !text.impl()->hasOneRef(); }
   } long_strings[4];
   // The last few long atoms that have crossed. An entry keeps neither side's string. See "known_key".
@@ -162,6 +165,8 @@ struct Bridge {
     JSC::Weak<JSC::JSString> cell {};
     u32 hash { 0 }, copies { 0 };
     B is_wide { false };
+    // Whether the engine has got the atom in place of the string. See "shared_string".
+    B was_sent { false };
     B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
   } long_keys[4];
   // The second is about what the latest literal takes.
@@ -1050,7 +1055,19 @@ struct Message {
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
-    return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text.impl()) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    return all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+  }
+  // To use it as a key, the engine compares it with a copy, which then takes its place in that cell.
+  // After many such uses it gets the same cell again. That shares nothing, so each time that the count has doubled, it has to use a new one as a key.
+  static JSC::JSString* shared_string(auto& entry) {
+    if (auto* cell = entry.latest.get(); cell && cell->tryGetValueImpl()->isAtom()) {
+      entry.crossings = 0;
+      if (++entry.uses_as_key > (STRESSING ? 2u : 64u) && !std::has_single_bit(entry.uses_as_key)) return remember_key(entry.string, &*cell->tryGetValue(false).data, cell).was_sent = true, cell;
+    }
+    auto* cell = JSC::jsOwnedString(BRIDGE.realm->vm(), entry.text.impl());
+    // A weak handle takes time, so only a few cells get one unless one has just been a key.
+    if (++entry.crossings % 31 == 0 || (entry.uses_as_key && entry.crossings < 31) || STRESSING) entry.latest = JSC::Weak(cell);
+    return cell;
   }
   JSValue value() {
     Tag tag = (Tag)number();
@@ -1286,14 +1303,21 @@ INLINE P original_of_long(StringImpl* text) {
   for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
   return nullptr;
 }
+// Whether a slice of that length would have come back without a copy, had the engine got the string. See "string_in_common".
+static B shares_slice(Bridge::LongKey& key, u64 length) {
+  if (!key.was_sent || !may_be_common(length, key.is_wide) || is_rope(key.string)) return false;
+  P owner = EXTRA(key.string) & VIEW ? R_P(OWNER(key.string)) : key.string;
+  return 2 * length >= LEN(owner);
+}
 // An atom may come once for each object of the program's in which the engine looks it up.
 static P known_key(const String& text) {
   for (auto& key : BRIDGE.long_keys) {
     P s = key.string;
     if (!s || key.is_wide == text.is8Bit()) continue;
-    if (key.characters != characters_of(text) || LEN(s) != text.length()) continue;
+    u64 from = ((u64)characters_of(text) - (u64)key.characters) >> key.is_wide, length = text.length();
+    if (from > LEN(s) || from + length > LEN(s) || (length < LEN(s) && !shares_slice(key, length))) continue;
     auto units = [&] { return IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)); };
-    if (key.cell || (!is_rope(s) && units() == text)) return s;
+    if (key.cell || (!is_rope(s) && units().substring(from, length) == text)) return length == LEN(s) ? s : str_slice(s, from, from + length);
     key = {};
   }
   return nullptr;

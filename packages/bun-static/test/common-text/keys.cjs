@@ -8,6 +8,7 @@ const engine = require("node:vm").runInThisContext(`/* bun:jsc */ ({
   get: (row, key) => row[key],
   look(key) { return this.table[key]; },
   measure: key => key.length,
+  rest: (key, n) => key.slice(n),
 })`);
 const [kind, length, count] = process.argv.slice(2);
 const { key, rows } = JSON.parse(`{"key":"${"k".repeat(length)}","rows":[${Array(+count).fill("{}")}]}`);
@@ -23,3 +24,4 @@ if (kind === "kept") {
 }
 if (kind === "get") console.log(rows.filter(row => engine.get(row, key)).length);
 if (kind === "look") (engine.keep(key), console.log(rows.filter(() => engine.measure(key) && engine.look(key)).length));
+if (kind === "slices") console.log(rows.map((_, n) => engine.look(key) ?? engine.rest(key, n)).at(-1).length);

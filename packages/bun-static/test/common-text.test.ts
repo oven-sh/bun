@@ -40,6 +40,10 @@ describe.concurrent.skipIf(!hasTier)("a long key", () => {
   test.each(["argument", "kept"])("is not read each time that it comes from the engine, %s", kind =>
     compare("keys.cjs", "--without=inference", [kind, ...sizes]),
   );
+  test.each(["get", "look"])("nor each time that it goes there, %s", kind =>
+    compare("keys.cjs", "--without=inference", [kind, ...sizes]),
+  );
+  test("shares its characters with its slices", () => compare("keys.cjs", "--without=inference", ["slices", ...sizes]));
   test.each(MODES)("keeps its characters, %s", flags => compare("many-keys.cjs", `${flags} --check`, ["1", "40"]));
   test("also under stress", () =>
     compare("many-keys.cjs", "--without=inference --check", ["1", "10"], { BUN_STATIC_STRESS: "5" }));

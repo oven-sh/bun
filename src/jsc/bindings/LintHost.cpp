@@ -85,7 +85,7 @@ Structure* LintHost::createShape(VM& vm, JSGlobalObject* globalObject, JSObject*
 void LintHost::beginFile(VM& vm, JSString* text, uint32_t flags)
 {
     m_text.set(vm, this, text);
-    m_textString = text->tryGetValue();
+    m_textString = text->tryGetValue()->get();
     m_flags = flags;
     m_isLinting = true;
     m_lineStarts.clear();

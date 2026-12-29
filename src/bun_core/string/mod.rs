@@ -286,8 +286,7 @@ impl String {
             Some(atom)
         }
     }
-    /// Atomized strings are interned in a thread-local table; falls back to a
-    /// regular WTF copy if atomization fails. Cannot be used cross-thread.
+    /// An atom is an entry of the one atom table of the process; falls back to a regular WTF copy when `bytes` cannot be made an atom. The rules for handing the result to another thread are under "Cross-thread string hazards" in `src/CLAUDE.md`.
     pub fn create_atom_if_possible(bytes: &[u8]) -> Self {
         if bytes.is_empty() {
             return Self::EMPTY;
@@ -542,9 +541,7 @@ impl String {
         // SAFETY: non-null, and `leak_wtf_impl` has given up the ref.
         (!wtf.is_null()).then(|| unsafe { crate::WTFString::adopt(wtf) })
     }
-    /// An isolated copy of a WTF-backed impl (+1, `clone()` for other tags),
-    /// for handing the value to one other thread; not for sharing one impl
-    /// between VMs.
+    /// A copy of a WTF-backed impl (+1, `clone()` for other tags) for a value that goes to another thread: an addon's external string stays on its own thread, and a slice lets go of the longer string it keeps alive.
     pub fn thread_isolated_copy(&self) -> String {
         let copy = if self.tag == Tag::WTFStringImpl {
             BunString__threadIsolatedCopy(self)
@@ -554,9 +551,7 @@ impl String {
         debug_assert!(copy.is_thread_isolated());
         copy
     }
-    /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
-    /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`. An addon's external string has to be copied first.
+    /// For a WTF-backed impl that several threads/VMs will hold: copies an atom/symbol/substring, and pre-hashes; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
@@ -568,15 +563,12 @@ impl String {
     pub fn borrows_characters(&self) -> bool {
         self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
     }
-    /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
-    /// atom, symbol or substring), so the value may be handed to one other
-    /// thread. Non-WTF tags are inert and always qualify.
+    /// What [`thread_isolated_copy`] yields: an impl of its own (not an atom, symbol or substring). Non-WTF tags are inert and always qualify.
     #[inline]
     pub(crate) fn is_thread_isolated(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_isolated()
     }
-    /// What [`make_thread_shareable`] yields: isolated, pre-hashed and never
-    /// atomized in place, so any number of threads may hold it.
+    /// What [`make_thread_shareable`] yields: pre-hashed, and no symbol or substring. It can be an atom: a holder's property key makes it one.
     #[inline]
     pub(crate) fn is_thread_shareable(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_shareable()
@@ -1017,23 +1009,18 @@ impl Default for String {
         Self::EMPTY
     }
 }
-// SAFETY: `String` is a tag + raw ptr to a `WTF::StringImpl` (or a borrowed
-// `EncodedSlice` slice / static / dead sentinel). All non-WTF tags are trivially
-// `Send + Sync` (no interior mutability, no refcount). A `WTF::StringImpl`'s
-// refcount is atomic; the hazards are per-thread atom tables and the lazily
-// computed hash/flags (see "Cross-thread string hazards" in `src/CLAUDE.md`).
-//
-// We keep the blanket impls to match the C++ `BunString`
-// FFI contract (the type must round-trip by value through `extern "C"` and sit
-// in `Send + Sync` containers), and instead enforce the invariant at the
-// boundary: code that moves a `String` to one other thread calls
-// [`String::thread_isolated_copy`], code that shares one impl between
-// threads/VMs calls [`String::make_thread_shareable`] (asserting
-// [`String::is_thread_isolated`] / [`String::is_thread_shareable`]).
+// SAFETY: a `String` is a tag and a raw pointer to a `WTF::StringImpl`, or a
+// borrowed `EncodedSlice` slice / static / dead sentinel with no interior
+// mutability and no refcount. A `WTF::StringImpl`'s count, hash and flags are
+// one atomic word and the process has one atom table, so any thread may hold,
+// read and drop one. The type does not see an addon's external string, whose
+// characters the addon takes back on its own thread: code that moves a
+// `String` to another thread calls [`String::thread_isolated_copy`], and code
+// that shares one impl between threads/VMs copies an addon's string and then
+// calls [`String::make_thread_shareable`] ("Cross-thread string hazards" in
+// `src/CLAUDE.md`).
 unsafe impl Send for String {}
-// SAFETY: same contract as the `Send` impl above — a hand-off requires
-// `is_thread_isolated()`, sharing `is_thread_shareable()`; non-WTF tags are
-// inert and trivially `Sync`.
+// SAFETY: same contract as the `Send` impl above.
 unsafe impl Sync for String {}
 
 impl Drop for String {

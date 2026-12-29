@@ -3,6 +3,7 @@
 #include "bun-native-bundler-plugin-api/bundler_plugin.h"
 #include "root.h"
 #include "headers-handwritten.h"
+#include "BunString.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/YarrInterpreter.h>
 #include "napi_external.h"
@@ -41,8 +42,8 @@ public:
         }
 
         FilterRegExp(const String& pattern, OptionSet<Yarr::Flags> flags)
-            // Ensure it's safe for cross-thread usage.
-            : m_pattern(pattern.isolatedCopy())
+            // Bundler threads read the pattern. A script's string can be an addon's external string or a slice of a longer one.
+            : m_pattern(copyCharacters(pattern))
             , m_allocator(WTF::makeUnique<WTF::BumpPointerAllocator>())
         {
             Yarr::ErrorCode errorCode = Yarr::ErrorCode::NoError;

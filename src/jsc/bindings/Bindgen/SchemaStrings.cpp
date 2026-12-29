@@ -24,7 +24,7 @@ void SchemaStrings::initializeMemberNames(unsigned first, unsigned count)
 JSString* SchemaStrings::initializeEnumerationValue(unsigned index)
 {
     ASSERT(m_vm.currentThreadIsHoldingAPILock());
-    return m_enumerationValues[index] = jsString(m_vm, AtomString(Tables::enumerationValues[index]));
+    return m_enumerationValues[index] = jsString(m_vm, AtomString(Tables::enumerationValues[index]).releaseImpl());
 }
 
 template<typename Visitor>

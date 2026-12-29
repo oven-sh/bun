@@ -595,11 +595,6 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__toJSON(
     return JSC::JSValue::encode(result);
 }
 
-extern "C" JSC::EncodedJSValue Bun__tryParseSecretJSON(JSC::JSGlobalObject* globalObject, const FfiSlice<uint8_t>& latin1)
-{
-    return JSC::JSValue::encode(JSC::JSONParse(globalObject, StringView(byteCast<Latin1Character>(latin1.span()))));
-}
-
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createArray(
     JSC::JSGlobalObject* globalObject,
     [[ZIG_NONNULL]] const BunString* ptr, size_t length)

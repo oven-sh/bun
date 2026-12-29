@@ -2759,6 +2759,7 @@ describe.concurrent("temporary copies of secrets", () => {
   it.each([
     `crypto.createHmac("sha256", secret).digest()`,
     `crypto.hkdfSync("sha256", secret, "", "", 16)`,
+    `crypto.hkdfSync("sha256", text, "", "", 16)`,
     `crypto.pbkdf2Sync(secret, "", 1, 16, "sha256")`,
     `crypto.pbkdf2Sync(text, "", 1, 16, "sha256")`,
     `crypto.scryptSync(text, "", 16, { N: 2 })`,

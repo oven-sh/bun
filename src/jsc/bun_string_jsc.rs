@@ -3,10 +3,9 @@
 //! for bytes → JS string. Keeps `bun_core::string` free of
 //! `JSValue`/`JSGlobalObject` types.
 
-use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String, Tag, Utf8WithString, strings};
 
-use crate::bindgen::{self, JsHeap, JsLocal, Maybe};
+use crate::bindgen::{self, JsHeap};
 use crate::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, JsResult};
 
 // ── extern decls ────────────────────────────────────────────────────────────
@@ -22,14 +21,6 @@ unsafe extern "C" {
         global_object: &JSGlobalObject,
         kind: ErrorKind,
     ) -> JSValue;
-    safe fn Bun__tryParseSecretJSON<'a>(heap: &JsHeap<'a>, latin1: &FfiSlice<'_>) -> Maybe<'a>;
-}
-
-impl<'a> JsHeap<'a> {
-    /// It makes no `SyntaxError`, which would quote the text.
-    pub(crate) fn try_parse_secret_json(&self, latin1: &[u8]) -> JsResult<Option<JsLocal<'a>>> {
-        self.unless_thrown(|| Bun__tryParseSecretJSON(self, &latin1.into()).get())
-    }
 }
 
 /// Mirrors `BunErrorKind` in headers-handwritten.h.

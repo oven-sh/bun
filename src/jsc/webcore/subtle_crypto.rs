@@ -541,10 +541,8 @@ fn wrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let bytes = match key.export(format)? {
         Exported::Bytes(bytes) => bytes,
         // RFC 3394 wraps blocks of 8 bytes.
-        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => {
-            json_web_key::stringify(cx, &jwk, 8)?
-        }
-        Exported::Jwk(jwk) => json_web_key::stringify(cx, &jwk, 1)?,
+        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => json_web_key::stringify(&jwk, 8)?,
+        Exported::Jwk(jwk) => json_web_key::stringify(&jwk, 1)?,
     };
     let Some(params) = params else {
         let wrapped = webcrypto::key_wrap(&wrapping_key, Direction::Encrypt, &bytes)?;

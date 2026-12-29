@@ -215,7 +215,7 @@ template<typename Ropes> struct CommonPieces {
       auto& history = HISTORY(main_cell = owner_of_text(s));
       B is_read = history.flat_sums && history.flat_sums--;
       // Mostly it is the string that grows, which is better off flat.
-      if ((2 * main.length > length && !history.sums_above && flatten(top, main, s, false)) || is_read) return;
+      if ((2 * main.length > length && !history.sums_above && flatten(top, main, s, false)) || (is_read && !BRIDGE.must_share)) return;
     }
     if (s) found.append({ s, main.at, main.length }), covered += main.length;
     for (Piece other : others) search(other, false);
@@ -248,7 +248,9 @@ RARE void make_room_for_sums(void) {
 RARE JSC::JSString* sum_for_engine(P s) {
   if (!is_sum(s) || !StringImpl::isValidLength<char16_t>(LEN(s))) return nullptr;
   InHeap in_heap;
-  if (auto* known = crossed_sums().find(s); known && (known->handle || known->is_read())) return known->handle.get();
+  // A message cannot throw if a limit leaves no room to flatten it.
+  SetForScope sharing(BRIDGE.must_share, lean.is_on && lacks_pages_for(size_when_flat(s)) && is_beyond_limit(size_when_flat(s), spare_room() + HUGE_PAGE));
+  if (auto* known = crossed_sums().find(s); known && (known->handle || (known->is_read() && !BRIDGE.must_share))) return known->handle.get();
   CommonPieces<OwnRopes> pieces({ s, 0, LEN(s) });
   // Each copy between two pieces goes through the sums again.
   if (!pieces.are_most() || pieces.found.size() * pieces.effort > 16ul * LEN(s)) return nullptr;

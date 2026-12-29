@@ -39,7 +39,7 @@ static B becomes_common(P s, u64 length) {
   P owner = owner_of_text(s);
   u64 bytes = length << IS_WIDE(s);
   if (!has_own_characters(owner, DATA(s)) || !suits_common(owner, length)) return false;
-  return SHARING(owner) > REPORTED_CELL || (has_room_in_common(bytes) && (SHARING(owner) || is_picked_for_common(bytes)) && (make_common(owner), true));
+  return SHARING(owner) > REPORTED_CELL || (has_room_in_common(bytes) && (SHARING(owner) || BRIDGE.must_share || is_picked_for_common(bytes)) && (make_common(owner), true));
 }
 
 // To the engine

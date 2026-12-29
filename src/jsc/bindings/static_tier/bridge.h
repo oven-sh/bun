@@ -173,6 +173,7 @@ struct Bridge {
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   // See common_ropes.h.
   struct CrossedSums* crossed_sums { nullptr };
+  B must_share { false };
   HashMap<u64, JSC::Symbol*> symbols;
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;

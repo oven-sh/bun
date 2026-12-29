@@ -106,6 +106,10 @@ const cases = {
       return (program.drop(), [error.name]);
     }
   },
+  ownSum() {
+    const sum = program.text(300, 0) + program.text(300, 1);
+    return [engine.measure(sum), sum.slice(0, 1) + sum.slice(-1)];
+  },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

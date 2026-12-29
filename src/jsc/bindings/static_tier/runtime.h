@@ -525,6 +525,7 @@ static void verify_exit(void);
   if (INSPECTS(THE_REST)) Fast::inspect_end();
   if (FENCING) end_fences();
   if (FINDS_DANGLING) search_dangling();
+  if (program.heap_size && getenv(names.leftovers)) weigh_leftovers("exit");
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (Natives::Loop::beforeExit) Natives::Loop::beforeExit();
@@ -565,6 +566,7 @@ END_UNSANITIZED
 #include "reviews.h"
 #include "scout.h"
 #include "lull.h"
+#include "leftovers.h"
 BEGIN_UNSANITIZED
 #include "census.h"
 #include "doubts.h"

@@ -109,10 +109,12 @@ static void sys_pause(void) {
 }
 static void sys_before_input(void) { Natives::Loop::beforeInput(); }
 OUTLINE void clear_litter(void);
+RARE void weigh_leftovers(const char* occasion);
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);
   doubt_clean_pages();
+  if (program.heap_size && getenv(names.leftovers)) weigh_leftovers("rest");
   // Moving takes memory of its own.
   purge(), collect_between_jobs(FULLY | TIGHTLY), purge(), purge_spans();
   if (outside) outside->purge();

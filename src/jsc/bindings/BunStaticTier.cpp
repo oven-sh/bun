@@ -231,7 +231,7 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
-    char overcommit[32] = "/proc/sys/vm/overcommit_memory";
+    char overcommit[32] = "/proc/sys/vm/overcommit_memory", leftovers[24] = "BUN_STATIC_LEFTOVERS";
 } names;
 static thread_local bool awaitsEngine;
 // The engine cannot start without a few descriptors. With the system library, Natives::Processes keeps those.

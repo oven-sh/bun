@@ -2072,13 +2072,14 @@ impl<'a> Printer<'a, '_> {
     fn print_info(&self, node: &Node) -> Doc<'a> {
         let part = |text: Str| -> Doc<'a> {
             let text = self.str(text);
-            if bun_core::strings::index_of_any(text, b"\\\n\r").is_none() {
+            let has = |byte: u8| bun_core::strings::contains_char(text, byte);
+            if !(has(b'\n') || has(b'\r') || has(b'\\') && self.options.flavor.is_oxfmt()) {
                 return Doc::from(text);
             }
             let mut escaped = Vec::with_capacity(text.len() + 2);
             for &byte in text {
-                // oxfmt: otherwise it would escape what follows it when the output is parsed again.
-                if byte == b'\\' && self.options.flavor.is_oxfmt() {
+                // Otherwise it would escape what follows it when the output is parsed again.
+                if byte == b'\\' {
                     escaped.push(b'\\');
                 }
                 push_without_line_break(byte, &mut escaped);

@@ -1943,6 +1943,20 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each(["prettier", "oxfmt"])("the `;` goes before the comments of an ignored statement: %s", async flavor => {
+    // oxfmt 0.81.0 prints `a   = 1 /* prettier-ignore */;`, where the comment ignores nothing the next time.
+    const rows = [
+      ["a   = 1", " /* prettier-ignore */"],
+      ["b  ( )", " /* comment */ // prettier-ignore"],
+      ["export function c ( ) : void", " /* prettier-ignore */"],
+      ["export import  d = e", " /* prettier-ignore */"],
+    ];
+    const text = rows.map(([code, comments]) => `${code}${comments}\n;[f].g\n`).join("");
+    const result = await format({ "a.ts": text }, [`--flavor=${flavor}`], { reads: ["a.ts"] });
+    expect(result.files["a.ts"]).toBe(rows.map(([code, comments]) => `${code};${comments}\n[f].g;\n`).join(""));
+    expect(result.exitCode).toBe(0);
+  });
+
   test("writes a comment that no printer handles after its statement", async () => {
     // The file used to be rejected with "The formatter failed". Once a printer handles this input's `/* a */`, which
     // would be the right fix, switch to another input that `bun fmt --debug-unprinted-comments <directory> <file>`
@@ -2253,6 +2267,11 @@ describe.concurrent("bun fmt", () => {
         "class A {\n  get;\n  a() {}\n  set;\n  b(c) {}\n  static;\n  d = 1\n}\n",
         "class A {\n  get\n  a() {}\n  set\n  b(c) {}\n  static\n  d = 1\n}\n",
       ],
+      "accessor-without-quotes.ts": [
+        'interface A {\n  "get";\n  a(): B;\n  "set";\n  b(c);\n}\n',
+        "interface A {\n  get;\n  a(): B\n  set;\n  b(c)\n}\n",
+        "interface A {\n  get\n  a(): B\n  set\n  b(c)\n}\n",
+      ],
       "ignored-property.js": [
         'class A {\n  // prettier-ignore\n  a  = 1;\n  "in"() {}\n  b = 2;\n  // prettier-ignore\n  "in"() {}\n}\n',
         'class A {\n  // prettier-ignore\n  a  = 1;\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
@@ -2497,6 +2516,26 @@ describe.concurrent("bun fmt", () => {
       "lang-in-capitals": ['<script LANG="ts">a<b>(c)</script>', '<script LANG="ts">(a < b) > c;</script>'],
       "type-in-a-mustache": ["<script {{a}}><li>b</li></script>", "<script {{a}}><li>b</li>;</script>"],
       "type-from-the-caller": ['<script ...attributes>["a"]</script>', '<script ...attributes>["a"];</script>'],
+      "vbscript": [
+        '<script language="VBScript">a ^ 2 + b</script>',
+        '<script language="VBScript">a ^ (2 + b);</script>',
+      ],
+      "script-in-svg": [
+        "<svg><script>a = b &lt; c</script></svg>",
+        "<svg><script>\n    a = b & lt;\n    c;\n  </script></svg>",
+      ],
+      "url-that-looks-like-a-comment": [
+        '<style>a { b: url(/c/*.png); d: "e   f" {{g}} }</style>',
+        '<style>a { b: url(/c/*.png); d: "e f" {{g}} }</style>',
+      ],
+      "line-comment-behind-a-colon": [
+        '<style lang="scss">a { b:// c\nd; e: {{f}} }</style>',
+        '<style lang="scss">a { b:// c d; e: {{f}} }</style>',
+      ],
+      "lang-from-the-caller": [
+        "<style ...attributes>// a\nb { c: {{d}} }</style>",
+        "<style ...attributes>// a b { c: {{d}} }</style>",
+      ],
       "blanks-in-single-quotes": [
         "<style>a { /* b */ c: 'd   e' {{f}} }</style>",
         "<style>a { /* b */ c: 'd e' {{f}} }</style>",
@@ -2661,6 +2700,12 @@ describe.concurrent("bun fmt", () => {
         '<style   lang="scss">a   { b: url(http://{{c}}) }</style>\n',
         '<style lang="scss">a { b: url(http://{{c}}) }</style>',
       ],
+      "url-in-quotes": ['<style   >a   { b: url( "{{c}}" ) }</style>\n', '<style>a { b: url( "{{c}}" ) }</style>'],
+      "language-of-a-script": [
+        '<script language="JavaScript">a  = 1</script>\n',
+        '<script language="JavaScript">a = 1;</script>',
+      ],
+      "script-behind-svg": ["<svg></svg><script>a  = 1</script>\n", "<svg></svg><script>a = 1;</script>"],
       "keyword-in-a-style": [
         "<style   >.page-break{{a}}   {} {{#b}} {{/b}}</style>\n",
         "<style>.page-break{{a}} {} {{#b}}{{/b}}</style>",
@@ -3325,7 +3370,7 @@ describe.concurrent("bun fmt", () => {
         '# ![a](b "c&#10;d")\n',
         '[a](b "c&#10;&#10;d") [e](f "g\nh&#13;") [i](j "k\n\\&#10;")\n',
         '[a]: b "c&#10;# d"\n',
-        "```a&#10;b c&#13;d\ne\n```\n",
+        "```a&#10;b c\\\\&#13;d\ne\n```\n",
       ];
       const files = Object.fromEntries(texts.map((text, index) => [`${index}.md`, text]));
       expect(await different(files, [])).toEqual([]);

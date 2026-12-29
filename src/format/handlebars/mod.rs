@@ -223,6 +223,7 @@ pub fn format(
         ),
         out: &mut scratch.elements,
         pre_depth: 0,
+        svg_depth: 0,
         stack: Stack::for_tree(),
     };
     printer.template(template);

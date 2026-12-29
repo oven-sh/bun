@@ -1,6 +1,6 @@
 //! The types that take only a few lines each, and the members of interfaces and type literals.
 
-use super::class::type_of_signature_is_a_group;
+use super::class::{is_named_once_unquoted, type_of_signature_is_a_group};
 use super::function_type::{
     write_ts_call_signature_declaration, write_ts_construct_signature_declaration,
     write_ts_method_signature,
@@ -337,7 +337,7 @@ impl<'a> FormatTSSignature<'a> {
             (Semicolons::Always, Some(_)) => write!(f, ";"),
             (Semicolons::Always, None) => write!(f, if_group_breaks(&";")),
             (Semicolons::AsNeeded, None) if self.owner != SignaturesOf::Interface => {}
-            (Semicolons::AsNeeded, _) if self.needs_semicolon() => write!(f, ";"),
+            (Semicolons::AsNeeded, _) if self.needs_semicolon(f) => write!(f, ";"),
             (Semicolons::AsNeeded, Some(_)) => write!(f, if_group_fits_on_line(&";")),
             (Semicolons::AsNeeded, None) => {}
         }
@@ -345,7 +345,7 @@ impl<'a> FormatTSSignature<'a> {
 
     /// Prettier's `shouldPrintSemicolonAfterInterfaceProperty`: without the `;`, what follows would be parsed as the
     /// rest of the property.
-    fn needs_semicolon(&self) -> bool {
+    fn needs_semicolon(&self, f: &Formatter<'a>) -> bool {
         let signature = self.signature;
         if !matches!(signature.as_ast_nodes(), AstNodes::TSPropertySignature(_))
             || signature.ty().is_some()
@@ -358,7 +358,7 @@ impl<'a> FormatTSSignature<'a> {
                 && (key.is("static") || key.is("get") || key.is("set"))
         }) || self.next_signature.is_some_and(|next| {
             matches!(next.as_ast_nodes(), AstNodes::TSCallSignatureDeclaration(_))
-        })
+        }) || is_named_once_unquoted(signature, &[b"static", b"get", b"set"], f)
     }
 }
 

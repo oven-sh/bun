@@ -1,6 +1,7 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { interpreted, run } from "./schedules";
 
 const command = interpreted("jit-fixture.js");
@@ -81,6 +82,11 @@ test.each([
   ["nothing", "", true],
   ["a server", `Bun.serve({ port: 0, fetch: () => new Response() }).unref();`, false],
   ["a UDP socket", `(await Bun.udpSocket({ hostname: "127.0.0.1" })).unref();`, false],
+  [
+    "a channel to a child",
+    `await Bun.spawn([process.execPath, "--version"], { ipc() {}, stdout: "ignore" }).exited;`,
+    false,
+  ],
   ["its standard input", `Bun.stdin.stream().getReader().read();`, false],
 ])("whether busy Threads queue up in a process that has opened %s", async (_, open, queues) => {
   const source = `${open}
@@ -98,7 +104,7 @@ test.each([
         return count;
       }).asyncJoin());
     }
-    console.log((await Promise.all(promises)).sort((a, b) => a - b)[6] <= 3);
+    console.log((await Promise.all(promises)).sort((a, b) => a - b)[6]);
     process.exit();`;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--useJSThreads", "-e", source],
@@ -106,5 +112,7 @@ test.each([
     stdin: "pipe",
     stderr: "pipe",
   });
-  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([`${queues}\n`, "", 0]);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
+  expect(Number(stdout), dependsOnLoad)[queues ? "toBeLessThanOrEqual" : "toBeGreaterThan"](3);
 });

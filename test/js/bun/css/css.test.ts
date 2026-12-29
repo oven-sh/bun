@@ -9346,6 +9346,15 @@ describe("what may follow a pseudo-element", () => {
 
   describe("a rule that browsers drop is not merged with its neighbour", () => {
     minify_test(".a:hover{color:red}.a::after:hover{color:red}", ".a:hover{color:red}.a:after:hover{color:red}");
+    for (const css of [
+      ".a{color:red}.b::placeholder:hover{color:red}",
+      ".b::placeholder:focus{color:red}.a{color:red}",
+      ".a{color:red}.b::cue(v):hover{color:red}",
+      ".a{color:red}form .b::placeholder:not(:hover){color:red}",
+    ]) {
+      minify_test(css, css);
+    }
+    minify_test(".a{color:red}.b:hover::placeholder{color:red}", ".a,.b:hover::placeholder{color:red}");
   });
 
   describe("::marker of ::before and ::after", () => {

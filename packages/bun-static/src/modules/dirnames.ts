@@ -3,7 +3,7 @@
 import type { Origins } from "../origins";
 import { statementsOf } from "../parse";
 import { children, type Node } from "../scope";
-import { findInCode, hasInCode, testForCode } from "../skim";
+import { findInCode, hasInCode } from "../skim";
 import { applyEdits, resolveAlone, type Edit } from "../sloppy";
 import { sectionsOf, type Section } from "./sections";
 
@@ -26,7 +26,7 @@ export function withOwnDirnames(origins: Origins, metafile?: Bun.BuildMetafile) 
   let all: Edit[] = [];
   for (const [name, declarations] of Map.groupBy(findInCode(source, DECLARATION), ([, name]) => name)) {
     if (declarations.length < 2) continue;
-    const sections = sectionsOf(source, metafile, testForCode(source));
+    const sections = sectionsOf(source, metafile);
     const edits: Edit[] = [];
     const taken = new Set(source.match(/__(dir|file)name\d+/g));
     let number = 1;

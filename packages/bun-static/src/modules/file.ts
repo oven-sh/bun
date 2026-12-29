@@ -583,3 +583,5 @@ export function literalOf(value: any): string {
 }
 export const keyOf = (key: string) =>
   key === "__proto__" ? `["__proto__"]` : /^[a-z_$][\w$]*$/i.test(key) ? key : JSON.stringify(key);
+export const readOf = (from: string, key: string) =>
+  keyOf(key) === key ? `${from}.${key}` : `${from}[${JSON.stringify(key)}]`;

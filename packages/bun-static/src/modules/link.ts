@@ -28,6 +28,7 @@ import {
   literalOf,
   memberOf,
   NeedsBundler,
+  readOf,
   setsRequire,
   type File,
   type Import,
@@ -827,7 +828,6 @@ class ModuleLinker {
       this.#usedNamespaces.has(file) ||
       this.#files.some(other => other.requests.some(r => r.kind === "statement" && r.target === file));
     if (file.format === "esm" || !this.#live.has(file) || !isLoaded) return;
-    const read = (from: string, key: string) => (keyOf(key) === key ? `${from}.${key}` : `${from}[${quote(key)}]`);
     const heedsMark = file.format === "cjs" && !isInModulePackage(file.path);
     // Bun runs every getter.
     const hasGetters = (other: File) => other.isOwn && GETTERS.test(other.text);
@@ -855,7 +855,7 @@ class ModuleLinker {
       const has = copy ? `${quote(key)} in ${copy}` : `__isObject(__value) && Object.hasOwn(__value, ${quote(key)})`;
       const value =
         copy || key !== "default"
-          ? read(copy || "__value", key)
+          ? readOf(copy || "__value", key)
           : heedsMark
             ? `${has} && __value.__esModule${this.#requiresModules ? " && !__marked.includes(__value)" : ""} ? __value.default : __value`
             : "__value";
@@ -1029,7 +1029,7 @@ class ModuleLinker {
     const [names, module] = [this.#names, `__module(${quote(host.path)})`];
     const members = [...new Set([...namesOf(host), "default"])].sort().map(key => {
       const copy = keys.has(key) && names.resolve(host, key).candidates[0].name;
-      return [keyOf(key), copy || (key === "default" ? module : `${module}.${key}`)];
+      return [keyOf(key), copy || (key === "default" ? module : readOf(module, key))];
     });
     const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
     for (const file of [host, ...others]) names.namespaces.delete(file);
@@ -1044,7 +1044,7 @@ class ModuleLinker {
     for (const members of hosts.flatMap(file => this.#names.members.get(file) ?? []))
       for (const [key, { name }] of members)
         if (this.#isReplaced(host, key) && members.delete(key))
-          copies.push(`${this.#declare(name)} = __module(${quote(host.path)}).${key};`);
+          copies.push(`${this.#declare(name)} = ${readOf(`__module(${quote(host.path)})`, key)};`);
     if (making) copies.push(making);
     if (!copies.length && !patched) return;
     const isCopied = this.#declare(this.#names.nameFor(host, "copied"));
@@ -1062,7 +1062,7 @@ class ModuleLinker {
       const hosts = changed.delete(hostName(file)) ? this.#hostsLike(file) : [];
       if (hosts.length) (this.#copyReplaced(hosts), targets.add(hosts[0]));
       const clauses = Array.from(members.get(file) ?? [], ([key, { name }]) =>
-        key === "default" ? name : `{ ${key} as ${name} }`,
+        key === "default" ? name : `{ ${keyOf(key) === key ? key : quote(key)} as ${name} }`,
       );
       if (namespaces.has(file) && file.path === "bun") clauses.push(namespaces.get(file)!.name);
       else if (namespaces.has(file)) clauses.push(`* as ${namespaces.get(file)!.name}`);

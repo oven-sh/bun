@@ -15,12 +15,14 @@ const membersIn = (text: string) =>
 /** For what the bundler has made of that file. The source map stays true. */
 export function withCountedMembers(text: string, path: string) {
   if (!text.includes(UNCOUNTED) || loaderOf(path) === "js") return text;
+  const bundled = membersIn(text);
+  if (!bundled.size) return text;
   const options = { loader: loaderOf(path), target: "bun", inline: true, define, logLevel: "error" } as const;
   const loaded = membersIn(
     new Bun.Transpiler({ ...options, ...MACROS, ...WITH_MODE }).transformSync(readFileSync(path)),
   );
   const edits: Edit[] = [];
-  for (const [key, members] of membersIn(text)) {
+  for (const [key, members] of bundled) {
     const values = loaded.get(key)?.map(([, , value]) => value) ?? [];
     for (const [n, { 1: name, 2: value, 3: member, indices }] of members.entries()) {
       if (value !== "undefined" || !values.some(other => !isNaN(+other))) continue;

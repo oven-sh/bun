@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { IMPORTS_STREAMS } from "../src/bundle";
 import { COMMON_JS_ENTRY } from "../src/loader";
+import { UNCOUNTED } from "../src/modules/enums";
 import { MODE } from "../src/modules/file";
 import { HIDDEN, PRIVATE } from "../src/scope";
 import { hasTier } from "./tier";
@@ -24,6 +25,9 @@ const ORDER = 'process.nextTick(() => console.log("tick")), queueMicrotask(() =>
 const FILE = "two\u2028lines.json";
 const FILES = {
   [FILE]: "1",
+  "enum.txt": "some words " + UNCOUNTED,
+  "heading.txt": "first\nawait it\n// heading.txt\nlast",
+  "quoted.mjs": 'import { "a b" as name } from "node-fetch"; name.length;',
   "count.cjs": "module.exports = Object.keys(require.cache).length && module.children.length;",
 };
 const PROGRAMS: Record<string, string> = {
@@ -69,13 +73,18 @@ const PROGRAMS: Record<string, string> = {
   "the comment for CommonJS": `import { Readable } from "node:stream"; console.log(typeof Readable, "${COMMON_JS_ENTRY}"); ${ORDER}`,
   "the comment for a namespace": `const text = '__module("os")/*namespace*/;'; console.log(text);`,
   "the name of a file": `import data from ${quote("./" + FILE)}; import count from "./count.cjs"; console.log(data, count);`,
+  "a text that is like an enum": `import text from "./enum.txt"; console.log(text);`,
+  "a text with the heading of a file": `import text from "./heading.txt"; console.log(text);`,
+  "a quoted name of an import": `await import("./quoted.mjs").catch(() => console.log("missing"));`,
   "an export of WebAssembly": `${START}
     const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0,
       7, ${KEYS[3].length + 4}, 1, ${KEYS[3].length}, ${[...Buffer.from(KEYS[3])]}, 0, 0, 10, 6, 1, 4, 0, 65, 7, 11]);
     console.log(...Object.keys(new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports));`,
 };
 
-describe.skipIf(!hasTier).each(["", "--without=closed", "--without=inference", "--sealed"])(
+describe
+  .skipIf(!hasTier)
+  .each(["", "--without=closed", "--without=inference", "--without=inference,linker", "--sealed"])(
   "strings are kept %s",
   flag => {
     test.concurrent.each(Object.keys(PROGRAMS))(

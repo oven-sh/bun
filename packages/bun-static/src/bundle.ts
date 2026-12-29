@@ -50,6 +50,7 @@ import {
   MAX_BLANK_DATA,
   MODE,
   NeedsBundler,
+  readOf,
   READS_MODE,
   SOURCE_PHASE,
   transpile,
@@ -1290,14 +1291,15 @@ function variablesFor(s: Node, open: boolean, isCopy: (namespace: string, module
   return s.specifiers.map(({ type, local: { name }, imported }: Node) => {
     // Only this one has a default that is not itself.
     const byDefault = s.source.value === "bun:sqlite" ? "Database" : undefined;
-    const member = (imported?.name ?? "default") === "default" ? byDefault : imported.name;
+    const key = imported?.name ?? imported?.value ?? "default";
+    const member = key === "default" ? byDefault : key;
     if (type === "ImportNamespaceSpecifier") {
       const mark = isBuiltin(s.source.value) ? "/*namespace*/" : "";
       return `const ${name}=${isCopy(name, s.source.value) ? `(m=>({...m,default:m${byDefault ? `.${byDefault}` : ""}}))(${module})` : module}${mark};`;
     }
     return open && member && isHostData(s.source.value, member)
-      ? `let ${name};__later(()=>{${name}=${module}.${member}});`
-      : `const ${name}=${module}${member ? `.${member}` : ""};`;
+      ? `let ${name};__later(()=>{${name}=${readOf(module, member)}});`
+      : `const ${name}=${member === undefined ? module : readOf(module, member)};`;
   });
 }
 

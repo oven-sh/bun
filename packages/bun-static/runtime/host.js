@@ -1074,7 +1074,9 @@ function serveThen(o, name, id, isLate) {
         isJob ? earlyJobs : -1,
       );
     } catch (error) {
-      if (!isJob && !isLate) throw error;
+      // The stack may still be nearly full. A settled promise is looked at again when it next crosses.
+      if (!isJob && isLate) return;
+      if (!isJob) throw error;
       // The call that passed the promise is over, so only what waits for the copy hears that the value cannot cross.
       const isHandled = o.$$handled === true || replacesCopy || o.$$state === FULFILLED;
       engine("settle", name, isHandled, false, reasonFor(error), isJob ? earlyJobs : -1);

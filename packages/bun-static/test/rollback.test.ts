@@ -109,6 +109,7 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
       "next call 2",
       "rejected Maximum call stack size exceeded.",
       "after an overflow 2",
+      "fulfilled",
       "timer",
     ],
   });

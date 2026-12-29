@@ -2,8 +2,14 @@
 import vm from "node:vm";
 import { attempt } from "./room.mjs";
 
-const { call, count, wait } = vm.runInThisContext(`/* bun:jsc */ ({
+const { call, callDeeply, count, wait } = vm.runInThisContext(`/* bun:jsc */ ({
   call: f => f(),
+  callDeeply(f, times) {
+    (function descend() {
+      try { descend(); } catch {}
+      if (times-- > 0) f();
+    })();
+  },
   count: (...all) => all.length,
   wait: promise => promise.then(() => "fulfilled", error => "rejected " + (error.message ?? error)),
 })`);
@@ -37,4 +43,16 @@ let hasCrossed = false;
   }
 })();
 attempt("after an overflow", () => count(1, Promise.resolve(2)));
+
+// These values only fail to cross as long as the stack is full.
+const promises = [];
+callDeeply(() => {
+  const { promise, resolve } = Promise.withResolvers();
+  try {
+    (promises.push(promise), count(promise));
+  } finally {
+    resolve(Object.assign(new Date(), { a: 1 }));
+  }
+}, 1500);
+console.log(...new Set(await Promise.all(promises.map(promise => wait(promise)))));
 setTimeout(() => console.log("timer"), 1);

@@ -96,6 +96,7 @@ const notesErrorsOfHttp2: Patch[] = [
 ];
 /** See kStaticNet in net.ts and http2.ts. */
 const FOR_TLS = `{
+  key: Symbol.for("::bunStaticNet::"),
   kclosed,
   kReadError,
   kSessionAccepted,
@@ -178,6 +179,11 @@ export const patches: Area["patches"] = {
     [
       /^function closeWithTLSSocket\(.*\n.*/m,
       `$& if ($prelude.isHost(tlsSocket)) return require("./adoption").closeWithTLSSocket(self, raw);`,
+    ],
+    // A server's TLSSocket over a socket of the engine is the engine's, which has private symbols of its own.
+    [
+      "initAcceptedTLSSocket(this, socket)",
+      `$prelude.isHost(socket) ? require("./handles").acceptInEngine(this, socket) : $&`,
     ],
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],

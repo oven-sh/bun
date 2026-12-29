@@ -2143,6 +2143,8 @@ BINDING(watchSources) {
 BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), Bun__showLoadedModulesToStaticTier(realm), JSC::jsUndefined(); }
 extern "C" JSC::EncodedJSValue Bun__networkSymbolForStaticTier(JSC::JSGlobalObject*, const String& name);
 BINDING(networkSymbol) { return JSValue::decode(Bun__networkSymbolForStaticTier(realm, ARGUMENT(0).getString(realm))); }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__copySecureContext(JSC::JSGlobalObject*, JSC::EncodedJSValue options, bool isPrivate, bool hasDefaultCA);
+BINDING(copySecureContext) { return JSValue::decode(Bun__StaticTier__copySecureContext(realm, JSValue::encode(ARGUMENT(0)), ARGUMENT(1).isTrue(), ARGUMENT(2).isTrue())); }
 // Whether one of Bun's modules has called the function that asks.
 BINDING(isCalledByModule) {
   u32 count = 0;
@@ -2235,7 +2237,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry) X(isLoopAlive)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
-  X(addedKeys) X(release) X(releaseBytes)
+  X(addedKeys) X(release) X(releaseBytes) X(copySecureContext)
 #undef X
   return binding;
 }

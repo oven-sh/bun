@@ -408,7 +408,8 @@ const kStaticNet = Symbol.for("::bunStaticNet::");
 const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
 // As in net.ts.
 function staticNetOf(stream) {
-  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  const found = isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  return found?.key === kStaticNet ? found : undefined;
 }
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 let util; // lazy node:util (only needed for the custom inspect output)

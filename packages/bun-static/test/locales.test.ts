@@ -8,7 +8,7 @@ const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: 
 const LOCALES =
   "en en-US en-GB en-IN de de-CH fr fr-CA es pl ru uk sv da cs tr az lt el ar he fa hi th ja ko zh zh-TW vi pt-BR cy bo am";
 const ZONES =
-  "UTC Asia/Tokyo America/New_York Europe/Dublin Australia/Lord_Howe Asia/Calcutta asia/tokyo GMT GMT0 GMT+3 Etc/GMT Etc/Greenwich Etc/GMT-5 EST5EDT JST-9 Nowhere/Land";
+  "UTC Asia/Tokyo America/New_York Europe/Dublin Australia/Lord_Howe Asia/Calcutta asia/tokyo GMT GMT0 GMT+3 Etc/GMT Etc/Greenwich Etc/GMT-5 EST5EDT JST-9 Nowhere/Land :europe/berlin right/asia/tokyo asia/calcutta japan gmt est5edt cet-1cest SystemV/PST8";
 const PROGRAMS = {
   collators: `const words = ["a", "B", "\\xe4", "z", "ch", "h", "cote", "c\\xf4te", "cot\\xe9", "a-b", "ab", "a10", "a9", "\\u0131", "I", "\\u044f", "\\u03b1", "\\u05d0", "\\u3042", "\\u4e00", "\\u1200", "_"];
 for (const locale of locales)

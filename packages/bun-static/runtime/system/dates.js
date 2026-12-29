@@ -9,9 +9,7 @@ let zone;
 function hostZone() {
   if (zone === undefined) {
     zone = $sys.icuHostZone() ?? "";
-    // A pattern that matches would change RegExp.$1 for the program.
-    if (/^(?!UTC$|[A-Z]\w+\/)/.test(zone)) zone = "";
-    else $prelude.namesZone();
+    if (zone) $prelude.namesZone();
   }
   if (zone && !$prelude.hasOtherZone()) return zone;
 }

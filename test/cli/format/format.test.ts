@@ -3961,6 +3961,11 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test("control characters in a GraphQL string stay escaped", async () => {
+    const result = await format({}, ["--stdin-filepath=a.graphql"], { stdin: '{ a(b: "\\b\\f\\u0000\\t\\u00e9") }' });
+    expect(result.raw).toBe('{\n  a(b: "\\b\\f\\u0000\té")\n}\n');
+  });
+
   // `Bun.YAML.parse` skips the space and reads `|2`, `>2`, `|-` and `|2-`. Prettier 3.9.9 and oxfmt 0.72 reject these
   // too.
   test.each([
@@ -13222,6 +13227,12 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     const result = await format({}, [...range, `--stdin-filepath=${name}`], { stdin: marked.replace(/[«»]/g, "") });
     expect(result.raw).toBe(printed);
     expect(result.exitCode).toBe(0);
+  });
+
+  test.each(["a.js", "a.cjs", "a.ts", "a.cts"])("an `await` in a range of %s with oxfmt's parser", async name => {
+    const flags = ["--flavor=oxfmt", "--range-start=23", "--range-end=36", `--stdin-filepath=${name}`];
+    const result = await format({}, flags, { stdin: "async function a() {\n  await  [b, c];\n}\n" });
+    expect(result.raw).toBe("async function a() {\n  await [b, c];\n}\n");
   });
 
   // Prettier prints `(await)[(b, c)];`.

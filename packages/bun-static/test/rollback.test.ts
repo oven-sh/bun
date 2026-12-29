@@ -65,6 +65,17 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
       "kept true",
     ],
   });
+  check("as the program reads it leaves no symbol or object behind", "symbols", [OPEN, PARTS], {
+    "": [
+      `fill ${FULL}`,
+      // The registry has two tables, and either may be the first to be full.
+      expect.stringMatching(`^reply (first|${FULL})$`),
+      ...Array(4).fill("request caught Out of memory"),
+      "reply true",
+      "request second,later,second,end",
+      "true s5000",
+    ],
+  });
   check("loses nothing that only crosses once", "news", [OPEN, PARTS], {
     ...eitherWay("objects", threw => [...Array(4).fill(`object ${threw}`), "true"]),
     ...eitherWay("buffers", threw => [`buffer ${threw}`, "true"]),

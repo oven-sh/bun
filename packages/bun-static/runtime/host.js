@@ -312,6 +312,16 @@ function receive() {
   if (tag === Tag.HOST_LARGE) sweepAt = 0;
   return ownerOf(handleFor(id, tag === Tag.HOST_FUNCTION));
 }
+/** Passes over what is left of the engine's message, if anything. Only a sweep of their handles lets go of its objects. */
+function skipMessage() {
+  "use reserve";
+  "use shared";
+  "use rare";
+  while ($c_host_skip_to_handle()) {
+    const tag = takeInteger();
+    handleFor(takeInteger(), tag === Tag.HOST_FUNCTION);
+  }
+}
 const receiveGift = kind => (kind <= Gift.RECORD ? receiveHolder(kind) : receiveOtherGift(kind));
 function receiveOtherGift(kind) {
   "use reserve";
@@ -324,6 +334,8 @@ function receiveOtherGift(kind) {
   }
   if (kind === Gift.MORE) return ($c_host_take_more(+!!__mentions.writesInEngine), receive());
   if (kind >= Gift.DEEP) {
+    // An earlier gift may have been cut.
+    if (kind === Gift.DEEP && giftHolders.length) ($truncate(giftHolders, 0), $truncate(missingMembers, 0));
     const holder = receiveHolder(takeInteger());
     ($push(giftHolders, holder), $push(missingMembers, takeInteger()));
     return (kind === Gift.DEEP && receiveDeepMembers(), holder);
@@ -675,6 +687,7 @@ function awaitEngine() {
       }
       send(result);
     } catch (error) {
+      skipMessage();
       if (!owesReply) throw error;
       // The error itself could not cross either.
       ($c_host_drop_message(), $c_host_text("refuse"));
@@ -691,9 +704,13 @@ const readsAtOnce = (handle, key) =>
 function takeRead() {
   "use reserve";
   "use shared";
-  const value = receive();
-  (handleCount < sweepAt || sweepTables(), $c_host_end_message());
-  return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+  try {
+    const value = receive();
+    (handleCount < sweepAt || sweepTables(), $c_host_end_message());
+    return __open && hasNewArrivals() ? (loadArrivals(), ourVersionOf(value)) : value;
+  } catch (error) {
+    throw (skipMessage(), error);
+  }
 }
 const HOST_WORD = new Uint8Array(8);
 /** An element of an array of BigInts, or undefined. */

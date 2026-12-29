@@ -300,19 +300,25 @@ static void each_malloc_block(auto visit) {
 
 // Of a string of the engine. Only one value is listed for all blocks of a size, so such a constant would hide the others, or count with them.
 static UNSANITIZED bool is_hash_or_text(P block, u64 at, u64 size) {
-  if (at < 16) return false;
-  struct { u32 references, length; u64 characters; } own = { 0, UNTYPED(u32, block + 4), UNTYPED(u64, block + 8) }, owner;
+  struct [[gnu::packed]] Head { u32 hash, references; u64 characters; u32 length; };
+  static_assert(offsetof(Head, hash) == WTF::StringImpl::hashAndFlagsOffset() && offsetof(Head, characters) == WTF::StringImpl::dataOffset());
+  static_assert(offsetof(Head, length) == WTF::StringImpl::lengthMemoryOffset());
+  if ((at && at < 16) || size < sizeof(Head)) return false;
+  Head own = { UNTYPED(u32, block), 0, UNTYPED(u64, block + 8), UNTYPED(u32, block + 16) };
   // A WTF::StringImpl that is followed by its characters.
-  if (own.characters == (u64)block + 20) return at < 20ul + own.length;
+  if (own.characters == (u64)block + sizeof own) return at < sizeof own + own.length;
   // The buffer of a WTF::CString has its length there.
   if (u64 end = 16; own.characters < size - 16) {
     while (end < size && isASCIIPrintable(block[end])) end++;
-    return at < end && end == 16 + own.characters && !block[end];
+    return at && at < end && end == 16 + own.characters && !block[end];
   }
-  // A symbol or a substring, whose characters are among those of its owner. In any other block, that address may not be readable.
-  if (at != 16 || size < 32 || block[16] % 4u != WTF::StringImpl::BufferSubstring) return false;
-  iovec to = { &owner, sizeof owner }, from = { (P)UNTYPED(u64, block + 24), sizeof owner };
-  return process_vm_readv(getpid(), &to, 1, &from, 1, 0) == sizeof owner && own.length <= owner.length && own.characters - owner.characters < 2ul * owner.length;
+  // The characters of a literal, a symbol or a substring are elsewhere. In any other block, that address may not be readable.
+  char16_t text[512];
+  B is_narrow = own.hash & WTF::StringImpl::flagIs8Bit();
+  iovec to = { text, own.length * (is_narrow ? 1ul : 2ul) }, from = { (P)own.characters, to.iov_len };
+  if (at || to.iov_len > sizeof text || process_vm_readv(getpid(), &to, 1, &from, 1, 0) != (i64)to.iov_len) return false;
+  StringView view = is_narrow ? StringView(std::span((const Latin1Character*)text, own.length)) : StringView(std::span<const char16_t>(text, own.length));
+  return view.hash() == own.hash >> WTF::StringHasher::flagCount;
 }
 
 // For BUN_STATIC_STALE: where there still is an address in a cell that has left. See "Stress" in DEVELOPING.md.

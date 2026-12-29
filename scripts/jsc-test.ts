@@ -17,7 +17,7 @@ const usage = `usage: bun run jsc:test [filter] [options] [--<option of scripts/
 
   filter            Part of a test's name. For JSTests a regular expression, for names like stress/big-int-mod.js.ftl-eager.
                     One that starts with its collection (stress/, modules.yaml/) is faster, and looks only there
-  --suite=<a,b>     JSTests, testaot, testb3, testair, testmasm, testFFI, TestWTF, checks (generators, machine code).
+  --suite=<a,b>     JSTests, testaot, testb3, testair, testmasm, testFFI, TestWTF, checks (sources, machine code).
                     The default is all of them, or JSTests with a filter
   --skip=<a,b>      Not these suites
   --quick           JSTests in a few of their modes, without the slow ones
@@ -198,7 +198,7 @@ async function checkSymbols(executable: string): Promise<void> {
   );
 }
 
-async function checkGenerators(): Promise<void> {
+async function checkSources(): Promise<void> {
   const bun = findBun(process.platform === "darwin" ? "darwin" : "linux");
   await step("syntax and imports of the generators that no build runs", async () => {
     const jsc = join(repo, jscTreePath, "Source", "JavaScriptCore");
@@ -210,6 +210,9 @@ async function checkGenerators(): Promise<void> {
   await step("offlineasm's signing", () => runTool(bun, "aot/test-offlineasm-signing.ts"));
   await step("offlineasm's BTI", () => runTool(bun, "aot/test-offlineasm-bti.ts"));
   await step("the TypeScript generators against the Ruby ones", () => runTool(bun, "compare-jsc-generators.ts"));
+  await step("functions in static tables", () => runTool(bun, "aot/check-function-rows-of-static-tables.ts"));
+  await step("removable definitions", () => runTool("python3", "aot/check-removable-definitions.py"));
+  await step("built-in names are static atoms", () => runTool(bun, "check-built-in-names-are-static-atoms.ts"));
 }
 
 async function checkMachineCode(build: TestedBuild): Promise<void> {
@@ -265,7 +268,7 @@ async function buildAndTest(): Promise<void> {
   await lockBuildDir(tests, console.log);
   console.log(`--- Checking the tests out in ${jscTestsPath}`);
   checkOutTests(tests);
-  if (names.includes("checks") && !values["build-only"]) await checkGenerators();
+  if (names.includes("checks") && !values["build-only"]) await checkSources();
 
   if (!values["no-build"]) {
     const targets = [...new Set(names.flatMap(name => suites[name]?.programs ?? ["jsc"]))];

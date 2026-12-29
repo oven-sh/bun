@@ -465,7 +465,7 @@ function emitJscPrograms(
           : prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
       const emit = () =>
         cxx(n, cfg, src, {
-          flags: [...program.cxxflags, ...(program.flagsOf?.(src) ?? [])],
+          flags: program.cxxflags,
           orderOnlyInputs,
           ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
         });

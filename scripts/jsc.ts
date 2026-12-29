@@ -132,10 +132,12 @@ function report(clone: string, from: string, to: string): void {
   const changed = git(clone, ["diff-tree", "-r", "-z", "--name-only", from, to]).split("\0").filter(Boolean);
   const isCMake = (path: string) =>
     path.startsWith("Source/cmake/") ||
-    (isVendored(path) && /\/(CMakeLists\.txt|PlatformJSCOnly\.cmake|AOT\.cmake)$/.test(path));
+    (isTaken(path) && /\/(CMakeLists\.txt|PlatformJSCOnly\.cmake|AOT\.cmake)$/.test(path));
   const cmake = changed.filter(isCMake);
   if (cmake.length > 0) {
-    console.log("scripts/build/deps/webkit.ts restates WebKit's flags, options and generator commands by hand. Read:");
+    console.log(
+      "scripts/build/{deps/webkit,jsc-tests}.ts restate WebKit's flags, options and generator commands by hand. Read:",
+    );
     console.log(`  git -C ${clone} diff ${from} ${to} -- ${cmake.join(" ")}`);
   }
   const rest = changed.filter(path => !isTaken(path) && !isCMake(path));

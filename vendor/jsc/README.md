@@ -36,7 +36,7 @@ None of these has assertions. A harmless row of "structures decoded behind calls
 
 ## Generators
 
-The build runs TypeScript ports of upstream's Ruby generators. Under `Source/JavaScriptCore` they are `offlineasm/*.ts`, `generator/*.ts`, `b3/air/opcode_generator.ts`, `Scripts/generate-web-preference-options.ts` (for WTF's `GeneratePreferences.rb`) and, for GCC, `Scripts/postprocess-asm.ts` and `Scripts/resolve-asm-file-conflicts.ts`.
+The build runs TypeScript ports of upstream's Ruby generators. Under `Source/JavaScriptCore` they are `offlineasm/*.ts`, `generator/*.ts`, `b3/air/opcode_generator.ts`, `Scripts/generate-web-preference-options.ts` (for WTF's `GeneratePreferences.rb`) and, for GCC, `Scripts/postprocess-asm.ts` and `Scripts/resolve-asm-file-conflicts.ts`. Under `Source/WTF` it is `Scripts/GenerateAtomStrings.ts`, which reads only as much of YAML as `wtf/text/AtomStrings.yaml` uses.
 
 The Ruby stays, so that upstream's changes merge. **A change to it does nothing until it is made in the `.ts` too**, except in `bytecode/BytecodeList.rb` and the `DSL::types` of `generator/main.rb`, which are read as data. `bun vendor/jsc/Tools/Scripts/compare-jsc-generators.ts` (needs `ruby`, no build) fails where their outputs differ, and so does `--suite=checks`. Neither compares the ARM64E, RISCV64 and C_LOOP backends or the two scripts for GCC.
 
@@ -52,6 +52,8 @@ bun run jsc:patch main..HEAD > a.patch  # commits of this repository, for `git a
 `jsc:merge` and `jsc:apply` stage a three-way merge and commit nothing. Resolve conflicts as usual, or give up with `git reset --merge`. The next merge starts from `upstream.json`, so the result can be squashed.
 
 `Source/cmake` is not here: `scripts/build/deps/webkit.ts` restates it by hand, and both commands print the diff to carry over. [`upgrade-webkit.md`](../../.claude/commands/upgrade-webkit.md) has the whole procedure.
+
+After an upstream merge, `bun vendor/jsc/Tools/Scripts/aot/check-function-rows-of-static-tables.ts` (no build; also in `--suite=checks`) names each method that upstream has moved from `finishCreation()` into a static table, where the first read adds it.
 
 ## oven-sh/WebKit
 

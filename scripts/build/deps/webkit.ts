@@ -2084,7 +2084,7 @@ function jscGroup(
           // Unrolling loops whose trip count is not known adds 2% to this code and no speed. Under ThinLTO loops are
           // unrolled in the link, so this counts where the objects are machine code.
           if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
-          // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
+          // CI's build of vendor/jsc ships, and must not define it: `--aot-testing=MisstateFact` is known to local builds alone.
           if (
             !(cfg.ci && cfg.vendoredJsc) &&
             (bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp")
@@ -2139,8 +2139,6 @@ export interface JSCProgram {
   /** The text of those of `sources` that configure makes up. */
   files: Record<string, string>;
   cxxflags: string[];
-  /** What one source is compiled with on top of `cxxflags`. */
-  flagsOf?: (source: string) => string[];
   ldflags: string[];
   libs?: string[];
   /** Crates of bun that it links. */

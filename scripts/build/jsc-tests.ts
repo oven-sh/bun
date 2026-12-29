@@ -1,7 +1,7 @@
 /** `--jsc-tests=on`: what the graph has only for scripts/jsc-test.ts, which checks the engine's tests out first. */
 
 import { existsSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { evaluateCMake } from "./cmake.ts";
 import type { Config } from "./config.ts";
 import type { JSCProgram } from "./deps/webkit.ts";
@@ -57,7 +57,6 @@ export function withWtfTests(cfg: Config, program: JSCProgram): JSCProgram {
         w => `-Wno-${w}`,
       ),
     ],
-    flagsOf: source => (basename(source) === "ScopedLambda.cpp" ? ["-fno-elide-constructors"] : []),
     pch: [{ header: join(tests, "Helpers", "TestWebKitAPIPrefix.h"), files: /\/TestWebKitAPI\// }],
   };
 }

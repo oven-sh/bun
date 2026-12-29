@@ -151,10 +151,13 @@ test.concurrent(
       "JSTests/theirs.js": "theirs\n",
       "Source/WebCore/Node.cpp": "edited\n",
       "Source/cmake/Flags.cmake": "flags\n",
+      "Tools/TestWebKitAPI/CMakeLists.txt": "flags\n",
     });
     expect(await r.jsc("merge", "main")).toEqual({
       ...succeeded,
-      stdout: expect.stringContaining(`diff ${r.first} ${commit} -- Source/cmake/Flags.cmake\n`),
+      stdout: expect.stringContaining(
+        `diff ${r.first} ${commit} -- Source/cmake/Flags.cmake Tools/TestWebKitAPI/CMakeLists.txt\n`,
+      ),
     });
     expect(read(r.vendor)).toEqual({
       [vm]: text("ours", "theirs"),
@@ -373,7 +376,9 @@ test.concurrent.skipIf(isWindows)(
     write(r.vendor, { "Tools/Scripts/compare-jsc-generators.ts": `console.log("they differ"); process.exit(1);\n` });
     expect(await r.jscTest("--suite=checks")).toEqual({
       stdout: expect.stringContaining("\nthey differ\n"),
-      stderr: expect.stringMatching(/^Failed: .*the TypeScript generators against the Ruby ones/m),
+      stderr: expect.stringMatching(
+        /^Failed: .*the TypeScript generators against the Ruby ones, functions in static tables, removable definitions, built-in names are static atoms/m,
+      ),
       exitCode: 1,
     });
   },

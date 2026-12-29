@@ -11,6 +11,7 @@ JSC::AOT::Object::tryCreateCopyOfFields      # collections are deferred, and the
 JSC::AOT::Object::tryCreateCopyOfFieldsAndExtraProperties    # the same
 JSC::AOT::tryCopyAsOrdinaryObject            # the source is alive and keeps its Structure, and nothing in front of the DeferGC allocates
 operationAOTPrivateDefine                    # JSObject::putDirectInternal(): the object keeps the Structure before until the one behind is set
+operationAOTDidCreateFieldAt                 # collections are deferred throughout, and the ID is only spilled: it is loaded again behind the write barrier
 JSC::AOT::PropertyCaches::didFinishCollection    # runs at the end of a collection
 JSC::AOT::Modules::makeTableOfCapturedFields # the realm holds the Structure of objects without a prototype
 llint_slow_path_get_by_val                   # the base is alive and keeps its Structure

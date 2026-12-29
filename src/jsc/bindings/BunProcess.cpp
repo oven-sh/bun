@@ -958,6 +958,7 @@ extern "C" void Process__dispatchOnExit(Zig::GlobalObject* globalObject, uint8_t
     }
 
     auto* process = globalObject->processObject();
+    publicationFence();
     if (exitCode > 0)
         process->m_isExitCodeObservable = true;
     dispatchExitInternal(globalObject, process, exitCode);
@@ -2738,6 +2739,7 @@ JSC_DEFINE_CUSTOM_GETTER(processExitCode, (JSC::JSGlobalObject * lexicalGlobalOb
         return JSValue::encode(jsUndefined());
     }
 
+    subscriptionFence();
     return JSValue::encode(jsNumber(Bun__getExitCode(process->globalObject()->bunVM())));
 }
 
@@ -2761,9 +2763,10 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
         Bun::V::validateInteger(throwScope, lexicalGlobalObject, code, "code"_s, jsUndefined(), jsUndefined(), &exitCodeInt);
         RETURN_IF_EXCEPTION(throwScope, false);
 
-        process->m_isExitCodeObservable = true;
         void* ptr = process->globalObject()->bunVM();
         Bun__setExitCode(ptr, static_cast<uint8_t>(exitCodeInt % 256));
+        publicationFence();
+        process->m_isExitCodeObservable = true;
     }
     return true;
 }

@@ -323,7 +323,8 @@ pub struct VirtualMachine {
     pub preload_hash: Cell<u32>,
     /// True if `load_preloads` kept the preload list for a reload that was deferred while it ran.
     pub preloads_kept_for_reload: Cell<bool>,
-    pub has_patched_run_main: Cell<bool>,
+    pub is_in_preload_for_threads: bun_core::AtomicCell<bool>,
+    pub has_patched_run_main: bun_core::AtomicCell<bool>,
 
     pub transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore,
 
@@ -3082,7 +3083,8 @@ impl VirtualMachine {
             is_driven_by_event_loop_alone: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
-            has_patched_run_main: Cell::new(false),
+            is_in_preload_for_threads: bun_core::AtomicCell::new(false),
+            has_patched_run_main: bun_core::AtomicCell::new(false),
             transpiler_store: crate::runtime_transpiler_store::RuntimeTranspilerStore::init(),
             after_tick: Cell::new(AfterTick::empty()),
             remap_stack_frames_mutex: bun_threading::Mutex::new(),
@@ -3403,7 +3405,7 @@ impl VirtualMachine {
 
     fn load_main_after_preloads(&self) -> crate::CrateResult<&JSInternalPromise> {
         // Check if Module.runMain was patched.
-        if self.has_patched_run_main.get()
+        if self.has_patched_run_main.load()
             && matches!(
                 self.main_entry_point.get(),
                 MainEntryPoint::File | MainEntryPoint::Compiled | MainEntryPoint::OutsideExecutable
@@ -4497,9 +4499,16 @@ impl VirtualMachine {
         Ok(rejected)
     }
 
+    /// Also on a `Thread`, whose own VM runs no preloads.
+    pub fn is_realm_in_preload(&self) -> bool {
+        // SAFETY: the field is atomic.
+        unsafe { self.root_vm() }.is_in_preload_for_threads.load()
+    }
+
     /// Returns whether the list had been kept for this run.
     pub fn end_preloads(&self) -> bool {
         self.is_in_preload.set(false);
+        self.is_in_preload_for_threads.store(false);
         crate::compiled_program::did_run_preloads(self.global());
         self.preloads_kept_for_reload.take()
     }
@@ -5649,7 +5658,7 @@ impl VirtualMachine {
         self.entry_point_result.cjs_set_value.set(false);
         self.entry_point_result.evaluated_as_cjs.set(false);
         self.set_pending_internal_promise(None);
-        self.has_patched_run_main.set(false);
+        self.has_patched_run_main.store(false);
         self.set_main(None);
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.unhandled_error_counter.set(0);

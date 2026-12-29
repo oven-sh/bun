@@ -523,6 +523,7 @@ fn load_preloads(
 ) -> bun_jsc::CrateResult<&JSInternalPromise> {
     let global = vm.global();
     vm.is_in_preload.set(true);
+    vm.is_in_preload_for_threads.store(true);
     bun_jsc::compiled_program::will_run_preloads(global);
     // An executable whose trimming removed the resolver refuses preload scripts.
     bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)

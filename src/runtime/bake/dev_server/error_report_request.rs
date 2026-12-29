@@ -125,7 +125,10 @@ impl ErrorReportRequest {
 
             // Get and cache the parsed source map
             let parsed = parsed_source_maps.entry(id).or_insert_with(|| {
-                let parsed = dev.source_maps.get_parsed_source_map(id);
+                // The URL of a route's script also holds the route index, its key does not.
+                let route_key = SourceMapKey::init(id.get() & !u64::from(u32::MAX));
+                let parsed = (dev.source_maps.get_parsed_source_map(id))
+                    .or_else(|| dev.source_maps.get_parsed_source_map(route_key));
                 if parsed.is_none() {
                     bun_core::debug_warn!(
                         "Failed to find mapping for {}, {}",

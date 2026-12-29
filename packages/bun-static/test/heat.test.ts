@@ -46,7 +46,8 @@ const fillers = (length: number, body = WORK) => `${times(length, n => `function
 var fillers = [${times(length, n => `filler${n},`)}];
 console.log(fillers[process.argv.length]({ a: 2, b: 3 }));`;
 
-describe.concurrent.skipIf(!hasTier)("without a profile", () => {
+// Not concurrent: most of these have several builds at once, and four of them take 28 GB.
+describe.skipIf(!hasTier)("without a profile", () => {
   test("fast paths go to what is likely to run", async () => {
     const body = `(o) { ${WORK} }`;
     const source = `${fillers(100)}

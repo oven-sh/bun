@@ -32,8 +32,8 @@ pub struct State<'a> {
     with_private_names: Option<IdSet<Scope<'a>>>,
 }
 
-/// Up to three variables, outermost declarations first.
-type Outermost<'a> = SmallVec<[Symbol<'a>; 4]>;
+/// Up to two variables, outermost declarations first.
+type Outermost<'a> = SmallVec<[Symbol<'a>; 3]>;
 
 impl Rule for ConsistentFunctionScoping {
     const META: Meta = Meta::oxlint(
@@ -167,12 +167,11 @@ impl ConsistentFunctionScoping {
         let is_in_plain_function = function_of(parent_scope).is_some()
             && !captures.with_eval.contains(parent_scope)
             && !captures.is_in_oxlint_only_scope(parent_scope, scope.span().start);
+        // The function's own name moves with it, but a variable it is assigned to belongs to the parent.
         let must_stay = match is_in_plain_function {
             true => captures.captures_from_parent.contains(scope),
-            false => (captures.outermost.get(scope)).is_some_and(|it| {
-                it.iter()
-                    .any(|it| *it != symbol && Some(*it) != func.symbol())
-            }),
+            false => (captures.outermost.get(scope))
+                .is_some_and(|it| it.iter().any(|it| Some(*it) != func.symbol())),
         };
         if must_stay {
             return;
@@ -226,18 +225,6 @@ fn function_of(scope: Scope<'_>) -> Option<Func<'_>> {
         (ScopeKind::Function, Node::Func(func)) => Some(func),
         _ => None,
     }
-}
-
-/// The variable the function is assigned to, and the function's own name.
-fn own_symbols(func: Func<'_>) -> [Option<Symbol<'_>>; 2] {
-    let variable = match func.owner() {
-        Node::Expr(e) => match e.parent() {
-            Node::VarDecl(declarator) => declarator.pat().symbol(),
-            _ => None,
-        },
-        _ => None,
-    };
-    [variable, func.symbol()]
 }
 
 /// The part of a function where oxlint looks for references: its parameters and its body, but not its type parameters,
@@ -390,7 +377,7 @@ impl<'a> Captures<'a> {
         let (Some(region), Some(func)) = (self.regions.get(inner), function_of(inner)) else {
             return true;
         };
-        if !region.contains(at) || own_symbols(func).contains(&Some(symbol)) {
+        if !region.contains(at) || func.symbol() == Some(symbol) {
             return false;
         }
         self.captures_from_parent.insert(inner);
@@ -638,13 +625,13 @@ fn add_outermost<'a>(list: &mut Outermost<'a>, symbol: Symbol<'a>) {
             list.iter().position(is_further_in).unwrap_or(list.len()),
             symbol,
         );
-        list.truncate(3);
+        list.truncate(2);
     }
 }
 
 /// Maps the scope of each function in `scopes` to the variables declared outside it that are referenced in its
-/// [`Region`] or in a scope nested there. Three are enough to tell whether one of them isn't one of two given
-/// variables, because if a variable is declared outside a scope, so is every variable declared further out. In
+/// [`Region`] or in a scope nested there. Two suffice to find a capture other than the function's own name,
+/// because if a variable is declared outside a scope, so is every variable declared further out. In
 /// `scopes`, a scope comes before all the scopes nested in it.
 fn outermost_captures<'a>(
     scopes: &[Scope<'a>],

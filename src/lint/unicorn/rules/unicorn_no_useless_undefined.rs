@@ -182,7 +182,7 @@ fn has_function_return_type<'a>(_: Node<'a>, parent: Node<'a>) -> Option<bool> {
     .then(|| func.return_type().is_some())
 }
 
-const FUNCTION_NAMES: [&str; 27] = [
+const FUNCTION_NAMES: [&str; 28] = [
     "add",
     // `React.createContext(undefined)`
     "createContext",
@@ -212,6 +212,7 @@ const FUNCTION_NAMES: [&str; 27] = [
     "toEqual",
     "toHaveBeenCalledWith",
     "unshift",
+    "useRef",
 ];
 
 fn should_ignore(callee: Expr) -> bool {

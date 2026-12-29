@@ -590,11 +590,26 @@ function bridge(roots, units, open) {
       const old = before?.get(key);
       if (numberers.has(d.value) || (old && FIELDS.every(name => Object.is(old[name], d[name])))) continue;
       // One from before the first script may be out of date.
-      if (!before && decorations.get(o)?.includes(key) && request(Op.FLAGS, o, key) >= 0) continue;
-      if (!old) decorations.getOrInsert(o, []).push(key);
-      request(Op.DEFINE, o, key, ...Object.entries(d).flat());
+      if (!before && decorationsAsSet(o).has(key) && request(Op.FLAGS, o, key) >= 0) continue;
+      if (!old) decorationsAsSet(o).add(key);
+      defineInOriginal(o, key, d);
     }
     if (now.closure !== undefined && now.closure !== before?.closure) request(Op.FREEZE, o, now.closure);
+  }
+  /** An addon has changed this one. The others may be out of date. */
+  function giveProperty(o, key) {
+    if (!open) return isQuiet() || warnOfUnseen("what an addon does to the properties of a buffer, a date or the like");
+    if (binding.hasOtherCode() && !agreed.has(o)) giveProperties(o);
+    const d = Reflect.getOwnPropertyDescriptor(o, key);
+    if (d) return (agreed.get(o)?.set(key, d), decorationsAsSet(o).add(key), defineInOriginal(o, key, d));
+    (agreed.get(o)?.delete(key), decorationsAsSet(o).delete(key));
+    const flags = request(Op.FLAGS, o, key);
+    if (flags >= 0 && !(flags & 4)) request(Op.DELETE, o, key);
+  }
+  function defineInOriginal(o, key, d) {
+    const isData = Object.hasOwn(d, "value");
+    const [x, y] = [isData ? "value" : "get", isData ? "writable" : "set"];
+    request(Op.DEFINE, o, key, x, d[x], y, d[y], "enumerable", d.enumerable, "configurable", d.configurable);
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
@@ -695,8 +710,13 @@ function bridge(roots, units, open) {
     if (Reflect.getPrototypeOf(buffer) === ArrayBuffer.prototype)
       Reflect.setPrototypeOf(buffer, hiddenBuffers.getOrInsert(buffer, binding.foreignBuffers(prototype)));
   }
-  /** The keys that a copy has been given. */
+  /** The keys that a copy has been given: a list, or a set once the engine has changed them. */
   const decorations = new WeakMap();
+  function decorationsAsSet(o) {
+    let keys = decorations.get(o);
+    if (!keys || Array.isArray(keys)) decorations.set(o, (keys = new Set(keys)));
+    return keys;
+  }
   /** These are the engine's own timers, and keep their members. */
   const timerCopies = new WeakSet();
   /** Gives a copy the prototype and the properties of its static object. */
@@ -718,8 +738,9 @@ function bridge(roots, units, open) {
         flags & 8 ? { get: x, set: y, enumerable, configurable } : { value: x, writable: y, enumerable, configurable },
       );
     }
-    for (let n = 0; known && n < known.length; n++)
-      if (known[n] !== keys[n] && request(Op.FLAGS, o, known[n]) < 0) Reflect.deleteProperty(o, known[n]);
+    let n = 0;
+    if (known)
+      for (const key of known) if (key !== keys[n++] && request(Op.FLAGS, o, key) < 0) Reflect.deleteProperty(o, key);
     if (known || keys.length) decorations.set(o, keys);
     if (mayDiffer) noteProperties(o);
     if (!closing.size || !closing.delete(o)) return;
@@ -4136,7 +4157,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

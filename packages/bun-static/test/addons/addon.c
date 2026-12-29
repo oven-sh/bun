@@ -60,6 +60,18 @@ static napi_value prototypeOf(napi_env env, napi_value o)
     return result;
 }
 
+static napi_value label(napi_env env, napi_value o) { return number(env, !napi_set_named_property(env, o, "label", number(env, 1))); }
+static napi_value labelAt(napi_env env, napi_value index) { return label(env, targetAt(env, index)); }
+
+static napi_value rearrange(napi_env env, napi_value o)
+{
+    napi_value old, added;
+    napi_property_descriptor fixed = { "fixed", 0, 0, 0, 0, number(env, 3), napi_enumerable, 0 };
+    napi_create_string_utf8(env, "old", NAPI_AUTO_LENGTH, &old);
+    napi_create_string_utf8(env, "added", NAPI_AUTO_LENGTH, &added);
+    return number(env, !napi_delete_property(env, o, old, 0) && !napi_set_property(env, o, added, old) && !napi_define_properties(env, o, 1, &fixed));
+}
+
 static napi_value call(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
@@ -82,6 +94,9 @@ NAPI_MODULE_INIT()
         METHOD(refer),
         METHOD(referAndRelease),
         METHOD(targetAt),
+        METHOD(label),
+        METHOD(labelAt),
+        METHOD(rearrange),
         METHOD(prototypeOf),
     };
     napi_define_properties(env, exports, sizeof methods / sizeof *methods, methods);

@@ -340,6 +340,12 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
     }
 }
 
+static ALWAYS_INLINE void shareWithStaticTier(JSC::ExceptionScope& scope, JSObject* object, const JSC::Identifier& key, Bun::PropertyChange change)
+{
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed) && object->type() != FinalObjectType && object->type() != ProxyObjectType && !scope.exception()) [[unlikely]]
+        Bun__StaticTier__shareProperty(object, key.impl(), change);
+}
+
 napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_property_descriptor& property, JSC::ExceptionScope& scope)
 {
     Zig::GlobalObject* globalObject = env->globalObject();
@@ -406,6 +412,8 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
     descriptor.setConfigurable(configurable);
 
     bool success = to->methodTable()->defineOwnProperty(to, globalObject, propertyName, descriptor, false);
+    if (success)
+        shareWithStaticTier(scope, to, propertyName, Bun::PropertyChange::Definition);
     RETURN_IF_EXCEPTION(scope, napi_pending_exception);
     if (!success) {
         return failureStatus;
@@ -436,6 +444,7 @@ extern "C" napi_status napi_set_property(napi_env env, napi_value target,
     JSValue jsValue = toJS(value);
 
     (void)object->putInline(globalObject, identifier, jsValue, slot);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, identifier, Bun::PropertyChange::Store);
     NAPI_RETURN_SUCCESS_UNLESS_EXCEPTION(env);
 }
 
@@ -565,6 +574,8 @@ extern "C" napi_status napi_delete_property(napi_env env, napi_value object,
     NAPI_RETURN_IF_EXCEPTION(env);
 
     auto deleteResult = target->deleteProperty(globalObject, name);
+    if (deleteResult)
+        shareWithStaticTier(napi_preamble_throw_scope__, target, name, Bun::PropertyChange::Deletion);
 
     NAPI_RETURN_IF_EXCEPTION(env);
 
@@ -635,6 +646,7 @@ extern "C" napi_status napi_set_named_property(napi_env env, napi_value object,
     PutPropertySlot slot(target, false);
 
     target->putInline(globalObject, name, jsValue, slot);
+    shareWithStaticTier(napi_preamble_throw_scope__, target, name, Bun::PropertyChange::Store);
     NAPI_RETURN_SUCCESS_UNLESS_EXCEPTION(env);
 }
 

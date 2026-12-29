@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -725,15 +725,16 @@ INLINE void note_loan(i32 id) { if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.siz
 INLINE void note_buffer_loan(i32 id) { if (note_loan(id); UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id); }
 // JSWrapperObject has no ClassInfo of its own, so `inherits` would take any object for one.
 extern "C" bool JSC__JSWrapperObject__isInstance(JSC::EncodedJSValue);
-// Whether it is a copy whose properties a script may have changed. A twin and a likeness have an id too, but the engine has made their members.
-static B may_have_properties(JSObject* o) {
-  if (!o->structure()->didTransition()) return false;
+// A twin and a likeness have an id too, but the engine has made their members.
+INLINE B is_copy(JSObject* o) {
   auto type = o->type();
   B is_copied = JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSPromiseType || type == JSC::JSDateType || type == JSC::RegExpObjectType
     || type > JSC::LastJSCObjectType || o->inherits<Bun::Bindgen::Generated::JSTextEncoder>() || JSC__JSWrapperObject__isInstance(JSValue::encode(o));
   JSValue id = is_copied ? static_id(o) : JSC::jsUndefined();
   return id.isNumber() && id.asNumber() > 0;
 }
+// Whether it is a copy whose properties a script may have changed.
+static B may_have_properties(JSObject* o) { return o->structure()->didTransition() && is_copy(o); }
 // Static code gets what has changed in the copies since those marks.
 OUTLINE void reclaim(u64 lent, u64 loans) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
@@ -817,6 +818,16 @@ OUTLINE void update_original(JSObject* o) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   if (scope.exception()) return;
   BRIDGE.depth++, call_part(PART(Update), { o, JSC::jsNumber(is_ahead * kind), JSC::jsBoolean(has_properties) }), BRIDGE.depth--;
+  scope.clearExceptionExceptTermination();
+}
+OUTLINE void share_property(JSObject* o, UniquedStringImpl* key, Bun::PropertyChange change) {
+  auto& vm = o->vm();
+  unsigned attributes = 0;
+  // The structure has neither the elements nor the "lastIndex" of a pattern.
+  if (change == Bun::PropertyChange::Deletion ? JSC::parseIndex(JSC::PropertyName(key)).has_value() : !JSC::isValidOffset(o->structure()->get(vm, key, attributes))) return;
+  if ((change == Bun::PropertyChange::Store && attributes & JSC::PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessor) || !is_copy(o)) return;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+  BRIDGE.depth++, call_part(PART(GiveProperty), { o, JSC::identifierToSafePublicJSValue(vm, JSC::Identifier::fromUid(vm, key)) }), BRIDGE.depth--;
   scope.clearExceptionExceptTermination();
 }
 // See StaticId in DOMURL.rs. No script can run here, and nothing may be allocated in the engine's heap.
@@ -1596,6 +1607,7 @@ BINDING(connect) {
   JSC::gcProtect(BRIDGE.target_structure = realm->structureCache().emptyObjectStructureForPrototype(realm, realm->objectPrototype(), 0));
   JSC::gcProtect(BRIDGE.array_structure = StaticTierArray::createStructure(vm, realm));
   JSC::gcProtect(BRIDGE.error_structure = StaticTierError::createStructure(vm, realm));
+  Bun::staticTierMakesCopies.store(true, std::memory_order_relaxed);
   likenessOf = [](JSObject* o) -> JSValue {
     if (!has_likeness(o)) return o;
     auto scope = DECLARE_THROW_SCOPE(o->vm());

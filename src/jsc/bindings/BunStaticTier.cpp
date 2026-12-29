@@ -387,7 +387,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(share_property) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -699,6 +699,12 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
 {
     if (auto value = JSC::JSValue::decode(encoded); likenessOf && value && value.isObject())
         OF_RUNTIME(anchor_wrapper)(JSC::asObject(value));
+}
+
+extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject* object, WTF::UniquedStringImpl* key, Bun::PropertyChange change)
+{
+    if (likenessOf)
+        OF_RUNTIME(share_property)(object, key, change);
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer* buffer)
@@ -1155,6 +1161,7 @@ extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
+extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject*, WTF::UniquedStringImpl*, uint8_t) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }

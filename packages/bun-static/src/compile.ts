@@ -178,9 +178,8 @@ function planClosed(
   const { sharesHashes = false, sharesCopies = false, leavesBytes = false, callerOfFound = "callLeftOut" } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
   if (flat.length > MAX_CLOSED_SOURCE && !options.strict && !signatures) throw new Error("a program this large");
-  // Only an open program finds out when it is done with an object that an addon has wrapped.
-  if (flat.includes("process.dlopen(") && !options.strict && !rulesOf(signatures).includes("closed"))
-    throw new Error("an addon");
+  // Only an open program finds out when it is done with an object that an addon has wrapped, or sees what one does to a copy.
+  if (opensAddon(flat) && !options.strict && !rulesOf(signatures).includes("closed")) throw new Error("an addon");
   const snapshot = Snapshot.withMadeFunctions(flat, {
     assumeEnv: !!options.assumeEnv,
     signatures,
@@ -210,6 +209,10 @@ function planClosed(
   if (plan.errors.length) return snapshot.lateFunctions ? retry({ makesReaders: true }) : plan;
   return !("leavesBytes" in learned) && onlyPassesFiles(plan) ? retry({ leavesBytes: true }) : plan;
 }
+/** bun:ffi has a function of the same name. */
+const opensAddon = (flat: string) =>
+  flat.includes("dlopen") &&
+  (/\bprocess("\))?\.dlopen\b/.test(flat) || (/\bdlopen\([\w$]+, /.test(flat) && !/\bbun:ffi\b|\bFFI\b/.test(flat)));
 const openOptions = (flat: string, options: CompileOptions) => ({
   mixed: true,
   open: true,

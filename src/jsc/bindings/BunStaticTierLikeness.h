@@ -33,6 +33,18 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::E
 // Has to come before something is tied to the identity or the life of a value. If that stands for an object of the static tier, it then lives as long as that does.
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue);
 
+namespace Bun {
+enum class PropertyChange : uint8_t {
+    Store,
+    Definition,
+    Deletion,
+};
+// Spares other programs the call below.
+inline std::atomic<bool> staticTierMakesCopies;
+}
+// Has to follow what an addon does to a property. If the object is a copy of one of the static tier, that gets the change. Only throws for a termination.
+extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject*, WTF::UniquedStringImpl* key, Bun::PropertyChange);
+
 // Has to come before the text of a module runs.
 extern "C" void Bun__StaticTier__noteSource(const WTF::String& text);
 

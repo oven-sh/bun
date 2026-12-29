@@ -44,7 +44,7 @@ The constructors of `Response`, `Request`, `Headers` and `Blob` may get copies o
 
 The slow paths of the allocator test whether a static program wants to know first (`src/malloc/gate.rs`).
 
-Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
+Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it, holds it weakly or changes one of its properties. That does nothing in other programs.
 
 The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
 

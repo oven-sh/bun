@@ -28,12 +28,16 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
 
   const cc = Bun.which("cc") ?? Bun.which("clang");
   test.skipIf(!cc).each([
+    ["imported", "--check"],
     ["lifetimes", "--check"],
     ["lifetimes", "--without closed --check"],
     ["lifetimes", "--without inference"],
+    ["properties", "--without parts --check"],
+    ["properties", "--without inference"],
     ["prototypes", "--check"],
     ["prototypes", "--without parts --check"],
     ["prototypes", "--without inference"],
+    ["unnoticed", "--check"],
   ])("an addon and %s %s", async (name, flags) => {
     using cwd = tempDir("bun-static-engine", {});
     const at = (path: string) => join(import.meta.dir, path);
@@ -44,6 +48,7 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
     const built = await run(`${cwd}`, bunExe(), at("../cli.ts"), entry, "-o", "main", ...flags.split(" "));
     expect(built).toMatchObject({ exitCode: 0 });
+    if (name === "unnoticed") expected.stderr = expect.stringContaining("does not see what an addon does");
     expect(await run(`${cwd}`, `${cwd}/main`, ...args)).toEqual(expected);
   });
 

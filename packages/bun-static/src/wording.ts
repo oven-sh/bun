@@ -8,7 +8,6 @@ import { packSource } from "./source";
 export const OFFENDER = "\0";
 /** The last character of a message may say how static_tier/wording.h is to quote the source. */
 export const [QUOTES_ACCESS, QUOTES_CALLEE, QUOTES_CALLER, QUOTES_CALLBACK, QUOTES_IN] = "\x01\x02\x03\x04\x05";
-export const QUOTES_NOTHING = "\x09";
 const [PLAIN, CALL, TAIL_CALL, NEW, SPREAD, KEY, UPDATE, IMPLIED_SUPER] = Array(8).keys();
 
 /** By site: the pattern or the spread that an instruction is for. */

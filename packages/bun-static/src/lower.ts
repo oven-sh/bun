@@ -28,7 +28,7 @@ import type { Closure, Global, Key, Snapshot } from "./snapshot";
 import { EMPTY, liveRegisters, type RegBlock } from "./ssa";
 import { isTable, tableOf } from "./tables";
 import { TYPEOF } from "./types";
-import { finerNodes, OFFENDER, QUOTES_ACCESS, QUOTES_IN, QUOTES_NOTHING, refusalOf } from "./wording";
+import { finerNodes, OFFENDER, QUOTES_ACCESS, QUOTES_IN, refusalOf } from "./wording";
 
 /** A function, and the build-time closure whose variables it sees as globals. */
 export interface Code {
@@ -2321,9 +2321,7 @@ export class Lowering {
       this.emit("nonnull", [b], "Right hand side of instanceof is not an object");
     if (op === "instanceof") return this.emit(op, [a, b]);
     if (op === "in") {
-      this.if(this.is(b, "%object"), undefined, () =>
-        this.refuse(`${OFFENDER} is not an Object.${left.slot ? QUOTES_NOTHING : QUOTES_IN}`, b),
-      );
+      this.if(this.is(b, "%object"), undefined, () => this.refuse(`${OFFENDER} is not an Object.${QUOTES_IN}`, b));
       if (left.value === "stack" && this.snapshot.open && !this.fn.prelude)
         return this.if(
           this.emit("has", [b, a]),

@@ -457,7 +457,7 @@ function bridge(roots, units, open) {
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell. The value of a promise may lead back to it.
     if (kind === "promise" && o && !subscriptions)
-      unsubscribed.push({ promise: o, id: undefined, isEarly: true, isPending: false });
+      unsubscribed.push({ promise: o, id: undefined, isEarly: true, isPending: false, isLate: false });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -473,7 +473,7 @@ function bridge(roots, units, open) {
     if (kind === "twin") return addTwin(memberAt(a, b));
     if (kind === "promise") {
       const { promise } = newResolvers();
-      return (unsubscribed.push({ promise, id, isEarly: false, isPending: !a }), promise);
+      return (unsubscribed.push({ promise, id, isEarly: false, isPending: !a, isLate: false }), promise);
     }
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
@@ -653,21 +653,29 @@ function bridge(roots, units, open) {
   const takenReactions = new WeakMap();
   /** How many requests of `follow` are in progress. */
   let subscriptions = 0;
+  /** The pending promises whose request has failed, as on a full stack. Each message tries them again. */
+  const postponed = [];
   function follow() {
     if (unpaired.length) pairAll();
+    while (!subscriptions && postponed.length) unsubscribed.push(postponed.shift());
+    let failure;
     for (let deferred; (deferred = unsubscribed.shift());) {
       subscriptions++;
       try {
-        const state = request(Op.THEN, deferred.promise, deferred, deferred.id);
+        const { promise, id, isLate } = deferred;
+        const state = isLate ? request(Op.THEN, promise, deferred, id, true) : request(Op.THEN, promise, deferred, id);
         if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
       } catch (error) {
+        // A late one has nothing to do with this message.
+        if (!deferred.isLate) failure ??= { error };
         // Only a settled one is looked at again when it next crosses.
-        if (deferred.isPending) unsubscribed.push(deferred);
-        throw (binding.followLater(), error);
+        if (deferred.isPending) ((deferred.isLate = true), postponed.push(deferred));
       } finally {
         subscriptions--;
       }
     }
+    if (failure || postponed.length) binding.followLater();
+    if (failure) throw failure.error;
     if (isDecorating) return;
     try {
       isDecorating = true;

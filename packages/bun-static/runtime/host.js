@@ -1008,8 +1008,9 @@ function serve(given, values) {
     case Op.FAIL:
       return typeof o === "string" && $c_sys_trap(o);
   }
-  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
-  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
+  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled"))
+    return serveThen(o, name, value, values.length > 3);
+  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value, values.length > 3);
   if (!__open && __mentions.byteStreams && request === Op.DETACH) return giveUpBytes(o);
   const result = serveObject(request, o, values);
   if (given !== Op.HANDLE || !$is(result, "object") || $is(result, "host")) return result;
@@ -1054,7 +1055,7 @@ function giveUpBytes(buffer) {
   buffer.$$detached = true;
 }
 /** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
-function serveThen(o, name, id) {
+function serveThen(o, name, id, isLate) {
   "use shared";
   // Unless the program subscribes too, a rejection is for the engine's promise to report.
   if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
@@ -1062,15 +1063,23 @@ function serveThen(o, name, id) {
   const isJob = o.$$state === PENDING;
   // Only a new copy comes with its id. If there was an earlier one, that has been handled or has reported the rejection.
   const replacesCopy = !isJob && id !== undefined && o.$$handled === 1;
-  const settleCopy = () =>
-    engine(
-      "settle",
-      name,
-      o.$$handled === true || replacesCopy,
-      o.$$state === FULFILLED,
-      o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
-      isJob ? earlyJobs : -1,
-    );
+  const settleCopy = () => {
+    try {
+      engine(
+        "settle",
+        name,
+        o.$$handled === true || replacesCopy,
+        o.$$state === FULFILLED,
+        o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
+        isJob ? earlyJobs : -1,
+      );
+    } catch (error) {
+      if (!isJob && !isLate) throw error;
+      // The call that passed the promise is over, so only what waits for the copy hears that the value cannot cross.
+      const isHandled = o.$$handled === true || replacesCopy || o.$$state === FULFILLED;
+      engine("settle", name, isHandled, false, reasonFor(error), isJob ? earlyJobs : -1);
+    }
+  };
   const tell =
     __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
   if (HAS_LEADS) noteLead(o, o);
@@ -1084,6 +1093,9 @@ function serveThen(o, name, id) {
   o.$$handled = handled;
   return void (isJob || tell());
 }
+/** An error would lead a context of node:vm to the main realm. */
+const reasonFor = error =>
+  __open && $c_host_has_realms() ? textOnly($is(error, "object") ? error.message : error) : copyOfError(error);
 function handleCopy(promise) {
   engine("handle", promise);
 }

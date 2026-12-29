@@ -101,6 +101,17 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
       places.map(place => [`${place} listens`, [`fill ${FULL}`, "listener Out of memory", "later true", "exit 0"]]),
     ),
   );
+  check("over the value of a promise fails no other call", "values", [OPEN, PARTS], {
+    "": [
+      `settled ${DEEP}`,
+      "next call 2",
+      `pending ${DEEP}`,
+      "next call 2",
+      "rejected Maximum call stack size exceeded.",
+      "after an overflow 2",
+      "timer",
+    ],
+  });
   check("leaves no follower of a promise behind", "waiting", [PARTS], {
     "": [`fill ${FULL}`, "Out of memory settled"],
   });

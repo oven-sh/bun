@@ -149,11 +149,6 @@ leak:TemporalCore::buildCalendarTemplate
 # which LSAN does not scan. With Malloc=1 it is found to be reachable.
 leak:JSC::AOT::isExternalSpecifier
 
-# test/js/bun/threads, with Malloc=1
-# Global BitVectors, which store their pointer shifted.
-leak:StructureMemoryManager::tryMallocStructureBlockImpl
-leak:FFI::CallbackEntryPool::addBlock
-
 # test/js/bun/threads/jit.test.ts
 # The probes of debugging options such as traceBaselineJITExecution are never freed.
 leak:JSC::MacroAssembler::probeDebug

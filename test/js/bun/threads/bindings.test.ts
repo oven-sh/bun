@@ -81,6 +81,37 @@ test.concurrent("a plugin of bun lint has no threads", async () => {
   expect(exitCode).toBe(1);
 });
 
+// The process that reads it does have threads. Without them, this package loads each rule when it is first read.
+test.concurrent.each(["0", "1"])("a configuration of bun lint reads the rules of a plugin, JIT %s", async jit => {
+  const names = [..."abcdefghijkl"];
+  using dir = tempDir("threads-lint-configuration", {
+    "node_modules/eslint-plugin-promise": {
+      "package.json": JSON.stringify({ name: "eslint-plugin-promise" }),
+      "index.js": `exports.rules = { ${names.map(name => `${name}: require("./${name}.js")`)} };
+        exports.cycle = require("./cycle.js");`,
+      "cycle.js": `(require("./index.js").cycle ?? exports).end = "!";`,
+      ...Object.fromEntries(names.map(name => [`${name}.js`, `exports.name = "${name}";`])),
+    },
+    "eslint.config.cjs": `
+      require("node:fs").appendFileSync(__dirname + "/runs", "once");
+      const { rules, cycle } = require("eslint-plugin-promise");
+      const message = new Thread(() => Object.values(rules).map(rule => rule.name).join("") + cycle.end).join();
+      module.exports = [{ rules: { "no-restricted-globals": ["error", { name: "event", message }] } }];`,
+    "a.js": "event;",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "lint", "a.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_JSC_useJSThreads: "1", BUN_JSC_useJSThreadsJIT: jit },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout + stderr).toContain("Unexpected use of 'event'. " + names.join("") + "!");
+  // After some errors it is read again, with nothing deferred.
+  expect(await Bun.file(join(String(dir), "runs")).text()).toBe("once");
+  expect(exitCode).toBe(1);
+});
+
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;

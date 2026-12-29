@@ -396,8 +396,11 @@ A few operations pause all other threads while they run. That's harmless now and
 | `Atomics` on the `lastIndex` of a `RegExp` or on an element of `arguments` | Keep the value in a plain object.                                                           |
 | An `Atomics` write to a `node:vm` global that the context's object lacks   | Put the property on the object that you pass to `vm.createContext()`.                       |
 | Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
+| Making a global `var` or function read-only, also by freezing `globalThis` | Use `const` instead.                                                                        |
 | Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
+
+Only the first read-only variable of a realm pauses, but from then on every assignment to a global `var` of that realm takes a lock. In a `node:vm` context assignments always take that lock, so there is no such pause.
 
 In a compiled executable the following can pause too, even on an object that only one thread uses:
 
@@ -448,7 +451,7 @@ Don't keep a request's data in a `ThreadLocal`. During an `await`, another reque
 
 After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. Nor does it cover the few native functions that add a property directly, such as `StringDecoder.call(object)`. The restriction is permanent, and makes the object slower to use. Restrict a prototype before anything inherits from it, or every array in the program can get slower. Callbacks that Bun runs for a thread after it has ended, such as a stream's `pull()`, count as that thread.
 
-Restrict an object before you share it. A read that another thread has already started can still finish without an error, and can return a value that you stored after `Thread.restrict()` returned.
+Restrict an object before you share it. A read or write that another thread has already started can still finish without an error. The read can return a value that you stored after `Thread.restrict()` returned, and the write can replace one.
 
 In a compiled executable, spell out `Thread.restrict`. If your code only reaches it through a computed key or `eval`, some reads by other threads don't throw, such as that of a restricted array's `length`. Nor does `super` check the thread there: if you hand one of the object's methods to another thread, it can use the object's prototype through `super` without an error.
 
@@ -1052,7 +1055,7 @@ A `JSCallback` with `threadsafe: true` runs on the thread that created it. It do
 
 Read `errno` right after the call that sets it, because whatever runs in between can change it. Get its address before that call, as `__errno_location()` gives it on Linux, and read it with `read.i32()`.
 
-Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
+Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads. With `BUN_JSC_useJSThreads=1`, their configuration files load whole packages instead of only the parts that they use, which is slower.
 
 ### PostgreSQL and MySQL
 

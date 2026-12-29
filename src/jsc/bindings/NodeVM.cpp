@@ -1345,9 +1345,12 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
 
-    // It is the inspector's, which is for one thread, and no inspector connects to a context.
-    if (JSC::threadsEnabled())
+    if (JSC::threadsEnabled()) {
+        // It is the inspector's, which is for one thread, and no inspector connects to a context.
         setConsoleClient(nullptr);
+        // Or defineOwnProperty() would lose its lock halfway, in endStoresToVariablesWithoutLock().
+        varReadOnlyWatchpointSet().fireAll(vm, "With threads, every store to a variable of a context goes through put()");
+    }
 
     replaceCallerGetter(vm, functionPrototype());
 

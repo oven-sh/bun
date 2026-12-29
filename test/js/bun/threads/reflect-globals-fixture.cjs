@@ -198,6 +198,31 @@ const cases = {
     assert.deepStrictEqual([Atomics.add(ofRestricted, "n", 1), sandbox.n], [0, 1]);
   },
 
+  "Atomics ask the handler of a contextified proxy once"() {
+    let asked = 0;
+    const context = vm.createContext(
+      new Proxy(
+        { n: 0 },
+        {
+          get set() {
+            asked++;
+          },
+        },
+      ),
+    );
+    const global = vm.runInContext("globalThis", context);
+    for (const [operation, ...operands] of [
+      ["add", 1],
+      ["compareExchange", 1, 2],
+      ["compareExchange", 1, 3],
+    ]) {
+      asked = 0;
+      Atomics[operation](global, "n", ...operands);
+      assert.strictEqual(asked, 1, operation);
+    }
+    assert.strictEqual(context.n, 2);
+  },
+
   "Atomics call no trap or setter that a contextified object inherits"() {
     let calls = 0;
     const count = () => void calls++;

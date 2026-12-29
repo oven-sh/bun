@@ -975,35 +975,16 @@ describe.concurrent("frames that a server cannot be made to send", () => {
     }
   });
 
-  test("a query on the pool waits for another connection, not for the open stream", async () => {
-    const busy = Promise.withResolvers<() => void>();
-    const answer = [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
-    const { port, server } = await pgMockServer((type, body, socket) => {
-      if (type === "c") return [pgCommandComplete("COPY 1"), pgReadyForQuery()];
+  test("a query on a new pool runs beside as many unread streams as the pool has connections", async () => {
+    const { port, server } = await pgMockServer((type, body) => {
       if (type !== "Q") return;
-      if (body.includes("copy")) return pgCopyInResponse([0]);
-      if (!body.includes("busy")) return answer;
-      busy.resolve(() => void socket.write(Buffer.concat(answer)));
+      return body.includes("copy") ? pgCopyOutResponse([0]) : [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
     });
     try {
-      let open = 0;
-      const full = Promise.withResolvers<void>();
-      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, {
-        max: 2,
-        onconnect: () => void (++open === 2 && full.resolve()),
-      });
+      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 2 });
       await using _ = { [Symbol.asyncDispose]: () => sql.close({ timeout: 0 }) };
-      await sql.connect();
-      await full.promise;
-      const writer = sql`copy t from stdin`.writable().getWriter();
-      const first = sql.unsafe("select 'busy'").execute();
-      const finish = await busy.promise;
-      // One of the two would have gone behind the stream.
-      const later = [sql.unsafe("select 1").execute(), sql.unsafe("select 2").execute()];
-      finish();
-      await Promise.all([first, ...later]);
-      await writer.write("1\n");
-      await writer.close();
+      const closed = [0, 1].map(() => sql`copy t to stdout`.readable().getReader().closed);
+      expect((await Promise.race([sql.unsafe("select"), ...closed]))?.command).toBe("SELECT");
     } finally {
       server.close();
     }

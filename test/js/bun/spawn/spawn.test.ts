@@ -673,6 +673,42 @@ for (let [gcTick, label] of [
         await proc.exited;
       });
 
+      it.skipIf(!isLinux)("stdin.write() rejects when the child exits and its own child reads the rest", async () => {
+        using dir = tempDir("spawn-stdin-write", {});
+        await using proc = spawn({
+          cmd: ["sh", "-c", `until [ -s go ]; do sleep 0.01; done; head -c $(cat go); exec 3<&0; cat <&3 &`],
+          cwd: String(dir),
+          env: bunEnv,
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "inherit",
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        const chunk = Buffer.alloc(64 * 1024);
+        let taken = 0;
+        let pending;
+        while (typeof (pending = proc.stdin.write(chunk)) === "number") taken += chunk.length;
+        writeFileSync(join(String(dir), "go"), String(taken));
+        const isRunning = () => {
+          try {
+            return !readFileSync(`/proc/${proc.pid}/stat`, "utf8").includes(") Z ");
+          } catch {
+            return false; // Reaped by the waiter thread.
+          }
+        };
+        const deadline = performance.now() + 4000;
+        while (isRunning() && performance.now() < deadline) Bun.sleepSync(1);
+        expect(isRunning()).toBe(false);
+        let code;
+        try {
+          await pending;
+          for (let i = 0; i < 100_000; i++) await proc.stdin.write(chunk);
+        } catch (error: any) {
+          code = error.code;
+        }
+        expect(code).toBe("EPIPE");
+      });
+
       it.skipIf(!isLinux)(
         "stdin.end() resolves when the child read everything and its exit is seen first",
         async () => {

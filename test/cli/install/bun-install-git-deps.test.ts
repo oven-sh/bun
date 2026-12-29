@@ -2898,6 +2898,19 @@ test.concurrent("does not read a committish as an option of git", async () => {
   expect(exitCode).toBe(1);
 });
 
+test.concurrent("#* is the default branch", async () => {
+  using dir = tempDir("git-dep-star", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "dep", branch: "main" }]);
+  await git(bare, "symbolic-ref", "HEAD", "refs/heads/main");
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#*` });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("does not read a committish as a path in the project", async () => {
   using dir = tempDir("git-dep-path-committish", {});
   const root = String(dir);

@@ -225,12 +225,7 @@ function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
   if (pool.closed) {
     return query.reject(pool.connectionClosedError());
   }
-  // A COPY stream holds its connection until the caller ends it, so nothing may wait behind it. With one connection
-  // there is no other place to wait, and a transaction by hand has to survive the release.
-  pool.connect(
-    (query[_waiter] = onQueryConnected.bind(pool, query, handle)),
-    !!(query[_flags] & SQLQueryFlags.copy) && (this.options as { max?: number }).max !== 1,
-  );
+  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)));
 }
 
 function refusal(scope: Scope): Error {

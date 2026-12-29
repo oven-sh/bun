@@ -194,7 +194,8 @@ impl FileSink {
     }
 
     fn stop(&self, cancel: bool) {
-        self.done.set(true);
+        // Before end() more writes follow, and only the error below tells their writer to stop.
+        let has_ended = self.done.replace(true) || self.writer.is_done();
         if let Some(stream) = self.pipe.take_stream() {
             if let Some(global) = self.js_global() {
                 if cancel {
@@ -207,7 +208,8 @@ impl FileSink {
         }
 
         // A flush that wrote the last byte has set the result, which only waits for its task.
-        let is_decided = self.run_pending_armed.get() && !self.writer.has_pending_data();
+        let is_decided =
+            has_ended && self.run_pending_armed.get() && !self.writer.has_pending_data();
         self.writer.close(self);
 
         if !is_decided {

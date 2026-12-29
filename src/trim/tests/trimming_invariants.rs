@@ -8,6 +8,7 @@ mod support;
 
 use bun_exe_format::builtins::Image;
 use bun_exe_format::image::{AddressRange, Architecture, ExecutableFormat, read_bytes_at};
+use bun_icu_format::package::{self, Package};
 use bun_options_types::trim::TrimRequest;
 use bun_removable_features::{
     EnteredFrom, FEATURES_HASH, Feature, FeatureSet, RemovableFeatureState, Removal, RemovedRange,
@@ -24,7 +25,7 @@ use support::toy_executable::{
 };
 use support::toy_table::{
     ABORTING_GUARD, RECOVERABLE_GUARD, REFERENCE, ToyIcuPackage, ToyRange, ToyTable, encode_table,
-    find_icu_item, icu_package,
+    icu_package,
 };
 
 const STATE_IS_TRIMMED_OFFSET: usize = 8;
@@ -33,11 +34,10 @@ const STATE_RANGES_OFFSET_OFFSET: usize = 16;
 const STATE_REMOVAL_OFFSET: usize = 24;
 const REMOVED_RANGES_HEADER_BYTES: usize = 16;
 const REMOVED_RANGE_BYTES: usize = 16;
-const ICU_ITEM_NAMES: [&str; 6] = ["a.res", "b.res", "c.res", "d.res", "e.res", "f.res"];
+const ICU_ITEMS: usize = 6;
 const ICU_ITEM_BYTES: usize = 0x2_0000;
 const ICU_HEAD_BYTES: u64 = 128;
 const ICU_PACKAGE_OFFSET: u64 = 0x2_0000;
-const ICU_TOMBSTONE_BYTES: u64 = 16;
 const ICU_LANGUAGES: [(&str, u16); 3] = [("de", 0), ("nb", 1), ("no", 1)];
 const GERMAN_RUN_GROUP: u16 = 1;
 const NORWEGIAN_RUN_GROUP: u16 = 2;
@@ -491,22 +491,20 @@ impl TrimmedCheck<'_> {
     }
 
     fn icu_dead_bytes(&self) -> u64 {
-        let mut dead_bytes = 0;
-        for package in &self.table.icu_packages {
-            let mut previous = None;
-            for (first_item, item_count, set, group) in &package.runs {
-                let removed_set = self.is_set_removed(*set).then_some(*set);
-                if removed_set.is_none() && !self.unwanted_run_groups.contains(group) {
-                    continue;
-                }
-                dead_bytes += u64::from(*item_count) * ICU_ITEM_BYTES as u64;
-                if previous != Some((*first_item, removed_set)) {
-                    dead_bytes -= ICU_TOMBSTONE_BYTES;
-                }
-                previous = Some((first_item + item_count, removed_set));
+        let runs = self.table.icu_packages.iter().flat_map(|it| &it.runs);
+        let dead_bytes = runs.map(|&(first_item, item_count, set, group)| {
+            let bytes = u64::from(item_count) * ICU_ITEM_BYTES as u64;
+            if self.is_set_removed(set) {
+                // Two bytes for the feature, and two that align the next item.
+                let is_last = (first_item + item_count) as usize == ICU_ITEMS;
+                bytes - u64::from(item_count) * 4 + if is_last { 2 } else { 0 }
+            } else if self.unwanted_run_groups.contains(&group) {
+                bytes
+            } else {
+                0
             }
-        }
-        dead_bytes
+        });
+        dead_bytes.sum()
     }
 
     fn check_summary(&self) {
@@ -960,7 +958,7 @@ fn create_icu_toy(
     languages: Vec<(&'static str, u16)>,
 ) -> IcuToy {
     let layout = layout_of(target);
-    let package = icu_package(&ICU_ITEM_NAMES.map(|name| (name, ICU_ITEM_BYTES)));
+    let package = icu_package(ICU_ITEMS, ICU_ITEM_BYTES);
     let start = layout.read_only_data.start + ICU_PACKAGE_OFFSET;
     let range = AddressRange {
         start,
@@ -1002,187 +1000,59 @@ impl IcuToy {
     }
 }
 
-fn trim_icu_package(
-    target: Target,
-    forced: Feature,
-) -> (ToyLayout, Vec<u8>, AddressRange, Trimmed) {
-    let label = format!("{target:?} without {forced:?}");
-    let toy = create_icu_toy(target, vec![(1, 2, 0, 0), (4, 1, 1, 0)], Vec::new());
-    let trimmed = toy.trim(&label, &nothing_used(), &removing(&[forced]), &[]);
-    (toy.layout, toy.package, toy.range, trimmed)
+type IcuRemovals = [Option<package::Removal>; ICU_ITEMS];
+
+fn without(feature: Feature) -> Option<package::Removal> {
+    Some(package::Removal::UnusedFeature(feature.index()))
 }
 
-#[test]
-fn icu_items_follow_feature_removal() {
-    use IcuItem::{Removed, Retained};
-
-    let f = chosen_features();
-    for target in [ELF_X86_64, PE_X86_64] {
-        let (layout, package, range, trimmed) = trim_icu_package(target, f[0]);
-        let new = LoadedImage::load(&trimmed.after);
-        let head_range = AddressRange {
-            start: range.start,
-            end: range.start + ICU_HEAD_BYTES,
-        };
-        let head = new
-            .bytes(head_range)
-            .unwrap_or_else(|| panic!("{target:?}: the table of contents is not mapped"));
-        for (index, name) in ICU_ITEM_NAMES.iter().enumerate() {
-            let old_offset = find_icu_item(&package, name).expect("the toy package has the item");
-            let item_start = range.start + old_offset as u64;
-            let item_end = item_start + ICU_ITEM_BYTES as u64;
-            if index == 1 || index == 2 {
-                continue;
-            }
-            assert!(
-                find_icu_item(&head, name) == Some(old_offset),
-                "{target:?}: {name} moved"
-            );
-            let fill = MemoryByte::Mapped(0x40 + index as u8);
-            assert!(
-                new.byte_at(item_start) == fill,
-                "{target:?}: first byte of {name} changed"
-            );
-            assert!(
-                new.byte_at(item_end - 1) == fill,
-                "{target:?}: last byte of {name} changed"
-            );
-        }
-        let toy = create_icu_toy(target, Vec::new(), Vec::new());
-        let expected = [Retained, Removed, Removed, Retained, Retained, Retained];
-        check_icu_items(&format!("{target:?}"), &toy, &trimmed, expected, f[0]);
-        let dead_bytes = 2 * ICU_ITEM_BYTES as u64 - ICU_TOMBSTONE_BYTES;
+fn check_icu_items(label: &str, toy: &IcuToy, trimmed: &Trimmed, removals: IcuRemovals) {
+    let new = LoadedImage::load(&trimmed.after);
+    let start = toy.range.start;
+    let first_bytes = |count| {
+        let end = start + count;
+        (new.bytes(AddressRange { start, end }))
+            .unwrap_or_else(|| panic!("{label}: the package is not mapped"))
+    };
+    let left = first_bytes(Package::new(&first_bytes(ICU_HEAD_BYTES)).offset(ICU_ITEMS) as u64);
+    let (before, after) = (Package::new(&toy.package), Package::new(&left));
+    for (item, removal) in removals.into_iter().enumerate() {
+        assert_eq!(after.removal(item), removal, "{label}: item {item}");
         assert!(
-            trimmed.summary.removed_bytes() == dead_bytes,
-            "{target:?}: wrong removed_bytes"
-        );
-        assert!(
-            trimmed.summary.file_bytes_saved >= dead_bytes - 2 * layout.cut_alignment,
-            "{target:?}: the dead items stayed in the file"
-        );
-
-        let (_, package, range, trimmed) = trim_icu_package(target, f[2]);
-        let head_range = AddressRange {
-            start: range.start,
-            end: range.start + ICU_HEAD_BYTES,
-        };
-        let head = LoadedImage::load(&trimmed.after)
-            .bytes(head_range)
-            .unwrap_or_else(|| panic!("{target:?}: the table of contents is not mapped"));
-        for name in ICU_ITEM_NAMES {
-            assert!(
-                find_icu_item(&head, name) == find_icu_item(&package, name),
-                "{target:?}: {name} moved"
-            );
-        }
-        assert!(
-            trimmed.summary.removed_bytes() == 0,
-            "{target:?}: an unrelated feature removed items"
+            removal.is_some() || after.item(item) == before.item(item),
+            "{label}: item {item} changed"
         );
     }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum IcuItem {
-    Retained,
-    /// In a language that nobody wants.
-    Unwanted,
-    /// With its feature.
-    Removed,
-}
-
-fn check_dead_bytes(label: &str, image: &LoadedImage, range: AddressRange) {
-    for address in range.start..range.end {
-        let byte = image.byte_at(address);
+    for address in start + left.len() as u64..toy.range.end {
+        let byte = new.byte_at(address);
         assert!(
             !matches!(byte, MemoryByte::Mapped(value) if value != 0),
             "{label}: dead {address:#x} is {byte:?}"
         );
     }
+    let summary = &trimmed.summary;
+    assert!(
+        summary.file_bytes_saved + 2 * toy.layout.cut_alignment >= summary.removed_bytes(),
+        "{label}: the dead items stayed in the file"
+    );
 }
 
-fn icu_tombstone_of(feature: Option<Feature>) -> Vec<u8> {
-    let index = feature.map_or(0, Feature::index).to_le_bytes();
-    let kind = u8::from(feature.is_some());
-    [&b"BUNICUREMOVED"[..], &[kind, index[0], index[1]]].concat()
-}
-
-fn check_icu_items(
-    label: &str,
-    toy: &IcuToy,
-    trimmed: &Trimmed,
-    expected: [IcuItem; 6],
-    removed_feature: Feature,
-) {
-    let new = LoadedImage::load(&trimmed.after);
-    let head_range = AddressRange {
-        start: toy.range.start,
-        end: toy.range.start + ICU_HEAD_BYTES,
-    };
-    let head = new
-        .bytes(head_range)
-        .unwrap_or_else(|| panic!("{label}: the table of contents is not mapped"));
-    for (index, (name, item)) in ICU_ITEM_NAMES.iter().zip(expected).enumerate() {
-        let old_offset = find_icu_item(&toy.package, name).expect("the toy package has the item");
-        let start = toy.range.start + old_offset as u64;
-        let end = start + ICU_ITEM_BYTES as u64;
-        let listed_offset = find_icu_item(&head, name);
-        match item {
-            IcuItem::Retained => {
-                let fill = MemoryByte::Mapped(0x40 + index as u8);
-                assert!(listed_offset == Some(old_offset), "{label}: {name} moved");
-                assert!(
-                    new.byte_at(start) == fill,
-                    "{label}: first byte of {name} changed"
-                );
-                assert!(
-                    new.byte_at(end - 1) == fill,
-                    "{label}: last byte of {name} changed"
-                );
-            }
-            IcuItem::Unwanted | IcuItem::Removed => {
-                // Neighbors that are gone share one range, which starts with a tombstone for each kind of them.
-                let first = (0..index)
-                    .rev()
-                    .find(|&before| expected[before] == IcuItem::Retained)
-                    .map_or(0, |retained| retained + 1);
-                let changes = (first..index)
-                    .filter(|&before| expected[before] != expected[before + 1])
-                    .count() as u64;
-                let first_offset = find_icu_item(&toy.package, ICU_ITEM_NAMES[first])
-                    .expect("the toy package has the item");
-                let tombstone_start =
-                    toy.range.start + first_offset as u64 + changes * ICU_TOMBSTONE_BYTES;
-                let tombstone_end = tombstone_start + ICU_TOMBSTONE_BYTES;
-                assert!(
-                    listed_offset == Some((tombstone_start - toy.range.start) as usize),
-                    "{label}: {name} is not listed at its tombstone"
-                );
-                let tombstone = new.bytes(AddressRange {
-                    start: tombstone_start,
-                    end: tombstone_end,
-                });
-                let feature = (item == IcuItem::Removed).then_some(removed_feature);
-                assert!(
-                    tombstone.as_deref() == Some(&icu_tombstone_of(feature)[..]),
-                    "{label}: {name} starts with {tombstone:x?}"
-                );
-                if (expected.get(index + 1)).is_none_or(|next| *next == IcuItem::Retained) {
-                    let dead = AddressRange {
-                        start: tombstone_end,
-                        end,
-                    };
-                    check_dead_bytes(label, &new, dead);
-                }
-            }
+#[test]
+fn icu_items_follow_feature_removal() {
+    let f = chosen_features();
+    for target in [ELF_X86_64, PE_X86_64] {
+        let toy = create_icu_toy(target, vec![(1, 2, 0, 0), (4, 1, 1, 0)], Vec::new());
+        let without_two = [None, without(f[0]), without(f[0]), None, None, None];
+        for (forced, removals) in [(f[0], without_two), (f[2], [None; _])] {
+            let label = format!("{target:?} without {forced:?}");
+            let trimmed = toy.trim(&label, &nothing_used(), &removing(&[forced]), &[]);
+            check_icu_items(&label, &toy, &trimmed, removals);
         }
     }
 }
 
 #[test]
 fn icu_items_follow_wanted_languages() {
-    use IcuItem::{Removed, Retained, Unwanted};
-
     let f = chosen_features();
     let runs = vec![
         (0, 1, 0, GERMAN_RUN_GROUP),
@@ -1202,9 +1072,10 @@ fn icu_items_follow_wanted_languages() {
         locales: Some(vec![Box::from(&b"nb"[..])]),
         ..removing_unused()
     };
-    let without_german = [Unwanted, Retained, Retained, Unwanted, Removed, Removed];
-    let every_language = [Retained, Retained, Retained, Retained, Removed, Removed];
-    let cases: [(&str, &UsedFeatures, TrimRequest, &[u16], [IcuItem; 6]); 4] = [
+    let (unwanted, removed) = (Some(package::Removal::UnwantedLanguage), without(f[2]));
+    let without_german = [unwanted, None, None, unwanted, removed, removed];
+    let every_language = [None, None, None, None, removed, removed];
+    let cases: [(&str, &UsedFeatures, TrimRequest, &[u16], IcuRemovals); 4] = [
         (
             "used in Norwegian",
             &used_in_norwegian,
@@ -1239,12 +1110,7 @@ fn icu_items_follow_wanted_languages() {
         for (name, used, request, unwanted_run_groups, expected) in &cases {
             let label = format!("{target:?} {name}");
             let trimmed = toy.trim(&label, used, request, unwanted_run_groups);
-            check_icu_items(&label, &toy, &trimmed, *expected, f[2]);
-            let summary = &trimmed.summary;
-            assert!(
-                summary.file_bytes_saved + 4 * toy.layout.cut_alignment >= summary.removed_bytes(),
-                "{label}: the dead items stayed in the file"
-            );
+            check_icu_items(&label, &toy, &trimmed, *expected);
         }
     }
 }

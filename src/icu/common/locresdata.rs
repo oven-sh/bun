@@ -17,19 +17,31 @@ pub(crate) fn uloc_get_table_string_with_fallback(
     sub_table_key: Option<&[u8]>,
     item_key: &[u8],
 ) -> Result<U16s<'static>, UErrorCode> {
-    let table = ures_open(tree, locale)?.get_by_key_with_fallback(table_key);
-    let mut table = table.or(Err(U_RESOURCE_TYPE_MISMATCH))?;
-    if let Some(sub_table_key) = sub_table_key {
-        table = table.get_by_key_with_fallback(sub_table_key)?;
-    }
-    ures_get_string_by_key_with_fallback(&table, item_key).or_else(|missing| {
+    let bundle = ures_open(tree, locale)?;
+    let look_up = |item_key: &[u8]| {
+        if tree.is_some()
+            && let Some(name) = bundle.find_linked_name(table_key, sub_table_key, item_key)
+        {
+            let name = name?.get_data_string()?;
+            return match name.is_empty_sets() {
+                true => Err(U_MISSING_RESOURCE_ERROR),
+                false => Ok(name.units()),
+            };
+        }
+        let table = bundle.get_by_key_with_fallback(table_key);
+        let mut table = table.or(Err(U_RESOURCE_TYPE_MISMATCH))?;
+        if let Some(sub_table_key) = sub_table_key {
+            table = table.get_by_key_with_fallback(sub_table_key)?;
+        }
+        ures_get_string_by_key_with_fallback(&table, item_key)
+    };
+    look_up(item_key).or_else(|missing| {
         let current = match (table_key, item_key) {
             (b"Countries", _) => find_row::<2, _>(DEPRECATED_COUNTRIES, item_key),
             (b"Languages", [_, _]) => find_row::<3, _>(DEPRECATEDLANGS, item_key),
             _ => None,
         };
-        let current = current.ok_or(missing)?;
-        ures_get_string_by_key_with_fallback(&table, current)
+        look_up(current.ok_or(missing)?)
     })
 }
 

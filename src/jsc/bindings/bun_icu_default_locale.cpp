@@ -28,4 +28,9 @@ extern "C" void Bun__ensureICUDefaultLocale()
     uloc_setDefault(nullptr, &status);
 }
 
+#else
+
+#include <unicode/uvernum.h>
+static_assert(U_ICU_VERSION_MAJOR_NUM == 79 && U_ICU_VERSION_MINOR_NUM == 1, "src/icu is for another version of ICU, see src/icu/README.md");
+
 #endif

@@ -366,13 +366,7 @@ impl LocaleDisplayNames {
     }
 
     pub(crate) fn calendar_display_name(&self, calendar: &[u8]) -> Name {
-        let name = if self.searches_files {
-            self.key_value_name(b"calendar", calendar)
-        } else {
-            // In the linked data `Types` is a table wherever it is, so one lookup finds the same.
-            let (short, full) = (&b"Types%short/calendar"[..], &b"Types/calendar"[..]);
-            self.name(U_ICUDATA_LANG, (short, None), (full, None), calendar)
-        };
+        let name = self.key_value_name(b"calendar", calendar);
         self.capitalized(CapContextUsage::KeyValue, name?)
     }
 }

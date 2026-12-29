@@ -114,7 +114,12 @@ async function formatWithPrettier() {
 
 // An editor saves whatever `bun fmt` prints to stdout.
 function printToStderr() {
-  Object.assign(console, new console.Console(process.stderr), { write: text => process.stderr.write(text) });
+  const write = (...all) => {
+    const bytes = Buffer.concat(all.map(it => Buffer.from(it)));
+    process.stderr.write(bytes);
+    return bytes.length;
+  };
+  Object.assign(console, new console.Console(process.stderr), { write });
   Object.defineProperty(process, "stdout", { value: process.stderr });
 }
 

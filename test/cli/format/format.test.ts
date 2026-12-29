@@ -6061,7 +6061,7 @@ ${packages["node_modules/prettier/index.cjs"]}`;
     test(
       "what the config and the plugins print goes to stderr",
       async () => {
-        const prints = `console.log(1), console.info(2), console.write("3\\n"), process.stdout.write("4\\n");
+        const prints = `console.log(1), console.info(2), console.write("3", "\\n"), process.stdout.write("4\\n");
 ${packages["node_modules/prettier/index.cjs"]}`;
         const result = await format(
           { ...files, "node_modules/prettier/index.cjs": prints },

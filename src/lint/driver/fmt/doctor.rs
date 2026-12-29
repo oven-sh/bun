@@ -3,7 +3,8 @@
 use super::config::{self, Configs, Flavor};
 use super::files::{Expanded, Target};
 use crate::doctor::{
-    How, Kinds, Modules, Need, Packages, is_for_formatting, sorted, texts, write_count, write_notes,
+    How, Kinds, Modules, Need, Packages, is_for_formatting, is_prettier_plugin, sorted, texts,
+    write_count, write_notes,
 };
 use crate::print_config::write_indented;
 use crate::run::{Fatal, Pool};
@@ -129,11 +130,14 @@ pub(super) fn report(
     let listed = plugins.built_in.iter().chain(&plugins.for_languages);
     let all = std::iter::once(&b"prettier"[..]).chain(listed.map(|it| &it[..]));
     let for_files = for_files.chain(all.filter(|_| !files.not_installed.is_empty()));
-    let package = |it| split_package_name(&paths::package_of(it)).0.to_vec();
-    let for_files = sorted(for_files.map(package).collect());
-    // `/a.js`, `./a.js`, `C:/a.js` or `file:///a.js`. It may import any package.
-    let has_local_plugin =
-        (for_files.iter()).any(|it| it.is_empty() || it.starts_with(b".") || it.ends_with(b":"));
+    let for_files = sorted(for_files.map(|it| paths::package_of(it).to_vec()).collect());
+    // It may import any other plugin.
+    let has_local_plugin = for_files.iter().any(|it| {
+        it.starts_with(b".")
+            || it.starts_with(b"file:")
+            || paths::is_absolute(it)
+            || fs::is_file(&paths::resolve(cwd, it))
+    });
     let mut by_prettier = Kinds::default();
     (files.handed_over.iter()).for_each(|it| by_prettier.add(&it.1.path));
     let mut not_formatted = Kinds::default();
@@ -166,8 +170,8 @@ pub(super) fn report(
         cwd,
         &|name| is_for_formatting(name) && !is_not_supported(name),
         &|name| {
-            let is_for_files = for_files.iter().any(|it| it == name)
-                || has_local_plugin && is_for_formatting(name);
+            let is_for_files = for_files.iter().any(|it| split_package_name(it).0 == name)
+                || has_local_plugin && is_prettier_plugin(name);
             let is_missing =
                 (is_for_files || is_not_supported(name)) && config::is_missing_plugin(name);
             if files.left_for_plugins > 0 && (name == b"prettier" || is_missing) {

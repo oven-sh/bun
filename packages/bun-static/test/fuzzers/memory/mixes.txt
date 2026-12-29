@@ -226,7 +226,8 @@ crowd[r(crowd.length)]
 ~ Reflect.construct(Node, [@S, @B, @R], class extends Node {})
 ~ (@N[@Y] ?? leaf())
 ! far.same(@N)
-~ (o => (o.ref ??= new WeakRef(o)).deref())(@N)
+# Without a later use, a target that nothing else has may be gone by the time of the call.
+~ (o => ((o.ref ??= new WeakRef(o)).deref() === o ? o : null))(@N)
 ! reaper(@N)
 % (target(@N).dispatchEvent(new Event("x")), heard.splice(0)[0] ?? leaf())
 % (await local.run(@N, async () => (await pause(), local.getStore())))

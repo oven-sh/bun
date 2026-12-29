@@ -1,20 +1,31 @@
 // Holds many files while the engine runs. Prints whether that brings on a full collection within
 // so many milliseconds, and then whether there has been one once no descriptor is left.
+import { spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import vm from "node:vm";
 
+// The clients are in another process, since their sockets could be collected.
+if (process.argv[2] === "clients") {
+  for await (const port of process.stdin) {
+    const socket = net.connect(+port.toString(), "127.0.0.1");
+    socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    (await once(socket, "readable"), console.log());
+  }
+  process.exit();
+}
+
 const inEngine = vm.runInThisContext(process.env.IN_ENGINE);
 (fs.writeFileSync("large", ""), fs.truncateSync("large", 1e9));
 
 const hostname = "127.0.0.1";
 const { port } = Bun.serve({ hostname, port: 0, development: false, fetch: () => new Response(Bun.file("large")) });
-async function download(port) {
-  const socket = net.connect(port, hostname);
-  socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-  return (await once(socket, "readable"), socket);
+let clients;
+function download(port) {
+  clients ??= spawn(process.execPath, ["clients"], { stdio: ["pipe", "pipe", "ignore"] });
+  return (clients.stdin.write(`${port}`), once(clients.stdout, "data"));
 }
 const registry = new FinalizationRegistry(fd => fs.closeSync(fd));
 function register(fd) {
@@ -34,6 +45,7 @@ const open = {
   sinkAfterCloseInEngine: () => (inEngine.close(fs.openSync("large")), inEngine.sink()),
   registered: () => register(fs.openSync("large")),
   registeredInEngine: () => inEngine.register(fs.openSync("large")),
+  besideRequest: () => (fs.openSync("large"), inEngine.fetch(`http://${hostname}:${port}`)),
   besideChannel: () => ((globalThis.own ??= channel("own")), inEngine.channel(), fs.openSync("large")),
   // With a limit of 1024, the samples are 16, 21, 26 and so on.
   sinkBetweenSamples() {

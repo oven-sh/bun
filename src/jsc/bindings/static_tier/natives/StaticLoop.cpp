@@ -23,6 +23,7 @@
 #include <linux/futex.h>
 #include <list>
 #include <map>
+#include <netinet/in.h>
 #include <poll.h>
 #include <semaphore.h>
 #include <sys/epoll.h>
@@ -426,12 +427,6 @@ struct DescriptorUse {
     int calls = 0;
     // Any process with the engine has about so many.
     static constexpr int usual = 16;
-    static bool isOpenFile(int fd)
-    {
-        int type;
-        socklen_t size = sizeof type;
-        return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK;
-    }
     explicit DescriptorUse(bool countsFiles)
     {
         rlimit limits;
@@ -448,7 +443,9 @@ struct DescriptorUse {
         if (!countsFiles || open < limit / 32)
             return;
         for (int fd : found) {
-            if (calls++, isOpenFile(fd))
+            int type;
+            socklen_t size = sizeof type;
+            if (calls++, getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK)
                 files += stride;
         }
     }
@@ -461,24 +458,31 @@ static List descriptorUse(bool countsFiles, int owned)
     DescriptorUse use(countsFiles);
     return { use.limit, use.free, use.files };
 }
-// Whether so many files are open beside those of uncollected.rs. Any number of them could lie between samples.
-static bool hasCollectibleFiles(int wanted, int limit)
+// Whether so many are open beside the files of uncollected.rs and the clients of servers. Any number of them could lie between samples.
+static bool hasCollectibleDescriptors(int wanted, int limit)
 {
-    pollfd batch[256];
-    for (int next = DescriptorUse::usual; next < limit;) {
-        size_t count = 0;
-        for (; next < limit && count < std::size(batch); next++) {
-            if (!Bun__StaticTier__isUncollected(next))
-                batch[count++] = { next, 0, 0 };
-        }
-        // It tells which are closed, with one call for all.
-        ::poll(batch, count, 0);
-        for (auto& entry : std::span(batch, count)) {
-            if (!(entry.revents & POLLNVAL) && DescriptorUse::isOpenFile(entry.fd) && !--wanted)
-                return true;
+    constexpr int longestGap = 1 << 16;
+    Vector<in_port_t, 8> ports;
+    for (int fd = DescriptorUse::usual, last = fd; fd < limit && fd - last < longestGap && wanted; fd++) {
+        union {
+            sockaddr any;
+            sockaddr_in internet;
+        } address {};
+        socklen_t size = sizeof address;
+        if (Bun__StaticTier__isUncollected(fd))
+            last = fd;
+        else if (getsockname(fd, &address.any, &size)) {
+            if (errno != EBADF)
+                last = fd, wanted--;
+        } else if (last = fd; address.any.sa_family == AF_UNIX) {
+            // A client has the name of its listener.
+            wanted -= size <= sizeof(sa_family_t);
+        } else {
+            // Or its port, which IPv6 has in the same place.
+            wanted -= ports.appendIfNotContains(address.internet.sin_port);
         }
     }
-    return false;
+    return !wanted;
 }
 // Whether a FinalizationRegistry of the engine waits for an object, and may then close any descriptor.
 static bool engineHasRegistrations()
@@ -1942,7 +1946,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleFiles), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

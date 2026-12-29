@@ -235,7 +235,7 @@ function look(now, allowance = AS_PRECAUTION) {
 const mayFindEnough = () =>
   count >= FEW ||
   $prelude.hooks.hasRegistrations?.() ||
-  $sys.hasCollectibleFiles(FEW, limit) ||
+  $sys.hasCollectibleDescriptors(FEW, limit) ||
   $sys.engineHasRegistrations();
 const sizeOfHeaps = () => $prelude.heapSize() - $prelude.sizeOfBuffers() + $sys.sizeOfEngine();
 

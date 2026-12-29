@@ -326,6 +326,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       close: fd => fs.closeSync(fd),
       handle: () => fs.promises.open("large"),
       sink: () => Bun.file("out").writer(),
+      fetch: url => fetch(url),
       register(fd, owner = {}) {
         (globalThis.registry ??= new FinalizationRegistry(held => fs.closeSync(held.fd))).register(owner, { fd });
         return owner;
@@ -346,6 +347,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       sinkAfterCloseInEngine: withOwner,
       registered: withOwner,
       registeredInEngine: withOwner,
+      besideRequest: withOwner,
       besideChannel: without,
       sinkBetweenSamples: withOwner,
     };

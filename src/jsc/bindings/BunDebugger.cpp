@@ -105,8 +105,8 @@ static void reportVMContext(JSC::JSGlobalObject* globalObject, NodeVMGlobalObjec
 {
     auto params = JSON::Object::create();
     params->setInteger("id"_s, context->inspectorIdentifier());
-    params->setString("name"_s, context->nameForInspector());
-    params->setString("origin"_s, context->originForInspector());
+    params->setString("name"_s, context->nameForInspector().impl());
+    params->setString("origin"_s, context->originForInspector().impl());
     sendToFrontends(globalObject, "Bun.contextCreated"_s, WTF::move(params));
 }
 
@@ -117,7 +117,7 @@ static void collectVMContexts(VM& vm, MarkedArgumentBuffer& contexts)
         return;
     HeapIterationScope iterationScope(vm.heap);
     space->forEachLiveCell([&](HeapCell* cell, HeapCell::Kind) {
-        contexts.append(static_cast<JSCell*>(cell));
+        contexts.appendWithCrashOnOverflow(static_cast<JSCell*>(cell));
     });
 }
 
@@ -197,7 +197,7 @@ static String completeEventForCDP(const String& message)
     auto params = event->getObject("params"_s);
     if (lastVMContextScript && parseInteger<SourceID>(params->getString("scriptId"_s)) == lastVMContextScript) {
         params->setInteger("executionContextId"_s, lastScriptContextId);
-    } else if (params->getString("sourceMapURL"_s).isEmpty()) {
+    } else if (isEmpty(params->getString("sourceMapURL"_s))) {
         // It was transpiled while no debugger was expected.
         String url = params->getString("url"_s);
         BunString path = Bun::toString(url);
@@ -205,8 +205,8 @@ static String completeEventForCDP(const String& message)
         String mappings = OwnedString::adopt(Debugger__loadedModuleMappings(&path, &source)).transferToWTFString();
         if (mappings.isEmpty())
             return message;
-        params->setString("mappings"_s, mappings);
-        params->setString("originalSource"_s, OwnedString::adopt(source).transferToWTFString());
+        params->setString("mappings"_s, mappings.impl());
+        params->setString("originalSource"_s, OwnedString::adopt(source).transferToWTFString().impl());
     }
     return event->toJSONString();
 }
@@ -237,16 +237,16 @@ static void replayParsedScripts(JSC::JSGlobalObject* globalObject)
         for (size_t newline; (newline = text.find('\n', lastLineStart)) != notFound; lastLineStart = newline + 1)
             endLine++;
         auto params = JSON::Object::create();
-        params->setString("scriptId"_s, String::number(provider->asID()));
-        params->setString("url"_s, provider->sourceURL());
+        params->setString("scriptId"_s, String::number(provider->asID()).impl());
+        params->setString("url"_s, provider->sourceURL().impl());
         params->setInteger("startLine"_s, startLine);
         params->setInteger("startColumn"_s, startColumn);
         params->setInteger("endLine"_s, endLine);
         params->setInteger("endColumn"_s, text.length() - lastLineStart + (lastLineStart ? 0 : startColumn));
         auto type = provider->sourceType();
         params->setString("scriptType"_s, type == SourceProviderSourceType::Module || type == SourceProviderSourceType::BunTranspiledModule ? "module"_s : "program"_s);
-        params->setString("sourceURL"_s, sourceURL);
-        params->setString("sourceMapURL"_s, provider->sourceMappingURLDirective());
+        params->setString("sourceURL"_s, sourceURL.impl());
+        params->setString("sourceMapURL"_s, provider->sourceMappingURLDirective().impl());
         sendToFrontends(globalObject, "Debugger.scriptParsed"_s, WTF::move(params));
     }
 }
@@ -333,7 +333,7 @@ static bool prepareEvaluation(Zig::GlobalObject* globalObject, String& message)
         return JSValue::encode(result);
     });
     globalObject->putDirect(vm, Identifier::fromString(vm, evaluationFunctionName), function, PropertyAttribute::DontEnum | 0);
-    params->setString(declaration.isNull() ? "expression"_s : "functionDeclaration"_s, makeString(evaluationFunctionName, "()"_s));
+    params->setString(declaration.isNull() ? "expression"_s : "functionDeclaration"_s, makeString(evaluationFunctionName, "()"_s).impl());
     message = request->toJSONString();
     return true;
 }
@@ -388,7 +388,7 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
         JSValue dispatch = BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalInspectorRemoteAgents, "node:inspector");
         if (!scope.exception()) {
             MarkedArgumentBuffer arguments;
-            arguments.append(jsString(vm, message.substring(agentPrefix.length())));
+            arguments.append(jsString(vm, message.substring(agentPrefix.length()).impl()));
             JSC::call(globalObject, dispatch, arguments, "dispatch is not a function"_s);
         }
         (void)scope.tryClearException();
@@ -630,7 +630,7 @@ public:
         if (message.length() == 0)
             return;
 
-        this->sendMessageToDebuggerThread(isNodeCDP ? completeEventForCDP(message).isolatedCopy() : message.isolatedCopy());
+        this->sendMessageToDebuggerThread(isNodeCDP ? completeEventForCDP(message) : String { message });
     }
 
     static void runWhilePaused(JSGlobalObject& globalObject, bool& isDoneProcessingEvents)
@@ -835,8 +835,9 @@ public:
         auto& vm = debuggerGlobalObject->vm();
 
         for (auto& message : messages) {
-            arguments.append(jsString(vm, message));
+            arguments.append(jsString(vm, message.impl()));
         }
+        RELEASE_ASSERT(!arguments.hasOverflowed());
 
         messages.clear();
 
@@ -951,8 +952,8 @@ struct InspectableWorker {
     {
         auto object = JSON::Object::create();
         object->setInteger("contextId"_s, context);
-        object->setString("title"_s, title.isolatedCopy());
-        object->setString("url"_s, url.isolatedCopy());
+        object->setString("title"_s, Bun::copyCharacters(title).impl());
+        object->setString("url"_s, Bun::copyCharacters(url).impl());
         object->setBoolean("waiting"_s, isWaiting);
         return object;
     }
@@ -1027,7 +1028,7 @@ public:
     {
         if (message.length() == 0 || discarding)
             return;
-        m_buffered.append(completeEventForCDP(message).isolatedCopy());
+        m_buffered.append(completeEventForCDP(message));
         // Messages produced outside a synchronous dispatch (scriptParsed, deferred awaitPromise)
         // would wait for the next command: wake JS with one microtask — an event-loop task would
         // lose the race with process exit. The pause loop delivers synchronously instead.
@@ -1075,7 +1076,7 @@ static JSC::EncodedJSValue takeBufferedInspectorMessages(JSC::JSGlobalObject* gl
     JSC::MarkedArgumentBuffer args;
     args.ensureCapacity(buffered.size());
     for (auto& reply : buffered) {
-        args.append(jsString(vm, reply));
+        args.append(jsString(vm, reply.impl()));
     }
     if (args.hasOverflowed()) {
         throwOutOfMemoryError(globalObject, scope);
@@ -1194,12 +1195,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSend, (JSC::JSGlobalObject * globalObject, JS
         return JSValue::encode(jsUndefined());
 
     if (message.isString()) {
-        jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(message.toWTFString(globalObject).isolatedCopy());
+        jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(Bun::copyCharacters(message.toWTFString(globalObject)));
     } else if (message.isCell()) {
         auto* array = uncheckedDowncast<JSArray>(message.asCell());
         Vector<WTF::String, 12> messages;
         JSC::forEachInArrayLike(globalObject, array, [&](JSC::JSValue value) -> bool {
-            messages.append(value.toWTFString(globalObject).isolatedCopy());
+            messages.append(Bun::copyCharacters(value.toWTFString(globalObject)));
             return true;
         });
         jsConnection->connection()->sendMessageToInspectorFromDebuggerThread(WTF::move(messages));
@@ -1399,8 +1400,8 @@ extern "C" void BunDebugger__willStartWorker(Zig::GlobalObject* globalObject, co
     InspectableWorker worker {
         contextId,
         makeString("[worker "_s, contextId - 1, ']', name ? " "_s : ""_s, StringView(name)),
-        pathString.isEmpty() ? emptyString() : pathString.startsWith("data:"_s) ? pathString.isolatedCopy()
-                                                                                : URL::fileURLWithFileSystemPath(pathString).string().isolatedCopy(),
+        pathString.isEmpty() ? emptyString() : pathString.startsWith("data:"_s) ? Bun::copyCharacters(pathString)
+                                                                                : URL::fileURLWithFileSystemPath(pathString).string(),
     };
     waitingForConnection = waits;
     {
@@ -1473,7 +1474,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWatchWorkers, (JSGlobalObject * globalObject,
     }
     MarkedArgumentBuffer result;
     result.append(wrapConnection(globalObject, WTF::move(watcher)));
-    result.append(jsString(vm, running->toJSONString()));
+    result.append(jsString(vm, running->toJSONString().impl()));
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), result)));
 }
 
@@ -1505,11 +1506,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNetworkResource, (JSGlobalObject * globalObje
 
     Locker locker { lock };
     if (dataValue.isUndefined())
-        return JSValue::encode(jsString(vm, resources->get(url).isolatedCopy()));
+        return JSValue::encode(jsString(vm, resources->get(url).impl()));
     if (dataValue.isNull())
         resources->remove(url);
     else
-        resources->set(url.isolatedCopy(), data.isolatedCopy());
+        resources->set(Bun::copyCharacters(url), Bun::copyCharacters(data));
     return JSValue::encode(jsUndefined());
 }
 
@@ -1604,7 +1605,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     // server is listening; mirror that for the CLI-started server (the
     // inspector.open() path assigns process.debugPort from JS instead).
     if (!url.isEmpty() && context == mainThreadContext) {
-        if (auto port = WTF::URL(url).port())
+        if (auto port = WTF::URL(url.impl()).port())
             Bun__setProcessDebugPort(*port);
     }
 
@@ -1612,8 +1613,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     auto& state = protectedState.get();
     {
         Locker<Lock> locker(state.lock);
-        state.url = url.isolatedCopy();
-        state.error = error.isolatedCopy();
+        state.url = url;
+        state.error = error;
         if (controlCallbackValue.isCallable()) {
             state.controlCallback = { vm, controlCallbackValue };
         }
@@ -1643,7 +1644,8 @@ static bool postNodeInspectorControlMessage(NodeInspectorState& state, const Str
     if (!debuggerContextIdentifier)
         return false;
 
-    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [state = Ref { state }, message = message.isolatedCopy()](ScriptExecutionContext& context) {
+    // A copy: node:inspector passes what the program's JSON.stringify returns, which can be an addon's external string.
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [state = Ref { state }, message = StringView(message).toString()](ScriptExecutionContext& context) {
         JSC::JSValue controlCallback;
         {
             Locker<Lock> locker(state->lock);
@@ -1655,7 +1657,7 @@ static bool postNodeInspectorControlMessage(NodeInspectorState& state, const Str
         auto& vm = globalObject->vm();
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, message));
+        arguments.append(jsString(vm, message.impl()));
         JSC::call(globalObject, controlCallback.getObject(), arguments, "postNodeInspectorControlMessage - controlCallback"_s);
         // Top of stack on the debugger thread: report an escaping exception now or it
         // stays pending for whatever runs next on this VM.
@@ -1737,7 +1739,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     if (reopen) {
         auto controlMessage = JSON::Object::create();
         controlMessage->setString("type"_s, "open"_s);
-        controlMessage->setString("url"_s, requestedUrl);
+        controlMessage->setString("url"_s, requestedUrl.impl());
         if (!postNodeInspectorControlMessage(state, controlMessage->toJSONString())) {
             return JSValue::encode(jsNull());
         }
@@ -1758,12 +1760,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         while (!state.serverStarted) {
             state.condition.wait(state.lock);
         }
-        resolvedUrl = state.url.isolatedCopy();
-        error = state.error.isolatedCopy();
+        resolvedUrl = state.url;
+        error = state.error;
     }
 
     if (!error.isEmpty()) {
-        throwException(globalObject, scope, createError(globalObject, makeString("Failed to start inspector: "_s, error)));
+        throwException(globalObject, scope, createError(globalObject, makeString("Failed to start inspector: "_s, error).impl()));
         return {};
     }
     if (resolvedUrl.isEmpty()) {
@@ -1782,7 +1784,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         fwrite(lines.span().data(), 1, lines.length(), stderr);
     }
 
-    return JSValue::encode(jsString(vm, resolvedUrl));
+    return JSValue::encode(jsString(vm, resolvedUrl.impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_waitForNodeInspectorConnection, (JSGlobalObject * globalObject, CallFrame*))
@@ -1817,9 +1819,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_getNodeInspectorUrl, (JSGlobalObject * globa
         Locker<Lock> locker(state.lock);
         if (!state.serverStarted || state.url.isEmpty())
             return JSValue::encode(jsNull());
-        url = state.url.isolatedCopy();
+        url = state.url;
     }
-    return JSValue::encode(jsString(vm, url));
+    return JSValue::encode(jsString(vm, url.impl()));
 }
 
 // Dispatches one JSC-protocol message from the in-process Session synchronously and returns
@@ -2186,6 +2188,7 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 1, String("isWaitingForDebugger"_s), jsFunctionIsWaitingForDebugger, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 1, String("isAcceptingConnections"_s), jsFunctionIsAcceptingInspectorConnections, ImplementationVisibility::Public));
     arguments.append(JSFunction::create(vm, debuggerGlobalObject, 1, String("willBreakOnStart"_s), jsFunctionWillBreakOnStart, ImplementationVisibility::Public));
+    RELEASE_ASSERT(!arguments.hasOverflowed());
 
     JSC::call(debuggerGlobalObject, debuggerDefaultFn, arguments, "Bun__initJSDebuggerThread - debuggerDefaultFn"_s);
     scope.assertNoException();
@@ -2194,7 +2197,7 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
 // inspector.open() when another thread has started the debugger thread.
 extern "C" void BunDebugger__serveOnDebuggerThread(ScriptExecutionContextIdentifier scriptId, const BunString* url)
 {
-    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [scriptId, url = url->toWTFString().isolatedCopy()](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [scriptId, url = Bun::copyCharacters(url->toWTFString())](ScriptExecutionContext& context) {
         BunString urlString = Bun::toString(url);
         Bun__startJSDebuggerThread(static_cast<Zig::GlobalObject*>(context.globalObject()), scriptId, &urlString, 0, false, true, false);
     });

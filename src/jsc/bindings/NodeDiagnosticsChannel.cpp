@@ -58,7 +58,7 @@ JSC_DEFINE_HOST_FUNCTION(jsObservePromise, (JSGlobalObject * globalObject, CallF
     if (!promise)
         return JSValue::encode(jsBoolean(false));
     // `await` calls the then() of a subclass, which may be what starts the work.
-    if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, vm.propertyNames->then))
+    if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, JSC::Identifiers::thenAtom()))
         return JSValue::encode(jsBoolean(false));
 
     bool wasHandled = promise->isHandled();

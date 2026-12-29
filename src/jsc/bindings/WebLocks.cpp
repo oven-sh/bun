@@ -1,6 +1,7 @@
 #include "WebLocks.h"
 
 #include "BunClientData.h"
+#include "BunString.h"
 #include "GeneratedGlobalScope.h"
 #include "InternalModuleRegistry.h"
 #include "JSDOMExceptionHandling.h"
@@ -121,8 +122,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksEnqueue, (JSGlobalObject * globalObje
     LockRequest request {
         id,
         context.identifier(),
-        name.isolatedCopy(),
-        clientId.isolatedCopy(),
+        copyCharacters(name),
+        copyCharacters(clientId),
         callFrame->argument(2).isTrue(),
         callFrame->argument(3).isTrue(),
         callFrame->argument(4).isTrue(),
@@ -170,7 +171,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksTakeDecision, (JSGlobalObject * globa
                         manager.stolen.append(WTF::move(holder));
                     }
                 }
-                manager.held.add(request.name.isolatedCopy(), Vector<LockRequest> {}).iterator->value.append(WTF::move(request));
+                manager.held.add(request.name, Vector<LockRequest> {}).iterator->value.append(WTF::move(request));
             }
         }
     }
@@ -217,7 +218,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionWebLocksQuery, __attribute__(
         auto append = [&](Vector<Info>& list, const Vector<LockRequest>& requests) {
             for (auto& request : requests) {
                 if (request.context == context)
-                    list.append({ request.name.isolatedCopy(), request.clientId.isolatedCopy(), request.shared });
+                    list.append({ request.name, request.clientId, request.shared });
             }
         };
         for (auto& holders : manager.held.values())
@@ -229,9 +230,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionWebLocksQuery, __attribute__(
     for (auto& list : lists) {
         MarkedArgumentBuffer values;
         for (auto& info : list) {
-            values.append(jsString(vm, info.name));
+            values.append(jsString(vm, info.name.impl()));
             values.append(jsBoolean(info.shared));
-            values.append(jsString(vm, info.clientId));
+            values.append(jsString(vm, info.clientId.impl()));
         }
         if (values.hasOverflowed()) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);

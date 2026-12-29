@@ -366,7 +366,7 @@ JSC::JSString* JSCStackFrame::sourceURL()
         m_sourceURL = retrieveSourceURL();
     }
 
-    return jsString(this->m_vm, m_sourceURL);
+    return jsString(this->m_vm, m_sourceURL.impl());
 }
 
 JSC::JSString* JSCStackFrame::functionName()
@@ -375,7 +375,7 @@ JSC::JSString* JSCStackFrame::functionName()
         m_functionName = retrieveFunctionName();
     }
 
-    return jsString(this->m_vm, m_functionName);
+    return jsString(this->m_vm, m_functionName.impl());
 }
 
 JSCStackFrame::SourcePositions* JSCStackFrame::getSourcePositions()
@@ -662,13 +662,13 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
     // stack must read the same whenever it is formatted, so nothing here or below does either.
     {
         unsigned attributes;
-        PropertyOffset offset = object->structure()->getConcurrently(vm.propertyNames->name.impl(), attributes);
+        PropertyOffset offset = object->structure()->getConcurrently(JSC::Identifiers::nameAtom().impl(), attributes);
         if (offset != invalidOffset && !(attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue))) {
             JSValue functionNameValue = object->getDirect(offset);
             if (functionNameValue && functionNameValue.isString()) {
                 auto name = asString(functionNameValue)->tryGetValueWithoutGC();
-                if (!name->isEmpty())
-                    return name;
+                if (!isEmpty(name))
+                    return String { name->get() };
             }
         }
     }
@@ -855,12 +855,12 @@ static String receiverTypeName(JSC::VM& vm, JSValue receiver)
     // What the functions of node:fs are bound to.
     if (object->classInfo()->className == "NodeJSFS"_s)
         return "Object"_s;
-    JSValue constructor = dataPropertyWithoutGC(object, vm.propertyNames->constructor);
+    JSValue constructor = dataPropertyWithoutGC(object, JSC::Identifiers::constructorAtom());
     String name = constructor && constructor.isObject() ? functionName(vm, asObject(constructor)) : String();
     if (!name.isEmpty() && name != "Object"_s)
         return name;
-    if (JSValue tag = dataPropertyWithoutGC(object, vm.propertyNames->toStringTagSymbol); tag && tag.isString())
-        return asString(tag)->tryGetValueWithoutGC().data;
+    if (JSValue tag = dataPropertyWithoutGC(object, JSC::Identifiers::toStringTagSymbol()); tag && tag.isString())
+        return asString(tag)->tryGetValueWithoutGC()->get();
     return "Object"_s;
 }
 

@@ -383,7 +383,7 @@ private:
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (value.isString() && JSC::asString(value)->tryGetValueImpl() == string.impl())
             return JSC::asString(value);
-        return JSC::jsString(vm, WTF::move(string));
+        return JSC::jsString(vm, string.releaseImpl());
     }
 };
 

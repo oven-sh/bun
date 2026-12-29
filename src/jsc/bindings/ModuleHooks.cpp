@@ -106,8 +106,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateModuleSource, __attri
         RETURN_IF_EXCEPTION(scope, {});
         String href = callFrame->argument(2).isString() ? callFrame->argument(2).toWTFString(globalObject) : String();
         RETURN_IF_EXCEPTION(scope, {});
-        WTF::URL url = !href.isNull() ? WTF::URL(href) : key.startsWith("data:"_s) ? WTF::URL(key)
-                                                                                   : WTF::URL::fileURLWithFileSystemPath(key);
+        WTF::URL url = !href.isNull() ? WTF::URL(href.impl()) : key.startsWith("data:"_s) ? WTF::URL(key.impl())
+                                                                                          : WTF::URL::fileURLWithFileSystemPath(key);
         auto* code = JSSourceCode::create(vm, makeSource(source, SourceOrigin(url), SourceTaintedOrigin::Untainted, key, TextPosition(), SourceProviderSourceType::Module));
         loader->provideFetch(globalObject, identifier, ScriptFetchParameters::Type::JavaScript, code);
         RETURN_IF_EXCEPTION(scope, {});
@@ -125,7 +125,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateClassicScript, __attr
     String url = callFrame->argument(1).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     NakedPtr<JSC::Exception> exception;
-    JSC::evaluate(globalObject, makeSource(source, SourceOrigin(WTF::URL(url)), SourceTaintedOrigin::Untainted, url), JSValue(), exception);
+    JSC::evaluate(globalObject, makeSource(source, SourceOrigin(WTF::URL(url.impl())), SourceTaintedOrigin::Untainted, url), JSValue(), exception);
     RETURN_IF_EXCEPTION(scope, {});
     if (exception)
         throwException(globalObject, scope, exception.get());
@@ -149,7 +149,7 @@ JSObject* wrappedWasmModuleSource(Zig::GlobalObject* globalObject, const String&
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer args;
-    args.append(jsString(vm, key));
+    args.append(jsString(vm, key.impl()));
     if (auto* wrapper = dynamicDowncast<JSModuleRecord>(record); wrapper && wrapper->status() >= CyclicModuleRecord::Status::Evaluating) {
         auto* moduleNamespace = wrapper->getModuleNamespace(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -213,7 +213,7 @@ extern "C" EncodedJSValue Bun__resolveWithPackageMap(JSGlobalObject* lexicalGlob
     RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer args;
     args.append(JSValue::decode(map));
-    args.append(jsString(globalObject->vm(), specifier->toWTFString()));
+    args.append(jsString(globalObject->vm(), specifier->toWTFString().impl()));
     args.append(JSValue::decode(referrer));
     args.append(jsBoolean(isESM));
     JSValue path = call(globalObject, resolve, getCallData(resolve), jsUndefined(), args);
@@ -229,18 +229,18 @@ static JSObject* attributesToJS(JSGlobalObject* globalObject, ScriptFetchParamet
     if (!parameters)
         return attributes;
     for (auto& entry : parameters->attributes()) {
-        attributes->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, entry.key.get()), jsString(vm, entry.value));
+        attributes->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, entry.key.get()), jsString(vm, entry.value.impl()));
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     switch (parameters->type()) {
     case ScriptFetchParameters::Type::HostDefined:
-        attributes->putDirect(vm, vm.propertyNames->type, jsString(vm, parameters->hostDefinedImportType()));
+        attributes->putDirect(vm, JSC::Identifiers::typeAtom(), jsString(vm, parameters->hostDefinedImportType().impl()));
         break;
     case ScriptFetchParameters::Type::JSON:
-        attributes->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "json"_s));
+        attributes->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "json"_s));
         break;
     case ScriptFetchParameters::Type::WebAssembly:
-        attributes->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "webassembly"_s));
+        attributes->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "webassembly"_s));
         break;
     default:
         break;
@@ -292,7 +292,7 @@ NEVER_INLINE JSValue resolveImportCallWithHooks(Zig::GlobalObject* globalObject,
     RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer args;
     args.append(specifier);
-    args.append(jsString(globalObject->vm(), referrer));
+    args.append(jsString(globalObject->vm(), referrer.impl()));
     args.append(attributes);
     args.append(jsNumber(static_cast<int>(phase)));
     RELEASE_AND_RETURN(scope, callHook(globalObject, "resolveImportCall"_s, args));
@@ -302,8 +302,8 @@ NEVER_INLINE JSValue resolveImportMetaWithHooks(Zig::GlobalObject* globalObject,
 {
     BUN_REMOVABLE_DEFINITION(NodeModuleHooks, resolveImportMetaWithHooks);
     MarkedArgumentBuffer args;
-    args.append(jsString(globalObject->vm(), specifier));
-    args.append(jsString(globalObject->vm(), parentURL));
+    args.append(jsString(globalObject->vm(), specifier.impl()));
+    args.append(jsString(globalObject->vm(), parentURL.impl()));
     return callHook(globalObject, "resolveImportMeta"_s, args);
 }
 
@@ -349,7 +349,7 @@ CodeString getLoadResultCode(Zig::GlobalObject* globalObject, JSValue result)
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* object = asObject(result);
-    JSValue text = object->getDirect(vm, vm.propertyNames->source);
+    JSValue text = object->getDirect(vm, JSC::Identifiers::sourceAtom());
     if (!text.isString()) [[unlikely]] {
         throwTypeError(globalObject, scope, "The source of the module must be a string"_s);
         return {};
@@ -396,6 +396,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__warnAboutUnsettledTopL
         if (record && record->status() == CyclicModuleRecord::Status::EvaluatingAsync && record->hasTLA() && !record->pendingAsyncDependencies().value_or(0))
             suspended.append(record);
     }
+    suspended.overflowCheckNotNeeded();
     for (size_t i = 0; i < suspended.size(); i++) {
         auto* record = uncheckedDowncast<JSModuleRecord>(suspended.at(i));
         auto* executable = record->getOrMakeExecutable(globalObject);
@@ -442,7 +443,7 @@ static EncodedJSValue resolveWithConditions(Zig::GlobalObject* globalObject, JSV
         RETURN_IF_EXCEPTION(scope, {});
         if (!condition.isString())
             continue;
-        strings.append(asString(condition)->value(globalObject));
+        strings.append(asString(condition)->value(globalObject)->get());
         RETURN_IF_EXCEPTION(scope, {});
         conditions.append(Bun::toString(strings.last()));
     }
@@ -463,7 +464,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveImportWithoutHooks, (JSGlobalObject * 
         globalObject->onResolvePlugins.isResolvingImportCall = isImportCall;
         Identifier key = Zig::GlobalObject::moduleLoaderResolve(globalObject, globalObject->moduleLoader(), callFrame->argument(0), callFrame->argument(1), nullptr, true);
         RETURN_IF_EXCEPTION(scope, {});
-        return JSValue::encode(jsString(vm, key.string()));
+        return JSValue::encode(jsString(vm, key.string().impl()));
     });
 }
 
@@ -490,10 +491,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportModuleByKey, (JSGlobalObject * lexicalG
     JSValue typeValue;
     if (JSObject* attributes = callFrame->argument(1).getObject()) {
         PropertySlot slot(attributes, PropertySlot::InternalMethodType::GetOwnProperty);
-        bool hasType = attributes->methodTable()->getOwnPropertySlot(attributes, globalObject, vm.propertyNames->type, slot);
+        bool hasType = attributes->methodTable()->getOwnPropertySlot(attributes, globalObject, JSC::Identifiers::typeAtom(), slot);
         RETURN_IF_EXCEPTION(scope, {});
         if (hasType) {
-            typeValue = slot.getValue(globalObject, vm.propertyNames->type);
+            typeValue = slot.getValue(globalObject, JSC::Identifiers::typeAtom());
             RETURN_IF_EXCEPTION(scope, {});
         }
     }
@@ -517,16 +518,16 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionFetchModuleAfterLoadHooks, (JSGlobalObject * 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSString* keyJS = callFrame->argument(0).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    String keyString = keyJS->value(globalObject);
+    String keyString = keyJS->value(globalObject)->get();
     RETURN_IF_EXCEPTION(scope, {});
     String typeString;
     if (callFrame->argument(1).isString()) {
-        typeString = asString(callFrame->argument(1))->value(globalObject);
+        typeString = asString(callFrame->argument(1))->value(globalObject)->get();
         RETURN_IF_EXCEPTION(scope, {});
     }
     BunString key = Bun::toString(keyString);
     BunString type = Bun::toString(typeString);
-    BunString referrer = Bun::toString(vm.propertyNames->undefinedKeyword.string());
+    BunString referrer = Bun::toString(JSC::Identifiers::undefinedAtom().string());
     ErrorableResolvedSource res;
     JSValue loaded = callFrame->argument(2);
     RELEASE_AND_RETURN(scope, JSValue::encode(fetchESMSourceCodeAsync(globalObject, nullptr, keyJS, &res, &key, &referrer, typeString.isEmpty() ? nullptr : &type, loaded.isUndefined() ? JSValue() : loaded)));
@@ -610,7 +611,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveImportWithOnResolve, (JSGlobalObject *
         throwException(globalObject, scope, JSValue::decode(result.result.err));
         return {};
     }
-    return JSValue::encode(jsString(vm, makeString(result.result.value.transferToWTFString(), query.transferToWTFString())));
+    return JSValue::encode(jsString(vm, makeString(result.result.value.transferToWTFString(), query.transferToWTFString()).releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionResolverConditions, (JSGlobalObject * globalObject, CallFrame*))

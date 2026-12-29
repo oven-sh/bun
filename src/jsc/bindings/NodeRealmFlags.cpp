@@ -30,11 +30,11 @@ void applyDisableProtoFlag(JSGlobalObject* globalObject)
         return;
     auto& vm = globalObject->vm();
     auto* prototype = globalObject->objectPrototype();
-    JSCell::deleteProperty(prototype, globalObject, vm.propertyNames->underscoreProto);
+    JSCell::deleteProperty(prototype, globalObject, JSC::Identifiers::underscoreProtoAtom());
     if (Bun__Node__DisableProto == 1)
         return;
     auto* thrower = JSFunction::create(vm, globalObject, 0, String(), throwProtoAccess, ImplementationVisibility::Public);
-    prototype->putDirectAccessor(globalObject, vm.propertyNames->underscoreProto, GetterSetter::create(vm, globalObject, thrower, thrower), PropertyAttribute::Accessor | PropertyAttribute::DontEnum);
+    prototype->putDirectAccessor(globalObject, JSC::Identifiers::underscoreProtoAtom(), GetterSetter::create(vm, globalObject, thrower, thrower), PropertyAttribute::Accessor | PropertyAttribute::DontEnum);
 }
 
 // [Exposed=*] in Web IDL, and what the table of Bun's global object takes over from the engine.
@@ -162,9 +162,9 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumera
     BUN_REMOVABLE_DEFINITION(Tools, Bun__applyNodeGlobalEnumerability);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    if (globalObject->getDirect(vm, vm.propertyNames->toStringTagSymbol))
+    if (globalObject->getDirect(vm, JSC::Identifiers::toStringTagSymbol()))
         return;
-    globalObject->putDirect(vm, vm.propertyNames->toStringTagSymbol, jsNontrivialString(vm, "global"_s), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
+    globalObject->putDirect(vm, JSC::Identifiers::toStringTagSymbol(), jsNontrivialString(vm, "global"_s), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 
     auto makeNonEnumerable = [&](const Identifier& name) {
         unsigned attributes;

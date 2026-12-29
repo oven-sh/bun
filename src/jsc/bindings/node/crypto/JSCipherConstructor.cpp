@@ -242,7 +242,7 @@ JSC_DEFINE_HOST_FUNCTION(constructCipher, (JSC::JSGlobalObject * globalObject, J
     if (ctsMode) {
         auto mode = ctsMode.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        CipherModes::setCtsMode(ctx, static_cast<CipherModes::CtsMode>(mode[2] - '1'));
+        CipherModes::setCtsMode(ctx, static_cast<CipherModes::CtsMode>((*mode)[2] - '1'));
     }
 
     int32_t maxMessageSize = 0;

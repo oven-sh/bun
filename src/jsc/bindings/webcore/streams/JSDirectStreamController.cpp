@@ -400,7 +400,7 @@ static JSValue writeToTextSink(JSGlobalObject* globalObject, JSDirectStreamContr
         auto* string = asString(chunk);
         unsigned length = string->length();
         if (length > 0) {
-            String value = string->value(globalObject);
+            String value { string->value(globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, {});
             if (!accumulator.tryAppendString(value)) [[unlikely]] {
                 throwOutOfMemoryError(globalObject, scope);
@@ -430,7 +430,7 @@ static JSValue writeToTextSink(JSGlobalObject* globalObject, JSDirectStreamContr
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
             }
-            ropeString = jsString(vm, WTF::move(rope));
+            ropeString = jsString(vm, rope.releaseImpl());
             RETURN_IF_EXCEPTION(scope, {});
         }
         // GC-allocation is done; the barrier container is only mutated under the cell lock, and the throw waits for the unlock.
@@ -457,11 +457,11 @@ static JSValue writeToArraySink(JSGlobalObject* globalObject, JSDirectStreamCont
         return jsUndefined();
     array->push(globalObject, chunk);
     RETURN_IF_EXCEPTION(scope, {});
-    JSValue byteLength = chunk.get(globalObject, vm.propertyNames->byteLength);
+    JSValue byteLength = chunk.get(globalObject, JSC::Identifiers::byteLengthAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (byteLength.toBoolean(globalObject))
         return byteLength;
-    RELEASE_AND_RETURN(scope, chunk.get(globalObject, vm.propertyNames->length));
+    RELEASE_AND_RETURN(scope, chunk.get(globalObject, JSC::Identifiers::lengthAtom()));
 }
 
 static JSValue writeToDirectSink(JSGlobalObject* globalObject, JSDirectStreamController* controller, JSValue chunk)
@@ -512,7 +512,7 @@ static String finishTextSink(JSC::VM& vm, JSGlobalObject* globalObject, JSDirect
         JSValue value = piece.get();
         bool appended = true;
         if (value.isString()) {
-            String string = asString(value)->value(globalObject);
+            String string { asString(value)->value(globalObject)->get() };
             RETURN_IF_EXCEPTION(scope, {});
             appended = Bun::WebStreams::appendUTF8WithinStringLimit(string, bytes);
         } else if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
@@ -564,7 +564,7 @@ static JSValue endTextSink(JSC::VM& vm, JSGlobalObject* globalObject, JSDirectSt
         controller->m_textAccumulator.reset(locker);
     }
     RETURN_IF_EXCEPTION(scope, {});
-    JSString* resultString = jsString(vm, result);
+    JSString* resultString = jsString(vm, result.impl());
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* closingPromise = controller->closingPromise().get())
         closingPromise->fulfill(vm, resultString);
@@ -1227,7 +1227,7 @@ static void installDirectControllerMethods(JSC::VM& vm, JSGlobalObject* globalOb
         { names.endPublicName(), strings.endString(), runtime->boundDirectClose(), 0, true },
         { names.closePublicName(), strings.closeString(), runtime->boundDirectClose(), 1, false },
         { names.flushPublicName(), strings.flushString(), runtime->boundDirectFlush(), 0, false },
-        { vm.propertyNames->error, strings.fetchErrorString(), runtime->boundDirectError(), 1, false },
+        { JSC::Identifiers::errorAtom(), strings.fetchErrorString(), runtime->boundDirectError(), 1, false },
     };
     SourceCode source = makeSource("DirectStreamController"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
     for (const auto& method : methods) {

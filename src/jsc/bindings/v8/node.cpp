@@ -93,6 +93,11 @@ v8::MaybeLocal<v8::Value> MakeCallback(v8::Isolate* isolate,
     for (int i = 0; i < argc; i++) {
         args.append(argv[i]->localToJSValue());
     }
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return MaybeLocal<Value>();
+    }
 
     JSC::JSValue result = JSC::call(globalObject, callee, thisValue, args, "node::MakeCallback"_s);
     RETURN_IF_EXCEPTION(scope, MaybeLocal<Value>());
@@ -123,7 +128,8 @@ void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, a
                 mod->nm_version,
                 ". This version of Bun requires NODE_MODULE_VERSION "_s,
                 REPORTED_NODEJS_ABI_VERSION,
-                ". Please try re-compiling or re-installing the module."_s));
+                ". Please try re-compiling or re-installing the module."_s)
+                .impl());
         return;
     }
 

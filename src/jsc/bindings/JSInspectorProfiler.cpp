@@ -36,7 +36,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_stopCPUProfiler, (JSGlobalObject * globalObj
     auto& vm = globalObject->vm();
     WTF::String result;
     Bun::stopCPUProfiler(vm, &result, nullptr);
-    return JSValue::encode(jsString(vm, result));
+    return JSValue::encode(jsString(vm, result.impl()));
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsFunction_setCPUSamplingInterval);
@@ -152,9 +152,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
         unsigned wrapperSuffixLength = wrapperPrefixLength && compiled.endsWith(Bun::commonJSDefaultWrapperEnd) ? Bun::commonJSDefaultWrapperEnd.length() + 1 : 0;
 
         MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, provider.sourceURL()));
+        arguments.append(jsString(vm, provider.sourceURL().impl()));
         arguments.append(jsBoolean(isTranspiled));
-        arguments.append(jsString(vm, StringView(compiled).substring(wrapperPrefixLength, compiled.length() - wrapperPrefixLength - wrapperSuffixLength).toString()));
+        arguments.append(jsString(vm, StringView(compiled).substring(wrapperPrefixLength, compiled.length() - wrapperPrefixLength - wrapperSuffixLength).toString().impl()));
         JSValue description = JSC::call(globalObject, describe, jsUndefined(), arguments, "describe is not a function"_s);
         RETURN_IF_EXCEPTION(scope, {});
         if (description.isUndefined())
@@ -182,7 +182,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    return JSValue::encode(jsString(vm, result.toString()));
+    return JSValue::encode(jsString(vm, result.toString().impl()));
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__endV8Coverage(Zig::GlobalObject* globalObject)
@@ -233,7 +233,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectPreciseCoverage, __at
         // A `//# sourceURL` directive overrides the script's resource name,
         // like it does in V8's coverage output.
         const String& sourceURLDirective = provider->sourceURLDirective();
-        script->setString("url"_s, sourceURLDirective.isEmpty() ? provider->sourceURL() : sourceURLDirective);
+        script->setString("url"_s, (sourceURLDirective.isEmpty() ? provider->sourceURL() : sourceURLDirective).impl());
         script->setDouble("scriptId"_s, static_cast<double>(sourceID));
         script->setDouble("sourceLength"_s, static_cast<double>(provider->source().length()));
 
@@ -269,5 +269,5 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectPreciseCoverage, __at
         scripts->pushValue(WTF::move(script));
     }
 
-    return JSValue::encode(jsString(vm, scripts->toJSONString()));
+    return JSValue::encode(jsString(vm, scripts->toJSONString().releaseImpl()));
 }

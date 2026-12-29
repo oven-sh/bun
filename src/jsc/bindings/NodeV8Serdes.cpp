@@ -413,10 +413,10 @@ __attribute__((minsize)) void JSV8Serializer::throwDataCloneError(JSGlobalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue error;
     if (m_host == Host::Methods) {
-        error = callMethodIfPresent(globalObject, this, "_getDataCloneError"_s, jsString(vm, message));
+        error = callMethodIfPresent(globalObject, this, "_getDataCloneError"_s, jsString(vm, message.impl()));
         RETURN_IF_EXCEPTION(scope, );
     }
-    throwException(globalObject, scope, error ? error : createError(globalObject, message));
+    throwException(globalObject, scope, error ? error : createError(globalObject, message.impl()));
 }
 
 __attribute__((minsize)) static String uncloneableValueMessage(JSGlobalObject* globalObject, JSValue value)
@@ -636,7 +636,7 @@ void JSV8Serializer::writeArray(JSGlobalObject* globalObject, JSArray* array)
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     uint32_t length = array->length();
 
-    bool isDense = true;
+    bool isDense = !array->vectorElementAttributes();
     for (uint32_t i = 0; isDense && i < length; i++)
         isDense = array->canGetIndexQuickly(i);
 
@@ -712,7 +712,7 @@ NEVER_INLINE void JSV8Serializer::writeArrayBuffer(JSGlobalObject* globalObject,
             RETURN_IF_EXCEPTION(scope, );
         }
         if (!id) {
-            throwException(globalObject, scope, createError(globalObject, uncloneableValueMessage(globalObject, object)));
+            throwException(globalObject, scope, createError(globalObject, uncloneableValueMessage(globalObject, object).impl()));
             return;
         }
         uint32_t number = id.toUInt32(globalObject);
@@ -754,14 +754,14 @@ NEVER_INLINE void JSV8Serializer::writeError(JSGlobalObject* globalObject, JSObj
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertyDescriptor message;
-    bool hasMessage = error->getOwnPropertyDescriptor(globalObject, vm.propertyNames->message, message) && message.isDataDescriptor();
+    bool hasMessage = error->getOwnPropertyDescriptor(globalObject, JSC::Identifiers::messageAtom(), message) && message.isDataDescriptor();
     RETURN_IF_EXCEPTION(scope, );
     PropertyDescriptor cause;
-    bool hasCause = error->getOwnPropertyDescriptor(globalObject, vm.propertyNames->cause, cause) && cause.isDataDescriptor();
+    bool hasCause = error->getOwnPropertyDescriptor(globalObject, JSC::Identifiers::causeAtom(), cause) && cause.isDataDescriptor();
     RETURN_IF_EXCEPTION(scope, );
 
     write(Tag::Error);
-    JSValue nameValue = error->get(globalObject, vm.propertyNames->name);
+    JSValue nameValue = error->get(globalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, );
     String name = nameValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, );
@@ -775,7 +775,7 @@ NEVER_INLINE void JSV8Serializer::writeError(JSGlobalObject* globalObject, JSObj
         write(ErrorTag::Message);
         writeString(text);
     }
-    JSValue stack = error->get(globalObject, vm.propertyNames->stack);
+    JSValue stack = error->get(globalObject, JSC::Identifiers::stackAtom());
     RETURN_IF_EXCEPTION(scope, );
     if (stack.isString()) {
         write(ErrorTag::Stack);
@@ -873,7 +873,7 @@ NEVER_INLINE void JSV8Serializer::writeHostObject(JSGlobalObject* globalObject, 
         JSValue result = callMethodIfPresent(globalObject, this, "_writeHostObject"_s, object);
         RETURN_IF_EXCEPTION(scope, );
         if (!result)
-            throwException(globalObject, scope, createError(globalObject, uncloneableValueMessage(globalObject, object)));
+            throwException(globalObject, scope, createError(globalObject, uncloneableValueMessage(globalObject, object).impl()));
         return;
     }
     if (isChannel(m_host))
@@ -888,7 +888,7 @@ void JSV8Serializer::writeViewAsHostObject(JSGlobalObject* globalObject, JSValue
     auto* view = dynamicDowncast<JSArrayBufferView>(value);
     if (!view)
         RELEASE_AND_RETURN(scope, throwDataCloneError(globalObject, makeString("Unserializable host object: "_s, value.isObject() ? asObject(value)->classInfo()->className : "primitive"_s)));
-    JSValue constructor = view->get(globalObject, vm.propertyNames->constructor);
+    JSValue constructor = view->get(globalObject, JSC::Identifiers::constructorAtom());
     RETURN_IF_EXCEPTION(scope, );
     auto bytes = viewByteSpan(view);
     if (bytes.size() > std::numeric_limits<uint32_t>::max())
@@ -1149,7 +1149,7 @@ String JSV8Deserializer::readText(Tag tag)
 NEVER_INLINE JSValue JSV8Deserializer::readStringValue(VM& vm, Tag tag)
 {
     String string = readText(tag);
-    return string.isNull() ? JSValue() : jsString(vm, WTF::move(string));
+    return string.isNull() ? JSValue() : jsString(vm, string.releaseImpl());
 }
 
 String JSV8Deserializer::readString(JSGlobalObject* globalObject)
@@ -1159,7 +1159,7 @@ String JSV8Deserializer::readString(JSGlobalObject* globalObject)
     RETURN_IF_EXCEPTION(scope, {});
     if (!value || !value.isString())
         return {};
-    RELEASE_AND_RETURN(scope, asString(value)->value(globalObject));
+    RELEASE_AND_RETURN(scope, asString(value)->value(globalObject)->get());
 }
 
 NEVER_INLINE JSValue JSV8Deserializer::readBigInt(JSGlobalObject* globalObject)
@@ -1291,7 +1291,7 @@ NEVER_INLINE JSValue JSV8Deserializer::readOtherObject(JSGlobalObject* globalObj
         size_t id = reserveId();
         String string = readString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        return string.isNull() ? nullptr : remember(vm, constructString(vm, globalObject, jsString(vm, WTF::move(string))), id);
+        return string.isNull() ? nullptr : remember(vm, constructString(vm, globalObject, jsString(vm, string.releaseImpl())), id);
     }
     default:
         break;
@@ -1317,7 +1317,7 @@ ALWAYS_INLINE Identifier JSV8Deserializer::readKey(JSGlobalObject* globalObject,
             if (auto* name = next->transitionPropertyName(); name && !name->isSymbol() && WTF::equal(name, characters))
                 return Identifier::fromUid(vm, name);
         }
-        return characters.empty() ? vm.propertyNames->emptyIdentifier : Identifier::fromString(vm, characters);
+        return characters.empty() ? JSC::Identifiers::emptyIdentifier() : Identifier::fromString(vm, characters);
     }
 
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1365,7 +1365,7 @@ std::optional<uint32_t> JSV8Deserializer::readProperties(JSGlobalObject* globalO
 
         Identifier key = readKey(globalObject, object);
         RETURN_IF_EXCEPTION(scope, {});
-        if (key.isNull() || (end != Tag::EndObject && key == vm.propertyNames->length))
+        if (key.isNull() || (end != Tag::EndObject && key == JSC::Identifiers::lengthAtom()))
             return {};
         JSValue value = readValue(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1565,15 +1565,15 @@ JSValue JSV8Deserializer::readError(JSGlobalObject* globalObject)
         tag = nextTag();
     }
 
-    JSObject* error = ErrorInstance::create(globalObject, WTF::move(message), kind != errorKinds.end() ? kind->type : ErrorType::Error, {}, {}, {});
-    error->putDirect(vm, vm.propertyNames->stack, stack.isNull() ? jsUndefined() : jsString(vm, WTF::move(stack)), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    JSObject* error = ErrorInstance::create(globalObject, message.releaseImpl(), kind != errorKinds.end() ? kind->type : ErrorType::Error, {}, {}, {});
+    error->putDirect(vm, JSC::Identifiers::stackAtom(), stack.isNull() ? jsUndefined() : jsString(vm, stack.releaseImpl()), static_cast<unsigned>(PropertyAttribute::DontEnum));
     remember(vm, error, id);
     if (tag == ErrorTag::Cause) {
         JSValue cause = readValue(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         if (!cause)
             return {};
-        error->methodTable()->defineOwnProperty(error, globalObject, vm.propertyNames->cause, PropertyDescriptor(cause, static_cast<unsigned>(PropertyAttribute::DontEnum)), true);
+        error->methodTable()->defineOwnProperty(error, globalObject, JSC::Identifiers::causeAtom(), PropertyDescriptor(cause, static_cast<unsigned>(PropertyAttribute::DontEnum)), true);
         RETURN_IF_EXCEPTION(scope, {});
         tag = nextTag();
     }
@@ -1948,7 +1948,7 @@ static JSObject* setupClassStructure(LazyClassStructure::Initializer& init, cons
     auto* prototype = constructEmptyObject(init.global);
     putMethods(init.vm, init.global, prototype, methods);
     auto* constructor = JSFunction::create(init.vm, init.global, length, info->className, call, ImplementationVisibility::Public, NoIntrinsic, construct);
-    constructor->putDirect(init.vm, init.vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    constructor->putDirect(init.vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     init.setPrototype(prototype);
     init.setStructure(createClassStructure(init.vm, init.global, prototype, TypeInfo(ObjectType, JSDestructibleObject::StructureFlags), info));
     init.setConstructor(constructor);

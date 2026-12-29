@@ -166,11 +166,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionGetCallerSource, __attribute_
     auto [text, column] = sourceLineAt(codeBlock, position);
 
     MarkedArgumentBuffer values;
-    values.append(isOriginalSource ? jsUndefined() : jsString(vm, remapped.source_url.toWTFString()));
+    values.append(isOriginalSource ? jsUndefined() : jsString(vm, remapped.source_url.toWTFString().impl()));
     values.append(jsBoolean(!isOriginalSource && (didPositionChange || provider->provenance() == SourceProvenance::Static)));
     values.append(jsNumber(remapped.position.line().oneBasedInt()));
     values.append(jsNumber(remapped.position.column().oneBasedInt()));
-    values.append(jsString(vm, text.toString()));
+    values.append(jsString(vm, text.toString().impl()));
     values.append(jsNumber(column));
     ASSERT(!values.hasOverflowed());
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), values)));
@@ -246,7 +246,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOriginalConstructorName, (JSGlobalObject *
 {
     JSObject* object = callFrame->argument(0).getObject();
     String name = object ? object->originalConstructorName() : String();
-    return JSValue::encode(name.isEmpty() ? jsUndefined() : jsString(globalObject->vm(), name));
+    return JSValue::encode(name.isEmpty() ? jsUndefined() : jsString(globalObject->vm(), name.impl()));
 }
 
 // Port of V8's `internalBinding('util').getOwnNonIndexProperties(object, filter)` used by

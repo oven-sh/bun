@@ -251,7 +251,7 @@ static JSValue openShmScreenshot(JSGlobalObject* g, const char* name, uint32_t n
     if (enc == ScreenshotEncoding::Shmem) {
         auto* obj = JSC::constructEmptyObject(g);
         obj->putDirect(vm, Identifier::fromString(vm, "name"_s),
-            jsString(vm, WTF::String::fromUTF8(std::span<const char>(name, nameLen))));
+            jsString(vm, WTF::String::fromUTF8(std::span<const char>(name, nameLen)).releaseImpl()));
         Bun::putDirectNamed(vm, obj, "size"_s, jsNumber(byteLen));
         ok = true;
         return obj;
@@ -265,7 +265,7 @@ static JSValue openShmScreenshot(JSGlobalObject* g, const char* name, uint32_t n
     // gets an Error and there's nothing to read anyway.
     shm_unlink(zname.span().data());
     if (!map)
-        return createError(g, makeString("shm: "_s, WTF::String::fromUTF8(strerror(shmErr))));
+        return createError(g, makeString("shm: "_s, WTF::String::fromUTF8(strerror(shmErr))).impl());
 
     switch (enc) {
     case ScreenshotEncoding::Blob: {
@@ -320,7 +320,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         view->m_loading = false;
         if (JSObject* cb = view->m_onNavigated.get()) {
             Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
-                JSValue::encode(jsString(vm, url)), JSValue::encode(jsString(vm, title)));
+                JSValue::encode(jsString(vm, url.impl())), JSValue::encode(jsString(vm, title.impl())));
         }
         return;
     }
@@ -333,7 +333,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         view->m_loading = false;
         if (JSObject* cb = view->m_onNavigationFailed.get()) {
             Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
-                JSValue::encode(createError(g, err)), JSValue::encode(jsUndefined()));
+                JSValue::encode(createError(g, err.impl())), JSValue::encode(jsUndefined()));
         }
         return;
     }
@@ -353,6 +353,11 @@ void HostClient::handleReply(const Frame& h, Reader r)
             // user script — JSONParse returns {} for those.
             JSValue v = s.isEmpty() ? jsUndefined() : JSONParse(g, s);
             args.append(v ? v : jsUndefined());
+        }
+        if (args.hasOverflowed()) [[unlikely]] {
+            auto scope = DECLARE_THROW_SCOPE(vm);
+            throwOutOfMemoryError(g, scope);
+            return;
         }
 
         if (view->m_consoleIsGlobal) {
@@ -384,9 +389,14 @@ void HostClient::handleReply(const Frame& h, Reader r)
         auto callData = getCallData(cb);
         if (callData.type == CallData::Type::None) return;
         MarkedArgumentBuffer cbArgs;
-        cbArgs.append(jsString(vm, type.isEmpty() ? "log"_s : type));
+        cbArgs.append(jsString(vm, (type.isEmpty() ? "log"_s : type).releaseImpl()));
         for (unsigned i = 0; i < args.size(); ++i)
             cbArgs.append(args.at(i));
+        if (cbArgs.hasOverflowed()) [[unlikely]] {
+            auto scope = DECLARE_THROW_SCOPE(vm);
+            throwOutOfMemoryError(g, scope);
+            return;
+        }
         call(g, cb, callData, jsUndefined(), cbArgs);
         return;
     }
@@ -400,7 +410,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         // invalid-viewId NavFailed has no event, so keep the m_loading
         // reset here too.
         view->m_loading = false;
-        settleSlot(g, view, view->m_pendingNavigate, false, createError(g, r.str()));
+        settleSlot(g, view, view->m_pendingNavigate, false, createError(g, r.str().impl()));
         return;
 
     case Reply::EvalDone: {
@@ -415,7 +425,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         return;
     }
     case Reply::EvalFailed:
-        settleSlot(g, view, view->m_pendingEval, false, createError(g, r.str()));
+        settleSlot(g, view, view->m_pendingEval, false, createError(g, r.str().impl()));
         return;
 
     case Reply::ScreenshotDone: {
@@ -430,7 +440,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         return;
     }
     case Reply::ScreenshotFailed:
-        settleSlot(g, view, view->m_pendingScreenshot, false, createError(g, r.str()));
+        settleSlot(g, view, view->m_pendingScreenshot, false, createError(g, r.str().impl()));
         return;
 
     case Reply::Ack:
@@ -443,7 +453,7 @@ void HostClient::handleReply(const Frame& h, Reader r)
         // Error is exclusively misc-slot. Rejecting all slots here would
         // spuriously kill a concurrent navigate.
         view->m_loading = false;
-        settleSlot(g, view, view->m_pendingMisc, false, createError(g, r.str()));
+        settleSlot(g, view, view->m_pendingMisc, false, createError(g, r.str().impl()));
         return;
     }
 }
@@ -459,7 +469,7 @@ void HostClient::rejectAllAndMarkDead(const WTF::String& reason)
     if (auto* s = std::exchange(sock, nullptr)) us_socket_close(s, 0, nullptr);
     if (!global) return;
     auto* g = global;
-    JSValue err = createError(g, reason);
+    JSValue err = createError(g, reason.impl());
     for (auto& [id, weak] : viewsById) {
         JSWebView* v = weak.get();
         if (!v) continue;

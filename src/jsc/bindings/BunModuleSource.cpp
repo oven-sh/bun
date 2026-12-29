@@ -113,7 +113,7 @@ static JSObject* moduleSourceOfEmbeddedFile(JSGlobalObject* globalObject, AOT::M
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSObject* exports = AOT::moduleNamespace(globalObject, module);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    JSValue path = exports->get(globalObject, vm.propertyNames->defaultKeyword);
+    JSValue path = exports->get(globalObject, JSC::Identifiers::defaultAtom());
     RETURN_IF_EXCEPTION(scope, nullptr);
     Identifier key = path.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -197,7 +197,7 @@ static EncodedJSValue importByNameAtPhase(JSGlobalObject* globalObject, CallFram
     RETURN_IF_EXCEPTION(scope, {});
     JSString* specifier = callFrame->argument(0).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
-    SourceOrigin origin { isAbsolutePath(referrer) ? URL { urlOfModuleKey(referrer) } : URL {} };
+    SourceOrigin origin { isAbsolutePath(referrer) ? URL { urlOfModuleKey(referrer).releaseImpl() } : URL {} };
     JSPromise* imported = globalObject->moduleLoader()->importModule(globalObject, specifier, callFrame->argument(1), origin, phase);
     RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
 

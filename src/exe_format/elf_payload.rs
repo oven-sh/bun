@@ -152,8 +152,6 @@ impl LoadSegments {
     }
 }
 
-const ET_EXEC: u16 = 2;
-
 struct PayloadPlan {
     replaces_payload: bool,
     /// `.bun` as linked: where BUN_COMPILED holds the payload's address.
@@ -245,16 +243,6 @@ impl<'a> ElfFile<TemplateBytes<'a>> {
 }
 
 impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
-    /// Where the first byte of a payload of this length is at run time. `None`: the loader chooses where the executable goes.
-    pub fn payload_address(&self, payload_length: u64) -> Result<Option<u64>, ElfError> {
-        if read_ehdr(&self.data).e_type != ET_EXEC {
-            return Ok(None);
-        }
-        let plan = self.plan_payload(payload_length, None)?;
-        // The payload stands behind its length.
-        Ok(Some(plan.address + size_of::<u64>() as u64))
-    }
-
     fn plan_payload(
         &self,
         payload_length: u64,
@@ -951,8 +939,8 @@ mod tests {
         let aligned_size = align_up(shdr.sh_size, page);
         assert_eq!(shdr.sh_size, 8 + payload.len() as u64);
         let unwritten = ElfFile::init(template.to_vec()).unwrap();
-        let planned_address = unwritten.payload_address(payload.len() as u64);
-        assert_eq!(planned_address, Ok(Some(shdr.sh_addr + 8)));
+        let planned = unwritten.plan_payload(payload.len() as u64, None);
+        assert_eq!(planned.map(|plan| plan.address), Ok(shdr.sh_addr));
         assert_eq!(shdr.sh_addr % page, 0);
         assert_eq!(shdr.sh_offset % page, 0);
         assert_eq!(shdr.sh_offset, phdr.p_offset + offset_in_segment);
@@ -977,16 +965,6 @@ mod tests {
         assert!(load_segments(&elf).is_sorted_by_key(|(_, phdr)| phdr.p_vaddr));
         assert_eq!(find_reserved_segment(&elf), None);
         Written { elf, shdr, phdr }
-    }
-
-    #[test]
-    fn position_independent_executable_has_no_payload_address() {
-        const ET_DYN: u16 = 3;
-        for architecture in ARCHITECTURES {
-            let set_type = |ehdr: &mut Elf64_Ehdr| ehdr.e_type = ET_DYN;
-            let elf = ElfFile::init(edited(&template(architecture), 0, set_type)).unwrap();
-            assert_eq!(elf.payload_address(64), Ok(None));
-        }
     }
 
     fn assert_both_fail(template: &[u8], payload_length: u64, expected: ElfError) {

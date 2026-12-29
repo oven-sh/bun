@@ -33,6 +33,7 @@ unsafe extern "C" {
     safe fn WTF__numberOfProcessorCores() -> c_int;
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__endScriptAfterCalls(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__terminateAndWait(vm: &VM);
     fn Bun__JSThreads__abandonLocks();
@@ -393,6 +394,13 @@ impl VirtualMachine {
             }
             Bun__JSThreads__terminate(self.jsc_vm());
             self.send_last_messages_of_threads();
+        }
+    }
+
+    /// After that, before the bytes of buffers are freed. See `JSC::VMGroup::endScriptAfterCalls`.
+    pub fn end_script_of_js_threads(&self) {
+        if self.js_thread_group().is_some() {
+            Bun__JSThreads__endScriptAfterCalls(self.jsc_vm());
         }
     }
 

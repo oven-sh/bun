@@ -94,6 +94,9 @@ pub struct Shared {
     /// published and then this is waited to zero (the Dekker pair), so a weak
     /// access either finished before close returned or saw `Closed`.
     active: AtomicU32,
+    /// The live external buffers of its addons, which can outlive the VM. Only with threads.
+    /// Relaxed: the JS thread alone adds to it and reads it, so a stale value is only too high.
+    external_buffers: AtomicU32,
     /// The tearing-down JS thread sleeps here; ticket drops and posts notify
     /// it once draining has begun.
     drained: (Guarded<()>, Condvar),
@@ -410,6 +413,7 @@ impl VmHandle {
                 },
                 tickets: AtomicU32::new(0),
                 active: AtomicU32::new(0),
+                external_buffers: AtomicU32::new(0),
                 drained: (Guarded::new(()), Condvar::new()),
                 #[cfg(debug_assertions)]
                 debug: DebugState {
@@ -420,6 +424,11 @@ impl VmHandle {
             }),
             Addressee::ANY,
         )
+    }
+
+    /// JS thread. Always false without threads.
+    pub fn has_external_buffers(&self) -> bool {
+        self.0.external_buffers.load(Ordering::Relaxed) != 0
     }
 
     // ── any-thread API ─────────────────────────────────────────────────────
@@ -873,6 +882,13 @@ pub extern "C" fn Bun__VmHandle__refKeepAlive(r: &Shared, delta: core::ffi::c_in
     if let Some(_a) = r.enter() {
         r.add_keep_alive(delta.signum());
     }
+}
+
+/// Any thread.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__countExternalBuffer(r: &Shared, delta: core::ffi::c_int) {
+    r.external_buffers
+        .fetch_add(delta.cast_unsigned(), Ordering::Relaxed);
 }
 
 /// Any thread: wake the VM's loop (no-op once closed).

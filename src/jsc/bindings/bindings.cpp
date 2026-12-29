@@ -53,6 +53,7 @@
 #include "JavaScriptCore/HeapProfiler.h"
 #include "JavaScriptCore/HeapSnapshotBuilder.h"
 #include "JavaScriptCore/ThreadScheduler.h"
+#include "JavaScriptCore/VMGroup.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/IteratorOperations.h"
 #include "JavaScriptCore/JSArray.h"
@@ -2855,7 +2856,7 @@ extern "C" JSC::EncodedJSValue WebCore__createNotEnoughArgumentsError(JSC::JSGlo
     return JSValue::encode(WebCore::createNotEnoughArgumentsErrorBun(globalObject));
 }
 
-static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, JSC::JSGlobalObject* globalObject, JSC::ErrorType errorType)
+static ALWAYS_INLINE JSC::EncodedJSValue makeSystemError(const SystemError* arg0, JSC::JSGlobalObject* globalObject, JSC::ErrorType errorType)
 {
     SystemError err = *arg0;
 
@@ -2939,6 +2940,25 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
     result->putDirect(vm, names.errnoPublicName(), jsNumber(err.errno_), JSC::PropertyAttribute::DontDelete | 0);
 
     return JSC::JSValue::encode(result);
+}
+
+// Making the error clears the termination that the failed call may have left.
+static NEVER_INLINE JSC::EncodedJSValue makeSystemErrorWithThreads(const SystemError* error, JSC::JSGlobalObject* globalObject, JSC::ErrorType errorType)
+{
+    auto& vm = JSC::getVM(globalObject);
+    bool wasTerminated = vm.hasPendingTerminationException();
+    JSC::EncodedJSValue result = makeSystemError(error, globalObject, errorType);
+    if (wasTerminated)
+        JSC::BlockingScope::didCall(vm);
+    return result;
+}
+
+static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* error, JSC::JSGlobalObject* globalObject, JSC::ErrorType errorType)
+{
+    // This test takes the place of the one in getVM().
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return makeSystemErrorWithThreads(error, globalObject, errorType);
+    return makeSystemError(error, globalObject, errorType);
 }
 
 JSC::EncodedJSValue SystemError__toErrorInstance(const SystemError* arg0, JSC::JSGlobalObject* globalObject)

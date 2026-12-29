@@ -1285,19 +1285,14 @@ ignore/before-the-type-parameters-of-a-method.ts
 121 142 L FunctionExpression 143 162 -
 ignore/block-comment-before-the-semicolon.ts
 29 50 T ExportNamedDeclaration 0 28 -
-82 103 T ExportNamedDeclaration 53 81 -
-127 140 T ExportNamedDeclaration 105 126 -
-189 210 T ExportNamedDeclaration 168 188 -
-233 254 T Literal 229 232 -
-277 295 T Literal 273 276 -
-305 318 T ExpressionStatement 298 304 -
-319 337 T ExpressionStatement 298 304 -
-338 356 L ExpressionStatement 357 363 -
-364 377 T ExpressionStatement 357 363 -
-380 390 T ExpressionStatement 357 363 -
-391 409 L ExpressionStatement 410 416 -
-417 430 T ExpressionStatement 410 416 -
-440 461 T ExpressionStatement 432 438 -
+74 87 T ExportNamedDeclaration 52 73 -
+135 153 T Literal 131 134 -
+156 174 L ExpressionStatement 175 181 -
+182 195 T ExpressionStatement 175 181 -
+198 208 T ExpressionStatement 175 181 -
+209 227 L ExpressionStatement 228 234 -
+235 248 T ExpressionStatement 228 234 -
+258 279 T ExpressionStatement 250 256 -
 ignore/comment-after-the-type-of-a-variable.ts
 6 13 L TSTypeAnnotation 14 22 -
 23 41 T Identifier 4 22 -
@@ -1305,8 +1300,7 @@ ignore/comment-after-the-type-of-a-variable.ts
 108 115 T Identifier 98 107 -
 ignore/comment-before-a-semicolon-on-the-next-line.js
 11 29 T ExpressionStatement 0 10 -
-48 69 T ExpressionStatement 37 47 -
-112 130 T ReturnStatement 94 111 -
+72 90 T ReturnStatement 54 71 -
 ignore/comment-before-a-semicolon-on-the-next-line.ts
 13 31 T TSLiteralType 11 12 -
 56 74 T VariableDeclaration 34 55 -

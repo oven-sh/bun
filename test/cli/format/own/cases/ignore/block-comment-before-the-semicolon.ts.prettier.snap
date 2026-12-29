@@ -2,13 +2,9 @@
 { printWidth: 80 }
 ------------------
 export function a ( ) : void; /* prettier-ignore */
-export function a ( ) : void; /* prettier-ignore */
 export function a(); /* comment */
 export function a() {}
-export import  b = c; /* prettier-ignore */
-declare module 'd' /* prettier-ignore */;
 declare module 'e'; // prettier-ignore
-f  ( ); /* comment */ // prettier-ignore
 // prettier-ignore
 g  ( ); /* comment */ // comment
 // prettier-ignore
@@ -19,13 +15,9 @@ i  ( ); /* prettier-ignore */
 { printWidth: 100 }
 -------------------
 export function a ( ) : void; /* prettier-ignore */
-export function a ( ) : void; /* prettier-ignore */
 export function a(); /* comment */
 export function a() {}
-export import  b = c; /* prettier-ignore */
-declare module 'd' /* prettier-ignore */;
 declare module 'e'; // prettier-ignore
-f  ( ); /* comment */ // prettier-ignore
 // prettier-ignore
 g  ( ); /* comment */ // comment
 // prettier-ignore

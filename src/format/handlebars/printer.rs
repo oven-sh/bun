@@ -69,6 +69,7 @@ pub(crate) struct Printer<'a> {
     pub(crate) out: &'a mut Elements,
     /// The number of enclosing elements in which all whitespace is significant.
     pub(crate) pre_depth: usize,
+    pub(crate) svg_depth: usize,
     pub(crate) stack: Stack,
 }
 
@@ -505,10 +506,11 @@ impl<'a> Printer<'a> {
         let language = (is_script || tag == b"style").then(|| {
             let r#type = match self.value_of(attributes, b"type") {
                 Value::NoAttribute
-                    if is_script && attributes.iter().any(|it| self.can_be_any_attribute(*it)) =>
+                    if attributes.iter().any(|it| self.can_be_any_attribute(*it)) =>
                 {
                     Value::Dynamic
                 }
+                Value::NoAttribute if is_script => self.value_of(attributes, b"language"),
                 value => value,
             };
             embed::Language::of(is_script, r#type, self.value_of(attributes, b"lang"))
@@ -519,8 +521,8 @@ impl<'a> Printer<'a> {
             .and_then(|code| self.embed(tag, attributes, code));
         let is_raw_text = match (language, plain_text) {
             _ if self.are_white_space(children) => false,
-            // In a `<textarea>` it's text.
-            _ if is_script && self.pre_depth > 0 => true,
+            // In a `<textarea>` it's text. In an `<svg>` its `&lt;` is a `<`.
+            _ if is_script && (self.pre_depth > 0 || self.svg_depth > 0) => true,
             // `#!` only counts at the very start. Prettier moves it to the next line.
             (_, Some([b'#', ..])) if is_script => true,
             (_, Some(_)) if embedded.is_some() => false,
@@ -539,6 +541,7 @@ impl<'a> Printer<'a> {
         let was_white_space_sensitive = self.is_white_space_sensitive;
         self.is_white_space_sensitive |= is_raw_text;
         self.pre_depth += usize::from(keeps_white_space);
+        self.svg_depth += usize::from(tag.eq_ignore_ascii_case(b"svg"));
         let is_empty = children.is_empty()
             || (is_script
                 && !is_raw_text
@@ -568,6 +571,7 @@ impl<'a> Printer<'a> {
             self.out.end_indent();
         }
         self.pre_depth -= usize::from(keeps_white_space);
+        self.svg_depth -= usize::from(tag.eq_ignore_ascii_case(b"svg"));
         self.is_white_space_sensitive = was_white_space_sensitive;
         self.token("</");
         self.out.text(tag);

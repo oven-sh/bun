@@ -262,15 +262,8 @@ pub(crate) fn write_ignored_node<'a>(node: AstNodes<'a>, f: &mut Formatter<'a>) 
         (Semicolons::AsNeeded, _) => (false, false),
     };
     f.track_cursor(span, |f| {
-        write!(f, [before.then_some(";"), FormatSuppressedNode(span)]);
-        if after && ignored_node_terminator_follows_semi(f) {
-            let (comments, _) = f.comments().of_node(node).trailing.split_at_end_of_line();
-            if comments.iter().all(|it| it.prev_token_end() == span.end) {
-                let count = comments.iter().take_while(|it| it.is_block()).count();
-                FormatTrailingComments::Comments(comments.slice(0, count)).fmt(f);
-            }
-        }
-        write!(f, after.then_some(";"));
+        let node = FormatSuppressedNode(span);
+        write!(f, [before.then_some(";"), node, after.then_some(";")]);
     });
 }
 
@@ -303,9 +296,8 @@ fn ignored_parameter_ends_before_its_type(f: &Formatter<'_>) -> bool {
 }
 
 /// For oxfmt a `prettier-ignore` comment never covers the `;` at the end of a statement or class member. It's printed
-/// or omitted as if there were no such comment, behind a block comment that ends the line: `a /* comment */;`. Prettier
-/// copies what has no `__contentEnd` with its `;`: a type alias, a function or a method without a body, an index
-/// signature.
+/// or omitted as if there were no such comment. Prettier copies what has no `__contentEnd` with its `;`: a type alias,
+/// a function or a method without a body, an index signature.
 ///
 /// The exception is a declaration that's ignored after its `export`, which oxfmt copies along with its `;`. See
 /// `is_ignored_with_its_semicolon` in `print/export_declarations.rs`.

@@ -774,7 +774,11 @@ fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
 }
 
 /// True if `member` has one of `names` in quotes that aren't printed.
-fn is_named_once_unquoted<'a>(member: Member<'a>, names: &[&[u8]], f: &Formatter<'a>) -> bool {
+pub(super) fn is_named_once_unquoted<'a>(
+    member: Member<'a>,
+    names: &[&[u8]],
+    f: &Formatter<'a>,
+) -> bool {
     member.key().is_some_and(|key| {
         matches!(key.kind(), KeyKind::String(name) if names.contains(&name.bytes()))
             && key_loses_quotes(key, member.as_ast_nodes(), f)

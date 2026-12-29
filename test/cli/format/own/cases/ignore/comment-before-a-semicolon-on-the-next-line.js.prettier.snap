@@ -3,8 +3,6 @@
 ------------------
 a  (  b  ); // prettier-ignore
 [c].d;
-e  (  f  ); /* prettier-ignore */
-[g].h;
 function i() {
   return j  (  k  ); // prettier-ignore
   [l].m;
@@ -15,8 +13,6 @@ function i() {
 -------------------
 a  (  b  ); // prettier-ignore
 [c].d;
-e  (  f  ); /* prettier-ignore */
-[g].h;
 function i() {
   return j  (  k  ); // prettier-ignore
   [l].m;

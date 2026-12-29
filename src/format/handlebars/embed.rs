@@ -138,7 +138,7 @@ impl Language {
 /// Finds the strings and block comments in code that isn't parsed.
 #[derive(Default, Copy, Clone)]
 pub(super) struct Scanner {
-    /// The quote, or the `*` of a comment.
+    /// The quote, the `*` of a comment, or the `)` of a `url(` without quotes.
     open: Option<u8>,
     pub(super) previous: u8,
     is_escaped: bool,
@@ -149,6 +149,7 @@ enum Place {
     Code,
     Comment,
     Quoted,
+    Url,
     BehindBackslash,
 }
 
@@ -171,6 +172,7 @@ impl Scanner {
         match open {
             None => Place::Code,
             Some(b'*') => Place::Comment,
+            Some(b')') => Place::Url,
             Some(_) => Place::Quoted,
         }
     }
@@ -190,14 +192,20 @@ impl Scanner {
                 Place::Quoted => {
                     byte.is_ascii_whitespace() || (*byte, self.open) == (b'$', Some(b'`'))
                 }
+                Place::Url => byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\''),
                 // One blank ends `\31`.
                 Place::BehindBackslash => {
                     byte.is_ascii_whitespace() || (self.open.is_none() && byte.is_ascii_hexdigit())
                 }
                 Place::Code if !is_javascript => {
-                    language == Language::CssWithLineComments
-                        && [*byte, next] == *b"//"
-                        && !before.ends_with(b":")
+                    let is_url = |name: &[u8; 3]| name.eq_ignore_ascii_case(b"url");
+                    if *byte == b'('
+                        && before.last_chunk().is_some_and(is_url)
+                        && !matches!(rest.trim_ascii_start(), [b'"' | b'\'', ..])
+                    {
+                        self.open = Some(b')');
+                    }
+                    language == Language::CssWithLineComments && [*byte, next] == *b"//"
                 }
                 // A comment, a regular expression or an end tag in JSX.
                 Place::Code if *byte == b'/' => next != b'*' || ends_with_restricted_word(before),

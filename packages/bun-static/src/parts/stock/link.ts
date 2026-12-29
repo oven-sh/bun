@@ -8,6 +8,7 @@ import { Address } from "../../image";
 import { IMMORTAL, POSITION, ShapedImage, TAG, type Member as PlacedMember } from "../../open/image";
 import { assemblerOf, mentionsOf, SMALL_SOURCE, type Snapshot } from "../../snapshot";
 import { ProgramText } from "../../text";
+import { Areas } from "../areas";
 import { rangesOf, wordsOfBigInt } from "../matchers";
 import type { Needs, Order, Stages } from "../prelude";
 import { entriesOfTables, PROTOTYPES } from "../tables";
@@ -15,6 +16,9 @@ import { Words } from "../words";
 import { numberOfStock, type Choice, type Member, type Stock, type StockObject, type Value } from "./format";
 
 const BIGINT = /^-?\d+n$/;
+
+/** Its length, its name and its position. */
+const MEMBERS_OF_METHOD = 3;
 
 /** The stock does not fit the program, for this reason. */
 class Misfit extends Error {}
@@ -51,6 +55,7 @@ class StockLinker {
     this.#supplied = new Set(order.system!.members);
     this.#mayAssemble = assemblerOf(text.own.source.length <= SMALL_SOURCE ? text.own.source : "");
     this.#image = new ShapedImage(stock.image);
+    this.#image.areas = new Areas(this.#image);
   }
 
   #reach(node: number) {
@@ -149,6 +154,10 @@ class StockLinker {
     // Most built-ins only stand for those of the engine, and come behind the others.
     for (const isStub of [false, true]) {
       const nodes = [...objects.keys()].filter(node => objects.get(node)!.isStub === isStub);
+      // As `reserveApart` of open/image.ts.
+      for (const o of nodes.map(node => objects.get(node)!))
+        if (o.kind !== "function" || o.members.length > MEMBERS_OF_METHOD)
+          o.at ??= image.areas!.reserve("bodies", o.size);
       for (const node of nodes) this.#addressOf(node);
       for (const node of nodes) this.#write(node, positions.get(node));
     }

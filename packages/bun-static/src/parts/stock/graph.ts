@@ -62,6 +62,10 @@ export class StockEmitter extends PreludeEmitter {
     super(ownership, new StockImage(ownership.plan));
     // It would give each of them an address.
     this.inference.snapshot.prelude("BUILTINS").length = 0;
+    this.useAreas(at => {
+      const n = lastUpTo(pieces, at);
+      if (pieces[n] !== at) pieces.splice(n + 1, 0, at);
+    });
   }
 
   /** The linker only makes objects and functions, so all that else they may hold gets its address now. */

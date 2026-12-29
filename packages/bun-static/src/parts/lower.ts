@@ -216,6 +216,8 @@ export interface Part {
 
 /** Each operand takes room in the frame until the last one is there. */
 const MAX_JOINED_SUMS = 11;
+/** A shorter sum of constants is rather meant to hide a name. */
+const MIN_CONSTANT_SUM = 64;
 
 const [OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES] = [0, 1, 2];
 /** The statement of the top level that it is in, and its name. */
@@ -1029,8 +1031,21 @@ export class PartLowering extends OpenLowering {
     }
     return this.emit("concat", pieces, "+");
   }
+  /** The left operands of a sum that is no constant. Each would go through all of its own again. */
+  #triedSums?: Set<Node>;
+  /** As a long text is written on several lines. */
+  #constantSum(sum: Node): Reg | undefined {
+    if (this.#triedSums?.has(sum)) return;
+    const textOf = (e: Node) => (e.quasis?.length === 1 ? e.quasis[0].value.cooked : e.value);
+    let [n, text] = [sum, ""];
+    for (; n.type === "BinaryExpression" && n.operator === "+" && typeof textOf(n.right) === "string"; n = n.left)
+      text = textOf(n.right) + text;
+    if (typeof textOf(n) === "string" && !this.part.without.includes("sums"))
+      if ((text = textOf(n) + text).length >= MIN_CONSTANT_SUM && !text.includes(HIDDEN)) return this.const(text);
+    while (sum !== n && (sum = sum.left) !== n) (this.#triedSums ??= new Set()).add(sum);
+  }
   override binaryExpression(n: Node): Reg {
-    if (n.operator === "+") return this.#joinedSum(n) ?? super.binaryExpression(n);
+    if (n.operator === "+") return this.#constantSum(n) ?? this.#joinedSum(n) ?? super.binaryExpression(n);
     // As a minifier writes it.
     if (n.left.operator !== "typeof" || valueIn(n.right) !== "u" || !/^[<>]$/.test(n.operator))
       return super.binaryExpression(n);

@@ -612,7 +612,7 @@ export class Linker {
           this.#names[n].length > MAX_WORD ? 2 : +!/^([\w$-]{1,32}|..)$/.test(this.#names[n]),
         );
         // Setting up a class writes to it, and so does the first read of a name or a prototype.
-        const isRead = (d?: Linked) => +(!!d && d.named !== UNUSED);
+        const isRead = (d?: Linked) => +(!!d && (d.named !== UNUSED || !!d.seemsChanged));
         const byKind = Object.groupBy(links.f ?? [], n => (described[n]?.constructs === 1 ? 2 : isRead(described[n])));
         [links.s, links.f] = [byUse, byKind].map(lists => Object.values(lists).flat() as number[]);
         const mixes = this.#profile && this.#savesPages ? MIXES[lists.indexOf(links)] : [];

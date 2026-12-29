@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { ENTRIES, nameOf } from "../emit";
 import { caveats, engineSource } from "../engine";
 import { ownerOf } from "../frames";
+import type { Instance } from "../infer";
 import type { Arrangement } from "../linearize";
 import { FRAME_KEYS } from "../lower";
 import { OpenEmitter, SHORT_SOURCE } from "../open/emit";
@@ -20,10 +21,12 @@ import { describeGlobal, Snapshot, type Key } from "../snapshot";
 import type { SystemLibrary } from "../system";
 import { ProgramText } from "../text";
 import { assembleUnlinked, progress, textOfError } from "../tools";
+import { Areas, withInlined } from "./areas";
+import { UNUSED } from "./groups";
 import { counting, Leanings } from "./leanings";
 import { marksOfInstances } from "./marks";
 import { marking, markOf, marksOfMatchers, rangesOf } from "./matchers";
-import { FIRST_BRANCH } from "./profile";
+import { FIRST_BRANCH, readTraining } from "./profile";
 import { entriesOfTables, exportsOf, namespacesIn, PROTOTYPES, type Exports } from "./tables";
 import { Words } from "./words";
 
@@ -72,6 +75,21 @@ export class PreludeEmitter extends OpenEmitter {
   marks = new Map<string, number>();
   hashOf = (name: string) => this.marks.get(name) ?? Bun.hash.crc32(name);
   profile?: { leanings: Leanings; marked: Set<number>; isCovered: boolean };
+  #used?: Set<Instance>;
+  /** Without a profile, the training tells which functions are likely to run. */
+  useAreas(onReserved?: (at: number) => void) {
+    const { instances, options } = this.plan;
+    if (options.without.includes("areas")) return;
+    this.image.areas = new Areas(this.image, onReserved);
+    const trained = this.profile ? undefined : readTraining()?.marks;
+    const hasRun = (mark: number) => this.profile?.marked.has(mark) ?? (trained?.[mark] ?? UNUSED) !== UNUSED;
+    const marked = [...marksOfInstances(instances)].flatMap(([f, hash]) => (hasRun(markOf(hash)) ? f : []));
+    this.#used = withInlined(new Set(marked), instances);
+  }
+  protected override function(f: Instance) {
+    this.image.areaOfSites = this.#used?.has(f) ? "used sites" : "other sites";
+    return super.function(f);
+  }
   protected override arrangement(patterns: Map<Int32Array, string>): Arrangement {
     this.marks = marksOfMatchers(patterns);
     for (const [f, mark] of marksOfInstances(this.plan.instances)) this.marks.set(nameOf(f), mark);
@@ -165,6 +183,7 @@ async function compilePrelude(source: string, order: Order) {
   };
   const { SEGMENT } = RUNTIME;
   if (needs.room) emitter.lane = (image.reserve(needs.room + SEGMENT) + SEGMENT) & -SEGMENT;
+  emitter.useAreas();
   const { data, writeOut } = dataOfPrelude(emitter, values);
   deliver(
     "data",

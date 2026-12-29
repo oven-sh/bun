@@ -5,6 +5,7 @@ import { hashOf, Image, type SavedImage } from "../image";
 import { isIndex, type Class, type Instance } from "../infer";
 import { evaluates } from "../library";
 import { hasDirective } from "../lower";
+import type { Area, Areas } from "../parts/areas";
 import { flagsOf, type Plan } from "../plan";
 import { HIDDEN, prefixOfName, PRIVATE } from "../scope";
 import { isHidden, type Key } from "../snapshot";
@@ -52,6 +53,7 @@ export class ShapedImage extends Image {
   #named = new Map<number, string>();
   /** Has the addresses of the system library's, by their keys. */
   symbols?: Map<string, number>;
+  areas?: Areas;
 
   constructor(from: Plan | SavedShapes) {
     super(from);
@@ -59,6 +61,11 @@ export class ShapedImage extends Image {
   }
   override save(): SavedShapes {
     return { ...super.save(), shapes: this.#shapes, hidden: this.#hidden, named: this.#named };
+  }
+  /** As `array`, for what a run may change. */
+  protected arrayIn(area: Area, words: number[]) {
+    const at = this.areas?.reserve(area, 4 * words.length) ?? this.reserve(4 * words.length);
+    return (words.forEach((word, n) => this.words(at + 4 * n, word)), at);
   }
   /** No string is the key of an internal slot or a private name. */
   dynamicKey(key: Key): number {
@@ -88,7 +95,7 @@ export class ShapedImage extends Image {
         isOfLiteral && !flags && properties.every(([key]) => !isHidden(key) && !/^\d/.test(key as string));
       const summary = isPlain ? properties.reduce((all, [, flags]) => all | flags, UNIQUE) : 0;
       const all = [flags, length, length, list, 0, 0, summary, +(isOfLiteral && !flags && !!length) << 16, name];
-      return flags & UNIQUE ? this.array(all) : this.addShape(all);
+      return flags & UNIQUE ? this.arrayIn("members", all) : this.addShape(all);
     };
     if (flags & UNIQUE) return make();
     return this.#shapes.getOrInsertComputed(`${[flags, ...words]}`, text => {
@@ -112,7 +119,9 @@ export class ShapedImage extends Image {
     const values = members.map(([key, attributes, value]) =>
       key === PATH || attributes & ACCESSOR ? undefined : value,
     );
-    const slots = this.values(values, this.piece(8 * values.length));
+    // Most setters are of members that the first use replaces. See `suppliedLater`.
+    const areas = members.some(([, , , setter]) => setter) ? this.areas : undefined;
+    const slots = this.values(values, areas?.reserve("members", 8 * values.length) ?? this.piece(8 * values.length));
     members.forEach(([key, attributes, value, setter], n) => {
       if (key === PATH) this.writeLast(slots + 8 * n, value);
       if (!(attributes & ACCESSOR)) return;
@@ -147,6 +156,7 @@ export class OpenImage extends ShapedImage {
   fixups: [number, Instance][] = [];
   /** Where a cache finds the value of a missing property. */
   undefined = this.reserve(8);
+  areaOfSites: Area = "other sites";
   #infos = new Map<Class, number>();
   #positions: Map<unknown, number>;
   #guarded: Set<unknown>;
@@ -178,9 +188,19 @@ export class OpenImage extends ShapedImage {
     return false;
   }
 
+  /** Unlike a method, a class or an object gets a shape of its own once a cache watches it. */
+  protected override reserveApart(o: object, { kind }: Class, size: number) {
+    if (
+      this.areas &&
+      (kind === "function" ? this.inference.snapshot.properties(o).has("prototype") : /^(object|array)$/.test(kind))
+    )
+      return this.areas.reserve("bodies", size);
+  }
+
   /** A `Site`, followed by the message for a nullish object. */
   site(key: Key, message: number, count = 1): number {
-    return this.array(
+    return this.arrayIn(
+      this.areaOfSites,
       Array(count)
         .fill([-1, 0, 0, 0, this.dynamicKey(key), 0, message, message / 2 ** 32])
         .flat(),

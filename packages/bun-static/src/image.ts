@@ -155,6 +155,8 @@ export class Image {
     this.#endsWithObject = kind === OBJECT;
     return at;
   }
+  /** For an object that has a place of its own. */
+  protected reserveApart?(object: object, c: Class, size: number): number | undefined;
   /** Reserves what has no references. Among many strings, some hash would pass for one. */
   #reserveBytes(bytes: number): number {
     const at = this.reserve(bytes);
@@ -254,7 +256,8 @@ export class Image {
       const c = this.plan.inference.objects.get(value);
       const size = c ? this.plan.layout(c).size : 4;
       const mayDie = (c?.kind === "object" || c?.kind === "array") && !this.plan.inference.snapshot.paths.has(value);
-      at = mayDie ? this.piece(size, this.plan.values.has(c) ? STORAGE : OBJECT) : this.reserve(size);
+      at = c && this.reserveApart?.(value, c, size);
+      at ??= mayDie ? this.piece(size, this.plan.values.has(c) ? STORAGE : OBJECT) : this.reserve(size);
       if (!c || !this.plan.values.has(c)) this.holdsNumbers(at, 4);
       // Without a class, it is a symbol that only ever appears as a key.
       c ? this.#pending.push(value) : this.words(at, IMMORTAL);

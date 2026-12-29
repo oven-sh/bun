@@ -24,6 +24,7 @@ import {
 import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX, withoutGaps } from "../system";
 import { giveWay, textOfError } from "../tools";
 import { annotations, TYPES, useAnnotations } from "./annotations";
+import { seemsChanged } from "./areas";
 import {
   assemble,
   countLeads,
@@ -162,6 +163,8 @@ export interface Description {
   turn: number;
   /** That of the runs that have asked for its name. */
   named: number;
+  /** Without a profile. See areas.ts. */
+  seemsChanged?: boolean;
   /** The blocks that are proven not to run. 0 stands for all. */
   removed?: number[];
 }
@@ -286,6 +289,7 @@ function isHelperOfSystem(fn: Fn) {
   const isMember = fn.node.parent?.left?.object || !standsForNative(fn);
   return !!top && (/^_?[a-z]/.test(fn.name) || (!/^[\w$]/.test(fn.name) && isMember));
 }
+const guessesChanges = () => !profile && !setup.without.includes("areas");
 function describe(flow: Flow) {
   const { fn } = flow.lowering;
   const { params = [], async, generator, parent } = fn.node;
@@ -310,6 +314,7 @@ function describe(flow: Flow) {
     group: profile?.groupOf(idOf(fn)) ?? UNUSED,
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
+    seemsChanged: (guessesChanges() && seemsChanged(fn)) || undefined,
   };
   if (flow.lowering.part.hidesNames) return { description, name: (description.owner.name = "") };
   const symbol = fn.node.parent?.value === fn.node && symbolOfMethod(fn.node.parent);

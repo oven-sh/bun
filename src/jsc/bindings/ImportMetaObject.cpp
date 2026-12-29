@@ -654,7 +654,15 @@ JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_env, (JSGlobalObject * jsGloba
     }
 
     JSObject* env = Bun::createImportMetaEnvForTests(globalObject);
-    asObject(JSValue::decode(thisValue))->putDirect(JSC::getVM(globalObject), propertyName, env, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete);
+    auto& vm = JSC::getVM(globalObject);
+    JSObject* holder = asObject(JSValue::decode(thisValue));
+    CellLocker threadLocker { holder };
+    // Another thread can have replaced this getter.
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (JSValue current = holder->getDirect(vm, propertyName); current && current.isObject())
+            return JSValue::encode(current);
+    }
+    holder->putDirect(vm, propertyName, env, PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete);
     return JSValue::encode(env);
 }
 

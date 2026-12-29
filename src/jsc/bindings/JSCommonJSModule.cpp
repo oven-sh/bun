@@ -932,16 +932,26 @@ JSC_DEFINE_CUSTOM_SETTER(setterChildren,
     JSCommonJSModule* thisObject = dynamicDowncast<JSCommonJSModule>(JSValue::decode(thisValue));
     if (!thisObject)
         return false;
+    auto store = [&] {
+        CellLocker threadLocker { thisObject };
+        {
+            WTF::Locker locker { thisObject->cellLock() };
+            thisObject->m_children.clear();
+        }
+        thisObject->forgetCompiledModulesAmongChildren();
+        thisObject->m_childrenValue.set(globalObject->vm(), thisObject, JSValue::decode(value));
+    };
 #if ENABLE(AOT)
-    if (thisObject->areChildrenListedByEngine()) [[unlikely]]
+    if (thisObject->areChildrenListedByEngine()) [[unlikely]] {
+        // In the getter's order, or it could lend ModuleLocker and then append a dropped child to the new value.
+        SuspendLocksScope suspendLocks;
+        ModuleLocker moduleLocker;
         Bun::dropNewChildrenOfCompiledModule(thisObject);
-#endif
-    {
-        WTF::Locker locker { thisObject->cellLock() };
-        thisObject->m_children.clear();
+        store();
+        return true;
     }
-    thisObject->forgetCompiledModulesAmongChildren();
-    thisObject->m_childrenValue.set(globalObject->vm(), thisObject, JSValue::decode(value));
+#endif
+    store();
     return true;
 }
 
@@ -989,6 +999,7 @@ JSC_DEFINE_CUSTOM_SETTER(setterPaths,
     if (!thisObject)
         return false;
 
+    CellLocker threadLocker { thisObject };
     thisObject->m_paths.set(globalObject->vm(), thisObject, JSValue::decode(value));
     return true;
 }

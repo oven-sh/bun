@@ -239,6 +239,14 @@ inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::Encoded
 
     JSValue result = JSC::DateInstance::create(vm, globalObject->dateStructure(), internalNumber);
     if (!thisObject->structure()->mayBePrototype()) {
+        CellLocker threadLocker { thisObject };
+        // Another thread can have stored the property since this getter was found.
+        if (JSC::threadsEnabled() && (thisObject->type() == FinalObjectType || JSC::AOT::PropertyWalk::isCompiledObject(thisObject))) [[unlikely]] {
+            bool isOwn = thisObject->hasOwnProperty(globalObject, propertyName);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (isOwn)
+                return result;
+        }
         putDirectOrThrow(globalObject, thisObject, propertyName, result, 0);
         RETURN_IF_EXCEPTION(scope, {});
     }

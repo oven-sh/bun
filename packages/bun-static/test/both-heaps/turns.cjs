@@ -23,6 +23,35 @@ function side() {
 const [program, engine] = [side(), require("node:vm").runInThisContext("/* bun:jsc */ (" + side + ")()")];
 
 const cases = {
+  engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
+  programAfterEngine: () => [engine.fill(600, 1), engine.drop(), program.fill(1, 600)],
+  // With so much room, malloc reserves arenas.
+  arenas: () => [engine.fill(2000, 1), engine.drop(), program.fill(3, 600)],
+  sharedCells() {
+    for (let n = 0; n < 30; n++) engine.keep(program.text(20, n));
+    return [engine.drop(), program.fill(1, 600)];
+  },
+  garbage() {
+    let sum = program.fill(300, 1) + engine.fill(400, 1);
+    for (let n = 0; n < 200; n++) sum += engine.read(program.text(8, n).slice(1));
+    return [sum, program.drop(), engine.drop()];
+  },
+  // The tables for these grow where the heap has no pages left, while the new view has no root.
+  views() {
+    const back = new Array(20_000).fill(null);
+    for (let n = 0; n < back.length; n++) {
+      const array = new Uint32Array(4);
+      array[0] = n;
+      if (engine.keep(array) % 2000 === 0) (Bun.gc(true), Bun.gc(true));
+    }
+    const bytes = Buffer.alloc(2e6, "-");
+    try {
+      for (;;) program.keep(bytes.latin1Slice());
+    } catch {}
+    for (let n = 0; n < 16; n++) program.keep(bytes.latin1Slice(0, 100_000));
+    for (let n = 0; n < back.length; n++) back[n] = engine.at(n);
+    return [program.drop(), back.findIndex((array, n) => array[0] !== n)];
+  },
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.
   async textOutlivesTwin() {
@@ -37,6 +66,30 @@ const cases = {
       for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve, program.fill(1, 300)));
     } catch {}
     return [program.drop(), program.fill(1, 10)];
+  },
+  objectsAfterEngine() {
+    const results = [engine.fill(600, 1), engine.drop()];
+    const lists = Array.from({ length: 80_000 }, (_, n) => new Array(1000).fill(n + 0.5));
+    return [...results, lists.every((list, n) => list[999] === n + 0.5)];
+  },
+  // Its copy takes half of what is left.
+  sameSlice() {
+    let sum = engine.read("a");
+    const slice = program.text(300).slice(1);
+    for (let n = 0; n < 100_000; n++) sum += engine.measure(slice);
+    return [sum];
+  },
+  tooMuch() {
+    const results = [];
+    for (const each of [program, engine, program, engine]) {
+      try {
+        each.fill(3, 400);
+      } catch (error) {
+        results.push(error.name);
+      }
+      results.push(each.drop(), program.fill(1, 10), engine.fill(1, 10));
+    }
+    return results;
   },
 };
 Promise.resolve(cases[process.argv[2]]()).then(results => console.log(results.join()));

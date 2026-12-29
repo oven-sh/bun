@@ -181,6 +181,8 @@ struct Bridge {
   // See unpair_lost_symbols.
   u32 lasting_symbols { 0 };
   B may_have_lost_symbols { false };
+  // See addresses.h.
+  B keeps_long_strings { false };
 
   Hosts hosts;
   WTF::Vector<u32> free_ids;
@@ -1442,7 +1444,10 @@ INLINE B crosses_as_handle(JSObject* o) { return !static_id(o).isNumber() && BRI
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
-  if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && may_be_common(s->length(), !s->is8Bit())) flatten_in_common(s->asRope());
+  if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && may_be_common(s->length(), !s->is8Bit())) {
+    flatten_in_common(s->asRope());
+    if (UNLIKELY(lean.is_on) && s->isNonSubstringRope() && s->length() >= 1 << 18) makes_room_beside_heap((u64)s->length() << !s->is8Bit());
+  }
   if (JSObject* o = x.getObject()) {
     if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x);
     if (UNLIKELY(BRIDGE.copies) && put_copy(o)) return;
@@ -2394,7 +2399,7 @@ OUTLINE void forget_released_bytes(void) {
 }
 // Its frame must have no variables. The previous string of the engine would show through them while room is made for the next.
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
-  if (UNLIKELY(!BRIDGE.realm) && lean.is_on) make_room_for_engine();
+  if (UNLIKELY(lean.is_on)) make_room_for_message();
   if (UNLIKELY(STRESSING || program.inspects)) take_census(false);
   if (STRESSING && stress.drops) drop_wrappers();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++, BRIDGE.is_program_waiting = true;

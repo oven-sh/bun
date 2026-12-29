@@ -1930,13 +1930,14 @@ static void collect_for_bulk(i64 bytes) {
   if (young_bulk + marked_bulk > bulk_budget() || until_collection < 0 || (old_bytes() > full_at && bytes > headroom / 4 && !grace))
     collect(AMID_OBJECT), runs_after_bulk = 0;
 }
+RARE void collect_for_lack_of(i64 bytes) { if (collect(AMID_OBJECT | FULLY); lean.is_on && lacks_pages_for(bytes)) gets_pages_from_malloc(bytes); }
 // Before a large allocation. Next to filling a very large one, a full collection costs little.
 OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
   if (may_be_unmapped(page_top * PAGE + bytes) && bytes >= 1 << 20 && lean.is_on) look_at_limits();
   large_since_shortage += bytes;
-  UNLIKELY(lacks_pages_for(bytes)) && !extends_instead(bytes) ? collect(AMID_OBJECT | FULLY) : pace_large_cell(bytes);
+  UNLIKELY(lacks_pages_for(bytes)) && !extends_instead(bytes) ? collect_for_lack_of(bytes) : pace_large_cell(bytes);
 }
 OUTLINE void pace_large_cell(i64 bytes) {
   if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);

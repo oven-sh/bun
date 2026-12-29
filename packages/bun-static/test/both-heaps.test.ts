@@ -43,5 +43,17 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
       test(title, async () => expect(await within(cwd, limit, megabytes, name)).toEqual(prints(...results)));
 
     check("strings stay in the heap if they cannot be evicted", "shelved", [0, 1]);
+    check("the engine gets what the program has dropped", "engineAfterProgram", [600, 0, 600]);
+    check("a long string gets what the engine has dropped", "programAfterEngine", [600, 0, 1]);
+    check("and so do small cells", "objectsAfterEngine", [600, 0, true]);
+    check("also where that was in arenas", "arenas", [2000, 0, 3], 3200);
+    check("dead strings of the engine do not keep cells", "sharedCells", [0, 1]);
+    check("the engine's garbage does not take the last room", "garbage", [22328, 0, 0]);
+    check("either goes on after it has asked for too much", "tooMuch", [
+      ...["RangeError", 0, 1, 1, "RangeError", 0, 2, 1],
+      ...["RangeError", 0, 1, 2, "RangeError", 0, 2, 1],
+    ]);
+    check("a copy that is still in use is not made again", "sameSlice", [31457279900096]);
+    check("nothing is collected amid a message of the engine", "views", [0, -1], 400);
   });
 });

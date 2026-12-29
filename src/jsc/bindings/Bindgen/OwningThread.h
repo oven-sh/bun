@@ -53,12 +53,24 @@ ALWAYS_INLINE bool belongsToAnotherThread(const JSC::JSCell* cell)
     return false;
 }
 
+namespace Generated {
+class JSAbortSignal;
+class JSPerformance;
+class JSRedisClient;
+}
+
+// The classes of standInForInstance(), and those that could be their bases.
+template<typename T>
+constexpr bool mayHaveStandIn = !std::is_final_v<T> || std::is_same_v<T, Generated::JSAbortSignal> || std::is_same_v<T, Generated::JSPerformance> || std::is_same_v<T, Generated::JSRedisClient>;
+
 // Whether this thread may use the object. If it is another thread's and has a stand-in, the pointer becomes that.
 template<typename T>
 ALWAYS_INLINE bool useOnThisThread(T*& object)
 {
     if (!JSC::threadsEnabled()) [[likely]]
         return true;
+    if constexpr (!mayHaveStandIn<T>)
+        return !belongsToAnotherThreadSlow(object);
     JSC::JSCell* usable = forThisThreadSlow(object);
     if (usable)
         object = static_cast<T*>(usable);

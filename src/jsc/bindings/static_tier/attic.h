@@ -79,9 +79,9 @@ struct CrateReader {
   u8* start;
   const CrateMold& mold = attic.tables->molds[UNTYPED(u16, start) >> 1];
   u8 *bytes = start + 2, *forms = bytes + mold.bytes, *at = forms + (mold.values + 1) / 2;
-  u32 n = 0;
+  u32 n = 0, count = mold.values;
   CrateReader(u32 position) : start(attic.tables->crates + position) {}
-  B has_more(void) { return n < mold.values; }
+  B has_more(void) { return n < count; }
   u32 form(void) { return forms[n / 2] >> 4 * (n % 2) & 15; }
   u32 number(void) { return UNTYPED(u32, at) & ((1ul << 8 * size_of_form(form())) - 1); }
   void skip(void) { at += size_of_form(form()), n++; }
@@ -118,6 +118,25 @@ INLINE void each_part_of_cell(P p, const CrateMold& mold, auto wholes, auto halv
 }
 
 INLINE P cell_of_mark(u64 n) { return R_P(start_of_cell((n + 1) * GRANULE - 1)); }
+// Visits the small cells of some pages that have a bit in what "bits" returns for a word of the marks. It asks for those some cells ahead.
+INLINE void each_cell_with_bit(auto takes_page, auto bits, auto visit) {
+  constexpr u64 AHEAD = 8;
+  u32 *cells = (u32*)Scratch::calloc((PAGE / GRANULE + 4 * AHEAD) * sizeof(u32)), count = 0, low = first_own(), size = page_top * PAGE - low;
+  for (u64 n = past_gap(low / PAGE), end = page_top; n < end || count; n = past_gap(n + 1)) {
+    if (n < end && page_state[n] == USED && takes_page(state.pages[n]))
+      for (u64 at = 0, step = state.pages[n].size, inverse = UINT32_MAX / (u32)step + 1; at < WORDS_OF_PAGE; at++)
+        for (u64 left = bits(n * WORDS_OF_PAGE + at); left; left &= left - 1)
+          cells[count++] = n * PAGE + (((64 * at + __builtin_ctzl(left) + 1) * GRANULE - 1) * inverse >> 32) * step;
+    u32* next = cells;
+    for (; count > (n < end ? 2 * AHEAD : 0); count--, next++) {
+      __builtin_prefetch(R_P(next[2 * AHEAD]), 1), __builtin_prefetch(R_P(next[2 * AHEAD]) + 56, 1);
+      P soon = R_P(next[count > AHEAD ? AHEAD : 0]);
+      u32 storage = TAG(soon) == OBJECT_TAG ? BODY(soon)->slots.word : ((Sequence*)soon)->data_word;
+      __builtin_prefetch(R_P(storage - low < size ? storage : *next)), visit(R_P(*next));
+    }
+    if (next != cells) memmove(cells, next, 2 * AHEAD * sizeof(u32));
+  }
+}
 
 // Fetching
 
@@ -241,20 +260,17 @@ OUTLINE void put_all_to_sleep(void) {
   });
   if (HAS_WASM) put_bits_of_wasm_records(restless);
   SleepTest can_sleep;
-  for (u64 n = first_own() / PAGE; (n = past_gap(n)) < page_top; n++)
-    for (u64 at = n * WORDS_OF_PAGE; page_state[n] == USED && has_objects(state.pages[n]) && at < (n + 1) * WORDS_OF_PAGE; at++) {
-      u64 left = live_bits[at] & ~restless[at] & (are_ages_forgotten || STRESSING ? ~0ul : older_bits[at] & ripe_bits[at]);
-      u8 hash = (left ^ left >> 32) * 0x9e3779b97f4a7c15 >> 56;
-      if (std::exchange(attic.tables->tried[at % std::size(attic.tables->tried)], hash) == hash && !STRESSING) continue;
-      for (u64 bits = left; bits; bits &= bits - 1) __builtin_prefetch(R_P((64 * at + __builtin_ctzl(bits)) * GRANULE));
-      for (; left; left &= left - 1) {
-        P o = cell_of_mark(64 * at + __builtin_ctzl(left));
-        if (is_asleep(o) || !can_sleep(o)) continue;
-        B leads_on = STRESSING;
-        put_to_sleep(o, false), each_value_of_sleeper(o, [&](V v, P) { leads_on |= m.is_inside(v); });
-        leads_on ? (void)attic.counts.sleeps++ : end_sleep(o);
-      }
-    }
+  auto untried = [&](u64 at) {
+    u64 bits = live_bits[at] & ~restless[at] & (are_ages_forgotten || STRESSING ? ~0ul : older_bits[at] & ripe_bits[at]);
+    u8 hash = (bits ^ bits >> 32) * 0x9e3779b97f4a7c15 >> 56;
+    return std::exchange(attic.tables->tried[at % std::size(attic.tables->tried)], hash) == hash && !STRESSING ? 0 : bits;
+  };
+  each_cell_with_bit(has_objects, untried, [&](P o) {
+    if (is_asleep(o) || !can_sleep(o)) return;
+    B leads_on = STRESSING;
+    put_to_sleep(o, false), each_value_of_sleeper(o, [&](V v, P) { leads_on |= m.is_inside(v); });
+    leads_on ? (void)attic.counts.sleeps++ : end_sleep(o);
+  });
   Scratch::release(true);
 }
 
@@ -373,11 +389,15 @@ OUTLINE void mark_crates(Marker& m, P sleeper) {
 }
 // Takes a function from the position of a crate to another.
 static void redirect_crates(u32 from, auto moved) {
+  u8* places[64];
+  u64 count = 0;
+  auto flush = [&] { for (u8* at : std::span(places, std::exchange(count, 0))) put_three_bytes(at, moved(three_bytes(at))); };
   while (from < attic.size) {
     CrateReader crate(from);
-    for (; crate.has_more(); crate.skip()) if (crate.form() == CRATE_FORM) put_three_bytes(crate.at, moved(crate.number()));
+    for (; crate.has_more(); crate.skip()) if (places[count] = crate.at, count += crate.form() == CRATE_FORM; count == std::size(places)) flush();
     from += crate.at - crate.start;
   }
+  flush();
 }
 // Visits the marked ones.
 static void each_sleeper(auto visit) {

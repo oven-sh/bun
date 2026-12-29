@@ -17,17 +17,13 @@ class Stower {
   SleepTest can_sleep;
   // Of the cells that it means to stow: how many, how many of them are strings, and the most links and bytes that they may take.
   u64 cells = 0, strings = 0, most_links = attic.link_count + attic.live_crates, most_bytes = attic.size;
+  // The numbers of their molds, in order, and their marks. Those take the place of the pins.
+  u16* molds = (u16*)Scratch::malloc(MAX_CELLS * sizeof(u16));
+  u64* reserved_bits = m.pin_bits;
 
   static std::span<u32> new_table(u64 least) { return { (u32*)Scratch::calloc(std::bit_ceil(least) * sizeof(u32)), std::bit_ceil(least) }; }
   static u32& entry_of(std::span<u32> table, u32 hash) { return table[hash * 0x9e3779b1 * table.size() >> 32]; }
-  static B has_cells_to_stow(const Page& page) { return page.is_loose && page.bin < OF_WORDS; }
-  // Visits the objects and strings that have a bit in what "bits" returns for a word of the marks.
-  static void each_cell_of(auto bits, auto visit) {
-    for (u64 n = first_own() / PAGE; (n = past_gap(n)) < page_top; n++)
-      for (u64 at = n * WORDS_OF_PAGE; page_state[n] == USED && has_cells_to_stow(state.pages[n]) && at < (n + 1) * WORDS_OF_PAGE; at++)
-        for (u64 left = bits(at); left; left &= left - 1) visit(cell_of_mark(64 * at + __builtin_ctzl(left)), state.pages[n]);
-  }
-  void each_cold_cell(auto visit) { each_cell_of([&](u64 at) { return live_bits[at] & ~m.warm_bits[at]; }, visit); }
+  static B has_cells_to_stow(const Page& page) { return page.is_loose && page.size && page.bin < OF_WORDS; }
   B is_cold(V v) { return m.is_inside(v) && PAGE_OF(v)->is_loose && !has_bit(m.warm_bits, v); }
   B is_pinned(Address p) { return !m.is_inside(p) || !PAGE_OF(p)->is_loose || has_bit(m.pin_bits, p); }
 
@@ -111,7 +107,7 @@ class Stower {
         [&](P at, u64 count) { for (; count--; at += 4) reserve(UNTYPED(u32, at)); },
         [&](P, u64 count) { most_bytes += 4 * count; },
         [](P, u64) {});
-      cells++, strings += TAG(p) == STRING_TAG, most_links++, most_bytes += 2 + mold->bytes + (mold->values + 1) / 2;
+      molds[cells] = mold - attic.tables->molds, cells += fits, strings += TAG(p) == STRING_TAG, most_links++, most_bytes += 2 + mold->bytes + (mold->values + 1) / 2;
     }
     if (sleeps) put_to_sleep(p, had_tickets);
     return fits;
@@ -120,12 +116,14 @@ class Stower {
   void warm_what_stays(void) {
     Marker warming { m.low, m.size, FULLY };
     warming.stops_at_sleepers = true;
-    each_cold_cell([&](P p, const Page& page) {
-      if (reserve_crate(p, page)) return;
+    auto cold_bits = [&](u64 at) { return live_bits[at] & ~m.warm_bits[at]; };
+    each_cell_with_bit(has_cells_to_stow, cold_bits, [&](P p) {
+      if (reserve_crate(p, *PAGE_OF(p))) return;
       put_bit(m.warm_bits, P_R(p), true);
       // The owner of a view is pinned.
-      if (has_objects(page)) *warming.top++ = P_R(p);
+      if (has_objects(*PAGE_OF(p))) *warming.top++ = P_R(p);
     });
+    for (u64 at = past_gap(m.low / PAGE) * WORDS_OF_PAGE; at < page_top * WORDS_OF_PAGE; at++) reserved_bits[at] = cold_bits(at);
     SetForScope marks(live_bits, m.warm_bits);
     warming.drain();
   }
@@ -150,14 +148,15 @@ class Stower {
     return SHORT_LINK_FORM + size_of((UNTYPED(u32, at) = link_for(v)) >> 8);
   }
   // The cell is left with its ticket.
-  void stow(P p, const Page& page) {
+  void stow(P p, const CrateMold& mold) {
     if (is_asleep(p)) end_sleep(p);
-    const CrateMold& mold = *mold_for(p, page);
     u32 position = attic.size;
     UNTYPED(u16, attic.tables->crates + position) = (&mold - attic.tables->molds) << 1 | IS_CRATE;
     CrateReader crate(position);
-    memset(crate.bytes, 0, crate.at - crate.bytes);
-    auto note_form = [&](u32 form) __attribute__((always_inline)) { crate.forms[crate.n / 2] |= form << 4 * (crate.n % 2), crate.at += size_of_form(form), crate.n++; };
+    u32 last_form = *crate.bytes = 0;
+    auto note_form = [&](u32 form) __attribute__((always_inline)) {
+      crate.forms[crate.n / 2] = (form << 4 | std::exchange(last_form, form)) >> 4 * (~crate.n % 2), crate.at += size_of_form(form), crate.n++;
+    };
     auto write = [&](V v) __attribute__((always_inline)) { note_form(write_value(crate.at, v)); };
     each_part_of_cell(p, mold,
       [&](P at, u64 count) { for (; count--; at += 8) write(UNTYPED(V, at)); },
@@ -202,10 +201,13 @@ public:
     known_links = new_table(1024 + (cells ? attic.link_count + cells / 4 : 0)), known_strings = new_table(1 + strings);
     for (u32 n = attic.link_count; cells && n; n--) entry_of(known_links, attic.tables->links[n - 1].word) = n;
     u32 first = attic.size;
-    each_cold_cell([&](P p, const Page& page) { stow(p, page); });
+    each_cell_with_bit(has_cells_to_stow, [&](u64 at) { return reserved_bits[at]; }, [&](P p) {
+      if (u32 mold = *molds++; !has_bit(m.warm_bits, P_R(p))) stow(p, attic.tables->molds[mold]);
+    });
     redirect_crates(first, [&](u32 n) { return n < IS_MARK ? n : position_of_ticket(ticket_in(P_V(cell_of_mark(n - IS_MARK + first_mark)))); });
     for (R& link : attic.links()) if (is_cold(link.word)) link.word = ticket_in(link.word);
-    for (u32 o : m.sleepers) if (has_bit(live_bits, o)) hand_out_tickets(R_P(o));
+    m.sleepers.removeAllMatching([](u32 o) { return !has_bit(live_bits, o); });
+    for (u32& o : m.sleepers) __builtin_prefetch(R_P(*std::min(&o + 12, &m.sleepers.last())), 1), hand_out_tickets(R_P(o));
     attic.has_young_links = attic.lacks_samples = true, attic.stowed_at = collections, attic.counts.rounds++, age_woken_objects();
     Mover::each_page([](u64, Page& page) { page.is_loose = false; });
     m.reason &= ~(MOVING | STOWING);
@@ -221,25 +223,32 @@ NO_ROOT struct {
   i64 least_old;
   // The sleeps that were not followed by a wake up to the last round, and by how many bytes each of its own fell short of USUAL_GAIN.
   i64 sleepers, shortfall;
-  MonotonicTime first_sleep;
+  // When it has first seen that the program takes keys, and when objects were first put to sleep.
+  MonotonicTime first_keys, first_sleep;
 } stowing;
 constexpr i64 USUAL_GAIN = 64;
 // It is for a program that is there to stay, and has no clients that would notice the pause.
 static B suits_attic(void) {
-  if (marked_inside() < 4 << 20 && !attic.tables) return false;
+  if (marked_inside() < 8 << 20 && !attic.tables) return false;
   return can_have_attic() && state.used_pages < (256 << 20) / PAGE && (typed_at || (has_leisure && !Natives::Network::hasAccepted));
+}
+// A program that has answered keys for a while need not save up either. It may have loaded much and do little, and its first rest can only stow what sleeps by then.
+static B has_begun_session(void) {
+  if (!stowing.first_keys) stowing.first_keys = typed_at;
+  return typed_at > stowing.first_keys + 100_ms;
 }
 // Each of the two gets a small share of the thread's time, along with what it takes to undo it. A rest has been paid for in its own way.
 static B is_sleep_worthwhile(B is_at_rest) {
   i64 old = marked_inside() - young_bytes, growth = old - (stowing.least_old = i64_min(stowing.least_old, old));
-  if (growth < (256 << 10) + old / 16 || attic.size > MAX_ATTIC * 7 / 16) return false;
+  if (growth < (256 << 10) + old / (is_at_rest ? 16 : 8) || attic.size > MAX_ATTIC * 7 / 16) return false;
   f64 cost = stowing.time_for_sleep + attic.counts.wakes * 40e-6;
-  return 250 * (cost + !is_at_rest * growth * 0.15e-6) < thread_time();
+  return 250 * (cost + !(is_at_rest || has_begun_session()) * growth * 0.15e-6) < thread_time();
 }
 static B is_stowing_worthwhile(B is_at_rest) {
   // What a key needs has to be awake.
   if (typed_at && typed_at < stowing.first_sleep) return false;
-  i64 gain = (USUAL_GAIN - stowing.shortfall) * i64(attic.counts.sleeps - attic.counts.wakes - stowing.sleepers);
+  // Many of the sleepers may have died.
+  i64 gain = i64_min((USUAL_GAIN - stowing.shortfall) * i64(attic.counts.sleeps - attic.counts.wakes - stowing.sleepers), marked_inside() / 3);
   if (gain < (is_at_rest ? (256 << 10) + marked_inside() / 64 : (1 << 20) + marked_inside() / 32)) return false;
   // It takes the place of the next full collection.
   if (!is_at_rest && old_bytes() < full_at - (full_at - last_live) / 4) return false;

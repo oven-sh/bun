@@ -29,7 +29,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteSession { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteLimits { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForNodeSqliteTagStore { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForStringDecoder { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForPendingVirtualModuleResult { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForCallSite { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForImportMeta { nullptr };
@@ -117,8 +116,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForWritableStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultController { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultWriter { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCryptoKey { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForSubtleCrypto { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextDecoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextEncoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWorkerGlobalScope { nullptr };

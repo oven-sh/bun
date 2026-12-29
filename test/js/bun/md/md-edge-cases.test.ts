@@ -1881,6 +1881,14 @@ describe("empty list items and paragraphs", () => {
   });
 });
 
+describe("task list items", () => {
+  test("an item behind one that ends in a block quote has its checkbox", () => {
+    const checked: (boolean | undefined)[] = [];
+    Markdown.render("- [x] a\n  > b\n- [x] c\n- [ ] d\n", { listItem: (_, meta) => void checked.push(meta.checked) });
+    expect(checked).toEqual([true, true, false]);
+  });
+});
+
 describe("closing code fences and containers", () => {
   test("a fence outside of the list item does not close the code in it", () => {
     expect(Markdown.html("- ```\n  a\n```\n\n  - b\n")).toBe(

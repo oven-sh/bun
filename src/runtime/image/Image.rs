@@ -1702,6 +1702,9 @@ impl PipelineTask {
                             Ok(p) => p,
                             Err(_) => return promise.reject(global, Err(jsc::JsError::Thrown)),
                         };
+                        if let Some(blob) = dest_js.as_class_ref::<Blob>() {
+                            crate::webcore::blob::forget_size_of_file(&blob);
+                        }
                         promise.resolve(global, write_promise)?;
                     }
                 }

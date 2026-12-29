@@ -1,6 +1,5 @@
 // The shared helper a prototype's [Symbol.for("nodejs.util.inspect.custom")] routes
 // through so `console.log(x)` matches Node's `ClassName { field: value, ... }` shape.
-// Named for its Web Streams origin; CryptoKey uses it too.
 #pragma once
 
 #include "root.h"

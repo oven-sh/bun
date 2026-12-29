@@ -474,13 +474,16 @@ impl CompressionStreamCoder {
                             return Ok(Progress::Done);
                         }
                         let head = &remaining[..remaining.len().min(4)];
-                        if !bun_zstd::may_start_frame(head) {
-                            return Err(CodecError::TrailingJunk);
-                        }
-                        if head.len() < 4 {
-                            if finish {
+                        if !bun_zstd::may_start_frame(head) || (head.len() < 4 && finish) {
+                            if out.is_empty() {
                                 return Err(CodecError::TrailingJunk);
                             }
+                            // The next step reports the junk, once this output is delivered.
+                            return Ok(Progress::More {
+                                consumed: input.len() - remaining.len(),
+                            });
+                        }
+                        if head.len() < 4 {
                             self.zstd_head[..head.len()].copy_from_slice(head);
                             self.zstd_head_len = head.len() as u8;
                             return Ok(Progress::Done);

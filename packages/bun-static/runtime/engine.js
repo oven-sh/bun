@@ -1618,9 +1618,11 @@ function bridge(roots, units, open) {
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
   const isQuiet = () => ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings");
-  /** Without the system library, there is only one copy of the network's modules. */
+  /** Without the system library, there is only one copy of the network's modules. With inference, a preload would still be missed. */
   const remedyFor = owner =>
-    /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
+    /^node:(net|tls|https?|_http_agent)\b/.test(owner)
+      ? '. Build with "--without system,inference" to make it apply'
+      : "";
   function warnOfMissed(key, owner) {
     // Warnings are mostly turned off for the sake of deprecations, and a missed hook of the network may be a check of access.
     if (isQuiet() && (!remedyFor(owner) || /STATUS_CODES|METHODS/.test(owner + String(key)))) return;

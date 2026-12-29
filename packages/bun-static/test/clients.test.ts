@@ -1656,7 +1656,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
             const messages = stdout.match(/^.*(does not see|has replaced|was replaced).*$/gm);
             expect(messages, `${name} ${indices}`).not.toBeNull();
             for (const message of messages!)
-              expect(message).toEndWith('Build with "--without system" to make it apply');
+              expect(message).toEndWith('Build with "--without system,inference" to make it apply');
             expect(await remedied.compare(args)).toBe("stopped\n");
           }
       });
@@ -2391,7 +2391,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       for (const file of ["", "/loaded.cjs"])
         for (const form of ["function", "proxy", "sentry", "restored"]) {
           const isQuiet = form === "restored" || (form === "sentry" && key === "serve");
-          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system" to make it apply\n`;
+          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system,inference" to make it apply\n`;
           expect(await withWarnings(program, [file, key, form]), `${file} ${key} ${form}`).toBe(isQuiet ? "" : warning);
         }
   });
@@ -2507,7 +2507,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     using program = await built(source, ["--without", "inference"]);
     expect(await withWarnings(program, [])).toBe("a\nb\n");
     expect(await withWarnings(program, ["1"])).toBe(
-      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system" to make it apply\na\nb\n',
+      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system,inference" to make it apply\na\nb\n',
     );
   });
 
@@ -2697,6 +2697,19 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
   });
 
+  test("the flag that a warning names makes a hook and a preload apply", async () => {
+    const source = `const { spawnSync } = Bun;
+      Bun.spawnSync = (...args) => (console.log("hook"), spawnSync(...args));
+      console.log(process.env.REMOVED);
+      require("node:child_process").spawnSync("true");`;
+    const [disk, files] = ["--allow-code-from-disk", { "preload.cjs": "delete process.env.REMOVED;" }];
+    using first = await built(source, [disk, "--without=inference"], files);
+    const [, flag] = (await withWarnings(first, [])).match(/Build with "(.*?)"/)!;
+    using second = await built(source, [disk, ...flag.split(" ")], files);
+    const variables = { REMOVED: "1", BUN_OPTIONS: "--preload ./preload.cjs" };
+    expect(await withWarnings(second, [], variables)).toBe("undefined\nhook\n");
+  });
+
   test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
     using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
       "preload.cjs": "",
@@ -2704,7 +2717,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
     for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
       expect(await outputWith(option + "./preload.cjs")).toBe(
-        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without inference" to make it apply\nmain\n',
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without system,inference" to make it apply\nmain\n',
       );
     for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
       expect(await outputWith(options)).toBe("main\n");

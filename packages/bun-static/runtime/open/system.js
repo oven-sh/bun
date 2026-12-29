@@ -106,6 +106,8 @@ function pairUnexported(name) {
 }
 const namesOfOwnModules = () =>
   [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
+/** $startWithEngine runs or refuses them. */
+const warnOfPreloads = () => {};
 const FIRST_EXPORTS = Object.create(null);
 let hasOtherCode = false;
 /**

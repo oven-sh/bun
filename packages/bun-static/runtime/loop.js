@@ -31,7 +31,7 @@ let lacksModules = __mentions.endsModules;
 let expectsPreloads = false;
 /** As $startWithEngine of the system library. */
 function awaitPreloads() {
-  if (!__mentions.preloads) return;
+  if (!__mentions.preloads) return warnOfPreloads();
   expectsPreloads = $c_host_expect_preloads();
   if (!lacksModules) endModules();
 }
@@ -41,7 +41,7 @@ function endModules() {
   if (expectsPreloads && engine("isInPreload")) engine("return", false);
   expectsPreloads = false;
 }
-const warnOfPreloads = () => $c_host_warn_of_preloads();
+const warnOfPreloads = () => $c_host_warn_of_preloads(__mentions.preloads ? 1 : 0);
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
 function runJob(job) {

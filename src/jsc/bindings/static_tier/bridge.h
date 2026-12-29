@@ -2463,9 +2463,10 @@ static B has_preloads(void) {
   return false;
 }
 static B host_expect_preloads(void) { return has_preloads() && (heldEntry.stage = HeldEntry::Expected, true); }
-// Inference takes built-ins for constants, so such a program cannot wait for preloads.
-static void host_warn_of_preloads(void) {
-  if (has_preloads()) fputs("warn: a preload may run late or not at all, and this program may miss its changes. Build with \"--without system,inference\" to make it apply\n", stderr);
+// Inference takes built-ins for constants, so such a program cannot wait for preloads. Nor can one that takes no code from the disk.
+static void host_warn_of_preloads(i64 reads_disk) {
+  if (!has_preloads()) return;
+  fprintf(stderr, "warn: a preload may run late or not at all, and this program may miss its changes. Build with \"%s--without system,inference\" to make it apply\n", reads_disk ? "" : "--allow-code-from-disk ");
 }
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }

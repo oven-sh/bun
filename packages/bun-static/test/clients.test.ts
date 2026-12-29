@@ -2823,6 +2823,17 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(second, [], variables)).toBe("undefined\nhook\n");
   });
 
+  test.each(["parts", "closed,parts", "system,inference"])(
+    "a program that takes no code from the disk warns of a preload, without %s",
+    async without => {
+      using program = await built(`console.log("main");`, ["--without", without], { "preload.cjs": "" });
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--allow-code-from-disk --without system,inference" to make it apply\nmain\n',
+      );
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--smol" })).toBe("main\n");
+    },
+  );
+
   test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
     using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
       "preload.cjs": "",

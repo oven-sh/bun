@@ -840,7 +840,7 @@ class Exchange {
     if (typeof content === "string") this.deflate(new Deflation(id, content), finish);
     else if (!level) inSteps();
     else if (content.length <= MAX_INLINE_COMPRESSION) takeWhole($sys.codecWhole(id, content, 2 ** 29));
-    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29);
+    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29, true);
   }
   deflate(deflation, finish) {
     const args = deflation.next();

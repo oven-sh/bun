@@ -122,7 +122,8 @@ function atOnce(name, mode) {
       resolve = $unlessDisposed(resolve);
       const answer = result => (releaseViews(call), resolve(result));
       // A short input can expand to any size.
-      if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(answer, $sys.codecWhole(id, input, 2 ** 28));
+      if (input.length <= 4096 && mode === ZSTD_ENCODE)
+        $prelude.soon(answer, $sys.codecWhole(id, input, 2 ** 28, true));
       else
         require("./loop").inThread(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
@@ -130,6 +131,7 @@ function atOnce(name, mode) {
           id,
           input,
           2 ** 28,
+          true,
         );
     }).then(finish);
   };

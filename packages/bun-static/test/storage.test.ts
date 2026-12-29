@@ -1391,6 +1391,26 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     },
   );
 
+  testOfMemory.each([
+    "zlib.brotliCompress(input, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } }, callback)",
+    "zlib.zstdCompress(input, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 15 } }, callback)",
+    "Bun.zstdCompress(input, { level: 15 }).then(() => callback(null))",
+  ])("a result that waits for a busy program does not keep its encoder: %s", call =>
+    expectOutput(
+      `import fs from "node:fs";
+      import zlib from "node:zlib";
+      const input = crypto.getRandomValues(new Uint8Array(6000)).toHex();
+      const before = process.memoryUsage.rss();
+      const errors = Array.from({ length: 1000 }, () => new Promise(callback => ${call}));
+      const stateOf = id => fs.readFileSync("/proc/self/task/" + id + "/stat", "latin1");
+      do Bun.sleepSync(100);
+      while (fs.readdirSync("/proc/self/task").filter(id => stateOf(id).includes(") R")).length > 1);
+      const growth = process.memoryUsage.rss() - before;
+      console.log(growth < 2e8 || growth, ...new Set(await Promise.all(errors)));`,
+      "true null\n",
+    ),
+  );
+
   testOfMemory("a server's threads go on while its loop is busy", () =>
     expectOutput(
       `import fs from "node:fs";

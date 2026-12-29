@@ -25,7 +25,7 @@ void Bun__StaticCodec__freeOutput(void* owner);
 void* Bun__StaticCodec__create(uint8_t mode, const Lent& parameters, double size, const Lent& dictionary);
 void Bun__StaticCodec__destroy(void*);
 Outcome Bun__StaticCodec__step(void*, uint32_t flush, const Lent& input, Lent&& output);
-void Bun__StaticCodec__whole(void*, const Lent& input, size_t most, Value*, Taker);
+void Bun__StaticCodec__whole(void*, const Lent& input, size_t most, bool freesState, Value*, Taker);
 void Bun__StaticCodec__oneShot(bool isGzip, const Lent& input, int level, Value*, Taker);
 size_t Bun__StaticCodec__lengthOfGzip(void*, const Lent& input);
 bool Bun__StaticCodec__gunzipExactly(const Lent& input, Lent&& output);
@@ -98,7 +98,8 @@ static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* ow
 // The end of a gzip stream can claim any length, and room for that may cost a full collection. After a false claim, so many bytes of real output have to pay for the next try.
 static std::atomic<int64_t> untilTrusted;
 // The output and the input that is left, or nothing if it takes steps. A text has to be in ASCII, or else the result is false.
-static Value codecWhole(uint64_t id, const Argument& given, size_t most)
+// Any number of results may wait for a busy program. With "isForLater", their codecs take no memory meanwhile, and cannot be used again.
+static Value codecWhole(uint64_t id, const Argument& given, size_t most, bool isForLater)
 {
     if (given.text.length() && !(given.text.is8Bit() && given.text.containsOnlyASCII()))
         return false;
@@ -120,7 +121,7 @@ static Value codecWhole(uint64_t id, const Argument& given, size_t most)
                 untilTrusted += 16 * size;
         }
         auto start = ApproximateTime::now();
-        Bun__StaticCodec__whole(codec, input, most, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
+        Bun__StaticCodec__whole(codec, input, most, isForLater, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
             if (untilTrusted > 0)
                 untilTrusted -= count;
             List pair { Value(), left };

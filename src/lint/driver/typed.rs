@@ -254,7 +254,9 @@ fn resolve_project_list(options: &Json, cwd: &[u8]) -> Vec<Vec<u8>> {
     let mut list: Vec<Vec<u8>> = names
         .map(|it| crate::paths::resolve(&root, &crate::paths::portable(&root, it)))
         .collect();
-    for pattern in patterns {
+    // tinyglobby takes a leading `!` for an exclusion, and each entry is searched for on its own, so it finds nothing.
+    let is_negated = |it: &&[u8]| it.starts_with(b"!") && it.get(1) != Some(&b'(');
+    for pattern in patterns.into_iter().filter(|it| !is_negated(it)) {
         list.extend(files_matching(&root, pattern, &ignored));
     }
     let mut seen = bun_sema::util::FxHashSet::default();

@@ -777,8 +777,16 @@ impl FakeTimers {
         self.timers.peek().is_none() && self.ticks.with_taken(|ticks| ticks.is_empty())
     }
 
+    /// When the first timer fires, never after `until`. The heap orders JS timers by whole milliseconds, so that is
+    /// when they are due: the first one can have a later deadline than one behind it.
     fn first_due(&self, until: &Timespec) -> Option<Timespec> {
-        self.timers.first_deadline().filter(|at| !at.greater(until))
+        let at = self.timers.first_deadline()?;
+        if !at.greater(until) {
+            return Some(at);
+        }
+        // SAFETY: `peek` returns a live heap node.
+        let is_js_timer = self.timers.peek().is_some_and(|first| unsafe { (*first).tag.is_js_timer() });
+        (is_js_timer && at.ms() == until.ms()).then_some(*until)
     }
 
     /// Runs no JS with `Restore::Always`, but settling the returned drives does.
@@ -951,6 +959,10 @@ impl FakeTimers {
         };
         // SAFETY: `timer` was just popped from our heap; live until its callback completes.
         let (tag, at) = unsafe { ((*timer).tag, (*timer).next.get()) };
+        let at = match which {
+            WhichTimer::FirstIfDue(until) if at.greater(&until) => until,
+            _ => at,
+        };
         this.advance_clock_to(global, at);
         let _firing = Firing::begin();
         let vm = VirtualMachine::get();
@@ -1151,7 +1163,8 @@ impl FakeTimers {
     }
 
     /// Returns `None` if the drive is gone, `Finished` once no timer is left in range and the clock is at its end.
-    fn next_of_tick(&self, global: &JSGlobalObject, id: u32) -> Option<Step> {
+    /// The time is that end.
+    fn next_of_tick(&self, global: &JSGlobalObject, id: u32) -> Option<(Step, Timespec)> {
         let now = self.now();
         let Drive::Tick(Some(remaining)) = self.with_drive(id, |drive| drive.drive)? else {
             return None;
@@ -1159,11 +1172,11 @@ impl FakeTimers {
         let until = plus(now, remaining);
         let Some(at) = self.first_due(&until) else {
             self.advance_clock_to(global, until);
-            return Some(Step::Finished);
+            return Some((Step::Finished, until));
         };
         let remaining = until.duration(if at.greater(&now) { &at } else { &now });
         self.set_drive(id, Drive::Tick(Some(remaining)), true);
-        Some(Step::Again)
+        Some((Step::Again, until))
     }
 
     /// Returns `None` if `useRealTimers()` already settled the drive.
@@ -1180,12 +1193,12 @@ impl FakeTimers {
                 this.set_drive(id, Drive::Tick(Some(remaining)), true);
                 Self::run_ticks(global)?;
                 let step = this.next_of_tick(global, id);
-                if let Some(Step::Again) = step
-                    && let Some(thrown) = Self::pop_and_fire(global, WhichTimer::First)?
+                if let Some((Step::Again, until)) = step
+                    && let Some(thrown) = Self::pop_and_fire(global, WhichTimer::FirstIfDue(until))?
                 {
                     Self::drive_threw(global, id, thrown);
                 }
-                Ok(step)
+                Ok(step.map(|it| it.0))
             }
             Drive::All(ran) => {
                 this.set_drive(id, Drive::All(ran.saturating_add(1)), false);

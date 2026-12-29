@@ -153,6 +153,7 @@ function isContentDispositionField(s) {
 
 const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
 const RE_UTF8 = /^utf-?8$/i;
+const RE_BINARY_TO_TEXT = /^(?:hex|base64(?:url)?)$/i;
 // On the entry of outputData that starts with a head that may be beyond Latin-1.
 const kStartsWithHead = Symbol("kStartsWithHead");
 
@@ -1059,6 +1060,10 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     }
     return false;
   }
+
+  // Buffer.byteLength() only estimates these.
+  if (encoding && typeof chunk === "string" && matches(RE_BINARY_TO_TEXT, encoding))
+    chunk = Buffer.from(chunk, encoding);
 
   let len;
 

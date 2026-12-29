@@ -52,6 +52,8 @@ pub(crate) struct FileSink {
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
+    /// Why an auto-flush lost bytes with no promise or stream to tell. The next `flush()`, `end()` or `close()` throws it.
+    auto_flush_error: Cell<Option<sys::Error>>,
     run_pending_armed: Cell<bool>,
 
     /// While `assign_to_stream` (spawn stdin) or `pipe_stream` (`Bun.write`) pipes a stream in: the controller cell that holds the stream, `pipe_stream`'s done-promise and a JS failure value.
@@ -206,10 +208,14 @@ impl FileSink {
             }
         }
 
+        // A flush that wrote the last byte has set the result, which only waits for its task.
+        let is_decided = self.run_pending_armed.get() && !self.writer.has_pending_data();
         self.writer.close(self);
 
-        let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
-        self.pending.set_result(Err(err));
+        if !is_decided {
+            let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
+            self.pending.set_result(Err(err));
+        }
         self.run_pending();
 
         // `on_close` isn't reached if the writer was closed already.
@@ -255,12 +261,10 @@ impl WriteHandler for FileSink {
 
         if has_pending_data {
             if let Some(vm) = self.js_vm() {
-                if !vm.is_inside_deferred_task_queue.get() {
-                    AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
-                    // On Windows `inflight_write_ref` keeps the sink alive.
-                    if cfg!(not(windows)) && bun_jsc::js_threads::enabled() {
-                        self.keep_alive_until_flushed();
-                    }
+                AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                // On Windows `inflight_write_ref` keeps the sink alive.
+                if cfg!(not(windows)) && bun_jsc::js_threads::enabled() {
+                    self.keep_alive_until_flushed();
                 }
             }
         } else {
@@ -775,6 +779,8 @@ impl FileSink {
                 self.done.set(true);
                 if self.pending.is_pending() {
                     self.pending.set_result(Err(err));
+                } else if self.pipe.cell().is_none() && !self.reader_closed() {
+                    self.auto_flush_error.set(Some(err));
                 }
                 self.writer.end(self);
                 self.run_pending_later();
@@ -803,6 +809,10 @@ impl FileSink {
         is_registered
     }
 
+    fn take_auto_flush_error(&self) -> sys::Result<()> {
+        self.auto_flush_error.take().map_or(Ok(()), Err)
+    }
+
     pub(crate) fn flush_from_js(
         &self,
         cx: &bun_jsc::JsThread<'_>,
@@ -815,6 +825,7 @@ impl FileSink {
         }
 
         if self.done.get() {
+            self.take_auto_flush_error()?;
             return sys::Result::Ok(JSValue::UNDEFINED);
         }
 
@@ -1024,7 +1035,7 @@ impl FileSink {
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
         if self.done.get() {
-            return sys::Result::Ok(());
+            return self.take_auto_flush_error();
         }
 
         // A backpressured `write()` may have left its promise in `self.pending`;
@@ -1083,6 +1094,7 @@ impl FileSink {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
             }
+            self.take_auto_flush_error()?;
             return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
 
@@ -1172,6 +1184,17 @@ impl crate::webcore::sink::WrappedSink for FileSink {
     fn wrapper_detached(this: &RefPtr<Self>) {
         this.release_ref_stranded_by_shutdown();
         this.js_sink_ref.clear();
+        // See `run_pending_if_armed`. On Windows `inflight_write_ref` keeps the sink alive.
+        // With threads `keep_alive_until_flushed` does, and this can run on another Thread of the VM.
+        #[cfg(not(windows))]
+        if this.writer.has_pending_data()
+            && !bun_jsc::js_threads::enabled()
+            && !this.done.get()
+            && !this.pending.is_pending()
+            && this.js_vm().is_some_and(|vm| !vm.is_shutting_down())
+        {
+            this.run_pending_later();
+        }
     }
     fn ref_guard(this: &RefPtr<Self>) -> Option<RefPtr<Self>> {
         Some(this.clone())
@@ -1265,7 +1288,9 @@ impl FileSink {
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
                 // the outstanding promise gets the error and the caller gets that promise.
-                if self.pending.is_pending() {
+                // Not for a piped stream that was resumed already: its pump would wait for a `ready` that never comes.
+                let was_resumed = !self.source_pending_pull.get() && self.pipe.cell().is_some();
+                if self.pending.is_pending() && !was_resumed {
                     self.pending.set_result(Err(err));
                     self.run_pending_later();
                     return streams::Writable::Pending(&self.pending);
@@ -1323,6 +1348,7 @@ impl FileSink {
             force_sync: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
+            auto_flush_error: Cell::new(None),
             run_pending_armed: Cell::new(false),
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
@@ -1374,6 +1400,11 @@ impl FileSink {
     pub(crate) fn run_pending_if_armed(&self) {
         if self.run_pending_armed.get() {
             self.run_pending();
+        }
+        // Only the task holds the sink: what is buffered would go with it.
+        #[cfg(not(windows))]
+        if self.ref_count.get() == 1 && self.writer.has_pending_data() {
+            let _ = self.end(None);
         }
     }
 }

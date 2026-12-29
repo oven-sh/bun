@@ -2262,6 +2262,8 @@ fn decode_next_advanced(adv_buf: &mut StreamBuffer, global: &JSGlobalObject) -> 
 }
 
 fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
+    #[cfg(windows)]
+    bun_core::js_threads::did_receive_input();
     let mut data = all_data;
 
     // In the VirtualMachine case, `globalThis` is an optional, in case

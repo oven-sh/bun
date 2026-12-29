@@ -229,6 +229,7 @@ impl WindowsNamedPipe {
 
     fn on_read(&self, data: &[u8]) {
         bun_output::scoped_log!(WindowsNamedPipe, "onRead ({})", data.len());
+        bun_core::js_threads::did_receive_input();
         self.reset_timeout();
         match self.wrapper_ref() {
             Some(w) => w.receive_data(&mut &*self, data),
@@ -344,6 +345,7 @@ impl WindowsNamedPipe {
 
     /// The transport of `socket`.
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
+        bun_core::js_threads::did_receive_input();
         let global_this = GlobalRef::from(cx.global());
         let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
             ref_count: Cell::new(1),

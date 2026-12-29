@@ -139,7 +139,7 @@ impl Language {
 #[derive(Default, Copy, Clone)]
 pub(super) struct Scanner {
     /// The quote, the `*` of a comment, or the `)` of a `url(` without quotes.
-    open: Option<u8>,
+    pub(super) open: Option<u8>,
     pub(super) previous: u8,
     is_escaped: bool,
 }
@@ -161,7 +161,7 @@ impl Scanner {
         }
         let open = self.open;
         match (open, byte) {
-            (Some(b'*'), b'/') if previous == b'*' => self.open = None,
+            (Some(b'*'), b'/') if previous == b'*' => (self.open, self.previous) = (None, b'a'),
             (Some(b'*'), _) => {}
             (_, b'\\') => self.is_escaped = true,
             (Some(quote), _) if quote == byte => self.open = None,
@@ -188,9 +188,11 @@ impl Scanner {
             rest = behind;
             let is_changed = match place {
                 Place::Comment => is_javascript && *byte == b'\n',
-                // After `${` a backtick can start another template.
+                // After `${` and `#{` a quote can start another string.
                 Place::Quoted => {
-                    byte.is_ascii_whitespace() || (*byte, self.open) == (b'$', Some(b'`'))
+                    byte.is_ascii_whitespace()
+                        || (*byte, self.open) == (b'$', Some(b'`'))
+                        || [*byte, next] == *b"#{"
                 }
                 Place::Url => byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\''),
                 // One blank ends `\31`.
@@ -231,7 +233,12 @@ impl Scanner {
                 return true;
             }
         }
-        is_javascript && ends_with_restricted_word(text)
+        // What follows may or may not complete a `/*`, a `*/` or an escape.
+        matches!(
+            (self.open, self.previous),
+            (None, b'/') | (Some(b'*'), b'*')
+        ) || self.is_escaped
+            || (is_javascript && ends_with_restricted_word(text))
     }
 
     /// True if a line break after what has been read changes nothing.

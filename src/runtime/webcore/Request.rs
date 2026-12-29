@@ -419,6 +419,7 @@ impl Request {
         Self::from_members(url, self.method.clone(), headers, signal, body, self.flags)
     }
 
+    #[inline(never)]
     fn create_stand_in(&self, wrapper: JSValue) {
         let global = bun_jsc::virtual_machine::VirtualMachine::get().global();
         let body = core::mem::replace(self.get_body_value(), BodyValue::Used);
@@ -427,6 +428,7 @@ impl Request {
     }
 
     /// A copy of one that is shared, and stays so.
+    #[inline(never)]
     pub(crate) fn snapshot(&self, global: &JSGlobalObject) -> JSValue {
         let headers = self.clone_headers();
         let copy = self.with_parts(headers, self.get_body_value().snapshot(global));

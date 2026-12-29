@@ -31,8 +31,9 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
 
   const exitLibrary = join(folder, "exit-instead-of-quick-exit.so");
 
-  // exit() runs atexit handlers and static destructors. quick_exit() does not.
-  const callsExit = isMacOS || isASAN;
+  // exit() runs atexit handlers and static destructors. quick_exit() does not, and neither does the
+  // Bun__onExit() and _exit() of macOS. Only ASAN builds end with exit(), for the leak check.
+  const callsExit = isASAN;
   const variants: Record<string, { env: Record<string, string>; callsExit: boolean }> = {
     "the system allocator as it is": { env: { MallocDebugReport: "crash" }, callsExit },
     ...(isMacOS && { "the system allocator checking itself": { env: strictSystemAllocatorEnv, callsExit } }),
@@ -129,6 +130,8 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
               ...(endsTheEnvironment ? whenTheEnvironmentEnds : []),
             ]),
           );
+          // Without exit(), nothing of the addon runs as the process ends.
+          expect(whenTheProcessEnds.filter(line => released.has(line))).toEqual(callsExit ? whenTheProcessEnds : []);
         }
       },
       120_000,

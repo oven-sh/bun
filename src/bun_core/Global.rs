@@ -672,7 +672,9 @@ unsafe extern "C" {
     safe fn quick_exit(code: c_int) -> !;
 }
 
-/// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
+/// Flushes stdout and stderr, runs `Bun__onExit` and exits with the given code. `Bun__onExit` is
+/// called here on macOS and Windows, by `quick_exit()` elsewhere, and by `exit()` in ASAN builds
+/// on Unix.
 pub fn exit(code: u32) -> ! {
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);
@@ -686,7 +688,18 @@ pub fn exit(code: u32) -> ! {
 
     #[cfg(target_os = "macos")]
     {
-        libc_exit(code as i32)
+        // For the leak check.
+        if env::ENABLE_ASAN {
+            libc_exit(code as i32);
+        }
+        // Not exit(): it runs the atexit() handlers and static destructors of every loaded
+        // library while Bun's other threads still run in them. Node calls exit(), after it
+        // has joined its own Workers and thread pool: it hangs if one is blocked in native
+        // code, and it aborts on an addon whose static still holds a thread. Bun differs on
+        // purpose and runs none of them, as quick_exit() does on Linux. macOS has
+        // quick_exit() only from 15.
+        Bun__onExit();
+        _exit(code as c_int)
     }
     #[cfg(windows)]
     {

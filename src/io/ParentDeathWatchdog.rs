@@ -304,8 +304,9 @@ pub fn on_parent_exit() {
 }
 
 /// Registered with `Global.addExitCallback` so it runs from `Bun__onExit`
-/// (atexit on macOS, at_quick_exit on Linux, and the explicit `Global.exit`
-/// path). C calling convention because that's the exit-callback ABI.
+/// (called by `Global.exit` on macOS and Windows, at_quick_exit on Linux,
+/// atexit in ASAN builds and for a native `exit()` on macOS). C calling
+/// convention because that's the exit-callback ABI.
 extern "C" fn on_process_exit() {
     kill_sync_pgroups_and_descendants();
 }

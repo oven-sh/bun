@@ -1053,6 +1053,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
 
     if (instance) {
         if (JSC::threadsEnabled() && instance->hasMaterializedErrorInfo()) [[unlikely]] {
+            JSC::MarkedArgumentBuffer protectedFrameCells;
+            protectFrameCells(protectedFrameCells, stackTrace);
+            if (protectedFrameCells.hasOverflowed()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
             // Waits for a thread that is formatting the old frames, which would store its result over the new one.
             instance->materializeErrorInfoIfNeeded(vm);
             RETURN_IF_EXCEPTION(scope, {});

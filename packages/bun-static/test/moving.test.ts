@@ -79,6 +79,14 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     expect(Number(kilobytes)).toBeGreaterThan(60_000);
   });
 
+  test.skipIf(isASAN)("does not keep a page for the text of each small integer", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "integers.mjs", "--sealed", "--without", "inference");
+    const [amid, before] = await Promise.all(["amid", "before"].map(when => run(cwd, ["./main", when])));
+    expect(amid).toEndWith(" true\n");
+    expect(parseInt(amid) - parseInt(before)).toBeLessThan(4000);
+  });
+
   test.skipIf(isASAN)("survives a full heap", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");

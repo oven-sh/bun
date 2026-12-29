@@ -1422,9 +1422,14 @@ OUTLINE P str_new_integer(i64 value) {
 }
 static R small_integers[1024];
 OUTLINE P str_keep_integer(i64 value) {
-  P s = str_new_integer(value);
-  if (value > 9) HEADER(s) |= IMMORTAL, make_permanent(s);
-  return R_P(small_integers[value] = P_R(s));
+  // These never move. Made one by one amid garbage, each would keep a page.
+  u32 count = program.moves && value >= 64 && !is_prebuilding ? 64 : 1;
+  for (u32 n = value & -count, end = n + count; n < end; n++) {
+    if (small_integers[n]) continue;
+    P s = str_new_integer(n);
+    if (small_integers[n] = P_R(s); n > 9) HEADER(s) |= IMMORTAL, make_permanent(s);
+  }
+  return R_P(small_integers[value]);
 }
 INLINE P str_integer(i64 value) { return (u64)value >= std::size(small_integers) ? str_new_integer(value) : R_P(small_integers[value]) ?: str_keep_integer(value); }
 static P str_number(f64 value) {

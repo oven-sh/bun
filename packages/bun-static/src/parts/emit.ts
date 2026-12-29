@@ -4991,7 +4991,7 @@ export class PartEmitter {
       return this.#made(this.#make(name + values.length, ...first, ...values));
     const isOnHeap = !this.#body.storage?.takers.has(this.#instr);
     if (this.#count && isOnHeap && values.length <= 4)
-      return this.#made(this.#stub("roomy_object", ...first, this.#int(Math.max(room, 4)), ...values));
+      return this.#made(this.#stub("roomy_object", ...first, this.#int(Math.max(room, 4)), ...padded(values)));
     if (this.#isWarm && isOnHeap && room === values.length && STUBS.has(name + room)) {
       const rest = room > 5 ? this.#list(values.slice(4)) : values[4];
       return this.#made(this.#stub(name + room, ...first, ...values.slice(0, 4), rest));

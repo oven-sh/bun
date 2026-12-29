@@ -51,6 +51,24 @@ const SETTINGS = `
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
+  test("objects with room to spare give the same executable twice", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import("./rules.js").then(({ rules }) => console.log(JSON.stringify(rules)));`,
+      "helper.cjs": "exports.same = x => x;",
+      "rules.js": `import { same } from "./helper.cjs";
+        const ref = "ref", argv = "argv", get = "get", result = "result";
+        const first = { [ref]: result }, second = { fn: get, [argv]: [{ [ref]: get }, "a"] }, third = { fn: get, [argv]: [first, "b"] };
+        export const rules = same([first, second, third, { fn: get, [argv]: [{ [ref]: result }, "c"] }]);`,
+    });
+    async function hashWith(flag: string) {
+      await build(directory, "--sealed", "--without", "inference,linker", flag, `${directory}/profile`);
+      await agrees(directory);
+      return Bun.hash(await Bun.file(`${directory}/main`).bytes());
+    }
+    await hashWith("--record");
+    expect(await hashWith("--profile")).toBe(await hashWith("--profile"));
+  });
+
   test("namespaces, and what follows a dead zone in a large program", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `if (process.env.COLOR) console.log("color"); import("./user.js").then(user => console.log(user.show()));`,

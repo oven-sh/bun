@@ -1484,8 +1484,8 @@ _bun_remove_param_package_completion() {
     # TODO: move to "bun getcompletes"
     if [ -f "package.json" ]; then
         local -a dependencies dev_dependencies
-        IFS=$'\n' dependencies=($(jq -r '.dependencies | keys[]' package.json))
-        IFS=$'\n' dev_dependencies=($(jq -r '.devDependencies | keys[]' package.json))
+        IFS=$'\n' dependencies=($(jq -r '(.dependencies // {}) | keys[]' package.json))
+        IFS=$'\n' dev_dependencies=($(jq -r '(.devDependencies // {}) | keys[]' package.json))
         _alternative "deps:dependency:compadd -a dependencies"
         _alternative "deps:dependency:compadd -a dev_dependencies"
     fi

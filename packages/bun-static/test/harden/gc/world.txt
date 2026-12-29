@@ -35,7 +35,9 @@ function long(length) {
   const [kind, most] = [r(6), r(3) ? 200 : 9000];
   while (piece.length < Math.min(length, most))
     piece += kind === 0 ? r(1 << 24).toString(36) + r(1 << 24).toString(36).toUpperCase() : kind === 1 ? word() : WORDS[kind === 2 ? 7 : kind] + r(999);
-  return piece.padEnd(length, piece);
+  const text = piece.padEnd(length, piece);
+  // A repetition takes no room until it is read.
+  return length % 5 && text.includes("\x7f") ? "" : text;
 }
 const longKey = () => ("" + r(4)).padEnd(300 << r(6), r(3) ? "key " : "鍵") + r(2);
 /** With an end that gives it the same hash as all others of its kind, which for kind 0 is 0. As "str_rehash" in text.h. */

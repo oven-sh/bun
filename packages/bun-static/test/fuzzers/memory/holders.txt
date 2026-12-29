@@ -82,8 +82,8 @@ Promise.resolve([x])
 
 # What is large. "big" has 50,000 characters.
 [payloads]
-big.repeat(2) + count
-(big.repeat(2) + count).slice(5)
+written(big.repeat(2)) + count
+(written(big.repeat(2)) + count).slice(5)
 new Array(14000).fill(count + 0.5)
 new Uint8Array(1e5).fill(count)
 new Uint8Array(1e5).fill(count).subarray(9, 19)

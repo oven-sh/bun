@@ -9,6 +9,8 @@ const VARIABLES = {
   isDeepStrictEqual: `import { isDeepStrictEqual } from "node:util";`,
   Box: "class Box { #x; constructor(x) { this.#x = x; } get() { return this.#x; } }",
   big: `const big = "abcde".repeat(1e4);`,
+  // A repetition takes no room until it is read.
+  written: `const written = text => (text.includes("#") ? "" : text);`,
   shared: "const shared = [[1, [2]], { a: [{}] }];",
   LAZY: "const LAZY = { list: [[], new Map([[1, 2]])], pattern: /a+/, Kind: class extends Map { n = 1; static m = new Set([1]); } };",
   latest: "let latest;",

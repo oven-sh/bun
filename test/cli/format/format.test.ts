@@ -1401,11 +1401,9 @@ describe.concurrent("bun fmt", () => {
     test("don't change how TypeScript is read", async () => {
       const result = await format({ "a.ts": "class A extends B, {}\n(a)\n" }, [], { reads: ["a.ts"] });
       expect(result).toMatchObject({ files: { "a.ts": "class A extends B {}\na;\n" }, exitCode: 0 });
-      // These are printed without the parentheses, which TypeScript needs.
-      const files = { "b.ts": "a = () => (@b class {});\n", "c.ts": "class A extends ({}).b {}\n" };
-      const checked = await format(files, ["--debug-check"]);
-      expect(checked.stderr.match(/would change what the code does/g)).toHaveLength(2);
-      expect(checked.exitCode).toBe(2);
+      // Prettier 3.10.3 drops these parentheses, which TypeScript needs.
+      const files = { "b.ts": "a = () =>\n  (\n    @b\n    class {}\n  );\n", "c.ts": "class A extends ({}).b {}\n" };
+      expect(await formatChecked(files, [], { reads: ["b.ts", "c.ts"] })).toMatchObject({ files, exitCode: 0 });
     });
 
     // Prettier 3.10.3's output.

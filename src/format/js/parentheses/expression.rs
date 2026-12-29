@@ -364,11 +364,8 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let starts_statement = match kind {
         ExprKind::Object(_) => match what_starts_with(e, e.as_chain_element(), f) {
             Some((_, N::ExpressionStatement(ExpressionStatement::Stmt(_)))) => true,
-            // A sequence and an assignment get parentheses there anyway.
             Some((body, N::ExpressionStatement(ExpressionStatement::ArrowBody(_)))) => {
-                body.tag() != ExprTag::Assign
-                    && body.binary_op() != Some(BinOp::Comma)
-                    && !conditional_is_wrapped_instead(body, e, f)
+                !is_in_parentheses_as_body(body) && !conditional_is_wrapped_instead(body, e, f)
             }
             _ => false,
         },
@@ -387,7 +384,7 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
         }
         _ => false,
     };
-    if starts_statement {
+    if starts_statement || typescript_expects_a_body_at(e, f) {
         return true;
     }
 
@@ -745,6 +742,32 @@ fn what_starts_with<'a>(
         _ => return None,
     }
     (!has_to_be_first || is_printed_first_in(top, e, f)).then_some((top, end))
+}
+
+/// Prettier drops the parentheses of `() => (@a class {})` and `class A extends ({}).b {}`, which TypeScript needs.
+fn typescript_expects_a_body_at<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let looks_like_body = match e.kind() {
+        ExprKind::Class(class) => class.decorators().next().is_some(),
+        ExprKind::Object(properties) => properties.is_empty(),
+        _ => false,
+    };
+    if !looks_like_body || f.file().is_javascript() || f.file().is_flow() {
+        return false;
+    }
+    let (top, end) = left_edge_end(e, e.as_chain_element(), f);
+    let is_before_body = match end {
+        N::ExpressionStatement(ExpressionStatement::ArrowBody(_)) => {
+            e.tag() == ExprTag::Class && !is_in_parentheses_as_body(top)
+        }
+        N::Class(_) => e.tag() == ExprTag::Object,
+        _ => false,
+    };
+    is_before_body && is_printed_first_in(top, e, f)
+}
+
+/// `() => (a = b)`, `() => (a, b)`
+fn is_in_parentheses_as_body(body: Expr<'_>) -> bool {
+    body.tag() == ExprTag::Assign || body.binary_op() == Some(BinOp::Comma)
 }
 
 /// `() => ({}<T> ? a : b)`: true if `body` gets the parentheses and not `object`, which it starts with.

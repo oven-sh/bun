@@ -431,7 +431,10 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
             AstNodes::BinaryExpression(it)
                 if it.is_pipeline() && it.left().is_some_and(contains) =>
             {
-                return collapse.and(false, false);
+                return Collapse {
+                    start: false,
+                    end: false,
+                };
             }
             AstNodes::BinaryExpression(binary) => {
                 let ExprKind::Binary {

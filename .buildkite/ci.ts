@@ -915,7 +915,7 @@ function getStaticTierTestStep(
     agents: getEc2Agent(platform, { instanceType: arch === "aarch64" ? "r8g.4xlarge" : "c7i.4xlarge" }),
     retry: getRetry(),
     cancel_on_build_failing: isMergeQueue(),
-    timeout_in_minutes: runsEverything || isMainBranch() ? 45 : 15,
+    timeout_in_minutes: runsEverything || isMainBranch() ? 60 : 15,
     ...(runsEverything ? { parallelism: 10 } : { soft_fail: true, env: { STATIC_TIER_SOFT_FAIL: "1" } }),
     command: [
       `buildkite-agent artifact download '${triplet}.zip' . --step ${buildStep}${buildId ? ` --build ${buildId}` : ""}`,

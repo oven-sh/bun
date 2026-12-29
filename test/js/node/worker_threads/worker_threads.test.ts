@@ -768,6 +768,90 @@ describe("stdio is flushed when the worker exits synchronously", () => {
   });
 });
 
+// The handler waits for a while, so that a parent that already has the error acts on it first.
+describe("'exit' handlers run before the parent gets the uncaught error", () => {
+  test.concurrent.each([
+    ["no listener", "", "ran\n", 1],
+    ["a listener that exits", `w.on("error", () => process.exit(3));`, "ran\n", 3],
+    ["a listener that terminates", `w.on("error", () => w.terminate());`, "ran\n", 0],
+    ["a listener that prints", `w.on("error", () => writeSync(1, "error\\n"));`, "ran\nerror\n", 0],
+  ])("%s", async (_label, listener, expected, expectedCode) => {
+    const source = `process.on("exit", () => {
+        Bun.sleepSync(100);
+        require("node:fs").writeSync(1, "ran\\n");
+      });
+      setTimeout(() => { throw new Error("boom"); }, 1);`;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { writeSync } = require("node:fs");
+         const source = ${JSON.stringify(source)};
+         const w = new (require("node:worker_threads").Worker)(source, { eval: true });
+         ${listener}`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedCode });
+  });
+});
+
+test("a Web Worker's uncaught error arrives before the messages of its 'exit' handlers", async () => {
+  const source = `process.on("exit", () => postMessage("bye")); setImmediate(() => { throw new Error("boom"); });`;
+  const worker = new globalThis.Worker(URL.createObjectURL(new Blob([source])));
+  const events: string[] = [];
+  worker.onerror = event => events.push(event.message);
+  worker.onmessage = event => events.push(event.data);
+  await new Promise(resolve => worker.addEventListener("close", resolve));
+  expect(events).toEqual([expect.stringContaining("boom"), "bye"]);
+});
+
+test.concurrent("the uncaught error still arrives if an 'exit' handler calls process.exit()", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Worker } = require("node:worker_threads");
+       const w = new Worker('process.on("exit", () => process.exit(7)); throw new Error("boom");', { eval: true });
+       w.on("error", e => console.log("error " + e.message));
+       w.on("exit", c => console.log("exit " + c));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "error boom\nexit 7\n", exitCode: 0 });
+});
+
+test.concurrent.each([
+  ["arrives in an async resource", "", "error boom true\nexit 1\n"],
+  [
+    "arrives if postMessage() was replaced",
+    "MessagePort.prototype.postMessage = () => {};",
+    "error boom true\nexit 1\n",
+  ],
+  [
+    "is dropped if the worker is terminated in an 'exit' handler",
+    `process.on("exit", () => { require("node:worker_threads").parentPort.postMessage(1); for (;;); });`,
+    "exit 1\n",
+  ],
+])("the uncaught error %s", async (_, setup, expected) => {
+  const script = `
+    const { createHook, executionAsyncResource } = require("node:async_hooks");
+    createHook({ init(id, type, trigger, resource) { resource.isKnown = true; } }).enable();
+    const w = new (require("node:worker_threads").Worker)(${JSON.stringify(setup + "throw new Error('boom');")}, { eval: true });
+    w.on("message", () => w.terminate());
+    w.on("error", e => console.log("error " + e?.message + " " + executionAsyncResource().isKnown));
+    w.on("exit", code => console.log("exit " + code));`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: 0 });
+});
+
 describe("worker event", () => {
   test("is emitted on the next tick with the right value", () => {
     const { promise, resolve } = Promise.withResolvers();

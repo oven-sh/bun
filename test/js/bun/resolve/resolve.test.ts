@@ -2191,6 +2191,21 @@ describe("TypeScript extension rewrite matrix", () => {
   );
 });
 
+test.concurrent("an absolute path into node_modules prefers .js to .ts, like a relative one", async () => {
+  using dir = tempDir("resolve-absolute-node-modules", {
+    "node_modules/dep/index.js": `
+      const { join } = require("path");
+      console.log(require(join(__dirname, "a")), require(join(__dirname, "dir")));
+    `,
+    "node_modules/dep/a.js": `module.exports = "js";`,
+    "node_modules/dep/a.ts": `module.exports = "ts";`,
+    "node_modules/dep/dir/index.js": `module.exports = "js";`,
+    "node_modules/dep/dir/index.ts": `module.exports = "ts";`,
+    "index.cjs": `require("dep");`,
+  });
+  expect(await runWildcardScript(String(dir), "index.cjs")).toEqual({ stdout: "js js", stderr: "", exitCode: 0 });
+});
+
 // A tsconfig `paths` substitution that names a declaration file (`.d.ts`,
 // `.d.mts`, `.d.cts`, any case) is there for type checking only. The resolver
 // skips it, like esbuild does for `.d.ts`, and falls through to the next

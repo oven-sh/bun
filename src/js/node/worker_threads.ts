@@ -674,7 +674,12 @@ class Worker extends EventEmitter {
       this.#handle ? asyncWrap.hooks!.bindCallback(this.#handle, onClose) : onClose,
       { once: true },
     );
-    this.#worker.addEventListener("error", this.#onError.bind(this));
+    const onError = this.#onError.bind(this);
+    this.#worker.addEventListener(
+      "error",
+      this.#handle ? asyncWrap.hooks!.bindCallback(this.#handle, onError) : onError,
+      { capture: true },
+    );
     this.#worker.addEventListener("open", this.#onOpen.bind(this), {
       once: true,
     });
@@ -685,8 +690,6 @@ class Worker extends EventEmitter {
     this.#publicPort.addEventListener("message", this.#onMessage.bind(this));
     this.#publicPort.addEventListener("messageerror", this.#onMessageError.bind(this));
     this.#publicPort.unref();
-    this.#envPort.addEventListener("message", event => this.#onEnvMessage(event.data));
-    this.#envPort.unref();
     const publicPort = this.#publicPort;
     this.on("newListener", function (this: Worker, name) {
       if (name === "message" && this.listenerCount("message") === 0) publicPort.ref();
@@ -909,9 +912,6 @@ class Worker extends EventEmitter {
         while ((entry = _receiveMessageOnPort(this.#publicPort)) !== undefined) {
           this.emit("message", entry.message);
         }
-        while ((entry = _receiveMessageOnPort(this.#envPort)) !== undefined) {
-          this.#onEnvMessage(entry.message);
-        }
       } finally {
         this.removeAllListeners("message");
         this.removeAllListeners("messageerror");
@@ -957,6 +957,10 @@ class Worker extends EventEmitter {
     const message = event.message;
     if (message !== "") {
       error = new Error(message, { cause: event });
+    } else if (error === null) {
+      // The worker posted the error before its 'exit' handlers, which have now run.
+      const entry = _receiveMessageOnPort(this.#envPort);
+      if (entry !== undefined) return this.#onEnvMessage(entry.message);
     }
     // Reshape the native 'Could not find the entry point "..."' error into node's
     // "Cannot find module '<path>'" (MODULE_NOT_FOUND).

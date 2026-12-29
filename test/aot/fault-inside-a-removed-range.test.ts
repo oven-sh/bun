@@ -208,7 +208,7 @@ describe.skipIf(!isLinux && !isMacOS)("a fault at an address inside a removed ra
     const files = Object.entries(instructions).map(([name, { bytes }]) => [name, pagesOf(bytes)]);
     using dir = tempDir("fault-inside-a-removed-range", { "main.ts": program, ...Object.fromEntries(files) });
     const folder = String(dir);
-    const spawned = async (cmd: string[]) => {
+    const spawned = async (cmd: string[], env: Record<string, string> = {}) => {
       await using child = Bun.spawn({
         cmd,
         cwd: folder,
@@ -217,6 +217,7 @@ describe.skipIf(!isLinux && !isMacOS)("a fault at an address inside a removed ra
           NO_COLOR: "1",
           BUN_ENABLE_CRASH_REPORTING: "0",
           ...(!locksEnvironment && { BUN_CRASH_REPORT_URL: "" }),
+          ...env,
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -245,11 +246,13 @@ describe.skipIf(!isLinux && !isMacOS)("a fault at an address inside a removed ra
     // an ordinary fault. So "call" asks from the end of the hole on, and the others ask where it found nothing mapped.
     const places = [4, 3, 2, 1, 0, -1, -2, -3].map(steps => hole.address + steps * stride);
     let free = places[0];
+    // With its large cache on, the malloc of macOS 26 maps a ring of 64 MB where that fits first, and mmap() can't replace it.
+    const withoutRing: Record<string, string> = isMacOS && process.arch === "arm64" ? { MallocLargeCache: "0" } : {};
     expect(hole.filled).toBeNumber();
     for (const how of Object.keys(wanted)) {
       for (const address of how === "call" ? places : how.startsWith("call filled") ? [hole.filled!] : [free]) {
         const cmd = withoutCoreDump([executable, how, String(address), String(start)]);
-        const { stdout, stderr, exitCode, signalCode } = await spawned(cmd);
+        const { stdout, stderr, exitCode, signalCode } = await spawned(cmd, / mapped /.test(how) ? withoutRing : {});
         said.push(
           `${how}: exit ${exitCode}, signal ${signalCode}, at ${address} of ${hole.size}\n${stderr.slice(0, 1500)}`,
         );

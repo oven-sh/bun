@@ -14,6 +14,8 @@ extern "C" SUPPRESS_ASAN void MarkedArgumentBuffer__run(
 {
     JSC::MarkedArgumentBuffer args;
     callback(ctx, &args);
+    // Most callbacks only root values in the buffer and never ask whether it has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+    args.overflowCheckNotNeeded();
 }
 
 extern "C" void MarkedArgumentBuffer__append(void* args, JSC::EncodedJSValue value)

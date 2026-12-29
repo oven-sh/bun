@@ -35,3 +35,12 @@ globalThis.noDFG = jsc.noFTL;
 
 // drainMicrotasks: runs the jobs of settled promises before it returns.
 globalThis.drainMicrotasks = jsc.drainMicrotasks;
+
+// isRope: whether a string is still a rope, a concatenation or a substring that the engine has not flattened.
+globalThis.isRope = jsc.isRope;
+
+// reoptimizationRetryCount: how many times the engine threw the optimized code of a function away and compiled it again.
+globalThis.reoptimizationRetryCount = jsc.reoptimizationRetryCount;
+
+// createGlobalObject: the global object of a new realm, which has its own Array, Function and eval.
+globalThis.createGlobalObject = () => require("node:vm").runInNewContext("globalThis");

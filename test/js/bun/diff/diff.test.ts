@@ -1,6 +1,7 @@
 import { diff } from "bun";
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, withoutAsanQuarantine } from "harness";
 
 // Unless a test says otherwise, what is expected is what the package `diff` 9.0.0 returns.
 
@@ -154,6 +155,28 @@ describe("words", () => {
   });
 });
 
+test.each([
+  ["latin1", "e"],
+  ["utf16le", "e"],
+  ["utf16le", "世"],
+] as const)("a short value does not keep its text alive: %s with %s", (encoding, last) => {
+  const lines = [`old lin${last}\n`, `new lin${last}\n`];
+  const retained = () => (Bun.gc(true), heapStats().extraMemorySize);
+  const [count, length] = [20, 2 ** 19];
+  const before = retained();
+  const kept = Array.from({ length: count }, () => {
+    const [a, b] = lines.map(first => {
+      const bytes = Buffer.alloc(length, "-", encoding);
+      bytes.write(first, encoding);
+      return bytes.toString(encoding);
+    });
+    return diff.lines(a, b).slice(0, 2);
+  });
+  // All texts are 4 times as much.
+  expect(retained() - before).toBeLessThan((count * length) / 2);
+  expect(kept.map(changes => changes.map(it => it.value))).toEqual(Array(count).fill(lines));
+});
+
 test("words and chars count the tokens of long texts", () => {
   const text = repeat("one  two,\r\n😀é\u00a0\u3000世", 5000);
   for (const [fn, count] of [
@@ -168,6 +191,39 @@ test("words and chars count the tokens of long texts", () => {
     ]);
     expect(short(fn(text, ""))).toEqual([["-", text, count]]);
   }
+});
+
+test("words splits ASCII in a long text as it does in a short one", () => {
+  const found: unknown[] = [];
+  const expected: unknown[] = [];
+  for (let unit = 0; unit <= 0x80; unit++) {
+    // The length is odd, so each pair of neighbors gets to each place of a block of 64.
+    const part = "a_a _ \r_\n__..".replaceAll("_", String.fromCharCode(unit));
+    const [text, count] = [repeat(part, 70), 70 * diff.words(part, "")[0].count];
+    for (const end of ["", "世"]) {
+      found.push([unit, diff.words(text + end, text + end)[0].count, diff.words(text + end, "")[0].count]);
+      expected.push([unit, count + end.length, count + end.length]);
+    }
+  }
+  expect(found).toEqual(expected);
+});
+
+test.each([
+  ["", 18],
+  ["世", 18],
+  // The cache of short words is only used if tokens have at most 8 bytes on average.
+  ["世", 9],
+])("words that differ in one byte or in length, among thousands: %j, up to %d letters", (end, longest) => {
+  const next = random(2);
+  const word = () => {
+    const letters = Buffer.alloc(1 + next(longest), "a");
+    letters[next(letters.length + 1)] = 0x62;
+    return letters.toString();
+  };
+  const tokens = (length: number) => [...Array.from({ length }, () => [word(), " \0"[next(2)]]).flat(), ...end];
+  const [a, b] = [tokens(600), tokens(900)];
+  const expected = diff.arrays(a, b).map(it => ({ ...it, value: it.value.join("") }));
+  expect(diff.words(a.join(""), b.join(""))).toEqual(expected);
 });
 
 test("words splits every code unit", () => {
@@ -235,6 +291,16 @@ describe("chars", () => {
       ["-", all[0], 1],
       ["=", all.slice(1), length - 1],
       ["+", all[0], 1],
+    ]);
+  });
+
+  test.each([256, 5000])("%d different characters, numbered because one text is far longer", length => {
+    const all = String.fromCharCode(...Array.from({ length }, (_, i) => i));
+    const added = repeat(all[0], length);
+    expect(short(diff.chars(all, all.slice(1) + added))).toEqual([
+      ["-", all[0], 1],
+      ["=", all.slice(1), length - 1],
+      ["+", added, length],
     ]);
   });
 });
@@ -437,6 +503,139 @@ test.each([
     expect(short(diff.lines(a.join(""), b.join(""), { maxEditLength: count }))).toEqual(expected);
     if (count > 0) expect(diff.lines(a.join(""), b.join(""), { maxEditLength: count - 1 })).toBeUndefined();
   }
+});
+
+describe("long texts with few edits", () => {
+  const chars = (text: string) => Array.from(text);
+  const words = (text: string) => text.match(/\r\n|[\wéж]+|[ \t\xa0]+|[^]/gu) ?? [];
+  // `arrays` always numbers its elements, and never searches a text.
+  const byArrays = (a: string[], b: string[]) => diff.arrays(a, b).map(it => ({ ...it, value: it.value.join("") }));
+
+  // prettier-ignore
+  test.each([
+    ["chars", diff.chars, chars, ["a", "b", "c", "é"], "x"],
+    ["chars, UTF-16", diff.chars, chars, ["a", "\u0161", "\u6161", "\ude00"], "x"],
+    ["chars, Latin-1 and UTF-16", diff.chars, chars, ["a", "b", "é"], "\u0161"],
+    ["chars, surrogate pairs", diff.chars, chars, ["a", "😀", "😁", "\u{1FA00}"], "x"],
+    ["chars, a surrogate pair on one side", diff.chars, chars, ["a", "b", "é"], "😀"],
+    ["chars, halves of pairs", diff.chars, chars, ["a", "\ud83d", "\ude00"], "\ude01"],
+    ["words", diff.words, words, ["a", "é1", " ", "\t", "\xa0", "\r", "\n", "."], "_"],
+    ["words, UTF-16", diff.words, words, ["a", "ж", " ", "世", "😀", "\r\n"], "\ud83d"],
+    ["words, Latin-1 and UTF-16", diff.words, words, ["a", "b", " ", "."], "ж"],
+  ])("%s", (_, fn, split, alphabet, other) => {
+    const next = random(11);
+    const some = (length: number) => Array.from({ length }, () => alphabet[next(1000) % alphabet.length]);
+    const base = some(1500);
+    for (let i = 0; i < (isDebug ? 6 : 100); i++) {
+      const edited = base.slice();
+      const places = [base.length - next(3), ...Array.from({ length: next(8) }, () => next(1400)), next(3)];
+      for (const at of places) edited.splice(at, next(3), ...some(next(3)), next(2) ? other : "");
+      // So many edits in one place make the search of the text give up.
+      if (i % 6 === 5) edited.splice(700, 500, ...some(400));
+      const [a, b] = (next(2) ? [base, edited] : [edited, base]).map(it => it.join(""));
+      const expected = byArrays(split(a), split(b));
+      const count = edits(expected);
+      expect([fn(a, b), fn(a, b, { maxEditLength: count })]).toEqual([expected, expected]);
+      if (count > 0) expect(fn(a, b, { maxEditLength: count - 1 })).toBeUndefined();
+    }
+  });
+
+  const middle = numbered(300, i => i);
+  test.each([
+    ["an edit moves into the common end", "x....y", ".....y"],
+    ["an edit moves to the end of the text", "x....", "....."],
+    ["one text ends first", "", "a b"],
+    ["a word goes on", "a", "ab"],
+    ["CR and CRLF", "\r", "\r\n"],
+    ["a pair only in the common end", "x..😀.", "...😀."],
+    ["the first half of a pair in the common end", "\ud83d😀", "😀"],
+    ["the second half of a pair in the common end", "\ude00😀", "😀"],
+  ])("%s", (_, one, other) => {
+    const [a, b] = ["(" + middle + one, ")" + middle + other];
+    expect([diff.chars(a, b), diff.chars(b, a)]).toEqual([byArrays(chars(a), chars(b)), byArrays(chars(b), chars(a))]);
+    expect([diff.words(a, b), diff.words(b, a)]).toEqual([byArrays(words(a), words(b)), byArrays(words(b), words(a))]);
+  });
+
+  test.each([
+    ["chars", diff.chars, chars],
+    ["words", diff.words, words],
+  ])("%s with ignoreCase", (_, fn, split) => {
+    const text = numbered(100, i => `café ${i}`);
+    const upper = Buffer.from(text.toUpperCase(), "latin1").toString("latin1");
+    expect(short(fn("(" + upper, text + ")", { ignoreCase: true }))).toEqual([
+      ["-", "(", 1],
+      ["=", text, split(text).length],
+      ["+", ")", 1],
+    ]);
+  });
+
+  test.each([
+    ["chars", diff.chars, chars],
+    ["words", diff.words, words],
+  ])("%s: scattered edits, and an end that is rewritten or not", (_, fn, split) => {
+    const next = random(6);
+    const some = (length: number) => Array.from({ length }, () => "a(),;:!? ."[next(1000) % 10]).join("");
+    const a = some(8000);
+    for (const rewritten of [0, 40, 600]) {
+      const b = a.slice(0, a.length - rewritten).replace(/.(.{150})/g, "世$1") + repeat("界", rewritten);
+      expect([fn(a, b), fn(b, a)]).toEqual([byArrays(split(a), split(b)), byArrays(split(b), split(a))]);
+    }
+  });
+
+  test("the search reads into the common end and then gives up", () => {
+    // The first round gets to the end of "ab", and is so wide that there is no second.
+    const [run, added] = [repeat(".", 50_000), "abc" + repeat(",", 12_000)];
+    expect(short(diff.words(run + "ab end", "(" + run + added + " end"))).toEqual([
+      ["+", "(", 1],
+      ["=", run, 50_000],
+      ["-", "ab", 1],
+      ["+", added, 12_001],
+      ["=", " end", 2],
+    ]);
+  });
+
+  // 4 million tokens on each side. Their places take 32 MB if they are needed, and numbering them over 48 MB more.
+  // VmHWM, because maxRSS starts at the peak of the parent.
+  test.concurrent.skipIf(!isLinux).each([
+    ["chars", "latin1", "a", 4, 0],
+    ["chars", "utf16le", "世", 4, 0],
+    ["chars", "utf16le", "😀", 4, 32],
+    ["words", "latin1", "a", 4, 32],
+    // Enough edits that the search looks ahead for a rewritten part.
+    ["chars", "latin1", "a", 640, 0],
+    ["words", "latin1", "a", 640, 32],
+  ])("the tokens are not numbered: %s, %s with %s, %d edits", async (fn, encoding, first, count, expected) => {
+    const script = `
+      import { readFileSync } from "node:fs";
+      const peak = () => /VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] / 1024;
+      const encoding = "${encoding}";
+      const width = Buffer.byteLength("a", encoding);
+      const pattern = Array.from({ length: 1000 }, (_, i) => [...Bun.hash(String(i)).toString(36).slice(-5), ""].join(" "));
+      const bytes = Buffer.alloc(width * 4_000_000, ${count} > 4 ? pattern.join("") : "a b,c.d e;", encoding);
+      bytes.write("${first}", width * 10, encoding);
+      const a = bytes.toString(encoding);
+      const many = Array.from({ length: ${count} }, (_, i) => 3 + i * 6250);
+      for (const at of ${count} > 4 ? many : [0, 1_000_000, 2_000_000, 3_999_999]) bytes.write("#", width * at, encoding);
+      const b = bytes.toString(encoding);
+      const before = peak();
+      const changes = Bun.diff.${fn}(a, b);
+      globalThis.alive = [bytes, a, b];
+      console.log(peak() - before, changes.filter(it => it.added).map(it => it.value).join());
+    `;
+    await using child = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: withoutAsanQuarantine(bunEnv),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringMatching(new RegExp(` (#,){${count - 1}}#\n$`)),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(parseFloat(stdout)).toBeLessThan(expected + (isASAN || isDebug ? 36 : 20));
+  });
 });
 
 describe("maxEditLength", () => {
@@ -646,6 +845,20 @@ describe("a Latin-1 text and a UTF-16 text", () => {
       const [a, b] = [narrow(first + tokens.join("")), wide(first + changed.join(""))];
       expect([fn(a, b), fn(b, a)]).toEqual([fn(wide(a), b), fn(b, wide(a))]);
     }
+  });
+
+  test("words with the same bytes differ", () => {
+    // U+666F has the bytes of "of".
+    const a = narrow(head + "of " + repeat("cat ", 600) + "end");
+    const b = wide(head + "\u666f " + repeat("cat ", 1200) + "fin");
+    expect(short(diff.words(a, b).slice(1, 3))).toEqual([
+      ["-", "of", 1],
+      ["+", "\u666f", 1],
+    ]);
+    expect(short(diff.words(b, a).slice(1, 3))).toEqual([
+      ["-", "\u666f", 1],
+      ["+", "of", 1],
+    ]);
   });
 
   test("lines that are made to collide", () => {

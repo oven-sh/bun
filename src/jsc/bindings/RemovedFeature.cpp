@@ -90,8 +90,8 @@ static JSC::EncodedJSValue throwFeatureRemovedError(JSC::JSGlobalObject* globalO
         JSC::throwException(globalObject, scope, createCodeGenerationFromStringsError(globalObject));
         return {};
     }
-    auto* error = JSC::createError(globalObject, messageOfRemovedFeature(api, feature));
-    Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, WTF::String("ERR_FEATURE_REMOVED"_s)));
+    auto* error = JSC::createError(globalObject, messageOfRemovedFeature(api, feature).impl());
+    Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, WTF::String("ERR_FEATURE_REMOVED"_s).releaseImpl()));
     JSC::throwException(globalObject, scope, error);
     return {};
 }
@@ -222,7 +222,7 @@ extern "C" JSC::EncodedJSValue Bun__createStandInForRemovedInstance(JSC::JSGloba
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue prototype = JSC::JSValue::decode(encodedConstructor).get(globalObject, vm.propertyNames->prototype);
+    JSC::JSValue prototype = JSC::JSValue::decode(encodedConstructor).get(globalObject, JSC::Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(JSC::constructEmptyObject(globalObject, JSC::asObject(prototype)));
 }
@@ -241,11 +241,11 @@ JSC_DEFINE_HOST_FUNCTION(getMemberOfRemovedBinding, (JSC::JSGlobalObject * globa
     auto name = callFrame->argument(1).toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto* handler = JSC::asObject(callFrame->thisValue());
-    if (name == vm.propertyNames->toPrimitiveSymbol || name == vm.propertyNames->iteratorSymbol)
+    if (name == JSC::Identifiers::toPrimitiveSymbol() || name == JSC::Identifiers::iteratorSymbol())
         return JSC::JSValue::encode(handler->getDirect(vm, name));
-    if (name.isSymbol() || name == vm.propertyNames->then)
+    if (name.isSymbol() || name == JSC::Identifiers::thenAtom())
         return JSC::JSValue::encode(JSC::jsUndefined());
-    return JSC::JSValue::encode(handler->getDirect(vm, vm.propertyNames->value));
+    return JSC::JSValue::encode(handler->getDirect(vm, JSC::Identifiers::valueAtom()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(convertRemovedBindingToPrimitive, (JSC::JSGlobalObject*, JSC::CallFrame*))
@@ -256,7 +256,7 @@ JSC_DEFINE_HOST_FUNCTION(convertRemovedBindingToPrimitive, (JSC::JSGlobalObject*
 JSC_DEFINE_HOST_FUNCTION(getNextElementOfRemovedBinding, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
-    JSC::JSValue standIn = JSC::asObject(callFrame->thisValue())->getDirect(vm, vm.propertyNames->value);
+    JSC::JSValue standIn = JSC::asObject(callFrame->thisValue())->getDirect(vm, JSC::Identifiers::valueAtom());
     return JSC::JSValue::encode(JSC::createIteratorResultObject(globalObject, standIn, false));
 }
 
@@ -264,8 +264,8 @@ JSC_DEFINE_HOST_FUNCTION(iterateRemovedBinding, (JSC::JSGlobalObject * globalObj
 {
     auto& vm = JSC::getVM(globalObject);
     auto* iterator = JSC::constructEmptyObject(globalObject);
-    iterator->putDirect(vm, vm.propertyNames->value, callFrame->thisValue());
-    iterator->putDirectNativeFunction(vm, globalObject, vm.propertyNames->next, 0, getNextElementOfRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
+    iterator->putDirect(vm, JSC::Identifiers::valueAtom(), callFrame->thisValue());
+    iterator->putDirectNativeFunction(vm, globalObject, JSC::Identifiers::nextAtom(), 0, getNextElementOfRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
     return JSC::JSValue::encode(iterator);
 }
 
@@ -282,12 +282,12 @@ extern "C" JSC::EncodedJSValue Bun__createStandInForRemovedBinding(JSC::JSGlobal
     };
     auto* target = JSC::JSNativeStdFunction::create(vm, globalObject, 0, WTF::String(), WTF::move(throwForFeature), JSC::NoIntrinsic, JSC::NativeFunction(Bun::constructRemovedBinding));
     auto* handler = JSC::constructEmptyObject(globalObject);
-    handler->putDirectNativeFunction(vm, globalObject, vm.propertyNames->get, 3, Bun::getMemberOfRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
-    handler->putDirectNativeFunction(vm, globalObject, vm.propertyNames->toPrimitiveSymbol, 1, Bun::convertRemovedBindingToPrimitive, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
-    handler->putDirectNativeFunction(vm, globalObject, vm.propertyNames->iteratorSymbol, 0, Bun::iterateRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
+    handler->putDirectNativeFunction(vm, globalObject, JSC::Identifiers::getAtom(), 3, Bun::getMemberOfRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
+    handler->putDirectNativeFunction(vm, globalObject, JSC::Identifiers::toPrimitiveSymbol(), 1, Bun::convertRemovedBindingToPrimitive, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
+    handler->putDirectNativeFunction(vm, globalObject, JSC::Identifiers::iteratorSymbol(), 0, Bun::iterateRemovedBinding, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);
     auto* standIn = JSC::ProxyObject::create(globalObject, target, handler);
     RETURN_IF_EXCEPTION(scope, {});
-    handler->putDirect(vm, vm.propertyNames->value, standIn);
+    handler->putDirect(vm, JSC::Identifiers::valueAtom(), standIn);
     return JSC::JSValue::encode(standIn);
 }
 
@@ -330,8 +330,7 @@ public:
         auto& vm = JSC::getVM(globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
         // These are read off arbitrary functions, so they behave as if absent.
-        auto& names = *vm.propertyNames;
-        bool isCommonProperty = key.isSymbol() ? key != names.asyncDisposeSymbol : key == names.then || key == names.toJSON;
+        bool isCommonProperty = key.isSymbol() ? key != JSC::Identifiers::asyncDisposeSymbol() : key == JSC::Identifiers::thenAtom() || key == JSC::Identifiers::toJSONAtom();
         if (isCommonProperty)
             return false;
         bool isInherited = JSC::asObject(object->getPrototypeDirect())->hasProperty(globalObject, key);
@@ -380,7 +379,7 @@ JSC::JSValue createRemovedSQLFunction(JSC::JSGlobalObject* globalObject, ASCIILi
     auto& vm = JSC::getVM(globalObject);
     auto* function = RemovedSQLFunction::create(vm, globalObject, name, length);
     if (hasPrototype)
-        function->putDirect(vm, vm.propertyNames->prototype, JSC::constructEmptyObject(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
+        function->putDirect(vm, JSC::Identifiers::prototypeAtom(), JSC::constructEmptyObject(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete);
     // util.inspect() prints the target of a Proxy, so the target lists its keys. Any other code gets them from the Proxy, which throws.
     auto* handler = JSC::constructEmptyObject(globalObject);
     handler->putDirectNativeFunction(vm, globalObject, JSC::Identifier::fromString(vm, "ownKeys"_s), 1, removedSQLFunctionOwnKeys, JSC::ImplementationVisibility::Private, JSC::NoIntrinsic, 0);

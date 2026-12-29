@@ -28,7 +28,7 @@ impl Default for ObjectURLRegistry {
     }
 }
 
-/// `blob.name` is a shared impl (pre-hashed, never atomized in place), so dupes may clone it into any VM.
+/// `blob.name` is a shared impl (pre-hashed), so dupes may clone it into any VM.
 pub(crate) struct Entry {
     blob: Blob,
 }

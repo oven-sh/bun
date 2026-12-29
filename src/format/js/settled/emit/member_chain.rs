@@ -1,17 +1,10 @@
 use super::follow::Watched;
 use super::*;
+use crate::js::utils::member_chain::is_factory;
 
 /// The head of the chain, then the node of each link.
 type Members = SmallVec<[Id; 12]>;
 type GroupEnds = SmallVec<[usize; 8]>;
-
-fn is_factory(name: &[u8]) -> bool {
-    match name.split_first() {
-        Some((b'_' | b'$', rest)) => rest.iter().all(|b| matches!(b, b'_' | b'$')),
-        Some((first, _)) => first.is_ascii_uppercase(),
-        None => false,
-    }
-}
 
 impl Emitter<'_, '_> {
     fn starts_chain(&self, member: &Node) -> bool {

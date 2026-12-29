@@ -65,7 +65,7 @@ pub(crate) fn cut_model(elf: &[u8]) -> CutModel {
     let Ok(spans) = find_cuttable_spans(elf, &ehdr, &table) else {
         return without_cuts(NoCutReason::HeadersUnreadable);
     };
-    let (cuttable_spans, saved_at_ends) = spans.into_iter().unzip();
+    let (cuttable_spans, saved_at_ends): (Vec<_>, Vec<_>) = spans.into_iter().unzip();
     CutModel {
         format,
         alignment,
@@ -75,6 +75,7 @@ pub(crate) fn cut_model(elf: &[u8]) -> CutModel {
         slot_costs: Some(SlotCosts {
             free_slots,
             slots_for_a_cut: PROGRAM_HEADERS_FOR_A_CUT,
+            saved_in_span: vec![0; saved_at_ends.len()],
             saved_at_ends,
         }),
     }

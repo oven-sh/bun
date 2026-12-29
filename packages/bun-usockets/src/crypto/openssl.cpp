@@ -2267,6 +2267,22 @@ static void ssl_resume_shutdown(struct us_socket_t *s) {
   else us_internal_ssl_shutdown(s);
 }
 
+/* close(2) over unread input is a reset: it drops what the kernel has not sent yet, and macOS may never deliver it. */
+static void ssl_discard_queued_input(struct us_socket_t *s) {
+#ifdef _WIN32
+  const int recv_flags = 0;
+#else
+  const int recv_flags = MSG_DONTWAIT;
+#endif
+  char discarded[16 * 1024];
+  size_t total = 0;
+  ssize_t length;
+  while (total < LIBUS_LINGER_MAX_BYTES &&
+         (length = bsd_recv(us_poll_fd(&s->p), discarded, sizeof(discarded), recv_flags)) > 0) {
+    total += length;
+  }
+}
+
 struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void *reason) {
   if (s->ssl && s->ssl_in_use) {
     /* A JS callback running from inside SSL_do_handshake/SSL_read (ALPN, SNI,
@@ -2353,6 +2369,10 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
    * happens via on_end/ZERO_RETURN re-entering this function with
    * SSL_SENT_SHUTDOWN already set (ssl_handle_shutdown then returns 1). */
   if (code != LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN || ssl_handle_shutdown(s)) {
+    /* With nothing on its way the reset is the point: it stops a peer that is still sending. */
+    if (code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN && !reason && bsd_has_undelivered_output(us_poll_fd(&s->p))) {
+      ssl_discard_queued_input(s);
+    }
     return us_internal_socket_close_raw(s, code, reason);
   }
   /* Only a read delivers the peer's reply, and the owner that paused let go with this close. */
@@ -2622,6 +2642,8 @@ struct us_socket_t *us_internal_ssl_on_writable(struct us_socket_t *s) {
   if (ssl_gone(s) || s->ssl_spilled) return s;
   if (s->ssl_close_after_spill) {
     s->ssl_close_after_spill = 0;
+    /* This event comes ahead of the readable one, so the peer's last bytes can still be queued. A graceful close reads them itself. */
+    if (s->ssl_pending_close_code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN) ssl_discard_queued_input(s);
     return us_internal_ssl_close(s, s->ssl_pending_close_code, NULL);
   }
   if (ssl_close_waits_for_peer(s)) return s;

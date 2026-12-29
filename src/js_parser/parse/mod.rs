@@ -23,7 +23,7 @@ use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
     AwaitOrYield, ClassSide, DeferredArrowArgErrors, DeferredErrors, ExprListLoc,
-    FnOrArrowDataParse, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
+    FnOrArrowDataParse, InvalidLocTag, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
     ParseClassOptions, ParseStatementOptions, ParsedPath, Placement, PropertyOpts,
     SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
 };
@@ -32,6 +32,101 @@ use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{ArrayBinding, StrictModeKind};
 use bun_ast::{B, Binding, E, Expr, ExprNodeIndex, ExprNodeList, Flags, G, LocRef, S, Stmt};
+
+/// How parentheses between "?" and ":" are read when a ":" or "=>" follows them.
+#[derive(Clone, Copy)]
+struct MarkedParens {
+    body_flags: EFlags,
+    /// The flags of the body in the attempt. `None`: these are parameters, no attempt.
+    attempt_flags: Option<EFlags>,
+}
+
+/// Not inlined: `parse_suffix` would compute it at its entry, for every expression.
+#[cold]
+#[inline(never)]
+fn carried_mark(flags: EFlags) -> EFlags {
+    match flags {
+        EFlags::AfterQuestionAndBeforeColon | EFlags::AfterQuestionAndBeforeColonCarried => {
+            EFlags::AfterQuestionAndBeforeColonCarried
+        }
+        EFlags::AfterQuestionAndBeforeColonInTypedArrow => flags,
+        _ => EFlags::None,
+    }
+}
+
+/// tsc decides at first sight that "()", "(...a", "(a:" and "(a?" start an arrow function. Ask while the first item is the only one: a later item sets the same records.
+#[cold]
+fn is_first_sight_arrow_head(
+    first: Option<&Expr>,
+    type_colon_range: bun_ast::Range,
+    errors: &DeferredErrors,
+) -> bool {
+    let has_type_or_question =
+        type_colon_range.len > 0 || errors.invalid_expr_after_question.is_some();
+    match first.map(|first| &first.data) {
+        None | Some(js_ast::expr::Data::ESpread(_)) => true,
+        Some(js_ast::expr::Data::EIdentifier(_)) => has_type_or_question,
+        // "(a: T = b"
+        Some(js_ast::expr::Data::EBinary(binary)) => {
+            has_type_or_question
+                && binary.op == js_ast::op::Code::BinAssign
+                && matches!(binary.left.data, js_ast::expr::Data::EIdentifier(_))
+        }
+        Some(_) => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn marked_parens(
+    opts: ParenExprOpts,
+    items: &[Expr],
+    first_sight_at_comma: Option<bool>,
+    has_spread: bool,
+    has_trailing_comma: bool,
+    type_colon_range: bun_ast::Range,
+    errors: &DeferredErrors,
+    is_arrow_fn: bool,
+) -> MarkedParens {
+    let is_first_sight = !opts.after_type_parameters
+        && first_sight_at_comma
+            .unwrap_or_else(|| is_first_sight_arrow_head(items.first(), type_colon_range, errors));
+    // The body of a first sight arrow function is a new expression, as in tsc. A body behind a return type is in a typed arrow function.
+    let body_flags = if is_first_sight {
+        EFlags::None
+    } else if is_arrow_fn {
+        opts.flags
+    } else {
+        EFlags::AfterQuestionAndBeforeColonInTypedArrow
+    };
+    // No second ":" is needed for a first sight head in a typed arrow function, as in tsc, and behind type parameters for parentheses that are no cast.
+    let is_decided = opts.force_arrow_fn
+        || (is_first_sight && opts.flags == EFlags::AfterQuestionAndBeforeColonInTypedArrow)
+        || (opts.after_type_parameters
+            && (type_colon_range.len > 0
+                || errors.invalid_expr_after_question.is_some()
+                || (!opts.is_async && (items.is_empty() || has_spread))));
+    let is_no_expression = opts.flags != EFlags::AfterQuestionAndBeforeColon
+        && (type_colon_range.len > 0
+            || errors.invalid_expr_after_question.is_some()
+            || errors.invalid_expr_default_value.is_some()
+            || (!opts.is_async && (items.is_empty() || has_spread || has_trailing_comma)));
+    let attempt_flags = if is_decided || is_no_expression {
+        None
+    } else if is_first_sight
+        && opts.is_async
+        && opts.flags == EFlags::AfterQuestionAndBeforeColonCarried
+    {
+        // In an arrow function body or an assignment, `async()` is a call only if no reading leaves a ":" for the conditional.
+        Some(EFlags::AfterQuestionAndBeforeColonInTypedArrow)
+    } else {
+        Some(body_flags)
+    };
+    MarkedParens {
+        body_flags,
+        attempt_flags,
+    }
+}
 
 // File-split mixin: Round-C lowered `const JSX: JSXTransformType` → `J: JsxT`,
 // so this is a direct `impl P` block.
@@ -60,6 +155,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         expr: &mut Expr,
     ) -> Result<(), Error> {
         self.parse_expr_common(level, None, flags, expr)
+    }
+    /// What an arrow function body and the right side of an assignment get from the flags of their expression.
+    #[inline]
+    pub(crate) fn carried_flags(flags: EFlags) -> EFlags {
+        if Self::IS_TYPESCRIPT_ENABLED && flags != EFlags::None {
+            carried_mark(flags)
+        } else {
+            EFlags::None
+        }
     }
     // Otherwise it is copied into the handler of every operator.
     #[inline(never)]
@@ -203,21 +307,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !self.is_postfix_update()
             && !self.is_binary_operator()
             && self.is_start_of_expression()
-            && !self.is_call_of_await()
+            && !self.is_use_of_variable_named_await()
         {
             self.decide_top_level_await();
         }
         self.fn_or_arrow_data_parse.allow_await
     }
 
-    /// The function can be a global, or be declared further down.
+    /// It can be a global in a `.cjs` file, a `var` above, or a `function await` anywhere.
     #[cold]
-    fn is_call_of_await(&self) -> bool {
-        let has_text = |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-        self.lexer.token == T::TOpenParen
-            && (self.source.path.text.ends_with(b".cjs")
-                || has_text(b"function await(")
-                || has_text(b"function await ("))
+    fn is_use_of_variable_named_await(&mut self) -> bool {
+        let can_follow_name = self.lexer.has_newline_before
+            || matches!(
+                self.lexer.token,
+                T::TOpenParen
+                    | T::TOpenBracket
+                    | T::TNoSubstitutionTemplateLiteral
+                    | T::TTemplateHead
+            );
+        can_follow_name
+            && *self.may_declare_await.get_or_insert_with(|| {
+                let has_text =
+                    |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
+                self.source.path.text.ends_with(b".cjs")
+                    || (self.symbols.iter()).any(|it| {
+                        it.kind == js_ast::symbol::Kind::Hoisted && it.original_name == b"await"
+                    })
+                    || has_text(b"function await(")
+                    || has_text(b"function await (")
+            })
     }
 
     /// Whether the "++" or "--" belongs to the name before it: "await++" and not "await ++x".
@@ -244,6 +362,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut is_star = false;
         let mut value: Option<ExprNodeIndex> = None;
+        p.lexer.record_operator(loc);
         // Nothing after a line break belongs to the "yield".
         if !p.lexer.has_newline_before {
             // Parse a yield-from expression, which yields from an iterator
@@ -293,7 +412,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<G::Class, Error> {
         let p = self;
         let mut extends: Option<Expr> = None;
-        let mut has_auto_accessor = false;
         let mut decorators = match class_opts.ts_decorators {
             [] => G::ClassDecorators::None,
             _ => p.written_class_decorators(),
@@ -375,6 +493,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
+                let property = properties.push_mut(property);
                 if let Some(starts) = &mut p.starts_for_parse_only {
                     let named_at = match property.class_static_block_ref() {
                         Some(block) => Some(block.loc),
@@ -402,10 +521,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         key.loc,
                         b"Classes cannot contain more than one constructor",
                     );
-                }
-                properties.push(property);
-                if property.kind == G::PropertyKind::AutoAccessor {
-                    has_auto_accessor = true;
                 }
 
                 if opts.ts_decorators.len() > 0 {
@@ -450,6 +565,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
+        let has_auto_accessor =
+            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
         Ok(G::Class {
             class_name: name,
             extends,
@@ -562,6 +679,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })
     }
 
+    /// Parentheses with a rest argument that has an initializer are still a parameter list, with an error.
+    #[cold]
+    fn has_only_rest_initializers(invalid_log: &LocList) -> bool {
+        invalid_log
+            .iter()
+            .all(|invalid| invalid.kind == InvalidLocTag::RestInitializer)
+    }
+
     /// This assumes that the open parenthesis has already been parsed by the caller
     pub(crate) fn parse_paren_expr(
         &mut self,
@@ -575,6 +700,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut spread_range = bun_ast::Range::default();
         let mut type_colon_range = bun_ast::Range::default();
         let mut comma_after_spread = bun_ast::Loc::EMPTY;
+        let mut first_sight_at_comma: Option<bool> = None;
+        let mut commas: u32 = 0;
 
         // Push a scope assuming this is an arrow function. It may not be, in which
         // case we'll need to roll this change back. This has to be done ahead of
@@ -611,14 +738,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.parse_expr_or_bindings(Level::Comma, Some(&mut errors), &mut item)?;
 
             if is_spread {
-                item = p.new_expr(E::Spread { value: item }, loc);
+                item = p.new_expr(E::Spread { value: item }, spread_range.loc);
             }
 
             // Skip over types
             if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon {
                 type_colon_range = p.lexer.range();
                 p.lexer.next()?;
-                p.skip_type_script_type(Level::Lowest)?;
+                p.skip_parameter_type(item.loc)?;
             }
 
             // There may be a "=" after the type (but not after an "as" cast)
@@ -637,6 +764,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 break;
             }
 
+            if Self::IS_TYPESCRIPT_ENABLED
+                && opts.flags.is_after_question_and_before_colon()
+                && first_sight_at_comma.is_none()
+            {
+                first_sight_at_comma = Some(is_first_sight_arrow_head(
+                    items_list.first(),
+                    type_colon_range,
+                    &errors,
+                ));
+            }
+
             // Spread arguments must come last. If there's a spread argument followed
             if is_spread {
                 comma_after_spread = p.lexer.loc();
@@ -644,8 +782,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Eat the comma token
             p.lexer.next()?;
+            commas += 1;
         }
-        let items: &'a mut [Expr] = items_list.into_bump_slice_mut();
+        let items: &'a [Expr] = items_list.into_bump_slice();
 
         // The parenthetical construct must end with a close parenthesis
         p.lexer.expect(T::TCloseParen)?;
@@ -659,9 +798,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Are these arguments to an arrow function?
         let mut is_arrow_fn = p.lexer.token == T::TEqualsGreaterThan;
+        // Not in esbuild: a cast, "!", type arguments or more parentheses cannot be parameters, so a ":" behind them is not a return type.
         if is_arrow_fn
             || opts.force_arrow_fn
-            || (Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon)
+            || (Self::IS_TYPESCRIPT_ENABLED
+                && p.lexer.token == T::TColon
+                && level.lte(Level::Assign)
+                && !errors.has_erased_syntax
+                && opts.flags != EFlags::TsCastOperand)
         {
             // Arrow functions are not allowed inside certain expressions
             if level.gt(Level::Assign) {
@@ -677,15 +821,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             // First, try converting the expressions to bindings
-            for i in 0..items.len() {
+            for mut item in items.iter().copied() {
                 let mut is_spread = false;
-                if let js_ast::expr::Data::ESpread(v) = &items[i].data {
+                if let js_ast::expr::Data::ESpread(spread) = &item.data {
                     is_spread = true;
-                    let inner = v.value;
-                    items[i] = inner;
+                    item = spread.value;
                 }
 
-                let mut item = items[i];
                 let tuple = p.convert_expr_to_binding_and_initializer(
                     &mut item,
                     &mut invalid_log,
@@ -720,17 +862,42 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ..Default::default()
             };
 
+            let marked =
+                if Self::IS_TYPESCRIPT_ENABLED && opts.flags.is_after_question_and_before_colon() {
+                    Some(marked_parens(
+                        opts,
+                        items,
+                        first_sight_at_comma,
+                        spread_range.len > 0,
+                        commas as usize == items.len(),
+                        type_colon_range,
+                        &errors,
+                        is_arrow_fn,
+                    ))
+                } else {
+                    None
+                };
+
             // Avoid parsing TypeScript code like "a ? (1 + 2) : (3 + 4)" as an arrow
             // function. The ":" after the ")" may be a return type annotation, so we
             // attempt to convert the expressions to bindings first before deciding
             // whether this is an arrow function, and only pick an arrow function if
             // there were no conversion errors.
-            if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon && invalid_log.is_empty() {
-                if opts.is_after_question_and_before_colon {
+            if Self::IS_TYPESCRIPT_ENABLED
+                && p.lexer.token == T::TColon
+                && (invalid_log.is_empty() || Self::has_only_rest_initializers(&invalid_log))
+                && !errors.has_erased_syntax
+            {
+                if let Some(MarkedParens {
+                    attempt_flags: Some(attempt_flags),
+                    ..
+                }) = marked
+                {
                     // Only do this very expensive check if we must
                     is_arrow_fn = p
                         .is_type_script_arrow_return_type_after_question_and_before_colon(
                             &arrow_data,
+                            attempt_flags,
                         )?;
                     if is_arrow_fn {
                         // We know this will succeed because we've already done it once above
@@ -755,11 +922,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(
-                    args_slice,
-                    &mut arrow_data,
-                    opts.is_after_question_and_before_colon,
-                )?;
+                let body_flags = marked.map_or(EFlags::None, |marked| marked.body_flags);
+                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data, body_flags)?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -802,15 +966,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Is this a chain of expressions and comma operators?
-        if items.len() > 0 {
+        if let Some(mut value) = items.iter().copied().reduce(Expr::join_with_comma) {
             p.log_expr_errors(&mut errors);
             if spread_range.len > 0 {
                 p.log()
-                    .add_range_error(Some(p.source), type_colon_range, b"Unexpected \"...\"");
+                    .add_range_error(Some(p.source), spread_range, b"Unexpected \"...\"");
                 return Err(crate::Error::SyntaxError);
             }
 
-            let mut value = Expr::join_all_with_comma(items);
             p.mark_expr_as_parenthesized(&mut value);
             return Ok(value);
         }
@@ -1092,6 +1255,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             token_range.loc,
                         )));
                     }
+                    p.lexer.record_operator(token_range.loc);
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
                         E::Identifier {
@@ -1103,6 +1267,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             } else {
+                p.lexer.record_operator(token_range.loc);
                 p.parse_expr(Level::Prefix)?
             };
 
@@ -1460,6 +1625,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.declare_without_side_effects(local);
                 }
             }
+            if kind == js_ast::symbol::Kind::Hoisted
+                && let Some(value) = value
+            {
+                p.note_var_with_value(&local, value);
+            }
 
             decls.push(G::Decl {
                 binding: local,
@@ -1766,11 +1936,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(
-                            args,
-                            &mut data,
-                            flags == EFlags::AfterQuestionAndBeforeColon,
-                        )?;
+                        let arrow_body = p.parse_arrow_body(args, &mut data, flags)?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1810,11 +1976,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(
-                                args,
-                                &mut data,
-                                flags == EFlags::AfterQuestionAndBeforeColon,
-                            ) {
+                            let mut arrow_body = match p.parse_arrow_body(args, &mut data, flags) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();
@@ -1837,8 +1999,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         level,
                         ParenExprOpts {
                             is_async: true,
-                            is_after_question_and_before_colon: flags
-                                == EFlags::AfterQuestionAndBeforeColon,
+                            flags,
                             ..Default::default()
                         },
                     );
@@ -1850,22 +2011,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if Self::IS_TYPESCRIPT_ENABLED
                         && (!p.is_jsx_enabled() || p.is_ts_arrow_fn_jsx()?)
                     {
+                        let less_than = p.lexer.loc();
                         match p
                             .try_skip_type_script_type_parameters_then_open_paren_with_backtracking(
                             )? {
                             SkipTypeParameterResult::DidNotSkipAnything => {}
                             result => {
                                 p.lexer.next()?;
-                                return p.parse_paren_expr(
+                                let expr = p.parse_paren_expr(
                                     async_range.loc,
                                     level,
                                     ParenExprOpts {
                                         is_async: true,
                                         force_arrow_fn: result
                                             == SkipTypeParameterResult::DefinitelyTypeParameters,
+                                        flags: if p.is_jsx_enabled() {
+                                            EFlags::None
+                                        } else {
+                                            flags
+                                        },
+                                        after_type_parameters: true,
                                         ..Default::default()
                                     },
-                                );
+                                )?;
+                                if !matches!(expr.data, js_ast::expr::Data::EArrow(_)) {
+                                    p.lexer.record_type_arguments(less_than);
+                                }
+                                return Ok(expr);
                             }
                         }
                     }

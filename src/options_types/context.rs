@@ -41,6 +41,8 @@ pub struct ContextData {
 
     pub preloads: Vec<Box<[u8]>>,
     pub has_loaded_global_config: bool,
+    /// The bunfig.toml file that `args.define` comes from.
+    pub file_with_defines: Option<Box<[u8]>>,
     /// Where the process started, if a relative `--cwd` changed its directory. Parsing the same arguments again gives the same result only from here.
     pub original_cwd: Option<Box<[u8]>>,
 }
@@ -84,6 +86,7 @@ impl ContextData {
             no_exit_on_error: false,
             preloads: Vec::new(),
             has_loaded_global_config: false,
+            file_with_defines: None,
             original_cwd: None,
         }
     }

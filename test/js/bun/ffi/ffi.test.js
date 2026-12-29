@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
 import { bunEnv, bunExe, compileFixture, isDebug, isGlibcVersionAtLeast, isWindows, tempDir } from "harness";
 import { platform } from "os";
+import { join } from "path";
 
 import {
   cc,
@@ -1002,6 +1003,36 @@ it.skipIf(!FFI_FIXTURE_PATH)("ptr argument: ArrayBuffer cells through an FTL-com
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "mismatches 0\n", stderr: "", exitCode: 0 });
+});
+
+it.concurrent("ptr() keeps its buffer alive until the function that called it returns", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "ptr-keeps-its-buffer.fixture.ts")],
+    env: {
+      ...bunEnv,
+      // Reach the FTL in few calls. It drops a local after the last use.
+      BUN_JSC_useConcurrentJIT: "0",
+      BUN_JSC_thresholdForJITAfterWarmUp: "10",
+      BUN_JSC_thresholdForOptimizeAfterWarmUp: "20",
+      BUN_JSC_thresholdForFTLOptimizeAfterWarmUp: "50",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: [
+      "local ab kept",
+      "temporary ab kept",
+      "twoInOneCall ab kept",
+      "callsOthers ab kept",
+      "tailCall ab kept",
+      "released in a loop: true",
+      "",
+    ].join("\n"),
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 it("worker teardown drops queued threadsafe JSCallback invocations without crashing", async () => {

@@ -65,8 +65,16 @@ fn ui() {
             opposite-names = ["port/(starboard)"]
             large-data-min-savings = 1000
             compressing-macros = ["packed"]
+            reentry-points = ["host_run"]
             encoders = ["Wire::put"]
             decoders = ["Wire::take"]
+            handle-types = ["os::Handle"]
+            acquire-fns = ["os::open*"]
+            release-fns = ["os::close", "Sink::release"]
+            borrow-fns = ["os::s*", "!os::step"]
+            promise-fns = ["Promise::pending"]
+            promise-handled-fns = ["Promise::mark_handled"]
+            settle-fns = ["Promise::settle"]
 
             [[mordant.full-resets]]
             by = ["Table::turn_over*"]
@@ -136,6 +144,19 @@ fn ui() {
             [[mordant.forbidden-reach]]
             from = "no_assert_root"
             never = ["panic_const_add_overflow"]
+
+            [[mordant.pending-errors]]
+            variants = "Fault::Raised"
+            converted-to = "Outer::Host"
+            taken-by = ["Host::take_wrapper", "Host::clear_fault"]
+            tested-by = "Host::has_fault"
+            raised-by = "host_raise"
+            plain-tested-by = "Item::is_plain"
+            shutdown-fails = "Host::settle"
+            shutdown-tested-by = "Host::is_stopping"
+            wrapper-from = "Host::take_wrapper"
+            wrapper-opened-by = "Item::open"
+            wrapper-hidden-from = ["Host::run", "!Host::raise"]
             "#,
     );
 }

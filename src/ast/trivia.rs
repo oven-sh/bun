@@ -68,6 +68,8 @@ pub struct Trivia<'a> {
     pub source_map_comment: Option<Range>,
     /// The `{` and `}` of the bodies whose node has no `close_brace_loc`, sorted.
     pub close_brace_locs: &'a [(Loc, Loc)],
+    /// Where each immediately called function starts, and the `(` or the template of its call, sorted.
+    pub called_function_locs: &'a [(Loc, Loc)],
     /// The extracted ones. As statements, they would keep the parser and the linker from seeing
     /// that a file only re-exports or has no side effects.
     pub legal_comments: &'a [&'a [u8]],
@@ -82,6 +84,7 @@ impl Trivia<'_> {
     pub const EMPTY: Trivia<'static> = Trivia {
         source_map_comment: None,
         close_brace_locs: &[],
+        called_function_locs: &[],
         legal_comments: &[],
         import_comments: ExprComments(&[]),
         expr_comments: ExprComments(&[]),
@@ -89,10 +92,18 @@ impl Trivia<'_> {
 
     #[inline]
     pub fn close_brace_loc(&self, open_brace_loc: Loc) -> Option<Loc> {
-        let locs = self.close_brace_locs;
-        let index = locs.binary_search_by_key(&open_brace_loc.start, |(open, _)| open.start);
-        Some(locs.get(index.ok()?)?.1)
+        find_loc(self.close_brace_locs, open_brace_loc)
     }
+
+    #[inline]
+    pub fn loc_of_call(&self, function_loc: Loc) -> Option<Loc> {
+        find_loc(self.called_function_locs, function_loc)
+    }
+}
+
+fn find_loc(locs: &[(Loc, Loc)], loc: Loc) -> Option<Loc> {
+    let index = locs.binary_search_by_key(&loc.start, |(it, _)| it.start);
+    Some(locs.get(index.ok()?)?.1)
 }
 
 /// The range of the URL, if the `comment` at `loc` is `//# sourceMappingURL=` or another form of it.
@@ -130,8 +141,14 @@ pub fn is_legal_comment(comment: &[u8]) -> bool {
 
 /// `/* @vite-ignore */`, `/* webpackIgnore: true */` and the like.
 pub fn is_magic_comment(comment: &[u8]) -> bool {
-    let text = strings::trim_left(comment, b"/* \t\r\n");
-    let is_option_of = |tool: &[u8]| matches!(text.strip_prefix(tool), Some([b'A'..=b'Z', ..]));
+    let mut text = comment;
+    while let [b'/' | b'*' | b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = text {
+        text = rest;
+    }
+    let is_option_of = |tool: &[u8]| {
+        matches!(text.strip_prefix(tool), Some([b'A'..=b'Z', ..]))
+            && strings::contains_char(text, b':')
+    };
     text.starts_with(b"@vite-ignore")
         || is_option_of(b"webpack")
         || is_option_of(b"rspack")

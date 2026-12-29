@@ -355,6 +355,13 @@ impl File {
         // `Drop` closes the fd on all paths (no leak on read failure).
         f.read_to_end()
     }
+    /// The first bytes of the file, at most as many as `buffer` holds.
+    pub fn read_start<'a>(dir: impl AsFd, path: &[u8], buffer: &'a mut [u8]) -> Maybe<&'a [u8]> {
+        // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+        let file = Self::openat(dir.as_fd(), path, O::RDONLY | O::NONBLOCK, 0)?;
+        let length = file.read_all(buffer)?;
+        Ok(&buffer[..length])
+    }
     /// Normalize a
     /// user-provided relative path against the resolver's cached
     /// `top_level_dir` (NOT a fresh `getcwd()`), then `readFrom`.

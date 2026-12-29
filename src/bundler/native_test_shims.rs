@@ -97,6 +97,12 @@ extern "C" fn URL__getHrefJoin(
     bun_core::String::DEAD
 }
 
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn URL__pathFromFileURL(_url: &bun_core::String) -> bun_core::String {
+    bun_core::String::DEAD
+}
+
 const SIZE_OF_LOOP: usize = 64 * 1024;
 
 #[unsafe(no_mangle)]

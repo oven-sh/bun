@@ -124,10 +124,9 @@ impl Entry {
 
                 if cfg!(windows) && !is_windows_drive_path {
                     // UNC namespace -> file://server/share/path.ext
-                    let unc_path = if path.len() > 2 && path[0] == b'/' && path[1] == b'/' {
-                        &path[2..]
-                    } else {
-                        path // invalid but must not crash
+                    let unc_path = match path {
+                        [b'/', b'/', rest @ ..] if !rest.is_empty() => rest,
+                        _ => path, // invalid but must not crash
                     };
                     Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
                 } else {
@@ -173,8 +172,8 @@ impl Entry {
             // reading from disk, as well as ensuring that remaps to
             // this exact sourcemap can print the previous state of
             // the code when it was modified.
-            debug_assert_eq!(quoted_slice[0], b'"');
-            debug_assert_eq!(quoted_slice[quoted_slice.len() - 1], b'"');
+            debug_assert_eq!(quoted_slice.first(), Some(&b'"'));
+            debug_assert_eq!(quoted_slice.last(), Some(&b'"'));
             j.push_static(quoted_slice);
         }
         // This first mapping makes the bytes from line 0 column 0 to the next mapping

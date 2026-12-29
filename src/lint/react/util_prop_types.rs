@@ -31,31 +31,13 @@ use crate::util_prop_wrapper::is_prop_wrapper_function;
 use crate::util_props::is_prop_types_declaration;
 use crate::util_variable::{get_latest_variable_definition, get_variable_from_context};
 use crate::util_version::{Version, get_flow_version_from_context};
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::estree_parent;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
-
-/// `name in Object.prototype`, which is what `name in object` comes down to if `name` isn't an own property.
-pub(crate) fn is_in_object_prototype(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"__defineGetter__"
-            | b"__defineSetter__"
-            | b"__lookupGetter__"
-            | b"__lookupSetter__"
-            | b"__proto__"
-            | b"constructor"
-            | b"hasOwnProperty"
-            | b"isPrototypeOf"
-            | b"propertyIsEnumerable"
-            | b"toLocaleString"
-            | b"toString"
-            | b"valueOf"
-    )
-}
 
 fn is_super_type_parameter_props_declaration(node: Class<'_>) -> bool {
     !node.extends_args().is_empty()

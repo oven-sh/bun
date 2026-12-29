@@ -1174,9 +1174,9 @@ fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'st
         .map(|p| start + p)
         .unwrap_or(source.len());
     let mut url = &source[start..end];
-    while let Some(&last) = url.last() {
+    while let Some((&last, rest)) = url.split_last() {
         if last == b' ' as u16 || last == b'\r' as u16 {
-            url = &url[..url.len() - 1];
+            url = rest;
         } else {
             break;
         }

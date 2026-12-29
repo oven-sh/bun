@@ -978,6 +978,24 @@ impl Checker<'_, '_> {
         Some(filled)
     }
 
+    /// Checks the argument `e` and returns true if it's a literal that's related to `expected` whatever its value, by the
+    /// simple rules, which resolve and store nothing. See `base_type_of_literal_expression`.
+    #[inline]
+    fn passes_over_argument(&mut self, file: FileId, e: ExprId, expected: TypeId) -> bool {
+        let Some(base) = self.base_type_of_literal_expression(file, self.hir(file)[e].kind) else {
+            return false;
+        };
+        let is_related = expected == base
+            || expected == TypeId::ANY
+            || expected == TypeId::UNKNOWN
+            || matches!(*self.parts(expected), [first, second] if first.is_undefined() && second == base);
+        if is_related {
+            self.reset_instantiation_count();
+            self.note_checked_without_query();
+        }
+        is_related
+    }
+
     /// `isSignatureApplicable`. If something couldn't be determined the result is true, except in the subtype pass.
     /// `report` is `errorOutputContainer`: it gets the errors of the comparison that fails. What the check of an argument
     /// reports on the way isn't among them. An argument is checked again here while a loop is analyzed.
@@ -1061,6 +1079,15 @@ impl Checker<'_, '_> {
             let Some(expected) = self.param_type_asked_at(sig, &params, i) else {
                 continue;
             };
+            if matches!(arg, Arg::Expr(_))
+                && !is_open
+                && self.passes_over_argument(file, node, expected)
+            {
+                if s.checks_arguments_once && check_mode.is_empty() {
+                    self.mark_passed_over(node);
+                }
+                continue;
+            }
             let actual = match arg {
                 Arg::Expr(x)
                     if s.checks_arguments_once

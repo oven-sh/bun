@@ -2,11 +2,7 @@
 
 use super::width_tables::{EMOJI, EMOJI_MODIFIER_BASE, NARROW_EMOJI, OXFMT_ZERO_WIDTH, WIDE};
 use crate::options::Flavor;
-
-fn is_in(table: &[(u32, u32)], c: u32) -> bool {
-    let after = table.partition_point(|range| range.0 <= c);
-    after > 0 && c <= table[after - 1].1
-}
+use bun_core::lexer::is_in_ranges;
 
 const VARIATION_SELECTOR_16: u32 = 0xFE0F;
 const ZERO_WIDTH_JOINER: u32 = 0x200D;
@@ -37,7 +33,7 @@ fn emoji_len(chars: &[u32]) -> usize {
     if is_regional_indicator(first) {
         return if is_regional_indicator(at(1)) { 2 } else { 0 };
     }
-    if !is_in(EMOJI, first) {
+    if !is_in_ranges(EMOJI, first) {
         return 0;
     }
     let mut len = 0;
@@ -45,7 +41,7 @@ fn emoji_len(chars: &[u32]) -> usize {
         let base = at(len);
         len += 1;
         if at(len) == VARIATION_SELECTOR_16
-            || (is_skin_tone(at(len)) && is_in(EMOJI_MODIFIER_BASE, base))
+            || (is_skin_tone(at(len)) && is_in_ranges(EMOJI_MODIFIER_BASE, base))
         {
             len += 1;
         }
@@ -58,7 +54,7 @@ fn emoji_len(chars: &[u32]) -> usize {
                 len += 1;
             }
         }
-        if at(len) == ZERO_WIDTH_JOINER && is_in(EMOJI, at(len + 1)) {
+        if at(len) == ZERO_WIDTH_JOINER && is_in_ranges(EMOJI, at(len + 1)) {
             len += 1;
         } else {
             return len;
@@ -149,7 +145,7 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
         // A joiner or non-joiner between them breaks the ligature.
         follows_lam = matches!(c, 0x644 | 0x6B5..=0x6B8 | 0x76A | 0x8A6 | 0x8C7)
             || (follows_lam
-                && is_in(OXFMT_ZERO_WIDTH, c)
+                && is_in_ranges(OXFMT_ZERO_WIDTH, c)
                 && !matches!(
                     c,
                     0x605 | 0x890..=0x891 | 0x8E2 | 0x200C..=0x200D | 0x2065..=0x2069
@@ -162,7 +158,7 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
         match emoji_len {
             0 => {}
             len => {
-                width += if len == 1 && is_in(NARROW_EMOJI, c) {
+                width += if len == 1 && is_in_ranges(NARROW_EMOJI, c) {
                     1
                 } else {
                     2
@@ -178,8 +174,8 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
             0x300..=0x36F | 0xFE00..=0xFE0F => 0,
             _ if is_alef_of_ligature => 0,
             _ if flavor.is_oxfmt() && ends_ligature(&chars[..i - 1], c) => 0,
-            _ if flavor.is_oxfmt() && is_in(OXFMT_ZERO_WIDTH, c) => 0,
-            _ if is_in(WIDE, c) => 2,
+            _ if flavor.is_oxfmt() && is_in_ranges(OXFMT_ZERO_WIDTH, c) => 0,
+            _ if is_in_ranges(WIDE, c) => 2,
             _ => 1,
         };
     }

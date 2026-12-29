@@ -53,6 +53,7 @@ pub(super) fn drain<'a>(
     inbox: &Guarded<Inbox>,
     taken: &RefCell<Queue>,
     budget: Budget,
+    stores: Option<JsLocal<'a>>,
     target: &dyn Fn(&JsHeap<'a>) -> Option<Target<'a>>,
 ) -> Result<bool, Stopped> {
     let mut left = MESSAGES_PER_TURN;
@@ -79,7 +80,7 @@ pub(super) fn drain<'a>(
             continue;
         };
         let event = envelope.into_event(cx, context)?;
-        EventTarget::fire(target, cx, event)?;
+        cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event))?;
         // Only that realm has a queue for `process.nextTick()`.
         JsScope::of(VirtualMachine::get().global(), |cx| cx.drain_microtasks())?;
     }
@@ -152,6 +153,24 @@ pub(crate) enum ErrorReport {
     FailedToStart,
     /// The thread has no event loop. It holds the name of the errno.
     InitFailed(&'static str),
+}
+
+impl ErrorReport {
+    /// Dispatches `error` at the global scope. The report is for the `Worker`.
+    pub(crate) fn uncaught<'a>(
+        cx: &mut JsScope<'a>,
+        kind: WorkerKind,
+        mut message: BunString,
+        error: JsLocal<'a>,
+    ) -> (Self, Completion) {
+        message.make_thread_shareable();
+        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
+        let (value, cloned) = match kind {
+            WorkerKind::Node => ThrownValue::new(cx, error),
+            _ => (None, Ok(())),
+        };
+        (Self::Uncaught { message, value }, dispatched.and(cloned))
+    }
 }
 
 pub(crate) struct ThrownValue {
@@ -293,24 +312,6 @@ impl Mailbox {
         self.post_to_parent(ToParent::Error(error));
     }
 
-    /// `error` at the global scope, then at the `Worker`.
-    pub(crate) fn report_uncaught<'a>(
-        &self,
-        cx: &mut JsScope<'a>,
-        kind: WorkerKind,
-        mut message: BunString,
-        error: JsLocal<'a>,
-    ) -> Completion {
-        message.make_thread_shareable();
-        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
-        let (value, cloned) = match kind {
-            WorkerKind::Node => ThrownValue::new(cx, error),
-            _ => (None, Ok(())),
-        };
-        self.report(ErrorReport::Uncaught { message, value });
-        dispatched.and(cloned)
-    }
-
     /// Only the thread itself is left, if there was one.
     pub(crate) fn global_scope_destroyed(&self, exit_code: i32, stopped_by_parent: bool) {
         self.post_to_parent(ToParent::Destroyed {
@@ -412,7 +413,7 @@ impl ToWorker {
         let (context, taken) = (WeakDomContext::of_realm(&cx.heap), RefCell::new(taken));
         let (inbox, budget) = (&mailbox.to_worker, Budget::OneTurn);
         let target = &GlobalScope::existing_target;
-        let has_more = drain(cx, &context, inbox, &taken, budget, target)?;
+        let has_more = drain(cx, &context, inbox, &taken, budget, None, target)?;
         if has_more {
             let task = Self::Messages(taken.into_inner()).into_task();
             (vm.event_loop()).enqueue_task_after_yield(Task::from_boxed(task));

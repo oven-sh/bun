@@ -1146,6 +1146,10 @@ pub mod S {
         m & IFMT == IFCHR
     }
     #[inline]
+    pub const fn ISBLK(m: Mode) -> bool {
+        m & IFMT == IFBLK
+    }
+    #[inline]
     pub const fn ISFIFO(m: Mode) -> bool {
         m & IFMT == IFIFO
     }
@@ -2151,13 +2155,14 @@ pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
 }
 
-/// Non-blocking poll for readability. POSIX-only.
+/// `label` names `event` in the debug log.
 #[cfg(not(windows))]
-pub fn is_readable(fd: Fd) -> Pollable {
+#[inline(always)]
+fn poll_without_blocking(fd: Fd, event: core::ffi::c_short, label: &str) -> Pollable {
     debug_assert!(fd.is_valid());
     let mut polls = [libc::pollfd {
         fd: fd.native(),
-        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        events: event | libc::POLLERR | libc::POLLHUP,
         revents: 0,
     }];
     let n = poll_once(&mut polls, 0);
@@ -2171,8 +2176,9 @@ pub fn is_readable(fd: Fd) -> Pollable {
     };
     crate::scoped_log!(
         SYS,
-        "poll({}, .readable): {} ({}{})",
+        "poll({}, .{}): {} ({}{})",
         fd,
+        label,
         result,
         rc.tag_name(),
         if polls[0].revents & libc::POLLERR != 0 {
@@ -2182,6 +2188,12 @@ pub fn is_readable(fd: Fd) -> Pollable {
         },
     );
     rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLIN, "readable")
 }
 #[cfg(windows)]
 pub fn is_readable(_fd: Fd) -> Pollable {
@@ -2192,34 +2204,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
 /// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
-    debug_assert!(fd.is_valid());
-    let mut polls = [libc::pollfd {
-        fd: fd.native(),
-        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-        revents: 0,
-    }];
-    let n = poll_once(&mut polls, 0);
-    let result = n > 0;
-    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    };
-    crate::scoped_log!(
-        SYS,
-        "poll({}, .writable): {} ({}{})",
-        fd,
-        result,
-        rc.tag_name(),
-        if polls[0].revents & libc::POLLERR != 0 {
-            " ERR "
-        } else {
-            ""
-        },
-    );
-    rc
+    poll_without_blocking(fd, libc::POLLOUT, "writable")
 }
 
 // ── os_entropy ────────────────────────────────────────────────────────────
@@ -4534,6 +4519,7 @@ impl Timespec {
     }
 
     /// The monotonic clock as of the kernel's last timer tick on Linux, so 1 to 10 ms behind [`Timespec::now`] at a fifth of the cost.
+    /// It stops while the machine sleeps on Linux, and not on macOS or Windows.
     pub fn now_coarse() -> Timespec {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -4549,6 +4535,24 @@ impl Timespec {
             }
         }
         Self::now_real()
+    }
+
+    /// The wall clock, with the lag and cost of [`Timespec::now_coarse`].
+    pub fn wall_coarse() -> Timespec {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if crate::ffi::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) == 0 {
+                return Timespec {
+                    sec: ts.tv_sec,
+                    nsec: ts.tv_nsec,
+                };
+            }
+        }
+        Self::from_ns(time::nano_timestamp() as i64)
     }
 
     #[inline]

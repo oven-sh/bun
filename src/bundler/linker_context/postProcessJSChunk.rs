@@ -453,15 +453,26 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     if let Some(mi) = module_info.as_deref_mut() {
         let tla_keywords = c.graph.ast.items_top_level_await_keyword();
         let wraps = c.graph.meta.items_flags();
-        for part_range in chunk.content.javascript().parts_in_chunk_in_order.iter() {
-            let idx = part_range.source_index.get() as usize;
+        let is_async = |file: IndexInt| wraps[file as usize].is_async_or_has_async_dependency;
+        // The tail of an async wrapped entry point is "await init_entry()"
+        let entry_point = chunk.entry_point.source_index();
+        mi.flags.has_tla |= chunk.is_entry_point()
+            && wraps[entry_point as usize].wrap == crate::WrapKind::Esm
+            && is_async(entry_point);
+        for &file in &chunk.content.javascript().files_in_chunk_order {
+            let idx = file as usize;
             if idx >= tla_keywords.len() {
                 continue;
             }
             if wraps[idx].wrap != crate::WrapKind::None {
                 continue;
             }
-            if !tla_keywords[idx].is_empty() {
+            // An import of an async wrapped file prints as "await init_foo()"
+            let mut inits = Vec::new();
+            if is_async(file) {
+                c.top_level_inits(file, &mut inits);
+            }
+            if !tla_keywords[idx].is_empty() || inits.into_iter().any(is_async) {
                 mi.flags.has_tla = true;
                 break;
             }
@@ -911,8 +922,12 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     output.isolated_hash = c.generate_isolated_hash(chunk, output);
 
     if c.options.source_maps != options::SourceMapOption::None {
-        output.source_map =
-            c.generate_source_map_for_chunk(chunk, output, &compile_results_for_source_map)?;
+        output.source_map = c.generate_source_map_for_chunk(
+            chunks,
+            chunk,
+            output,
+            &compile_results_for_source_map,
+        )?;
     }
 
     // Free the renamer now that printing is done; nothing reads it after
@@ -1254,7 +1269,25 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
-                    if default_is_namespace {
+                    if flags.default_export_is_namespace {
+                        // "export { exports_foo as default };", which a "require()" on a cycle can read
+                        let items = arena.alloc_slice_fill_iter([bun_ast::ClauseItem {
+                            name: bun_ast::LocRef {
+                                ref_: ast.exports_ref,
+                                loc: bun_ast::Loc::EMPTY,
+                            },
+                            alias: bun_ast::StoreStr::new(b"default"),
+                            alias_loc: bun_ast::Loc::EMPTY,
+                            ..Default::default()
+                        }]);
+                        stmts.push(Stmt::alloc(
+                            S::ExportClause {
+                                items: bun_ast::StoreSlice::new_mut(items),
+                                is_single_line: true,
+                            },
+                            bun_ast::Loc::EMPTY,
+                        ));
+                    } else if default_is_namespace {
                         // "export default exports_foo;"
                         stmts.push(Stmt::alloc(
                             S::ExportDefault {

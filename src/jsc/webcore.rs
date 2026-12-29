@@ -8,9 +8,7 @@ mod abort_controller;
 pub use abort_controller::AbortController;
 #[path = "webcore/AbortSignal.rs"]
 mod abort_signal;
-pub use abort_signal::{
-    AbortReason, AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal,
-};
+pub use abort_signal::{AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal};
 pub(crate) use abort_signal::{WeakAbortSignal, create_common_reason};
 #[path = "webcore/active_object.rs"]
 mod active_object;
@@ -50,7 +48,7 @@ pub mod fetch_headers;
 pub use fetch_headers::{Headers, HeadersIterator};
 #[path = "webcore/GlobalScope.rs"]
 pub(crate) mod global_scope;
-pub use global_scope::GlobalScope;
+pub use global_scope::{GlobalScope, SqlCallback};
 #[path = "webcore/HTTPHeaderName.rs"]
 mod http_header_name;
 pub use http_header_name::HTTPHeaderName;
@@ -86,6 +84,10 @@ pub use performance_observer::{
 };
 #[path = "webcore/structured_clone.rs"]
 pub mod structured_clone;
+#[path = "webcore/subtle_crypto.rs"]
+pub(crate) mod subtle_crypto;
+pub use subtle_crypto::{CryptoKey, SubtleCrypto};
+
 #[path = "webcore/transfer_list.rs"]
 mod transfer_list;
 #[path = "webcore/URLSearchParams.rs"]

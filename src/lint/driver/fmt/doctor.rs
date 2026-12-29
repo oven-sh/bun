@@ -6,9 +6,10 @@ use crate::doctor::{
     How, Kinds, Modules, Need, Packages, is_for_formatting, sorted, texts, write_count, write_notes,
 };
 use crate::paths;
-use crate::print_config::{object, text, write_indented};
+use crate::print_config::write_indented;
 use crate::run::{Fatal, Pool};
 use bstr::BStr;
+use bun_lint::json::{object, text};
 use bun_lint::options::Json;
 use bun_threading::Guarded;
 use std::io::Write;

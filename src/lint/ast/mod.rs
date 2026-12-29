@@ -403,6 +403,12 @@ impl<'a> File<'a> {
         self.hir.text.get(span.range()).unwrap_or_default()
     }
 
+    /// The token that starts at `start`, within the limits of [`token_len`](crate::tokens::token_len).
+    pub(crate) fn token_span(&self, start: u32) -> Span {
+        let rest = self.text().get(start as usize..).unwrap_or_default();
+        Span::new(start, start + crate::tokens::token_len(rest) as u32)
+    }
+
     /// `.js`, `.jsx`, `.mjs`, `.cjs`
     #[inline]
     pub fn is_javascript(&self) -> bool {

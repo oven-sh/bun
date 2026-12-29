@@ -1,2 +1,0 @@
-[bun_bundler]
-"tested_then_asserted:src/bundler/aot/data_values.rs" = 1

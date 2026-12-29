@@ -492,6 +492,8 @@ pub struct DeferredImportNamespace {
 pub enum SkipTypeParameterResult {
     DidNotSkipAnything,
     CouldBeTypeCast,
+    /// `<T, U>` is no cast, but can belong to a call: `async<T, U>(x)`.
+    CouldBeTypeArguments,
     DefinitelyTypeParameters,
 }
 
@@ -860,14 +862,52 @@ impl From<js_ast::AssignTarget> for UsedAs {
     }
 }
 
+/// Which calls of "x" are removed. Set by `--drop`, and by the methods of `import.meta.hot` when HMR is off.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DroppedCalls {
+    #[default]
+    None,
+    /// "x()", "x.a()", "x.a.b()" and "x[a]()"
+    All,
+    /// "x()", "x.call()" and "x.apply()"
+    Own,
+}
+
+impl DroppedCalls {
+    #[inline]
+    pub(crate) fn of_property(self, name: &[u8]) -> Self {
+        match (self, name) {
+            (Self::All, _) | (Self::Own, b"call" | b"apply") => self,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn of_computed_property(self, key: &Expr) -> Self {
+        match (self, key.data) {
+            // A name that is not ASCII
+            (Self::All, js_ast::ExprData::EString(_)) => self,
+            (Self::All, _) => Self::Own,
+            _ => Self::None,
+        }
+    }
+}
+
+/// What a define replaced, where that matters to the parent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Substituted {
+    #[default]
+    None,
+    PropertyAccess,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    NameWithPath,
+}
+
 /// What a visited expression tells its parent.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExprOut {
-    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
-    /// `import.meta.hot` when HMR is off.
-    pub(crate) call_must_be_replaced_with_undefined: bool,
-    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
-    pub(crate) is_defined_as_property_access: bool,
+    pub(crate) dropped_calls: DroppedCalls,
+    pub(crate) substituted: Substituted,
 }
 
 /// This function exists to tie all of these checks together in one place
@@ -930,6 +970,7 @@ pub struct InvalidLoc {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum InvalidLocTag {
     Spread,
+    RestInitializer,
     Parentheses,
     Getter,
     Setter,
@@ -943,6 +984,7 @@ impl InvalidLoc {
     pub(crate) fn add_error(self, log: &bun_ast::Log, source: &bun_ast::Source) {
         let text: &'static [u8] = match self.kind {
             InvalidLocTag::Spread => b"Unexpected trailing comma after rest element",
+            InvalidLocTag::RestInitializer => b"A rest argument cannot have a default initializer",
             InvalidLocTag::Parentheses => b"Unexpected parentheses in binding pattern",
             InvalidLocTag::Getter => b"Unexpected getter in binding pattern",
             InvalidLocTag::Setter => b"Unexpected setter in binding pattern",
@@ -1026,7 +1068,10 @@ impl SymbolSet {
 pub struct ParenExprOpts {
     pub(crate) is_async: bool,
     pub(crate) force_arrow_fn: bool,
-    pub(crate) is_after_question_and_before_colon: bool,
+    /// Of the expression that starts with these parentheses.
+    pub(crate) flags: js_ast::expr::EFlags,
+    /// `<T>(`: tsc never decides this head at first sight.
+    pub(crate) after_type_parameters: bool,
 }
 
 #[repr(u8)]
@@ -1111,6 +1156,7 @@ pub struct FnOrArrowDataVisit {
     /// Since the start of the innermost "try" statement.
     pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
+    pub(crate) has_block_function_named_arguments: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside
     /// a try/catch statement. The assumption is that the try/catch statement is
@@ -1151,6 +1197,8 @@ pub struct DeferredErrors {
 
     /// This is an error for arrow functions
     pub(crate) invalid_parens: Option<bun_ast::Loc>,
+    /// Parentheses, a cast, `!` or type arguments stood around an item and left no node. A parameter of an arrow function has none of these.
+    pub(crate) has_erased_syntax: bool,
 }
 
 impl DeferredErrors {
@@ -1162,6 +1210,7 @@ impl DeferredErrors {
             .invalid_expr_after_question
             .or(to.invalid_expr_after_question);
         to.invalid_parens = self.invalid_parens.or(to.invalid_parens);
+        to.has_erased_syntax |= self.has_erased_syntax;
     }
 }
 
@@ -1771,7 +1820,7 @@ impl ReactRefresh {
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408
     pub(crate) fn is_hook_name(id: &[u8]) -> bool {
-        id.len() >= 4 && id.starts_with(b"use") && id[3].is_ascii_uppercase()
+        matches!(id, [b'u', b's', b'e', b'A'..=b'Z', ..])
     }
 }
 

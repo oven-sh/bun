@@ -20,6 +20,7 @@ pub use runtime::{
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateMembers, PrivateName,
     PrivateNameId, RuntimeBindOptions, RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn,
     StoreKind, SymbolStore, has_mapped_arguments, has_simple_parameter_list, is_among_parameters,
+    is_condition_or_unused,
 };
 pub use static_referent::{
     LinkedBinding, LoadedValue, MemberStores, NamespaceReferent, ReferentCertainty,

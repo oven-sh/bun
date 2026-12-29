@@ -225,6 +225,40 @@ impl Default for TSConfigJSON {
     }
 }
 
+impl PartialEq for TSConfigJSON {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            abs_path,
+            base_url,
+            base_url_for_paths,
+            extends,
+            paths,
+            jsx,
+            jsx_flags,
+            jsx_files,
+            preserve_imports_not_used_as_values,
+            emit_decorator_metadata,
+            experimental_decorators,
+            use_define_for_class_fields,
+            has_compiler_options,
+        } = self;
+        *abs_path == other.abs_path
+            && *base_url == other.base_url
+            && *base_url_for_paths == other.base_url_for_paths
+            && *extends == other.extends
+            && paths.keys() == other.paths.keys()
+            && paths.values() == other.paths.values()
+            && *jsx == other.jsx
+            && *jsx_flags == other.jsx_flags
+            && *jsx_files == other.jsx_files
+            && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
+            && *emit_decorator_metadata == other.emit_decorator_metadata
+            && *experimental_decorators == other.experimental_decorators
+            && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *has_compiler_options == other.has_compiler_options
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImportsNotUsedAsValue {
     Preserve,
@@ -874,29 +908,20 @@ impl TSConfigJSON {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
-        let c0: u8;
-        let c1: u8;
-        let c2: u8;
-        let n = text.len();
-
-        match n {
-            0 => {
+        let (c0, c1, c2) = match *text {
+            [] => {
                 return false;
             }
             // Relative "." or ".."
-            1 => {
-                return text[0] == b'.';
+            [c0] => {
+                return c0 == b'.';
             }
             // "..", ".\", "./"
-            2 => {
-                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            [c0, c1] => {
+                return c0 == b'.' && (c1 == b'.' || c1 == b'\\' || c1 == b'/');
             }
-            _ => {
-                c0 = text[0];
-                c1 = text[1];
-                c2 = text[2];
-            }
-        }
+            [c0, c1, c2, ..] => (c0, c1, c2),
+        };
 
         // Relative "./" or "../" or ".\\" or "..\\"
         if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
@@ -932,4 +957,35 @@ impl TSConfigJSON {
 
     // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box
     // frees the allocation. No explicit Drop needed.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_field_tells_two_configs_apart() {
+        let changes: [fn(&mut TSConfigJSON); 13] = [
+            |it| it.abs_path = Box::from(*b"a"),
+            |it| it.base_url = Box::from(*b"a"),
+            |it| it.base_url_for_paths = Box::from(*b"a"),
+            |it| it.extends = Box::from(*b"a"),
+            |it| it.paths.put(Box::from(*b"a"), Vec::new()),
+            |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
+            |it| it.jsx_flags = JsxField::Factory.into(),
+            |it| it.jsx_files.push(Default::default()),
+            |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.emit_decorator_metadata = Some(true),
+            |it| it.experimental_decorators = Some(true),
+            |it| it.use_define_for_class_fields = Some(true),
+            |it| it.has_compiler_options = true,
+        ];
+        for change in changes {
+            let (mut a, mut b) = (TSConfigJSON::default(), TSConfigJSON::default());
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert!(a == b);
+        }
+    }
 }

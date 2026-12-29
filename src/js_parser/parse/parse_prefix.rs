@@ -43,7 +43,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(p.new_expr(E::Super {}, loc))
     }
 
-    fn pfx_t_open_paren(p: &mut Self, level: Level, flags: EFlags) -> PResult<Expr> {
+    fn pfx_t_open_paren(
+        p: &mut Self,
+        level: Level,
+        errors: Option<&mut DeferredErrors>,
+        flags: EFlags,
+    ) -> PResult<Expr> {
         let loc = p.lexer.loc();
         p.lexer.next()?;
 
@@ -61,11 +66,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(value);
         }
 
+        if Self::IS_TYPESCRIPT_ENABLED
+            && let Some(errors) = errors
+        {
+            errors.has_erased_syntax = true;
+        }
         p.parse_paren_expr(
             loc,
             level,
             ParenExprOpts {
-                is_after_question_and_before_colon: flags == EFlags::AfterQuestionAndBeforeColon,
+                flags,
                 ..Default::default()
             },
         )
@@ -179,6 +189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 name_range;
                         }
 
+                        p.lexer.record_operator(loc);
                         let value = p.parse_expr(Level::Prefix)?;
                         if p.lexer.token == T::TAsteriskAsterisk {
                             p.lexer.unexpected()?;
@@ -272,11 +283,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 needs_async_loc: loc,
                 ..Default::default()
             };
-            let arrow_result = p.parse_arrow_body(
-                args,
-                &mut fn_or_arrow_data,
-                flags == EFlags::AfterQuestionAndBeforeColon,
-            );
+            let arrow_result = p.parse_arrow_body(args, &mut fn_or_arrow_data, flags);
             p.pop_scope();
             return Ok(p.new_expr(arrow_result?, loc));
         }
@@ -768,7 +775,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Is this a binding pattern?
         if p.will_need_binding_pattern() {
-            // noop
+            if Self::IS_TYPESCRIPT_ENABLED
+                && let Some(errors) = errors
+            {
+                errors.has_erased_syntax |= self_errors.has_erased_syntax;
+            }
         } else if let Some(errors) = errors {
             // In this case, we can't distinguish between the two yet
             self_errors.merge_into(errors);
@@ -855,6 +866,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.will_need_binding_pattern() {
             // Is this a binding pattern?
+            if Self::IS_TYPESCRIPT_ENABLED
+                && let Some(errors) = errors
+            {
+                errors.has_erased_syntax |= self_errors.has_erased_syntax;
+            }
         } else if let Some(errors) = errors {
             // In this case, we can't distinguish between the two yet
             self_errors.merge_into(errors);
@@ -880,7 +896,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn pfx_t_less_than(
         p: &mut Self,
         level: Level,
-        errors: Option<&mut DeferredErrors>,
+        mut errors: Option<&mut DeferredErrors>,
         flags: EFlags,
     ) -> PResult<Expr> {
         let loc = p.lexer.loc();
@@ -947,6 +963,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if Self::IS_TYPESCRIPT_ENABLED {
             // This is either an old-style type cast or a generic lambda function
+            if let Some(errors) = errors.as_deref_mut() {
+                errors.has_erased_syntax = true;
+            }
 
             // "<T>(x)"
             // "<T>(x) => {}"
@@ -958,8 +977,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc,
                         level,
                         ParenExprOpts {
-                            force_arrow_fn: result
-                                == SkipTypeParameterResult::DefinitelyTypeParameters,
+                            force_arrow_fn: result != SkipTypeParameterResult::CouldBeTypeCast,
+                            flags,
+                            after_type_parameters: true,
                             ..Default::default()
                         },
                     );
@@ -970,7 +990,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
             p.lexer.expect_greater_than::<false>()?;
-            return p.parse_prefix(level, errors, flags);
+            // A decorator keeps its flag. At its level no ":" is a return type.
+            let operand_flags = if flags == EFlags::TsDecorator {
+                flags
+            } else {
+                EFlags::TsCastOperand
+            };
+            return p.parse_prefix(level, errors, operand_flags);
         }
 
         p.lexer.unexpected()?;
@@ -989,7 +1015,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parse_prefix(
         &mut self,
         level: Level,
-        errors: Option<&mut DeferredErrors>,
+        mut errors: Option<&mut DeferredErrors>,
         flags: EFlags,
     ) -> PResult<Expr> {
         let p = self;
@@ -999,10 +1025,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             T::TLessThan => Self::pfx_t_less_than(p, level, errors, flags),
             T::TImport => Self::pfx_t_import(p, level),
             T::TOpenParen => {
-                if let Some(errors) = errors {
+                if let Some(errors) = errors.as_deref_mut() {
                     errors.invalid_parens = Some(p.lexer.loc());
                 }
-                Self::pfx_t_open_paren(p, level, flags)
+                Self::pfx_t_open_paren(p, level, errors, flags)
             }
             T::TPrivateIdentifier => Self::pfx_t_private_identifier(p, level),
             T::TIdentifier => Self::pfx_t_identifier(p, level, flags),

@@ -22,6 +22,7 @@ use bun_sema::import_sites::{
 use bun_sema::program::{FileId, Files, has_unread_options};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema_driver::host::to_native;
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::id::{BuiltinId, RuntimeModule};
@@ -550,7 +551,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let ModuleRef::External { specifier, .. } = module
             && self.file.inputs.modules.external_kind(module) == Some(ExternalKind::HostValue)
         {
-            let specifier = self.file.intern_atom(specifier);
+            let specifier = to_native(self.file.queries.atom_bytes(specifier)).to_vec();
+            let specifier = self.file.intern_bytes(&specifier);
             let specifier = self.builder.string(specifier);
             let referrer = self.file.module_id();
             return self

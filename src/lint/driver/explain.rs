@@ -4,13 +4,14 @@
 //! file that is embedded in the executable, compressed. Only these two flags read it.
 
 use crate::format::oxlint::plugin as scope_in_oxlint;
-use crate::print_config::{object, text, write_indented};
+use crate::print_config::write_indented;
 use crate::run::Environment;
 use crate::{configs, native};
 use bstr::BStr;
 use bun_core::fmt::TerminalHyperlink;
 use bun_core::strings;
 use bun_lint::context::Severity;
+use bun_lint::json::{object, text};
 use bun_lint::linter::{FileConfig, Registry, schema_and_defaults};
 use bun_lint::options::Json;
 use bun_lint::rule::{Fixable, Kind, Meta, Plugin, Suggestions};

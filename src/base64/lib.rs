@@ -2,6 +2,7 @@
 
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 pub use bun_simdutf_sys::simdutf::base64::Alphabet;
+use bun_simdutf_sys::simdutf::base64::DecodeError;
 use bun_simdutf_sys::simdutf::{self, SIMDUTFResult};
 
 // ASCII control codes used in the ignore set below.
@@ -40,16 +41,14 @@ fn decode_buf(
     mut destination: BorrowedCursor<'_, u8>,
     source: &[u8],
 ) -> Result<(), zig_base64::Error> {
-    let result = simdutf::base64::decode(source, destination.reborrow(), Alphabet::Standard);
-
-    if !result.is_successful() {
+    match simdutf::base64::decode(source, destination.reborrow(), Alphabet::Standard) {
+        Ok(()) => Ok(()),
         // The input does not follow the WHATWG forgiving-base64 specification
         // https://infra.spec.whatwg.org/#forgiving-base64-decode
         // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/src/string_bytes.cc#L359
-        return MIXED_DECODER.decode(destination, source);
+        Err(DecodeError::Invalid) => MIXED_DECODER.decode(destination, source),
+        Err(DecodeError::NoRoomFor(rest)) => MIXED_DECODER.decode(destination, rest),
     }
-
-    Ok(())
 }
 
 /// Destination size that lets [`decode_lenient`] decode an input of
@@ -75,8 +74,8 @@ pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet)
     // Fast path: the common case is strictly valid base64 for the requested
     // alphabet (possibly with whitespace and padding), which simdutf decodes
     // with its fastest kernel. This is the same first attempt Node.js makes.
-    if !simdutf::base64::decode(source, destination.unfilled(), alphabet).is_successful() {
-        decode_lenient_fallback(destination.unfilled(), source);
+    if let Err(error) = simdutf::base64::decode(source, destination.unfilled(), alphabet) {
+        decode_lenient_fallback(destination.unfilled(), source, error);
     }
     destination.len()
 }
@@ -87,12 +86,22 @@ pub fn decode_lenient_buf(
     source: &[u8],
     alphabet: Alphabet,
 ) {
-    if !simdutf::base64::decode(source, destination.reborrow(), alphabet).is_successful() {
-        decode_lenient_fallback(destination, source);
+    if let Err(error) = simdutf::base64::decode(source, destination.reborrow(), alphabet) {
+        decode_lenient_fallback(destination, source, error);
     }
 }
 
-fn decode_lenient_fallback(mut destination: BorrowedCursor<'_, u8>, source: &[u8]) {
+// Out of line, it costs an invalid input 20 instructions.
+#[inline(always)]
+fn decode_lenient_fallback(
+    mut destination: BorrowedCursor<'_, u8>,
+    source: &[u8],
+    error: DecodeError<'_>,
+) {
+    if let DecodeError::NoRoomFor(rest) = error {
+        return decode_what_fits(destination, rest);
+    }
+
     // simdutf only honors the accept-garbage stop-at-'=' rule when the
     // destination can hold the worst-case decode; with a smaller destination
     // (e.g. `buf.write` into a short buffer) it switches to a chunked strategy
@@ -107,12 +116,15 @@ fn decode_lenient_fallback(mut destination: BorrowedCursor<'_, u8>, source: &[u8
         source
     };
 
-    if simdutf::base64::decode_lenient(source, destination.reborrow()).is_successful() {
-        return;
+    match simdutf::base64::decode_lenient(source, destination.reborrow()) {
+        Ok(()) => {}
+        Err(DecodeError::Invalid) => decode_what_fits(destination, source),
+        Err(DecodeError::NoRoomFor(rest)) => decode_what_fits(destination, rest),
     }
+}
 
-    // The decoded data does not fit in `destination`: fall back to the scalar
-    // decoder, which fills `destination` and stops.
+/// The scalar decoder fills `destination` and stops.
+fn decode_what_fits(destination: BorrowedCursor<'_, u8>, source: &[u8]) {
     let _ = MIXED_DECODER.decode(destination, source);
 }
 
@@ -134,12 +146,10 @@ pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
 pub fn decode_forgiving_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
     let len = decode_lenient_len(input.len());
     let mut dest = Vec::with_capacity(len);
-    let result = append_with(&mut dest, len, |spare| {
+    append_with(&mut dest, len, |spare| {
         simdutf::base64::decode(input, spare, Alphabet::Standard)
-    });
-    if !result.is_successful() {
-        return Err(DecodeAllocError::DecodingFailed);
-    }
+    })
+    .map_err(|_| DecodeAllocError::DecodingFailed)?;
     Ok(dest)
 }
 
@@ -1009,11 +1019,7 @@ pub fn wyhash_url_safe<'a>(
 
     let base64_encoded_hash = &slice_to_write[0..base64_encoded_hash_len];
 
-    if at_start
-        && !base64_encoded_hash.is_empty()
-        && base64_encoded_hash[0] >= b'0'
-        && base64_encoded_hash[0] <= b'9'
-    {
+    if at_start && matches!(base64_encoded_hash, [b'0'..=b'9', ..]) {
         // Overlapping copy, dest > src → copy_within.
         slice_to_write.copy_within(0..base64_encoded_hash_len, 1);
         slice_to_write[0] = b'_';

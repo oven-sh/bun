@@ -1,2 +1,0 @@
-[bun_runtime]
-"duplicate_body:src/runtime/node/node_fs.rs" = 1

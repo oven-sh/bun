@@ -488,14 +488,10 @@ fn returns_test_runner_object(builtin: BuiltinId) -> bool {
     builtin == table::canonical_id(BuiltinId::BunJest)
 }
 
-fn mocks_modules(builtin: BuiltinId) -> bool {
-    let mut members = table::members(builtin).iter();
-    builtin == table::canonical_id(BuiltinId::BunTestMock)
-        || members.any(|&member| table::resets_modules(member))
-}
-
 fn leads_to_mocks(builtin: BuiltinId) -> bool {
-    builtin == test_runner_object() || returns_test_runner_object(builtin) || mocks_modules(builtin)
+    builtin == test_runner_object()
+        || returns_test_runner_object(builtin)
+        || table::mocks_modules(builtin)
 }
 
 const MEMBERS_THAT_LEAVE_MODULES_ALONE: [&[u8]; 30] = [

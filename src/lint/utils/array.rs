@@ -78,10 +78,10 @@ fn binary_insertion_sort(run: &mut [u32], sorted: usize, is_before: IsBefore) {
 /// `CountAndMakeRun`: the number of items at the start of `rest` that ascend, or that descend and
 /// get reversed.
 fn count_and_make_run(rest: &mut [u32], is_before: IsBefore) -> usize {
-    if rest.len() < 2 {
+    let [first, second, ..] = *rest else {
         return rest.len();
-    }
-    let is_descending = is_before(rest[1], rest[0]);
+    };
+    let is_descending = is_before(second, first);
     let mut length = 2;
     while length < rest.len() && is_before(rest[length], rest[length - 1]) == is_descending {
         length += 1;

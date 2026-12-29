@@ -18,6 +18,7 @@ use super::rc::strings_of;
 use super::{Config, ConfigObject, GlobalIgnores, eslint8, presets};
 use crate::context::Severity;
 use crate::js_plugin;
+use crate::json::{object, text};
 use crate::language::{ConfigFlavor, Global};
 use crate::linter::directives::CommentKind;
 use crate::linter::message::{RuleId, write_js_string};
@@ -99,15 +100,6 @@ const DEFAULT_PATTERNS: [&[u8]; 1] = [b"/**/node_modules/*"];
 
 /// The name of the element built from the command-line flags.
 const COMMAND_LINE: &[u8] = b"CLIOptions";
-
-fn object(entries: Vec<(&[u8], Json)>) -> Json {
-    let entries = entries.into_iter();
-    Json::Object(entries.map(|(key, value)| (key.to_vec(), value)).collect())
-}
-
-fn text(text: &[u8]) -> Json {
-    Json::String(text.to_vec())
-}
 
 fn put(json: &mut Json, key: &[u8], value: Json) {
     if !matches!(json, Json::Object(_)) {

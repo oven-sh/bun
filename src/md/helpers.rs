@@ -431,6 +431,23 @@ pub fn decode_entity_to_utf8<'a>(entity_text: &[u8], out: &'a mut [u8; 8]) -> Op
     None
 }
 
+/// Slice the language token out of a fenced-code info string.
+#[inline]
+pub fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
+    let mut lang_end: u32 = info_beg;
+    while (lang_end as usize) < src_text.len() {
+        let c = src_text[lang_end as usize];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            break;
+        }
+        lang_end += 1;
+    }
+    if lang_end > info_beg {
+        return &src_text[info_beg as usize..lang_end as usize];
+    }
+    b""
+}
+
 /// Generate a GitHub-compatible slug from text content.
 /// Modifies text_buf in-place. Uses slug_counts for -N deduplication.
 pub(crate) fn generate_slug<'a>(

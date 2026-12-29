@@ -90,6 +90,8 @@ Isolating every file is how Jest and Vitest behave by default. It makes "passes 
 
 To keep that cost low, Bun caches transpiled source and bytecode at the process level and shares them across globals. The second file to import a module skips reading, transpiling and parsing it and goes straight to evaluation. Only the module's top-level code runs again.
 
+If a test writes a module and imports it, and a later test file writes it again and imports it, the later file gets the first text, as it does without `--isolate`. Call `vi.resetModules()` before you import a file that has changed. JSON files aren't cached, so with `--isolate` every test file reads them anew.
+
 Without `--isolate` (the default), all files share one global and one module registry. That is the fastest mode and is fine for suites whose files don't leak state into each other.
 
 ### `--isolate=modules`

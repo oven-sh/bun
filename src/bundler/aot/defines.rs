@@ -132,6 +132,9 @@ fn define_value<'s>(
         [b"Infinity"] => DefineValue::Constant(Constant::Number(f64::INFINITY)),
         [b"null"] => DefineValue::Constant(Constant::Null),
         [b"undefined"] => DefineValue::Constant(Constant::Undefined),
+        [b"this" | NAME_OF_IMPORT_META] => {
+            DefineValue::Syntax(intern_slice(parts.into_iter(), arena, atoms))
+        }
         _ => DefineValue::GlobalPath(intern_slice(parts.into_iter(), arena, atoms)),
     })
 }

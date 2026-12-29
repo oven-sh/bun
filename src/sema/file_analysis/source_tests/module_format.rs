@@ -86,7 +86,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"function f() { "use strict"; }"#, Esm),
     ("a.js", r#"if (false) require("a");"#, Esm),
     ("a.js", r#"function f(require) { require("a"); }"#, Esm),
-    ("a.js", r#"module.require("a");"#, Esm),
+    ("a.js", r#"module.require("a");"#, CommonJs),
     ("a.js", r#"require("a");"#, CommonJs),
     ("a.js", r#"__dirname;"#, CommonJs),
     ("a.js", r#"__filename;"#, CommonJs),
@@ -708,7 +708,7 @@ const FORMATS_WITH_BUILD_FACTS: &[(&str, &str, ModuleFormat)] = &[
         r#"if (process.platform === "win32") require("a");"#,
         CommonJs,
     ),
-    ("a.js", r#"if (!Bun) module.require("a");"#, Esm),
+    ("a.js", r#"if (!Bun) module.require("a");"#, CommonJs),
     ("a.js", r#"if (!Bun) { if (false) require("a"); }"#, Esm),
     ("a.js", r#"if (Bun && false) require("a");"#, Esm),
     ("a.js", r#"if (false && Bun) require("a");"#, Esm),
@@ -1478,7 +1478,7 @@ fn main_module_comparisons() {
 }
 
 #[test]
-fn module_require_is_site_without_evidence() {
+fn module_require_is_site() {
     for path in ["a.js", "a.mjs"] {
         assert_eq!(site_count(path, r#"module.require("a");"#), 1, "{path}");
     }

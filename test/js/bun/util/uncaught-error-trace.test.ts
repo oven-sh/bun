@@ -301,3 +301,66 @@ test("kept", () => module_.exports.work(kept));`,
   expect(stderr).not.toContain("throw error;");
   expect(exitCode).toBe(1);
 });
+
+const calledInPlace = `function report(name, run) {
+  try {
+    run();
+  } catch (error) {
+    const [, caller] = error.stack.match(/:\\d+:\\d+\\)?\\n.*:(\\d+:\\d+)\\)?(?:\\n|$)/);
+    console.log(name, caller);
+  }
+}
+report("function", () => {
+  (function () {
+    throw new Error();
+  })();
+});
+report("named function", () => {
+  (function thrower() {
+    throw new Error();
+  })(1,
+     2);
+});
+report("arrow function", () => {
+  (() => {
+    throw new Error();
+  })(
+    1,
+  );
+});
+report("unary", () => {
+  !function () {
+    throw new Error();
+  }();
+});
+report("statements behind the one that throws", () => {
+  (function (it) {
+    if (it) throw new Error();
+    return it;
+  })(1);
+});
+report("tag", () => {
+  (function () {
+    throw new Error();
+  })\`x\`;
+});
+`;
+
+for (const build of [undefined, ["--target=bun"], ["--target=bun", "--minify"]]) {
+  test.concurrent(
+    `the stack of an error thrown by an immediately called function has the position of the call${build ? `: ${build.join(" ")}` : ""}`,
+    async () => {
+      using dir = tempDir("called-in-place", { "main.mjs": calledInPlace });
+      const run = async (...args: string[]) => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect(exitCode).toBe(0);
+        return stdout;
+      };
+      if (build) await run("build", ...build, "--sourcemap=linked", "main.mjs", "--outfile=out.js");
+      expect(await run(build ? "out.js" : "main.mjs")).toBe(
+        "function 12:5\nnamed function 17:5\narrow function 23:5\nunary 30:4\nstatements behind the one that throws 36:5\ntag 41:5\n",
+      );
+    },
+  );
+}

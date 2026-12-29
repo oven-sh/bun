@@ -161,7 +161,7 @@ export default b.declarations(
     },
   }),
 
-  webCoreClass("SubtleCrypto", b.cppClass("JSSubtleCrypto"), {
+  webCoreClass("SubtleCrypto", generatedClass("SubtleCrypto", "SubtleCrypto"), {
     proto: {
       ...Object.fromEntries(methodsOfSubtleCrypto.map(name => [name, b.otherwiseBy(b.generic)])),
       digest: answering(promiseOf(b.instance("ArrayBuffer"))),
@@ -275,7 +275,7 @@ export default b.declarations(
     uses: { input: [b.readsContents(), b.runs("ToPrimitive")], boundary: convertedToCharacters },
     reads: ["TypedArrayStorage", "TypedArrayElements", ...externalState],
   }),
-  // JSSubtleCrypto.cpp: it reads the members of the algorithms as the methods of crypto.subtle do.
+  // subtle_crypto/support.rs: it reads the members of the algorithms as the methods of crypto.subtle do.
   b.static("SubtleCrypto.supports", {
     ...runsCodeOfOperands,
     this: b.any,

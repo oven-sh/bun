@@ -552,6 +552,14 @@ export function parseJunitFileSuites(xml: string): Map<string, JunitFileSuite> {
   return files;
 }
 
+/** What `bun test --parallel` prints where a worker ends by a fault, on every system. */
+export function parseCrashedWorker(output: string): { status: string; file: string | undefined } | undefined {
+  const line =
+    /^error: a test worker process crashed with (.+?) (?:while running (.+)|while it was .+|during .+)\.\r?$/m;
+  const [, status, file] = line.exec(stripAnsi(output)) ?? [];
+  return status === undefined ? undefined : { status, file };
+}
+
 function getTailscale(): string {
   if (isMacOS) {
     const tailscaleApp = "/Applications/Tailscale.app/Contents/MacOS/tailscale";

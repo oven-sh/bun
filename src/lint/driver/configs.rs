@@ -22,13 +22,13 @@ use crate::cli::{Options, Override, Wildcard, merge};
 use crate::embedded::Framework;
 use crate::eslintrc::ConfigFiles;
 use crate::gitignore::{self, Files, GitIgnores, IgnoreSyntax, Like};
-use crate::print_config::object;
 use crate::run::{Environment, Fatal};
 use crate::walk::AwaitTurn;
 use crate::{Linter, eslintrc, evaluate, fs, native, paths, rulesdir};
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{Configuration, Host, Route};
+use bun_lint::json::object;
 pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
@@ -732,11 +732,13 @@ fn apply_filters(
         let mut is_found = false;
         for (_, value) in section.iter_mut().filter(|it| is_target(&it.0)) {
             is_found = true;
-            match value {
-                Json::Array(items) if !items.is_empty() && severity != Severity::Off => {
-                    items[0] = severity_name(severity);
-                }
-                value => *value = severity_name(severity),
+            if let Json::Array(items) = value
+                && let Some(first) = items.first_mut()
+                && severity != Severity::Off
+            {
+                *first = severity_name(severity);
+            } else {
+                *value = severity_name(severity);
             }
         }
         if !is_found && !key.is_empty() {

@@ -88,10 +88,6 @@
 #include "RemovableFeatures.h"
 #endif
 
-#define ENABLE_WEB_CRYPTO 1
-#define USE_OPENSSL 1
-#define HAVE_RSA_PSS 1
-
 #if OS(WINDOWS)
 #include <stdint.h>
 typedef intptr_t ssize_t;

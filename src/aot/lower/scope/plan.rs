@@ -10,9 +10,10 @@ use bun_sema::bind::{BindingStability, CodeUnit, Decl, ScopeId, SymbolId};
 use bun_sema::hir::{ExprId, FnId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::FileId;
+use bun_sema::util::find_by_key;
 
 pub(in crate::lower) use self::loop_updates::is_let_declaration;
-use super::analysis::{ArgumentsObjects, ScopeAnalysis, SlotKey, find_by_key, sort_unique};
+use super::analysis::{ArgumentsObjects, ScopeAnalysis, SlotKey, sort_unique};
 use super::lexical_owners::compute_lexical_owners;
 use super::walk::{EvalUse, ScopeWalk, walk_file};
 use super::{BindingForm, BindingRef, Placement, ScopeInput, ScopeSlot, WalkedFunctionId};

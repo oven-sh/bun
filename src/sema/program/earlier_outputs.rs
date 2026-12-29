@@ -22,6 +22,7 @@ pub struct BuildFiles {
     pub inputs: Vec<Vec<u8>>,
     /// The names of the packages that have the entry points.
     pub packages: Vec<Vec<u8>>,
+    /// `--dts` or `--library`
     pub publishes_types: bool,
 }
 
@@ -177,9 +178,7 @@ impl Files<'_> {
 
         let options = self.options;
         let loaded = self.by_path.get(&source);
-        let is_in_project = loaded.is_some()
-            || options.roots_read_when_named.contains(&source)
-            || options.is_source_of_referenced_project(&source);
+        let is_in_project = loaded.is_some() || options.is_source_of_referenced_project(&source);
         let is_own = match (is_in_project, self.is_among_outputs(path)) {
             _ if loaded == Some(file) => false,
             (true, true) => true,

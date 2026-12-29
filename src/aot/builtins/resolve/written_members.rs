@@ -133,12 +133,6 @@ fn is_test_hook(id: BuiltinId) -> bool {
             .contains(&Some(table::entry(id).name))
 }
 
-fn mocks_modules(object: BuiltinId) -> bool {
-    let mut members = table::members(object).iter();
-    object == table::canonical_id(BuiltinId::BunTestMock)
-        || members.any(|&member| table::resets_modules(member))
-}
-
 pub(super) fn writes_on_first_operand(function: BuiltinId) -> bool {
     matches!(
         find_writer(function),
@@ -186,7 +180,8 @@ fn find_writer(function: BuiltinId) -> Option<Writer> {
                 Writer::SystemTime
             } else if names.isolate_modules.contains(&name) {
                 Writer::LoadedModules
-            } else if names.mock_module.contains(&name) && holder.is_some_and(mocks_modules) {
+            } else if names.mock_module.contains(&name) && holder.is_some_and(table::mocks_modules)
+            {
                 Writer::MockedModules
             } else {
                 return None;
@@ -392,7 +387,7 @@ impl WritesFound {
                 continue;
             }
             self.runner_objects_out_of_sight.push(reached);
-            self.hands_mock_on |= mocks_modules(reached);
+            self.hands_mock_on |= table::mocks_modules(reached);
             if holds_matchers {
                 self.note_writer_out_of_sight(Writer::Matchers);
                 continue;

@@ -2,6 +2,7 @@ import { escapeHTML } from "bun" with { type: "macro" };
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, symlinkSync } from "node:fs";
+import { SourceMap, type SourceMapping } from "node:module";
 import path from "node:path";
 import defaultMacro, {
   addStrings,
@@ -401,6 +402,40 @@ test.concurrent("the JSON of a Blob or Response is still inlined after a later m
   expect(result).toEqual({ lines: ["4096a,4096b,4096c,4096d,4096e,4096f"], stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a string in the JSON of a Response is folded by its code units", async () => {
+  const result = await run({
+    "m.ts": `export const parts = () => Response.json({ e: "éa", lead: "\\ud83d", trail: "\\ude00" });`,
+    "index.ts": `
+      import { parts } from "./m.ts" with { type: "macro" };
+      const { e, lead, trail } = parts();
+      console.log((e + "!").length, e.charCodeAt(2), lead + trail === "😀");
+    `,
+  });
+  expect(result).toEqual({ lines: ["3 NaN true"], stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a macro gets the string that the program has", async () => {
+  const result = await run({
+    "m.ts": `
+      const json = Buffer.from('{"cut":"a\\xE2\\x82b","end":"\\xE2\\x82","rest":"\\xAC","empty":""}', "latin1");
+      export const parts = () => new Blob([json], { type: "application/json" });
+      export const units = text => escape(text);
+    `,
+    "index.ts": `
+      import { parts, units } from "./m.ts" with { type: "macro" };
+      const { cut, end, rest, empty } = parts();
+      console.log(units(cut), escape(cut));
+      console.log(units(end + rest), escape(end + rest));
+      console.log(units(empty + cut), units(empty + "x"), units(empty + empty) === "");
+    `,
+  });
+  expect(result).toEqual({
+    lines: ["a%uFFFDb a%uFFFDb", "%uFFFD%uFFFD %uFFFD%uFFFD", "a%uFFFDb x true"],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Both parse an empty JSON document. A Worker parses the defines again.
 test.concurrent("a macro that returns an empty JSON Blob doesn't change what an empty --define is", async () => {
   using dir = tempDir("macro-empty-json", {
@@ -425,6 +460,45 @@ test.concurrent("a macro that returns an empty JSON Blob doesn't change what an 
     stderr: "",
     exitCode: 0,
   });
+});
+
+test.concurrent("the JSON that a macro returns is mapped to the call", async () => {
+  const lines = [
+    `import { json } from "./m.ts" with { type: "macro" };`,
+    `console.log(json());`,
+    `console.log("end");`,
+  ];
+  using dir = tempDir("macro-json-source-map", {
+    "m.ts": `export const json = () => Response.json({ first: [1, { second: "value" }], third: null });`,
+    "index.ts": lines.join("\n") + "\n",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "index.ts", "--sourcemap=external", "--outdir=out"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  expect(await proc.exited).toBe(0);
+  const code = await Bun.file(path.join(String(dir), "out", "index.js")).text();
+  const map = new SourceMap(await Bun.file(path.join(String(dir), "out", "index.js.map")).json());
+  const positions = ["first", "1", "second", "value", "third", "null"].map(word => {
+    const before = code.slice(0, code.indexOf(word)).split("\n");
+    const { originalLine, originalColumn } = map.findEntry(before.length - 1, before.at(-1)!.length) as SourceMapping;
+    return [originalLine, originalColumn];
+  });
+  expect(positions).toEqual(Array(6).fill([1, lines[1].indexOf("json")]));
+});
+
+test.concurrent("a macro can return JSON that is longer than a file whose last line is not ASCII", async () => {
+  using dir = tempDir("macro-json-longer-than-file", {
+    "m.ts": `export const json = () => Response.json(Array.from({ length: 200 }, (_, i) => i));`,
+    "index.ts": `import { json } from "./m.ts" with { type: "macro" };\nconsole.log(json().at(-1), "é");`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.ts"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toEndWith("199 é\n");
+  expect(exitCode).toBe(0);
 });
 
 // The classification follows the MIME essence, not the category table the runtime uses for blob types:

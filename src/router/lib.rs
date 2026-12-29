@@ -691,8 +691,9 @@ impl Route {
         };
 
         // The closure runs under the per-entry mutex, like every other write to a cached `Entry`.
-        let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
-            let abs_path = entry.build_abs_path().ok_or(())?;
+        let mut fd_path_buf = bun_paths::path_buffer_pool::get();
+        let entry_abs_path = entry.abs_path_or_try_fill(|| {
+            let abs_path = entry.build_abs_path()?;
             let opened;
             let fd = if let Some(cached) = entry.fd().unwrap_valid() {
                 cached
@@ -709,16 +710,15 @@ impl Route {
                                 bun_core::coreutils_error_map::Described(err.name()),
                             ),
                         );
-                        return Err(());
+                        return None;
                     }
                 }
                 FileSystem::set_max_fd(opened.handle().native());
                 opened.handle()
             };
 
-            let mut fd_path_buf = bun_paths::path_buffer_pool::get();
-            let _abs = match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
-                Ok(p) => &p[..],
+            match bun_sys::get_fd_path(fd, &mut fd_path_buf) {
+                Ok(p) => Some(&p[..]),
                 Err(err) => {
                     log.add_error_fmt(
                         None,
@@ -729,19 +729,10 @@ impl Route {
                             bun_core::coreutils_error_map::Described(err.name()),
                         ),
                     );
-                    return Err(());
+                    None
                 }
-            };
-
-            Ok(Interned::from_static(
-                FileSystem::get()
-                    .dirname_store()
-                    .append(_abs)
-                    .unwrap_or_oom(),
-            ))
-        }) else {
-            return None;
-        };
+            }
+        })?;
         let abs_path = match bun_paths::to_portable(entry_abs_path.as_bytes()) {
             Cow::Borrowed(path) => path,
             Cow::Owned(path) => (FileSystem::get().dirname_store())

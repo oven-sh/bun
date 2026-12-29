@@ -578,8 +578,8 @@ describe.concurrent("backoff", () => {
       kind === failing && hit === 1 ? new Response(unfinished, { headers: { "Content-Encoding": "gzip" } }) : undefined,
     );
     using dir = project(registry.url);
-    const { lines, out, exitCode } = await install(String(dir));
-    expect(lines).toContain("Decompression error: ZlibError");
+    const { err, out, exitCode } = await install(String(dir));
+    expect(err).not.toContain("error:");
     expect(out).toContain("1 package installed");
     expect(registry.at[failing]).toHaveLength(2);
     expect(exitCode).toBe(0);

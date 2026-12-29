@@ -590,7 +590,7 @@ _bun_build_completion() {
         '*: :->file' \
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
-        '--development[Set NODE_ENV=development]' \
+        '--development[Set NODE_ENV=development. The default is production]' \
         '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
@@ -803,7 +803,7 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
-        '--development[Set NODE_ENV=development]' \
+        '--development[Set NODE_ENV=development. The default is production]' \
         '--minify[Minify syntax, whitespace and identifiers]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \
         '--tsconfig-override[Use this tsconfig.json]:tsconfig-override:_files' \

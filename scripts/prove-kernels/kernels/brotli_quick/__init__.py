@@ -225,9 +225,11 @@ class BrotliQuickParse(ParseHastily):
             Cut("size_t first = 0;", lambda s: holding(s) | periodic(s), forget=MARKS | {"period": 4}),
             Loop("i += kChunk)", lambda s: holding(s) | {"i": order(s["at"], s["i"], 1 << 32)}, up("i")),
             Cut("const size_t length = period", moved, forget=MARKS | {"first": 8}),
-            Note("at, length, state.is_barren, state", note=self.framing),
-            Cut("const bool is_apart", indexed),
+            Note("state.is_barren && is_prepared", note=self.framing),
+            Cut("at, length, state.is_barren, state", moved),
+            Cut("const ptrdiff_t dictionary_end", indexed),
             Note("const ptrdiff_t lowest", note=marking),
+            Cut("Walk(input.bytes + at, std::min", lambda s: self.padded(s, s["chunk_start"], s["chunk_size"])),
             Cut("Path *path =", ordered, forget={"count": 8}),
             Cut("if (is_sparse && from < to", chosen, forget=ghosts),
             Cut("const size_t matched", chosen, forget=ghosts),
@@ -315,7 +317,7 @@ class Compressor:
 
     def table_sizes(self, w):
         used = [If(ULT(a, w.table_count), wide((4 << b) + 128), 0) for a, b in enumerate(w.array("table_bits"))]
-        return [wide((4 << w.landmark_bits) + 128), wide((4 << w.seam_bits) + 128), *used]
+        return [*(wide((4 << it) + 128) for it in (w.prepared_bits, w.landmark_bits, w.seam_bits)), *used]
 
     def call(self, step, s, it, values):
         """With pointers to the arrays of the world."""
@@ -384,6 +386,7 @@ class Compressor:
         counts = [kept.now_commands, kept.now_literals, kept.settled_commands, kept.settled_literals]
         paused = {"nothing": And([it == 0 for it in (*counts, kept.held_distance, kept.is_ready)])}
         paused["kept tables"] = Or(w.table_count == 0, kept.table_bits == 0, And(*w.tables(ghosts, kept).values()))
+        paused["kept prepared"] = w.prepared(ghosts, kept)["prepared"]
         facts |= provided(is_paused, paused | {"kept": always(kept)["always: state"]})
         active = {"live": And(is_defined(w.state, w.state.fields), always(live)["always: state"], w.table_count != 0)}
         active["space"] = And(ULT(get("room"), WORD), always(live)["always: room"], ULT(get("parsed"), WORD))

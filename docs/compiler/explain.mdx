@@ -132,7 +132,6 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 | `--explain=guards`      | [Type guards that can fail at runtime](/compiler/debugging) |
 | `--explain=guards-json` | The same guards, one JSON object per line                   |
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
-| `--explain=allocations` | Where objects are allocated                                 |
 
 You can pass `--explain` more than once. In `Bun.build`, `compile: { explain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 

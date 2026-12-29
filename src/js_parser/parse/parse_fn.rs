@@ -208,6 +208,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
         let had_await_binding = p.has_await_binding;
 
+        p.fn_or_arrow_data_parse.await_is_undecided = false;
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
         } else {
@@ -223,9 +224,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Don't suggest inserting "async" before anything if "await" is found
         p.fn_or_arrow_data_parse.needs_async_loc = bun_ast::Loc::EMPTY;
 
-        // If "super()" is allowed in the body, it's allowed in the arguments
+        // If "this" or "super()" is allowed in the body, it's allowed in the arguments
         p.fn_or_arrow_data_parse.allow_super_call = opts.allow_super_call;
         p.fn_or_arrow_data_parse.allow_super_property = opts.allow_super_property;
+        p.fn_or_arrow_data_parse.is_this_disallowed = opts.is_this_disallowed;
 
         let mut rest_arg: bool = false;
         let mut arg_has_decorators: bool = false;
@@ -314,7 +316,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.skip_type_script_type_with_metadata(Level::Lowest)
                             })?;
                         } else {
-                            p.skip_type_script_type(Level::Lowest)?;
+                            p.skip_parameter_type(arg.loc)?;
                         }
                     } else {
                         // rest parameter is always object, leave metadata as m_none
@@ -555,7 +557,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         args: &'a mut [G::Arg],
         data: &mut FnOrArrowDataParse,
-        is_after_question_and_before_colon: bool,
+        flags: js_ast::expr::EFlags,
     ) -> Result<E::Arrow, Error> {
         let p = self;
         let arrow_loc = p.lexer.loc();
@@ -607,15 +609,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
 
         p.fn_or_arrow_data_parse = data.clone();
-        // The body of "a ? b => (c) : d => e" ends at the ":"
-        let body_flags = if is_after_question_and_before_colon {
-            js_ast::expr::EFlags::AfterQuestionAndBeforeColon
-        } else {
-            js_ast::expr::EFlags::None
-        };
         let mut expr = Expr::EMPTY;
-        match p.parse_expr_with_flags(Level::Comma, body_flags, &mut expr) {
-            Ok(()) => {}
+        // The body of an arrow function between "?" and ":" is still between them.
+        let flags = Self::carried_flags(flags);
+        let expr = match p.parse_expr_with_flags(Level::Comma, flags, &mut expr) {
+            Ok(()) => expr,
             Err(err) => {
                 // The error path returns without restoring fn_or_arrow_data_parse;
                 // only the scope pop runs.

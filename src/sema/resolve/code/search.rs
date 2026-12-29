@@ -203,8 +203,7 @@ impl<'h> Resolver<'h> {
 
     pub(crate) fn module_type_where_imported(&self, path: &[u8]) -> DeclaredModuleType {
         let of_package = self.package_module_type(path);
-        let is_contradicted = self.code_options().builds_executable
-            && of_package == DeclaredModuleType::CommonJs
+        let is_contradicted = of_package == DeclaredModuleType::CommonJs
             && self.declared_module_type(path) == DeclaredModuleType::Esm;
         match is_contradicted {
             true => DeclaredModuleType::Unknown,

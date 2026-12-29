@@ -164,6 +164,21 @@ inline bool isBunDefinedGetter(JSC::JSObject *getter) {
   return function && (function->isNonBoundHostFunction() || function->isBuiltinFunction());
 }
 
+// An inherited method finds the object through `this`, which a call of the export does not pass.
+inline JSC::JSValue bindInheritedMethod(JSC::JSGlobalObject *globalObject,
+                                        JSC::JSObject *object,
+                                        const JSC::Identifier &name,
+                                        JSC::JSObject *method) {
+  auto &vm = JSC::getVM(globalObject);
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  JSC::JSValue length = method->get(globalObject, vm.propertyNames->length);
+  RETURN_IF_EXCEPTION(scope, {});
+  RELEASE_AND_RETURN(scope, JSC::JSBoundFunction::create(
+      vm, globalObject, method, object, JSC::ArgList(), length.isNumber() ? length.asNumber() : 0,
+      JSC::jsString(vm, name.string()),
+      JSC::makeSource(name.string(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
+}
+
 // The lazy modules each mirror an object that already exists (the Bun object, process, the Module
 // constructor): `default` is the object and each of propertyNames is an export. An export is
 // declared without a value, so that JSC reads object[name] when something first binds to it, only
@@ -207,14 +222,8 @@ inline JSC::JSObject *exportObjectProperties(
       bool inherited = !value;
       value = object->get(globalObject, propertyName);
       RETURN_IF_EXCEPTION(scope, nullptr);
-      // An inherited method finds the object through `this`, which a call of the export does not pass.
       if (inherited && value.isCallable()) {
-        JSC::JSValue length = asObject(value)->get(globalObject, vm.propertyNames->length);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        value = JSC::JSBoundFunction::create(
-            vm, globalObject, asObject(value), object, JSC::ArgList(), length.isNumber() ? length.asNumber() : 0,
-            JSC::jsString(vm, propertyName.string()),
-            JSC::makeSource(propertyName.string(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
+        value = bindInheritedMethod(globalObject, object, propertyName, asObject(value));
         RETURN_IF_EXCEPTION(scope, nullptr);
       }
     }

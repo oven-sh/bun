@@ -50,6 +50,8 @@ impl CutCapacity {
 pub struct SlotCosts {
     pub free_slots: usize,
     pub slots_for_a_cut: usize,
+    /// For each of `cuttable_spans`: what every cut in it saves.
+    pub saved_in_span: Vec<usize>,
     /// For each of `cuttable_spans`: what a cut saves that begins where the span begins, and one that ends where it ends.
     pub saved_at_ends: Vec<[usize; 2]>,
 }
@@ -125,9 +127,10 @@ impl CutModel {
             .iter()
             .position(|span| span.contains(cut));
         let [at_start, at_end] = span.map_or([0, 0], |span| costs.saved_at_ends[span]);
-        let saved = span.map_or(0, |span| {
-            let span = self.cuttable_spans[span];
-            usize::from(cut.start == span.start) * at_start
+        let saved = span.map_or(0, |index| {
+            let span = self.cuttable_spans[index];
+            costs.saved_in_span[index]
+                + usize::from(cut.start == span.start) * at_start
                 + usize::from(cut.end == span.end) * at_end
         });
         costs.slots_for_a_cut as isize - saved as isize

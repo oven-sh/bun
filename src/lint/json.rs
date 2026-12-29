@@ -32,6 +32,23 @@ impl NestingLimit {
     }
 }
 
+// Not inlined, because the code that builds JSON calls these two over a hundred times.
+
+#[inline(never)]
+pub fn text(text: &[u8]) -> Json {
+    Json::String(text.to_vec())
+}
+
+#[inline(never)]
+pub fn object(entries: Vec<(&[u8], Json)>) -> Json {
+    Json::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_vec(), value))
+            .collect(),
+    )
+}
+
 /// Returns `None` if `text` isn't JSON.
 pub fn parse(text: &[u8]) -> Option<Json> {
     // The parser treats empty input as `{}`.

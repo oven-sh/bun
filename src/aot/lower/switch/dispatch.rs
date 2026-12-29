@@ -67,7 +67,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         default_target: BlockId,
     ) {
         let mut objects_met: SmallVec<[SymbolId; 2]> = SmallVec::new();
-        while let Some(&first) = rest.first() {
+        while let Some((&first, others)) = rest.split_first() {
             if let Some(variable) = first.read_off
                 && !objects_met.contains(&variable)
             {
@@ -86,7 +86,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let run_length = run.clone().count();
             if run_length == 0 {
                 self.emit_evaluated_test(&mut subject, first);
-                rest = &rest[1..];
+                rest = others;
             } else {
                 self.set_position(self.file.hir[first.expression].pos);
                 self.emit_constant_run(&mut subject, run);

@@ -5936,8 +5936,12 @@ describe("css tests", () => {
 
     error_test(".foo >>> .bar {width: 20px}", "ParserError::SelectorError(SelectorError::DanglingCombinator)");
     error_test(".foo /deep/ .bar {width: 20px}", "ParserError::SelectorError(SelectorError::DanglingCombinator)");
-    minify_test_with_options(".foo >>> .bar {width: 20px}", ".foo>>>.bar{width:20px}", deep_options);
-    minify_test_with_options(".foo /deep/ .bar {width: 20px}", ".foo /deep/ .bar{width:20px}", deep_options);
+    test.each([
+      [".foo >>> .bar {width: 20px}", ".foo>>>.bar{width:20px}"],
+      [".foo /deep/ .bar {width: 20px}", ".foo /deep/ .bar{width:20px}"],
+    ])("%s with DEEP_SELECTOR_COMBINATOR", (source, expected) => {
+      expect(minify_test_with_options(source, expected, deep_options)).toBe(expected);
+    });
 
     let pure_css_module_options: ParserOptions = {
       css_modules: {
@@ -8580,6 +8584,7 @@ describe("url() values compare by their text", () => {
 
 describe("skipping to a delimiter passes over whole blocks", () => {
   minify_test('@charset "utf-8" (a; b); .a { color: red }', ".a{color:red}");
+  minify_test('@charset "utf-8"\n.a { color: red } .b { color: green }', ".b{color:green}");
   minify_test(".a:is(.b % (x, .z), .c) { color: red }", ".a.c{color:red}");
   minify_test(".a:is(.c, .b % (x, .z)) { color: red }", ".a.c{color:red}");
 });
@@ -9337,6 +9342,10 @@ describe("what may follow a pseudo-element", () => {
     minify_test(".s::picker(select)::-webkit-scrollbar {width:0}", ".s::picker(select)::-webkit-scrollbar{width:0}");
     minify_test("::part(x):state(y) {color:red}", "::part(x):state(y){color:red}");
     minify_test("::part(x):dir(rtl) {color:red}", "::part(x):dir(rtl){color:red}");
+  });
+
+  describe("a rule that browsers drop is not merged with its neighbour", () => {
+    minify_test(".a:hover{color:red}.a::after:hover{color:red}", ".a:hover{color:red}.a:after:hover{color:red}");
   });
 
   describe("::marker of ::before and ::after", () => {

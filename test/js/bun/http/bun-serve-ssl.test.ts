@@ -373,8 +373,9 @@ describe("Bun.serve per-serverName client certificate policy", () => {
       refused.on("close", () => closed.resolve());
       try {
         await once(refused, "end");
-        // The kernel answers a write to a closed socket with a reset, which closes this side.
-        refused.write("x");
+        // The kernel answers a write to a closed socket with a reset. As in Node, only a later write hears of it, and closes this side.
+        const write = () => void refused.write("x", error => void (error || setImmediate(write)));
+        write();
         await closed.promise;
       } finally {
         refused.destroy();

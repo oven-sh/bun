@@ -19,7 +19,7 @@ use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
 #[cfg(windows)]
-use bun_exe_format::pe_unwind::PayloadRow;
+use bun_exe_format::pe_unwind::PayloadRows;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
@@ -924,6 +924,70 @@ mod elf {
             "The download or copy was probably interrupted. Download or install it again."
         );
         bun_core::Global::exit(1);
+    }
+
+    /// Whether the pages of `[start, end)` are known to be mapped from a file. A packer such as UPX
+    /// unpacks the executable into anonymous memory, which reads as zeros after `MADV_DONTNEED`.
+    /// Tries the first page, the last page and one page in every 2 MiB.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn is_mapped_from_file(start: usize, end: usize) -> bool {
+        let page_size = bun_alloc::page_size();
+        // Linux 4.14 and later accept `MADV_WIPEONFORK` for private anonymous memory and answer `EINVAL`
+        // for a mapped file. Any other error tells nothing.
+        let answers_einval = |page: usize| {
+            let page = page as *mut core::ffi::c_void;
+            // SAFETY: sets a mark on the mapping, and neither reads nor writes through it.
+            if unsafe { libc::madvise(page, page_size, libc::MADV_WIPEONFORK) } != 0 {
+                return bun_sys::last_errno() == libc::EINVAL;
+            }
+            // SAFETY: clears the mark again.
+            unsafe { libc::madvise(page, page_size, libc::MADV_KEEPONFORK) };
+            false
+        };
+        let Ok(anonymous) = bun_sys::Mmap::new(
+            page_size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            bun_sys::Fd::from_native(-1),
+            0,
+        ) else {
+            return false;
+        };
+        // An older kernel and gVisor answer `EINVAL` for anonymous memory too.
+        if answers_einval(anonymous.as_ptr().addr()) {
+            return every_mapping_has_an_inode(start, end).unwrap_or(false);
+        }
+        (start..end)
+            .step_by(2 << 20)
+            .chain([end - page_size])
+            .all(answers_einval)
+    }
+
+    /// Whether a file is behind every mapping in `[start, end)`. `None` if the list can't be read.
+    /// Not `/proc/self/maps`, which can crash QEMU 8.2:
+    /// <https://gitlab.com/qemu-project/qemu/-/issues/2170>
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cold]
+    fn every_mapping_has_an_inode(mut start: usize, end: usize) -> Option<bool> {
+        let maps = bun_sys::File::read_from(bun_sys::Fd::cwd(), b"/proc/thread-self/maps").ok()?;
+        for line in bun_core::strings::split(&maps, b"\n") {
+            // low-high protection offset device inode path
+            let mut fields = bun_core::strings::tokenize(line, b" ");
+            let mut range = bun_core::strings::split(fields.next()?, b"-")
+                .map(|hex| usize::from_str_radix(core::str::from_utf8(hex).ok()?, 16).ok());
+            let (low, high) = (range.next()??, range.next()??);
+            if high <= start {
+                continue;
+            }
+            if low > start || fields.nth(3)? == b"0" {
+                return Some(false);
+            }
+            if high >= end {
+                return Some(true);
+            }
+            start = high;
+        }
+        None
     }
 
     /// `MADV_WILLNEED` over `[lo, hi)`: queues page-cache readahead for the
@@ -2690,7 +2754,22 @@ pub(crate) fn inject(
         CompileTargetOs::Windows => {
             let code = find_code_range(payload);
             let bytes = payload.joined();
-            let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
+            let read = || {
+                let template = bun_sys::File::openat(Fd::cwd(), self_exe, bun_sys::O::RDONLY, 0)?;
+                // What goes behind the payload is at most a copy of the unwind table, a small part of the file.
+                const PARTS: usize = 8;
+                let size = template.get_end_pos()?;
+                let mut input_bytes = Vec::new();
+                input_bytes
+                    .try_reserve_exact(size + bytes.len() + size / PARTS)
+                    .map_err(|_| bun_sys::Error::oom())?;
+                template.read_to_end_with_array_list(
+                    &mut input_bytes,
+                    bun_sys::SizeHint::ProbablySmall,
+                )?;
+                bun_sys::Result::Ok(input_bytes)
+            };
+            let mut input_bytes = match read() {
                 Ok(b) => b,
                 Err(err) => {
                     bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
@@ -2706,7 +2785,7 @@ pub(crate) fn inject(
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }
-            let mut pe_file = match bun_pe::PEFile::init(&input_bytes) {
+            let mut pe_file = match bun_pe::PEFile::from_vec(input_bytes) {
                 Ok(f) => f,
                 Err(e) => {
                     bun_core::pretty_errorln!("Error initializing PE file: {}", e);
@@ -2724,7 +2803,6 @@ pub(crate) fn inject(
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }
-            drop(input_bytes);
 
             if let Err(err) = Syscall::set_file_offset(cloned_executable_fd, 0) {
                 bun_core::pretty_errorln!("Error seeking to start of temporary file: {}", err);
@@ -3207,15 +3285,15 @@ fn place_of_image(
 
 /// Resources that have grown move the sections behind them.
 #[cfg(windows)]
-fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
+fn write_unwind_rows(executable: &path::Path, rows: &PayloadRows) -> bool {
     let read = || {
         let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
-        bun_pe::PEFile::init(&bytes).ok()
+        bun_pe::PEFile::from_vec(bytes).ok()
     };
     let Some(mut file) = read() else {
         return false;
     };
-    match file.write_payload_row(row) {
+    match file.write_payload_rows(rows) {
         Ok(true) => {}
         unchanged => return unchanged.is_ok(),
     }
@@ -3380,8 +3458,8 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
-            let unwind_row = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
-                Ok(bytes) => PayloadRow::find(&bytes),
+            let unwind_rows = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
+                Ok(bytes) => PayloadRows::find(&bytes),
                 Err(err) => {
                     return Ok(CompileResult::fail_fmt(format_args!(
                         "failed to read {}: {}",
@@ -3404,7 +3482,7 @@ pub fn to_executable(
                     e
                 )));
             }
-            if unwind_row.is_some_and(|row| !write_unwind_row(&output_path, &row)) {
+            if unwind_rows.is_some_and(|rows| !write_unwind_rows(&output_path, &rows)) {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "Failed to update the unwind information of {}",
                     bstr::BStr::new(output_path.as_bytes())
@@ -3552,10 +3630,11 @@ impl StandaloneModuleGraph {
     }
 
     /// Hint to the kernel that the embedded source text is unlikely to be
-    /// accessed again after the entrypoint has been evaluated. The pages are
-    /// clean file-backed COW, so any later read (lazy require, stack-trace
-    /// source lookup, `Bun.embeddedFiles`) faults back in transparently from
-    /// the executable on disk. Only the contiguous source-text run written by
+    /// accessed again after the entrypoint has been evaluated. Bun does not write
+    /// to these pages, so any later read (lazy require, stack-trace source
+    /// lookup, `Bun.embeddedFiles`) faults back in transparently from the
+    /// executable on disk. On Linux and Android the hint is left out unless they
+    /// are mapped from a file. Only the contiguous source-text run written by
     /// `to_bytes` is dropped: JSC keeps decoding function bodies out of the
     /// bytecode regions for the life of the process, and dropping those turns
     /// every first call into a page fault. Only applies when running as a
@@ -3578,6 +3657,14 @@ impl StandaloneModuleGraph {
             );
             return;
         };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if !elf::is_mapped_from_file(start, end) {
+            bun_core::scoped_log!(
+                StandaloneModuleGraph,
+                "hintSourcePagesDontNeed: the source text is not known to be mapped from a file"
+            );
+            return;
+        }
 
         // This is a best-effort hint, so call libc madvise directly and
         // just log on failure rather than treating errors as fatal.

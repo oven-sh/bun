@@ -1520,6 +1520,27 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(result).toEqual({ stdout: "main\nworker\n", stderr: "", exitCode: 0 });
   });
 
+  test("a node:worker_threads worker that throws has exported by the time its parent hears of it", async () => {
+    const result = await run(
+      `const { Worker, isMainThread, workerData } = require("node:worker_threads");
+       if (isMainThread) {
+         const shared = new Int32Array(new SharedArrayBuffer(8));
+         new Worker(__filename, { workerData: shared }).on("error", () => {
+           console.log(Atomics.load(shared, 0));
+           Atomics.store(shared, 1, 1);
+           Atomics.notify(shared, 1);
+         });
+       } else {
+         // Time for the error to overtake the export, if it can.
+         const exportSlowly = () => { Atomics.wait(workerData, 1, 0, 100); Atomics.store(workerData, 0, 1); };
+         Bun.otel.start({ exporters: [{ export: exportSlowly }] });
+         Bun.otel.span("worker", () => {});
+         throw new Error("thrown");
+       }`,
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
   test.each(["process.exit(3)", `throw new Error("x")`])(
     "a worker's function exporter is called at %s",
     async ending => {

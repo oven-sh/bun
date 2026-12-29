@@ -1131,7 +1131,7 @@ where
                 if first_stylesheet_rule
                     && strings::eql_case_insensitive_ascii(name, b"charset", true)
                 {
-                    let delimiters = Delimiters::SEMICOLON | Delimiters::CLOSE_CURLY_BRACKET;
+                    let delimiters = Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET;
                     let _ = self
                         .input
                         .parse_until_after(delimiters, Parser::parse_empty);

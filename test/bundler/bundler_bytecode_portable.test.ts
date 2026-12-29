@@ -487,8 +487,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode all.js": {
           "js": "3fd14cb8a974dc1337986df74012a93f2fdaf6dedc9735591aaa51f243ab9b88",
           "jsc": {
-            "bytes": 1869688,
-            "sha256": "85b18590626f928cf130f5036b9a28fe23ccdef09f3e8cf885bf864b7ee32a16",
+            "bytes": 1878424,
+            "sha256": "4b4f4cc1d754c9ea12fc9ae96f2788e78043330645a6299ab3ec5c3926a1d63c",
           },
         },
         "bun build --bytecode big.js": {
@@ -508,8 +508,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode happy-dom/lib/index.js": {
           "js": "719c591e7a84c3b3edcd86d1c96f5c946ea5fb68621b7b2a1a82055577b7e620",
           "jsc": {
-            "bytes": 2207344,
-            "sha256": "0bec70f6bb38fe28afdd1bc464f24d1854f1766f268e4e09e07b1e7a1334f087",
+            "bytes": 2210672,
+            "sha256": "7e326cee633fd962c61f27a7e1901be4e6d869d87018d3c96a0a64c4c1b119e3",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
@@ -522,8 +522,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode libraries.js": {
           "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
           "jsc": {
-            "bytes": 20933568,
-            "sha256": "2cf37e8a27196397741606b56ff75bc0f10dd1a4529110d1cc35786a3eaf7017",
+            "bytes": 21002088,
+            "sha256": "000dfc3fe6f0cc670053e15a2c2400b362dcb5ab757e053cf26522abbaf155fe",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -557,15 +557,15 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode svelte/compiler/index.js": {
           "js": "13a72d109260dd6a6a473644f13bd7fe148dffdc92af6d394cb99b3946f61b1c",
           "jsc": {
-            "bytes": 1818000,
-            "sha256": "164f741682bdfad6d1b54ebd426d84b811d8e923d3af1e71c479a57ca8318da7",
+            "bytes": 1827360,
+            "sha256": "0014998ca859b473bdbd5e638f4c8d8921df56d439cb8ee3a399a2cebe71e6f0",
           },
         },
         "bun build --bytecode undici/index.js": {
           "js": "88f7d141b479025e4d4293690d2fc35ecba980ddd82140851c3bfffef5a6f159",
           "jsc": {
-            "bytes": 846624,
-            "sha256": "d36403faaed8f9bf2add6d23a2423acb46ca290c9618800d8c833f40760e342d",
+            "bytes": 848888,
+            "sha256": "a55319e52dbd5369e82f792146f9218256a49023f3088f0501582541faf6275d",
           },
         },
         "vm.Script big.js": {

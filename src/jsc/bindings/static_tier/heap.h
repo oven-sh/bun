@@ -684,6 +684,7 @@ INLINE u32 upper_cell_size(u32 bin) { return bin - BINS < BINS ? (cell_size(bin)
 INLINE B has_cell(u32 bin) { return state.runs[bin].free; }
 INLINE P take_from_run(u32 bin) {
   Run& run = state.runs[bin];
+  if (CHECKING && !run.free) die("a cell is taken from an empty run");
   P cell = R_P(run.first + __builtin_ctzl(run.free) * (__builtin_constant_p(bin) ? cell_size(bin) : run.size));
   // Or both terms would stay in registers.
   asm inline("" : "+r"(cell));

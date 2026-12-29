@@ -2,7 +2,7 @@
 // A long sum that cannot be written in place is only copied once something reads it. See "Ropes" in DESIGN.md.
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
-// - Flattening makes it a view, at least until the job ends. That does not collect, and leaves alone the runs that any code counts on, so it can happen wherever a string is read.
+// - Flattening makes it a view, at least until the job ends. That does not collect, and leaves a cell in each run that has one, so it can happen wherever a string is read.
 //   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back. See returns.h.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
@@ -65,12 +65,27 @@ static P long_string(u64 length, u32 wide) {
   is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = !PAGE_OF(s)->size;
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }
+static u64 digest_of_other_runs(u32 bin) {
+  u64 sum = 0;
+  for (Run& run : state.runs)
+    if (&run != state.runs + bin) sum = (std::rotl((sum ^ run.free) * 0x9e3779b97f4a7c15, 32) + run.first) * 0x9e3779b97f4a7c15;
+  return sum;
+}
+// This may come between any look at a run and "take_from_run": a run that had a cell still has one. Generated code only knows those of objects, which stay as they are.
+static P take_unnoticed(u32 bin) {
+  u64 others = CHECKING ? digest_of_other_runs(bin) : 0;
+  B had_cell = has_cell(bin);
+  if (!had_cell) next_run(bin, NEVER);
+  P cell = take_from_run(bin);
+  if (had_cell && !has_cell(bin)) next_run(bin, NEVER);
+  if (CHECKING && (bin >= BINS || had_cell > has_cell(bin) || others != digest_of_other_runs(bin))) die("flattening has disturbed a run");
+  return cell;
+}
 // It gets the cell that "str_new" would take, since a page of its own would never fill the holes of others.
-// Generated code has no use for the runs of such long strings, and the runtime takes from one right after it has looked.
 static P string_in_hole(u64 length, u32 wide) {
   is_flattening = true;
-  u32 size = 16 + (length << wide), bin = bin_of(size);
-  P s = (suits_span(size) ? take_from_span(size) : 0) ?: (has_cell(bin) ? void() : next_run(bin, NEVER), take_from_run(bin));
+  u32 size = 16 + (length << wide);
+  P s = (suits_span(size) ? take_from_span(size) : 0) ?: take_unnoticed(bin_of(size));
   return is_flattening = false, set_sequence(s, STRING_TAG, length, P_R(s + 16), wide), s;
 }
 // Short ropes would take a page each. To take one of the last pages for cells may collect, which only parts allow here.

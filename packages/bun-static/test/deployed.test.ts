@@ -162,3 +162,42 @@ test.concurrent.skipIf(!hasTier).each([[[]], [["--sealed"]]])("can be without na
   expect(stdout).toStartWith(",,,,,,,EventEmitter ");
   expect([stdout.match(names), exitCode]).toEqual([null, 0]);
 });
+
+describe.concurrent.skipIf(!hasTier || isASAN || !!process.env.BUN_STATIC_TARGET || !Bun.which("cc"))(
+  "a program",
+  () => {
+    const PRELOADED = { LD_PRELOAD: "./library.so" };
+    async function build(library: string, source: string) {
+      const cwd = tempDir("bun-static-deployed", { "main.js": source });
+      for (const cmd of [
+        ["cc", "-shared", "-fPIC", join(import.meta.dir, "deployed", library), "-o", "library.so"],
+        [bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "main", "--without=inference"],
+      ])
+        expect(await run(cwd, cmd)).toMatchObject({ exitCode: 0 });
+      return cwd;
+    }
+
+    test("does not reuse a connection after the machine has slept", async () => {
+      using cwd = await build(
+        "sleep.c",
+        `const ports = new Set();
+      for (const step of ["first", "second", "slept", "last"]) {
+        await Bun.write(step, "");
+        ports.add(await (await fetch(process.argv[2])).text());
+        console.log(ports.size);
+      }`,
+      );
+      using server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        idleTimeout: 0,
+        fetch: (request, server) => Response.json(server.requestIP(request)),
+      });
+      const { stdout, stderr, exitCode } = await run(cwd, ["./main", server.url.href], {
+        ...PRELOADED,
+        BUN_STATIC_STATS: "requests",
+      });
+      expect([stdout, stderr.replace(/^collections.*\n/, ""), exitCode]).toEqual(["1\n1\n2\n2\n", "", 0]);
+    });
+  },
+);

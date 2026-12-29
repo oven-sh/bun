@@ -159,6 +159,8 @@ class Link {
   #until = Infinity;
   #alarm = Infinity;
   #timer;
+  /** The end of its rest by the wall clock. The other one misses the time in which the machine sleeps. */
+  #lastDate = Infinity;
   /** Input and an end that have come during a blocking call, and those that would pass them. */
   #deferred = [];
   constructor(key, context, options) {
@@ -216,6 +218,7 @@ class Link {
     [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
     (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
+    this.#lastDate = $prelude.clock(0) + (lifetime || Infinity);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
     if (alike.length > (this.isUnix ? 2 : 1) * pool.size) alike[0].close();
@@ -226,7 +229,8 @@ class Link {
   }
   /** The loop may not have had a turn since the server closed it. */
   revive() {
-    if ($prelude.clock(1) > this.#until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
+    const isTooOld = $prelude.clock(1) > this.#until || $prelude.clock(0) > this.#lastDate;
+    if (isTooOld || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
     return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {

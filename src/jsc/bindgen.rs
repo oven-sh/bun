@@ -338,16 +338,13 @@ impl<'a> JsHeap<'a> {
         JsLocal::from_raw(JSValue::from_date_number(self.global_object(), time_value))
     }
 
-    /// A `Uint8Array` whose bytes are whatever the allocator left there.
+    /// A `Uint8Array` whose bytes are whatever the allocator left there, or zeros with the static tier.
     #[inline]
     pub fn create_uninitialized_uint8_array(
         &self,
         length: usize,
     ) -> Result<'a, JsLocal<'a, BufferSource>> {
-        JsLocal::from_js_result(JSValue::create_uninitialized_uint8_array(
-            self.global_object(),
-            length,
-        ))
+        JsLocal::from_js_result(JSValue::alloc_unsafe(self.global_object(), length))
     }
 
     /// A `Uint8Array` with a copy of `bytes`.

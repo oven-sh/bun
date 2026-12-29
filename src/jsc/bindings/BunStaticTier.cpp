@@ -723,6 +723,15 @@ extern "C" bool Bun__StaticTier__isRunning()
     return arguments;
 }
 
+// Whether allocUnsafe() gives zeros, as it does in static code. Such buffers often stay half empty, which must take no memory.
+extern "C" bool Bun__StaticTier__zeroesBuffers()
+{
+    constexpr int skipBlankPages = 62;
+    if (arguments && !mi_option_get(skipBlankPages))
+        mi_option_set(skipBlankPages, 1);
+    return arguments;
+}
+
 // Since the program has started, or 0 before that.
 extern "C" uint64_t Bun__StaticTier__nanoseconds()
 {
@@ -1182,6 +1191,7 @@ extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; 
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
+extern "C" bool Bun__StaticTier__zeroesBuffers() { return false; }
 extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}

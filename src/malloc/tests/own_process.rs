@@ -491,6 +491,36 @@ fn a_block_that_moves_leaves_the_pages_of_a_pinned_arena() {
 }
 
 #[test]
+#[cfg(not(any(bun_debug, bun_hardened, bun_hardened_malloc)))]
+fn calloc_can_skip_blank_pages() {
+    let resident_pages = || -> usize {
+        let counts = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let mut counts = counts.split_ascii_whitespace();
+        counts.nth(1).unwrap().parse().unwrap()
+    };
+    // SAFETY: no other thread reads the environment, and the blocks are live and have that many bytes.
+    in_own_process(|| unsafe {
+        libc::setenv(c"MIMALLOC_SKIP_BLANK_PAGES".as_ptr(), c"1".as_ptr(), 1);
+        libc::setenv(c"MIMALLOC_PURGE_DELAY".as_ptr(), c"-1".as_ptr(), 1);
+        for size in [4097, 10_001, 16 * KIB, 100_003, 500 * KIB] {
+            let used = |n: usize| {
+                let block = mi_malloc(size).cast::<u8>();
+                block.add([0, size - 1, n * 997 % size][n % 3]).write(1);
+                block.expose_provenance()
+            };
+            free(&(0..2000).map(used).collect::<Vec<_>>());
+            let (zeros, before) = (vec![0u8; size], resident_pages());
+            for _ in 0..2000 {
+                assert!(
+                    core::slice::from_raw_parts(mi_calloc(1, size).cast::<u8>(), size) == zeros
+                );
+            }
+            assert!(resident_pages() < before + 1000, "{size}");
+        }
+    });
+}
+
+#[test]
 fn buffers_do_not_add_to_the_room_for_the_collector() {
     extern "C" fn refuse() -> bool {
         false

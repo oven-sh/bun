@@ -766,6 +766,14 @@ impl JSValue {
             JSC__JSValue__createUninitializedUint8Array(global, len)
         })
     }
+    /// The same for a script to fill.
+    #[inline]
+    pub(crate) fn alloc_unsafe(global: &JSGlobalObject, len: usize) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__allocUnsafe(global: &JSGlobalObject, len: usize) -> JSValue;
+        }
+        host_fn::from_js_host_call(global, || Bun__allocUnsafe(global, len))
+    }
     pub fn coerce_to_i32(self, global: &JSGlobalObject) -> JsResult<i32> {
         host_fn::from_js_host_call_generic(global, || JSC__JSValue__coerceToInt32(self, global))
     }

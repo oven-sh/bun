@@ -100,12 +100,43 @@ fn shard_of_started_thread(heap: &'static Heap) -> Option<&'static Shard> {
     heap.shard(Thread::current()?)
 }
 
+/// # Safety
+/// The range must be the start of a block that was just allocated.
+#[inline(always)]
+unsafe fn clear(address: usize, size: usize) {
+    // SAFETY: caller contract.
+    unsafe {
+        if size > class::UNIT && Opt::SkipBlankPages.is_on() {
+            return clear_unless_blank(address, address + size);
+        }
+        at::<u8>(address).write_bytes(0, size);
+    }
+}
+
+/// # Safety
+/// As for `clear`, and the range must be longer than a unit.
+#[cold]
+#[inline(never)]
+unsafe fn clear_unless_blank(start: usize, end: usize) {
+    let (first, last) = (start.next_multiple_of(class::UNIT), end - end % class::UNIT);
+    // SAFETY: caller contract.
+    unsafe {
+        for (from, to) in [(start, first), (last, end)] {
+            let edge = core::slice::from_raw_parts_mut(at::<u8>(from), to - from);
+            if (edge.chunks(256)).any(|bytes| bytes.iter().fold(0, |all, it| all | it) != 0) {
+                edge.fill(0);
+            }
+        }
+        os::clear(first, last - first);
+    }
+}
+
 #[inline(always)]
 fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
     let (address, is_zero) = cursor.pop::<ZERO>()?;
     if ZERO && !is_zero {
         // SAFETY: the block was just allocated, for at least `size` bytes.
-        unsafe { at::<u8>(address).write_bytes(0, size) };
+        unsafe { clear(address, size) };
     }
     Some(at(address))
 }
@@ -188,7 +219,7 @@ fn allocate_slowly(
             Trailer::write(address, Page::find_block(address).size, size);
         }
         if zero {
-            at::<u8>(address).write_bytes(0, size.min(block.nonzero));
+            clear(address, size.min(block.nonzero));
         } else if cfg!(all(bun_debug, not(bun_asan))) && size <= class::MAX_RUN_BLOCK {
             at::<u8>(address).write_bytes(UNINITIALIZED, size);
         }

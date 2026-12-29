@@ -26,6 +26,25 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     }
   });
 
+  test("allocUnsafe gives the same on both sides", async () => {
+    const source = `() => [Buffer.allocUnsafe, Buffer.allocUnsafeSlow, Bun.allocUnsafe].map(allocate => {
+      for (let round = 0; round < 3; round++, Bun.gc(true))
+        for (let size = 9; size < 2e6; size += size >> 2) {
+          const bytes = allocate(size);
+          if (!Buffer.alloc(size).equals(bytes)) return size;
+          bytes.fill(1);
+        }
+      return allocate(1).constructor.name;
+    }).join()`;
+    using cwd = tempDir("bun-static-engine", {
+      "main.js": `import vm from "node:vm";
+        for (const f of [${source}, vm.runInThisContext(process.argv[2])]) console.log(f());`,
+    });
+    expect(await build(`${cwd}`, "main.js")).toMatchObject({ exitCode: 0 });
+    const line = "Buffer,Buffer,Uint8Array\n";
+    expect(await run(`${cwd}`, `${cwd}/main`, source)).toEqual({ stdout: line + line, stderr: "", exitCode: 0 });
+  });
+
   const cc = Bun.which("cc") ?? Bun.which("clang");
   test.skipIf(!cc).each([
     ["imported", "--check"],

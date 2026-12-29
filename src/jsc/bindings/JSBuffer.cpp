@@ -82,6 +82,7 @@
 #include <JavaScriptCore/JSObjectInlines.h>
 
 extern "C" bool Bun__Node__ZeroFillBuffers;
+extern "C" bool Bun__StaticTier__zeroesBuffers();
 
 // SIMD-optimized search functions from highway_strings.cpp
 extern "C" void* highway_memmem(const uint8_t* haystack, size_t haystack_len, const uint8_t* needle, size_t needle_len);
@@ -600,10 +601,20 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_allocUnsafeBody(JSC::JSGl
     RETURN_IF_EXCEPTION(throwScope, {});
     size_t length = lengthValue.toLength(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
+    if (Bun__StaticTier__zeroesBuffers()) [[unlikely]]
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(allocBuffer(lexicalGlobalObject, length)));
     auto result = allocBufferUnsafe(lexicalGlobalObject, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (Bun__Node__ZeroFillBuffers) memset(result->typedVector(), 0, length);
     RELEASE_AND_RETURN(throwScope, JSValue::encode(result));
+}
+
+extern "C" JSC::EncodedJSValue Bun__allocUnsafe(JSC::JSGlobalObject* globalObject, size_t length)
+{
+    auto* structure = globalObject->m_typedArrayUint8.get(globalObject);
+    if (Bun__StaticTier__zeroesBuffers()) [[unlikely]]
+        return JSValue::encode(JSUint8Array::create(globalObject, structure, length));
+    return JSValue::encode(JSUint8Array::createUninitialized(globalObject, structure, length));
 }
 
 // new Buffer()

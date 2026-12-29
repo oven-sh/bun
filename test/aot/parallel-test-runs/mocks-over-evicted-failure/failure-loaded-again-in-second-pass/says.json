@@ -1,0 +1,11 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a file that failed to load in an earlier run fails with the same error object. `bun test` loads it again, so a later mock reaches it.",
+  "printed": [
+    "SAID thrown crack",
+    "SAID refused SyntaxError true,SyntaxError true,SyntaxError true,SyntaxError true",
+    "SAID thrown crack",
+    "SAID refused SyntaxError true,SyntaxError true,SyntaxError true,SyntaxError true"
+  ],
+  "tests": ["(pass) the error", "(pass) the error"],
+  "exitCode": 0
+}

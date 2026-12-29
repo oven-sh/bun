@@ -529,7 +529,9 @@ As in Vitest, `vi.resetModules()` leaves packages in `node_modules` loaded, so a
 
 ### Module Mocks Are Removed After Each Test File
 
-Module mocks are removed when the test file ends. The next file gets the real module, and modules that imported the mock are re-evaluated. So is a module that made a mock, so a helper that calls `vi.mock()` mocks for every test file that imports it. Other modules stay cached between files.
+Module mocks are removed when the test file ends. The next file gets the real module, and modules that ran while the mock was in place are re-evaluated if they import it, directly or through another module. One that can only run once, because it registers something globally for example, fails there: use `--isolate` for such files. Importers that had already run when the mock was made aren't evaluated again. If one of them keeps something that it made with the mock, such as a client that it creates on first use, the next file gets that too: call `vi.resetModules()` in `afterAll()`, or use `--isolate`. A module that made a mock is always re-evaluated, so a helper that calls `vi.mock()` mocks for every test file that imports it. Other modules stay cached between files.
+
+When you mock a module that an earlier test file loaded, the modules that import it are re-evaluated at their next import, unless this file has imported them already. Those stay as they are, and the mock updates what they imported. The next file gets the modules from before the mock back. Use `--isolate` to start every file with nothing loaded.
 
 Mocks made in a `--preload` script apply to every test file.
 

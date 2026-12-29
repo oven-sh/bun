@@ -487,6 +487,43 @@ import who from "vscode";
 export const use = () => who();
 `,
   },
+  "no-code-a-commonjs-file-requires-it": {
+    "a.test.ts": `import { mock, test } from "bun:test";
+test("a", async () => {
+  mock.module("vscode", () => ({ who: () => "mock of a" }));
+  const { use } = await import("./uses");
+  console.log("SEEN a", use());
+  mock.module("vscode", () => ({ who: () => "second mock of a" }));
+  console.log("SEEN a", use());
+});
+`,
+    "b.test.ts": `import { mock, test } from "bun:test";
+test("b", async () => {
+  mock.module("vscode", () => ({ who: () => "mock of b" }));
+  const { use } = await import("./uses");
+  console.log("SEEN b", use());
+  mock.module("vscode", () => ({ who: () => "second mock of b" }));
+  console.log("SEEN b", use());
+});
+`,
+    "c.test.ts": `import { mock, test } from "bun:test";
+test("c", async () => {
+  mock.module("vscode", () => ({ who: () => "mock of c" }));
+  const { use } = await import("./uses");
+  console.log("SEEN c", use());
+  mock.module("vscode", () => ({ who: () => "second mock of c" }));
+  console.log("SEEN c", use());
+});
+`,
+    "held.cjs": `const vscode = require("vscode");
+exports.use = () => vscode.who();
+`,
+    "package.json": `{ "name": "p", "type": "module" }
+`,
+    "uses.ts": `import held from "./held.cjs";
+export const use = () => held.use();
+`,
+  },
   "no-code-the-mock-is-laid-inside-a-test": {
     "a.test.ts": `import { mock, test } from "bun:test";
 test("a", async () => {

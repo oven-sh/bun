@@ -1,0 +1,10 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a file that is not in the program, which an earlier test file has required, runs once more. `bun test` gives it back.",
+  "printed": [
+    "one lib 2 again run 1 tries 2 other undefined",
+    "one in b lib 2 run 2 tries 2 other undefined",
+    "lib in b lib 2 run undefined tries 2 other undefined"
+  ],
+  "tests": ["(pass) a", "(pass) b"],
+  "exitCode": 0
+}

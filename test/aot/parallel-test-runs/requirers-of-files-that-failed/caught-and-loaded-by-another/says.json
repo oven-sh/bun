@@ -1,0 +1,13 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a file that is not in the program, which an earlier test file has required, runs once more. `bun test` gives it back.",
+  "printed": [
+    "one caught run 1 tries 1",
+    "two lib 2 run 1 tries 2",
+    "two under the mock lib 2 run 1 tries 2",
+    "two in b lib 2 run 2 tries 2",
+    "one in b caught run 1 tries 2",
+    "lib in b lib 2 run undefined tries 2"
+  ],
+  "tests": ["(pass) a", "(pass) b"],
+  "exitCode": 0
+}

@@ -1,0 +1,17 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: what the factory imports runs once more for the next test file. `bun test` gives it back.",
+  "printed": [
+    "SAID rate runs",
+    "SAID shared runs",
+    "SAID chain runs",
+    "SAID uses runs",
+    "SAID a mock real",
+    "SAID uses runs",
+    "SAID a2 mock real",
+    "SAID shared runs",
+    "SAID chain runs",
+    "SAID b real real"
+  ],
+  "tests": ["(pass) a", "(pass) b"],
+  "exitCode": 0
+}

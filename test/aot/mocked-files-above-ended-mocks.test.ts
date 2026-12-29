@@ -29,12 +29,12 @@ test("next", () => { console.log("SAID next", lib.read()); });`,
   const plain = await run([bunExe(), "test", ...names], String(directory), bunEnv);
   const { stdout, stderr } = await run([bunExe(), "test", "--aot", ...names], String(directory), bunEnv);
   const said = (text: string) => text.split("\n").filter(line => line.startsWith("SAID "));
-  expect(said(plain.stdout)).toEqual(["SAID first live 1 1", "SAID mocked mock", "SAID next live 2 1"]);
+  expect(said(plain.stdout)).toEqual(["SAID first live 1 1", "SAID mocked mock", "SAID next live 1 1"]);
   expect(said(stdout)).toEqual(said(plain.stdout));
   expect(stdout + stderr).toContain(" 4 pass");
 });
 
-// bun test evicts a mocked CommonJS file with a module that it required. The next test file runs it again.
+// bun test evicts a mocked CommonJS file with a module that it required. The next test file gets it back, as it ran before the mocks.
 test.each([
   ["the file before what it requires", [mockLib, mockBase], "./base.mjs"],
   ["the file after what it requires", [mockBase, mockLib], "./base.mjs"],
@@ -64,7 +64,7 @@ test("next", () => { console.log("SAID next", lib.read(), lib.live, lib === requ
   const plain = await run([bunExe(), "test", ...names], String(directory), bunEnv);
   const { stdout, stderr } = await run([bunExe(), "test", "--aot", ...names], String(directory), bunEnv);
   const said = (text: string) => text.split("\n").filter(line => line.startsWith("SAID "));
-  expect(said(plain.stdout)).toContain("SAID next live 2 1 1 live 2 true");
+  expect(said(plain.stdout)).toContain("SAID next live 1 1 2 live 1 true");
   expect(said(stdout)).toEqual(said(plain.stdout));
   expect(stdout + stderr).toContain(` ${steps.length + 1} pass`);
 });

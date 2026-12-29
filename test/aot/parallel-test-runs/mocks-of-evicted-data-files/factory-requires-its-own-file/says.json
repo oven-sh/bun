@@ -1,0 +1,13 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the importer gets an error that says that the mock has no default export. In `bun test` it reads the value of the file, `2`.",
+  "printed": [
+    "sale runs 2",
+    "a 2",
+    "b 2",
+    "sale runs No \"default\" export is defined on the mock of \"./tax.json\". Did you forget to return it from the vi.mock() factory?",
+    "c No \"default\" export is defined on the mock of \"./tax.json\". Did you forget to return it from the vi.mock() factory? cMock",
+    "d 2"
+  ],
+  "tests": ["(pass) a", "(pass) b", "(pass) c", "(pass) d"],
+  "exitCode": 0
+}

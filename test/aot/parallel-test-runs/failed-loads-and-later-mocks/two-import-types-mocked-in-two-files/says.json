@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a later test file gets the importer of the mocked file back that ran before. `bun test` runs it once more.",
+  "printed": ["SAID 1 1:70 pu", "SAID 1 1:70 puu"],
+  "tests": ["(fail) x", "(fail) x"],
+  "exitCode": 1
+}

@@ -1286,7 +1286,7 @@ bool willUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, 
     return runsAtNextLoad;
 }
 
-void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, bool runsAtNextLoad, bool restoresOriginal, bool factoryIsPending)
+__attribute__((minsize)) void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, bool runsAtNextLoad, bool restoresOriginal, bool factoryIsPending)
 {
     // Nothing is under the file's own key, so the next load evaluates the file. If the build has not seen that the file may leave the program, its compiled body runs again,
     // and the evaluation under the key of the original is kept for the next mock. Not if this end restored a preload mock, or while the factory of the ended mock is pending.
@@ -1700,6 +1700,12 @@ static bool tryBindExportsVariable(Zig::GlobalObject* globalObject, JSCommonJSMo
     if (isLaid)
         AOT::didBindExportsVariable(globalObject, module);
     return isLaid;
+}
+
+static void bindExportsVariableAgain(JSGlobalObject* realm, JSObject* moduleObject, AOT::ModuleID module)
+{
+    if (auto* target = dynamicDowncast<JSCommonJSModule>(moduleObject))
+        tryBindExportsVariable(defaultGlobalObject(realm), target, module);
 }
 
 static void storeOnModuleObject(Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSString* path, AOT::ModuleID compiled, OptionSet<AOT::ModuleObjectTrait> traits, AOT::ModuleObjects& out)
@@ -2432,6 +2438,7 @@ static uint64_t computeFileStamp(std::span<const char> path)
 const AOT::ModuleHost compiledModuleHost = {
     &createModuleObject,
     &createRequirer,
+    &bindExportsVariableAgain,
     &requireSpecifier,
     &resolveSpecifier,
     &captureSyntheticExports,
@@ -2503,7 +2510,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &mayFactoryRequestModules,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

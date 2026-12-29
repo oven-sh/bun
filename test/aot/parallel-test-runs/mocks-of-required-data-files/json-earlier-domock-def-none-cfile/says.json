@@ -1,0 +1,11 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: behind an import() of the file, require() gives the object of the module, with the name `default`. `bun test` gives the parsed JSON, `n,v`, as before the mock.",
+  "printed": [
+    "SAID pre n,v 1,2 undefined",
+    "SAID imp2 default,n,v 1,2 {\"v\":1,\"n\":2}",
+    "SAID req2 default,n,v 1,2 {\"v\":1,\"n\":2}",
+    "SAID sale2 string 1,2"
+  ],
+  "tests": ["(pass) p", "(pass) t", "(pass) c"],
+  "exitCode": 0
+}

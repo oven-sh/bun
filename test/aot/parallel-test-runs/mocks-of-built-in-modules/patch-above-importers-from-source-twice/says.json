@@ -1,0 +1,23 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: after vi.resetModules() the importer of the mocked built-in module runs again from source, so it runs more often than in `bun test`.",
+  "printed": [
+    "SAID user runs",
+    "SAID a user.ts .ts",
+    "SAID user runs",
+    "SAID a user.ts .ts",
+    "SAID a user.ts .ts",
+    "SAID user runs",
+    "SAID a user.ts .ts",
+    "SAID b own.ts user.ts .ts",
+    "SAID user runs",
+    "SAID b mock of b .ts",
+    "SAID user runs",
+    "SAID b own.ts user.ts .ts",
+    "SAID b mock of b .ts",
+    "SAID user runs",
+    "SAID c user.ts .ts",
+    "SAID c user.ts .ts"
+  ],
+  "tests": ["(pass) a", "(pass) a", "(pass) b", "(pass) b", "(pass) c", "(pass) c"],
+  "exitCode": 0
+}

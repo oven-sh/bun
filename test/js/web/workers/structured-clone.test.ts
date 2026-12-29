@@ -1,4 +1,4 @@
-import { deserialize, edenGC, heapStats, jscDescribeArray, serialize } from "bun:jsc";
+import { deserialize, edenGC, heapStats, jscDescribe, jscDescribeArray, serialize } from "bun:jsc";
 import { openSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import {
@@ -2897,6 +2897,46 @@ test("the same part of a long string in one message after the other", () => {
     expect(receiveMessageOnPort(port2 as any)!.message).toEqual(value);
   }
   port1.close();
+});
+
+test.each([
+  ["a", 262143, false],
+  ["a", 262144, true],
+  ["中", 131071, false],
+  ["中", 131072, true],
+])("a message with an atom of %s, %d long, shares it: %p", (unit, length, isShared) => {
+  // A copy is no atom.
+  const isAtom = (string: string) => jscDescribe(string).startsWith("String (atomic)");
+  const [atom] = Object.keys({ [Array(length).fill(unit).join("")]: 1 });
+  expect(isAtom(atom)).toBe(true);
+  const { port1, port2 } = new MessageChannel();
+  using _ = { [Symbol.dispose]: () => port1.close() };
+  const send = (value: unknown) => (port1.postMessage(value), receiveMessageOnPort(port2 as any)!.message);
+  const received = [send(atom), send({ atom }).atom, send([atom])[0], send(new Map([[0, atom]])).get(0)];
+  expect(received).toEqual([atom, atom, atom, atom]);
+  expect(received.map(isAtom)).toEqual([isShared, isShared, isShared, isShared]);
+});
+
+test.concurrent("a long atom from a Worker outlives the Worker", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { Worker } = require("worker_threads");
+       const { once } = require("events");
+       const send = () => require("worker_threads").parentPort.postMessage(Object.keys({ [Buffer.alloc(300000, "ab").toString()]: 1 })[0]);
+       const worker = new Worker("(" + send + ")()", { eval: true });
+       const [[atom]] = await Promise.all([once(worker, "message"), once(worker, "exit")]);
+       Bun.gc(true);
+       const isAtom = require("bun:jsc").jscDescribe(atom).startsWith("String (atomic)");
+       const text = Buffer.alloc(300000, "ab").toString();
+       console.log(isAtom, atom === text, { [text]: 1 }[atom]);`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true 1\n", stderr: "", exitCode: 0 });
 });
 
 // process.resourceUsage().maxRSS starts at the peak of the parent.

@@ -551,7 +551,7 @@ impl String {
         debug_assert!(copy.is_thread_isolated());
         copy
     }
-    /// For a WTF-backed impl that several threads/VMs will hold: copies an atom/symbol/substring; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
+    /// For a WTF-backed impl that several threads/VMs will hold: copies a short atom, a symbol or a substring; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
@@ -1622,21 +1622,12 @@ impl Utf8WithString {
     }
 
     /// For handing the value to one work-pool job that is dropped back on
-    /// the JS thread: keep a WTF-backed `string` only when it backs the bytes
-    /// and is not an atom/symbol, otherwise own the bytes and drop it.
+    /// the JS thread: keep a WTF-backed `string` only when it backs the bytes.
     pub fn make_thread_isolated(&mut self) {
-        if self.string.tag != Tag::WTFStringImpl {
-            return;
+        // The job only reads the bytes and the deref happens on the JS thread, so any impl may stay, an addon's too.
+        if self.string.tag == Tag::WTFStringImpl && self.utf8.is_some() {
+            self.string = String::EMPTY;
         }
-        if self.utf8.is_none() {
-            let wtf = self.string.as_wtf();
-            // The job only reads the bytes and the deref happens on the JS thread, so a plain/substring impl may stay.
-            if !wtf.is_atom() && !wtf.is_symbol() {
-                return;
-            }
-            self.utf8 = Some(self.slice().to_vec());
-        }
-        self.string = String::EMPTY;
     }
 
     /// For a holder that may be dropped on any thread (a `Blob` store): the

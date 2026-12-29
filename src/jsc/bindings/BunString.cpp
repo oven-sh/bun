@@ -242,6 +242,8 @@ extern "C" JSC::EncodedJSValue BunString__toErrorInstance(const BunString* str, 
     return JSValue::encode(result);
 }
 
+static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
+
 namespace Bun {
 
 static UniquedStringImpl* nameOfProgram(JSC::VM& vm, const EncodedSlice& text)
@@ -404,9 +406,17 @@ RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool i
     return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
+// Threads that use one string, or slices of it, contend for its count. For a shorter atom one copy is the smaller risk.
+static constexpr size_t minBytesOfSharedAtom = 256 * KB;
+
+static bool isSharedAsCopy(const WTF::StringImpl& impl)
+{
+    return impl.isSymbol() || impl.isSubString() || (impl.isAtom() && bytesOf(impl).size() < minBytesOfSharedAtom);
+}
+
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
-    if (impl.isAtom() || impl.isSymbol() || impl.isSubString())
+    if (isSharedAsCopy(impl))
         return copyCharacters(impl);
     return impl;
 }
@@ -1071,11 +1081,9 @@ extern "C" bool WTFStringImpl__ownsCharacters(const WTF::StringImpl& string) { r
 
 extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
 
-static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
-
 extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
 {
-    if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
+    if (bytesOf(string).size() < Bun::minBytesOfSharedString || Bun::isSharedAsCopy(string))
         return nullptr;
     if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
         return nullptr;

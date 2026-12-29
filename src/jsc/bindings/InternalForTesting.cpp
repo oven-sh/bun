@@ -84,6 +84,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_hasReifiedStatic, (JSC::JSGlobalObject * glo
     return JSValue::encode(jsBoolean(false));
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isImmortalName, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto name = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    RefPtr atom = WTF::AtomStringImpl::lookUp(name.get());
+    return JSValue::encode(jsBoolean(atom && atom->isStatic()));
+}
+
 // Side-effect-free report of whether this binary was compiled with
 // AddressSanitizer. Lets the test harness detect ASAN cheaply.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_isASANEnabled, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

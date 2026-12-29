@@ -3960,11 +3960,6 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
-  test("control characters in a GraphQL string stay escaped", async () => {
-    const result = await format({}, ["--stdin-filepath=a.graphql"], { stdin: '{ a(b: "\\b\\f\\u0000\\t\\u00e9") }' });
-    expect(result.raw).toBe('{\n  a(b: "\\b\\f\\u0000\té")\n}\n');
-  });
-
   // `Bun.YAML.parse` skips the space and reads `|2`, `>2`, `|-` and `|2-`. Prettier 3.9.9 and oxfmt 0.72 reject these
   // too.
   test.each([

@@ -66,6 +66,28 @@ test.concurrent.skipIf(isWindows)("one compareExchange() wins where process.env 
   expect(result).toEqual({ ...done, stdout: "first,null\n" });
 });
 
+test.concurrent.each([
+  "var NAME = 1; Object.defineProperty(globalThis, 'NAME', { writable: false })",
+  "function NAME() {} Object.defineProperty(globalThis, 'NAME', { value: 1, writable: false })",
+  "var a = 1, b = 1; Object.freeze(globalThis)",
+])("only the first read-only variable outside a context stops the other threads: %s", async statements => {
+  const script = `
+    import vm from "node:vm";
+    const text = name => "${statements}; NAME = 2; NAME".replaceAll("NAME", name);
+    await new Thread(() => {
+      console.error("<context %d>", vm.runInNewContext(text("a")));
+      console.error("<bare %d>", vm.runInContext(text("a"), vm.createContext(vm.constants.DONT_CONTEXTIFY)));
+      console.error("<first %d>", vm.runInThisContext(text("a")));
+      console.error("<second %d>", vm.runInThisContext(text("b")));
+    }).asyncJoin();`;
+  const cmd = [bunExe(), "--useJSThreads", "-e", script];
+  const { stderr, exitCode } = await runWithSchedule(cmd, { env: { BUN_JSC_logGC: "1" } });
+  expect({ log: stderr.match(/<\w+ \d>|one stopped the others/g), exitCode }, stderr).toEqual({
+    log: ["<context 1>", "<bare 1>", "one stopped the others", "<first 1>", "<second 1>"],
+    exitCode: 0,
+  });
+});
+
 // In a program of their own: eval and node:vm change how the rest of a program is compiled.
 describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (_, prepare) => {
   const command = prepare("reflect-globals-fixture.cjs");
@@ -87,6 +109,7 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "Atomics leave a context as an assignment does",
     "no prototype cycle goes through a globalThis",
     "a context and its object agree after a deletion",
+    "a context and its object agree on its first read-only var",
     "a context does not delete from an object of another thread",
     "dates are in the zone that process.env.TZ ends up with",
     "a definition without a value keeps a variable of a shared environment",

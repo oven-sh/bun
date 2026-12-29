@@ -34,6 +34,14 @@ function race(first, second, check = () => {}) {
 
 const globalOf = sandbox => vm.runInContext("this", vm.createContext(sandbox));
 
+function contextWithVar(wrap = object => object) {
+  // Not a compiled object: a change to the attributes of its field stops the other threads, which can still split a definition.
+  const object = vm.runInThisContext("({ x: 0 })");
+  const text = "var x; [(key, descriptor) => Reflect.defineProperty(globalThis, key, descriptor), () => x]";
+  const [define, read] = vm.runInNewContext(text, wrap(object));
+  return { object, define, read };
+}
+
 const cases = {
   "eval declares a function while a script declares a let"() {
     let error;
@@ -309,6 +317,26 @@ const cases = {
     };
     race(() => (global.key = 1), remove, check);
     race(() => Object.defineProperty(global, "key", { value: 1, configurable: true }), remove, check);
+  },
+
+  "a context and its object agree on its first read-only var"() {
+    // Each round needs a new realm.
+    rounds = Math.ceil(rounds / 20);
+    for (const wrap of [undefined, object => new Proxy(object, {})]) {
+      for (const other of [{ value: 2 }, { value: 2, writable: false }]) {
+        const contexts = Array.from({ length: rounds }, () => contextWithVar(wrap));
+        const didDefine = [];
+        race(
+          round => (didDefine[0] = contexts[round].define("x", { value: 1, writable: false })),
+          round => (didDefine[1] = contexts[round].define("x", other)),
+          round => {
+            const value = "writable" in other && didDefine[1] ? 2 : 1;
+            const { object, read } = contexts[round];
+            assert.deepStrictEqual([object.x, read(), didDefine[0]], [value, value, value === 1]);
+          },
+        );
+      }
+    }
   },
 
   "a context does not delete from an object of another thread"() {

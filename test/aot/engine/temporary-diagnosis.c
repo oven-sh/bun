@@ -36,7 +36,7 @@ static void loadMap(const char* path)
 {
     static char line[1 << 17], name[1 << 17];
     static const char* prefixes[] = { "?callWithCurrentThreadState@JSC@@", "?gatherConservativeRoots@MachineThreads@", "?gatherFromConductor@MachineThreads@",
-        "??$genericAddSpan", "?add@ConservativeRoots@", "toyScan" };
+        "??$genericAddSpan", "?add@ConservativeRoots@", "toyScan", "?collectNow@Heap@JSC@@", "collects", "?checkTextThatIsAddedToGrowsInBuffer@", "checkToy" };
     FILE* file = fopen(path, "r");
     if (!file) { printf("no map\n"); exit(2); }
     u64 preferred = 0, offset, address;
@@ -232,7 +232,7 @@ static void look(Process* process, Thread* current, CONTEXT* currentContext, con
                 while (owner + 1 < frameCount && frames[owner + 1].rsp <= address) owner++;
                 int isBelow = frameOfTest >= 0 && owner < frameOfTest;
                 int zeroes = isNew && (!strcmp(mode, "zero-all") || (!strcmp(mode, "zero-below") && isBelow) || (!strcmp(mode, "zero-own") && !isBelow));
-                printf("    word base-0x%llx = %llx length %u depth %u%s, frame #%d [rsp+0x%llx] %s%s\n", bounds[0] - address, word, length, depth, isNew ? " NEW" : "", owner,
+                printf("    word caller-0x%llx = %llx length %u depth %u%s, frame #%d [rsp+0x%llx] %s%s\n", frameOfTest < 0 ? 0 : frames[frameOfTest + 1].rsp - address, word, length, depth, isNew ? " NEW" : "", owner,
                     owner < 0 ? 0 : address - frames[owner].rsp, owner < 0 ? "below the top" : describe(process, frames[owner].rip), zeroes ? " ZEROED" : "");
                 if (zeroes) writeAt(process, address, &zero, 8);
             }
@@ -254,20 +254,11 @@ static void noteWrite(Process* process, Thread* thread, CONTEXT* context)
     thread->writes++;
     snprintf(thread->lastWrite, sizeof thread->lastWrite, "write %llu of %llx in front of %s", thread->writes, word, describe(process, context->Rip));
     if (!ropeOf(process, word, &cell, &length, &depth) || !isOfLastLoop(process, cell) || depth < minDepth) return;
-    Frame frames[12];
-    int count = walk(process, thread, context, frames, 12);
+    Frame frames[9];
+    int count = walk(process, thread, context, frames, 9);
+    printCode(process, context->Rip);
     size_t used = snprintf(thread->lastWriteOfRope, sizeof thread->lastWriteOfRope, "write %llu of %llx length %u depth %u at rsp+0x%llx\n", thread->writes, word, length, depth, context->Dr0 - context->Rsp);
     for (int k = 0; k < count && used + 200 < sizeof thread->lastWriteOfRope; k++) used += snprintf(thread->lastWriteOfRope + used, sizeof thread->lastWriteOfRope - used, "      %s\n", describe(process, frames[k].rip));
-}
-
-static void watch(Thread* thread)
-{
-    CONTEXT context = { 0 };
-    context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    GetThreadContext(thread->handle, &context);
-    context.Dr0 = thread->stackBase - watchOffset;
-    context.Dr7 = 1 | 1 << 16 | 2 << 18;
-    if (!SetThreadContext(thread->handle, &context)) printf("no watch: %lu\n", GetLastError());
 }
 
 static void addThread(Process* process, DWORD id, HANDLE handle, void* teb, int isFirst)
@@ -276,7 +267,6 @@ static void addThread(Process* process, DWORD id, HANDLE handle, void* teb, int 
     Thread* thread = &threads[threadCount++];
     *thread = (Thread) { id, process->id, handle, (u64)teb, 0, isFirst };
     readAt(process, thread->teb + 8, &thread->stackBase, 8);
-    if (watchOffset && !isFirst && process->size) watch(thread);
 }
 
 static int compareWords(const void* a, const void* b) { return *(u64*)a < *(u64*)b ? -1 : *(u64*)a > *(u64*)b; }
@@ -411,17 +401,26 @@ int main(int argc, char** argv)
                 int index = -1;
                 for (int i = 0; i < breakpointCount; i++) if (process->size && address == process->base + breakpoints[i].rva) index = i;
                 if (index < 0) {
-                    if (!process->hasLoaded) {
-                        status = DBG_CONTINUE;
-                        if (watchOffset && process->size) watch(thread);
-                    }
+                    if (!process->hasLoaded) status = DBG_CONTINUE;
                     process->hasLoaded = 1;
                     break;
                 }
                 GetThreadContext(thread->handle, &context);
                 context.Rip = address;
                 int wasFinal = process->isFinal;
-                look(process, thread, &context, breakpoints[index].name);
+                const char* name = breakpoints[index].name;
+                if (strstr(name, testFunction)) {
+                    // The stack starts at another place each time, so the offset is from the caller of the test.
+                    context.Dr0 = context.Rsp + 8 - watchOffset;
+                    context.Dr7 = watchOffset ? 1 | 1 << 16 | 2 << 18 : 0;
+                } else if (strstr(name, "collectNow") || !strcmp(name, "collects")) {
+                    static char zeroes[1 << 16];
+                    u64 limit = 0, size;
+                    readAt(process, thread->teb + 16, &limit, 8);
+                    size = context.Rsp - limit < sizeof zeroes ? context.Rsp - limit : sizeof zeroes;
+                    if (!strcmp(mode, "clear")) { writeAt(process, context.Rsp - size, zeroes, size); printf("  CLEARED %llu bytes below the call of collectNow()\n", size); }
+                } else
+                    look(process, thread, &context, name);
                 for (Thread* other = threads; watchOffset && process->isFinal && other < threads + threadCount; other++) {
                     if (other->process != process->id || !other->lastWriteOfRope[0]) continue;
                     printf("  watch on thread %lu: last %s\n", other->id, other->lastWrite);

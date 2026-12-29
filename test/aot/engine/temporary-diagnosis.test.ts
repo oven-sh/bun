@@ -11,7 +11,7 @@ const say = (text: string) => console.log(text.trimEnd().replace(/^/gm, "TEMPORA
 async function run(cmd: string[], env: Record<string, string> = {}, cwd?: string) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, cwd, stderr: "pipe", timeout: 100_000 });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { output: stdout + stderr, exitCode };
+  return { output: (stdout + stderr).replaceAll("\r", ""), exitCode };
 }
 
 test("TEMPORARY", async () => {
@@ -22,16 +22,12 @@ test("TEMPORARY", async () => {
 
   for (const env of [
     {},
-    {},
     { JSC_useConcurrentGC: "0" },
     { JSC_numberOfGCMarkers: "1" },
     { JSC_useGenerationalGC: "0" },
     { JSC_sweepSynchronously: "1" },
-    { JSC_logGC: "1" },
   ] as Record<string, string>[]) {
-    const { output, exitCode } = await run([testaot, "native", "--single-process", name], env);
-    say(`== ${JSON.stringify(env)}: ${exitCode}`);
-    if (env.JSC_logGC) say(output.slice(-5000));
+    say(`== ${JSON.stringify(env)}: ${(await run([testaot, "native", "--single-process", name], env)).exitCode}`);
   }
 
   for (const cmd of [
@@ -44,16 +40,23 @@ test("TEMPORARY", async () => {
     if (!exitCode) break;
   }
 
-  const debug = async (mode: string) => {
+  // The runner shows the last 100 lines.
+  const debug = async (mode: string, isShown: RegExp) => {
     const map = join(dirname(testaot), "testaot.map");
     const command = `${testaot} native --single-process ${name}`;
-    const { output, exitCode } = await run([dbg, map, mode, "checkTextThatIsAddedToGrowsInBuffer", command]);
-    say(`== ${mode}: ${exitCode}\n${output.slice(0, 60_000)}`);
+    const { output } = await run([dbg, map, mode, "checkTextThatIsAddedToGrowsInBuffer", command]);
+    const lines = new Set(output.split("\n").filter(line => isShown.test(line)));
+    say(`== ${mode}\n${[...lines].slice(0, 24).join("\n")}`);
     return output;
   };
-  const offsets = new Set([...(await debug("look")).matchAll(/word base-0x(\w+) .* NEW, frame #\d/g)].map(it => it[1]));
-  for (const mode of ["zero-own", "zero-below", "zero-all"]) await debug(mode);
-  for (const offset of [...offsets].slice(0, 3)) await debug(`watch=${offset}`);
+  const result = "ended with|passed, |failed: ";
+  const seen = await debug(
+    "look",
+    new RegExp(`${result}| NEW|scanned word|search of|^code \\?(collect|waitFor|callWith)`),
+  );
+  for (const mode of ["zero-own", "zero-below", "clear"]) await debug(mode, new RegExp(`${result}|ZEROED|CLEARED`));
+  const [, offset] = seen.match(/word caller-0x(\w+) .* NEW, frame #\d+ \S+ \?collectInMutatorThread/) ?? [];
+  await debug(`watch=${offset}`, new RegExp(`${result}|watch on|^      \\S|^code `));
 
   throw new Error("TEMPORARY: this head is not to be green");
 }, 600_000);

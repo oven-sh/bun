@@ -1455,7 +1455,7 @@ private:
         put(tokens, promise->flags() & (JSPromise::isHandledFlag | JSPromise::isFirstResolvingFunctionCalledFlag));
     }
 
-    void putRegistrations(Tokens& tokens, JSFinalizationRegistry* registry)
+    void addRegistrations(JSFinalizationRegistry* registry)
     {
         Vector<JSFinalizationRegistry::LiveRegistration> registrations;
         {
@@ -1600,7 +1600,7 @@ private:
             }
             putListeners(tokens, baseline.inner, state.inner);
         } else if (auto* registry = dynamicDowncast<JSFinalizationRegistry>(object))
-            putRegistrations(tokens, registry);
+            addRegistrations(registry);
         else if (hasScalarChanged && object->type() == RegExpObjectType)
             putLastIndex(tokens, state);
         else if (hasScalarChanged && object->type() == JSDateType) {
@@ -2260,7 +2260,7 @@ private:
         } else if (auto* registry = dynamicDowncast<JSFinalizationRegistry>(cell)) {
             put(record, Record::FinalizationRegistry);
             dependencies.append(putValue(record, state.inner[0], "callback"_s));
-            putRegistrations(operations, registry);
+            addRegistrations(registry);
         } else if (info == DateInstance::info()) {
             put(record, Record::Date);
             putDouble(record, state.scalar.asNumber());

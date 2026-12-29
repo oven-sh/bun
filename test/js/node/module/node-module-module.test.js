@@ -1,7 +1,7 @@
 import "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, isDebug, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
 import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
 import path from "path";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
@@ -2273,4 +2273,37 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(await run(files, "dependency.cjs")).toEqual({ stdout: "function", stderr: "", exitCode: 0 });
     expect(await run(files, "--no-warnings", "own.cjs")).toEqual({ stdout: "DEP0040", stderr: "", exitCode: 0 });
   });
+});
+
+// Not concurrent: the edit has to come while the Worker parses.
+test("the compile cache does not run the old output of a TypeScript file that is edited while a Worker loads it", async () => {
+  const padding = isDebug ? 2e5 : isASAN ? 2e6 : 1e7;
+  using dir = tempDir("compile-cache-edit", {
+    // Slow to parse, so that the Worker stores its output last.
+    "a.cts": `${Buffer.alloc(padding, "type T=1;\n")}module.exports = "old";`,
+    "main.cjs": `new Worker("./a.cts"); require("fs").readFileSync(0); console.log(require("./a.cts"));`,
+    "next.cjs": `console.log(require("./a.cts"));`,
+  });
+  const cwd = String(dir);
+  const env = { ...bunEnv, NODE_COMPILE_CACHE: path.join(cwd, "cache") };
+  await using first = Bun.spawn({
+    cmd: [bunExe(), "main.cjs"],
+    cwd,
+    env: { ...env, NODE_DEBUG_NATIVE: "COMPILE_CACHE" },
+    stdin: "pipe",
+    stderr: "pipe",
+  });
+  let log = "";
+  let isEdited = false;
+  for await (const chunk of first.stderr) {
+    log += Buffer.from(chunk);
+    if (isEdited || !log.includes("no transpile cache")) continue;
+    isEdited = true;
+    await Bun.write(path.join(cwd, "a.cts"), `/*${Buffer.alloc(padding - 4, " ")}*/module.exports = "new";`);
+    await first.stdin.end();
+  }
+  expect(await Promise.all([first.stdout.text(), first.exited]), log).toEqual(["new\n", 0]);
+
+  await using next = Bun.spawn({ cmd: [bunExe(), "next.cjs"], cwd, env });
+  expect(await Promise.all([next.stdout.text(), next.exited])).toEqual(["new\n", 0]);
 });

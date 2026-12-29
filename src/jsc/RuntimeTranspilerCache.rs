@@ -441,11 +441,15 @@ impl Entry {
     }
 
     /// `bytes` is what `put` gave the compile cache of Node.js, which has checked that they are whole.
-    fn from_bytes(bytes: &[u8], feature_hashes: [u64; 3]) -> Option<Entry> {
+    fn from_bytes(bytes: &[u8], key: &Key, feature_hashes: [u64; 3]) -> Option<Entry> {
         let mut metadata = Metadata::default();
         let mut reader = bun_io::FixedBufferStream::new(bytes.get(..Metadata::SIZE)?);
         metadata.decode(&mut reader).ok()?;
-        if !feature_hashes.contains(&metadata.features_hash) {
+        // That cache stores by path, and two threads can have read different versions of the file.
+        if metadata.input_hash != key.input_hash
+            || metadata.input_byte_length != key.input_byte_length
+            || !feature_hashes.contains(&metadata.features_hash)
+        {
             return None;
         }
         let part = |offset: u64, len: u64| bytes.get(offset as usize..)?.get(..len as usize);
@@ -959,7 +963,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         if let Some(path) = &self.node_compile_cache_path {
             self.entry =
                 crate::node_compile_cache::fetch_transpiled(path, &source.contents, |bytes| {
-                    Entry::from_bytes(bytes, feature_hashes)
+                    Entry::from_bytes(bytes, &self.key, feature_hashes)
                 });
             return match self.entry {
                 Some(_) => CacheLookup::Hit,

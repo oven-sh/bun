@@ -24,3 +24,5 @@ in _initCloneObject.js
   object: plain
 in _overArg.js
   arg: plain | array
+in _baseGetTag.js
+  getRawTag(_): unreached

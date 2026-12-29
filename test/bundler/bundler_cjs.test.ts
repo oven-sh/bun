@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { itBundled } from "./expectBundled";
 
 // Tests for CommonJS <> ESM interop, specifically the __toESM helper behavior.
@@ -2164,4 +2165,27 @@ describe("a CommonJS module that import()s itself and throws", () => {
       run: { stdout: "runs\nruns\nruns\nthrown\nthrown\nthrown" },
     });
   }
+});
+
+test.concurrent("many names that an ES module stores on `exports` don't take quadratic time", async () => {
+  const count = isDebug || isASAN ? 1_000 : 40_000;
+  const stores = Array.from({ length: count }, (_, i) => `if (c) exports.n${i} = ${i};\n`).join("");
+  using dir = tempDir("many-stores-on-exports", {
+    "entry.js": `import { a } from "./stores.js"; console.log(a);`,
+    "stores.js": `export const a = "built";\nconst c = globalThis.missing;\n${stores}`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "entry.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toMatchObject({
+    stdout: expect.stringContaining(`var a = "built";`),
+    exitCode: 0,
+  });
+  // Wall-clock time is meaningless on a busy machine. 40,000 took 15 seconds in a release build when it was quadratic.
+  if (!isDebug && !isASAN) expect(Number(proc.resourceUsage()!.cpuTime.total) / 1e6).toBeLessThan(4);
 });

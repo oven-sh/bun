@@ -8863,6 +8863,43 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       });
     });
 
+    test("unicorn/prefer-negative-index compares the objects of an index too", async () => {
+      const long = Buffer.alloc(300_000, "[0]").toString();
+      const files = {
+        "other.js": "export const f = (a, b, i) => a[i].slice(b[i].length - 1);\n",
+        "same.js": "export const f = a => a[0].slice(a['0'].length - 1);\n",
+        "long.js": `export const f = (a, b) => a${long}.slice(b${long}.length - 1);\n`,
+      };
+      const args = ["--fix", "--rule", "unicorn/prefer-negative-index: error"];
+      const result = await lint(files, args, { reads: Object.keys(files) });
+      expect(result.files).toEqual({ ...files, "same.js": "export const f = a => a[0].slice(- 1);\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("react/jsx-one-expression-per-line keeps the spaces between text and expressions", async () => {
+      const files = { "a.jsx": "export const a = <p>Pay {1} of {2} now</p>;\n" };
+      const args = ["--fix", "--rule", "react/jsx-one-expression-per-line: error"];
+      const result = await lint(files, args, { reads: ["a.jsx"] });
+      expect(
+        result.files["a.jsx"]!.split("\n")
+          .map(it => it.trim())
+          .filter(Boolean),
+      ).toEqual([
+        "export const a = <p>",
+        "Pay",
+        "{' '}",
+        "{1}",
+        "{' '}",
+        "of",
+        "{' '}",
+        "{2}",
+        "{' '}",
+        "now",
+        "</p>;",
+      ]);
+      expect(result.exitCode).toBe(0);
+    });
+
     describe("import/no-namespace picks unused names", () => {
       const config = `export default [{
         files: ["*.ts"],
@@ -9743,6 +9780,23 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
 
         1 problem"
       `);
+    });
+
+    test.each([
+      ["without types", "js", ""],
+      ["with types", "ts", '"typescript/await-thenable" = "error"\n'],
+    ])("rules that look at several files lint the piped text, not the file on disk, %s", async (_, ext, more) => {
+      const project = {
+        "bunfig.toml": `[lint.rules]\n"import/no-cycle" = "warn"\n"import/no-unresolved" = "error"\n${more}`,
+        "tsconfig.json": "{}",
+        [`a.${ext}`]: 'import { b } from "./b";\nexport const a = b;\n',
+        [`b.${ext}`]: 'import { a } from "./a";\nexport const b = () => a;\n',
+      };
+      const { stdout, exitCode } = await lint(project, ["--stdin", "--stdin-filename", `a.${ext}`, "-f", "unix"], {
+        stdin: 'import { b } from "./b";\nimport "./missing";\nexport const a = b;\n',
+      });
+      expect(stdout).toContain(`a.${ext}:2:8: Unable to resolve path to module './missing'.`);
+      expect(exitCode).toBe(1);
     });
   });
 
@@ -10754,6 +10808,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         [`{ project: ["./g/*/tsconfig.json"] }`, ["g/x.ts"]],
         // An exact path takes priority over a glob's matches, wherever it is in the list.
         [`{ project: ["./g/*/tsconfig.json", "./g/b/tsconfig.json"] }`, []],
+        // A negated entry finds nothing.
+        [`{ project: ["!**/fixtures/**", "./g/*/tsconfig.json"] }`, ["g/x.ts"]],
         [`{ project: ["./g/**/tsconfig.json"] }`, ["g/x.ts"]],
         [`{ project: ["./g/**/tsconfig.json"], projectFolderIgnoreList: [] }`, ["g/x.ts", "g/y.ts"]],
         [`{ project: ["./*/tsconfig.json"], tsconfigRootDir: "g" }`, ["g/x.ts"]],

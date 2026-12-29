@@ -7,11 +7,13 @@
 mod content_mappers;
 
 use bun_core::strings;
+use bun_sema::atom::Interner;
 use bun_sema::check::compute_ecma_line_starts;
 use bun_sema::check::services::questions::{ask_for_types, ask_like_an_editor};
 use bun_sema::config::{self, Project};
 use bun_sema::json::Json;
 use bun_sema::messages::text;
+use bun_sema::program::Run;
 use bun_sema::resolve::{
     CaseSensitivity, Host, ProjectFile, ProjectFiles, displayed_path,
     get_relative_path_from_directory, join, parent_directory, to_path,
@@ -1503,6 +1505,8 @@ pub struct Setup<'a> {
     /// The index of the first test to run. Runs with `first` from 0 to `every - 1` split the tests
     /// among them.
     pub first: usize,
+    /// The programs of a thread share TypeScript's libraries, parsed and bound, as those of an `--aot` build do.
+    pub shares_libraries: bool,
 }
 
 impl Setup<'_> {
@@ -1683,6 +1687,7 @@ fn content_mapper_baseline(
 /// Runs one test in one configuration. Returns `None` if typescript-go doesn't run it.
 fn run_one(
     setup: &Setup,
+    libraries: Option<&Run<'_>>,
     path: &str,
     code: &[u8],
     settings: &BTreeMap<String, String>,
@@ -2076,7 +2081,8 @@ fn run_one(
             after_file,
         };
         let began = std::time::Instant::now();
-        bun_sema_driver::check_project(&host, project, &request, Report::default(), began)
+        let report = Report::default();
+        bun_sema_driver::check_project(&host, project, &request, report, began, libraries)
     };
     let mapped: Guarded<Option<Vec<MappedUnit>>> = Guarded::new(None);
     let collect_mapped = |checker: &bun_sema::check::Checker<'_, '_>| {
@@ -2529,9 +2535,10 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
             let thread = std::thread::Builder::new().stack_size(stack);
             let spawned = thread.spawn_scoped(scope, || {
                 bun_core::StackCheck::configure_thread();
-                loop {
+                // False if none is left.
+                let take_next = |libraries: Option<&Run<'_>>| {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(path) = tests.get(i) else { break };
+                    let Some(path) = tests.get(i) else { return false };
                     let base = base_name(path);
                     // Its larger file commits before its end. The recheck finds those comparisons answered and
                     // explains one error differently.
@@ -2544,7 +2551,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         || setup.only.is_some_and(|only| !contains(path, only))
                         || i % setup.every.max(1) != setup.first
                     {
-                        continue;
+                        return true;
                     }
                     let stem = base
                         .strip_suffix(".tsx")
@@ -2579,6 +2586,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 run_one(
                                     setup,
+                                    libraries,
                                     path,
                                     &code,
                                     settings,
@@ -2846,6 +2854,17 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         };
                         outcomes.lock().push(outcome);
                     }
+                    true
+                };
+                let folder = bun_sema_driver::host::from_native(setup.lib_dir.as_bytes());
+                loop {
+                    // It keeps the names in the tests' own files too, so it serves some 64 tests.
+                    let session = Session::new();
+                    let share = || Run::of_libraries(&session, Interner::in_common(&session), &folder);
+                    let libraries = setup.shares_libraries.then(share);
+                    if !(0..64 * setup.every.max(1)).all(|_| take_next(libraries.as_ref())) {
+                        break;
+                    }
                 }
             });
             spawned.unwrap();
@@ -2902,7 +2921,7 @@ impl Drop for Watched {
 }
 
 /// `[--bundle=file] --lib=<dir> --testlib=<dir> [--only=substring] [--every=n [--first=i]] [--threads=n] [--report=file]
-/// [--out=dir] [--types-and-symbols] [--declarations] [--traces]
+/// [--out=dir] [--types-and-symbols] [--declarations] [--traces] [--share-libraries]
 /// <name>=<tests>=<baselines>=<file with the names of all the baselines> ..`
 ///
 /// With `--bundle`, the directories and the file with the names are paths inside the bundle.
@@ -2959,6 +2978,7 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         threads: number("threads").unwrap_or(8),
         every: number("every").unwrap_or(1),
         first: number("first").unwrap_or(0),
+        shares_libraries: args.iter().any(|it| it == "--share-libraries"),
     };
     let mut all = Vec::new();
     for spec in args.iter().filter(|a| !a.starts_with("--")) {

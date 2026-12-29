@@ -240,7 +240,7 @@ pub(super) fn replace_buffers(buffers: Option<Box<Buffers>>) -> Option<Box<Buffe
 }
 
 #[inline]
-fn fill<T: Clone + Send>(list: &mut Vec<T>, len: usize, value: T) {
+fn fill<T: Clone>(list: &mut Vec<T>, len: usize, value: T) {
     list.clear();
     if len != 0 {
         make_room(list, len, len);
@@ -249,7 +249,7 @@ fn fill<T: Clone + Send>(list: &mut Vec<T>, len: usize, value: T) {
 }
 
 /// For an empty list, which is about to get `likely` items and hardly more than `most`.
-fn make_room<T: Send>(list: &mut Vec<T>, likely: usize, most: usize) {
+fn make_room<T>(list: &mut Vec<T>, likely: usize, most: usize) {
     debug_assert!(list.is_empty());
     if list.capacity() < most {
         // To grow it would copy the whole block, which makes all of it resident.
@@ -374,6 +374,8 @@ pub(super) struct Binder<'f, 's> {
     associated_declaration: PatId,
     /// Indexed by `ModuleId`. See `Binder::module_instance_state`.
     instance_states: Vec<InstanceState>,
+    /// For a statement list, by its start and length: each name with the index of a statement that has it, sorted.
+    statements_by_name: std::cell::RefCell<FxHashMap<(u32, u32), Vec<(u32, u32)>>>,
     /// See `Binder::answer_along_chain`.
     chain_answers: std::cell::RefCell<Vec<u8>>,
     has_chain_answers: std::cell::Cell<bool>,
@@ -479,6 +481,7 @@ impl<'f, 's> Binder<'f, 's> {
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
+            statements_by_name: Default::default(),
             chain_answers: Default::default(),
             has_chain_answers: Default::default(),
             has_decorated_statements: has_decorated_statements(f),
@@ -3559,10 +3562,10 @@ impl<'f, 's> Binder<'f, 's> {
             }
             let mut found: Option<ModuleInstanceState> = None;
             let mut enclosing_lists = outer[..=depth].to_vec();
-            for s in self.f.ids(list) {
-                if !self.stmt_has_name(s, name) {
-                    continue;
-                }
+            let mut from = 0;
+            while let Some(at) = self.next_stmt_with_name(list, from, name) {
+                from = at + 1;
+                let s = self.f.id_at(list, at as usize);
                 let state = self.instance_state_of_statement(s, &mut enclosing_lists, visited);
                 if found.is_none_or(|known| state > known) {
                     found = Some(state);
@@ -3583,25 +3586,45 @@ impl<'f, 's> Binder<'f, 's> {
         ModuleInstanceState::Instantiated
     }
 
-    /// `NodeHasName`
-    fn stmt_has_name(&self, s: StmtId, name: Atom) -> bool {
+    /// Returns the index of the first statement of `list`, from `from` on, for which `NodeHasName` is true.
+    #[inline(never)]
+    fn next_stmt_with_name(&self, list: IdList<StmtId>, from: u32, name: Atom) -> Option<u32> {
+        let mut by_list = self.statements_by_name.borrow_mut();
+        let names = by_list.entry((list.start, list.len));
+        let names = names.or_insert_with(|| {
+            let mut names = Vec::with_capacity(list.len());
+            for (at, s) in (0u32..).zip(self.f.ids(list)) {
+                self.each_name_of_stmt(s, &mut |name| names.push((name.0, at)));
+            }
+            names.shared_sort_unstable();
+            names
+        });
+        let found = names.get(names.partition_point(|&it| it < (name.0, from)))?;
+        (found.0 == name.0).then_some(found.1)
+    }
+
+    fn each_name_of_stmt(&self, s: StmtId, visit: &mut dyn FnMut(Atom)) {
         match self.f[s].kind {
-            StmtKind::Fn(x) => self.f[x].name == name,
-            StmtKind::Class(x) => self.f[x].name == name,
-            StmtKind::Interface(x) => self.f[x].name == name,
-            StmtKind::TypeAlias(x) => self.f[x].name == name,
-            StmtKind::Enum(x) => self.f[x].name == name,
+            StmtKind::Fn(x) => visit(self.f[x].name),
+            StmtKind::Class(x) => visit(self.f[x].name),
+            StmtKind::Interface(x) => visit(self.f[x].name),
+            StmtKind::TypeAlias(x) => visit(self.f[x].name),
+            StmtKind::Enum(x) => visit(self.f[x].name),
             StmtKind::Module(x) => match self.f[x].name {
-                ModuleName::Ident(n) => n == name,
-                ModuleName::Global => name == known::global,
-                ModuleName::String(_) => false,
+                ModuleName::Ident(name) => visit(name),
+                ModuleName::Global => visit(known::global),
+                ModuleName::String(_) => {}
             },
-            StmtKind::ImportEquals(x) => self.f[x].name == name,
-            StmtKind::ExportAsNamespace(n) => n == name,
-            StmtKind::Var(decls) => decls
-                .iter()
-                .any(|d| matches!(self.f[self.f[d].pat].kind, PatKind::Ident(n) if n == name)),
-            _ => false,
+            StmtKind::ImportEquals(x) => visit(self.f[x].name),
+            StmtKind::ExportAsNamespace(name) => visit(name),
+            StmtKind::Var(decls) => {
+                for d in decls.iter() {
+                    if let PatKind::Ident(name) = self.f[self.f[d].pat].kind {
+                        visit(name);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

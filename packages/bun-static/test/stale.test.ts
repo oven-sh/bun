@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "../../../test/harness";
 import { findAddressings } from "../src/addresses";
 import { readUnlinked, sizeOfRow } from "../src/stale";
 import { ProgramText } from "../src/text";
@@ -782,6 +782,22 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=i
     const sizes = [2 ** RUNTIME.PAGE_BITS, RUNTIME["sizeof(Page)"]];
     const [found] = await run("./main", ...[...addresses, ...sizes].map(String));
     expect(JSON.parse(found)).toEqual({ objects: 0, buffers: 0, texts: 0, growth: 0 });
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN || isDebug)(
+  "the runtime's frames have few holes while a getter runs",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const { RUNTIME } = await import("../src/runtime");
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/getters.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
+    const { named, computed, spread } = JSON.parse((await run("./main", String(RUNTIME["&state.stack_top"])))[0]);
+    // The first has no such frame, and the second only the slots that the compiler spills to.
+    expect(computed - named).toBeLessThan(4);
+    expect(spread - named).toBeLessThan(20);
   },
   600_000,
 );

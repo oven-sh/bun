@@ -1430,12 +1430,16 @@ static B dyn_inherits_keys(P o) {
 
 // Reading
 
+// In line, its list of arguments would keep a caller from jumping to a getter or a setter, and the holes of that frame would be roots for as long as this runs.
+OUTLINE Key convert_to_key(V name) {
+  V converted = hook(ON_KEY, name);
+  return THROWING ? Key(0) : key_of(converted);
+}
 // 0 if the conversion threw.
 INLINE Key to_key(V name) {
   if (LIKELY(name - IMAGE < CODE - IMAGE && TAG(V_P(name)) == STRING_TAG && *DATA(V_P(name)) > '9')) return name;
   if (LIKELY(!has_tag(name, OBJECT_TAG, ZERO_TAG) || TAG(V_P(name)) == SYMBOL_TAG)) return key_of(name);
-  V converted = hook(ON_KEY, name);
-  return THROWING ? Key(0) : key_of(converted);
+  return convert_to_key(name);
 }
 OUTLINE V call_getter(V pair, V receiver) {
   V get = ELEMENT(V_P(pair), 0);

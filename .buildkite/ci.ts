@@ -1731,11 +1731,11 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       label: ":windows: x64 - sde-hang-probe",
       agents: getEc2Agent(host, { instanceType: getAzureVmSize("windows", "x64") }),
       parallelism: 4,
-      timeout_in_minutes: 70,
+      timeout_in_minutes: 28,
       command: [
         "buildkite-agent artifact download bun-windows-x64-profile.zip . --step windows-x64-build-bun --build 01a2c092-9ce5-4ecd-ae6e-f68a2e367172 || exit /b 1",
         "tar -xf bun-windows-x64-profile.zip || exit /b 1",
-        "bun scripts/sde-hang-probe/run.ts",
+        "bun scripts/sde-hang-probe/whole.ts",
       ],
     };
     return { priority, steps: [step] };

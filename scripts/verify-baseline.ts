@@ -245,6 +245,7 @@ if (values["skip-emulation"]) {
   }
 
   const aotDir = mkdtempSync(join(tmpdir(), "verify-baseline-aot-"));
+  console.log(`AOT DIRECTORY ${aotDir};`);
   const aotProgram = join(aotDir, "baseline-cpu.ts");
   const aotExecutable = join(aotDir, isWindows ? "baseline-cpu.exe" : "baseline-cpu");
   try {
@@ -253,6 +254,13 @@ if (values["skip-emulation"]) {
       await runTest("Ahead-of-time compiler", ["build", "--compile", "--aot", aotProgram, "--outfile", aotExecutable])
     )
       await runTest("Ahead-of-time compiled program", [], { executable: aotExecutable });
+
+    // Temporary: is the whole file that was written under the emulator the same as without it?
+    const digest = async () => Bun.SHA256.hash(await Bun.file(aotExecutable).bytes(), "hex");
+    const emulated = await digest();
+    rmSync(aotExecutable, { recursive: true, maxRetries: 20 });
+    Bun.spawnSync([binary, "build", "--compile", "--aot", aotProgram, "--outfile", aotExecutable], { cwd: config.cwd });
+    console.log(emulated === (await digest()) ? "SAME FILE" : "DIFFERENT FILE");
   } finally {
     rmSync(aotDir, { recursive: true, force: true });
   }

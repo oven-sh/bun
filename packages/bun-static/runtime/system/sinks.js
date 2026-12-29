@@ -139,7 +139,7 @@ class Writer {
     if (errno) throw ((this.#lateErrno = 0), failure(errno));
   }
   #keep(data) {
-    const size = $sys.streamKeep(this.#fd, this.#kind, data, CHUNK);
+    const size = $sys.streamKeep(this.#fd, this.#kind, data, CHUNK, !this.#willFlush);
     this.#buffered += size;
     if (size && !this.#willFlush) this.#flushLater();
     $flushFileSinks = flushFiles;

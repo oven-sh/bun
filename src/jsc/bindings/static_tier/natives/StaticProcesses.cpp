@@ -371,7 +371,9 @@ static int64_t writeStream(int fd, int kind, Bytes bytes, size_t from)
 
 // What each FileSink has yet to write, by its descriptor. It is here because the process can exit without running any more of the program.
 struct Kept {
-    int kind;
+    int fd, kind;
+    // Several may lead to the same file, so they are written in the order of their first writes in this turn.
+    uint64_t place;
     Vector<uint8_t> bytes;
 };
 extern "C" void Bun__atexit(void (*)(void));
@@ -380,10 +382,11 @@ static void writeKept()
 {
     if (gettid() != getpid())
         return;
-    for (int fd = 0; auto& kept : std::exchange(*keptIfAny, {})) {
+    auto all = std::exchange(*keptIfAny, {});
+    std::ranges::sort(all, {}, &Kept::place);
+    for (auto& kept : all) {
         if (!kept.bytes.isEmpty())
-            writeStream(fd, kept.kind, kept.bytes.mutableSpan(), 0);
-        fd++;
+            writeStream(kept.fd, kept.kind, kept.bytes.mutableSpan(), 0);
     }
 }
 static Kept& keptFor(unsigned fd)
@@ -398,7 +401,7 @@ static Kept& keptFor(unsigned fd)
     return (*keptIfAny)[fd];
 }
 // Returns the number of bytes, or 0 if there would be no less than the limit in all.
-static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit)
+static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit, bool isFirstOfTurn)
 {
     std::string encoded;
     std::span<const char> bytes = byteCast<char>(data.bytes);
@@ -409,6 +412,10 @@ static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit)
     auto& kept = keptFor(fd);
     if (kept.bytes.size() + bytes.size() >= limit)
         return 0;
+    static uint64_t places;
+    if (isFirstOfTurn)
+        kept.place = ++places;
+    kept.fd = fd;
     kept.kind = kind;
     kept.bytes.append(byteCast<uint8_t>(bytes));
     return bytes.size();

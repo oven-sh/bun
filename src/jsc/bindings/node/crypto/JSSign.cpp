@@ -8,14 +8,11 @@
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JSBufferEncodingType.h"
-#include "JSCryptoKey.h"
 #include "NodeValidator.h"
 #include "JSBuffer.h"
 #include "CryptoUtil.h"
 #include "BunString.h"
 #include "JSVerify.h"
-#include "CryptoAlgorithmRegistry.h"
-#include "CryptoKeyRSA.h"
 #include "KeyObject.h"
 #include <openssl/rsa.h>
 

@@ -123,6 +123,9 @@ pub(crate) mod node_http_parser;
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;
 
+#[path = "node/StringDecoder.rs"]
+pub(crate) mod string_decoder;
+
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;
 

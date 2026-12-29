@@ -610,7 +610,7 @@ JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
     std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
     return WTF::charactersAreAllASCII(utf8Span)
         ? JSC::Identifier::fromString(vm, utf8Span)
-        : JSC::Identifier::fromString(vm, WTF::String::fromUTF8(utf8Span));
+        : JSC::Identifier::fromString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(utf8Span));
 }
 
 extern "C" napi_status napi_set_named_property(napi_env env, napi_value object,
@@ -1033,8 +1033,8 @@ static napi_status throwErrorWithCStrings(napi_env env, const char* code_utf8, c
         return napi_set_last_error(env, napi_invalid_arg);
     }
 
-    WTF::String code = code_utf8 ? WTF::String::fromUTF8(code_utf8) : WTF::String();
-    WTF::String message = WTF::String::fromUTF8(msg_utf8);
+    WTF::String code = code_utf8 ? WTF::String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(unsafeSpan(code_utf8))) : WTF::String();
+    WTF::String message = WTF::String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(unsafeSpan(msg_utf8)));
 
     JSC::ErrorInstance* error = createErrorWithCode(vm, globalObject, code, message, type);
     env->scheduleException(error);
@@ -1404,7 +1404,7 @@ extern "C" napi_status node_api_symbol_for(napi_env env,
         }
     }
 
-    auto description = WTF::String::fromUTF8({ utf8description, length == NAPI_AUTO_LENGTH ? strlen(utf8description) : length });
+    auto description = WTF::String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(std::span { utf8description, length == NAPI_AUTO_LENGTH ? strlen(utf8description) : length }));
     *result = toNapi(JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey(description)), globalObject);
 
     NAPI_RETURN_SUCCESS(env);

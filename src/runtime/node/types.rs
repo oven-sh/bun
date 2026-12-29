@@ -518,7 +518,7 @@ pub enum Encoding {
 bun_core::comptime_string_map! {
     /// Buffer encoding names → [`Encoding`]. Looked up case-insensitively
     /// ([`Encoding::from`]), so keys must stay lowercase.
-    static ENCODING_MAP: Encoding = {
+    pub(crate) static ENCODING_MAP: Encoding = {
         b"hex" => Encoding::Hex,
         b"utf8" => Encoding::Utf8,
         b"ucs2" => Encoding::Utf16le,

@@ -1114,7 +1114,7 @@ where
             self.input.reset(&start);
             return None;
         }
-        let delimiters = Delimiters::SEMICOLON | Delimiters::CLOSE_CURLY_BRACKET;
+        let delimiters = Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET;
         let label = (self.input).parse_until_after(delimiters, |input| input.expect_string());
         let tokenizer = &mut self.input.input.tokenizer;
         tokenizer.comments.skip_charset(tokenizer.position);

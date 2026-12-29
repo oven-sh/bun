@@ -4441,6 +4441,28 @@ pub mod c {
     bun_core::impl_zeroable!(struct_proc_bsdinfo);
     #[cfg(target_os = "macos")]
     pub const PROC_PIDTBSDINFO: c_int = 3;
+    /// `struct proc_bsdshortinfo`. Unlike `proc_bsdinfo`, readable for processes of other users.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    pub struct struct_proc_bsdshortinfo {
+        pub pbsi_pid: u32,
+        pub pbsi_ppid: u32,
+        pub pbsi_pgid: u32,
+        pub pbsi_status: u32,
+        pub pbsi_comm: [u8; 16],
+        pub pbsi_flags: u32,
+        pub pbsi_uid: u32,
+        pub pbsi_gid: u32,
+        pub pbsi_ruid: u32,
+        pub pbsi_rgid: u32,
+        pub pbsi_svuid: u32,
+        pub pbsi_svgid: u32,
+        pub pbsi_rfu: u32,
+    }
+    #[cfg(target_os = "macos")]
+    bun_core::impl_zeroable!(struct_proc_bsdshortinfo);
+    #[cfg(target_os = "macos")]
+    pub const PROC_PIDT_SHORTBSDINFO: c_int = 13;
     #[cfg(target_os = "macos")]
     unsafe extern "C" {
         /// `proc_pidinfo(pid, flavor, arg, buffer, buffersize)` — bytes written or ≤0.

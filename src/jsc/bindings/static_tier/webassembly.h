@@ -433,6 +433,7 @@ static void set_pointers(const void** pointers) {
 #endif
 #define OPERATION(name) pointers[Pointers::slotOf(JSC::Wasm::ImageCodeOperation::operation##name)] = (void*)+
   OPERATION(WasmToJSException) [](P, Trap trap) { leave((i32)trap); };
+  OPERATION(WasmThrowFromPrologue) [](P, Trap trap) { leave((i32)trap); };
   OPERATION(Popcount32) [](u32 x) -> u64 { return std::popcount(x); };
   OPERATION(Popcount64) [](u64 x) -> u64 { return std::popcount(x); };
   OPERATION(MemoryMove) [](P to, P from, u64 count) { memmove(to, from, count); };

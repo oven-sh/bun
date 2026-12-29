@@ -113,7 +113,6 @@ pub trait Source {
     fn copy(self) -> Result<Vec<u8>>;
 }
 
-/// It has been read.
 impl Source for Vec<u8> {
     fn copy(self) -> Result<Vec<u8>> {
         Ok(self)
@@ -137,7 +136,6 @@ impl<S: Source> SecretSource for S {
     }
 }
 
-/// It has been read.
 impl SecretSource for Secret {
     fn copy_secret(self) -> Result<Secret> {
         Ok(self)

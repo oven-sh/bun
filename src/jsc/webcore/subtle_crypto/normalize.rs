@@ -47,7 +47,6 @@ enum Name {
 }
 
 bun_core::comptime_string_map! {
-    /// In lowercase.
     static NAMES: Name = {
         b"hmac" => Name::Keyed(Algorithm::Hmac),
         b"aes-gcm" => Name::Keyed(Algorithm::AesGcm),

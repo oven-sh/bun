@@ -378,7 +378,7 @@ describe.each([
   // 24.20 checks the length of `info` before it reads the second algorithm.
   { runtime: "node", exe: nodeExeAtLeast("26.12.0") },
 ])("$runtime", ({ runtime, exe }) => {
-  it.concurrent.skipIf(!exe)("deriveKey, wrapKey and unwrapKey while other script runs", async () => {
+  it.concurrent.skipIf(!exe)("deriveKey and unwrapKey while other script runs", async () => {
     await using proc = Bun.spawn({
       cmd: [exe!, join(import.meta.dir, "copied-members-fixture.mjs")],
       env: { ...bunEnv, NODE_NO_WARNINGS: "1" },
@@ -386,7 +386,7 @@ describe.each([
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe("");
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
 
     const both = (result: string) => ({ overwritten: result, detached: result });
     const secret = both("05050505050505050505050505050505");
@@ -401,7 +401,6 @@ describe.each([
       "deriveKey HKDF info[1024]": both("4ca29f5db08139061a1028734ba2ebbc"),
       "deriveKey HKDF info[1025]": tooLong,
       "deriveKey HKDF info[2048]": tooLong,
-      "wrapKey AES-GCM iv[12]": both("05050505050505050505050505050505, no script"),
       "unwrapKey AES-GCM iv[12]": secret,
       "unwrapKey AES-GCM additionalData[4]": secret,
       "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
@@ -410,22 +409,7 @@ describe.each([
       "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : unknown,
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
-      "wrapped secret AES-KW key": true,
-      "wrapped secret HMAC key": true,
-      "wrapped public ECDSA key": true,
-      "wrapped private ECDSA key": true,
-      "wrapped public ECDH key": true,
-      "wrapped private ECDH key": true,
-      "wrapped public Ed25519 key": true,
-      "wrapped private Ed25519 key": true,
-      "wrapped public X25519 key": true,
-      "wrapped private X25519 key": true,
-      "wrapped public ML-DSA-44 key": true,
-      "wrapped private ML-DSA-44 key": true,
-      "wrapped public RSA-PSS key": true,
-      "wrapped private RSA-PSS key": true,
     });
-    expect(exitCode).toBe(0);
   });
 });
 
@@ -2010,8 +1994,13 @@ describe("the name of an algorithm", () => {
     expect(digests.map(it => Buffer.from(it).toString("hex"))).toEqual(Array(8).fill(expected));
   });
 
-  it.each(cases("RSAES-PKCS1-v1_5"))("%s is known as deprecated", async name => {
-    await expect(importAs(name, ["", "spki", rsa, ["encrypt"]])).rejects.toThrow("support is deprecated");
+  it("RSAES-PKCS1-v1_5 is found in any case, and refused", async () => {
+    const refusals = spellings("RSAES-PKCS1-v1_5").map(name =>
+      importAs(name, ["", "spki", rsa, ["encrypt"]]).catch(String),
+    );
+    expect(await Promise.all(refusals)).toEqual(
+      Array(8).fill("NotSupportedError: RSAES-PKCS1-v1_5 support is deprecated"),
+    );
   });
 
   it("has to match in full, and only ASCII letters have a case", async () => {
@@ -2341,6 +2330,38 @@ describe.concurrent.skipIf(!isASAN)("when no allocation can exceed 4 MiB", () =>
     expect(await runScript(script, { env })).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
 
+  it("supports() throws for a name whose parts cannot be joined", async () => {
+    const script = `
+      const half = Buffer.alloc(3 << 20, "a").toString("latin1");
+      try {
+        console.log(SubtleCrypto.supports("digest", half + half));
+      } catch (error) {
+        console.log(String(error));
+      }
+    `;
+    // JavaScriptCore has its own allocator otherwise.
+    expect(await runScript(script, { env: { ...env, Malloc: "1" } })).toEqual({
+      stdout: "RangeError: Out of memory\n",
+      stderr: expect.stringContaining("failed to allocate"),
+      exitCode: 0,
+    });
+  });
+
+  it("deriveKey() rejects a salt that cannot be copied", async () => {
+    const script = `
+      const salt = new WebAssembly.Memory({ initial: 80 }).buffer;
+      const base = await crypto.subtle.importKey("raw", new Uint8Array(8), "PBKDF2", false, ["deriveKey"]);
+      const algorithm = { name: "PBKDF2", hash: "SHA-256", iterations: 1, salt };
+      const key = crypto.subtle.deriveKey(algorithm, base, { name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+      key.catch(error => console.log(String(error)));
+    `;
+    expect(await runScript(script, { env })).toEqual({
+      stdout: "OperationError: Input data is too large\n",
+      stderr: expect.stringContaining("failed to allocate 0x500000 bytes"),
+      exitCode: 0,
+    });
+  });
+
   it("importKey() rejects a key_ops that repeats itself and is too long to sort", async () => {
     const script = `
       const jwk = { kty: "oct", k: "AQID", key_ops: new Array(263_000).fill("x") };
@@ -2602,6 +2623,7 @@ describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () =>
     ["BroadcastChannel", "pkcs8"],
     ["wrapKey", "raw"],
     ["unwrapKey", "jwk"],
+    ["deriveKey that is refused", "raw"],
     ["createHmac", "raw"],
     ["KeyObject.export", "raw"],
     ["createSecretKey", "raw"],

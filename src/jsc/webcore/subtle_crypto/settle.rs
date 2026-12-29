@@ -193,10 +193,8 @@ impl JobContext for Pending {
             let Some(cx) = promise.and_then(|it| cx.in_realm_of(it)) else {
                 return Ok(());
             };
-            // The conversion of a JWK can throw. The caller may be disposed, or `bun test --isolate` done with the realm.
-            if this.caller.is_stopped()
-                || WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden()
-            {
+            // The conversion of a JWK can throw, and `bun test --isolate` may be done with the realm.
+            if WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden() {
                 return Ok(());
             }
             let result = work.into_js(cx, this.import.as_ref());

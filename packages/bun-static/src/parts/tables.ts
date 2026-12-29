@@ -2,7 +2,7 @@
 
 import { isBuiltin } from "node:module";
 import { propertiesIn } from "../library";
-import type { ProgramText } from "../text";
+import { statedModules, type ProgramText } from "../text";
 import { isOfPrelude } from "./outline";
 import type { Needs, Order } from "./prelude";
 
@@ -83,6 +83,7 @@ export function* entriesOfTables(
     yield ["IMPORTS", name, sources.listOf(all.map(([module]) => sources.standInOf(module)))];
   yield ["PROGRAM", "script", script];
   yield ["PROGRAM", "encodedScript", encodeURI(script)];
+  if (!system) yield ["PROGRAM", "statedModules", ` ${statedModules(text)} `];
   for (const what in sources.mentions) if (sources.mentions[what]) yield ["MENTIONED", what, true];
   for (const property of propertiesIn(text)) {
     const ranges = sources.rangesOf(property);

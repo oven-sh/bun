@@ -63,7 +63,7 @@ import {
   type Var,
 } from "./scope";
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
-import { ProgramText } from "./text";
+import { ProgramText, statedModules } from "./text";
 import { clock, ToolFailure } from "./tools";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH, MAX_TEXT } from "./types";
 import { EmbeddedModules } from "./wasm";
@@ -1508,8 +1508,7 @@ export class Snapshot {
       __mirror: mirror,
       __twinStandIns: Object.create(null),
       __namedModules: () => this.text.all(new RegExp(`\\("(?<=\\w..)(${MOSTLY_STATIC})"\\)`, "g")),
-      __statedModules: () =>
-        this.text.has(/syncBuiltinESMExports/) ? "" : this.text.all(/= ?__module\("(?:node:)?([^"]+)"/g).join(" "),
+      __statedModules: () => statedModules(this.text),
       __watch: watch,
       __spells: (pattern: RegExp) => this.text.has(pattern),
       __source: (f: unknown) =>

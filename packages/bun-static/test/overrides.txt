@@ -123,7 +123,7 @@ isArray host.js open/library.js
 isBareNamespace open/node.js open/utilities.js
 isBeingMade open/host.js open/system.js
 isDescriptor files.js open/webassembly.js
-isImportedModule open/host.js open/system.js
+isImportedModule open/host.js open/parts.js open/system.js
 isInDisposedGraph open/events.js open/system.js
 isInput spelled/crypto.js spelled/keys.js
 isKeptArguments open/library.js open/parts.js

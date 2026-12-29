@@ -23,6 +23,11 @@ function side() {
       for (const piece = text(1); count--;) sum += piece;
       return sum;
     },
+    keepChain(count) {
+      let chain = null;
+      while (count--) chain = { count, chain };
+      kept.chain = chain;
+    },
     pair: n => n + text(10, n) + text(10, n + 1),
     keep: text => kept.push(text),
     at: n => kept[n],
@@ -39,9 +44,9 @@ function timeOf(count, step) {
   return process.cpuUsage(start).user;
 }
 
-function overfill(kind) {
+function overfill(kind, rounds = 2) {
   const results = [];
-  for (let round = 0; round < 2; round++) {
+  for (let round = 0; round < rounds; round++) {
     try {
       for (let n = 0; ; n++) engine.keep(engine[kind](n));
     } catch (error) {
@@ -150,6 +155,7 @@ const cases = {
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),
+  textsBesideCells: () => (engine.keepChain(1e6), overfill("json", 6)),
   sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.

@@ -69,5 +69,6 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
+    check("and again, beside many cells that stay", "textsBesideCells", Array(6).fill(["RangeError", true]), 700);
   });
 });

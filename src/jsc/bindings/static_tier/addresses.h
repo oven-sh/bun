@@ -53,6 +53,11 @@ static i64 least_to_collect_both(void) { return needed_to_collect() + 64 * BRIDG
 // It may also have to start threads.
 static i64 needed_to_collect_both(void) { return least_to_collect_both() + most_for_marking_engine() + (2 << 20); }
 static B suffices_to_collect_both(i64 room) { return room + spare_room() > needed_to_collect_both(); }
+// Few collections need the most. So a program that has gone on after an error, and has used up most of the spare room, takes that chance.
+// Otherwise nothing that it drops would ever be freed.
+static B is_last_chance_to_collect(i64 room) {
+  return turn_of_error && spare_count() < std::size(spare_pieces) / 2 && room + spare_room() > least_to_collect_both();
+}
 // Takes a collection that returns whether it has helped. A program may go on asking for too much, so those in vain only get a tenth of the time.
 static B unless_in_vain(auto collection) {
   NO_ROOT MonotonicTime paid_at;
@@ -170,7 +175,8 @@ RARE void review_room_of_engine(u64 coming) {
   // But one that leaves much room has only refused too large a size, which a peer can ask for again and again.
   // The garbage of the call that threw may bring the spare room back before anything has been dropped.
   B has_just_thrown = turn_of_error && BRIDGE.turns - turn_of_error < 4;
-  if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && suffices_to_collect_both(room + needed_for_bits())) {
+  B may_collect = suffices_to_collect_both(room + needed_for_bits()) || is_last_chance_to_collect(room + needed_for_bits());
+  if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && may_collect) {
     auto helps = [&] { return gain_of(FULL) > LEAST_LEFT; };
     has_just_thrown && room < 3 * LEAST_LEFT ? helps() : unless_in_vain(helps);
     gone = most_room - room;

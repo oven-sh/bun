@@ -125,7 +125,7 @@ struct Prebuild {
   u64 failed;
   // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
   HashSet<u32> unsteady;
-  B is_cautious;
+  B is_cautious, assumes_encapsulation;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
@@ -276,6 +276,7 @@ class StaleSteps {
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
+  B doubts_owners = false;
 
   void sort_edges(void) { std::sort(b.edges.begin() + sorted, b.edges.end()), std::ranges::inplace_merge(b.edges, b.edges.begin() + sorted), sorted = b.edges.size(); }
   auto edges_from(u32 node) { return std::ranges::equal_range(b.edges.span().first(sorted), node, {}, &std::pair<u32, u32>::first); }
@@ -372,6 +373,24 @@ class StaleSteps {
     for (u32 n = 0; n < count; n++)
       if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key) code += flags & (+LAZY | ACCESSOR) || is_function(SLOT(body, n));
     return 2 * code <= count;
+  }
+  // Whether it is no data but has some. Nothing follows that once code has passed it on, or has been handed what is in it.
+  B owns_data(V o) {
+    // A record has no methods to be found by. An accessor is a cell too.
+    if (!is_object(o)) {
+      u32 code = 0, unset = 0;
+      for (u32 n = 0; n < LEN(o); n++) code += is_function(UNTYPED(V, V_P(o) + 8 + 8 * n)), unset += !UNTYPED(V, V_P(o) + 8 + 8 * n);
+      return !code || code + unset < LEN(o);
+    }
+    if (is_data(o) || has_shape(o, shapes.regexp) || !is_receiver(o)) return false;
+    Body* body = body_of(V_P(o));
+    B owns = false;
+    each_below(o, [&](V inner) { owns = owns || (is_object(inner) && is_receiver(inner) && can_change(inner)); });
+    if (owns || is_frozen_data(o)) return owns;
+    if (!is_function(o) && has_contents(body->proto)) return true;
+    for (u32 n = 0; body->room && n < SHAPE(body)->count; n++)
+      if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key && !(flags & (+LAZY | ACCESSOR | READ_ONLY)) && key != REALM->prototype_key && !is_function(SLOT(body, n))) return true;
+    return false;
   }
   // Returns false if the key may lead elsewhere too.
   B look_into(const Prebuild::Path& path, V o, u64 n, auto go_on) {
@@ -476,7 +495,7 @@ class StaleSteps {
       if (b.shared->starts_over && b.is_left(at)) return { "state", at };
       if (variable.module != NO_MODULE && progress[variable.module].is_held_up && !is_function(variable.value)) return { "unfinished", at };
       if (causes.contains(at) && !comes_first(time, variable.module, causes.get(at))) return { "stale", at };
-      if (exposed.contains(at) && (variable.module != step.module || variable.time < progress[step.module].left) && !only_keeps(time, variable.value)) return { "exposed", at };
+      if (exposed.contains(at) && (variable.module != step.module || variable.time < progress[step.module].left) && (doubts_owners || !only_keeps(time, variable.value))) return { "exposed", at };
     }
     for (auto& change : step.changes) if (b.variables.get(change.at).time < progress[step.module].dropped) return { "changes", change.at };
     return {};
@@ -515,9 +534,9 @@ class StaleSteps {
     return found;
   }
   void confirm(const WTF::Vector<Left>& found) { for (auto [time, reason, subject] : found) dprintf(2, "left %u %s %u\n", b.history[time].at, reason, subject); }
-  // Against what hardly ever happens. Without caution, the steps are only reported.
-  void take_precaution(std::string_view its_reason, auto assume) {
-    if (b.is_cautious) return assume(), confirm(find_stale());
+  // Against what hardly ever happens. Unless it is taken, the steps are only reported.
+  void take_precaution(B is_taken, std::string_view its_reason, auto assume) {
+    if (is_taken) return assume(), confirm(find_stale());
     auto before = std::tuple(causes, exposed, b.shared->starts_over);
     auto found = (assume(), find_stale());
     std::tie(causes, exposed, b.shared->starts_over) = std::move(before);
@@ -543,8 +562,14 @@ public:
     for (auto [time, module, at] : left) for (u32 guesses = 0; guesses <= !b.was_tried_in_full(at); guesses++) spread(at + guesses, { module, time });
     confirm(find_stale());
     dprintf(2, "precautions\n");
-    take_precaution("exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
-    take_precaution("cycle", [&] { cycles = find_cycles(); });
+    take_precaution(b.is_cautious, "exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
+    take_precaution(b.is_cautious, "cycle", [&] { cycles = find_cycles(); });
+    // Only the last report is read.
+    if (b.assumes_encapsulation && (!b.is_cautious || b.shared->starts_over)) return;
+    take_precaution(!b.assumes_encapsulation, "exposed", [&] {
+      doubts_owners = true;
+      for (auto& final : b.finals) if (!exposed.contains(final.object) && owns_data(final.object)) expose(final.object);
+    });
   }
 };
 // This finds the changes that a step has made through a variable of its own module.
@@ -893,7 +918,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2], areas[3] };
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
-  b.lists_digests = next(), b.is_cautious = next();
+  b.lists_digests = next(), b.is_cautious = next(), b.assumes_encapsulation = next();
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
   b.modules.fill({}, next());

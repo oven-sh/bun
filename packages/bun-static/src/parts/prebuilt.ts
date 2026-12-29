@@ -85,8 +85,20 @@ export async function prebuild(
   file: string,
   size: number,
   plan: Plan,
-  options: { verify?: boolean; keep?: string; without?: string[] },
+  options: {
+    verify?: boolean;
+    keep?: string;
+    without?: string[];
+    record?: unknown;
+    profile?: unknown;
+    withEncapsulation?: boolean;
+  },
 ) {
+  const isCautious = !options.without?.includes("caution");
+  // The runs of a profile have compared the values.
+  const assumesEncapsulation =
+    !options.without?.includes("encapsulation") &&
+    (!isCautious || !!(options.record || options.profile || options.withEncapsulation));
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {
@@ -110,7 +122,8 @@ export async function prebuild(
       stdin: new Blob([
         new Uint32Array([
           +!!options.verify,
-          +!options.without?.includes("caution"),
+          +isCautious,
+          +assumesEncapsulation,
           ...plan.unsteady,
           0,
           ...plan.declared,
@@ -187,6 +200,7 @@ export async function prebuild(
   });
   const caveat =
     `the values of the build may be wrong in ${warnings.size} places, as where ${[...warnings][0]}. ` +
-    "That comes of --without caution, and --keep lists them in risks.txt";
+    (isCautious ? "--without encapsulation leaves those to run time" : "That comes of --without caution") +
+    ", and --keep lists them in risks.txt";
   return { slow: slow.map(([, step]): string => names.get(+step)), caveats: risks.length ? [caveat] : [] };
 }

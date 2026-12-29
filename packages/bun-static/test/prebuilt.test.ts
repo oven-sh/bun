@@ -64,6 +64,45 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await agrees(directory);
     expect(Object.keys(await left(directory)).filter(name => name !== "<statement>")).toEqual([]);
   });
+  describe.each([
+    ["an instance", "new (class { color; read() { return this.color; } })()", "owner"],
+    ["a class", "class { static color; static read() { return this.color; } }", "owner"],
+    ["an object with methods", "{ color: undefined, read() { return this.color; }, other() {} }", "owner"],
+    [
+      "a field",
+      "new (class { #all = {}; open() { return [this.#all]; } read() { return this.#all.color; } })()",
+      "owner.open()[0]",
+    ],
+    ["a closure", "(all => ({ open: () => [all], read: () => all.color }))({})", "owner.open()[0]"],
+  ])("%s that is changed by another name", (name, owner, target) => {
+    const files = {
+      "main.js": `import { owner } from "./owner.js";
+        class Loader { constructor(target) { this.target = target; } load() { this.target.color = process.env.COLOR; } }
+        function start() { new Loader(${target}).load(); }
+        start();
+        import("./user.js").then(user => console.log(user.show()));`,
+      "owner.js": `export const owner = ${owner}; export const sizes = new Map([[1, 2]]);`,
+      "user.js": `import { owner, sizes } from "./owner.js";
+        const color = owner.read(), size = sizes.has(1);
+        export const show = () => [color, size].join();`,
+    };
+    test("is read at run time", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      expect(await build(directory, ...SEALED)).not.toContain("may be wrong");
+      await agrees(directory);
+      expect(await left(directory)).not.toHaveProperty("size");
+    });
+    if (name === "an instance")
+      test("is reported with a profile", async () => {
+        using directory = tempDir("bun-static-prebuilt", files);
+        const profile = join(`${directory}`, "profile");
+        await build(directory, ...SEALED, "--record", profile);
+        expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+        expect(await build(directory, ...SEALED, "--profile", profile)).toContain("color uses owner");
+        await build(directory, "--sealed", "--without", "linker,encapsulation", "--profile", profile);
+        await agrees(directory);
+      });
+  });
   test("a direct eval in another file leaves no namespace", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `import("./user.js").then(user => console.log(user.show(process.env.TZ.length + " + 1")));`,
@@ -486,7 +525,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         ${changed.map(name => `export const ${name}Text = JSON.stringify(o.${name});`).join("\n")}
         export const limits = [${repeated(600, "others.spec#.limits.n", ",")}].join();`,
     });
-    await build(directory, ...SEALED);
+    await build(directory, ...SEALED, "--with", "encapsulation");
     await agrees(directory);
     expect(await left(directory)).not.toContainKey("limits");
   });

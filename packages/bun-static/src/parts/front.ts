@@ -51,6 +51,7 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  withEncapsulation?: boolean;
   /** Give a large program the fast paths of a small one. */
   withFloor?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */

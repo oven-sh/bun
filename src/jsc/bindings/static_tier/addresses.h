@@ -42,6 +42,11 @@ RARE B would_exhaust_limit(u64 bytes) {
   if (STRESSING && stress.seed) return !stress.below(4);
   return look_unless_recent(1_ms), growth.left < 4 * (bytes + LEAST_LEFT) && room_under_limit() < (i64)bytes + LEAST_LEFT;
 }
+// Takes how much of the spare room to count on.
+RARE B lacks_room_for_mark_stack(i64 spare) {
+  u64 size = needed_mark_stack();
+  return size > mark_stack_size && room_under_limit() + spare + mark_stack_size < grown_mark_stack(size) + !mark_stack * SEGMENT;
+}
 // A collection ends the program if it finds no memory for itself, so none of these starts with less.
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
 // It has an entry for each cell at most, however large that is.
@@ -95,8 +100,11 @@ static void vacate_for_malloc(size_t bytes, B collects) {
     return room_under_limit() > (i64)bytes && (makes_room_beside_heap(bytes), true);
   };
   auto frees = [](u64 bytes) -> B { return collect_for_foreign_code(), vacates(bytes); };
-  if (!collects) vacates(bytes);
-  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return frees(bytes) || is_room_behind_build(bytes, frees, true); });
+  if (!collects) return (void)vacates(bytes);
+  i64 needed = needed_to_collect() + (1 << 20);
+  // The first collection of a small heap would take more of the spare room for its stack than it could free.
+  i64 spare = i64(pages_in_use() * PAGE) < needed && lacks_room_for_mark_stack(0) ? 0 : spare_room();
+  if (!HAS_WASM && room_under_limit() + spare > needed && !lacks_room_for_mark_stack(spare)) unless_in_vain([&] { return frees(bytes) || is_room_behind_build(bytes, frees, true); });
 }
 // Called by malloc, on any thread, for as long as it fails and this returns true.
 RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {

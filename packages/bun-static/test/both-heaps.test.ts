@@ -70,6 +70,8 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("a sum of the program crosses although it cannot be flattened", "ownSum", [600 << 20, "ab"]);
     check("what is dropped after an error goes before the next call", "callAfterError", [0, 20]);
     check("also where that was in large cells", "callAfterLists", [0, 20]);
+    check("the first collection may come when the engine has taken all", "firstCollection", ["RangeError"]);
+    check("also where the spare room is less than its stack", "firstCollection", ["RangeError"], 290);
     check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);

@@ -268,10 +268,12 @@ static struct Doubts* doubts;
 // It only links to the engine's stack. On ARM64, the saved registers lie between it and the top.
 static P first_frame;
 static u32* mark_stack;
+// See addresses.h and joint.h.
+RARE B gives_spare_piece(void), makes_room_for_mark_stack(void);
 static P map_room(u64 size) {
   if (UNLIKELY(lean.is_on) && live_bits) makes_room_beside_heap(size);
-  P room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (room == MAP_FAILED) die("out of memory");
+  P room;
+  while ((room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) == MAP_FAILED) if (!gives_spare_piece()) die("out of memory");
   return madvise(room, size, MADV_NOHUGEPAGE), room;
 }
 // Any object may be on it twice. The marker's buffers are in front.
@@ -287,11 +289,12 @@ RARE u64 needed_mark_stack(void) {
   }
   return size();
 }
+static u64 grown_mark_stack(u64 size) { return (size + (lean.is_on ? size / 16 + (1 << 20) : size / 4 + (32 << 20))) & -SEGMENT; }
 static void fit_mark_stack(void) {
   u64 size = lean.is_on ? needed_mark_stack() : mark_stack_for(page_top * PAGE);
   if (size <= mark_stack_size) return;
   if (mark_stack) munmap((P)mark_stack - SEGMENT, SEGMENT + mark_stack_size);
-  mark_stack_size = (size + (lean.is_on ? size / 16 + (1 << 20) : size / 4 + (32 << 20))) & -SEGMENT;
+  mark_stack_size = grown_mark_stack(size);
   mark_stack = (u32*)(map_room(SEGMENT + mark_stack_size) + SEGMENT);
 }
 #include "growth.h"
@@ -1823,6 +1826,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
+  if (UNLIKELY(lean.is_on)) makes_room_for_mark_stack();
   if (collection_stage == NO_COLLECTION && is_feigned(3, !(reason & FULLY))) provoke_pressure();
   // The calls that have not returned yet.
   NO_ROOT u32 depth;

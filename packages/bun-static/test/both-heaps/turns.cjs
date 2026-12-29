@@ -28,6 +28,14 @@ function side() {
       while (count--) chain = { count, chain };
       kept.chain = chain;
     },
+    catchAndDrop(size) {
+      try {
+        for (;;) kept.push(new Uint8Array(size));
+      } catch (error) {
+        kept.length = 0;
+        return error.name;
+      }
+    },
     pair: n => n + text(10, n) + text(10, n + 1),
     keep: text => kept.push(text),
     at: n => kept[n],
@@ -152,6 +160,7 @@ const cases = {
     } catch {}
     return [engine.drop(), engine.fill(20, 1)];
   },
+  firstCollection: () => [engine.catchAndDrop(200_000)],
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

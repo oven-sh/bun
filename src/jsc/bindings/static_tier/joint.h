@@ -514,6 +514,18 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
 }
+// Before a collection under a limit. If the engine's garbage has taken the room for the stack, that has to go first.
+RARE B makes_room_for_mark_stack(void) {
+  if (!lacks_room_for_mark_stack(0) && !(STRESSING && stress.seed && !stress.below(8 + collections / 16))) return true;
+  if (is_connected() && !(BRIDGE.joint || question || symbol_search || doubts || has_finished || BRIDGE.keeps_tables) && can_engine_collect()) {
+    // Or malloc could collect this heap meanwhile.
+    SetForScope is_inside(is_in_malloc, true);
+    with_room_to_collect([] {
+      switchStack(&programStack, engineStack, [] { return BRIDGE.held.heap->collectSync(JSC::CollectionScope::Full), sweep_engine(), programStack; });
+    });
+  }
+  return !lacks_room_for_mark_stack(spare_room());
+}
 OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
   // A search for symbols marks the values of their entries last, when the engine has already freed its objects.
@@ -527,6 +539,7 @@ OUTLINE B collect_jointly(u32 extent, u32 reason) {
     BRIDGE.wanted_joint = { extent, reason }, BRIDGE.wanted_room = FOR_JOINT, switchStack(&engineStack, nullptr, [] { return programStack; });
     return engineStack = waiting, is_complete;
   }
+  if (UNLIKELY(lean.is_on) && !makes_room_for_mark_stack()) return false;
   if (!is_complete) extent |= WITHOUT_ENGINE;
   // No cache keeps anything through a full one.
   if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) {

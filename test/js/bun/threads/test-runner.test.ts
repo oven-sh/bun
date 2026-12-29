@@ -42,6 +42,48 @@ test.concurrent("a test fails if it drops the rejected promise that join() retur
   expectOnlyItsTestToFail(`() => void new Thread(async () => fail(await turn())).join()`),
 );
 
+// Not concurrent: the two threads have to run at the same moment.
+describe.each(["0", "1"])("spies, JIT %s", jit => {
+  async function expectToPrint(source: string, expected: string) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: { ...bunEnv, BUN_JSC_useJSThreadsJIT: jit },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  }
+
+  test.each([
+    ["spies on it", false],
+    ["spies on it and deletes it", true],
+  ])("a thread reads the prototype of a new mock while another %s", async (_, deletes) => {
+    const source = `
+      import { mock, spyOn } from "bun:test";
+      const state = { fn: mock(), reads: 0 };
+      const reader = new Thread(() => {
+        let wrong = 0;
+        state.reads++;
+        for (let fn, last; (fn = Atomics.load(state, "fn")); last = fn) {
+          if (fn === last) continue;
+          const { prototype } = fn;
+          if (prototype === undefined ? !${deletes} : Object(prototype).constructor !== fn) wrong++;
+          state.reads++;
+        }
+        return wrong;
+      });
+      while (!Atomics.load(state, "reads"));
+      for (const end = performance.now() + 1000; state.reads < 2000 && performance.now() < end; ) {
+        const fn = (state.fn = mock());
+        spyOn(fn, "prototype", "get");
+        if (${deletes}) delete fn.prototype;
+      }
+      Atomics.store(state, "fn", null);
+      console.log(reader.join());`;
+    await expectToPrint(source, "0\n");
+  });
+});
+
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
 test("the coverage report is made while threads call functions for the first time", async () => {
   const branches = Array.from(

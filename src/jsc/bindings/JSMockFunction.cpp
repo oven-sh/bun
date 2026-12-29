@@ -1986,12 +1986,27 @@ JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_mock, (JSC::JSGlobalObject * globa
     RELEASE_AND_RETURN(scope, JSValue::encode(thisObject->state()));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_prototype, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+static NEVER_INLINE JSValue prototypePropertyWithThreads(JSC::JSGlobalObject* globalObject, JSMockFunction* mock)
 {
     JSC::SharedStateLocker mocksLocker { lockOfMocks };
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue prototype = mock->prototypeProperty(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    // Another thread can have spied on the property, and then deleted it, since the caller found the getter.
+    if (!prototype || prototype.isGetterSetter())
+        RELEASE_AND_RETURN(scope, mock->get(globalObject, JSC::Identifiers::prototypeAtom()));
+    return prototype;
+}
+
+JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_prototype, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
+{
     // For a CustomValue, `thisValue` is the object that holds the property, not the receiver.
     auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(thisValue));
-    return JSValue::encode(mock ? mock->prototypeProperty(globalObject) : jsUndefined());
+    if (!mock)
+        return JSValue::encode(jsUndefined());
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return JSValue::encode(prototypePropertyWithThreads(globalObject, mock));
+    return JSValue::encode(mock->prototypeProperty(globalObject));
 }
 
 JSC_DEFINE_CUSTOM_SETTER(jsMockFunctionSetter_prototype, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))

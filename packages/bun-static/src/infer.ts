@@ -1783,7 +1783,12 @@ export class Inference {
   }
   #sendsJSON(c: Class) {
     const { open, paths, realm } = this.snapshot;
-    return !open && realm.__mentions.sendsJSON && `${paths.get(c.singleton)}` === "Response,value,json";
+    return (
+      !open &&
+      realm.__mentions.sendsJSON &&
+      `${paths.get(c.singleton)}` === "Response,value,json" &&
+      this.snapshot.typesBody()
+    );
   }
   #runsInEngine(c: Class) {
     const { mixed, stubs } = this.snapshot;

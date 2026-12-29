@@ -1325,6 +1325,8 @@ static void bytes_adopt(P bytes, P owner, u64 size) {
   bytes_free(bytes), set_bytes(bytes, LEN(owner) * size, BYTES_OF(owner), HEADER(owner) & (OWNS_BYTES | KEEPS_BYTES));
   HEADER(owner) &= ~(OWNS_BYTES | KEEPS_BYTES);
 }
+// Takes a new Uint8Array without a buffer, and leaves it empty.
+static void bytes_hand_over(P to, P from) { bytes_adopt(to, from, 1), set_bytes(from, 0, 0, 0); }
 static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
   if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size || is_too_long(count, size)) return false;
   return bytes_free(view), note_view(view), set_bytes(view, count, BYTES_OF(bytes) + offset, 0), true;

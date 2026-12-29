@@ -1,6 +1,7 @@
 // Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
 
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
+import { readerOfBody } from "./bodies";
 import { isMostlyStatic } from "./library";
 import { shareSlots } from "./open/slots";
 import { placeAt, Placer, places, START } from "./places";
@@ -2134,6 +2135,11 @@ export class Lowering {
         return this.callPrivate(callee, "method", this.branded(callee, object), this.args(n.arguments));
       return this.call(this.optional(n, this.member(callee, object)), object, this.args(n.arguments));
     }
+
+    const reader = !this.fn.prelude && !this.snapshot.open && readerOfBody(n, this.snapshot.source);
+    // With an argument of many classes, all such calls would share one instance.
+    if (reader && this.snapshot.typesBody())
+      return this.helper(reader, this.helper("hostOnly", this.expr(callee.object)));
 
     const name = callee.computed ? null : callee.property.name;
     const single = (args: Node[]) => args.length === 1 && args[0].type !== "SpreadElement";

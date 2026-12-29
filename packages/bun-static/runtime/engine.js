@@ -1402,6 +1402,26 @@ function bridge(roots, units, open) {
     return text === false ? jsonResponse(value, options) : respondWithText(text, options);
   }
   const respondWithText = (text, options) => jsonResponse(text ? binding.rawJSON(text) : { toJSON() {} }, options);
+  /** As `Reader` in host.js. */
+  const BODY_READERS = ["json", "bytes", "arrayBuffer"];
+  /** The inverse of `parse`. Unlike `stringify`, it keeps -0 and the infinities, calls no toJSON, and takes any depth. */
+  function textOfParsed(root) {
+    let text = "";
+    for (const waiting = [{ before: "", x: root }]; waiting.length;) {
+      const { before, x } = waiting.pop();
+      text += before;
+      if (typeof x === "number") text += Object.is(x, -0) ? "-0" : `${x}`.replace("Infinity", "1e999");
+      else if (Object(x) !== x) text += stringify(x) ?? "";
+      else {
+        const [isList, keys] = [Array.isArray(x), listedNames(x)];
+        text += isList ? "[" : "{";
+        waiting.push({ before: isList ? "]" : "}", x: undefined });
+        for (let n = keys.length; n--;)
+          waiting.push({ before: (n ? "," : "") + (isList ? "" : `${stringify(keys[n])}:`), x: x[keys[n]] });
+      }
+    }
+    return text;
+  }
   const { __lookupGetter__ } = Object.prototype;
   const isInert = o => !isProxy(o) && !isStatic(o);
   const listedNames = Object.keys;
@@ -2767,6 +2787,19 @@ function bridge(roots, units, open) {
       return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
     },
     respondWithText,
+    /** Checks what src/bodies.ts expects. Returns nothing if the bytes do not tell what that reader gives. */
+    bytesOfRequest(o, reader) {
+      const name = BODY_READERS[reader];
+      if (o?.[name] !== Request.prototype[name])
+        fail("replacing a method of a request that the build took for a server's");
+      if (binding.hasPlainBody(o)) return Reflect.apply(Request.prototype.bytes, o, []);
+    },
+    readRequest: (o, reader) => Reflect.apply(Request.prototype[BODY_READERS[reader]], o, []),
+    /** A text or new bytes that give the same result. */
+    sourceOfResult(promise, reader) {
+      const result = binding.resultOf(promise);
+      return BODY_READERS[reader] === "json" ? textOfParsed(result) : new Uint8Array(result.slice(0));
+    },
     /** The operands have got their wrappers. */
     wrap() {},
     /** As "construct". It follows a plan for the copy of `data`. */

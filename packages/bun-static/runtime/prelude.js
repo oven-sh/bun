@@ -497,8 +497,24 @@ function callForPrimitive(o, key) {
     const method = o.valueOf;
     return typeof method === "function" ? $call(method, o) : o;
   }
+  if (!__typesBodies) {
+    const method = o.toString;
+    return typeof method === "function" ? $call(method, o) : o;
+  }
+  // The `toString` of arrays has one instance for all. Among those are gifts, whose `join` may return anything.
+  if (!$is(o, "array")) {
+    const method = o.toString;
+    return typeof method === "function" ? $call(method, o) : o;
+  }
   const method = o.toString;
-  return typeof method === "function" ? $call(method, o) : o;
+  if (method !== textOfArray) return typeof method === "function" ? $call(method, o) : o;
+  const join = o.join;
+  if (join === joinOfArray) return joinWithCommas(o);
+  return typeof join === "function" ? $call(join, o) : taggedText(o);
+}
+function joinWithCommas(list) {
+  "use shared";
+  return $call(joinOfArray, list);
 }
 const toPrimitiveOrSymbol = (x, hint) => ($is(x, "object") ? convertObject(x, hint) : x);
 function convertObject(x, hint) {
@@ -2629,8 +2645,12 @@ tagged(IndexSteps, "Array Iterator");
 const isOmitted = x => x === undefined || typeof x === "function" || typeof x === "symbol";
 function jsonValue(holder, x, key, replacer) {
   "use visible";
-  const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
-  const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  let value = x;
+  if ($is(x, "object") || typeof x === "bigint") {
+    // Only for such a plain read does inference know which classes have which method. Else one of the engine would expose them all.
+    const method = x.toJSON;
+    if (typeof method === "function") value = $call(method, x, `${key}`);
+  }
   if (replacer) stopIfLate();
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
   return $is(result, "host") ? (kindOfHost(result) ? result : engine("unbox", result)) : unboxed(result);

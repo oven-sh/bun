@@ -129,6 +129,8 @@ export interface CompileOptions extends PartOptions {
   keep?: string;
   /** Of the bundle, once there is one. */
   origins?: Origins;
+  /** See withTypedBodies. */
+  typesBodies?: boolean;
   /** What the entry is called at run time. */
   script?: string;
   /** As in `FlattenOptions`. */
@@ -189,6 +191,7 @@ function planClosed(
     origins: options.origins,
     sharesHashes,
     leavesBytes,
+    typesBodies: !!options.typesBodies,
     makesReaders: learned.makesReaders,
     avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
@@ -331,6 +334,21 @@ function planOpen(
     if (runsNothing || !(error instanceof NeedsRunTime || error instanceof RangeError)) throw error;
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed, avoidsHoles);
   }
+}
+/**
+ * Infers a server again once it is sure to be closed. Its loops over a request's body then get exact types.
+ * That is no reason to close it, since in parts they are about as fast, and the rest of a request is faster.
+ */
+function withTypedBodies(first: Plan, flat: string, signatures: string, options: CompileOptions) {
+  if (first.errors.length || !first.inference.snapshot.hasBodies || options.without?.includes("bodies")) return first;
+  try {
+    const plan = planClosed(flat, signatures, { ...options, typesBodies: true });
+    if (!plan.errors.length) return ((options.typesBodies = true), plan);
+  } catch (error) {
+    if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+  }
+  // Only the latest snapshot can be compiled.
+  return planClosed(flat, signatures, options);
 }
 /** Infers a closed program again if it may call any method that a computed key has found. */
 function withFoundMethods(first: Plan, flat: string, signatures: string, options: CompileOptions) {
@@ -475,6 +493,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       }
       if (!forSystem) {
         let caveat: string | undefined;
+        plan = withTypedBodies(plan, bundle.source, signatures, options);
         ({ plan, caveat } = withFoundMethods(plan, bundle.source, signatures, options));
         const result = await compileImage(bundle, plan, options);
         if (caveat) result.caveats.push(caveat);

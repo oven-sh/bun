@@ -136,6 +136,8 @@ export interface SnapshotOptions {
   sharesHashes?: boolean;
   /** Whether the bytes of a very large file stay in the engine. */
   leavesBytes?: boolean;
+  /** Whether the bodies of requests and responses are kept apart from the values of the engine. See bodies.ts. */
+  typesBodies?: boolean;
   /** As in the options of the build. A program in parts has that in its header. */
   inlinesFiles?: boolean;
   /** Whether there are dynamic objects. */
@@ -782,6 +784,10 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  typesBodies = false;
+  /** Whether `typesBodies` makes a difference. */
+  hasBodies = false;
+  typesBody = () => ((this.hasBodies = true), this.typesBodies);
   avoidsHoles = false;
   inlinesFiles = false;
   #maxText?: number;
@@ -1522,6 +1528,7 @@ export class Snapshot {
       __implementation: (native: unknown) => this.natives.get(native),
       __sharesHashes: this.sharesHashes,
       __leavesBytes: this.leavesBytes,
+      __typesBodies: this.typesBodies,
       __inlinesFiles: this.inlinesFiles,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,

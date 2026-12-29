@@ -2144,6 +2144,8 @@ BINDING(makeError) { return JSValue::decode(jsFunctionMakeErrorWithCode(realm, f
 BINDING(native) { return JS2Native::nativeBindingNamed(realm, ARGUMENT(0).getString(realm)); }
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__describeResponse(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 BINDING(describeResponse) { return JSValue::decode(Bun__StaticWeb__describeResponse(realm, JSValue::encode(ARGUMENT(0)))); }
+extern "C" bool Bun__StaticWeb__hasPlainBody(JSC::EncodedJSValue);
+BINDING(hasPlainBody) { return JSC::jsBoolean(Bun__StaticWeb__hasPlainBody(JSValue::encode(ARGUMENT(0)))); }
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__amend(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue list);
 extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleReadableStream);
 BINDING(amend) {
@@ -2229,7 +2231,6 @@ BINDING(textOfData) {
   JSObject* o = JSC::asObject(ARGUMENT(0));
   RELEASE_AND_RETURN(scope, ARGUMENT(4).isNumber() ? text_of_elements(o, ARGUMENT(1), ARGUMENT(2), indent, ARGUMENT(4).asNumber(), ARGUMENT(5).asNumber()) : text_of_data(o, ARGUMENT(1), ARGUMENT(2), indent));
 }
-// Changes whenever static code has run.
 // As JSON.rawJSON, for any text that a serializer has written.
 BINDING(rawJSON) {
   JSObject* raw = JSC::JSRawJSONObject::tryCreate(realm->vm(), realm->rawJSONObjectStructure(), downcast<JSC::JSString>(ARGUMENT(0)));
@@ -2501,6 +2502,7 @@ BINDING(takeReactions) {
   return copy ? take_reactions(copy) : JSC::jsUndefined();
 }
 // `then` would read the promise's `constructor`.
+BINDING(resultOf) { return downcast<JSC::JSPromise>(ARGUMENT(0))->result(); }
 BINDING(handle) { return downcast<JSC::JSPromise>(ARGUMENT(0))->performPromiseThen(realm->vm(), realm, ARGUMENT(1), ARGUMENT(1), JSC::jsUndefined()), JSC::jsUndefined(); }
 // A transfer only copies a pinned buffer.
 BINDING(pinBuffer) {
@@ -2521,7 +2523,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry) X(isLoopAlive) X(unexportedPrototype)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
-  X(addedKeys) X(release) X(releaseBytes) X(copySecureContext) X(rawJSON)
+  X(addedKeys) X(release) X(releaseBytes) X(copySecureContext) X(rawJSON) X(hasPlainBody) X(resultOf)
 #undef X
   return binding;
 }
@@ -2807,6 +2809,16 @@ static B host_view_lend(u64 id, P to) {
   if (ASAN_ENABLED || program.inspects || !mi_is_in_heap_region(from)) return false;
   u64 page = getpagesize(), end = (u64)from + view->byteLength();
   return (-end % page >= 64 || mi_is_in_heap_region((P)end + 64)) && (bytes_free(to), note_view(to), set_bytes(to, view->byteLength(), from, 0), true);
+}
+// For bytes that nothing will read in the engine again. Their pages go back to the system as they are copied.
+static void host_view_move(u64 id, P to) {
+  constexpr u64 PIECE = 1 << 20;
+  auto* view = view_at(id);
+  u64 size = view ? std::min<u64>(view->byteLength(), LEN(to)) : 0, from = size ? (u64)view->vector() : 0;
+  for (u64 at = from, end; at < from + size; at = end) {
+    end = std::min(from + size, (at + PIECE) & -PIECE), memcpy(BYTES_OF(to) + (at - from), (P)at, end - at);
+    if (end - at == PIECE) SetForScope(errno, errno), madvise((P)at, PIECE, MADV_DONTNEED);
+  }
 }
 static void host_view_copy(u64 id, P to) {
   if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));

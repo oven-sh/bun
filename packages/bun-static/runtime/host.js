@@ -396,6 +396,48 @@ function followInEngine(promise, handle, narrow, isGift) {
   const follower = sendFollower(handle, settled, isGift);
   return promise;
 }
+const Reader = { JSON: 0, BYTES: 1, BUFFER: 2 };
+/**
+ * For a request that src/bodies.ts expects to be as a server has made it. The result has only the type of `convert`.
+ * The engine checks that. It gives any other body to the real reader, and turns the result back into text or bytes.
+ */
+function readBody(request, reader, convert) {
+  const [promise, plain] = [newPromise(), hostOnly(engine("bytesOfRequest", request, reader))];
+  const other = plain ? undefined : hostOnly(engine("readRequest", request, reader));
+  const [reading, narrow] = [plain ?? other, x => convert(other ? engine("sourceOfResult", other, reader) : x)];
+  if (!$c_host_read_result(idOf(reading) | 0))
+    return followInEngine(promise, reading, narrow, !other && !!__mentions.gifts);
+  try {
+    fulfill(promise, narrow(takeRead()));
+  } catch (error) {
+    rejectPromise(promise, error);
+  }
+  return promise;
+}
+/** An array of its own class, since the engine may have changed any other gift. */
+function takeBody(x) {
+  // The bytes have stayed in the engine if there is no room for them twice.
+  const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, 1) >>> 0 : 0;
+  if (size > HUGE) needRoomForBytes(size);
+  const bytes = $typed("Uint8Array", size);
+  if ($is(x, "host")) $c_host_view_move(idOf(x) | 0, bytes);
+  if ($is(x, "typed")) $c_bytes_hand_over(bytes, x);
+  return bytes;
+}
+const bytesOfRequest = request => readBody(request, Reader.BYTES, takeBody);
+const bufferOfRequest = request => readBody(request, Reader.BUFFER, x => bufferOf(takeBody(x)));
+const jsonOfRequest = request => readBody(request, Reader.JSON, x => originalParse(textOfBody(request, x)));
+function textOfBody(request, x) {
+  if (typeof x === "string") return x;
+  const bytes = x instanceof Uint8Array ? x : borrowedBytes(hostOnly(x));
+  // An empty body is null for Bun. A missing one is never used up.
+  if (!bytes.length && request.bodyUsed) return "null";
+  if (!bytes.length) throw new SyntaxError("Unexpected end of JSON input");
+  const hasMark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  return textOfBytes(bytes, hasMark ? 3 : 0, bytes.length, "utf8");
+}
+const originalParse = JSON.parse;
+const { toString: textOfArray, join: joinOfArray } = Array.prototype;
 const isStepOfStream = (next, source) =>
   $is(next, "host") && $is(source, "host") && $c_host_is_stream_step(idOf(next) | 0, idOf(source) | 0);
 /** For a call that is only awaited. Neither its promise nor its result gets a handle. See static_tier/stepping.h. */
@@ -837,11 +879,14 @@ const ON_HOST = {
     return showTo(callee, this, ...args);
   },
   /** Response.json only reads its value, so that is not exposed. */
-  json: function callee(...args) {
-    const value = args[0];
-    if ($is(value, "object") && !$is(value, "host") && !$is(value, "shared") && typeof value !== "function")
-      return respondWithText(originalStringify(value), args[1]);
-    return args.length ? engine("call", callee, this, value, args[1]) : engine("call", callee, this);
+  json: function callee(value, options) {
+    if (!arguments.length) return engine("call", callee, this);
+    // Behind a test with several parts, it would have all of its classes again.
+    if (!$is(value, "object")) return engine("call", callee, this, value, options);
+    if ($is(value, "host")) return engine("call", callee, this, value, options);
+    if ($is(value, "shared")) return engine("call", callee, this, value, options);
+    if (typeof value === "function") return engine("call", callee, this, value, options);
+    return respondWithText(originalStringify(value), options);
   },
   new: function callee(...args) {
     const made = newFromCopies(callee, args);

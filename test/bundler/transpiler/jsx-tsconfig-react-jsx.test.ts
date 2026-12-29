@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -414,6 +414,88 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
     const [linkToProject, linkInProject] = await Promise.all([calls(join(link, "m.jsx")), calls(join("app", "p.jsx"))]);
     const ofProject = { calls: ['stated("div"', "stated(fromBase"], exitCode: 0 };
     expect({ linkToProject, linkInProject }).toEqual({ linkToProject: ofProject, linkInProject: ofProject });
+  });
+
+  // A relative symlink takes a privilege on Windows.
+  test.concurrent.skipIf(isWindows)("a link can come to lead to the project between two builds", async () => {
+    const tsconfig = JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "own" } });
+    using dir = tempDir("jsx-stated-changed-link", {
+      "tsconfig.json": tsconfig,
+      "m.jsx": `console.log(<div />);`,
+      "project/tsconfig.json": tsconfig,
+      "project/m.jsx": `console.log(<div />);`,
+      "project/main.js": `
+        import { rmSync, symlinkSync } from "node:fs";
+        for (const target of ["..", "."]) {
+          symlinkSync(target, "linked");
+          // The directory is read again to look for the file.
+          try { require("./linked/missing.js"); } catch {}
+          const { outputs } = await Bun.build({ entrypoints: ["linked/m.jsx"], jsx: { factory: "stated" } });
+          console.log((await outputs[0].text()).match(/(\\w+)\\("div"/)[1]);
+          rmSync("linked");
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: join(String(dir), "project"),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "own\nstated\n", stderr: "", exitCode: 0 });
+  });
+
+  // https://github.com/oven-sh/bun/issues/51816
+  const cc = Bun.which("cc") || Bun.which("clang") || Bun.which("gcc");
+  test.concurrent.skipIf(!isLinux || !cc)("a real path is only looked up if both state an option", async () => {
+    using dir = tempDir("jsx-stated-real-path", {
+      "shim.c": `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <stdio.h>
+        char *realpath(const char *path, char *resolved) {
+          dprintf(2, "%s\\n", path);
+          return ((char *(*)(const char *, char *))dlsym(RTLD_NEXT, "realpath"))(path, resolved);
+        }
+      `,
+      "tsconfig.json": JSON.stringify({ extends: "./base.json" }),
+      "base.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "fromBase" } }),
+      "m.jsx": `console.log(<div />);`,
+      "early.js": ``,
+      // The directory is read again to find the new file.
+      "main.js": `
+        require("./linked/early.js");
+        require("node:fs").writeFileSync("late.js", "console.log('late');");
+        require("./linked/late.js");
+      `,
+    });
+    const cwd = String(dir);
+    symlinkSync(".", join(cwd, "linked"));
+    // With -nostdlib it has no symbol versions, so ASAN's own realpath finds it under the version it asks for.
+    await Bun.$`${cc} -shared -fPIC -nostdlib -o shim.so shim.c`.cwd(cwd).env(bunEnv).quiet();
+    const run = async (...args: string[]) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: { ...bunEnv, LD_PRELOAD: [join(cwd, "shim.so"), bunEnv.LD_PRELOAD].filter(Boolean).join(":") },
+        cwd,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, lookedUp: stderr.match(/linked\/.*\.json$/gm) ?? [], exitCode };
+    };
+    const [required, built, otherOption, sameOption] = await Promise.all([
+      run("main.js"),
+      run("build", "linked/m.jsx"),
+      run("build", "--jsx-fragment=stated", "linked/m.jsx"),
+      run("build", "--jsx-factory=stated", "linked/m.jsx"),
+    ]);
+    expect({ required, built, otherOption, sameOption }).toEqual({
+      required: { stdout: "late\n", lookedUp: [], exitCode: 0 },
+      built: { stdout: expect.stringContaining('fromBase("div"'), lookedUp: [], exitCode: 0 },
+      otherOption: { stdout: expect.stringContaining('fromBase("div"'), lookedUp: [], exitCode: 0 },
+      sameOption: { stdout: expect.stringContaining('stated("div"'), lookedUp: ["linked/base.json"], exitCode: 0 },
+    });
   });
 });
 

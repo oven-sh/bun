@@ -136,7 +136,7 @@ use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
-use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
+use crate::tsconfig_json::{ConfigFileName, StatedJsx, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -5681,7 +5681,7 @@ impl<'a> Resolver<'a> {
                     if let Some(tsconfig) = tsconfig.as_deref_mut()
                         && !info.abs_real_path.is_empty()
                     {
-                        tsconfig.name_jsx_files_by_real_path();
+                        tsconfig.mark_jsx_files_behind_link();
                     }
                     let last = busted.and_then(|busted| busted.tsconfig_json);
                     info.tsconfig_json = tsconfig.map(|it| match last {
@@ -5785,8 +5785,8 @@ impl<'a> Resolver<'a> {
             }
 
             let mut merged_config = current;
-            merged_config.jsx_files =
-                vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
+            let base = ConfigFileName::new(&merged_config.abs_path);
+            merged_config.jsx_files = vec![(base, merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
@@ -5808,7 +5808,7 @@ impl<'a> Resolver<'a> {
                 for (_, of_file) in &mut mc.jsx_files {
                     of_file.remove_all(parent_config.jsx_flags);
                 }
-                let path = parent_config.abs_path.clone();
+                let path = ConfigFileName::new(&parent_config.abs_path);
                 mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {

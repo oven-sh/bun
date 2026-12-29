@@ -6,6 +6,7 @@ use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
 use enumset::{EnumSet, EnumSetType};
+use std::sync::OnceLock;
 
 // D042: `options::jsx::{Pragma, Runtime, ImportSource, RUNTIME_MAP, ...}` is
 // the canonical `bun_options_types::jsx` module. `merge_jsx` uses
@@ -163,6 +164,46 @@ impl StatedJsx {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ConfigFileName {
+    path: Box<[u8]>,
+    is_behind_link: bool,
+    /// Only looked up once `merge_jsx_under` needs it, which is rare.
+    real_path: OnceLock<Option<Box<[u8]>>>,
+}
+
+impl ConfigFileName {
+    pub(crate) fn new(path: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    /// One name for a file, through whichever link its directory was reached.
+    fn look_up_real_path(&self) -> &[u8] {
+        if !self.is_behind_link {
+            return &self.path;
+        }
+        let real_path = self.real_path.get_or_init(|| {
+            let mut buffer = bun_paths::path_buffer_pool::get();
+            let real = bun_sys::realpath(&bun_paths::Path::from(&*self.path), &mut buffer);
+            real.ok().map(Box::from)
+        });
+        real_path.as_deref().unwrap_or(&self.path)
+    }
+}
+
+impl PartialEq for ConfigFileName {
+    fn eq(&self, other: &Self) -> bool {
+        let is_looked_up = self.real_path.get().is_some() || other.real_path.get().is_some();
+        self.path == other.path
+            && self.is_behind_link == other.is_behind_link
+            // The link may lead somewhere else by now.
+            && (!is_looked_up || self.look_up_real_path() == other.look_up_real_path())
+    }
+}
+
 pub struct TSConfigJSON {
     pub(crate) abs_path: Box<[u8]>,
 
@@ -188,7 +229,7 @@ pub struct TSConfigJSON {
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
     /// This file and those it extends, each with the fields of `jsx_flags` that come from it.
-    pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
+    pub(crate) jsx_files: Vec<(ConfigFileName, JsxFieldSet)>,
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
@@ -298,13 +339,9 @@ impl TSConfigJSON {
         drop(boxed);
     }
 
-    /// One name for a file, through whichever link its directory was reached.
-    pub(crate) fn name_jsx_files_by_real_path(&mut self) {
-        let mut buffer = bun_paths::path_buffer_pool::get();
+    pub(crate) fn mark_jsx_files_behind_link(&mut self) {
         for (file, _) in &mut self.jsx_files {
-            if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(&**file), &mut buffer) {
-                *file = real.into();
-            }
+            file.is_behind_link = true;
         }
     }
 
@@ -388,8 +425,12 @@ impl TSConfigJSON {
             && !fields.is_disjoint(user.fields)
         {
             for (file, of_file) in &self.jsx_files {
-                if project.jsx_files.iter().any(|(path, _)| path == file) {
-                    fields -= *of_file & user.fields;
+                let stated_by_both = *of_file & user.fields;
+                if !stated_by_both.is_empty()
+                    && (project.jsx_files.iter())
+                        .any(|it| it.0.look_up_real_path() == file.look_up_real_path())
+                {
+                    fields -= stated_by_both;
                 }
             }
         }

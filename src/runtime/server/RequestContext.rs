@@ -633,13 +633,15 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if let Some((error, status)) = self.deferred_error.take() {
-            let sendable = Response::from_js(&value)
-                .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
-            if !sendable {
-                let error_js = error.get().unwrap_or(JSValue::UNDEFINED);
+            let answer = Response::from_js(&value)
+                .map(|response| response.status_code())
+                .filter(|&answer| HTTPStatusText::is_sendable(answer));
+            let error_js = error.get().unwrap_or(JSValue::UNDEFINED);
+            let Some(answer) = answer else {
                 self.finish_running_error_handler(error_js, status);
                 return;
-            }
+            };
+            self.blame_if_failed(error_js, status, answer);
         }
 
         if value.is_empty_or_undefined_or_null() || !value.is_cell() {
@@ -3251,9 +3253,29 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         false
     }
 
+    /// Not again when `error()` throws what it was given.
+    fn record_thrown(&self, error: JSValue, given_to_handler: Option<(JSValue, u16)>) {
+        if !given_to_handler.is_some_and(|(given, status)| given == error && status >= 500)
+            && let Some(server) = self.try_server()
+        {
+            self.span.record_thrown(server.global_this(), error);
+        }
+    }
+
+    /// `status` is what `error` gets by default, `answer` what it does get.
+    fn blame_if_failed(&self, error: JSValue, status: u16, answer: u16) {
+        if status >= 500
+            && answer >= 500
+            && let Some(server) = self.try_server()
+        {
+            self.span.blame(server.global_this(), error);
+        }
+    }
+
     #[optimize(size)]
     fn finish_running_error_handler(&self, value: JSValue, status: u16) {
         self.forbid_upgrade();
+        self.blame_if_failed(value, status, status);
         let Some(server) = self.try_server() else {
             return self.render_production_error(status);
         };
@@ -3303,8 +3325,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         jsc::mark_binding!();
         if let Some(server) = self.try_server() {
             let server = &*server;
+            let given_to_handler = (self.deferred_error)
+                .read(|d| d.as_ref().and_then(|(e, status)| Some((e.get()?, *status))));
             if status >= 500 {
-                self.span.fail(server.global_this(), value);
+                self.record_thrown(value, given_to_handler);
             }
             let on_error = server.config().on_error;
             if !on_error.is_empty() && !self.flags.has_called_error_handler() {
@@ -3328,6 +3352,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
                 if !result.is_empty_or_undefined_or_null() {
                     if let Some(err) = result.to_error() {
+                        self.record_thrown(err, Some((value, status)));
                         self.finish_running_error_handler(err, 500);
                         return;
                     } else if let Some(promise) = result.as_any_promise() {
@@ -3337,6 +3362,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         // An unsendable Response from the error handler itself
                         // falls through to the default error page below.
                         if HTTPStatusText::is_sendable(response.status_code()) {
+                            self.blame_if_failed(value, status, response.status_code());
                             // A file or streaming body defers `render_metadata`
                             // past this frame, where `_keep` is the only root,
                             // so root the Response the way the async error
@@ -3390,11 +3416,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
 
+                ctx.blame_if_failed(value, status, response.status_code());
                 ctx.response_root.clear();
                 ctx.protect_for_body_and_render(response);
                 return;
             }
             jsc::PromiseResult::Rejected(err) => {
+                ctx.record_thrown(err, Some((value, status)));
                 ctx.finish_running_error_handler(err, 500);
                 return;
             }

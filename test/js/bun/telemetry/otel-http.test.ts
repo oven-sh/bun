@@ -417,6 +417,89 @@ describe("Bun.serve", () => {
     expect(srv.status.code).toBe(2);
   });
 
+  test("what error() answers decides whether a request that threw has failed", async () => {
+    const later = <T>(f: () => T) => new Promise(resolve => setImmediate(resolve)).then(f);
+    const answer = (status: number) => () => new Response(null, { status });
+    const handlers: Record<string, () => unknown> = {
+      "404": answer(404),
+      "404 resolved": async () => answer(404)(),
+      "404 later": () => later(answer(404)),
+      "304": answer(304),
+      "200": answer(200),
+      "503": answer(503),
+      "503 resolved": async () => answer(503)(),
+      "503 later": () => later(answer(503)),
+      "503 described": () => {
+        Bun.otel.activeSpan()!.setAttribute("error.type", "mine").setStatus({ code: 2, message: "my words" });
+        return answer(503)();
+      },
+      "404 failed": () => {
+        Bun.otel.activeSpan()!.setStatus({ code: 2, message: "my words" });
+        return answer(404)();
+      },
+    };
+    let current = "";
+    using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const thrown = () => {
+          throw new RangeError("nope");
+        };
+        return req.url.endsWith("/rejects") ? later(thrown) : thrown();
+      },
+      error: () => handlers[current]() as Response,
+    });
+    const got: Record<string, unknown> = {};
+    for (const path of ["throws", "rejects"]) {
+      for (current in handlers) {
+        await (await fetch(new URL(path, server.url))).text();
+        const [{ attributes, status, events }] = byName(await collect(), "bun.http.server");
+        const types = events.map((e: any) => e.attributes["exception.type"]);
+        got[current] = [attributes["http.response.status_code"], status, attributes["error.type"], types];
+      }
+      const unset = { code: 0 };
+      const failed = { code: 2, message: "nope" };
+      expect(got).toEqual({
+        "404": [404, unset, undefined, ["RangeError"]],
+        "404 resolved": [404, unset, undefined, ["RangeError"]],
+        "404 later": [404, unset, undefined, ["RangeError"]],
+        "304": [304, unset, undefined, ["RangeError"]],
+        "200": [200, unset, undefined, ["RangeError"]],
+        "503": [503, failed, "RangeError", ["RangeError"]],
+        "503 resolved": [503, failed, "RangeError", ["RangeError"]],
+        "503 later": [503, failed, "RangeError", ["RangeError"]],
+        "503 described": [503, { code: 2, message: "my words" }, "mine", ["RangeError"]],
+        "404 failed": [404, { code: 2, message: "my words" }, undefined, ["RangeError"]],
+      });
+    }
+  });
+
+  test("a request has failed when error() gives no answer", async () => {
+    const script = `
+      const spans = [];
+      Bun.otel.start({ exporters: [{ export: batch => spans.push(...batch) }], instrumentations: ["http"] });
+      const later = f => new Promise(resolve => setImmediate(resolve)).then(f);
+      const fails = () => { throw new SyntaxError("second"); };
+      const again = e => { throw e; };
+      for (const error of [
+        undefined, () => {}, async () => {}, () => later(() => {}),
+        again, async e => again(e), e => later(() => again(e)),
+        fails, async () => fails(), () => later(fails),
+      ]) {
+        using server = Bun.serve({ port: 0, development: false, fetch() { throw new RangeError("first"); }, error });
+        await (await fetch(server.url)).text();
+      }
+      await Bun.otel.forceFlush();
+      for (const { attributes, status, events } of spans)
+        console.log(attributes["http.response.status_code"], status.code, status.message, attributes["error.type"], events.map(e => e.attributes["exception.type"]).join());
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "ignore" });
+    expect((await proc.stdout.text()).trim().split("\n")).toEqual([
+      ...Array(7).fill("500 2 first RangeError RangeError"),
+      ...Array(3).fill("500 2 second SyntaxError RangeError,SyntaxError"),
+    ]);
+  });
+
   test("incoming traceparent is honoured and tracestate/baggage forwarded on outgoing fetch", async () => {
     let inner: Headers | undefined;
     using backend = Bun.serve({

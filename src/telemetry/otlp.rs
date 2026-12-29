@@ -475,6 +475,18 @@ pub struct Exception<'a> {
 }
 
 impl Exception<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ty.is_empty() && self.message.is_empty()
+    }
+
+    pub(crate) fn error_type(&self) -> &[u8] {
+        if self.ty.is_empty() {
+            b"Error"
+        } else {
+            self.ty
+        }
+    }
+
     pub(crate) fn write(&self, event: &mut EntryWriter<'_>) {
         for (key, value) in [
             ("exception.type", self.ty),

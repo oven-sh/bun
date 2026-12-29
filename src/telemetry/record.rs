@@ -294,7 +294,7 @@ impl Record {
 
     /// An `exception` event. semconv asks for a type or a message, so there is none without both.
     pub fn add_exception(&mut self, e: &Exception<'_>, time_ns: u64) {
-        if e.ty.is_empty() && e.message.is_empty() {
+        if e.is_empty() {
             return;
         }
         if let Some(mut event) = self.begin_event(b"exception", time_ns) {
@@ -310,8 +310,17 @@ impl Record {
 
     pub fn fail(&mut self, e: &Exception<'_>) {
         self.add_exception(e, 0);
-        let ty: &[u8] = if e.ty.is_empty() { b"Error" } else { e.ty };
-        self.error(ty, &otlp::redact_urls_in(e.message));
+        self.error(e.error_type(), &otlp::redact_urls_in(e.message));
+    }
+
+    /// The rest of [`fail`](Self::fail), for an `e` whose event is there. What script has said in between stays.
+    pub fn blame(&mut self, e: &Exception<'_>) {
+        if !e.is_empty() && !self.has_attribute(b"error.type") {
+            self.attr("error.type", e.error_type());
+        }
+        if self.status == StatusCode::Unset {
+            self.set_status(StatusCode::Error, &otlp::redact_urls_in(e.message));
+        }
     }
 
     /// [`fail`](Self::fail) for an error of native code. The code stands in for a missing message.

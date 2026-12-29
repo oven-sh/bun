@@ -14,6 +14,7 @@ use bun_uws::{AnyRequest, AnyResponse};
 use bun_uws_sys::request::TelemetryHeaders;
 
 use crate::context::Parent;
+use crate::engine::describe_passing_error;
 use crate::held::{Active, HeldSpan};
 use crate::native::{self, NativeSpan};
 use crate::state::VmState;
@@ -180,6 +181,19 @@ impl HandledRequest {
     #[inline(always)]
     pub fn fail(&self, global: &JSGlobalObject, error: JSValue) {
         self.0.fail(global, error);
+    }
+
+    /// `error` is on its way to a handler that may yet answer the request.
+    #[inline(always)]
+    pub fn record_thrown(&self, global: &JSGlobalObject, error: JSValue) {
+        (self.0)
+            .describe(|r| describe_passing_error(global, error).with(|e| r.add_exception(e, 0)));
+    }
+
+    /// The request has failed of an `error` that went through [`record_thrown`](Self::record_thrown).
+    #[inline(always)]
+    pub fn blame(&self, global: &JSGlobalObject, error: JSValue) {
+        (self.0).describe(|r| describe_passing_error(global, error).with(|e| r.blame(e)));
     }
 
     #[inline(always)]

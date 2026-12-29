@@ -2973,3 +2973,65 @@ describe.skipIf(!isMacOS || !Bun.which("cc"))("the process exits while fseventsd
     });
   });
 });
+
+// Restarting the real one needs root. The shim shows two other processes as fseventsd in turn, whose streams report nothing,
+// and refuses the first stream after them.
+test.skipIf(!isMacOS || !Bun.which("cc"))("watchers go on after fseventsd restarts", async () => {
+  await using first = Bun.spawn({ cmd: ["cat"], stdin: "pipe", stdout: "ignore" });
+  await using second = Bun.spawn({ cmd: ["cat"], stdin: "pipe", stdout: "ignore" });
+  using dir = tempDir("fs-watch-restart", {
+    "watched": {},
+    "shim.c": /* c */ `
+      #include <libproc.h>
+      #include <sys/stat.h>
+      #include <unistd.h>
+      unsigned char FSEventStreamStart(void *);
+      static _Atomic int starts, lookups;
+      static unsigned char start(void *stream) {
+        mkdir("started", 0700);
+        return ++starts <= 2 || (starts > 3 && FSEventStreamStart(stream));
+      }
+      static int children(pid_t parent, void *pids, int size) {
+        if (!pids || lookups == 3) return proc_listchildpids(parent, pids, size);
+        *(pid_t *)pids = (pid_t[]){${first.pid}, /* not running yet */ 1, ${second.pid}}[lookups++];
+        return 1;
+      }
+      static int info(int pid, int flavor, uint64_t arg, void *buffer, int size) {
+        if (pid != ${first.pid} && pid != ${second.pid}) return proc_pidinfo(pid, flavor, arg, buffer, size);
+        *(struct proc_bsdshortinfo *)buffer = (struct proc_bsdshortinfo){.pbsi_pid = pid, .pbsi_comm = "fseventsd"};
+        return size;
+      }
+      __attribute__((used, section("__DATA,__interpose"))) static const void *const interpose[] = {
+        start, FSEventStreamStart, children, proc_listchildpids, info, proc_pidinfo,
+      };
+    `,
+    "main.js": `
+      import fs from "node:fs";
+      async function until(condition) {
+        while (!condition()) {
+          if (performance.now() > 20_000) throw new Error("Not reached: " + condition);
+          await Bun.sleep(20);
+        }
+      }
+      const names = [];
+      const watcher = fs.watch("watched", (_, name) => names.push(name));
+      await until(() => fs.existsSync("started"));
+      process.kill(${first.pid});
+      await until(() => names.length);
+      process.kill(${second.pid});
+      await until(() => (fs.writeFileSync("watched/file", "x"), names.includes("file")));
+      console.log(JSON.stringify(names.slice(0, 3)));
+      watcher.close();
+    `,
+  });
+  await Bun.$`cc -shared -framework CoreServices -o shim.dylib shim.c`.cwd(String(dir)).env(bunEnv).quiet();
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, DYLD_INSERT_LIBRARIES: path.join(String(dir), "shim.dylib") },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // null says that changes may have been missed.
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: '[null,null,"file"]\n', stderr: "", exitCode: 0 });
+});

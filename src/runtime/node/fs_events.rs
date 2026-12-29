@@ -1,10 +1,12 @@
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::time::Duration;
 
 use bun_core::{ZBox, zstr};
 use bun_ptr::AliasableBox;
-use bun_sys::{DynLib, RTLD};
+use bun_sys::darwin::{EV, EVFILT, NOTE};
+use bun_sys::{CloseOnDrop, DynLib, E, Fd, RTLD};
 use bun_threading::{Guarded, Mutex, Semaphore, UnboundedQueue};
 use bun_watcher::WatchItemKind;
 
@@ -242,6 +244,64 @@ struct FSEventsLoopState {
     streams: Option<Vec<StartedStream>>,
 }
 
+/// How often fseventsd has restarted. The `info` of a stream has this above the stream's index.
+static DAEMON_RESTARTS: AtomicUsize = AtomicUsize::new(0);
+const INDEX_BITS: u32 = 32;
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Limited, because the streams that did start deliver nothing while the others are tried again.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn watch_daemon_exit(kqueue: Fd) -> Result<(), E> {
+    let mut change: libc::kevent = bun_core::ffi::zeroed();
+    change.ident = daemon_pid()? as usize;
+    change.filter = EVFILT::PROC;
+    change.flags = EV::ADD | EV::ONESHOT;
+    change.fflags = NOTE::EXIT;
+    // SAFETY: nothing reads `udata`.
+    match unsafe { bun_sys::kevent(kqueue, &[change], &mut [], None) } {
+        Ok(_) => Ok(()),
+        Err(err) => Err(err.get_errno()),
+    }
+}
+
+/// `EPERM`: a sandbox hides the processes of the system.
+fn daemon_pid() -> Result<c_int, E> {
+    use bun_sys::c;
+    const LAUNCHD: c_int = 1;
+
+    let info = |pid| {
+        const SIZE: c_int = size_of::<c::struct_proc_bsdshortinfo>() as c_int;
+        let mut info: c::struct_proc_bsdshortinfo = bun_core::ffi::zeroed();
+        let buffer = (&raw mut info).cast();
+        // SAFETY: `buffer` has `SIZE` bytes.
+        let written = unsafe { c::proc_pidinfo(pid, c::PROC_PIDT_SHORTBSDINFO, 0, buffer, SIZE) };
+        (written == SIZE).then_some(info)
+    };
+    if info(LAUNCHD).is_none() {
+        return Err(E::EPERM);
+    }
+
+    // SAFETY: without a buffer it returns an upper bound of the count.
+    let capacity = unsafe { c::proc_listchildpids(LAUNCHD, ptr::null_mut(), 0) };
+    let mut pids: Vec<c_int> = vec![0; capacity.max(0) as usize];
+    let size = size_of_val(pids.as_slice()) as c_int;
+    // SAFETY: `pids` has `size` bytes.
+    let count = unsafe { c::proc_listchildpids(LAUNCHD, pids.as_mut_ptr().cast(), size) };
+    if count <= 0 {
+        return Err(E::EPERM);
+    }
+    pids.truncate(count as usize);
+
+    // Oldest first: it usually runs since boot.
+    let mut infos = pids.iter().rev().filter_map(|&pid| info(pid));
+    infos
+        .find(|info| info.pbsi_uid == 0 && info.pbsi_comm.starts_with(b"fseventsd\0"))
+        .map(|info| info.pbsi_pid as c_int)
+        .ok_or(E::ESRCH)
+}
+
 /// The array does not retain the strings in it.
 struct StreamPaths {
     strings: Vec<CFStringRef>,
@@ -332,6 +392,43 @@ impl FSEventsLoop {
         }
     }
 
+    /// FSEvents reconnects a stream to a new fseventsd only from the main thread's run loop, which Bun does not run.
+    fn daemon_thread_loop(&'static self) {
+        let Ok(kqueue) = bun_sys::kqueue() else {
+            return;
+        };
+        let _close = CloseOnDrop::new(kqueue);
+        let enqueue = |callback: fn(&FSEventsLoop)| {
+            // Held, so that `shutdown` does not release what this signals.
+            let state = self.state.lock();
+            if state.phase != Phase::ShutDown {
+                self.enqueue_task_concurrent(Task::new(self, callback));
+            }
+        };
+        let mut was_down = false;
+        loop {
+            let mut delay = RETRY_INTERVAL;
+            let watched = loop {
+                match watch_daemon_exit(kqueue) {
+                    // launchd can take 10 seconds to start it again.
+                    Err(E::ESRCH) => std::thread::sleep(delay),
+                    result => break result,
+                }
+                delay = MAX_POLL_INTERVAL.min(delay * 2);
+                was_down = true;
+            };
+            if was_down {
+                enqueue(FSEventsLoop::reconnect);
+            }
+            let mut events: [libc::kevent; 1] = [bun_core::ffi::zeroed()];
+            if watched.is_err() || bun_sys::kevent_wait(kqueue, &mut events, None).is_err() {
+                return;
+            }
+            enqueue(FSEventsLoop::retire_streams);
+            was_down = true;
+        }
+    }
+
     // Runs in CF thread, executed after `enqueueTaskConcurrent()`. Body
     // discharges its own preconditions; safe `extern "C" fn` coerces to the
     // `CFRunLoopSourceContext.perform` fn-pointer slot.
@@ -403,6 +500,12 @@ impl FSEventsLoop {
 
         // sync threads
         this.sem.wait();
+
+        // Watching works without it, until fseventsd restarts.
+        let _ = std::thread::Builder::new()
+            .name("fseventsd exit".into())
+            .stack_size(256 * 1024)
+            .spawn(move || this.daemon_thread_loop());
         Ok(this)
     }
 
@@ -426,7 +529,7 @@ impl FSEventsLoop {
     // `FSEventStreamCallback` pointer type.
     extern "C" fn events_cb(
         _: FSEventStreamRef,
-        index: *mut c_void,
+        info: *mut c_void,
         num_events: usize,
         event_paths: *mut c_void,
         event_flags: *mut FSEventStreamEventFlags,
@@ -438,7 +541,12 @@ impl FSEventsLoop {
         // SAFETY: event_flags is an array of length num_events per FSEvents API
         let event_flags = unsafe { bun_core::ffi::slice(event_flags.cast_const(), num_events) };
 
-        for watcher in PathWatcherManager::lock().watchers_of_stream(index.addr()) {
+        if info.addr() >> INDEX_BITS != DAEMON_RESTARTS.load(Ordering::SeqCst) {
+            return;
+        }
+        let index = info.addr() & ((1 << INDEX_BITS) - 1);
+
+        for watcher in PathWatcherManager::lock().watchers_of_stream(index) {
             let watcher_path = watcher.path.as_bytes();
 
             for (i, path_ptr) in paths.iter().enumerate() {
@@ -538,6 +646,49 @@ impl FSEventsLoop {
         state.streams = Some(streams);
     }
 
+    // Runs on CF Thread, after fseventsd has exited
+    fn retire_streams(&self) {
+        DAEMON_RESTARTS.fetch_add(1, Ordering::SeqCst);
+        if let Some(streams) = &mut self.state.lock().streams {
+            // Never released: native code that runs the main thread's run loop can make FSEvents use them there at any time.
+            core::mem::take(streams).leak();
+        }
+    }
+
+    // Runs on CF Thread, once there is a new fseventsd
+    fn reconnect(&self) {
+        for _ in 0..RECONNECT_TIMEOUT.as_millis() / RETRY_INTERVAL.as_millis() {
+            self.schedule();
+            if self.has_all_streams() {
+                break;
+            }
+            // Every process is connecting to it at once.
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+        if self.state.lock().phase == Phase::ShutDown {
+            return;
+        }
+        let manager = PathWatcherManager::lock();
+        for index in 0..manager.stream_count() {
+            for watcher in manager.watchers_of_stream(index) {
+                watcher.emit_overflow();
+                watcher.flush();
+            }
+        }
+    }
+
+    /// None is needed after `shutdown`.
+    fn has_all_streams(&self) -> bool {
+        let manager = PathWatcherManager::lock();
+        let needed = (0..manager.stream_count())
+            .filter(|&index| manager.watchers_of_stream(index).next().is_some())
+            .count();
+        drop(manager);
+        let state = self.state.lock();
+        state.phase == Phase::ShutDown
+            || (state.streams.as_ref()).is_some_and(|it| it.len() >= needed)
+    }
+
     fn start_stream(&self, index: usize) -> Option<StartedStream> {
         let cf = CoreFoundation::get();
         let cs = CoreServices::get();
@@ -599,7 +750,9 @@ impl FSEventsLoop {
             //
             let mut context = FSEventStreamContext {
                 version: 0,
-                info: ptr::without_provenance_mut(index),
+                info: ptr::without_provenance_mut(
+                    (DAEMON_RESTARTS.load(Ordering::SeqCst) << INDEX_BITS) | index,
+                ),
                 retain: ptr::null(),
                 release: ptr::null(),
                 copy_description: ptr::null(),

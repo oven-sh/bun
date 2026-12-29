@@ -610,8 +610,12 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
       "SQL (mysql)": ["Error", `new realm.Bun.SQL("mysql://user@" + closed).unsafe("").catch(resolve)`],
       "fs.watch": [
         "Uint8Array",
-        `fs.watch(dir, { encoding: "buffer" }, (event, name) => resolve(name)).unref();
-        fs.writeFileSync(dir + "/file", "")`,
+        // macOS starts watching after `fs.watch()` returns, and can miss a write before that.
+        `const writes = setInterval(() => fs.writeFileSync(dir + "/file", "data"), 20);
+        fs.watch(dir, { encoding: "buffer" }, (event, name) => {
+          clearInterval(writes);
+          resolve(name);
+        }).unref();`,
       ],
       "fs.watchFile": ["Object", `fs.watchFile(dir + "/missing", { interval: 1 }, resolve).unref()`],
       "Bun.cron": [

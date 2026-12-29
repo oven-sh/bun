@@ -1480,6 +1480,20 @@ static void finalizeExternalString(Ref<NapiEnv>&& env, napi_finalize finalizeCal
         delete finalizer;
 }
 
+// Without a finalizer, only the addon's cleanup can free the characters, while a terminated Thread may still read the string.
+// `copied` stays false, because addons take true for a failure.
+template<typename Char>
+static NEVER_INLINE napi_status copyExternalString(napi_env env, std::span<const Char> characters, napi_value* result)
+{
+    std::span<Char> own;
+    RefPtr copy = WTF::StringImpl::tryCreateUninitialized(characters.size(), own);
+    if (!copy)
+        return napi_set_last_error(env, napi_generic_failure);
+    memcpySpan(own, characters);
+    *result = toNapi(JSC::jsString(env->vm(), WTF::move(copy)), toJS(env));
+    return napi_set_last_error(env, napi_ok);
+}
+
 // On `disposeNow` the caller runs the addon's finalizer, which must not run under this function's preamble.
 template<typename ExternalChar, typename Char>
 static napi_status createExternalString(napi_env env, Char* str, size_t length, napi_finalize finalize_callback, void* finalize_hint, napi_value* result, bool* copied, bool& disposeNow)
@@ -1504,6 +1518,11 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         *result = toNapi(JSC::jsEmptyString(JSC::getVM(globalObject)), globalObject);
         disposeNow = true;
         NAPI_RETURN_SUCCESS(env);
+    }
+
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (!finalize_callback)
+            return copyExternalString<ExternalChar>(env, { reinterpret_cast<const ExternalChar*>(str), length }, result);
     }
 
     // With threads no external string is shared in place.

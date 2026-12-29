@@ -17,7 +17,7 @@ use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{
     Expr, ExprTag, File, Func, Handle, Node, Param, Pat, PatTag, Stmt, StmtKind, StmtTag, VarKind,
 };
-use crate::language::{PrettierParser, SourceType};
+use crate::language::{ParserChoice, PrettierParser, SourceType};
 use crate::semantic::{Declaration, Scope, ScopeKind};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
@@ -88,6 +88,7 @@ enum Problem<'a> {
     ModuleWithoutStringName,
     PatternAfterRest,
     PrivateNameAsKey,
+    ReservedWord(&'a [u8]),
     ReturnOutsideFunction,
     SeveralLoopVariables,
     UsingInCase,
@@ -124,6 +125,9 @@ impl Problem<'_> {
             }
             Problem::PatternAfterRest => "Invalid rest operator's argument",
             Problem::PrivateNameAsKey => "Unexpected private name",
+            Problem::ReservedWord(word) => {
+                return [b"The keyword '", word, b"' is reserved"].concat();
+            }
             Problem::ReturnOutsideFunction => "'return' outside of function",
             Problem::SeveralLoopVariables => "Only a single variable declaration is allowed here",
             Problem::UsingInCase => "A 'using' declaration in a 'case' needs a block",
@@ -1469,6 +1473,9 @@ impl<'a, 'c> Checks<'a, 'c> {
         for it in file.classes() {
             if let Some(raw) = it.try_raw().filter(|raw| raw.name.is_keyword_identifier()) {
                 self.keyword_as_binding(Node::Class(it), raw.name_pos, raw.name);
+                if self.token_at(raw.text_start) == b"class" {
+                    self.strict_binding_for_flow(raw.name_pos, raw.name);
+                }
             }
         }
         for it in file.stmts_of_kind(StmtTag::Labeled) {
@@ -1487,6 +1494,9 @@ impl<'a, 'c> Checks<'a, 'c> {
             ] {
                 if name.is_keyword_identifier() {
                     self.keyword_as_binding(root, at, name);
+                    if !raw.type_only {
+                        self.strict_binding_for_flow(at, name);
+                    }
                 }
             }
         }
@@ -1497,6 +1507,16 @@ impl<'a, 'c> Checks<'a, 'c> {
             .filter(|it| it.local.is_keyword_identifier())
         {
             self.keyword_as_binding(root, raw.pos, raw.local);
+        }
+    }
+
+    /// `class interface {}`, `import interface from "a"`
+    fn strict_binding_for_flow(&mut self, at: u32, name: Atom) {
+        if self.is_for(PrettierParser::Flow)
+            && self.file.language().parser_choice == ParserChoice::Named
+            && ![known::r#await, known::eval, known::arguments].contains(&name)
+        {
+            self.reject(at, Problem::ReservedWord(self.token_at(at)));
         }
     }
 

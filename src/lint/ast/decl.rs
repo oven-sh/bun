@@ -1127,6 +1127,7 @@ impl<'a> Modifier<'a> {
             hir::ModifierKind::Decorator(e) => {
                 Span::new(start, Expr::new(self.file, e).outer_span().end)
             }
+            hir::ModifierKind::Keyword(_) if self.file.is_flow => self.token_span(),
             hir::ModifierKind::Keyword(flag) => {
                 Span::new(start, start + hir::modifier_text(flag).len() as u32)
             }

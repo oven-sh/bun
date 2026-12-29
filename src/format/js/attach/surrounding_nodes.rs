@@ -153,11 +153,12 @@ fn method_of(func: Func<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// Returns the statement after `statement` in its program, block or namespace, skipping empty statements.
+/// Returns the statement after `statement` in its program, block, namespace or `case`, skipping empty statements.
 pub(crate) fn statement_after(statement: Stmt<'_>) -> Option<Stmt<'_>> {
     let statements = match statement.parent() {
         Node::File(file) => file.body(),
         Node::Func(func) => func.body_statements()?,
+        Node::Case(case) => case.body(),
         Node::Stmt(parent) => match parent.kind() {
             StmtKind::Block(statements) => statements,
             StmtKind::Module(module) => module.innermost().body(),
@@ -416,13 +417,14 @@ fn account_for_exported_declaration_without_children(
 
 /// In ESTree the type annotation is a child of the `Identifier`. So for the comment in `let a /* comment */: T`, the
 /// identifier is the enclosing node and not the preceding node. For oxfmt the two are siblings. The type annotation of
-/// `...a: T` is a child of the `RestElement`.
+/// `...a: T` is a child of the `RestElement`, that of Flow's `private a: T` of the `ParameterProperty`.
 fn account_for_type_annotation_of_identifier(nodes: &mut SurroundingNodes<'_>) {
     if let (
         Some(identifier @ Owner::Node(N::BindingIdentifier(name))),
         Some(Owner::Node(N::TSTypeAnnotation(_))),
     ) = (nodes.preceding_node, nodes.following_node)
-        && !matches!(name.parent(), Node::Param(param) if param.is_rest())
+        && !matches!(name.parent(), Node::Param(param)
+            if param.is_rest() || param.is_parameter_property() && param.file().is_flow())
     {
         nodes.enclosing_node = Some(identifier);
         nodes.preceding_node = last_decorator_of_identifier(name);

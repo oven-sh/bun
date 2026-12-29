@@ -196,8 +196,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 (FnBody::None, 0)
             }
             _ => {
-                // Flow only allows a function without a body in an ambient context.
-                if self.is_flow() && !self.has_context(ctx::AMBIENT) {
+                if self.is_flow() && !self.flow_can_lack_body(kind, flags) {
                     self.fail();
                 }
                 self.semicolon();
@@ -584,12 +583,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let mut flags = Flags::empty();
         let mut has_modifiers = false;
         let token = self.token();
-        if token.is_modifier() || token == T::At {
+        if token.is_modifier() || token == T::At || self.is_flow() {
             // "Decorators are parsed in the outer [Await] context, the rest of the parameter is
             // parsed in the function's [Await] context."
             let first = self.s.modifiers.len();
             let saved = self.enter_context(outer_await, ctx::AWAIT);
-            let modifier_flags = self.modifiers(ModifiersOf::Declaration);
+            let modifier_flags = match self.is_flow() {
+                true => self.flow_parameter_modifiers(),
+                false => self.modifiers(ModifiersOf::Declaration),
+            };
             self.context = saved;
             let index = (self.s.params.len() - base) as u32;
             for modifier in first..self.s.modifiers.len() {
@@ -600,7 +602,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             // The checker reports the other modifiers from the modifier list. `abstract` and `static` still count as
             // flags of the property (`getDeclarationModifierFlagsFromSymbol`).
             flags |= modifier_flags & PROPERTY_MODIFIERS;
-            if modifier_flags.intersects(PROPERTY_MODIFIERS) {
+            if modifier_flags.intersects(PROPERTY_MODIFIERS)
+                || self.is_flow() && !modifier_flags.is_empty()
+            {
                 flags |=
                     Flags::PARAMETER_PROPERTY | modifier_flags & (Flags::ABSTRACT | Flags::STATIC);
             }
@@ -878,7 +882,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 _ => {}
             }
             // "Check for '(xxx yyy', where xxx is a modifier and yyy is an identifier."
-            if second.is_modifier() && second != T::Async {
+            if second.is_modifier() && second != T::Async
+                || self.is_flow() && self.is_word(b"writeonly")
+            {
                 let is_before_identifier = self.look_ahead(|p| {
                     p.next();
                     p.is_name_of_first_parameter()
@@ -887,6 +893,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     self.next();
                     return match self.token() {
                         T::As => Tristate::False,
+                        T::Satisfies if self.is_flow() => Tristate::Unknown,
                         _ => Tristate::True,
                     };
                 }
@@ -918,7 +925,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         } else {
             // "If we have '<' not followed by an identifier, then this definitely is not an arrow
             // function."
-            if !self.is_identifier() && self.token() != T::Const {
+            let is_variance = matches!(second, T::Plus | T::Minus | T::In) && self.is_flow();
+            if !self.is_identifier() && second != T::Const && !is_variance {
                 return Tristate::False;
             }
             if !self.options.language.has_jsx() || self.is_flow() {
@@ -1000,6 +1008,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let context = match (self.options.dialect.is_oxc(), self.options.compiles) {
             (true, _) => signature_context(flags) | outer_context,
             (false, true) => outer_context,
+            // It rejects `for (a = (b = c in d) => {};;);`.
+            (false, false) if self.has_gaps_of_flow_parser() => {
+                signature_context(flags) | self.context & ctx::DISALLOW_IN
+            }
             (false, false) => signature_context(flags),
         };
         let odd_parameters = self.odd_parameters;

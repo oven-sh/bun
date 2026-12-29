@@ -1,0 +1,117 @@
+----------------------------------
+{ parser: "flow", printWidth: 80 }
+----------------------------------
+type A = {
+  +readonly [K in T as U]?: V,
+  -readonly [K in T]-?: V,
+  readonly [K in T]+?: V,
+  +[K in T]: V,
+};
+type B = {
+  +[k: K]?: V,
+  [Symbol.iterator]: V,
+  [a.b](): V,
+  ["a"](): V,
+  [-1]?(): V,
+  [a.b]: V,
+  m?(): V,
+  n(),
+};
+type C = [
+  T?,
+  (?T)?,
+  (A | B)?,
+  (keyof T)?,
+  (readonly T[])?,
+  (() => void)?,
+  (A extends B ? C : D)?,
+  typeof a?,
+];
+type D = [
+  (readonly T[])[],
+  (unique symbol)[],
+  ?(readonly T[]),
+  readonly (readonly T[])[],
+  readonly (A | B)[],
+];
+type E = (new () => T) | (abstract new <U>(a: U) => T) | ((a: T) => U);
+type F = { a: new (T) => U, b: (new () => T)[] };
+type G = import("a").B<C> | typeof import("a") | (typeof import("a"))[];
+type H<in W extends X, out Y, in, out, in out T: U = V> = T;
+type I = `a${T}b${A | B}` | `c`;
+type J = interface { a: A } & B;
+type K = (...[
+  aaaaaaaaaaaaaaaaaaaaaaaa,
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+  ccccccccccccccccccccccccccccccc,
+]: T) => W;
+type O =
+  Promise<import("../../some/long/path/to/a/module/that/is/far/away/from/here").SomeExportedType>;
+type P =
+  import("../../some/long/path/to/another/module/that/is/far/away/from/here/too").SomeExportedType | null;
+type L = A<>;
+type M = A<B>;
+x = <+T>(a) => a;
+x = <-T>(a) => a;
+x = <in T>(a) => a;
+type Z = (...{ a, b: [c] }: T) => U;
+
+-----------------------------------
+{ parser: "flow", printWidth: 100 }
+-----------------------------------
+type A = {
+  +readonly [K in T as U]?: V,
+  -readonly [K in T]-?: V,
+  readonly [K in T]+?: V,
+  +[K in T]: V,
+};
+type B = {
+  +[k: K]?: V,
+  [Symbol.iterator]: V,
+  [a.b](): V,
+  ["a"](): V,
+  [-1]?(): V,
+  [a.b]: V,
+  m?(): V,
+  n(),
+};
+type C = [
+  T?,
+  (?T)?,
+  (A | B)?,
+  (keyof T)?,
+  (readonly T[])?,
+  (() => void)?,
+  (A extends B ? C : D)?,
+  typeof a?,
+];
+type D = [
+  (readonly T[])[],
+  (unique symbol)[],
+  ?(readonly T[]),
+  readonly (readonly T[])[],
+  readonly (A | B)[],
+];
+type E = (new () => T) | (abstract new <U>(a: U) => T) | ((a: T) => U);
+type F = { a: new (T) => U, b: (new () => T)[] };
+type G = import("a").B<C> | typeof import("a") | (typeof import("a"))[];
+type H<in W extends X, out Y, in, out, in out T: U = V> = T;
+type I = `a${T}b${A | B}` | `c`;
+type J = interface { a: A } & B;
+type K = (...[
+  aaaaaaaaaaaaaaaaaaaaaaaa,
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+  ccccccccccccccccccccccccccccccc,
+]: T) => W;
+type O =
+  Promise<import("../../some/long/path/to/a/module/that/is/far/away/from/here").SomeExportedType>;
+type P =
+  import("../../some/long/path/to/another/module/that/is/far/away/from/here/too").SomeExportedType | null;
+type L = A<>;
+type M = A<B>;
+x = <+T>(a) => a;
+x = <-T>(a) => a;
+x = <in T>(a) => a;
+type Z = (...{ a, b: [c] }: T) => U;
+
+===================== End =====================

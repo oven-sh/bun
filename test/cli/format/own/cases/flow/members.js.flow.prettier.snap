@@ -11,8 +11,7 @@ declare class B {
   @@asyncIterator(): D;
 }
 declare export {} from "a";
-declare namespace N {
-}
+declare namespace N {}
 declare module M {}
 declare component C(...rest?: Props);
 type T = boolean;
@@ -30,8 +29,7 @@ declare class B {
   @@asyncIterator(): D;
 }
 declare export {} from "a";
-declare namespace N {
-}
+declare namespace N {}
 declare module M {}
 declare component C(...rest?: Props);
 type T = boolean;

@@ -182,7 +182,12 @@ impl Parser<'_> {
                 self.odd_if(no != NONE);
                 Some(self.add(K::If, T::Unknown, 0, start, [test, yes, no, NONE]))
             }
-            T::OpenBrace => self.block(K::Block),
+            T::OpenBrace => {
+                // The `;` of `function a();` stays before a block.
+                let before = self.lx.src.get(..self.lx.at.prev_end as usize)?;
+                self.unsure_if(self.style.semicolons.is_as_needed() && before.ends_with(b";"));
+                self.block(K::Block)
+            }
             T::For => self.for_statement(start),
             T::While => {
                 let test = self.keyword_and_condition()?;

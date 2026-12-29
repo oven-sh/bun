@@ -10,8 +10,14 @@ pub(crate) fn is_simple_type(ty: TypeNode<'_>) -> bool {
         | TypeKind::BigIntLit { .. }
         | TypeKind::BoolLit(_) => true,
         TypeKind::Ref { args, .. } => args.is_empty(),
+        TypeKind::Import { args, .. } => args.is_empty() && is_flow_generic_type(ty),
         _ => false,
     }
+}
+
+/// True if `ty` is `import("a").B` in Flow, where it's a type reference like any other.
+fn is_flow_generic_type(ty: TypeNode<'_>) -> bool {
+    matches!(ty.kind(), TypeKind::Import { is_typeof, .. } if !is_typeof && ty.file().is_flow())
 }
 
 /// `{ .. }`: a type literal or a mapped type.
@@ -45,8 +51,9 @@ pub(crate) fn has_leading_own_line_comment<'a>(node: AstNodes<'a>, f: &Formatter
 /// } | null;
 /// ```
 pub(crate) fn should_hug_type<'a>(types: List<'a, TypeNode<'a>>, f: &Formatter<'a>) -> bool {
-    let is_object_like =
-        |t: &TypeNode<'a>| matches!(t.kind(), TypeKind::Object(_) | TypeKind::Ref { .. });
+    let is_object_like = |t: &TypeNode<'a>| {
+        matches!(t.kind(), TypeKind::Object(_) | TypeKind::Ref { .. }) || is_flow_generic_type(*t)
+    };
     let Some(object_type) = types.iter().find(is_object_like) else {
         return false;
     };

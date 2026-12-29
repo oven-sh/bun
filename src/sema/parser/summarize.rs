@@ -411,7 +411,7 @@ fn parse_file_as(
             .map(|it| it.file)
             .map_err(|it| (it.why, it.at, it.after))
     };
-    let is_flow = dialect.flow && is_js;
+    let is_flow = dialect.flow.is_some() && is_js;
     let parsed = attempt(options, scratch).or_else(|rejection| {
         // The caller parses the file whole.
         if how.skips_function_blocks || how.end_of_head.is_some() {

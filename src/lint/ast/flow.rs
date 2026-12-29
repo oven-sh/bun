@@ -5,8 +5,8 @@
 //! Everything here is only meaningful if [`File::is_flow`].
 
 use super::{
-    Class, Enum, Expr, File, Flags, Ident, Interface, List, Member, Modifier, Param, TupleElem,
-    TypeNode, TypeParam,
+    Class, Enum, Expr, File, Flags, Ident, Interface, List, Member, Modifier, Node, Param,
+    TupleElem, TypeNode, TypeParam, TypeTag,
 };
 use crate::span::Span;
 use crate::tokens::next_token;
@@ -41,6 +41,11 @@ impl Modifier<'_> {
         self.file
             .token_span(self.try_raw().map_or(0, |raw| raw.pos))
     }
+
+    /// `+`, `-`, `readonly`, `writeonly`, `in`, `out`
+    pub fn is_flow_variance(self) -> bool {
+        (self.flag()).intersects(Flags::IN | Flags::OUT | Flags::READONLY)
+    }
 }
 
 impl<'a> TypeNode<'a> {
@@ -61,6 +66,23 @@ impl<'a> TypeNode<'a> {
         match self.try_raw()?.kind {
             hir::TypeNodeKind::Unique(ty) => TypeNode::some(self.file, ty),
             _ => None,
+        }
+    }
+
+    /// Moves `start` back over the `|` and `&` that are before this type and don't separate it from another.
+    pub(super) fn start_of_flow_lone_operators(self, mut start: u32) -> u32 {
+        loop {
+            let before = self.file.end_of_token_before(start).saturating_sub(1);
+            if !matches!(self.file.text().get(before as usize), Some(b'|' | b'&')) {
+                return start;
+            }
+            match self.parent() {
+                Node::Type(it) if matches!(it.tag(), TypeTag::Union | TypeTag::Intersection) => {
+                    return start;
+                }
+                parent if parent.span().start > before => return start,
+                _ => start = before,
+            }
         }
     }
 
@@ -125,6 +147,11 @@ impl<'a> TupleElem<'a> {
         )
     }
 
+    /// `[T?]`
+    pub fn is_flow_optional_type(self) -> bool {
+        self.is_optional() && self.try_raw().is_some_and(|raw| raw.name.is_none())
+    }
+
     /// The `T`. `None` for the `...` that ends an inexact tuple.
     pub fn flow_type(self) -> Option<TypeNode<'a>> {
         TypeNode::some(self.file, self.try_raw()?.written)
@@ -139,7 +166,8 @@ impl<'a> Param<'a> {
             Some(pat) => pat.pos,
             None => self.ty()?.outer_span().start,
         };
-        (!self.is_rest() && raw.pos < inner).then(|| self.file.token_span(raw.pos))
+        (!self.is_rest() && self.modifiers().is_empty() && raw.pos < inner)
+            .then(|| self.file.token_span(raw.pos))
     }
 }
 
@@ -148,7 +176,11 @@ impl<'a> Member<'a> {
     pub fn flow_internal_slot(self) -> Option<Ident<'a>> {
         let raw = self.try_raw()?;
         match raw.key {
-            hir::PropKey::Name(name) if raw.flags.contains(Flags::COMPUTED_NAME) => {
+            // The name of `["a"](): T` is at its `[`.
+            hir::PropKey::Name(name)
+                if raw.flags.contains(Flags::COMPUTED_NAME)
+                    && self.file.text().get(raw.name_pos as usize) != Some(&b'[') =>
+            {
                 Some(self.file.ident(name, raw.name_pos))
             }
             _ => None,

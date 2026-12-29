@@ -1,0 +1,51 @@
+----------------------------------
+{ parser: "flow", printWidth: 80 }
+----------------------------------
+declare abstract class A {
+  public abstract override a: T;
+  abstract override b: T;
+  protected m?(a: T): U;
+  static +c: T = 1;
+  d = 1;
+  e;
+  #f;
+  static = 1;
+  static g =
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      .cccccccc;
+  get @@iterator(): T;
+  constructor();
+}
+declare class B extends a.b<T>(C<U>) {}
+declare class D extends a(b(C)) {}
+declare class E extends aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(
+  Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+) {}
+declare export abstract class H {}
+declare export default abstract class I {}
+
+-----------------------------------
+{ parser: "flow", printWidth: 100 }
+-----------------------------------
+declare abstract class A {
+  public abstract override a: T;
+  abstract override b: T;
+  protected m?(a: T): U;
+  static +c: T = 1;
+  d = 1;
+  e;
+  #f;
+  static = 1;
+  static g = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccc;
+  get @@iterator(): T;
+  constructor();
+}
+declare class B extends a.b<T>(C<U>) {}
+declare class D extends a(b(C)) {}
+declare class E extends aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(
+  Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+) {}
+declare export abstract class H {}
+declare export default abstract class I {}
+
+===================== End =====================

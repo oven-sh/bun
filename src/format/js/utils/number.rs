@@ -1,6 +1,7 @@
 //! Prettier's `printNumber`.
 
 use crate::prelude::*;
+use bun_core::strings::contains_char;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -97,6 +98,22 @@ pub(crate) fn format_trimmed_number(text: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// The same for a number in the file that `f` formats.
+pub(crate) fn format_number<'t>(text: &'t [u8], f: &Formatter<'_>) -> Cow<'t, [u8]> {
+    let printed = format_trimmed_number(text);
+    // `flow-parser` has `09.e1`, but no `09e1`.
+    let needs_dot = matches!(text, [b'0', b'0'..=b'9', ..])
+        && f.file().is_flow()
+        && !f.context().has_babel_tree()
+        && contains_char(text, b'.')
+        && !contains_char(&printed, b'.')
+        && contains_char(&printed, b'e');
+    match needs_dot {
+        true => Cow::Borrowed(text),
+        false => printed,
+    }
+}
+
 /// A numeric literal's source text.
 pub(crate) fn format_number_token(text: &[u8]) -> CleanedNumberLiteralText<'_> {
     CleanedNumberLiteralText { text }
@@ -108,6 +125,6 @@ pub(crate) struct CleanedNumberLiteralText<'t> {
 
 impl<'a> Format<'a> for CleanedNumberLiteralText<'_> {
     fn fmt(&self, f: &mut Formatter<'a>) {
-        text_without_whitespace(&format_trimmed_number(self.text)).fmt(f);
+        text_without_whitespace(&format_number(self.text, f)).fmt(f);
     }
 }

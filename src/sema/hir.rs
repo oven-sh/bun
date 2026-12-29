@@ -1067,6 +1067,22 @@ bitflags::bitflags! {
     }
 }
 
+impl Flags {
+    /// True if `flow-parser` takes this for a modifier of a class member after `earlier`, and not for its name.
+    pub fn can_follow_in_flow(self, earlier: Flags) -> bool {
+        let accessibility = Flags::PUBLIC | Flags::PROTECTED | Flags::PRIVATE;
+        let order = [
+            Flags::AMBIENT,
+            accessibility,
+            Flags::STATIC,
+            Flags::ABSTRACT,
+            Flags::OVERRIDE,
+        ];
+        let before = order.into_iter().take_while(|it| !it.intersects(self));
+        before.collect::<Flags>().contains(earlier)
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Chain {
     No,

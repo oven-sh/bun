@@ -1,4 +1,5 @@
 use super::*;
+use bun_sema::resolve::FlowGaps;
 
 #[test]
 fn strictness_comes_from_own_body() {
@@ -223,7 +224,7 @@ fn component_strictness() {
     ] {
         let options = Options {
             language: Language::Jsx,
-            dialect: Dialect::flow_parser(false),
+            dialect: Dialect::flow_parser(b"a.js", FlowGaps::Rejected, false),
             compiles,
             ..Options::default()
         };
@@ -248,7 +249,8 @@ fn return_types(text: &str, options: Options) -> Vec<bool> {
 
 #[test]
 fn flow_has_return_types_after_any_parameters() {
-    for dialect in [Dialect::flow(false), Dialect::flow_parser(false)] {
+    let flow_parser = Dialect::flow_parser(b"a.js", FlowGaps::Rejected, false);
+    for dialect in [Dialect::flow(false), flow_parser] {
         for text in [
             "const f = (a: number): number => a;",
             "const f = (a): number => a;",

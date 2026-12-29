@@ -238,11 +238,14 @@ impl<'a> TypeNode<'a> {
     }
 
     /// Includes all the parentheses around it. The HIR doesn't record them, so they're found by scanning the text next
-    /// to the type.
+    /// to the type. In Flow it also includes the `|` of `| A`, which isn't a union there.
     pub fn outer_span(self) -> Span {
         let text = self.file.text();
         let mut span = self.span();
         loop {
+            if self.file.is_flow {
+                span.start = self.start_of_flow_lone_operators(span.start);
+            }
             let before = self.file.end_of_token_before(span.start) as usize;
             if before == 0 || text.get(before - 1) != Some(&b'(') {
                 return span;

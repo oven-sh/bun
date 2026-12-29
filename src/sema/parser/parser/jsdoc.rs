@@ -72,8 +72,8 @@ impl State {
     /// `reads_typescript` is the result of `is_read_by_checker` for a file that's being parsed a second time.
     pub(crate) fn new(options: &Options, has_interner: bool, reads_typescript: bool) -> State {
         let is_script = options.language.is_javascript_code();
-        let is_other_dialect =
-            is_script && (options.dialect.ecmascript && !options.compiles || options.dialect.flow);
+        let is_other_dialect = is_script
+            && (options.dialect.ecmascript && !options.compiles || options.dialect.flow.is_some());
         let reads = options.jsdoc == crate::JsDocComments::Read
             && has_interner
             && options.language != Language::Json

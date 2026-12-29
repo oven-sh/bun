@@ -497,6 +497,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `scanJsxIdentifier`
     #[inline(always)]
     fn scan_jsx_identifier(&mut self) {
+        if self.has_gaps_of_flow_parser() && !self.lx.text().first().is_some_and(u8::is_ascii) {
+            self.fail();
+        }
         if self.token().is_identifier_or_keyword()
             && (self.lx.has_escape
                 || self.recovers() && self.lx.src.get(self.lx.end as usize) == Some(&b'-'))
@@ -819,6 +822,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         };
                         self.expect(T::CloseBrace);
                     }
+                    T::LessThan if self.has_gaps_of_flow_parser() => self.fail(),
                     T::LessThan if self.recovers() => value = self.jsx_element_after_equals(),
                     T::LessThan => (value, _) = self.jsx_element(JsxContext::Expression),
                     _ => self.missing_jsx_attribute_value(),

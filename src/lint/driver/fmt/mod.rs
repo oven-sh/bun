@@ -40,7 +40,8 @@ use bun_sema::atom::{Intern, Interner, InternerPerThread};
 use bun_sema::bind::{BindOptions, Recycled, bind, bind_for_format_in, try_bind_for_format_in};
 use bun_sema::hir::Diagnostic;
 use bun_sema::resolve::{
-    Dialect, ParserFamily, ScriptKind, SummaryOptions, is_declaration_file_name, is_javascript,
+    Dialect, FlowGaps, ParserFamily, ScriptKind, SummaryOptions, is_declaration_file_name,
+    is_javascript,
 };
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
@@ -354,8 +355,9 @@ struct How<'h> {
     path: &'h [u8],
     parser: PrettierParser,
     kind: ProgramKind,
-    range: ParseRange,
     grammar: Grammar,
+    /// Set if the text is only a range of the file.
+    range: Option<ParseRange>,
     resolved: &'h Resolved,
     verifies: bool,
     /// Interns the names in a file with syntax errors. They're freed when the run ends.
@@ -396,7 +398,14 @@ impl<'h> How<'h> {
         let is_script = kind != ProgramKind::Module;
         let dialect = match parser {
             PrettierParser::BabelFlow => Dialect::flow(is_script),
-            PrettierParser::Flow => Dialect::flow_parser(is_script),
+            PrettierParser::Flow => {
+                let gaps = match (parser_choice, self.range) {
+                    (ParserChoice::Named, None) => FlowGaps::Rejected,
+                    (ParserChoice::Named, Some(_)) => FlowGaps::OnlyNewTargetIsRejected,
+                    (ParserChoice::Inferred, _) => FlowGaps::Accepted,
+                };
+                Dialect::flow_parser(self.path, gaps, is_script)
+            }
             _ if is_read_like_oxc => Dialect {
                 ecmascript: options.dialect.ecmascript || is_javascript(self.path),
                 ..options.dialect
@@ -417,7 +426,7 @@ impl<'h> How<'h> {
         };
         // Our parser goes by the name for declaration files, and for oxc's source type.
         let name: &[u8] = match (script_kind, is_script) {
-            _ if is_read_by_oxfmt && self.range == ParseRange::LikeFile => self.path,
+            _ if is_read_by_oxfmt && self.range != Some(ParseRange::WithTopLevelAwait) => self.path,
             (None, false) => b"a.d.mts",
             (None, true) => b"a.d.cts",
             (Some(_), false) => b"a.mts",
@@ -625,12 +634,12 @@ fn parse_code(
         path: code.path,
         parser: code.parser,
         kind: code.kind,
-        range: ParseRange::LikeFile,
         grammar: match ScriptKind::from_file_name(code.path) {
             Some(ScriptKind::Ts) => Grammar::Ts,
             Some(ScriptKind::Tsx) => Grammar::Tsx,
             _ => Grammar::Jsx,
         },
+        range: None,
         resolved,
         verifies: false,
         atoms,
@@ -647,8 +656,8 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
         path,
         parser,
         kind: ProgramKind::Module,
-        range: ParseRange::LikeFile,
         grammar,
+        range: None,
         resolved: &plain,
         verifies: false,
         atoms: &atoms,
@@ -942,8 +951,8 @@ fn format(
         path: name,
         parser,
         kind: kinds.first().copied().unwrap_or(ProgramKind::Module),
-        range: ParseRange::LikeFile,
         grammar: grammars.first().copied().unwrap_or_default(),
+        range: None,
         resolved,
         verifies,
         atoms,
@@ -1057,15 +1066,12 @@ fn print<'a>(
             ParseRange::LikeFile => how.kind,
             ParseRange::WithTopLevelAwait => ProgramKind::Module,
         };
-        with_file(
-            &How {
-                kind,
-                range,
-                ..*how
-            },
-            part,
-            |file, _, _| then(file),
-        )
+        let how = How {
+            kind,
+            range: Some(range),
+            ..*how
+        };
+        with_file(&how, part, |file, _, _| then(file))
     };
     let cursor = match bun_format::range::format_with_cursor(
         file,

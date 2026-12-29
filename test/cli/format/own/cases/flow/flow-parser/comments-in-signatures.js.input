@@ -1,0 +1,24 @@
+abstract class A {
+  abstract a(/* 1 */): void;
+  abstract b() /* 2 */ : void;
+  abstract c(a: T): void // 3
+  ;
+  abstract d /* 4 */ (): void;
+}
+declare namespace B {
+  function a() /* 1 */ : void;
+  function b(): /* 2 */ void;
+}
+declare function c(): boolean %checks(a.b /* 1 */ .c) /* 2 */;
+declare class D extends a /* 1 */ .b /* 2 */ (/* 3 */ C /* 4 */) {}
+declare class E extends a( // 1
+  B) {}
+type F = new (/* 1 */) => T;
+type G = new (a: T) /* 1 */ => T;
+type H = hook (a: T // 1
+) => T;
+component I(a: T) /* 1 */;
+hook useI /* 1 */ () {}
+export /* 1 */ import j = require(/* 2 */ "k" /* 3 */);
+declare function z /** @type {T} */ (): B;
+declare class Y { static m /** @type {T} */ (): B; get n /** @type {T} */ (): B }

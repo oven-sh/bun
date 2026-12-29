@@ -52,6 +52,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "DOMIsoSubspaces.h"
 #include "DOMClientIsoSubspaces.h"
 #include "BunClientData.h"
+#include "ZeroStack.h"
 
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSCast.h>
@@ -760,16 +761,10 @@ static NEVER_INLINE bool hasTransaction(JSC::VM* vm)
     return false;
 }
 
-static NEVER_INLINE void clearDeadStack()
-{
-    std::array<uint8_t, 2048> dead;
-    secureZeroSpan(std::span { dead });
-}
-
 extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
 {
     bool result = hasTransaction(vm);
-    clearDeadStack();
+    Bun__zeroStackBelow();
     return result;
 }
 #endif

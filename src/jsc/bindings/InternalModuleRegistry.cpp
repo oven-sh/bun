@@ -83,7 +83,7 @@ static JSC::SourceProvenance internalModuleProvenance(uint32_t id)
 
 static SourceCode makeInternalModuleSource(const String& text, const String& moduleName, const String& urlString, JSC::SourceProvenance provenance)
 {
-    return JSC::makeSource(text, SourceOrigin(WTF::URL(urlString)), JSC::SourceTaintedOrigin::Untainted, moduleName, TextPosition(), JSC::SourceProviderSourceType::Program, provenance);
+    return JSC::makeSource(text, SourceOrigin(WTF::URL(urlString.impl())), JSC::SourceTaintedOrigin::Untainted, moduleName, TextPosition(), JSC::SourceProviderSourceType::Program, provenance);
 }
 
 static UnlinkedFunctionExecutable* createInternalModuleExecutable(JSC::VM& vm, const SourceCode& source, const String& moduleName)
@@ -174,7 +174,7 @@ static String internalModuleSource(uint32_t id)
     const auto& m = internalModuleRecord(id);
     String moduleName = internalModuleString(m.nameOffset, m.nameLength);
     WTF::String file = makeString(ASCIILiteral::fromLiteralUnsafe(BUN_DYNAMIC_JS_LOAD_PATH), "/"_s, ASCIILiteral::fromLiteralUnsafe(InternalModuleRegistryConstants::fileNames[id]));
-    auto contents = WTF::FileSystemImpl::readEntireFile(file);
+    auto contents = WTF::FileSystemImpl::readEntireFile(file.impl());
     if (!contents) {
         printf("\nFATAL: bun-debug failed to load bundled version of \"%s\" at \"%s\" (was it deleted?)\n"
                "Please re-compile Bun to continue.\n\n",
@@ -230,7 +230,7 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
             IsolatedModuleCache::insertInternalModule(vm, id, source, executable);
     }
 
-    JSFunction* func = JSFunction::create(vm, globalObject, executable->link(vm, nullptr, source), static_cast<JSC::JSGlobalObject*>(globalObject));
+    JSFunction* func = JSFunction::create(vm, globalObject, executable->link(vm, nullptr, source, nullptr), static_cast<JSC::JSGlobalObject*>(globalObject));
 
     RETURN_IF_EXCEPTION(throwScope, {});
     if (globalObject->hasDebugger() && globalObject->debugger()->isInteractivelyDebugging()) [[unlikely]] {
@@ -326,14 +326,18 @@ ALWAYS_INLINE JSC::JSValue generateNativeModule(
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     generator(
         globalObject,
-        vm.propertyNames->emptyIdentifier, // Our generators do not do anything with the key
+        JSC::Identifiers::emptyIdentifier(), // Our generators do not do anything with the key
         propertyNames,
         arguments);
-    RETURN_IF_EXCEPTION(throwScope, {});
+    RETURN_IF_EXCEPTION(throwScope, (arguments.overflowCheckNotNeeded(), JSValue()));
+    if (arguments.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, throwScope);
+        return {};
+    }
     // This goes off of the assumption that you only call this `evaluate` using a generator that explicitly
     // assigns the `default` export first.
     ASSERT_WITH_MESSAGE(
-        propertyNames.at(0) == vm.propertyNames->defaultKeyword,
+        propertyNames.at(0) == JSC::Identifiers::defaultAtom(),
         "The native module must export a default value first.");
     JSValue defaultValue = arguments.at(0);
     ASSERT(defaultValue);
@@ -703,7 +707,7 @@ JSC_DEFINE_HOST_FUNCTION(jsInternalModuleBytecode, (JSC::JSGlobalObject * global
         url = internalModuleString(m.urlOffset, m.urlLength);
         stamp = bun_internal_modules_header.sourceStamp;
         if (String mismatch = checkLazyFunctionTable(vm, index, lazyFunctionCount); !mismatch.isNull())
-            return throwVMError(globalObject, scope, mismatch);
+            return throwVMError(globalObject, scope, mismatch.impl());
     }
     JSC::EncoderStringTable externalStrings;
     const uint8_t* bytes = nullptr;
@@ -713,14 +717,14 @@ JSC_DEFINE_HOST_FUNCTION(jsInternalModuleBytecode, (JSC::JSGlobalObject * global
     // The encoder runs in this thread's bytecode-cache VM; `bun build` tears it down after a build, and so does this.
     Bun__destroyBytecodeCacheVM();
     if (!encoded)
-        return throwVMError(globalObject, scope, makeString("could not generate bytecode for "_s, name));
+        return throwVMError(globalObject, scope, makeString("could not generate bytecode for "_s, name).impl());
     RefPtr<JSC::CachedBytecode> bytecode = adoptRef(handle);
     JSC::JSUint8Array* buffer = WebCore::createBuffer(globalObject, bytecode->span());
     RETURN_IF_EXCEPTION(scope, {});
     JSC::JSUint8Array* strings = WebCore::createBuffer(globalObject, externalStrings.serialize().span());
     RETURN_IF_EXCEPTION(scope, {});
     JSObject* result = constructEmptyObject(globalObject);
-    result->putDirect(vm, vm.propertyNames->name, jsString(vm, name));
+    result->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, name.impl()));
     Bun::putDirectNamed(vm, result, "bytecode"_s, buffer);
     Bun::putDirectNamed(vm, result, "strings"_s, strings);
     Bun::putDirectNamed(vm, result, "lazyFunctionCount"_s, jsNumber(lazyFunctionCount));

@@ -41,17 +41,10 @@ public:
     const String& message() const LIFETIME_BOUND { return m_message; }
     String&& releaseMessage() { return WTF::move(m_message); }
 
-    Exception isolatedCopy() const
-    {
-        return Exception { m_code, m_message.isolatedCopy() };
-    }
-
 private:
     ExceptionCode m_code;
     String m_message;
 };
-
-Exception isolatedCopy(Exception&&);
 
 inline Exception::Exception(ExceptionCode code, String message)
     : m_code { code }
@@ -59,9 +52,6 @@ inline Exception::Exception(ExceptionCode code, String message)
 {
 }
 
-inline Exception isolatedCopy(Exception&& value)
-{
-    return Exception { value.code(), value.releaseMessage().isolatedCopy() };
 }
 
-}
+template<> inline constexpr bool WTF::isCrossThreadShareable<WebCore::Exception> = true;

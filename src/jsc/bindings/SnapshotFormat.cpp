@@ -176,7 +176,7 @@ extern "C" void SnapshotFormat__forEachProperty(JSGlobalObject* globalObject, En
         // Jest only defines lastCall after the first call.
         if (key == lastCall && !isForVitest && member.isUndefined())
             continue;
-        JSValue name = key.isSymbol() ? JSValue(Symbol::create(vm, static_cast<SymbolImpl&>(*key.impl()))) : JSValue(jsString(vm, key.string()));
+        JSValue name = key.isSymbol() ? JSValue(Symbol::create(vm, static_cast<SymbolImpl&>(*key.impl()))) : JSValue(jsString(vm, key.string().impl()));
         bool goOn = each(context, JSValue::encode(name), JSValue::encode(member));
         RETURN_IF_EXCEPTION(scope, );
         if (!goOn)
@@ -207,7 +207,7 @@ extern "C" uint32_t SnapshotFormat__lengthOf(JSGlobalObject* globalObject, Encod
         throwCannotRead(globalObject, scope, value, "length"_s);
         return 0;
     }
-    JSValue length = value.get(globalObject, vm.propertyNames->length);
+    JSValue length = value.get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, 0);
     if (!length.isNumber()) {
         length = length.toNumeric(globalObject);
@@ -231,7 +231,7 @@ extern "C" bool SnapshotFormat__isArray(JSGlobalObject* globalObject, EncodedJSV
 
 static void throwCannotRead(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value, const String& name)
 {
-    throwTypeError(globalObject, scope, makeString("Cannot read properties of "_s, value.isNull() ? "null"_s : "undefined"_s, " (reading '"_s, name, "')"_s));
+    throwTypeError(globalObject, scope, makeString("Cannot read properties of "_s, value.isNull() ? "null"_s : "undefined"_s, " (reading '"_s, name, "')"_s).impl());
 }
 
 extern "C" EncodedJSValue SnapshotFormat__get(JSGlobalObject* globalObject, EncodedJSValue encodedValue, const Latin1Character* name, size_t length)
@@ -311,7 +311,7 @@ extern "C" EncodedJSValue SnapshotFormat__toRegExp(JSGlobalObject* globalObject,
         return encodedPattern;
     auto string = asString(pattern)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    RegExp* regExp = RegExp::create(vm, string, {});
+    RegExp* regExp = RegExp::create(vm, string->get(), {});
     if (!regExp->isValid())
         return encodedPattern;
     return JSValue::encode(RegExpObject::create(vm, globalObject->regExpStructure(), regExp));

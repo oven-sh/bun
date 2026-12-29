@@ -727,6 +727,9 @@ export const arrayBufferViewHasBuffer = $newCppFunction(
 export const timerInternals = {
   timerClockMs: $bindgen("Timer.bind.ts", "timerClockMs"),
   monotonicNowMs: $bindgen("Timer.bind.ts", "monotonicNowMs"),
+  // Stops the wall clock that this thread's `Bun.cron()` jobs read at `ms`. Their timers stay real. Without `ms` it runs again.
+  // Returns what a job reads now.
+  setCronClock: $bindgen("Timer.bind.ts", "setCronClock") as (ms?: number) => number,
   // Sets the id of this thread's next timer. The counter can only move forward.
   setNextTimerId: $bindgen("Timer.bind.ts", "setNextTimerId") as (id: number) => void,
 };
@@ -1010,6 +1013,16 @@ export const BunString_makeThreadShareableRefCountDelta: () => number = $newCppF
   "jsFunction_BunString_makeThreadShareableRefCountDelta",
   0,
 );
+
+/** Makes a new string thread-shareable, then makes it an atom as a property key does. `was..` is the string before the key, `is..` after it; `..InPlace` is whether that step kept the same string. */
+export const BunString_makeThreadShareableThenAtomize: () => {
+  sharedInPlace: boolean;
+  wasAtom: boolean;
+  wasThreadShareable: boolean;
+  atomizedInPlace: boolean;
+  isAtom: boolean;
+  isThreadShareable: boolean;
+} = $newCppFunction("InternalForTesting.cpp", "jsFunction_BunString_makeThreadShareableThenAtomize", 0);
 
 export const lowercaseHeaderNameSIMD = $bindgen("FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD");
 

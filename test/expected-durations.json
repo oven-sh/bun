@@ -4618,8 +4618,8 @@
     "asan": 1200
   },
   "aot/what-is-laid-above-the-messages-of-a-server-is-honored-in-a-test-run.test.ts": {
-    "default": 196700,
-    "asan": 203600
+    "default": 16000,
+    "asan": 40000
   },
   "aot/what-is-laid-on-a-prototype-is-honored-where-a-server-is-not-listened-to.test.ts": {
     "default": 5500,
@@ -6402,6 +6402,10 @@
     "musl": 900,
     "windows": 1300,
     "windows-aarch64": 1200
+  },
+  "aot/named-imports-of-native-modules.test.ts": {
+    "default": 18000,
+    "asan": 72000
   },
   "aot/names-from-run-time-in-a-trimmed-executable.test.ts": {
     "default": 2500,
@@ -10576,11 +10580,11 @@
     "windows-aarch64": 400
   },
   "js/bun/cron/in-process-cron.test.ts": {
-    "default": 40600,
-    "asan": 76700,
-    "musl": 10500,
-    "windows": 22000,
-    "windows-aarch64": 35200
+    "default": 1500,
+    "asan": 5000,
+    "musl": 1500,
+    "windows": 3000,
+    "windows-aarch64": 3000
   },
   "js/bun/crypto/cipheriv-decipheriv.test.ts": {
     "default": 100,

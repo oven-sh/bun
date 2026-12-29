@@ -58,11 +58,14 @@ static B suffices_to_collect_both(i64 room) { return room + spare_room() > neede
 static B is_last_chance_to_collect(i64 room) {
   return turn_of_error && spare_count() < std::size(spare_pieces) / 2 && room + spare_room() > least_to_collect_both();
 }
+// See "is_room_behind_build". It may collect whatever the first one has.
+NO_ROOT B is_second_attempt;
 // Takes a collection that returns whether it has helped. A program may go on asking for too much, so those in vain only get a tenth of the time.
 static B unless_in_vain(auto collection) {
   NO_ROOT MonotonicTime paid_at;
+  NO_ROOT B has_collected;
   auto start = MonotonicTime::now();
-  if (start < paid_at) return false;
+  if (!(has_collected = start >= paid_at || (is_second_attempt && has_collected))) return false;
   return collection() || (paid_at = std::max(paid_at, start - 1_s) + (MonotonicTime::now() - start) * 10, false);
 }
 
@@ -87,12 +90,13 @@ static void vacate_for_malloc(size_t bytes, B collects) {
   if (bytes >> 40 || !waiting_frame || is_in_malloc || is_collecting || has_finished) return;
   SetForScope is_inside(is_in_malloc, true);
   // If it is going to fail anyway, the pages are better left to the program, which may catch that.
-  auto vacates = [&] {
+  static constexpr auto vacates = [](u64 bytes) {
     InHeap in_heap;
     return room_under_limit() > (i64)bytes && (makes_room_beside_heap(bytes), true);
   };
-  if (!collects) vacates();
-  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return collect_for_foreign_code(), vacates(); });
+  auto frees = [](u64 bytes) -> B { return collect_for_foreign_code(), vacates(bytes); };
+  if (!collects) vacates(bytes);
+  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return frees(bytes) || is_room_behind_build(bytes, frees); });
 }
 // Called by malloc, on any thread, for as long as it fails and this returns true.
 RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {
@@ -154,7 +158,7 @@ RARE B gets_pages_from_young(u64 bytes) {
 // Before a long string crosses from the engine. It only says so once, since malloc may have room by now that it cannot unmap.
 RARE B cannot_return_room(void) {
   auto can = [] { return room_under_limit() + spare_room() > i64(std::size(spare_pieces) * spare_piece_size + HUGE_PAGE); };
-  B is_returned = can() || (suffices_to_collect_both(room_under_limit()) && (collect_for_room(OLD_IN_PROGRAM | OLD_IN_ENGINE), can()));
+  B is_returned = can() || (suffices_to_collect_both(room_under_limit()) && (suspect_build(), collect_for_room(OLD_IN_PROGRAM | OLD_IN_ENGINE), can()));
   if (is_returned) map_spare_pieces(std::size(spare_pieces));
   return BRIDGE.has_borrowed_room = false, !is_returned;
 }
@@ -177,7 +181,7 @@ RARE void review_room_of_engine(u64 coming) {
   B has_just_thrown = turn_of_error && BRIDGE.turns - turn_of_error < 4;
   B may_collect = suffices_to_collect_both(room + needed_for_bits()) || is_last_chance_to_collect(room + needed_for_bits());
   if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && may_collect) {
-    auto helps = [&] { return gain_of(FULL) > LEAST_LEFT; };
+    auto helps = [&] { return suspect_build(), gain_of(FULL) > LEAST_LEFT; };
     has_just_thrown && room < 3 * LEAST_LEFT ? helps() : unless_in_vain(helps);
     gone = most_room - room;
   }
@@ -187,8 +191,11 @@ RARE void review_room_of_engine(u64 coming) {
     if (gone = most_room_since_full - room; gone > i64_max(2 * (room - wanted), room / 8)) unless_in_vain([&] {
       // A few pieces of this heap do not count. A single cell may keep one, and that can still be collected once malloc fails.
       auto free_pieces = [] { return i64(vacant_bytes + vacate(UNLIMITED, true)); };
-      i64 before = free_pieces(), gain = gain_of(FULL);
-      return gain - std::clamp<i64>(free_pieces() - before, 0, 2 * LEAST_LEFT) > gone / 8;
+      auto helps = [&] {
+        i64 before = free_pieces(), gain = gain_of(FULL);
+        return gain - std::clamp<i64>(free_pieces() - before, 0, 2 * LEAST_LEFT) > gone / 8;
+      };
+      return helps() || (suffices_to_collect_both(room) && suspect_build() && helps());
     });
   }
   if (!spare_piece_size && room > 4 * LEAST_LEFT) spare_piece_size = std::clamp<u64>(room / 64, MB, 8 * MB) / std::size(spare_pieces) & -PAGE;

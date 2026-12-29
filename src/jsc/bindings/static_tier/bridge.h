@@ -2425,7 +2425,7 @@ static void host_drop_message(void) {
 }
 // About what the engine maps as it starts.
 RARE void make_room_for_engine(u64 bytes = 192 << 20) {
-  if (!makes_room_beside_heap(bytes) && state.used_pages * PAGE > 8 << 20) collect(AMID_OBJECT | FULLY), makes_room_beside_heap(bytes);
+  if (!makes_room_beside_heap(bytes) && state.used_pages * PAGE > 8 << 20) suspect_build(), collect(AMID_OBJECT | FULLY), makes_room_beside_heap(bytes);
 }
 // The frames that serve a request have words that they never write. This runs on the other stack, so it also reaches that of "serve".
 static UNSANITIZED void scrub_engine_stack(void) {

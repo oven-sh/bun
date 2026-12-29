@@ -30,7 +30,7 @@ OUTLINE void review_sites(void) {
 }
 OUTLINE void review_roots(void) {
   // The heap of the build is only traced once that is little beside the rest.
-  if (program.realm && program.heap_size && since_review.least_bytes + 2l * program.heap_size < marked_bytes) complete_at = 0;
+  if (program.realm && program.heap_size && since_review.least_bytes + 2l * program.heap_size < marked_bytes) complete_at = -1;
   if (program.realm) review_sites();
   end_review();
 }

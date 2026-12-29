@@ -203,7 +203,9 @@ struct JSONWriter {
     *ROPE(s) = Rope { { { STRING_TAG }, size.length, 0, wide | VIEW }, text, strings, size.length + size.more_bytes, 0, kind };
     // Reading it can neither collect nor throw.
     u64 bytes = 16 + (size.length << wide);
-    return UNLIKELY(cannot_get_pages_for(bytes + ROOM_FOR_ERROR)) && !makes_room(bytes) && bytes >= 1 << 20 ? 0 : P_V(s);
+    if (LIKELY(!cannot_get_pages_for(bytes + ROOM_FOR_ERROR))) return P_V(s);
+    SetForScope is_optional(can_do_without, bytes < 1 << 20);
+    return makes_room(bytes) || can_do_without ? P_V(s) : 0;
   }
   // Or 0.
   V whole(V v) {

@@ -2,7 +2,7 @@
 // What has to be over when a collection or a slice begins. This is checked with --check, under stress and under inspection.
 //
 // A single call of "collect" may collect several times. These follow the one that was asked for, mostly because memory is short:
-// 1. A full one, for what dead pieces have kept. See mortal.h.
+// 1. A full one, for what dead pieces have kept, or to sift after one that has suspected the build. See mortal.h and suspicion.h.
 // 2. A joint one. See "collect_engine_too".
 // 3. A full one with ON_SUSPICION, which may be followed by the first two. See "suspects_build".
 // Anything that allocates or calls malloc can make memory short, and that includes the end of a collection.

@@ -11,8 +11,8 @@ static void weak_note_handles(P list) { if (P_V(list) < first_own() && !is_prebu
 static B is_build_worth_reading(void) { return STRESSING ? collections % 2 : marked_bytes + marked_bulk > i64_min(4l * program.heap_size, 64 << 20); }
 // What was dropped may hang on a dead object of the image or the build. Returns whether the next full collection will look for those.
 OUTLINE B doubt_build(void) {
-  if (is_image_search_due = true; is_build_worth_reading()) complete_at = 0;
-  return program.piece_count || (program.heap_size && !complete_at);
+  if (is_image_search_due = true; is_build_worth_reading()) complete_at = -1;
+  return program.piece_count || (program.heap_size && complete_at < 0);
 }
 
 struct Scout {

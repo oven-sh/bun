@@ -474,6 +474,8 @@ INLINE void read_frame_in_slice(Marker&, P);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
+// A complete collection cannot sift. One that suspects the build may have taken the place of the last that could, so another follows. See idle.h.
+NO_ROOT B is_sifting_owed;
 // Whether the caller of "collect" has asked the marker something, which a second one would answer again.
 static B awaits_marks(void);
 RARE void check_nothing_pending(u32 reason);
@@ -598,6 +600,7 @@ struct Marker {
   [[gnu::noinline]] void hide_idle(P f) {
     u32 bits = idle_slots(f);
     if (!bits || (u64)f < HEAP || 24 + 8u * std::bit_width(bits) > PAGE_OF(f)->size) return;
+    if (reason & COMPLETELY) return (void)(is_sifting_owed = true, idle_limit = 0);
     if (!--idle_frames) idle_limit = 0;
     for (; bits; bits &= bits - 1) {
       P at = f + 24 + 8 * __builtin_ctzl(bits);
@@ -1676,6 +1679,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   if (m.reason & COMPLETELY) {
     complete_at = i64_max(4 * usage.live, 64 << 20);
     if (std::exchange(unpaid_work, 16 * m.work) < 0) m.work = i64_min(m.work, full_work);
+    else if (is_build_suspected) m.work = i64_min(m.work, full_work ?: usage.live);
   } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, fully_marked_bytes = usage.live, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
@@ -1724,7 +1728,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & MOVING) upper_size ? UpperMover::loosen_pages() : Mover::loosen_pages(reason);
   auto& [debt, gain] = sifting[m.is_young()];
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
-  if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
+  if (program.realm && !(reason & FOR_OWNERS) && (!(reason & COMPLETELY) || is_build_suspected) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
   frame = std::max(frame, end_of_native);
   // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
@@ -1769,7 +1773,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & SHELVING) reason &= ~MOVING;
   m.reason = reason;
 
-  if (reason & COMPLETELY) sweep_build(), memset((P)lone_bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
+  if (reason & COMPLETELY) sweep_build(), clear_sparingly(lone_bits + HEAP / GRANULE / 64, lone_bits + (HEAP + program.heap_size) / GRANULE / 64);
   auto frames = std::span(frames_of_build.items, frames_of_build.length);
   if (is_prebuilding || has_finished) frames_of_build.length -= std::ranges::remove_if(frames, [&](Address frame) { return m.is_dead(frame); }).size();
   else for (Address frame : frames) note_store(R_P(frame));
@@ -1823,20 +1827,21 @@ OUTLINE void collect_from(u32 reason, P frame) {
   NO_ROOT u32 depth;
   NO_ROOT B was_pressed;
   depth++;
-  if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
+  if (has_cleared_pieces || is_build_suspected || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
   is_descending = follow_descent(reason), awaited_cell = 0;
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   // Giving a huge cell back leaves its address in the ended frames, and the next one is likely to get the same.
   B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
-  // If memory is short, what dead pieces have kept cannot wait for the next allocation.
-  for (B may_repeat = is_pressed && !awaits_marks();; may_repeat = false, reason |= FULLY) {
+  // If memory is short, what dead pieces have kept cannot wait for the next allocation. A joint collection repeats itself.
+  for (B may_repeat = (is_pressed || (is_build_suspected && !(the_bridge && BRIDGE.joint))) && !awaits_marks();; may_repeat = false, reason |= FULLY) {
     if (CHECKING || STRESSING || program.inspects) check_nothing_pending(reason);
     collection_stage = AMID_COLLECTION;
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
+    if (!(reason & TOURED)) is_build_suspected = false;
     // If the remains make memory short, that takes a full collection of its own.
     was_pressed = is_pressed;
     // Before any other collection, which would free what they are to keep and add its plan to this one.
@@ -1847,12 +1852,14 @@ OUTLINE void collect_from(u32 reason, P frame) {
   if (has_crossed_sums()) release_crossed_sums();
   if (STRESSING && was_pressed && !was_full && !is_marking_long()) die("memory is short, and a young collection is all that is done about it");
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
+  if (UNLIKELY(is_sifting_owed) && (is_sifting_owed = false, !awaits_marks())) collect(AMID_OBJECT | FULLY | (reason & ON_SUSPICION));
   if (UNLIKELY(was_pressed) && is_pressed) {
     end_pressure();
     if (suspects_build(!!(reason & ON_SUSPICION))) is_pressed = true, collect(AMID_OBJECT | FULLY | ON_SUSPICION);
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
+  review_addresses();
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   if (!--depth) collection_stage = NO_COLLECTION;
@@ -1932,7 +1939,12 @@ static void collect_for_bulk(i64 bytes) {
 }
 RARE void collect_for_lack_of(i64 bytes) {
   if (lean.is_on && gets_pages_from_young(bytes)) return;
-  if (collect(AMID_OBJECT | FULLY); lean.is_on && lacks_pages_for(bytes)) gets_pages_from_malloc(bytes);
+  auto frees = [](u64 bytes) -> B {
+    if (collect(AMID_OBJECT | FULLY); lean.is_on && lacks_pages_for(bytes)) gets_pages_from_malloc(bytes);
+    // It is not going to be refused, so it may take what the heap leaves to the rest of the process.
+    return !cannot_get_pages_for(bytes) || (last_heap_end() < HEAP_END && !is_beyond_limit(bytes, needed_to_collect() + HUGE_PAGE + bytes / 16));
+  };
+  if (!frees(bytes)) is_room_behind_build(bytes, frees);
 }
 // Before a large allocation. Next to filling a very large one, a full collection costs little.
 OUTLINE void collect_for(i64 bytes) {

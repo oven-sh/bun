@@ -562,6 +562,7 @@ END_UNSANITIZED
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "suspicion.h"
 #include "reviews.h"
 #include "scout.h"
 #include "lull.h"

@@ -179,7 +179,8 @@ RARE B suspects_build(B has_looked) {
   NO_ROOT LastResort look;
   auto level = Natives::Memory::measure(0);
   i64 left = level.left - pressing_bytes;
-  if (!look.is_due(level, left) || has_looked || !doubt_build()) return pressing_bytes = 0, false;
+  // What would not fit whatever is freed may well stay untouched, and come again and again.
+  if (!look.is_due(level, left) || has_looked || !(left + level.own < 0 ? doubt_build() : suspect_build())) return pressing_bytes = 0, false;
   return look.put_off(left), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.

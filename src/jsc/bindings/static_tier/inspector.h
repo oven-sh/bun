@@ -738,7 +738,7 @@ public:
       for (R cell : std::span((R*)mark_stack, top)) if (!has_objects(*PAGE_OF(cell))) read(cell);
       walk(in.holder = R_P(o), *this), in.holder = 0;
       while (top > (R*)mark_stack) put_bit(seen, *--top, false);
-      while (pending.size()) flip(*pending.takeLast());
+      while (pending.size()) flip(pieces[pending.takeLast()]);
     }
     void check_unfinished(P frame) {
       // Nothing is left of the image to search.

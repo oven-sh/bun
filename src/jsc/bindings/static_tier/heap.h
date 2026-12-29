@@ -552,17 +552,25 @@ constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B extends_instead(u64 bytes);
 // The next collection is of that kind once this many bytes are marked.
 static i64 full_at = -1, complete_at = 64 << 20;
+// See suspicion.h. The second is set while room is asked for that nothing depends on.
+NO_ROOT B is_build_suspected, can_do_without;
+RARE B suspect_build(void), is_room_behind_build(u64 bytes, B attempt(u64));
+OUTLINE void review_addresses(void);
 // See addresses.h.
 RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes);
 OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
 // Whether the long keys that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
 NO_ROOT B do_keys_stay;
+static B fits_with_error(u64 bytes) { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); }
+RARE B frees_room(u64 bytes) {
+  auto fits = [&] { return fits_with_error(bytes); };
+  return (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits()) ||
+    (lean.is_on && (gets_pages_from_malloc(bytes) || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
+}
 RARE B makes_room(u64 bytes) {
   if (lean.is_on) look_at_limits();
   if (do_keys_stay && lacks_pages_for(bytes + ROOM_FOR_ERROR)) do_keys_stay = false;
-  auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits()) ||
-    (lean.is_on && (gets_pages_from_malloc(bytes) || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
+  return fits_with_error(bytes) || extends_instead(bytes + ROOM_FOR_ERROR) || frees_room(bytes) || is_room_behind_build(bytes, frees_room);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
@@ -595,8 +603,9 @@ RARE u64 affordable_room(u64 bytes, u64 wanted) {
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
-  auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
-  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short()) && !extend_heap(2 * spare);
+  static constexpr auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
+  auto frees = [](u64) -> B { return (collect(AMID_OBJECT | FULLY), !is_short()) || (evict_strings(), !is_short()) || extend_heap(2 * spare); };
+  return is_short() && (collect(AMID_OBJECT), is_short()) && !frees(0) && !is_room_behind_build(0, frees);
 }
 // Two small integers on the stack read as an address near a multiple of 4 GB, and may be there for good. A long list there would keep all that it holds.
 // If these pages include some of those, it returns the first one behind them. Going there must not waste too many addresses.

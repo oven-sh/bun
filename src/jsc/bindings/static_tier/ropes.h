@@ -178,6 +178,7 @@ static B is_collection_urgent(u64 bytes) {
 RARE B finds_room(u64 bytes) {
   NO_ROOT u64 refused_pages, refused_after;
   if (refused_after == collections + 1 && bytes / PAGE >= refused_pages) return false;
+  SetForScope is_optional(can_do_without, true);
   return has_pages_for(bytes) || (refused_pages = bytes / PAGE, refused_after = collections + 1, false);
 }
 // False if the rope finds no room. Otherwise it is flat, or may be flattened. It may collect.

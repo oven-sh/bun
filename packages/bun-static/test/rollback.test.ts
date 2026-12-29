@@ -13,7 +13,7 @@ async function run(cwd: string, cmd: string[], variables: Record<string, string>
 const [CLOSED, OPEN, PARTS] = ["--without=parts", "--without=closed,parts", "--without=inference"];
 
 /** The expected lines are by the program's arguments. */
-function check(title: string, name: string, modes: string[], expected: Record<string, unknown[]>) {
+function check(title: string, name: string, modes: string[], expected: Record<string, unknown[]>, end = {}) {
   test.concurrent.each(modes)(
     `${title}, %s`,
     async mode => {
@@ -24,11 +24,12 @@ function check(title: string, name: string, modes: string[], expected: Record<st
       expect(built.lines[0].includes("dynamic"), built.lines[0]).toBe(mode !== CLOSED);
       for (const [args, lines] of Object.entries(expected)) {
         // Without a limit, a table of a program in parts does not ask for room.
-        const cmd = ["sh", "-c", `ulimit -v 16000000 && exec ./main ${args}`];
+        const cmd = ["sh", "-c", `ulimit -v 16000000 && ulimit -t 120 && exec ./main ${args}`];
         expect<unknown>(await run(cwd, cmd, { BUN_STATIC_BYTES_INSIDE: "1" }), args).toEqual({
           lines,
           stderr: "",
           exitCode: 0,
+          ...end,
         });
       }
     },
@@ -84,6 +85,22 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
     ...eitherWay("instances", threw => [`message ${threw}`, "true true"]),
     ...eitherWay("promises", threw => [`promises ${threw}`, "settled"]),
   });
+  const places = ["entry", "timer", "tick", "job", "rejection"];
+  check(
+    "still ends the process if it has an uncaught error",
+    "uncaught",
+    [OPEN, PARTS],
+    Object.fromEntries([...places, "awaited"].map(place => [place, [`fill ${FULL}`, "exit 1"]])),
+    { stderr: expect.stringContaining("Out of memory"), exitCode: 1 },
+  );
+  check(
+    "still reaches a listener for uncaught errors",
+    "uncaught",
+    [OPEN, PARTS],
+    Object.fromEntries(
+      places.map(place => [`${place} listens`, [`fill ${FULL}`, "listener Out of memory", "later true", "exit 0"]]),
+    ),
+  );
   check("leaves no follower of a promise behind", "waiting", [PARTS], {
     "": [`fill ${FULL}`, "Out of memory settled"],
   });

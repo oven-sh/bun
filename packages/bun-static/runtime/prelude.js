@@ -469,9 +469,12 @@ function rejectModule(promise, error) {
   if (engineLeads) engine("failTopLevel", reportable(error));
   else ((hasEntryFailed = true), rejectPromise(promise, error));
 }
+let attemptsToReport = 0;
 /** Outside of parts, nothing is below to catch it. So the process ends at once, as in Node.js. */
 function uncaught(error) {
   "use shared";
+  // If it cannot cross, the error that says so comes here too. There may be no room for that one either.
+  if (engineLeads && ++attemptsToReport > 2) ($c_host_text("refuse"), awaitEngine());
   if (engineLeads) engine("throw", reportable(error));
   (printUncaught(error), $c_sys_exit(1));
 }

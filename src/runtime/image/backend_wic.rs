@@ -802,6 +802,7 @@ unsafe extern "system" {
     fn OpenClipboard(hwnd: *mut c_void) -> c_int;
     fn CloseClipboard() -> c_int;
     safe fn IsClipboardFormatAvailable(format: c_uint) -> c_int;
+    safe fn EnumClipboardFormats(format: c_uint) -> c_uint;
     fn GetClipboardData(format: c_uint) -> *mut c_void;
     safe fn RegisterClipboardFormatA(name: CStrRef<'_>) -> c_uint;
     safe fn GetClipboardSequenceNumber() -> u32;
@@ -811,6 +812,7 @@ unsafe extern "system" {
     fn GlobalSize(h: *mut c_void) -> usize;
 }
 
+const CF_BITMAP: c_uint = 2;
 const CF_DIB: c_uint = 8;
 const CF_DIBV5: c_uint = 17;
 
@@ -849,6 +851,23 @@ impl Clipboard {
         // SAFETY: the clipboard is open.
         unsafe { GetClipboardData(format) }
     }
+
+    /// The owner's formats in the order it put them, then the ones Windows converts them to.
+    fn formats(&self) -> impl Iterator<Item = c_uint> {
+        let after = |format: &c_uint| Some(EnumClipboardFormats(*format)).filter(|&f| f != 0);
+        core::iter::successors(after(&0), after)
+    }
+
+    /// Call before asking for CF_DIBV5. Once Windows has made one, it converts to CF_BITMAP or CF_DIB
+    /// from that and takes its own repeated masks for pixels, so every app pastes a shifted image.
+    fn convert_ahead_of_dibv5(&self) {
+        let mut bitmaps = self
+            .formats()
+            .filter(|&f| matches!(f, CF_BITMAP | CF_DIB | CF_DIBV5));
+        if let (Some(second), Some(CF_DIBV5)) = (bitmaps.nth(1), bitmaps.next()) {
+            self.data(second);
+        }
+    }
 }
 
 impl Drop for Clipboard {
@@ -880,6 +899,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
     //    clipboard is writable by any local process, so treat the payload as
     //    hostile: a 1-byte CF_DIB or a header with biSize≈u32::MAX must drop
     //    the format, not panic the process.
+    clipboard.convert_ahead_of_dibv5();
     for cf in [CF_DIBV5, CF_DIB] {
         let h = clipboard.data(cf);
         if h.is_null() {
@@ -888,26 +908,14 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         let Some(mut buf) = dup_global::<14>(h) else {
             continue;
         };
-        if buf.len() < 14 + 40 || buf.len() as u64 > u32::MAX as u64 {
-            // (free(buf) deleted — Vec drops on continue)
+        let Ok(file_size) = u32::try_from(buf.len()) else {
             continue;
-        }
-        // BITMAPFILEHEADER: 'BM' · u32 file-size · 2×u16 reserved ·
-        // u32 bfOffBits. bfOffBits = 14 + biSize + colour-table; for the
-        // 24/32-bit DIBs clipboards emit there's no colour table, but a
-        // 40-byte header with BI_BITFIELDS appends 12 bytes of masks.
-        let ih_size: u64 = u32::from_le_bytes(bytes_at(&buf, 14)) as u64;
-        let compression = u32::from_le_bytes(bytes_at(&buf, 14 + 16));
-        let masks: u64 = if ih_size == 40 && compression == 3 {
-            12
-        } else {
-            0
         };
-        let off = 14 + ih_size + masks;
-        if ih_size < 40 || off > buf.len() as u64 {
+        let Some(pixels) = dib_pixel_offset(&buf[14..]) else {
             continue;
-        }
-        let file_size = u32::try_from(buf.len()).expect("int cast");
+        };
+        // BITMAPFILEHEADER: 'BM' · u32 file-size · 2×u16 reserved · u32 bfOffBits.
+        let off = 14 + pixels;
         buf[0] = b'B';
         buf[1] = b'M';
         buf[2..6].copy_from_slice(&file_size.to_le_bytes());
@@ -916,6 +924,64 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         return Ok(Some(buf));
     }
     Ok(None)
+}
+
+/// Where the pixels start in a packed DIB (header · masks · colour table · profile · pixels), at most
+/// `dib.len()`. They can't be found from the end, which may hold padding or the profile.
+fn dib_pixel_offset(dib: &[u8]) -> Option<u64> {
+    const INFO_HEADER_SIZE: usize = 40;
+    const V5_HEADER_SIZE: usize = 124;
+    const MASKS_SIZE: usize = 12;
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
+    let header_size = usize::lossless_from(u32::from_le_bytes(*dib.first_chunk()?));
+    let (header, rest) = dib.split_at_checked(header_size)?;
+    let extended_fields = header.get(INFO_HEADER_SIZE..)?;
+    let u32_at = |at| u32::from_le_bytes(bytes_at(header, at));
+
+    let width = u64::from(u32_at(4));
+    let height = u64::from(i32::from_le_bytes(bytes_at(header, 8)).unsigned_abs());
+    let bpp = u16::from_le_bytes(bytes_at(header, 14));
+    let compression = u32_at(16);
+    let pixels_size = match compression {
+        BI_RGB | BI_BITFIELDS => ((width * u64::from(bpp)).div_ceil(32) * 4).saturating_mul(height),
+        _ => u64::from(u32_at(20)),
+    };
+    // An optional part is only there if the pixels fit after it, whatever the header says.
+    let last_start = (dib.len() as u64).saturating_sub(pixels_size);
+    let skip = |at: u64, size: u64| {
+        if at + size <= last_start {
+            at + size
+        } else {
+            at
+        }
+    };
+
+    let mut at = header_size as u64;
+    if compression == BI_BITFIELDS {
+        if header_size == INFO_HEADER_SIZE {
+            at += rest.get(..MASKS_SIZE)?.len() as u64;
+        } else if extended_fields
+            .get(..MASKS_SIZE)
+            .is_some_and(|masks| rest.starts_with(masks))
+        {
+            // A V4/V5 header contains the masks, but Windows and some apps repeat them after it.
+            at = skip(at, MASKS_SIZE as u64);
+        }
+    }
+    let colors = match (u32_at(32), bpp) {
+        (0, 1..=8) => 1 << bpp,
+        (colors_used, _) => u64::from(colors_used),
+    };
+    at = skip(at, colors * 4);
+    if header_size >= V5_HEADER_SIZE {
+        let (profile_at, profile_size) = (u32_at(112), u32_at(116));
+        if u64::from(profile_at) == at {
+            at = skip(at, u64::from(profile_size));
+        }
+    }
+    Some(at)
 }
 
 /// Copy a clipboard HGLOBAL into the global allocator, optionally leaving

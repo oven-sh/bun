@@ -110,7 +110,7 @@ JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC:
     bool hasLazyExports = false;
 
     for (auto& entry : properties) {
-        if (entry == vm.propertyNames->defaultKeyword) [[unlikely]] {
+        if (entry == JSC::Identifiers::defaultAtom()) [[unlikely]] {
             hasDefault = true;
         }
         exportNames.append(entry);
@@ -131,7 +131,7 @@ JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC:
     }
 
     if (!hasDefault) {
-        exportNames.append(vm.propertyNames->defaultKeyword);
+        exportNames.append(JSC::Identifiers::defaultAtom());
         exportValues.append(object);
     }
 
@@ -154,7 +154,7 @@ static JSC::SyntheticSourceProvider::LazySyntheticSourceGenerator generateIntern
         auto* object = requireResult.getObject();
         if (!object) [[unlikely]] {
             // The program can replace what some of these modules export.
-            exportNames.append(vm.propertyNames->defaultKeyword);
+            exportNames.append(JSC::Identifiers::defaultAtom());
             exportValues.append(requireResult);
             return nullptr;
         }
@@ -216,8 +216,8 @@ PendingVirtualModuleResult::PendingVirtualModuleResult(VM& vm, Structure* struct
 void PendingVirtualModuleResult::finishCreation(VM& vm, const WTF::String& specifier, const WTF::String& referrer)
 {
     Base::finishCreation(vm);
-    Base::internalField(0).set(vm, this, JSC::jsString(vm, specifier));
-    Base::internalField(1).set(vm, this, JSC::jsString(vm, referrer));
+    Base::internalField(0).set(vm, this, JSC::jsString(vm, specifier.impl()));
+    Base::internalField(1).set(vm, this, JSC::jsString(vm, referrer.impl()));
     Base::internalField(2).set(vm, this, JSC::JSPromise::create(vm, globalObject()->promiseStructure()));
 }
 
@@ -332,7 +332,7 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
                 return result;
             }
             if (loaderJSString) {
-                WTF::String loaderString = loaderJSString->value(globalObject);
+                WTF::String loaderString { loaderJSString->value(globalObject)->get() };
                 RETURN_IF_EXCEPTION(scope, result);
                 if (loaderString == "js"_s) {
                     loader = BunLoaderTypeJS;
@@ -449,10 +449,10 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
     if (auto* mockedCommonJSModule = moduleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
         RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
 
-    auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
+    auto esModuleValue = object->getIfPropertyExists(globalObject, JSC::Identifiers::__esModuleAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (esModuleValue && esModuleValue.toBoolean(globalObject)) {
-        auto defaultValue = object->getIfPropertyExists(globalObject, vm.propertyNames->defaultKeyword);
+        auto defaultValue = object->getIfPropertyExists(globalObject, JSC::Identifiers::defaultAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (defaultValue && !defaultValue.isUndefined()) {
             bool isOfOriginal = moduleMock && Bun::hasDefaultOfOriginal(globalObject, moduleMock, defaultValue);
@@ -579,7 +579,7 @@ static JSValue handleVirtualModuleResult(
         if (moduleMock)
             pendingModule->internalField(PendingVirtualModuleResult::ModuleMock).set(vm, pendingModule, moduleMock);
         if (fetch.typeAttribute)
-            pendingModule->internalField(PendingVirtualModuleResult::TypeAttribute).set(vm, pendingModule, jsString(vm, fetch.typeAttribute->toWTFString()));
+            pendingModule->internalField(PendingVirtualModuleResult::TypeAttribute).set(vm, pendingModule, jsString(vm, fetch.typeAttribute->toWTFString().releaseImpl()));
         if (fetch.graph)
             pendingModule->internalField(PendingVirtualModuleResult::ModuleGraph).set(vm, pendingModule, fetch.graph);
         if (fetch.onLoad.path) {
@@ -813,12 +813,12 @@ void evaluateCommonJSCustomExtension(
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!extension) {
-        throwTypeError(globalObject, scope, makeString("require.extension is not a function"_s));
+        throwTypeError(globalObject, scope, makeString("require.extension is not a function"_s).impl());
         return;
     }
     JSC::CallData callData = JSC::getCallData(extension.asCell());
     if (callData.type == JSC::CallData::Type::None) {
-        throwTypeError(globalObject, scope, makeString("require.extension is not a function"_s));
+        throwTypeError(globalObject, scope, makeString("require.extension is not a function"_s).impl());
         return;
     }
     MarkedArgumentBuffer arguments;
@@ -1155,7 +1155,7 @@ extern "C" JSC::JSPromise* JSC__JSModuleLoader__resolveAndLoadAndEvaluateModule(
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     if (auto* graph = Bun::testFileModuleGraph(defaultGlobalObject(globalObject))) {
-        auto* promise = graph->import(defaultGlobalObject(globalObject), jsString(vm, specifier->toWTFString()));
+        auto* promise = graph->import(defaultGlobalObject(globalObject), jsString(vm, specifier->toWTFString().releaseImpl()));
         EXCEPTION_ASSERT(!!promise == !scope.exception());
         // The caller reports a failed load, so keep the rejection tracker from reporting it too.
         if (promise)
@@ -1236,7 +1236,7 @@ JSC::JSObject* appendNativeModuleExports(Zig::GlobalObject* globalObject, uint32
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const JSC::Identifier& moduleKey = vm.propertyNames->emptyIdentifier;
+    const JSC::Identifier& moduleKey = JSC::Identifiers::emptyIdentifier();
     JSC::JSObject* deferredExportsSource = nullptr;
 
     switch (SyntheticModuleType::InternalModuleRegistryFlag | registryID) {
@@ -1465,7 +1465,7 @@ static JSValue fetchESMSourceCode(
         default: {
             if (tag & SyntheticModuleType::InternalModuleRegistryFlag) {
                 constexpr auto mask = (SyntheticModuleType::InternalModuleRegistryFlag - 1);
-                auto source = JSC::SourceCode(JSC::SyntheticSourceProvider::createWithLazyExports(generateInternalModuleSourceCode(globalObject, static_cast<InternalModuleRegistry::Field>(tag & mask)), JSC::SourceOrigin(URL(makeString("builtins://"_s, moduleKey))), moduleKey));
+                auto source = JSC::SourceCode(JSC::SyntheticSourceProvider::createWithLazyExports(generateInternalModuleSourceCode(globalObject, static_cast<InternalModuleRegistry::Field>(tag & mask)), JSC::SourceOrigin(URL(makeString("builtins://"_s, moduleKey).releaseImpl())), moduleKey));
                 RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(source))));
             } else {
                 auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Module, true);
@@ -1685,7 +1685,7 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
         auto* graph = graphOfFetch ? uncheckedDowncast<Bun::JSModuleGraph>(graphOfFetch) : nullptr;
         auto& answers = Bun::answersForImportsOf(globalObject, graph);
         JSCell* owner = graph ? static_cast<JSCell*>(graph) : globalObject;
-        WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
+        WTF::String key { asString(pendingModule->internalField(0).get())->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, {});
         JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
         auto kept = answers.find(key);
@@ -1708,15 +1708,15 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
     }
 
     JSString* specifierJS = asString(pendingModule->internalField(0).get());
-    WTF::String specifierWtf = specifierJS->value(globalObject);
+    WTF::String specifierWtf { specifierJS->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
-    WTF::String referrerWtf = asString(pendingModule->internalField(1).get())->value(globalObject);
+    WTF::String referrerWtf { asString(pendingModule->internalField(1).get())->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
     BunString specifier = Bun::toString(specifierWtf);
     BunString referrer = Bun::toString(referrerWtf);
     WTF::String typeAttributeWtf;
     if (JSValue typeAttributeJS = pendingModule->internalField(PendingVirtualModuleResult::TypeAttribute).get()) {
-        typeAttributeWtf = asString(typeAttributeJS)->value(globalObject);
+        typeAttributeWtf = asString(typeAttributeJS)->value(globalObject)->get();
         RETURN_IF_EXCEPTION(scope, {});
     }
     BunString typeAttribute = Bun::toString(typeAttributeWtf);
@@ -1751,7 +1751,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionEvictIsolationSourceProviderCache, (JSC::JSGl
     auto* str = arg.toStringOrNull(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (str) {
-        WTF::String key = str->value(globalObject);
+        WTF::String key { str->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, {});
         Bun::IsolatedModuleCache::evict(vm, key);
     }

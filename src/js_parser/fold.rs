@@ -221,6 +221,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// An unwrapped `require()` stands for `module.exports`, which has the members of `Object.prototype`.
+    fn is_inherited_by_unwrapped_require(&self, namespace: bun_ast::Ref, name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"constructor"
+                | b"hasOwnProperty"
+                | b"isPrototypeOf"
+                | b"propertyIsEnumerable"
+                | b"toLocaleString"
+                | b"toString"
+                | b"valueOf"
+                | b"__proto__"
+                | b"__defineGetter__"
+                | b"__defineSetter__"
+                | b"__lookupGetter__"
+                | b"__lookupSetter__"
+        ) && (self.imports_to_convert_from_require.iter()).any(|it| it.namespace.ref_ == namespace)
+    }
+
     // EDot nodes represent a property access. This function may return an
     // expression to replace the property access with. It assumes that the
     // target of the EDot expression has already been visited.
@@ -319,7 +338,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // something else without paying the cost of a whole-tree traversal during
                     // module linking just to rewrite these EDot expressions.
                     if p.options.bundle {
-                        if let Some(items) = p.import_items_for_namespace.get(&id.ref_) {
+                        if let Some(items) = p.import_items_for_namespace.get(&id.ref_)
+                            && !p.is_inherited_by_unwrapped_require(id.ref_, name)
+                        {
                             // Note: split into lookup → (maybe new_symbol) → re-borrow for borrowck.
                             let existing = items.get(name).copied();
                             let ref_ = match existing {

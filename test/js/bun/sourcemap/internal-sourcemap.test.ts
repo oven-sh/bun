@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { SourceMap } from "node:module";
 import { join } from "node:path";
 
 // Runtime-transpiled modules store an InternalSourceMap blob (varint stream +
@@ -55,7 +56,7 @@ function extractPositions(stack: string): string[] {
     .filter((s): s is string => s !== null);
 }
 
-async function run(files: Record<string, string>, env: Record<string, string> = {}) {
+async function run(files: Record<string, string | Buffer>, env: Record<string, string> = {}) {
   using dir = tempDir("internal-sourcemap", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "index.ts"],
@@ -108,6 +109,51 @@ describe("InternalSourceMap", () => {
     const frames = [...stdout.matchAll(/at ([a-d]1) \(.*index\.ts:(\d+):(\d+)\)/g)].map(m => `${m[1]} ${m[2]}:${m[3]}`);
     expect(frames).toEqual(["a1", "b1", "c1", "d1"].map((fn, i) => `${fn} ${i + 1}:${lines[i].indexOf("Error(") + 1}`));
     expect(exited).toBe(0);
+  });
+
+  describe("lines", () => {
+    const call = `console.log(new Error().stack);`;
+    // The text is written as Latin-1, which is not UTF-8 past U+007F.
+    const cases: [name: string, text: string, line: number][] = [
+      ["a lead byte of two before LF", "// \xc4\n\n", 3],
+      ["a lead byte of three before LF", "// \xe4\n\n\n", 4],
+      ["a lead byte of four before CRLF", "// \xf1\r\n\r\n", 3],
+      ["a sequence that is cut short", "// \xe4\xb8\n\n", 3],
+      ["a lead byte in a template", "globalThis.a = String.raw`\xe4\n\n`;\n", 4],
+      ["CR in a legal comment", "/*! one\rA\ntwo */\n", 4],
+      ["CR CR LF in a legal comment", "/*! one\r\r\ntwo */\n", 4],
+    ];
+
+    test.concurrent.each(cases)("are counted after %s", async (_, text, line) => {
+      const { stdout, stderr, exited } = await run({ "index.ts": Buffer.from(text + call, "latin1") });
+      expect({ positions: extractPositions(stdout), stderr, exited }).toEqual({
+        positions: [`${line}:${call.indexOf("Error(") + 1}`],
+        stderr: "",
+        exited: 0,
+      });
+    });
+
+    test.concurrent.each(cases)("are counted by the bundler after %s", async (_, text, line) => {
+      using dir = tempDir("sourcemap-lines", { "index.ts": Buffer.from(text + call, "latin1") });
+      const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "index.ts")], sourcemap: "external" });
+      const [code, map] = await Promise.all([outputs[0].text(), outputs[0].sourcemap!.json()]);
+      const [generated, original] = [code, map.sourcesContent[0]].map(file =>
+        file.split(/\r\n|\r|\n/).findIndex((it: string) => it.startsWith("console.log")),
+      );
+      expect(original).toBe(line - 1);
+      expect(new SourceMap(map).findEntry(generated, call.indexOf("new "))).toMatchObject({
+        generatedLine: generated,
+        generatedColumn: call.indexOf("new "),
+        originalLine: line - 1,
+        originalColumn: call.indexOf("new "),
+      });
+    });
+
+    test.concurrent("each malformed byte is one column", async () => {
+      const before = "/* \xe4 \xf1 */ ";
+      const { stdout } = await run({ "index.ts": Buffer.from("/* \xc3\xa9 */ " + before + call, "latin1") });
+      expect(extractPositions(stdout)).toEqual([`1:${"/* é */ ".length + before.length + call.indexOf("Error(") + 1}`]);
+    });
   });
 
   // `toMatchInlineSnapshot` resolves its call site from the remapped stack

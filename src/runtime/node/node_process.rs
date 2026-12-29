@@ -313,9 +313,21 @@ mod _impl {
         // it isn't worth doing this as a part of the CLI
         let mut iter = argv.iter();
         let _ = iter.next(); // skip argv[0]
-        for arg in iter {
+        while let Some(arg) = iter.next() {
             // emulate `defer prev = arg` by setting at end of each iteration body
             let arg: &[u8] = arg;
+
+            // These describe this process's entry point. `fork()` would run its child as a cron job.
+            let flag = strings::split(arg, b"=").next().unwrap_or(arg);
+            if matches!(flag, b"--cron-title" | b"--cron-period")
+                && !prev.is_some_and(|it| MAP.contains(it))
+            {
+                if flag.len() == arg.len() {
+                    let _ = iter.next();
+                }
+                prev = None;
+                continue;
+            }
 
             if arg.first() == Some(&b'-') {
                 // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.

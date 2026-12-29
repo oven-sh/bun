@@ -10,12 +10,12 @@ using namespace JSC;
 
 JSValue createSystemError(JSGlobalObject* global, ASCIILiteral message, ASCIILiteral syscall, int err)
 {
-    auto* instance = createError(global, String(message));
+    auto* instance = createError(global, message);
     auto& vm = global->vm();
     auto& builtinNames = WebCore::builtinNames(vm);
-    instance->putDirect(vm, builtinNames.syscallPublicName(), jsString(vm, String(syscall)), 0);
+    instance->putDirect(vm, builtinNames.syscallPublicName(), jsString(vm, String(syscall).releaseImpl()), 0);
     instance->putDirect(vm, builtinNames.errnoPublicName(), jsNumber(err), 0);
-    instance->putDirect(vm, vm.propertyNames->name, jsString(vm, String("SystemError"_s)), PropertyAttribute::DontEnum | 0);
+    instance->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String("SystemError"_s).releaseImpl()), PropertyAttribute::DontEnum | 0);
     return instance;
 }
 
@@ -27,12 +27,12 @@ JSValue createSystemError(JSGlobalObject* global, ASCIILiteral syscall, int err)
 #else
     auto strerr = strerror(err);
 #endif
-    auto* instance = JSC::createError(global, makeString(syscall, "() failed: "_s, errstr, ": "_s, String::fromLatin1(strerr)));
+    auto* instance = JSC::createError(global, makeString(syscall, "() failed: "_s, errstr, ": "_s, String::fromLatin1(strerr)).impl());
     auto& vm = global->vm();
     auto& builtinNames = WebCore::builtinNames(vm);
-    instance->putDirect(vm, builtinNames.syscallPublicName(), jsString(vm, String(syscall)), 0);
+    instance->putDirect(vm, builtinNames.syscallPublicName(), jsString(vm, String(syscall).releaseImpl()), 0);
     instance->putDirect(vm, builtinNames.errnoPublicName(), jsNumber(err), 0);
-    instance->putDirect(vm, vm.propertyNames->name, jsString(vm, String("SystemError"_s)), PropertyAttribute::DontEnum | 0);
-    instance->putDirect(vm, builtinNames.codePublicName(), jsString(vm, errstr));
+    instance->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String("SystemError"_s).releaseImpl()), PropertyAttribute::DontEnum | 0);
+    instance->putDirect(vm, builtinNames.codePublicName(), jsString(vm, errstr.impl()));
     return instance;
 }

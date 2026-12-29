@@ -10,15 +10,11 @@
 #include "openssl/bn.h"
 #include "openssl/err.h"
 #include "ncrypto.h"
-#include "JSCryptoKey.h"
+#include "GeneratedSubtleCrypto.h"
 #include "JSSecretKeyObject.h"
 #include "JSPublicKeyObject.h"
 #include "JSPrivateKeyObject.h"
 #include "ZigGlobalObject.h"
-#include "CryptoKeyAES.h"
-#include "CryptoKeyHMAC.h"
-#include "CryptoKeyRaw.h"
-#include "CryptoKey.h"
 #include "CryptoKeyType.h"
 #include "BunProcess.h"
 using namespace JSC;
@@ -38,7 +34,7 @@ const JSC::ClassInfo JSKeyObjectConstructor::s_info = { "KeyObject"_s, &Base::s_
 void JSKeyObjectConstructor::finishCreation(VM& vm, JSGlobalObject* globalObject, JSObject* prototype)
 {
     Base::finishCreation(vm, 2, "KeyObject"_s);
-    putDirect(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     Bun::reifyStaticPropertyTable(vm, JSKeyObjectConstructor::info(), JSKeyObjectConstructorTableValues, *this);
 }
 
@@ -91,30 +87,28 @@ JSC_DEFINE_HOST_FUNCTION(jsKeyObjectConstructor_from, (JSGlobalObject * lexicalG
         return ERR::INVALID_ARG_TYPE_INSTANCE(scope, globalObject, "key"_s, "CryptoKey"_s, keyValue);
     }
 
-    WebCore::CryptoKey& wrappedKey = cryptoKey->wrapped();
-
-    if (!wrappedKey.extractable()) {
+    if (!cryptoKey->isExtractable()) {
         // DEP0204: KeyObject.from() with a non-extractable CryptoKey still works but is
         // deprecated. Warned at most once per realm, like Node.
         if (!globalObject->hasWarnedNonExtractableCryptoKeyDeprecation) {
             globalObject->hasWarnedNonExtractableCryptoKeyDeprecation = true;
             Process::emitWarning(globalObject,
-                jsString(vm, makeString("Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."_s)),
-                jsString(vm, makeString("DeprecationWarning"_s)),
-                jsString(vm, makeString("DEP0204"_s)),
+                jsString(vm, makeString("Passing a non-extractable CryptoKey to KeyObject.from() is deprecated."_s).releaseImpl()),
+                jsString(vm, makeString("DeprecationWarning"_s).releaseImpl()),
+                jsString(vm, makeString("DEP0204"_s).releaseImpl()),
                 jsUndefined());
             RETURN_IF_EXCEPTION(scope, {});
         }
     }
 
-    auto keyObjectResult = KeyObject::create(wrappedKey);
+    auto keyObjectResult = KeyObject::create(*cryptoKey);
     if (keyObjectResult.hasException()) [[unlikely]] {
         WebCore::propagateException(*lexicalGlobalObject, scope, keyObjectResult.releaseException());
         RELEASE_AND_RETURN(scope, {});
     }
 
     // 2. Determine Key Type and Extract Material
-    switch (wrappedKey.type()) {
+    switch (keyObjectResult.returnValue().type()) {
     case CryptoKeyType::Secret: {
         auto* structure = globalObject->m_JSSecretKeyObjectClassStructure.get(globalObject);
         JSSecretKeyObject* instance = JSSecretKeyObject::create(vm, structure, globalObject, keyObjectResult.releaseReturnValue());

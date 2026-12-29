@@ -198,7 +198,7 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 
     auto* listenersVector = data->eventListenerMap.find(eventType);
     if (!listenersVector) [[unlikely]] {
-        if (eventType == defaultGlobalObject()->vm().propertyNames->error && arguments.size() > 0) {
+        if (eventType == JSC::Identifiers::errorAtom() && arguments.size() > 0) {
             Ref<EventEmitter> protectedThis(*this);
             auto* thisObject = protectedThis->m_thisObject.get();
             if (!thisObject)
@@ -264,7 +264,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         auto* exception = exceptionPtr.get();
 
         if (exception) [[unlikely]] {
-            auto errorIdentifier = vm.propertyNames->error;
+            auto errorIdentifier = JSC::Identifiers::errorAtom();
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {
                 // If the event type is error, report the exception to the console.

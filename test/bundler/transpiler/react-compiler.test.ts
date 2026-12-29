@@ -2072,45 +2072,24 @@ describe("bundler", () => {
     });
   }
 
-  // Such a function is called outside of a render, where asking for a memo cache throws.
-  const nonPropsTypes = [
-    ...["string", "number", "boolean", "bigint", "symbol", "never", '"a"', "1", "-1", "1n", "true", "false"],
-    ...["Props[]", "(A | B)[]", "[A, B]", "() => A", "(a: A) => B", "<T>(a: T) => T", "new () => A"],
-    ...["A.B<C>[]", "Props[ ] /* comment */", "abstract new () => A"],
-  ];
-  const propsTypes = [
-    ...["Props", "any", "{ a: string[] }", "{ f: () => A }", "(A | B) & C", "A<B[]>", 'A["b"]'],
-    ...["string | Props", "Props & string[]", "readonly A[]", "[A, B][0]", "[T] extends [never] ? A : B"],
-    ...["string.Props", "(string)", 'string = "a"'],
-  ];
-  itBundled("react-compiler/TypeOfFirstParameterRulesOutAComponent", {
+  itBundled("react-compiler/NestedFunctionSeesANewPrimitiveParameter", {
     files: {
       "/entry.tsx": /* tsx */ `
-        import { forwardRef } from "react";
-        import { compiled } from "react/compiler-runtime";
-        const Wrapped = forwardRef((a: never, ref) => <b ref={ref} />);
-        console.log("forwardRef", Wrapped(1) && compiled());
-        ${[...nonPropsTypes, ...propsTypes]
-          .map(
-            (type, i) => /* tsx */ `
-              function Declared${i}(a: ${type}) { return <b>{a}</b>; }
-              const Arrow${i} = (a: ${type}) => <b>{a}</b>;
-              console.log(${JSON.stringify(type)}, Declared${i}(1) && compiled(), Arrow${i}(1) && compiled());
-            `,
-          )
-          .join("")}
+        function Label(text: string) {
+          const Cell = () => <b>{text}</b>;
+          return <i>{Cell()}</i>;
+        }
+        console.log(Label("a"), Label("b"), globalThis.cache !== undefined);
       `,
-      ...countingReact,
+      "/node_modules/react/compiler-runtime.js": /* js */ `
+        export const c = size => (globalThis.cache ??= Array(size).fill(Symbol.for("react.memo_cache_sentinel")));
+      `,
+      "/node_modules/react/jsx-runtime.js": `export const jsx = (_, props) => props.children;`,
+      "/node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = (_, props) => props.children;`,
     },
     reactCompiler: true,
     backend: "cli",
-    run: {
-      stdout: [
-        "forwardRef true",
-        ...nonPropsTypes.map(type => `${type} false false`),
-        ...propsTypes.map(type => `${type} true true`),
-      ].join("\n"),
-    },
+    run: { stdout: "a b true" },
   });
 
   // Regression: native RC codegen minted refs for `_c` / `jsx` / `jsxs` via

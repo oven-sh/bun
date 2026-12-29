@@ -733,10 +733,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             break;
         }
 
-        if opts.contains(SkipTypeOptions::StopBeforeSuffix) {
-            return Ok(());
-        }
-
         loop {
             match self.lexer.token {
                 T::TBar => {

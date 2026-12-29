@@ -745,7 +745,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon {
                 type_colon_range = p.lexer.range();
                 p.lexer.next()?;
-                p.skip_parameter_type(item.loc)?;
+                p.skip_type_script_type(Level::Lowest)?;
             }
 
             // There may be a "=" after the type (but not after an "as" cast)

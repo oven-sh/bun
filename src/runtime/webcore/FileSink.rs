@@ -194,8 +194,7 @@ impl FileSink {
     }
 
     fn stop(&self, cancel: bool) {
-        // Before end() more writes follow, and only the error below tells their writer to stop.
-        let has_ended = self.done.replace(true) || self.writer.is_done();
+        self.done.set(true);
         if let Some(stream) = self.pipe.take_stream() {
             if let Some(global) = self.js_global() {
                 if cancel {
@@ -207,15 +206,10 @@ impl FileSink {
             }
         }
 
-        // A flush that wrote the last byte has set the result, which only waits for its task.
-        let is_decided =
-            has_ended && self.run_pending_armed.get() && !self.writer.has_pending_data();
         self.writer.close(self);
 
-        if !is_decided {
-            let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
-            self.pending.set_result(Err(err));
-        }
+        let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
+        self.pending.set_result(Err(err));
         self.run_pending();
 
         // `on_close` isn't reached if the writer was closed already.
@@ -261,7 +255,9 @@ impl WriteHandler for FileSink {
 
         if has_pending_data {
             if let Some(vm) = self.js_vm() {
-                AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                if !vm.is_inside_deferred_task_queue.get() {
+                    AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                }
             }
         }
 

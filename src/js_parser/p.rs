@@ -450,8 +450,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) react_compiler_pending: Option<bun_react_compiler::PendingCompile>,
     /// The `B` of `const A = function B() {}`, while the compiler has that function.
     pub(crate) react_compiler_own_name: Option<Ref>,
-    /// The parameters with a type that props can't have.
-    pub(crate) react_compiler_non_props: bun_alloc::AstVec<bun_ast::Loc>,
     /// Compiled args/flags written by the `visit_stmts` hook for `visit_func` /
     /// arrow-visit to apply to the original `G::Fn` / `E::Arrow`.
     pub(crate) react_compiler_result: Option<bun_react_compiler::CompileResult>,
@@ -8718,7 +8716,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_in_react_hoc: false,
             react_compiler_pending: None,
             react_compiler_own_name: None,
-            react_compiler_non_props: bun_alloc::AstAlloc::vec(),
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),

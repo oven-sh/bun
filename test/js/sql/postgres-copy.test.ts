@@ -983,6 +983,7 @@ describe.concurrent("frames that a server cannot be made to send", () => {
     try {
       const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 2 });
       await using _ = { [Symbol.asyncDispose]: () => sql.close({ timeout: 0 }) };
+      // Both go to the first connection that opens, the second behind the first.
       const closed = [0, 1].map(() => sql`copy t to stdout`.readable().getReader().closed);
       expect((await Promise.race([sql.unsafe("select"), ...closed]))?.command).toBe("SELECT");
     } finally {

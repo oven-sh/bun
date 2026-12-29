@@ -673,10 +673,14 @@ for (let [gcTick, label] of [
         await proc.exited;
       });
 
-      it.skipIf(!isLinux)("stdin.write() rejects when the child exits and its own child reads the rest", async () => {
+      it.skipIf(!isLinux)("stdin.write() rejects when the child exits and its own child holds stdin", async () => {
         using dir = tempDir("spawn-stdin-write", {});
         await using proc = spawn({
-          cmd: ["sh", "-c", `until [ -s go ]; do sleep 0.01; done; head -c $(cat go); exec 3<&0; cat <&3 &`],
+          cmd: [
+            "sh",
+            "-c",
+            `until [ -s go ]; do sleep 0.01; done; head -c $(cat go); exec 3<&0; while [ -e go ]; do sleep 0.01; done <&3 &`,
+          ],
           cwd: String(dir),
           env: bunEnv,
           stdin: "pipe",
@@ -708,44 +712,6 @@ for (let [gcTick, label] of [
         }
         expect(code).toBe("EPIPE");
       });
-
-      it.skipIf(!isLinux)(
-        "stdin.end() resolves when the child read everything and its exit is seen first",
-        async () => {
-          using dir = tempDir("spawn-stdin-end", {});
-          await using proc = spawn({
-            cmd: ["sh", "-c", `until [ -s go ]; do sleep 0.01; done; head -c $(cat go); touch drained; cat`],
-            cwd: String(dir),
-            env: bunEnv,
-            stdin: "pipe",
-            stdout: "ignore",
-            stderr: "inherit",
-          });
-          // From an immediate, the loop polls before it runs the task that settles end().
-          await new Promise(resolve => setImmediate(resolve));
-          const chunk = Buffer.alloc(64 * 1024);
-          let taken = 0;
-          while (typeof proc.stdin.write(chunk) === "number") taken += chunk.length;
-          writeFileSync(join(String(dir), "go"), String(taken));
-          const blockUntil = (condition: () => boolean) => {
-            const deadline = performance.now() + 4000;
-            while (!condition() && performance.now() < deadline) Bun.sleepSync(1);
-            expect(condition()).toBe(true);
-          };
-          blockUntil(() => existsSync(join(String(dir), "drained")));
-          const ended = proc.stdin.end();
-          const isRunning = () => {
-            try {
-              return !readFileSync(`/proc/${proc.pid}/stat`, "utf8").includes(") Z ");
-            } catch {
-              return false; // Reaped by the waiter thread.
-            }
-          };
-          blockUntil(() => !isRunning());
-          expect(await ended).toBeNumber();
-          expect(await proc.exited).toBe(0);
-        },
-      );
 
       describe("pipe", () => {
         function huge() {

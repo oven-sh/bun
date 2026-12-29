@@ -719,7 +719,7 @@ describe("@types/bun integration test", () => {
       // A `File` is a `Blob` with more members, which C++ adds and no schema describes.
       "FormData.bind.ts: new FormData().get() is string | Blob | null, not FormDataEntryValue | null",
       // globals.d.ts does not declare these.
-      ...["toJSON", "length", "[Symbol.iterator]"].map(it => `FormData.bind.ts: new FormData().${it} is not published`),
+      ...["toJSON", "length"].map(it => `FormData.bind.ts: new FormData().${it} is not published`),
       "FormData.bind.ts: FormData.from is not published",
       // globals.d.ts does not declare it.
       "GlobalScope.bind.ts: dispatchEvent is not published",
@@ -1481,6 +1481,16 @@ describe("@types/bun integration test", () => {
     typeTest("checks with lib.dom.d.ts", {
       options: {
         lib: ["ESNext", "DOM", "DOM.Iterable", "DOM.AsyncIterable"].map(name => `lib.${name.toLowerCase()}.d.ts`),
+      },
+      files: {
+        // Only lib.dom's FormData iterators have the iterator helpers, so this fails if bun-types' come first.
+        "form-data-iterators.ts": `
+          const form = new FormData();
+          form.keys().toArray();
+          form.values().toArray();
+          form.entries().toArray();
+          form[Symbol.iterator]().toArray();
+        `,
       },
       emptyInterfaces: new Set([
         "ThisType",

@@ -1,3 +1,5 @@
+// The program declares that the values of a form are texts. One of them is a file.
+declare global { interface FormData { values(): IterableIterator<string>; entries(): IterableIterator<[string, string]> } }
 const form = new FormData();
 form.append("a", new File(["x"], "x.txt"));
 form.append("b", "text");

@@ -60,6 +60,8 @@ export interface PartOptions {
   withFloor?: boolean;
   /** Keeps pages for long buffers and texts that grow slowly and are replaced often. See static_tier/berths.h. */
   withBerths?: boolean;
+  /** No fast paths where the long runs of a profile have seldom been. See thrift.ts. */
+  withThrift?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** See static_tier/unmapping.h. */
@@ -221,7 +223,7 @@ export class Front {
   async rounds(cuts?: number[], rules = this.options.rules ?? ""): Promise<AsyncGenerator<CompiledPart>[]> {
     const { source, options, helpers } = this;
     const reading = options.profile
-      ? this.assistant.ask("readProfile", options.profile, options.withShapes)
+      ? this.assistant.ask("readProfile", options.profile, options.withShapes, options.withThrift)
       : undefined;
     reading?.catch(() => {});
     const isTrained =

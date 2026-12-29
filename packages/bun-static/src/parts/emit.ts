@@ -99,6 +99,7 @@ import { PLACE, Places, type Place } from "./places";
 import {
   FINDS_CLOSURE,
   HAS_MOVED,
+  HOT,
   IS_ABSENT,
   IS_ELSEWHERE,
   IS_OWN,
@@ -109,6 +110,8 @@ import {
   OF_OTHER,
   OF_STRING,
   RUNS_CODE,
+  VERY_HOT,
+  WARM,
   type Facts,
   type Profile,
 } from "./profile";
@@ -318,9 +321,6 @@ interface Callback {
 
 /** The name of a function, by which a fuzzer sees that its checkers are alive. */
 const PLANTED = process.env.BUN_STATIC_PLANT_FAULTS;
-/** From these counts of a profile on, a block has the fast paths that are short, all of them, and larger functions inlined. */
-
-const [WARM, HOT, VERY_HOT] = [12, 200, 1000];
 /** What a recording notes the callee of a call under. */
 export const [MADE, CALLEE] = [62, 63];
 /** And the `f` of `f.call()`. */

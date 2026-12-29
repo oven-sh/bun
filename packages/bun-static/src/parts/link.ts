@@ -44,7 +44,6 @@ import { clearOrders } from "./orders";
 import { FIRST_FUNCTION, positionOfId } from "./outline";
 import { FINDS_DANGLING } from "./owned";
 import { allStructs } from "./packing";
-import { placeSleepRules } from "./sleep";
 import type { Plan } from "./prebuilt";
 import type { Stages } from "./prelude";
 import {
@@ -60,6 +59,7 @@ import {
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
+import { placeSleepRules } from "./sleep";
 import { FIRST_PIECE, MACHINE, split } from "./split";
 import { wordsOfStores } from "./stores";
 import { isTailPlace } from "./tails";

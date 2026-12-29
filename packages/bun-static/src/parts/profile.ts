@@ -26,6 +26,7 @@ import { FIRST_FUNCTION, idAt, positionOfId } from "./outline";
 import { guessesIn, type Guess } from "./packing";
 import { shelvedCounts } from "./shelf";
 import { readerOf, tableOf, type Table } from "./table";
+import { lowerPeaks } from "./thrift";
 import type { Whereabouts } from "./unsteady";
 
 /** The facts name functions of the runtime by their numbers. */
@@ -37,6 +38,8 @@ export const [IS_OWN, IS_ABSENT, IS_ELSEWHERE] = [1, 2, 4];
 export const HAS_MOVED = 8;
 /** It was a field of a declared struct. */
 export const IS_PACKED = 16;
+/** From these counts on, a block has the fast paths that are short, all of them, and larger functions inlined. */
+export const [WARM, HOT, VERY_HOT] = [12, 200, 1000];
 export const CLOCK = RUNTIME.MARKS;
 /** Where the counters of the prelude's branches and those of the blocks begin. */
 export const [FIRST_BRANCH, FIRST_BLOCK] = [CLOCK + 1, CLOCK + 1 + 2 * BRANCHES];
@@ -102,6 +105,8 @@ export interface Summary {
   shapeSteps?: number[];
   /** See orders.ts. */
   engineOrder?: string;
+  /** See thrift.ts. */
+  hasThrift?: true;
 }
 /** "note_declaration" of prebuilt.h adds to it. */
 export const mismatchesBeside = (path: string) => `${path}.mismatches`;
@@ -145,12 +150,13 @@ function readSaved(file: Buffer): Summary | undefined {
 /** A saved profile of the system library alone. train.ts makes it. */
 export const TRAINING = ownFile("../runtime/system.profile");
 export const readTraining = () => readSaved(readFileSync(TRAINING));
-export function readProfile(path: string, source: string, withShapes = false): Summary {
+export function readProfile(path: string, source: string, withShapes = false, withThrift = false): Summary {
   const file = readFileSync(path);
   if (file.length > 4 && file.readUInt32LE() === ZSTD) {
     const summary = readSaved(file);
     if (!summary) throw new Error(`"${path}" is not a profile that this compiler can read`);
     if (!withShapes) delete summary.shapeSteps;
+    if (withThrift && !summary.hasThrift) throw new Error(`"${path}" was not saved by a build with --with thrift`);
     return summary;
   }
   const all = new Uint32Array(file.buffer, file.byteOffset, Math.floor(file.length / 4));
@@ -177,8 +183,9 @@ export function readProfile(path: string, source: string, withShapes = false): S
   const lanes = Array.from({ length: (all.length - words.length) / totals.length }, (_, n) =>
     all.subarray(words.length + n * totals.length),
   ).sort((a, b) => b[CLOCK] - a[CLOCK]);
-  const times = Float64Array.from(recording.turns, (_, n) => {
-    const at = words[ENTRIES + 2 * n + 1];
+  const firsts = recording.turns.map((_, n) => words[ENTRIES + 2 * n + 1]);
+  if (withThrift) lowerPeaks(peaks, lanes, firsts);
+  const times = Float64Array.from(firsts, at => {
     const longest = totals[at] ? lanes.findIndex(lane => lane[at]) : -1;
     return longest < 0 ? 0 : longest * 2 ** 32 + lanes[longest][at - 1];
   });
@@ -194,6 +201,7 @@ export function readProfile(path: string, source: string, withShapes = false): S
     leanings: leaningsOf(totals.subarray(FIRST_BRANCH)),
     shapeSteps: withShapes ? stepsIn(stepsBeside(path)) : undefined,
     engineOrder: mergedOrder(path),
+    hasThrift: withThrift || undefined,
     recording,
   };
 }

@@ -394,6 +394,19 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
     expect(result.exitCode).toBe(0);
   });
 
+  test("a string that gets to a `+` another way keeps its space too", async () => {
+    const around = (classes: string) => ({
+      "do.jsx": `<a\n  className={\n    "a" +\n    do {\n      if (b) {\n        ("${classes}");\n      }\n    }\n  }\n/>;\n`,
+      "pipeline.jsx": `<a className={"a" + (b |> % ?? "${classes}")} />;\n`,
+      "topic.jsx": `<a className={"${classes}" |> "a" + %} />;\n`,
+      "object.jsx": `<a className={"a" + { b: "${classes}" }[c]} />;\n`,
+      "cast.js.flow": `<a className={"a" + ("${classes}": string)} />;\n`,
+    });
+    const files = around(" p-4 flex");
+    const result = await format({ ...version4, ...files }, Object.keys(files), ["--sort-tailwindcss"]);
+    expect(result).toMatchObject({ stderr: "", files: Object.values(around(" flex p-4")), exitCode: 0 });
+  });
+
   test("classes that Tailwind doesn't know come first, in their original order", async () => {
     const files = { ...version4, ".oxfmtrc.json": '{ "sortTailwindcss": true }' };
     const result = await format({ ...files, "a.jsx": '<a className="p-4 card flex big" />;\n' }, ["a.jsx"]);

@@ -422,9 +422,17 @@ pub(crate) fn ends_in_template(
 /// Which ends of the node at `span` in `parent` can lose their whitespace inside `a + .. + b`: an end that something is
 /// concatenated to has to keep a space. The plugin's `canCollapseWhitespaceIn`.
 fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
+    let contains =
+        |operand: Expr<'_>| operand.span().start <= span.start && span.end <= operand.span().end;
     let mut collapse = Collapse::ALL;
     for ancestor in parent.ancestors() {
         match ancestor {
+            // `" b" |> a + %`
+            AstNodes::BinaryExpression(it)
+                if it.is_pipeline() && it.left().is_some_and(contains) =>
+            {
+                return collapse.and(false, false);
+            }
             AstNodes::BinaryExpression(binary) => {
                 let ExprKind::Binary {
                     op: BinOp::Add,
@@ -432,25 +440,20 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
                     right,
                 } = binary.kind()
                 else {
-                    break;
-                };
-                let contains = |operand: Expr<'_>| {
-                    operand.span().start <= span.start && span.end <= operand.span().end
+                    continue;
                 };
                 collapse = collapse.and(!contains(right), !contains(left));
                 if !collapse.start && !collapse.end {
                     break;
                 }
             }
-            // oxfmt stops at `&&`, `||`, `??` and `,`: it prints `a + (b && " c")` as `a + (b && "c")`.
-            AstNodes::ConditionalExpression(_)
-            | AstNodes::LogicalExpression(_)
-            | AstNodes::SequenceExpression(_)
-            | AstNodes::TSAsExpression(_)
-            | AstNodes::TSSatisfiesExpression(_)
-            | AstNodes::TSNonNullExpression(_)
-            | AstNodes::TSTypeAssertion(_) => {}
-            _ => break,
+            // These start a context.
+            AstNodes::JSXAttribute(_)
+            | AstNodes::CallExpression(_)
+            | AstNodes::TaggedTemplateExpression(_)
+            | AstNodes::TemplateLiteral(_) => break,
+            // oxfmt stops at all but `?:` and casts: it prints `a + (b && " c")` as `a + (b && "c")`.
+            _ => {}
         }
     }
     collapse

@@ -100,14 +100,15 @@ const cases = {
     return [peak() - before < 60_000];
   },
   // These take about as long as ten full collections.
-  youngTexts() {
+  youngTexts(dropped) {
     for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
     const bytes = Buffer.alloc(2e6, "-");
-    fillHeap(bytes);
+    fillHeap(bytes, dropped);
     const full = timeOf(3, () => Bun.gc(true)) / 3;
     const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
     return [texts < 100 * full];
   },
+  youngTextsWithRoom: () => cases.youngTexts(2),
   engineAfterError: () => (fillHeap(Buffer.alloc(2e6, "-")), [engine.fill(18, 1)]),
   refusedSizes() {
     for (let n = 0; n < 3000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));

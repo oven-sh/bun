@@ -146,7 +146,8 @@ NO_ROOT u64 pages_of_next_review, bytes_of_next_review, message_of_next_review;
 // Takes the bytes that the message is about to take.
 RARE void review_room_of_engine(u64 coming) {
   constexpr u32 FULL = OLD_IN_PROGRAM | OLD_IN_ENGINE;
-  i64 room = note_room_under_limit(), gone = most_room - room, wanted = needed_to_collect_both() + coming;
+  // The spare room can hold the bits. Otherwise a large heap would never leave enough.
+  i64 room = note_room_under_limit(), gone = most_room - room, wanted = needed_to_collect_both() + coming - i64_min(spare_room(), needed_for_bits());
   auto gain_of = [&](u32 extent) {
     collect_for_room(extent);
     if (most_room = 0; extent == FULL) most_room_since_full = 0;
@@ -163,12 +164,30 @@ RARE void review_room_of_engine(u64 coming) {
   if (2 * gone > room - wanted && gone > i64_max(room / 8, 1 << 20) && suffices_to_collect_both(room)) {
     // After a third, old cells are only marked where the growth has paid for it. If that leaves two thirds gone, all of them are.
     gain_of((4 * marking_work() < gone) * OLD_IN_PROGRAM | (4 * (work_of_both() - marking_work()) < gone) * OLD_IN_ENGINE);
-    if (gone = most_room_since_full - room; gone > i64_max(2 * (room - wanted), room / 8)) unless_in_vain([&] { return gain_of(FULL) > gone / 8; });
+    if (gone = most_room_since_full - room; gone > i64_max(2 * (room - wanted), room / 8)) unless_in_vain([&] {
+      // A few pieces of this heap do not count. A single cell may keep one, and that can still be collected once malloc fails.
+      auto free_pieces = [] { return i64(vacant_bytes + vacate(UNLIMITED, true)); };
+      i64 before = free_pieces(), gain = gain_of(FULL);
+      return gain - std::clamp<i64>(free_pieces() - before, 0, 2 * LEAST_LEFT) > gone / 8;
+    });
   }
   if (!spare_piece_size && room > 4 * LEAST_LEFT) spare_piece_size = std::clamp<u64>(room / 64, MB, 8 * MB) / std::size(spare_pieces) & -PAGE;
   if (room > 2 * LEAST_LEFT) map_spare_pieces(std::size(spare_pieces)), BRIDGE.has_borrowed_room = false, turn_of_error = 0;
   u64 step = i64_max(room / 32, 128 << 10);
   pages_of_next_review = state.used_pages + step / PAGE, bytes_of_next_review = BRIDGE.realm->vm().heap.totalBytesAllocated() + step, message_of_next_review = coming + step;
+}
+static B is_room_to_be_reviewed(u64 coming_pages) { return state.used_pages + coming_pages > pages_of_next_review || BRIDGE.realm->vm().heap.totalBytesAllocated() > bytes_of_next_review; }
+static void provoke_review(void) {
+  if (STRESSING && stress.seed && !stress.below(16 + BRIDGE.turns / 64)) collect_for_room(stress.below(2) * OLD_IN_PROGRAM | stress.below(2) * OLD_IN_ENGINE), unmap_free_groups();
+}
+static B can_engine_collect(void);
+// The first large cell after a turn is likely to be for the next message. A review with that would make it old, and then only a full collection could free it.
+OUTLINE void review_room_before_cell(i64 bytes) {
+  NO_ROOT u64 turns;
+  if (!is_connected() || std::exchange(turns, BRIDGE.turns) == BRIDGE.turns) return;
+  if ((u64)__builtin_frame_address(0) >= HEAP || is_collecting || has_finished || !can_engine_collect()) return;
+  provoke_review();
+  if (u64 pages = bytes / PAGE + 2; bytes <= i64_min(marking_work(), LEAST_LEFT / 2) && is_room_to_be_reviewed(pages)) review_room_of_engine(2 * bytes), pages_of_next_review += pages;
 }
 OUTLINE void make_room_for_message(void) {
   if (!BRIDGE.realm) return make_room_for_engine();
@@ -181,9 +200,9 @@ OUTLINE void make_room_for_message(void) {
     if (is_sum(s) && lacks_pages_for(size_when_flat(s)) && !flattens_in_place(s)) finds_room(size_when_flat(s));
     coming += size_when_flat(s) << is_sum(s);
   }
-  if (STRESSING && stress.seed && !stress.below(16 + BRIDGE.turns / 64)) collect_for_room(stress.below(2) * OLD_IN_PROGRAM | stress.below(2) * OLD_IN_ENGINE), unmap_free_groups();
+  provoke_review();
   // To drop something allocates nothing, and a single call may then take all of the spare room.
   u64 turns = BRIDGE.turns - turn_of_error;
   B follows_error = UNLIKELY(turn_of_error) && (turns < 16 || std::has_single_bit(turns));
-  if (follows_error || state.used_pages > pages_of_next_review || BRIDGE.realm->vm().heap.totalBytesAllocated() > bytes_of_next_review || coming > message_of_next_review) review_room_of_engine(coming);
+  if (follows_error || is_room_to_be_reviewed(0) || coming > message_of_next_review) review_room_of_engine(coming);
 }

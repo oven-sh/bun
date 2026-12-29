@@ -544,7 +544,7 @@ constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B extends_instead(u64 bytes);
 // See addresses.h.
 RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes);
-OUTLINE void make_room_for_message(void);
+OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
 // Whether the long keys that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
 NO_ROOT B do_keys_stay;
 RARE B makes_room(u64 bytes) {

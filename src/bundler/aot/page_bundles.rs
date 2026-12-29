@@ -278,9 +278,9 @@ fn report_page_count(
 
 fn is_client_output(file: &OutputFile) -> bool {
     match file.output_kind {
-        OutputKind::Chunk | OutputKind::EntryPoint | OutputKind::Asset => {
-            file.side != Some(Side::Server)
-        }
+        OutputKind::EntryPoint => file.side != Some(Side::Server),
+        // The entry imports only pages, so a chunk it shares is a page's too, even with the server's side.
+        OutputKind::Chunk | OutputKind::Asset => true,
         _ => false,
     }
 }

@@ -131,6 +131,9 @@ pub(super) fn report(
     let for_files = for_files.chain(all.filter(|_| !files.not_installed.is_empty()));
     let package = |it| split_package_name(&paths::package_of(it)).0.to_vec();
     let for_files = sorted(for_files.map(package).collect());
+    // `/a.js`, `./a.js`, `C:/a.js` or `file:///a.js`. It may import any package.
+    let has_local_plugin =
+        (for_files.iter()).any(|it| it.is_empty() || it.starts_with(b".") || it.ends_with(b":"));
     let mut by_prettier = Kinds::default();
     (files.handed_over.iter()).for_each(|it| by_prettier.add(&it.1.path));
     let mut not_formatted = Kinds::default();
@@ -163,7 +166,8 @@ pub(super) fn report(
         cwd,
         &|name| is_for_formatting(name) && !is_not_supported(name),
         &|name| {
-            let is_for_files = for_files.iter().any(|it| it == name);
+            let is_for_files = for_files.iter().any(|it| it == name)
+                || has_local_plugin && is_for_formatting(name);
             let is_missing =
                 (is_for_files || is_not_supported(name)) && config::is_missing_plugin(name);
             if files.left_for_plugins > 0 && (name == b"prettier" || is_missing) {

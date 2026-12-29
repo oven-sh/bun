@@ -10,10 +10,10 @@ use super::function_type::{write_accessor_keyword, write_ts_call_signature_decla
 use super::import_declaration::FormatStringLiteral;
 use super::object_like::ObjectLike;
 use super::parameters::FormatFormalParameters;
-use super::semicolon::{OptionalSemicolon, SemicolonForBody};
+use super::semicolon::{OptionalSemicolon, SemicolonForBody, statement_after_signature};
 use super::ts_types::{write_ts_interface_signatures, write_ts_signatures};
 use super::type_parameters::{type_arguments, type_parameters};
-use crate::js::attach::{Marker, statement_after};
+use crate::js::attach::Marker;
 use crate::js::format::{
     ExprOptions, FormatTypeAnnotation, format_name, format_node, identifier, name_without_comments,
     write_expression,
@@ -1447,11 +1447,19 @@ pub(crate) fn write_component_or_keyword<'a>(
 /// Prettier prints `function a(): B; is(c)` as `function a(): B⏎is(c)`, which is a type guard.
 fn write_semicolon_of_signature<'a>(func: Func<'a>, f: &mut Formatter<'a>) {
     let statement = func.owner().as_stmt();
-    let is_before_is = || {
-        matches!(statement.and_then(statement_after).map(Stmt::kind), Some(StmtKind::Expr(e))
-            if left_edge(e).any(|it| it.text() == b"is"))
+    let is_before = |word: &[u8]| match statement_after_signature(func.owner()).map(Stmt::kind) {
+        Some(StmtKind::Expr(e)) => left_edge(e).any(|it| it.text() == word),
+        Some(StmtKind::Labeled { label, .. }) => label.bytes() == word,
+        _ => false,
     };
-    if func.return_type().is_some_and(takes_is) && is_before_is() {
+    let would_continue = match func.return_type() {
+        Some(ty) => takes_is(ty) && is_before(b"is"),
+        None => {
+            keyword_of_declaration(func) == Some(FunctionKeyword::Component)
+                && is_before(b"renders")
+        }
+    };
+    if would_continue {
         write!(f, ";");
     } else if statement.is_some_and(|it| is_declared(it.modifiers()) || is_declare_export(it, f)) {
         write!(f, OptionalSemicolon);

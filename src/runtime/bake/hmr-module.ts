@@ -605,8 +605,13 @@ function defineReexports(namespace: any, reexports: (string | number | null)[], 
  * So in the browser the getter keeps the binding that it found, also through other re-exports.
  */
 function reexportGetter(from: HMRModule, name: string | null) {
-  // This read has no name to look up.
-  if (name === null) return () => getEsmExports(from);
+  if (name === null) {
+    // A top-level await of `from` sets `exports` to `null`. Like the variable of an `import * as ns`, this keeps the
+    // namespace object then, unless the wait was there first.
+    const { state } = from;
+    const keeps = from.exports !== null || state === State.Pending || state === State.Stale;
+    return keeps ? () => getEsmExports(from) ?? from.namespace : () => getEsmExports(from);
+  }
   let binding: Binding;
   let foundAt = -1;
   const find = () => {
@@ -951,6 +956,8 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
     let expectedExportKeyEnd = i + 2 + (deps[i + 1] as number);
     DEBUG.ASSERT(typeof deps[i + 1] === "number");
     const promiseOrModule = enqueueModuleLoad(dep, false, parent);
+    // If a later dependency throws, nothing waits for this one. Its error stays in `failure`.
+    if (promiseOrModule instanceof Promise) promiseOrModule.catch(() => {});
     list.push(promiseOrModule);
 
     const unloadedModule = unloadedModuleRegistry[dep];

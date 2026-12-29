@@ -74,14 +74,14 @@ struct Decoded(i32, usize);
 #[unsafe(no_mangle)]
 unsafe extern "C" fn simdutf__base64_decode_from_binary(
     _: usize,
-    _: usize,
+    len: usize,
     out: *mut u8,
-    room: usize,
+    room: &usize,
     _: i32,
 ) -> Decoded {
     // SAFETY: `out` has room for `room` bytes.
-    unsafe { out.write_bytes(0, room) };
-    Decoded(0, room)
+    unsafe { out.write_bytes(0, *room) };
+    Decoded(0, len)
 }
 
 #[unsafe(no_mangle)]

@@ -582,6 +582,9 @@ impl<'p, 's> Checker<'p, 's> {
                 );
                 diagnostic.add_related_info(Reported::bare((file, invalid.from, invalid.to), 1498));
             }
+            if self.accepted_decorators.remove(&(file, e)) {
+                continue;
+            }
             // The errors of a visit that isn't kept are lost, and the class isn't visited again if a nested visit was kept.
             let since = self.reported.len();
             self.check_decorator(file, owner, e);
@@ -670,6 +673,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let at = outer.unwrap_or(self.decorators_in_progress.len() - 1);
         let (serial, since) = (self.work, self.reported.len());
+        let before = (self.non_cacheable_mark(), self.interruptions());
         let DecoratorInProgress {
             height,
             resolved: known,
@@ -720,6 +724,14 @@ impl<'p, 's> Checker<'p, 's> {
         let is_in_cycle = nested.is_some()
             || !self.decorators_in_progress.is_empty()
             || (self.frames.last()).is_some_and(|frame| frame.marks.tainted());
+        if !is_in_cycle
+            && self.stack.is_empty()
+            && self.reported.len() == since
+            && self.assigns_links_since(serial)
+            && before == (self.non_cacheable_mark(), self.interruptions())
+        {
+            self.accepted_decorators.insert((file, e));
+        }
         if !is_in_cycle || !self.assigns_links_since(serial) {
             return;
         }
@@ -737,6 +749,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `links.resolvedSignature` of a decorator is assigned in a cycle as well, and its errors aren't reported again.
     #[cold]
     fn store_decorator(&mut self, file: FileId, e: ExprId, since: usize, nested: Vec<Reported>) {
+        self.accepted_decorators.remove(&(file, e));
         self.task.stop_writing_immediately();
         for diagnostic in nested {
             if !self.reported[since..].contains(&diagnostic) {

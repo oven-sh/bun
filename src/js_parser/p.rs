@@ -130,6 +130,9 @@ pub(crate) struct ParserSnapshot<'a> {
     log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
+    has_import_meta: bool,
+    has_with_scope: bool,
+    needs_jsx_import: NeedsJSXType,
     has_non_local_export_declare_inside_namespace: bool,
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -212,13 +215,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
-    pub(crate) stores_on_exports_in_esm: bool,
-    /// The file uses `exports` other than to access a property, so any code may store names on it.
-    pub(crate) exports_escape: bool,
-    /// A call of `exports.foo()` passes the whole object as `this`.
-    pub(crate) passes_exports_as_this: bool,
-    /// See `Ast::reads_any_own_export`.
-    pub(crate) reads_any_own_export: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
@@ -373,14 +369,14 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
-    /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
+    /// keyed by the byte offset of the `:` and the parser state that the attempt reads (`memo_key` there), shifted left by one, with the low bit set
     /// when the attempt parsed an arrow function. The outcome depends only on the
-    /// source from that offset on, so the real parse that follows a discarded
+    /// key, so the real parse that follows a discarded
     /// attempt can reuse it. Without this memo every nested
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<u64>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -452,6 +448,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// See [`bun_react_compiler::PendingCompile`]. Set by `visit_func` /
     /// arrow-visit, consumed inside `visit_stmts` between visit and mangle.
     pub(crate) react_compiler_pending: Option<bun_react_compiler::PendingCompile>,
+    /// The `B` of `const A = function B() {}`, while the compiler has that function.
+    pub(crate) react_compiler_own_name: Option<Ref>,
+    /// The parameters with a type that props can't have.
+    pub(crate) react_compiler_non_props: bun_alloc::AstVec<bun_ast::Loc>,
     /// Compiled args/flags written by the `visit_stmts` hook for `visit_func` /
     /// arrow-visit to apply to the original `G::Fn` / `E::Arrow`.
     pub(crate) react_compiler_result: Option<bun_react_compiler::CompileResult>,
@@ -3539,17 +3539,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let bind = self.convert_expr_to_binding(expr, invalid_log);
-        if let Some(initial) = initializer {
-            let equals_range = self.source.range_of_operator_before(initial.loc, b"=");
-            if is_spread {
-                self.log().add_range_error(
-                    Some(self.source),
-                    equals_range,
-                    b"A rest argument cannot have a default initializer",
-                );
-            } else {
-                // p.markSyntaxFeature();
-            }
+        if is_spread && let Some(initial) = initializer {
+            invalid_log.push(InvalidLoc {
+                loc: self.source.range_of_operator_before(initial.loc, b"=").loc,
+                kind: crate::parser::InvalidLocTag::RestInitializer,
+            });
         }
         ExprBindingTuple {
             binding: bind,
@@ -5301,7 +5295,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             export.assign_count = export.assign_count.saturating_add(1);
         }
         if used_as.is_callee() {
-            self.passes_exports_as_this = true;
             self.symbols[ref_.inner_index() as usize].set_called_as_method(true);
             let call = self
                 .import_symbol_property_uses
@@ -5501,7 +5494,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // do it at compile time using expression substitution here.
                 let exports_ref = self.exports_ref;
                 self.record_usage(exports_ref);
-                self.exports_escape = true;
                 self.deoptimize_common_js_named_exports();
                 return Some(self.new_expr(
                     E::Identifier {
@@ -7209,6 +7201,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
+            has_import_meta: self.has_import_meta,
+            has_with_scope: self.has_with_scope,
+            needs_jsx_import: self.needs_jsx_import,
             has_non_local_export_declare_inside_namespace: self
                 .has_non_local_export_declare_inside_namespace,
             should_fold_typescript_constant_expressions: self
@@ -7254,6 +7249,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
+        self.has_import_meta = snapshot.has_import_meta;
+        self.has_with_scope = snapshot.has_with_scope;
+        self.needs_jsx_import = snapshot.needs_jsx_import;
         self.has_non_local_export_declare_inside_namespace =
             snapshot.has_non_local_export_declare_inside_namespace;
         self.should_fold_typescript_constant_expressions =
@@ -8349,10 +8347,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             require_ref,
 
             force_cjs_to_esm,
-            stores_on_own_namespace: exports_kind == js_ast::ExportsKind::Esm
-                && uses_exports_ref
-                && self.may_store_on_exports(),
-            reads_any_own_export: self.reads_any_own_export,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
             uses_module_ref,
             uses_exports_ref,
@@ -8644,10 +8638,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allow_private_identifiers: false,
             has_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
-            stores_on_exports_in_esm: false,
-            exports_escape: false,
-            passes_exports_as_this: false,
-            reads_any_own_export: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
@@ -8727,6 +8717,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_candidate_name: None,
             react_compiler_in_react_hoc: false,
             react_compiler_pending: None,
+            react_compiler_own_name: None,
+            react_compiler_non_props: bun_alloc::AstAlloc::vec(),
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),

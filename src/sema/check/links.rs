@@ -61,19 +61,15 @@ pub(super) enum FixedMapper {
     UniqueLiteral,
 }
 
-/// Number of published types per page of `ByType`.
-const PAGE: usize = 128;
-
 /// Maps each type to a number, which is 0 until it's set.
 #[derive(Default)]
 pub(super) struct ByType {
     /// Numbers of the task's own types, indexed by `TypeId::local_number`.
     own: Vec<u32>,
-    /// Indexed by a published type's id divided by `PAGE`. Each item is 1 + the index of the page in `published`, or 0
-    /// if no number on the page is set. Pages are allocated on demand because a task only looks up a few of the
-    /// published types.
-    pages: Vec<u32>,
-    published: Vec<[u32; PAGE]>,
+    /// The directory of `published`.
+    directory: Vec<u32>,
+    /// Indexed by a published type's id. A task only looks up a few of the published types.
+    published: crate::local::Pages,
 }
 
 impl ByType {
@@ -81,11 +77,11 @@ impl ByType {
     pub(super) fn clear(&mut self) {
         let ByType {
             own,
-            pages,
+            directory,
             published,
         } = self;
         own.clear();
-        pages.clear();
+        directory.clear();
         published.clear();
     }
 
@@ -93,45 +89,16 @@ impl ByType {
     pub(super) fn get(&self, ty: TypeId) -> u32 {
         match ty.local_number() {
             Some(index) => self.own.get(index as usize).copied().unwrap_or(0),
-            None => {
-                let page = self.pages.get(ty.0 as usize / PAGE).copied().unwrap_or(0);
-                match self.published.get((page as usize).wrapping_sub(1)) {
-                    Some(numbers) => numbers[ty.0 as usize % PAGE],
-                    None => 0,
-                }
-            }
+            None => self.published.get(&self.directory, ty.0 as usize),
         }
     }
 
     pub(super) fn set(&mut self, ty: TypeId, number: u32) {
         let Some(index) = ty.local_number() else {
-            let at = ty.0 as usize / PAGE;
-            let page = match self.pages.get(at) {
-                Some(&page) if page != 0 => page,
-                _ => self.add_page(at),
-            };
-            self.published[page as usize - 1][ty.0 as usize % PAGE] = number;
+            *self.published.cell(&mut self.directory, ty.0 as usize) = number;
             return;
         };
-        if index as usize >= self.own.len() {
-            self.own.resize(index as usize + 1, 0);
-        }
-        self.own[index as usize] = number;
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn add_page(&mut self, at: usize) -> u32 {
-        if at >= self.pages.len() {
-            self.pages.resize(at + 1, 0);
-        }
-        if self.published.len() == self.published.capacity() {
-            self.published.reserve_exact(3 * self.published.len() + 4);
-        }
-        self.published.push([0; PAGE]);
-        let page = self.published.len() as u32;
-        self.pages[at] = page;
-        page
+        *crate::local::cell_mut(&mut self.own, index) = number;
     }
 }
 
@@ -392,6 +359,16 @@ impl<'p, 's> Checker<'p, 's> {
         !self.active_mappers.is_active(mapper)
     }
 
+    /// Returns the result of `derive`, and true if it only read stored results: it ran no query and met no cycle and no
+    /// limit.
+    #[inline]
+    pub(super) fn only_reading<V>(&mut self, derive: impl FnOnce(&mut Self) -> V) -> (V, bool) {
+        let marks = |c: &Self| (c.work, c.non_cacheable_mark(), c.interruptions(), c.taints);
+        let before = marks(self);
+        let derived = derive(self);
+        (derived, marks(self) == before)
+    }
+
     /// True if `type_from_node` reads the type of `node` from `Program::type_node_types` and that entry is final.
     pub(super) fn is_type_node_settled(&self, file: FileId, node: TypeNodeId) -> bool {
         let q = Query::TypeNode(file, node);
@@ -401,10 +378,10 @@ impl<'p, 's> Checker<'p, 's> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ByType, FixedMapper, Kind, MappedPart, PAGE, PARTS, TypeLinks};
+    use super::{ByType, FixedMapper, Kind, MappedPart, PARTS, TypeLinks};
     use crate::bind::SymbolId;
     use crate::check::task::Stored;
-    use crate::local::LOCAL;
+    use crate::local::{LOCAL, PAGE};
     use crate::program::{FileId, Sym};
     use crate::types::TypeId;
 

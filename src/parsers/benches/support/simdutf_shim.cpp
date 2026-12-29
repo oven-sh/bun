@@ -7,6 +7,11 @@ typedef struct SIMDUTFResult {
   size_t count;
 } SIMDUTFResult;
 
+struct SIMDUTFProgress {
+  size_t read;
+  size_t written;
+};
+
 extern "C" {
 
 bool simdutf__validate_utf8(const char* buf, size_t len) {
@@ -49,10 +54,11 @@ SIMDUTFResult simdutf__convert_utf16le_to_utf8_with_errors(const char16_t* input
   return {r.error, r.count};
 }
 
-SIMDUTFResult simdutf__convert_utf8_to_utf16le_with_errors(const char* input, size_t length,
-                                                           char16_t* output) {
-  auto r = simdutf::convert_utf8_to_utf16le_with_errors(input, length, output);
-  return {r.error, r.count};
+SIMDUTFProgress simdutf__convert_utf8_prefix_to_utf16le(const char* input, size_t length,
+                                                        char16_t* output, size_t capacity) {
+  if (length > capacity && simdutf::utf16_length_from_utf8(input, length) > capacity) return {0, 0};
+  size_t written = simdutf::convert_utf8_to_utf16le(input, length, output);
+  return {written ? length : 0, written};
 }
 
 }

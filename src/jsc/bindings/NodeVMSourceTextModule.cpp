@@ -4,6 +4,7 @@
 #include "NodeVMSyntheticModule.h"
 
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include "JSDOMExceptionHandling.h"
 
 #include "wtf/HashSet.h"
@@ -118,9 +119,15 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
         return ptr;
     }
 
-    // A syntax error wins over rejected cachedData, as in Node.
-    ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(globalObject, ptr->sourceCode());
+    JSGlobalObject* realm = ptr->moduleRealm(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+
+    // A syntax error wins over rejected cachedData, as in Node.
+    ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(realm, ptr->sourceCode());
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        ensureErrorHasStack(vm, exception->value());
+        return nullptr;
+    }
     if (!executable) {
         throwSyntaxError(globalObject, scope, "Failed to create cached executable"_s);
         return nullptr;
@@ -149,6 +156,9 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    JSGlobalObject* realm = moduleRealm(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
     ParserError parserError;
 
     node = parseRootNode<ModuleProgramNode>(vm, m_sourceCode,
@@ -160,13 +170,13 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         parserError);
 
     if (parserError.isValid()) {
-        throwException(globalObject, scope, parserError.toErrorObject(globalObject, m_sourceCode));
+        JSObject* error = parserError.toErrorObject(realm, m_sourceCode);
+        ensureErrorHasStack(vm, error);
+        throwException(globalObject, scope, error);
         return nullptr;
     }
 
-    JSModuleLoader* loader = moduleLoader(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    ModuleAnalyzer analyzer(globalObject, loader, Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
+    ModuleAnalyzer analyzer(globalObject, realm->moduleLoader(), Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
 
     RETURN_IF_EXCEPTION(scope, nullptr);
     ASSERT(node != nullptr);
@@ -603,6 +613,7 @@ JSValue NodeVMSourceTextModule::instantiate(JSGlobalObject* globalObject)
             return {};
         replaceUnlinkedRecords(callerGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        ensureErrorHasStack(vm, exception->value());
         scope.throwException(globalObject, exception);
         return {};
     }

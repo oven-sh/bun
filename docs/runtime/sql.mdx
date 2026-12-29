@@ -1597,7 +1597,7 @@ const { count } = await query; // 2
 - Both streams apply backpressure, so memory use stays flat however large the table is.
 - `COPY` takes no `${value}` parameters. `sql("name")` identifiers work.
 - Call `writable()` or `readable()` before the query starts. Both start it.
-- The connection runs nothing else until the `COPY` ends, so always close or abort the `WritableStream`.
+- The connection runs nothing else until the `COPY` ends, so always close or abort the `WritableStream`. On a pool with `max` above 1, the `COPY` waits for an idle connection, and other queries use the other connections.
 - Bun aborts a stream that is still open when its transaction, savepoint or reservation ends. Nothing of the `COPY` is stored, and `sql.begin` rolls back and rejects with the error of the `COPY`. Await `writer.close()` or `pipeTo()`, or read the stream to its end, before the callback returns or you call `release()`.
 - `query.cancel()`, `reader.cancel()` and leaving a `for await` loop end the `COPY`.
 - For Node.js streams, wrap them with `Readable.fromWeb()` and `Writable.fromWeb()`.

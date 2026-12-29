@@ -877,7 +877,7 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
+        /// Entries in `queue` and in the waiter thread's `active`, plus the threads of `reap_on_thread`. Each counts until its exit is posted.
         pub(crate) watched: AtomicU32,
     }
 

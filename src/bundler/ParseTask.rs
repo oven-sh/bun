@@ -113,6 +113,14 @@ pub enum ParseTaskStage<'a> {
     NeedsParse(CacheEntry<'a>),
 }
 
+/// The file reader drops a byte order mark, which CSS would take for the start of a name.
+pub(crate) fn contents_in_memory(contents: &[u8], loader: Option<Loader>) -> &[u8] {
+    match loader.is_some_and(Loader::is_css) {
+        true => strings::without_utf8_bom(contents),
+        false => contents,
+    }
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // Result
 // ───────────────────────────────────────────────────────────────────────────
@@ -1365,7 +1373,7 @@ pub mod parse_worker {
                 if let Some(file_map) = ctx.file_map {
                     if let Some(contents) = file_map.get(file_path.text) {
                         break 'brk Ok(CacheEntry {
-                            contents,
+                            contents: contents_in_memory(contents, Some(loader)),
                             file: None,
                         });
                     }

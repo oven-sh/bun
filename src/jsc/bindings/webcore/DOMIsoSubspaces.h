@@ -30,7 +30,6 @@ public:
     IsoSubspace* m_subspaceForNodeSqliteSession { nullptr };
     IsoSubspace* m_subspaceForNodeSqliteLimits { nullptr };
     IsoSubspace* m_subspaceForNodeSqliteTagStore { nullptr };
-    IsoSubspace* m_subspaceForStringDecoder { nullptr };
     IsoSubspace* m_subspaceForPendingVirtualModuleResult { nullptr };
     IsoSubspace* m_subspaceForCallSite { nullptr };
     IsoSubspace* m_subspaceForNapiExternal { nullptr };
@@ -114,8 +113,6 @@ public:
     IsoSubspace* m_subspaceForWritableStream { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultController { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultWriter { nullptr };
-    IsoSubspace* m_subspaceForCryptoKey { nullptr };
-    IsoSubspace* m_subspaceForSubtleCrypto { nullptr };
 
     IsoSubspace* m_subspaceForTextDecoderStream { nullptr };
     IsoSubspace* m_subspaceForTextEncoderStream { nullptr };

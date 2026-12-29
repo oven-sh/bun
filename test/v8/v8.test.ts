@@ -201,6 +201,9 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
     it("can create strings from null-terminated Latin-1 data", async () => {
       await checkSameOutput("test_v8_string_latin1");
     });
+    it("ReturnValue::SetEmptyString returns the empty string", async () => {
+      await checkSameOutput("test_v8_string_empty");
+    });
     describe("WriteUtf8", () => {
       it("truncates the string correctly", async () => {
         await checkSameOutput("test_v8_string_write_utf8");
@@ -338,6 +341,9 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
   describe("Global", () => {
     it("can create, modify, and read the value from global handles", async () => {
       await checkSameOutput("test_v8_global");
+    });
+    it("starts out strong and without a class id", async () => {
+      await checkSameOutput("test_v8_global_node_state", "[{}, 'string', 1, 1.5, undefined, null, true, false]");
     });
   });
 

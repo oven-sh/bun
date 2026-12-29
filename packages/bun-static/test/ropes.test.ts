@@ -320,6 +320,8 @@ const RANDOM_REPEATS = `
   const reads = [s => s, s => s.charAt(below(s.length + 1)), s => "" + s.codePointAt(below(s.length + 1)), s => s.substr(below(s.length + 1), below(300)),
     s => { let sum = 0; for (let n = below(s.length + 1), end = Math.min(n + below(5), s.length); n < end; n++) sum = 31 * sum + s.charCodeAt(n); return "" + sum; },
     s => s.substr(below(s.length + 1), below(5000)), s => "" + s.indexOf(word(2), s.length - below(400)), s => "" + s.lastIndexOf(word(2)), s => "" + s.endsWith(word(1)),
+    s => "" + s.indexOf(s.substr(s.length / 2 - below(30), 20), below(2) * below(s.length + 1)),
+    s => Array.from({ length: below(20) }, () => s.charCodeAt(below(s.length + 1))).join(),
     s => "" + s.isWellFormed(), s => "" + Buffer.byteLength(s), s => sha(s), s => sha(Buffer.from(s)), s => [s, "€"].join(), s => "" + (s < any())];
   for (let n = 0; n < 4000; n++) {
     put(pick(makers)(unit())); /* pause */

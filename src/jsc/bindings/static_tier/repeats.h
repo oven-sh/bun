@@ -23,6 +23,10 @@ OUTLINE void repeat_bytes(P to, u64 size, P unit, u64 period) {
     Chunk chunk = look_up(CHUNK(unit), CHUNK(CYCLES[period - 1].data()));
 #pragma nounroll
     for (u64 step = CYCLES[period - 1][16], last = std::min(size, 256ul) - 16; done <= last; done += step) CHUNK(to + done) = chunk;
+  } else if (u64 start = std::min(size, 320ul); 2 * period + 16 <= start) {
+    // To read what has just been written would stall.
+#pragma nounroll
+    for (; done + period + 16 <= start; done += period) copy_chunks(to + done, unit, period);
   } else if (done = std::min(period, size); unit != to) copy_bytes(to, unit, done);
   // What is copied stays small enough for the cache.
   for (u64 step = done; done < size; done += step, step <<= step < MAX_SMALL) copy_bytes(to + done, to, std::min(step, size - done));

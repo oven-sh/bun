@@ -1157,7 +1157,7 @@ SHORTCUT(collate) {
 }
 template<B wants_index> OUTLINE V find_far(V s, V part, i64 from) {
   // Such a search flattens it.
-  if (UNLIKELY(is_rope(s)) && is_draft(V_P(s)) && !is_compressed(V_P(s)) && LEN(part) && from < LEN(s) / 2) flatten_first(s);
+  if (UNLIKELY(is_rope(s)) && is_draft(V_P(s)) && !is_compressed(V_P(s)) && !has_long_unit(V_P(s)) && LEN(part) && from < LEN(s) / 2) flatten_first(s);
   i64 at = str_find_any(V_P(s), V_P(part), from);
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }

@@ -636,7 +636,7 @@ OUTLINE i64 str_find_any(P s, P part, i64 from) {
     i64 at = (copy_draft(DATA(rest), IS_WIDE(s), s, from, LEN(rest)), str_find_any(rest, part, 0));
     return dealloc(rest), at < 0 ? at : from + at;
   }
-  if (P left = UNLIKELY(is_sum(s)) ? R_P(ROPE(s)->left) : 0; left && !is_rope(left) && from < ROPE(s)->split && is_seldom_read(s, 1)) {
+  if (P left = UNLIKELY(is_rope(s)) && (is_sum(s) || has_long_unit(s)) ? R_P(ROPE(s)->left) : 0; left && !is_rope(left) && from < ROPE(s)->split && is_seldom_read(s, 1)) {
     if (i64 at = str_find_any(left, part, from); at >= 0 && at + LEN(part) <= ROPE(s)->split) return at;
     else from = i64_max(from, (i64)ROPE(s)->split - LEN(part));
   }

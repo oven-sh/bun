@@ -16,6 +16,8 @@ INLINE B is_shelved(P rope) { return ROPE(rope)->kind == SHELVED; }
 INLINE B is_compressed(P rope) { return ROPE(rope)->kind >= SHELVED; }
 INLINE B is_repeat(P rope) { return ROPE(rope)->kind == REPEATED; }
 INLINE P unit_of(P repeat) { return R_P(ROPE(repeat)->left); }
+// A search takes it for a sum, as "s + s" looks like one.
+INLINE B has_long_unit(P rope) { return is_repeat(rope) && ROPE(rope)->split > MAX_SMALL / 2; }
 INLINE B is_draft(P rope) { return ROPE(rope)->kind >= REPEATED || TAG(R_P(ROPE(rope)->right)) != STRING_TAG; }
 INLINE B is_sum(P s) { return is_rope(s) && !is_draft(s); }
 static B has_reading_credit(P), stays_cold(P, u64 count), may_copy_cold(P, u64 count);
@@ -212,17 +214,19 @@ OUTLINE B fills_window(P s, u64 from, u64 count) {
   return copy_range(DESK.window, IS_WIDE(s), s, from, count), true;
 }
 // How much of it is in repetitions, as far as a look into so many sums shows.
-static u64 repeated_length(P s, u32& sums) {
+static u64 length_of_repeats(P s, u32& sums) {
   if (!is_sum(s) || !sums) return is_rope(s) && is_repeat(s) ? LEN(s) : 0;
-  u64 right = repeated_length(R_P(ROPE(s)->right), --sums);
-  return right + repeated_length(R_P(ROPE(s)->left), sums);
+  u64 right = length_of_repeats(R_P(ROPE(s)->right), --sums);
+  return right + length_of_repeats(R_P(ROPE(s)->left), sums);
 }
-INLINE B is_mostly_repeated(P s, u32 sums = 40) { return 2 * repeated_length(s, sums) >= LEN(s); }
+INLINE B is_mostly_repeated(P s, u32 sums = 40) { return 2 * length_of_repeats(s, sums) >= LEN(s); }
 RARE i64 str_rope_code(P s, u64 n) {
   if (n >= LEN(s)) return str_code(s, n);
-  // A loop only gets on its track if the string is flat after two rounds. See hoisting.ts.
-  NO_ROOT u64 next;
-  if (u64 at = (u64)s << 32 | n; at == std::exchange(next, at + 1) && is_mostly_repeated(s) && gets_flat(s)) return str_code(s, n);
+  // Writing a short repetition takes as long as a few of these reads. And a loop only gets on its track if the string is flat after two rounds. See hoisting.ts.
+  NO_ROOT u64 next, earlier_reads;
+  u64 at = (u64)s << 32 | n, difference = at ^ std::exchange(next, at + 1);
+  earlier_reads = difference >> 32 ? 0 : earlier_reads + 1;
+  if ((!difference || earlier_reads == 2 + LEN(s) / 2048) && is_mostly_repeated(s) && gets_flat(s)) return str_code(s, n);
   if (is_repeat(s) && !is_rope(unit_of(s))) return is_seldom_read(s, 1) || !gets_flat(s) ? str_code(unit_of(s), (u32)n % ROPE(s)->split) : str_code(s, n);
   if (!fills_window(s, n, 1)) {
     if (gets_flat(s)) return str_code(s, n);

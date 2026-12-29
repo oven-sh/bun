@@ -2992,6 +2992,9 @@ fn get_hardcoded_module(
     match hardcoded {
         HardcodedModule::BunMain => {
             let vm = VirtualMachine::get();
+            if vm.is_js_thread() {
+                vm.generate_entry_point_on_thread()?;
+            }
             let ep = vm.entry_point.get();
             // A compiled entry point runs without the wrapper: the text is empty.
             let is_compiled = vm.main_entry_point.get() == MainEntryPoint::Compiled;

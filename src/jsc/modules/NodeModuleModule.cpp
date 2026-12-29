@@ -3,8 +3,10 @@
 #include "NodeModuleModule.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunCompiledModules.h"
+#include "BunProcess.h"
 #include "ModuleGraph.h"
 #include "Path.h"
+#include "SharedNative.h"
 #include "WebCoreJSBuiltins.h"
 
 #include <JavaScriptCore/JSCInlines.h>
@@ -825,6 +827,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRunMain, (JSGlobalObject * globalObject, JSC:
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, key.string(), nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
+    if (isSpawnedThread(vm)) [[unlikely]] {
+        // The loader's promise counts as handled, and no Thread waits for it.
+        auto* report = JSFunction::create(vm, globalObject, 1, emptyString(), jsFunctionReportUncaughtException, ImplementationVisibility::Private);
+        promise->performPromiseThenExported(vm, globalObject, jsUndefined(), report, JSPromise::create(vm, globalObject->promiseStructure()));
+        RELEASE_AND_RETURN(scope, JSValue::encode(jsUndefined()));
+    }
     Bun__VirtualMachine__setOverrideModuleRunMainPromise(defaultGlobalObject(globalObject)->bunVM(), promise);
 
     return JSC::JSValue::encode(JSC::jsUndefined());

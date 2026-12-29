@@ -646,9 +646,6 @@ fn error_with_code(global: &JSGlobalObject, code: &'static ZStr, msg: &'static Z
     err
 }
 
-/// `JSArrayBufferView::fastSizeLimit`.
-const FAST_TYPED_ARRAY_MAX_ELEMENTS: usize = 1000;
-
 impl Image {
     /// Pin the source ArrayBuffer for the duration of one off-thread task and
     /// return a slice that's safe for the worker to read. Unpinned in `then()`.
@@ -672,9 +669,9 @@ impl Image {
             let message = zstr!("Image: source ArrayBuffer was detached");
             error_with_code(global, zstr!("ERR_INVALID_STATE"), message)
         })?;
-        let is_fast_typed_array = view.len <= FAST_TYPED_ARRAY_MAX_ELEMENTS
-            && (JsLocal::new(JsHeap::from_global(global), view.value).downcast())
-                .is_some_and(|view: JsLocal<'_, JSArrayBufferView>| !view.has_buffer());
+        let heap = JsHeap::from_global(global);
+        let is_fast_typed_array = (JsLocal::new(heap, view.value).downcast())
+            .is_some_and(JsLocal::<JSArrayBufferView>::is_fast_typed_array);
         if !is_fast_typed_array
             && let Some(pinned) =
                 PinnedArrayBuffer::pin_range_unless_freeable(global, view.value, 0, view.byte_len)

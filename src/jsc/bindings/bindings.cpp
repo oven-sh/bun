@@ -6942,17 +6942,6 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     return 0;
 }
 
-// Only call this for an `outCellToRoot` of `Bun__JSArray__collectBufferSpans`.
-extern "C" void Bun__unpinBufferSpans(JSC::EncodedJSValue v)
-{
-    JSC::JSCell* cell = JSC::JSValue::decode(v).asCell();
-    if (cell->type() != JSC::JSCellButterflyType)
-        return static_cast<JSC::JSArrayBufferView*>(cell)->unpinStorage();
-    auto* butterfly = static_cast<JSC::JSCellButterfly*>(cell);
-    for (unsigned i = 0; i < butterfly->length(); i++)
-        static_cast<JSC::JSArrayBufferView*>(butterfly->get(i).asCell())->unpinStorage();
-}
-
 extern "C" const JSC::EncodedJSValue* Bun__JSArray__getContiguousVector(
     JSC::EncodedJSValue encodedValue,
     uint32_t* outLength)

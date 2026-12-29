@@ -154,7 +154,8 @@ describe.skipIf(isWindows || !systemCC)("in-tree N-API headers", () => {
   });
 });
 
-it.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+const canCompileFixtures = ["cc", "clang", "gcc"].some(name => Bun.which(name));
+it.skipIf(isWindows || !canCompileFixtures)(
   "napi_create_threadsafe_function() takes any size_t but 0 as the thread count",
   async () => {
     using dir = tempDir("napi-thread-count", {
@@ -310,7 +311,7 @@ it.skipIf(isWindows || isFFIUnavailable)(
 );
 
 // The addon resolves the napi_* symbols from the executable, which Windows cannot do without an import library.
-describe.concurrent.skipIf(isWindows || !systemCC)("finalizers of a buffer that native code uses", () => {
+describe.concurrent.skipIf(isWindows || !canCompileFixtures)("finalizers of a buffer that native code uses", () => {
   let setup: string;
   beforeAll(() => {
     using dir = tempDir("napi-buffer-finalizers", {

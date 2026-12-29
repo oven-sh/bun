@@ -97,6 +97,7 @@ unsafe extern "C" {
     safe fn JSC__JSArrayBufferView__isOutOfBounds(view: View<'_>) -> bool;
     safe fn JSC__JSArrayBufferView__isAutoLength(view: View<'_>) -> bool;
     safe fn JSC__JSArrayBufferView__hasArrayBuffer(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__isFastTypedArray(view: View<'_>) -> bool;
     fn JSC__JSArrayBufferView__buffer<'a>(
         view: View<'a>,
         heap: &JsHeap<'a>,
@@ -244,6 +245,12 @@ impl<'a> View<'a> {
     #[inline]
     pub fn has_buffer(self) -> bool {
         JSC__JSArrayBufferView__hasArrayBuffer(self)
+    }
+
+    /// Small, with no `ArrayBuffer` yet. Making one copies the bytes.
+    #[inline]
+    pub fn is_fast_typed_array(self) -> bool {
+        JSC__JSArrayBufferView__isFastTypedArray(self)
     }
 
     #[inline]

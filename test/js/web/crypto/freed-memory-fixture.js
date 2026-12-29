@@ -1,5 +1,6 @@
 // Uses a key in one way, then prints uninitialized buffers for the test to search.
 // The key arrives encrypted or in another encoding, so any copy in them was made by Bun.
+import { serialize } from "bun:jsc";
 import node from "node:crypto";
 import { promisify } from "node:util";
 
@@ -112,6 +113,10 @@ const operations = {
   "structuredClone that grows": async () => structuredClone([filler(5000), await load(), filler(50_000)]),
   "structuredClone that throws": () =>
     load().then(key => fails(DOMException.DATA_CLONE_ERR, () => structuredClone([filler(5000), key, fails]))),
+  "serialize that grows and throws": () =>
+    load(true).then(key =>
+      fails(DOMException.DATA_CLONE_ERR, () => serialize([filler(3000), key, filler(4000), fails])),
+    ),
   "structuredClone of a KeyObject": async () => keep(structuredClone(await keyObject())),
   async "MessageChannel"() {
     const { port1, port2 } = new MessageChannel();

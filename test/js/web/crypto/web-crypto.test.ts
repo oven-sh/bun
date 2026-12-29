@@ -2462,6 +2462,7 @@ describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () =>
     ["structuredClone", "pkcs8"],
     ["structuredClone that grows", "pkcs8"],
     ["structuredClone that throws", "pkcs8"],
+    ["serialize that grows and throws", "pkcs8"],
     ["structuredClone of a KeyObject", "pkcs8"],
     ["MessageChannel", "pkcs8"],
     ["BroadcastChannel", "pkcs8"],
@@ -2523,6 +2524,10 @@ describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () =>
       expect(await findsKey(operation, "raw")).toBe(false);
     },
   );
+
+  it("has nothing of a long key after structuredClone", async () => {
+    expect(await findsKey("structuredClone", "raw", 5000)).toBe(false);
+  });
 
   it("has nothing of a short key after a queue of messages has grown", async () => {
     expect(await findsKey("a queue of messages", "raw", 32)).toBe(false);

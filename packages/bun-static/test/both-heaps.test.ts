@@ -22,6 +22,9 @@ function within(cwd: string, limit: string, megabytes: number, name: string, var
   return run(cwd, ["sh", "-c", `ulimit ${limit} ${megabytes << 10}; ulimit -t 200; exec ./main ${name}`], variables);
 }
 const prints = (...results: unknown[]) => ({ stdout: results.join() + "\n", stderr: "", exitCode: 0 });
+/** For the first line of a failure. */
+const inShort = ({ stdout, stderr, exitCode }: Awaited<ReturnType<typeof run>>) =>
+  JSON.stringify([exitCode, stdout, /^(panic|fatal|oh no|\w*Error).*/m.exec(stderr)?.[0] ?? stderr.slice(0, 100)]);
 
 describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=parts"])("%s", flag => {
   let cwd: Awaited<ReturnType<typeof build>>;
@@ -40,7 +43,10 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
 
   describe.each(["-v", "-d"])("under ulimit %s", limit => {
     const check = (title: string, name: string, results: unknown[], megabytes = 1075) =>
-      test(title, async () => expect(await within(cwd, limit, megabytes, name)).toEqual(prints(...results)));
+      test(title, async () => {
+        const outcome = await within(cwd, limit, megabytes, name);
+        expect(outcome, inShort(outcome)).toEqual(prints(...results));
+      });
 
     check("strings stay in the heap if they cannot be evicted", "shelved", [0, 1]);
     check("the threads for a collection take little room", "threads", [true]);

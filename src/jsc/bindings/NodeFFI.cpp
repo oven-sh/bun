@@ -160,8 +160,8 @@ __attribute__((minsize)) static std::expected<void*, String> findSymbol(void* ha
 __attribute__((minsize)) static void removeFileAndParentDirectory(const String& path)
 {
 #if OS(WINDOWS)
-    if (FileSystem::deleteFile(path))
-        FileSystem::deleteEmptyDirectory(FileSystem::parentPath(path));
+    if (FileSystem::deleteFile(path.impl()))
+        FileSystem::deleteEmptyDirectory(FileSystem::parentPath(path.impl()).get());
 #else
     // With musl, what libstdc++.so allocates for FileSystem::parentPath() is freed by another allocator.
     if (!unlink(makeUTF8CString(path).legacyCStringPointer()))

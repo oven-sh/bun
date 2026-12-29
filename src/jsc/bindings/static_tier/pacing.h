@@ -127,6 +127,7 @@ static void doubt_clean_pages(void) {
 static void make_room_for_move(void) {
   u64 needed = (512 << 10) / PAGE + state.used_pages / 24;
   if (dirty_pages < needed + needed / 2) full_at = INT64_MAX, collect(0);
+  if (needed += needed / 2; dirty_pages < needed) purge_behind_top();
   purge(needed);
 }
 // A program may begin by loading a document, while somebody waits at its terminal. Much of what it makes then stays,

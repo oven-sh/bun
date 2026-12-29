@@ -84,10 +84,20 @@ static f64 until_rest(f64 now) {
   return delay ? std::min(delay, until_quiet) : (begin_nap(), 1);
 }
 KEPT_VARIABLES
+// The rest of the last huge page.
+static void purge_behind_top(void) {
+  u64 from = page_top * PAGE, to = std::min(roundUpToMultipleOf<HUGE_PAGE>(from), mapped_end());
+  if (from >= to) return;
+  SetForScope keeps(errno, +errno);
+  advise(from & -HUGE_PAGE, to, MADV_NOHUGEPAGE), advise(from, to, MADV_DONTNEED), join_delays[page_top / PER_HUGE_PAGE] = 16;
+}
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
-  return program.unmaps ? std::min(until_unmapping(now), until_rest(now)) : until_rest(now);
+  f64 delay = until_rest(now);
+  // The heap is at its largest, and that collection takes memory too.
+  if (!delay && program.trims) purge(), purge_behind_top();
+  return program.unmaps ? std::min(until_unmapping(now), delay) : delay;
 }
 // Whether a WeakRef has shown its target in this turn. See targets.h.
 NO_ROOT B has_shown_targets;

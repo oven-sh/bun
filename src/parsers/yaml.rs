@@ -5838,6 +5838,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if count_indentation
                         && additional_parent_indent.is_none()
                         && self.context == Context::BlockIn
+                        && !self.is_comment_line()
                     {
                         return Err(ParseError::TabIndentation);
                     }
@@ -6127,6 +6128,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             return chars::is_s_white::<Enc>(self.input[pos.cast()]);
         }
         false
+    }
+
+    /// [78] l-comment: the rest of the line is white space, or white space and a comment.
+    fn is_comment_line(&self) -> bool {
+        self.input[self.pos.cast()..]
+            .iter()
+            .find(|&&c| !chars::is_s_white::<Enc>(c))
+            .is_none_or(|&c| chars::is_b_char::<Enc>(c) || c == Enc::ch(b'#'))
     }
 
     fn skip_s_white(&mut self) {

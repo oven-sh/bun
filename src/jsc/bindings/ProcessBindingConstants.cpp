@@ -1026,9 +1026,9 @@ static JSValue processBindingConstantsGetCrypto(VM& vm, JSObject* bindingObject)
                              "!SRP:"
                              "!CAMELLIA"_s);
     object->putDirect(vm, PropertyName(Identifier::fromString(vm, "defaultCoreCipherList"_s)),
-        jsString(vm, cipherList));
+        jsString(vm, cipherList.impl()));
     object->putDirect(vm, PropertyName(Identifier::fromString(vm, "defaultCipherList"_s)),
-        jsString(vm, cipherList));
+        jsString(vm, cipherList.impl()));
     static constexpr NumericConstant kConstants11[] = {
         { "TLS1_VERSION", static_cast<double>(TLS1_VERSION) },
         { "TLS1_1_VERSION", static_cast<double>(TLS1_1_VERSION) },

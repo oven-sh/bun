@@ -99,14 +99,14 @@ void InspectorLifecycleAgent::reportError(ZigException& exception)
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString());
+        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString().releaseImpl());
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(frame->source_url.toWTFString());
+        urls->addItem(frame->source_url.toWTFString().releaseImpl());
     }
 
     // error(const String& message, const String& name, Ref<JSON::ArrayOf<String>>&& urls, Ref<JSON::ArrayOf<int>>&& lineColumns, Ref<JSON::ArrayOf<String>>&& sourceLines);
@@ -151,7 +151,7 @@ Protocol::ErrorStringOr<ModuleGraph> InspectorLifecycleAgent::getModuleGraph()
         // ModuleMap is hash-ordered; sort so the inspector output is stable.
         std::sort(keys.begin(), keys.end(), WTF::codePointCompareLessThan);
         for (auto& k : keys)
-            esm->addItem(k);
+            esm->addItem(k.impl());
     }
 
     Ref<JSON::ArrayOf<String>> cjs = JSON::ArrayOf<String>::create();

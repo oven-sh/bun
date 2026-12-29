@@ -4,6 +4,7 @@
 #include "NodeVMSyntheticModule.h"
 
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include "JSDOMExceptionHandling.h"
 
 #include "wtf/HashSet.h"
@@ -123,7 +124,10 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
 
     // A syntax error wins over rejected cachedData, as in Node.
     ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(realm, ptr->sourceCode());
-    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        ensureErrorHasStack(vm, exception->value());
+        return nullptr;
+    }
     if (!executable) {
         throwSyntaxError(globalObject, scope, "Failed to create cached executable"_s);
         return nullptr;
@@ -166,7 +170,9 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         parserError);
 
     if (parserError.isValid()) {
-        throwException(globalObject, scope, parserError.toErrorObject(realm, m_sourceCode));
+        JSObject* error = parserError.toErrorObject(realm, m_sourceCode);
+        ensureErrorHasStack(vm, error);
+        throwException(globalObject, scope, error);
         return nullptr;
     }
 
@@ -225,7 +231,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
         auto type = ScriptFetchParameters::Type::JavaScript;
         if (attributesList) {
             for (auto [key, value] : attributesList->attributes()) {
-                if (key == vm.propertyNames->type.impl())
+                if (key == JSC::Identifiers::typeAtom().impl())
                     type = ScriptFetchParameters::parseType(value).value_or(type);
             }
         }
@@ -241,7 +247,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
     for (unsigned i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
 
-        JSString* specifierValue = JSC::jsString(vm, request.m_specifier.string());
+        JSString* specifierValue = JSC::jsString(vm, request.m_specifier.string().impl());
 
         JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 3);
         requestObject->putDirect(vm, specifierIdentifier, specifierValue);
@@ -258,19 +264,19 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
                 using enum AttributeType;
             case None:
                 attributesTypeString = "none"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
+                attributesType = JSC::jsString(vm, attributesTypeString.impl());
                 break;
             case JavaScript:
                 attributesTypeString = "javascript"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
+                attributesType = JSC::jsString(vm, attributesTypeString.impl());
                 break;
             case WebAssembly:
                 attributesTypeString = "webassembly"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
+                attributesType = JSC::jsString(vm, attributesTypeString.impl());
                 break;
             case JSON:
                 attributesTypeString = "json"_str;
-                attributesType = JSC::jsString(vm, attributesTypeString);
+                attributesType = JSC::jsString(vm, attributesTypeString.impl());
                 break;
             default:
                 attributesType = JSC::jsNumber(static_cast<uint8_t>(request.m_attributes->type()));
@@ -281,7 +287,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
             Bun::putDirectNamed(vm, attributesObject, "type"_s, attributesType);
 
             if (const String& hostDefinedImportType = request.m_attributes->hostDefinedImportType(); !hostDefinedImportType.isEmpty()) {
-                attributesObject->putDirect(vm, hostDefinedImportTypeIdentifier, JSC::jsString(vm, hostDefinedImportType));
+                attributesObject->putDirect(vm, hostDefinedImportTypeIdentifier, JSC::jsString(vm, hostDefinedImportType.impl()));
                 attributeMap.set("hostDefinedImportType"_s, hostDefinedImportType);
             }
         }
@@ -289,7 +295,7 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
         if (ImportAttributesListNode* attributesList = attributesLists[static_cast<unsigned>(request.m_phase)].get(ModuleMapKey { request.m_specifier.impl(), request.m_attributes ? request.m_attributes->type() : ScriptFetchParameters::Type::JavaScript })) {
             for (auto [key, value] : attributesList->attributes()) {
                 attributeMap.set(String(key), String(value));
-                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key), JSC::jsString(vm, String(value)));
+                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key), JSC::jsString(vm, String(value).releaseImpl()));
                 RETURN_IF_EXCEPTION(scope, {});
             }
         }
@@ -545,6 +551,10 @@ void NodeVMSourceTextModule::replaceUnlinkedRecords(JSGlobalObject* globalObject
     MarkedArgumentBuffer replacedRecords;
     for (auto& [replaced, module] : modules) {
         replacedRecords.append(replaced);
+        if (replacedRecords.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return;
+        }
         std::unique_ptr<ModuleProgramNode> node;
         JSModuleRecord* record = module->analyzeSourceText(globalObject, node);
         RETURN_IF_EXCEPTION(scope, );
@@ -607,6 +617,7 @@ JSValue NodeVMSourceTextModule::instantiate(JSGlobalObject* globalObject)
             return {};
         replaceUnlinkedRecords(callerGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        ensureErrorHasStack(vm, exception->value());
         scope.throwException(globalObject, exception);
         return {};
     }
@@ -664,7 +675,7 @@ void NodeVMSourceTextModule::initializeImportMeta(JSGlobalObject* globalObject)
     JSModuleEnvironment* moduleEnvironment = m_moduleRecord->moduleEnvironmentMayBeNull();
     ASSERT(moduleEnvironment != nullptr);
 
-    JSValue metaValue = moduleEnvironment->get(globalObject, globalObject->vm().propertyNames->builtinNames().metaPrivateName());
+    JSValue metaValue = moduleEnvironment->get(globalObject, JSC::Identifiers::metaPrivateName());
     scope.assertNoExceptionExceptTermination();
     RETURN_IF_EXCEPTION(scope, );
     if (!metaValue || !metaValue.isObject()) {

@@ -1057,6 +1057,8 @@ A thread makes its `bun:ffi` calls from one native thread, and a call that block
 
 A `cstring` result can point into a buffer that you passed to the call, because Bun copies it before another thread can free that buffer. A `ptr` result has no such protection.
 
+When a `JSCallback` returns a buffer as a pointer, C can use its bytes until that call's next callback begins or the call returns, even if another thread transfers or resizes the buffer. This doesn't cover memory that Bun didn't allocate, a `WebAssembly.Memory` that grows, or a call that takes a `napi_env` or takes or returns a JavaScript value.
+
 A call from a `Thread` can run on a stack that Bun has allocated, outside the bounds that `pthread_getattr_np()` reports. Call a library that checks or scans its own stack, such as another language runtime, from the main thread.
 
 A `JSCallback` with `threadsafe: true` runs on the thread that created it. It doesn't keep that thread alive, and runs on a new thread afterwards.

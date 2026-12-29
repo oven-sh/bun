@@ -7,6 +7,7 @@
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include "ZigGlobalObject.h"
+#include "OwnBytes.h"
 #include "JavaScriptCore/ArgList.h"
 #include "GeneratedDOMURL.h"
 #include "helpers.h"
@@ -898,9 +899,9 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
             }
             auto released = bytes.releaseBuffer();
             auto span = released.leakSpan();
-            auto buffer = ArrayBuffer::createFromBytes(std::span<const uint8_t> { span.data(), span.size() }, createSharedTask<void(void*)>([](void* p) {
+            auto buffer = ArrayBuffer::createFromBytes(std::span<const uint8_t> { span.data(), span.size() }, Bun::destructorForOwnBytes(createSharedTask<void(void*)>([](void* p) {
                 fastFree(p);
-            }));
+            })));
             return JSC::JSValue::encode(JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(), WTF::move(buffer)));
         }
 

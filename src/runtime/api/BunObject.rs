@@ -1277,7 +1277,7 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
                 jsc::TypedArrayType::TypeUint8,
                 map.as_ptr().cast(),
                 map.len(),
-                Some(sys::Mmap::unmap_raw),
+                sys::Mmap::unmap_raw,
                 core::ptr::without_provenance_mut(map.len()),
             )
         }

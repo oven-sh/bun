@@ -1,9 +1,10 @@
-import { cc, dlopen, JSCallback, ptr, read, type Pointer } from "bun:ffi";
+import { cc, dlopen, JSCallback, ptr, read, toArrayBuffer, toBuffer, type Pointer } from "bun:ffi";
 import assert from "node:assert/strict";
 import { randomFill } from "node:crypto";
 import { once } from "node:events";
-import { openSync, read as readInto, readv, writeFileSync } from "node:fs";
+import { openSync, readFileSync, read as readInto, readv, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 
 function inParallel<T>(count: number, fn: (index: number) => T): T[] {
@@ -47,6 +48,61 @@ async function fillWhileOwnerGrows(fill: (view: Uint8Array, callback: (error: Er
   }
   return results;
 }
+
+function resultLibrary() {
+  writeFileSync(
+    "result.c",
+    `char* pass_on(char* (*get)(void), volatile int* step) {
+       char* bytes = get();
+       for (*step = 1; *step == 1;) {}
+       return bytes;
+     }
+     long long first_word(void* get, int* step) { return *(long long*)pass_on(get, step); }
+     static void count(int* bytes) { ++*bytes; }
+     void* counter(void) { return count; }`,
+  );
+  const args = ["function", "ptr"] as const;
+  const symbols = {
+    first_word: { args, returns: "i64" },
+    counter: { returns: "ptr" },
+  } as const;
+  return cc({ source: "result.c", symbols }).symbols as any;
+}
+
+// Detaches the view after a callback on another thread has returned it, and before the native function goes on.
+async function detachResult(nativeFunction: Function, view: Uint8Array, meanwhile: () => unknown) {
+  const step = new Int32Array(1);
+  using callback = new JSCallback(() => view, { returns: "ptr" });
+  const thread = new Thread(() => nativeFunction(callback, step));
+  while (!Atomics.load(step, 0)) {}
+  try {
+    (view.buffer as ArrayBuffer).transfer(0);
+    assert.equal(view.length, 0);
+    await meanwhile();
+  } finally {
+    Atomics.store(step, 0, 2);
+  }
+  return thread.join();
+}
+
+const text = Buffer.alloc(3000, "é").toString();
+const fileOf = (name: string) => (writeFileSync(name, Buffer.alloc(3000)), name);
+
+// One for each kind of destructor.
+const makersOfBytes: Record<string, () => ArrayBuffer | Uint8Array | Promise<ArrayBuffer | Uint8Array>> = {
+  "new ArrayBuffer()": () => new ArrayBuffer(3000),
+  "Buffer.from()": () => Buffer.from(text),
+  "bytes() of a file": () => Bun.file(fileOf("bytes")).bytes(),
+  "arrayBuffer() of a file": () => Bun.file(fileOf("bytes")).arrayBuffer(),
+  "Bun.mmap()": () => Bun.mmap(fileOf(crypto.randomUUID())),
+  "a body that is a Blob": () => new Response(new URLSearchParams({ name: text.slice(0, 500) })).arrayBuffer(),
+  "a large Blob": () => new Blob([new Uint8Array(1 << 23)]).bytes(),
+  "node:sqlite": () => {
+    using database = new DatabaseSync(":memory:");
+    return (database.exec("create table t(a)"), database.serialize());
+  },
+  "a heap snapshot": () => Bun.generateHeapSnapshot("v8", "arraybuffer"),
+};
 
 export const cases: Record<string, () => unknown> = {
   "views of one Buffer share its bytes and its ArrayBuffer"() {
@@ -309,6 +365,27 @@ export const cases: Record<string, () => unknown> = {
     owner.join();
   },
 
+  async "ffi: a mapping goes at once when it is detached, or else with the call whose callback has returned it"() {
+    if (process.platform !== "linux") return;
+    const isMapped = (name: string) => readFileSync("/proc/self/maps", "latin1").includes(name);
+    const [unused, result] = ["unused.bin", "result.bin"].map(name => Bun.mmap(fileOf(name)));
+    await detachResult(resultLibrary().first_word, result, () => {
+      unused.buffer.transfer(0);
+      assert.deepEqual([isMapped("unused.bin"), isMapped("result.bin")], [false, true]);
+    });
+    assert.equal(isMapped("result.bin"), false);
+  },
+
+  async "ffi: the deallocator of a callback's result does not wait for the call"() {
+    const { first_word, counter } = resultLibrary();
+    for (const wrap of [toArrayBuffer, toBuffer] as Function[]) {
+      const calls = new Int32Array(new ArrayBuffer(8));
+      const bytes = wrap(ptr(calls), 0, 8, counter());
+      await detachResult(first_word, new Uint8Array(bytes.buffer ?? bytes), () => assert.equal(calls[0], 1));
+      assert.equal(calls[0], 1);
+    }
+  },
+
   "ffi: compiled C does not get the ptr property of an object that is restricted to another thread"() {
     writeFileSync("same.c", "void* same(void* p) { return p; }");
     const { same } = cc({ source: "same.c", symbols: { same: { args: ["ptr"], returns: "ptr" } } }).symbols;
@@ -318,6 +395,24 @@ export const cases: Record<string, () => unknown> = {
     assert.equal(new Thread(same, { ptr: 1234 } as any).join(), 1234);
   },
 };
+
+for (const [name, make] of Object.entries(makersOfBytes)) {
+  cases[`ffi: a callback's result from ${name} outlasts a transfer on another thread`] = async () => {
+    const { first_word } = resultLibrary();
+    const filled = async (byte: number) => {
+      const bytes = await make();
+      return (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes).fill(byte, 0, 8);
+    };
+    const view = await filled(1);
+    const [address, length] = [ptr(view), view.length];
+    const word = await detachResult(first_word, view, async () => {
+      // AddressSanitizer checks this copy, but not compiled C. Without it, only a block that is reused shows a free.
+      toArrayBuffer(address, 0, 8).slice();
+      for (let made = 0; made < 1 << 18; made += length) await filled(2);
+    });
+    assert.equal(word, 0x0101010101010101n);
+  };
+}
 
 if (import.meta.main) {
   await cases[process.argv[2]]();

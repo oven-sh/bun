@@ -1955,12 +1955,10 @@ impl BlobExt for Blob {
                         .to_js_with_context(
                             global,
                             store.into_raw().cast::<c_void>(),
-                            Some(bun_ptr::cast_fn_ptr::<
+                            bun_ptr::cast_fn_ptr::<
                                 extern "C" fn(*mut c_void, RefPtr<Store>),
                                 unsafe extern "C" fn(*mut c_void, *mut c_void),
-                            >(
-                                blob_store_array_buffer_deallocator
-                            )),
+                            >(blob_store_array_buffer_deallocator),
                         )
                 }
             }

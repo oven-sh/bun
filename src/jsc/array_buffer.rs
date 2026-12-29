@@ -9,7 +9,8 @@ use crate::{
 
 /// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
 /// when a zero-copy ArrayBuffer/typed array backing store is collected.
-pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
+pub type JSTypedArrayBytesDeallocator = Option<BytesDeallocator>;
+pub type BytesDeallocator = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 // ──────────────────────────────────────────────────────────────────────────
 // ArrayBuffer
@@ -92,7 +93,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         ptr: *mut c_void,
         len: usize,
-        dealloc: JSTypedArrayBytesDeallocator,
+        dealloc: BytesDeallocator,
         ctx: *mut c_void,
     ) -> JSValue;
     fn Bun__makeTypedArrayWithBytesNoCopy(
@@ -100,7 +101,7 @@ unsafe extern "C" {
         ty: TypedArrayType,
         ptr: *mut c_void,
         len: usize,
-        dealloc: JSTypedArrayBytesDeallocator,
+        dealloc: BytesDeallocator,
         ctx: *mut c_void,
     ) -> JSValue;
     fn Bun__createTypedArrayForCopy(
@@ -336,22 +337,20 @@ impl ArrayBuffer {
 
     /// Hand this descriptor's bytes to JSC with a caller-supplied finalizer:
     /// `callback(self.ptr, deallocator)` runs exactly once on any thread,
-    /// when the returned object is collected or before this returns `Err`
-    /// (never, if `callback` is `None`).
+    /// when the returned object is collected or before this returns `Err`.
     ///
     /// # Safety
     ///
     /// `self.ptr` must be the live backing allocation of `self.byte_len`
     /// bytes and stay valid (including for writes) for the returned object's
-    /// entire lifetime: until `callback` runs, or indefinitely when
-    /// `callback` is `None`. `callback`, if `Some`, must be sound to invoke
+    /// entire lifetime: until `callback` runs. `callback` must be sound to invoke
     /// once with `(self.ptr, deallocator)`, and `deallocator` must remain
     /// valid until then.
     pub unsafe fn to_js_with_context(
         self,
         ctx: &JSGlobalObject,
         deallocator: *mut c_void,
-        callback: JSTypedArrayBytesDeallocator,
+        callback: BytesDeallocator,
     ) -> JsResult<JSValue> {
         if !self.value.is_empty() {
             return Ok(self.value);
@@ -820,23 +819,21 @@ impl TypedArrayType {
 /// adopts `ptr..ptr+len` as the backing store of the returned object and
 /// calls `deallocator(ptr, deallocator_context)` exactly once on any
 /// thread: when the object is collected, or before this returns `Err`
-/// (a `len` above `MAX_ARRAY_BUFFER_SIZE` is a RangeError). Never, if
-/// `deallocator` is `None`.
+/// (a `len` above `MAX_ARRAY_BUFFER_SIZE` is a RangeError).
 ///
 /// # Safety
 ///
 /// - `ptr` must be valid for reads and writes of `len` bytes (JS code can do
 ///   both through the returned object) for the returned object's entire
-///   lifetime: until the deallocator runs, or indefinitely when `deallocator`
-///   is `None`. `ptr` may be null only when `len == 0`.
-/// - `deallocator`, if `Some`, must be sound to call once with
+///   lifetime: until the deallocator runs. `ptr` may be null only when `len == 0`.
+/// - `deallocator` must be sound to call once with
 ///   `(ptr, deallocator_context)` on any thread, and `deallocator_context`
 ///   must remain valid until then.
 pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
     global: &JSGlobalObject,
     ptr: *mut c_void,
     len: usize,
-    deallocator: JSTypedArrayBytesDeallocator,
+    deallocator: BytesDeallocator,
     deallocator_context: *mut c_void,
 ) -> JsResult<JSValue> {
     crate::host_fn::from_js_host_call(global, || {
@@ -851,7 +848,7 @@ pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
 /// Wrap caller-provided bytes in a JS typed array of `array_type` without
 /// copying. JSC adopts `ptr..ptr+len` as the backing store of the returned
 /// object and calls `deallocator(ptr, deallocator_context)` on any thread
-/// when it is collected (never, if `deallocator` is `None`).
+/// when it is collected.
 ///
 /// # Safety
 ///
@@ -861,7 +858,7 @@ pub unsafe fn make_typed_array_with_bytes_no_copy(
     array_type: TypedArrayType,
     ptr: *mut c_void,
     len: usize,
-    deallocator: JSTypedArrayBytesDeallocator,
+    deallocator: BytesDeallocator,
     deallocator_context: *mut c_void,
 ) -> JsResult<JSValue> {
     crate::host_fn::from_js_host_call(global, || {

@@ -47,6 +47,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
+#include "OwnBytes.h"
 #include "BunJSThreads.h"
 #include "ErrorCode.h"
 #include "BunString.h"
@@ -156,7 +157,7 @@ static JSC::JSUint8Array* adoptSqliteBuffer(JSGlobalObject* globalObject, Sqlite
     if (!data || !len)
         return JSC::JSUint8Array::create(globalObject, structure, 0);
     auto buffer = ArrayBuffer::createFromBytes({ static_cast<uint8_t*>(data.release()), len },
-        createSharedTask<void(void*)>([](void* p) { sqlite3_free(p); }));
+        Bun::destructorForOwnBytes(createSharedTask<void(void*)>([](void* p) { sqlite3_free(p); })));
     return JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), 0, len);
 }
 

@@ -68,6 +68,32 @@ fn empty_object_expr() -> Expr {
     Expr::init(E::Object::default(), bun_ast::Loc { start: 0 })
 }
 
+/// Gives every value `loc` and clears the positions of closing brackets. For JSON that is printed as
+/// part of another file: the printer would take positions in the JSON text for ones in that file.
+pub fn set_locs(expr: &mut Expr, loc: bun_ast::Loc) {
+    expr.loc = loc;
+    match expr.data {
+        bun_ast::ExprData::EObject(mut object) => {
+            object.close_brace_loc = bun_ast::Loc::EMPTY;
+            for property in object.properties.iter_mut() {
+                if let Some(key) = &mut property.key {
+                    set_locs(key, loc);
+                }
+                if let Some(value) = &mut property.value {
+                    set_locs(value, loc);
+                }
+            }
+        }
+        bun_ast::ExprData::EArray(mut array) => {
+            array.close_bracket_loc = bun_ast::Loc::EMPTY;
+            for item in array.items.iter_mut() {
+                set_locs(item, loc);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
 pub struct ParsedJson {
     pub root: Expr,
@@ -487,6 +513,18 @@ pub fn parse_package_json_utf8(
         return Ok(empty_object_expr());
     }
     Ok(parse_classic(source, log, bump, PACKAGE_JSON_OPTS, false)?.root)
+}
+
+/// Before a package.json is printed again: the parsers stop behind the value, so what follows a `}` too many would be lost.
+pub fn expect_end_after_package_json(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+) -> crate::Result<()> {
+    const OPTS: JSONOptions = JSONOptions {
+        json_warn_duplicate_keys: false,
+        ..PACKAGE_JSON_OPTS
+    };
+    parse_to_rows(source, log, OPTS, true).map(drop)
 }
 
 #[derive(Default)]

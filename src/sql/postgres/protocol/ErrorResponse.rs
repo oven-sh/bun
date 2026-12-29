@@ -19,6 +19,13 @@ impl ErrorResponse {
         Ok(Self::default())
     }
 
+    /// Refuses what `decode_internal` refuses, and copies no field.
+    pub fn skip(reader: &NewReader<'_>) -> Result<(), AnyPostgresError> {
+        let mut remaining_bytes = reader.body_length()?;
+        while FieldMessage::next_in_list(reader, &mut remaining_bytes)?.is_some() {}
+        Ok(())
+    }
+
     fn has_code(&self, sqlstate: &[u8]) -> bool {
         self.messages
             .iter()

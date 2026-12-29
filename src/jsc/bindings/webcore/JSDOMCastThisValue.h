@@ -34,12 +34,6 @@
 
 namespace WebCore {
 
-enum class CastedThisErrorBehavior : uint8_t {
-    Throw,
-    RejectPromise,
-    Assert,
-};
-
 template<class JSClass>
 JSClass* castThisValue(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue thisValue)
 {

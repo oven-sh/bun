@@ -92,11 +92,11 @@ void NodeVMSyntheticModule::createModuleRecord(JSGlobalObject* globalObject)
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSModuleLoader* loader = moduleLoader(globalObject);
+    JSGlobalObject* realm = moduleRealm(globalObject);
     RETURN_IF_EXCEPTION(scope, void());
     // The source type only feeds AbstractModuleRecord::moduleType(), which the loader attaches to
     // errors as the failing module's kind; a vm.SyntheticModule is a JavaScript module in that sense.
-    SyntheticModuleRecord* moduleRecord = SyntheticModuleRecord::create(globalObject, vm, globalObject->syntheticModuleRecordStructure(), loader, Identifier::fromString(vm, identifier()), SourceProviderSourceType::Module);
+    SyntheticModuleRecord* moduleRecord = SyntheticModuleRecord::create(globalObject, vm, globalObject->syntheticModuleRecordStructure(), realm->moduleLoader(), Identifier::fromString(vm, identifier()), SourceProviderSourceType::Module);
     RETURN_IF_EXCEPTION(scope, void());
 
     m_moduleRecord.set(vm, this, moduleRecord);

@@ -312,7 +312,7 @@ pub(crate) mod reader {
 
 pub(crate) fn ptr(global_this: &JSGlobalObject, _: JSValue, arguments: &[JSValue]) -> JSValue {
     match *arguments {
-        [] => ptr_(global_this, JSValue::ZERO, None),
+        [] => ptr_(global_this, JSValue::UNDEFINED, None),
         [value] => ptr_(global_this, value, None),
         [value, byte_offset, ..] => ptr_(global_this, value, Some(byte_offset)),
     }

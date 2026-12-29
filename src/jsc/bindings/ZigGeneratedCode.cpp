@@ -1,5 +1,7 @@
 #include "root.h"
 #include "headers.h"
+#include "BunClientData.h"
+#include "FFIPointerRoots.h"
 #include "RemovableFeatures.h"
 
 using namespace JSC;
@@ -10,7 +12,11 @@ using namespace WebCore;
 JSC_DEFINE_HOST_FUNCTION(FFI__ptr__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, FFI__ptr__slowpathWrapper);
-    return FFI__ptr__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
+    auto& vm = JSC::getVM(globalObject);
+    JSC::EncodedJSValue address = FFI__ptr__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
+    if (JSValue::decode(address).isNumber())
+        WebCore::clientData(vm)->ffiPointerRoots(vm).add(frame->uncheckedArgument(0).asCell(), frame);
+    return address;
 }
 
 extern "C" void FFI__ptr__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)

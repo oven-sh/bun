@@ -2843,8 +2843,10 @@ pub mod bv2_impl {
             })?;
             let mut task = Box::new(ParseTask::init(result, path, source_index, self));
             task.loader = Some(loader);
-            task.is_entry_point = is_entry_point;
-            task.is_extra_entry_point = matches!((slot, self.main_entry_point_slot), (Some(slot), Some(main)) if slot > main);
+            task.entry_point = is_entry_point.then_some(match (slot, self.main_entry_point_slot) {
+                (Some(slot), Some(main)) if slot > main => parse_task::EntryPointRole::Extra,
+                _ => parse_task::EntryPointRole::Regular,
+            });
             task.known_target = target;
             task.jsx.development = self
                 .transpiler_for_target(target)
@@ -3230,7 +3232,7 @@ pub mod bv2_impl {
         /// An onLoad plugin made something else of an HTML entry point: it is no page. See `target_of_entry_point`.
         fn build_entry_point_for_main_target(&mut self, task: &mut ParseTask<'_>) {
             let main_target = self.transpiler.options.target;
-            if !task.is_entry_point
+            if task.entry_point.is_none()
                 || self.framework.is_some()
                 || self.dev_server.is_some()
                 || task.known_target != Target::Browser

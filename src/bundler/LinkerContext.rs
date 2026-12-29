@@ -628,7 +628,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
-    /// In an executable only an extra entry point still reads `import.meta.main`: see `ParseTask::is_extra_entry_point`.
+    /// In an executable only an extra entry point still reads `import.meta.main`: see `EntryPointRole::Extra`.
     fn import_meta_main(&self, source_index: Index, chunk: &Chunk) -> js_printer::ImportMetaMain {
         use js_printer::ImportMetaMain;
         if !self.options.compile_mode.is_executable() {

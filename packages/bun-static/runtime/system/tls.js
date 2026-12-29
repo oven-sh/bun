@@ -37,13 +37,11 @@ const realClass = () => $engineNative("SecureContext.bind.ts:SecureContext");
 /** The options as they were when they gave the settings. Their lists and bytes may have changed since, and so may the defaults. */
 function asBuilt(options, settings) {
   if (isSame(settingsOf($optionsIn(options), true), settings)) return options;
-  let [ca, key, cert, crl, passphrase, ciphers] = settings;
-  if (defaults.ca && !settings[NAMES.indexOf("caFile")])
-    ca ??= [...defaultKinds(), "openssl"].flatMap(kind => $sys.knownAuthorities(kind));
-  if (defaults.ciphers !== undefined) ciphers ??= $sys.tlsDefaultCiphers();
+  const [ca, key, cert, crl, passphrase, ciphers] = settings;
   const minVersion = settings[NAMES.indexOf("minVersion")];
   return { __proto__: options, ca, key, cert, crl, passphrase, ciphers, minVersion };
 }
+const usesDefaultCA = settings => settings[settings.length - 1];
 const CONTENTS = ["ca", "cert", "key"];
 const pathsOf = settings => CONTENTS.map(name => settings[NAMES.indexOf(name + "File")]);
 /** Many contexts name the same few files, and share their texts. */
@@ -104,8 +102,12 @@ class SecureContext {
   }
   #makeReal() {
     let options = this.#built ? asBuilt(this.#options, this.#built.settings) : this.#options;
+    const isCurrent = options === this.#options;
     if (this.#files) options = withFirstFiles(options, this.#built.settings, this.#files);
-    const real = realClass()[this.#isPrivate ? "createPrivate" : "intern"](options);
+    // Naming the earlier defaults would not do. Named ciphers override those of a server, and named authorities are announced.
+    const real = isCurrent
+      ? realClass()[this.#isPrivate ? "createPrivate" : "intern"](options)
+      : $prelude.engine("copySecureContext", options, this.#isPrivate, usesDefaultCA(this.#built.settings));
     for (const [name, value] of this.#changes) real[name](value);
     if (this.#isPrivate && this.#built) $prelude.engine("followContext", real, SecureContext.#follow);
     return real;

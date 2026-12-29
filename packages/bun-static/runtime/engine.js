@@ -3647,6 +3647,7 @@ function bridge(roots, units, open) {
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
+      copySecureContext: binding.copySecureContext,
       addLoader: (_, extension, load) => void (getBuiltinModule("module")._extensions[extension] = load),
       moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,

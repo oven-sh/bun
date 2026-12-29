@@ -89,10 +89,47 @@ async function tryAll(start) {
 }
 
 const portOf = async server => (await once(server.listen(0, host).unref(), "listening"), server.address().port);
+const listenInEngine = give =>
+  portOf(runInThisContext(`give => process.getBuiltinModule("net").createServer(give)`)(give));
 const CASES = {
-  accepted() {
-    const create = runInThisContext(`give => process.getBuiltinModule("net").createServer(give)`);
-    return tryAll(give => portOf(create(give)));
+  accepted: () => tryAll(listenInEngine),
+  /** The context for a name has no ciphers of its own, so the server's hold, whatever the default has become. */
+  async laterCiphers() {
+    const [allowed, refused] = [256, 128].map(bits => `ECDHE+AES${bits}+AESGCM`);
+    const context = tls.createSecureContext(second);
+    const servers = [undefined, (_, done) => done(null, context)].map(SNICallback =>
+      SERVERS.tls({ ...identity, ciphers: allowed, SNICallback }),
+    );
+    servers[0].addContext("a.test", second);
+    servers.push(SERVERS.tls(identity));
+    for (const list of [allowed, "TLS_AES_256_GCM_SHA384"]) {
+      tls.DEFAULT_CIPHERS = list;
+      servers.push(SERVERS.tls(identity));
+    }
+    tls.DEFAULT_CIPHERS = refused;
+    for (const server of servers) {
+      const port = await listenInEngine(socket => server.emit("connection", socket));
+      for (const ciphers of [allowed, refused]) log(ciphers, await ask({ port, ciphers, maxVersion: "TLSv1.2" }));
+    }
+  },
+  /** A request for a certificate only lists the authorities that the options name. */
+  async laterAuthorities() {
+    const create = ca => SERVERS.tls({ ...identity, ca, requestCert: true, rejectUnauthorized: false });
+    const many = [root, ...tls.rootCertificates];
+    const servers = [create(), create(many)];
+    tls.setDefaultCACertificates(many);
+    servers.push(create());
+    tls.setDefaultCACertificates([other]);
+    for (const server of servers) {
+      const far = await listenInEngine(socket => server.emit("connection", socket));
+      let size = 0;
+      const relay = net.createServer(near => {
+        const socket = net.connect(far, host).on("data", data => (size += data.length));
+        near.on("error", nothing).pipe(socket.on("error", nothing)).pipe(near);
+      });
+      const port = await portOf(relay);
+      log(...(await Promise.all([outcomeOf(server), ask({ port, ...identity })])), size > 8000);
+    }
   },
   async received() {
     if (process.send) {

@@ -535,6 +535,9 @@ public:
             // `const f = () => {}` and `{ f: () => {} }` only have an ecmaName().
             if (nameToUse.isEmpty() && !fn->isHostFunction())
                 nameToUse = fn->jsExecutable()->ecmaName().string();
+            // That of an anonymous default export is private. With threads, no JSString may hold a SymbolImpl.
+            if (JSC::threadsEnabled() && nameToUse.impl() && nameToUse.impl()->isSymbol()) [[unlikely]]
+                nameToUse = StringView(nameToUse).toString();
             // `{ [symbol]() {} }` only has the `name` property.
             if (nameToUse.isEmpty()) {
                 useNameProperty(fn);

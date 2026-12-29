@@ -278,6 +278,8 @@ Reading, writing, adding or deleting one of an object's own properties is a sing
 
 Reading an inherited property takes several steps: look in the object, get its prototype, look there, and so on. The read always finds a property that stays on one prototype, as long as the chain up to that prototype stays the same. It can miss a property if another thread adds it to the object and then deletes it from the prototype, or replaces the prototype.
 
+On ARM64, plain reads of different elements of an array, or of an element and its `length`, can happen out of order, as with a `SharedArrayBuffer`. While another thread calls a method such as `shift()` or `reverse()`, one read can see the array after the call and the next can see it before. A single element never goes back to an older value. A read that races with the call can return `undefined`, but never memory from outside the array. Hold a `Lock` if several reads have to agree.
+
 `array.at()` with a negative index is two reads, like `array[array.length - 1]`. If another thread shortens the array in between, it can return `undefined`.
 
 `Buffer.from(array)`, `typedArray.set(array)`, `fn.apply(null, array)` and most copies of an `Array` subclass aren't snapshots: if another thread changes the array meanwhile, they can mix old and new elements or end in padding, so hold a `Lock`.
@@ -933,6 +935,8 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 `beforeExit` can fire more than once in a program that has started threads, for example if an unref'd child process of a thread that has ended exits at that moment. Use `process.once()` for a listener that must run only once.
 
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
+
+On macOS, the `"system"` DNS backend of a `Thread` is `getaddrinfo()` on a thread pool, which reports a `ttl` of 0. With threads enabled, `Bun.connect()` and `WebSocket` resolve names that way on every thread.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
 

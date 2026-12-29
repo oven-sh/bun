@@ -2467,13 +2467,10 @@ impl VirtualMachine {
         if kind != Teardown::MainThreadExit {
             self.uws_loop().port().stop_exit_handlers();
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
         crate::js_threads::seats::visit_others_that_poll(&mut || {
-            #[cfg(windows)]
-            {
-                self.uws_loop().port().set_thread_exiting();
-                self.uws_loop().port().stop_exit_handlers();
-            }
+            self.uws_loop().port().set_thread_exiting();
+            self.uws_loop().port().stop_exit_handlers();
             result = result.and((hooks.stop_dns_for_vm_teardown)());
         });
         let _ = kind;

@@ -1063,6 +1063,42 @@ Read `errno` right after the call that sets it, because whatever runs in between
 
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads. With `BUN_JSC_useJSThreads=1`, their configuration files load whole packages instead of only the parts that they use, which is slower.
 
+### Freeing native memory
+
+A deallocator that you pass to `toArrayBuffer()` or `toBuffer()` of `bun:ffi` can run on any thread, even while another thread is in a call to the same library. Any thread that allocates can cause that, including one that never uses the library.
+
+- It must be thread-safe, or it can crash the process.
+- It must not wait for a lock that a call to the library can hold. All JavaScript is paused while the garbage collector runs it, so every thread would wait for that call, and forever if the call invokes a `JSCallback`.
+
+`free()` of the C library meets both rules. If your function doesn't, pass no deallocator, and call it from a `FinalizationRegistry`:
+
+```ts adopt.ts icon="/icons/typescript.svg"
+import { toArrayBuffer, type Pointer } from "bun:ffi";
+import { release } from "./library";
+
+// If the library isn't thread-safe, hold this around every call to it.
+export const lock = new Lock();
+
+const unused: Pointer[] = [];
+const registry = new FinalizationRegistry<Pointer>(pointer => {
+  if (unused.push(pointer) === 1) lock.asyncHold(() => unused.splice(0).forEach(pointer => release(pointer)));
+});
+
+export function adopt(pointer: Pointer, byteLength: number) {
+  const buffer = toArrayBuffer(pointer, 0, byteLength);
+  registry.register(buffer, pointer);
+  return buffer;
+}
+```
+
+- The callback runs on the event loop of the thread that created the registry, here the one that first imports the module. Nothing is freed while that thread blocks or keeps computing, and it waits if `release()` takes a lock of the library's own.
+- If that `Thread` ends first, the buffers stay valid, and the main thread runs the callback from then on. In a `Worker`, the worker's own thread does, and memory that is still registered when the worker ends is never freed.
+- Keep the registry reachable. If it's collected, such as when only an ended thread referred to it, the memory is never freed.
+- Don't transfer the buffer, or its memory is freed while the new buffer uses it. `transfer()` and transfer lists do that, and so do `enqueue()` and `read(view)` of a `ReadableStream` with `type: "bytes"`. Give them a copy: `new Uint8Array(buffer).slice()`, or its `.buffer`.
+- With `toBuffer()`, register the result's `.buffer`, which its slices share.
+
+A native addon's finalizers run on the thread that loaded the addon. The exception is the finalizer of `node_api_create_external_sharedarraybuffer()`, which can run on any thread.
+
 ### PostgreSQL and MySQL
 
 `Bun.sql` has a separate pool on each thread that uses it, with up to 10 connections by default. **A thread for each request can use up the database's connections**, and then queries fail for its other clients too. A `new SQL()` client is kept to the thread that created it.

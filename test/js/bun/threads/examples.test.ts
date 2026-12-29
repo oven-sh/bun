@@ -130,3 +130,53 @@ test("mapOnThreads() of the documentation", async () => {
   expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
   expect(await run(executable, String(dir))).toEqual(expected);
 }, 120_000);
+
+test("adopt() of the documentation", async () => {
+  const docs = await Bun.file(join(import.meta.dir, "../../../../docs/runtime/threads.mdx")).text();
+  using dir = tempDir("threads-examples", {
+    "adopt.ts": /```ts adopt\.ts .*([^]*?)```/.exec(docs)![1],
+    "library.ts": `export const hooks = { release(pointer: number) {} };
+      export const release = (pointer: number) => hooks.release(pointer);`,
+    "main.ts": `import { ptr } from "bun:ffi";
+      import { hooks } from "./library";
+      const memory = Uint8Array.from({ length: 400 }, (_, i) => i).buffer;
+      const views: Uint8Array[] = [];
+      const dropped = new Set<number>();
+      const mistakes = new Set<string>();
+      const releasedBy = new Set<string>();
+      async function dropSome() {
+        for (let i = 0; i < 100; i++) dropped.add(ptr(memory, --views.length));
+        for (let i = 0; i < 100 && dropped.size > 20; i++) {
+          await new Thread(() => Bun.gc(true)).asyncJoin();
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        if (dropped.size > 20) mistakes.add("not released");
+      }
+      await new Thread(async () => {
+        const creator = Thread.current;
+        const { adopt, lock } = await import("./adopt");
+        hooks.release = pointer => {
+          if (!dropped.delete(pointer)) mistakes.add("in use or released twice");
+          try {
+            lock.hold(() => mistakes.add("without the lock"));
+          } catch (error) {
+            if (!String(error).includes("not recursive")) throw error;
+          }
+          releasedBy.add(Thread.current === creator ? "creator" : Thread.current.id ? "other" : "main");
+        };
+        for (let i = 0; i < 400; i++) views.push(new Uint8Array(adopt(ptr(memory, i), 1)));
+        await dropSome();
+      }).asyncJoin();
+      await dropSome();
+      await dropSome();
+      const kept = views.filter((view, i) => String(view) === String(i)).length;
+      console.log(JSON.stringify({ releasedBy: [...releasedBy], mistakes: [...mistakes], kept }));`,
+  });
+  const source = join(String(dir), "main.ts");
+  const executable = join(String(dir), isWindows ? "adopt.exe" : "adopt");
+  const stdout = JSON.stringify({ releasedBy: ["creator", "main"], mistakes: [], kept: 100 });
+  const expected = { stdout, stderr: "", exitCode: 0 };
+  expect(await run(bunExe(), "--useJSThreads", source)).toEqual(expected);
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual(expected);
+}, 120_000);

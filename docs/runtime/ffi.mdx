@@ -474,6 +474,8 @@ To track when a `TypedArray` is no longer in use from JavaScript, use a [Finaliz
 
 To track when a `TypedArray` is no longer in use from C or FFI, pass a callback and an optional context pointer to `toArrayBuffer` or `toBuffer`. Bun calls the callback later, once the garbage collector frees the underlying `ArrayBuffer` JavaScript object. The callback may run on a garbage-collector thread rather than the JavaScript thread, so it must not call back into JavaScript or assume thread-local state.
 
+In a program that uses [threads](/runtime/threads), the callback can run while another thread is in a call to the same library. It must be thread-safe, and must not wait for a lock that such a call can hold. Otherwise, pass no callback, and [free the memory under a `Lock` from a `FinalizationRegistry`](/runtime/threads#freeing-native-memory).
+
 The expected signature is the same as in [JavaScriptCore's C API](https://developer.apple.com/documentation/javascriptcore/jstypedarraybytesdeallocator?language=objc):
 
 ```c

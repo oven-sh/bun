@@ -786,6 +786,12 @@ declare module "bun:ffi" {
    * pointer, or reading past the end of the memory it points to, can crash
    * the program or cause undefined behavior.
    *
+   * With threads, a deallocator passed after `byteLength` can run while another
+   * thread is in a call to the same library. It must be thread-safe, and must not
+   * wait for a lock that such a call can hold. Otherwise, pass none, and free the
+   * memory under a `Lock` by registering the result's `.buffer` with a
+   * [`FinalizationRegistry`](https://bun.com/docs/runtime/threads#freeing-native-memory).
+   *
    * @param ptr The memory address to read
    * @param byteOffset bytes to skip before reading
    * @param byteLength bytes to read
@@ -800,6 +806,12 @@ declare module "bun:ffi" {
    * Bun catches some invalid pointers, but not all. Passing an invalid
    * pointer, or reading past the end of the memory it points to, can crash
    * the program or cause undefined behavior.
+   *
+   * With threads, a deallocator passed after `byteLength` can run while another
+   * thread is in a call to the same library. It must be thread-safe, and must not
+   * wait for a lock that such a call can hold. Otherwise, pass none, and free the
+   * memory under a `Lock` by registering the result with a
+   * [`FinalizationRegistry`](https://bun.com/docs/runtime/threads#freeing-native-memory).
    *
    * @param ptr The memory address to read
    * @param byteOffset bytes to skip before reading

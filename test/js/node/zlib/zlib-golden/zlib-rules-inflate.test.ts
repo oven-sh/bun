@@ -448,8 +448,8 @@ describe("a zlib stream", () => {
     }
   });
 
-  // Node.js does not insist on it: https://github.com/oven-sh/bun/issues/44428
-  test.each([undefined, 0, 15])("keeps to the window in its header, with windowBits %p", windowBits => {
+  // https://github.com/oven-sh/bun/issues/44428
+  test.each([undefined, 0, 9, 15])("may go beyond the window in its header, with windowBits %p", windowBits => {
     const data = input("noise", 600);
     for (const tail of tails) {
       const stream = (distance: number) => {
@@ -457,8 +457,20 @@ describe("a zlib stream", () => {
         return inZlib(bits.end(), concat(data, data.subarray(-distance).subarray(0, 3), tail), 9);
       };
       expect(inflate("Inflate", [stream(512)], { windowBits }).error).toBeUndefined();
-      expect(inflate("Inflate", [stream(513)], { windowBits }).error).toBe(tooFar);
+      expect(inflate("Inflate", [stream(513)], { windowBits }).error).toBeUndefined();
+      // What is kept from one write to the next.
+      const bytes = [...stream(513)].map(byte => Buffer.of(byte));
+      expect(inflate("Inflate", bytes, { windowBits }).error).toBe(windowBits === 15 ? undefined : tooFar);
+      expect(inflate("Inflate", [stream(601)], { windowBits }).error).toBe(tooFar);
     }
+  });
+
+  test("may go beyond the window in its header, in one call", () => {
+    const data = input("noise", 20000);
+    const stream = zlib.deflateSync(concat(data, data)).fill(Buffer.of(0x18, 0x19), 0, 2);
+    expect(zlib.inflateSync(stream)).toEqual(concat(data, data));
+    expect(zlib.inflateSync(stream, { chunkSize: 40000 })).toEqual(concat(data, data));
+    expect(() => zlib.inflateSync(stream, {})).toThrow("invalid distance too far back");
   });
 
   test("is not a gzip stream", () => {

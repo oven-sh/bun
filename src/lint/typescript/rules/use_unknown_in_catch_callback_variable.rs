@@ -80,9 +80,9 @@ fn is_flaggable_handler_type(ty: Type) -> bool {
 
 /// tsgolint only replaces the type. typescript-eslint replaces the annotation, starting at its colon.
 fn replace_type_annotation<'a>(fixer: Fixer<'a>, ty: TypeNode<'a>, unknown: &str) -> Fix {
-    match fixer.file().language().is_oxlint {
-        true => fixer.replace(ty.outer_span(), unknown),
-        false => fixer.replace(ty.annotation_span(), [": ", unknown].concat()),
+    match fixer.file().language().tool() {
+        Tool::Oxlint => fixer.replace(ty.outer_span(), unknown),
+        Tool::Eslint => fixer.replace(ty.annotation_span(), [": ", unknown].concat()),
     }
 }
 
@@ -111,9 +111,11 @@ fn report<'a>(argument: Func<'a>, info: PromiseMethod, cx: &Cx<'a, UseUnknownInC
             let file = fixer.file();
             // tsgolint only treats `a => b`, where the `=>` follows the parameter, as having no parentheses.
             // `(a,) => b` has them.
-            let is_parenless = match file.language().is_oxlint {
-                true => argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start),
-                false => argument.is_arrow() && is_parenless_arrow_function(argument),
+            let is_parenless = match file.language().tool() {
+                Tool::Oxlint => {
+                    argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start)
+                }
+                Tool::Eslint => argument.is_arrow() && is_parenless_arrow_function(argument),
             };
             if is_parenless {
                 return vec![fixer.insert_before(inner, "("), fixer.insert_after(inner, ": unknown)")];
@@ -137,7 +139,7 @@ fn check_call<'a>(node: Expr<'a>, cx: &Cx<'a, UseUnknownInCatchCallbackVariable>
     let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = callee.kind() else {
         return;
     };
-    let is_oxlint = callee.file().language().is_oxlint;
+    let is_oxlint = callee.file().language().is_oxlint();
     // `(a?.catch)(..)` calls a `ChainExpression`.
     if callee.is_chain_root() {
         return;

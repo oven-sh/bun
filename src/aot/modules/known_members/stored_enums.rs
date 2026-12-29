@@ -6,6 +6,7 @@ use bun_sema::hir::{
 };
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 
 use super::{
     FileRow, KnownMemberValues, KnownObjects, StoredSiteAnswer, find_parent, is_enum, is_read,
@@ -468,7 +469,7 @@ fn list_references(files: &Files<'_>, file: FileId) -> Vec<(SymbolId, ExprId)> {
             Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => None,
         })
         .collect();
-    references.sort_unstable_by_key(|it| (it.0.0, it.1.0));
+    references.sort_numbers();
     references
 }
 

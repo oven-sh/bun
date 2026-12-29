@@ -58,9 +58,11 @@ extern "system" fn on_control_event(event: DWORD) -> BOOL {
         w::CTRL_CLOSE_EVENT if try_raise_signal(SIGHUP) => loop {
             std::thread::park();
         },
+        w::CTRL_CLOSE_EVENT => false,
         _ => return FALSE,
     };
     if !is_handled {
+        bun_core::unfinished_file::remove_unfinished_files();
         bun_core::output::source::stdio::restore();
     }
     is_handled.into()

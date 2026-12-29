@@ -19,9 +19,11 @@
 // diff-match-patch is Copyright 2018 The diff-match-patch Authors,
 // licensed under the Apache License, Version 2.0.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod bit_rows;
 mod bits;
-mod lines;
+mod follow;
 #[cfg(test)]
 #[path = "../parsers/native_test_shims.rs"]
 mod native_test_shims;
@@ -36,6 +38,7 @@ use bits::{Bits, Level, Pass, STRIP};
 use bun_core::strings::{
     count_char, index_of, index_of_char_usize as index_of_char, last_index_of_char,
 };
+use bun_core::{bytes_at, slice_as_bytes};
 use bun_wyhash::hash as hash_bytes;
 
 /// `a[a_lo..a_hi]` was replaced by `b[b_lo..b_hi]`. Either range may be empty
@@ -147,6 +150,23 @@ fn index_of_by_start(hay: &[u8], needle: &[u8]) -> Option<usize> {
 impl Elem for u32 {
     const ANCHORED: bool = true;
     #[inline]
+    fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+        // Most runs are shorter, and end before a comparison of blocks pays off.
+        const SHORT_RUN: usize = 8;
+        #[inline(never)]
+        fn by_blocks(a: &[u32], b: &[u32]) -> usize {
+            u8::common_prefix(slice_as_bytes(a), slice_as_bytes(b)) / size_of::<u32>()
+        }
+        let (n, mut same) = (a.len().min(b.len()).min(SHORT_RUN), 0);
+        while same < n && a[same] == b[same] {
+            same += 1;
+        }
+        match same {
+            SHORT_RUN => by_blocks(a, b),
+            same => same,
+        }
+    }
+    #[inline]
     fn id(self) -> usize {
         self as usize
     }
@@ -198,8 +218,7 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, i)) ^ u64::from_le_bytes(bytes_at(b, i));
             if x != 0 {
                 return i + (x.trailing_zeros() / 8) as usize;
             }
@@ -219,8 +238,8 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[n - i - 8..n - i].try_into().unwrap())
-                ^ u64::from_le_bytes(b[n - i - 8..n - i].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, n - i - 8))
+                ^ u64::from_le_bytes(bytes_at(b, n - i - 8));
             if x != 0 {
                 return i + (x.leading_zeros() / 8) as usize;
             }
@@ -1393,6 +1412,9 @@ fn half_match_around<T: Elem>(
     (best.0.len() * 2 >= long.len()).then_some(best)
 }
 
+/// As many marks as are compared at once.
+const UNCHANGED: [bool; 16] = [false; 16];
+
 /// Collects maximal runs of changed elements into hunks. `changed_a` and
 /// `changed_b` must have the same number of unchanged elements.
 fn hunks_from_changed<T: Elem>(
@@ -1406,8 +1428,14 @@ fn hunks_from_changed<T: Elem>(
     let (mut i, mut j) = (0usize, 0usize);
     while i < n || j < m {
         if i < n && j < m && !changed_a[i] && !changed_b[j] {
-            i += 1;
-            j += 1;
+            while changed_a[i..].starts_with(&UNCHANGED) && changed_b[j..].starts_with(&UNCHANGED) {
+                i += UNCHANGED.len();
+                j += UNCHANGED.len();
+            }
+            while i < n && j < m && !changed_a[i] && !changed_b[j] {
+                i += 1;
+                j += 1;
+            }
             continue;
         }
         let (a_lo, b_lo) = (i, j);
@@ -1696,8 +1724,8 @@ fn diff_shared_tokens(
     }
     let mut changed = vec![false; na + nb];
     let (changed_a, changed_b) = changed.split_at_mut(na);
-    let ra = without_unshared(ta, changed_a, &occurs, 1);
-    let rb = without_unshared(tb, changed_b, &occurs, 0);
+    let ra = without_unshared(ta, changed_a, &occurs, Input::B);
+    let rb = without_unshared(tb, changed_b, &occurs, Input::A);
     drop(occurs);
 
     // A token that survives does so on both sides.
@@ -1708,10 +1736,17 @@ fn diff_shared_tokens(
         // The tokens that are not marked yet are the ones that were searched, in order.
         for (changed, rchanged) in [(&mut *changed_a, rchanged_a), (&mut *changed_b, rchanged_b)] {
             let mut at = 0;
-            for c in changed {
-                let survived = !*c;
-                *c |= rchanged.get(at) == Some(&true);
-                at += usize::from(survived);
+            for block in changed.chunks_mut(UNCHANGED.len()) {
+                if *block == UNCHANGED {
+                    block.copy_from_slice(&rchanged[at..at + UNCHANGED.len()]);
+                    at += UNCHANGED.len();
+                } else if *block != [true; UNCHANGED.len()] {
+                    for c in block {
+                        let survived = !*c;
+                        *c |= rchanged.get(at) == Some(&true);
+                        at += usize::from(survived);
+                    }
+                }
             }
         }
     }
@@ -1721,26 +1756,43 @@ fn diff_shared_tokens(
     hunks
 }
 
+#[derive(Clone, Copy)]
+enum Input {
+    A,
+    B,
+}
+
 /// `tokens` without those that do not occur on side `other`, which are marked in `changed`.
+#[inline(never)]
 fn without_unshared<'a>(
     tokens: &'a [u32],
     changed: &mut [bool],
     occurs: &[[bool; 2]],
-    other: usize,
+    other: Input,
 ) -> Cow<'a, [u32]> {
-    let mut kept = 0;
-    for (&t, changed) in tokens.iter().zip(&mut *changed) {
-        *changed = !occurs[t as usize][other];
-        kept += usize::from(!*changed);
-    }
-    if kept == tokens.len() {
+    let other = other as usize;
+    if occurs.iter().all(|it| it[other] || !it[1 - other]) {
         return Cow::Borrowed(tokens);
     }
+    for (&t, changed) in tokens.iter().zip(&mut *changed) {
+        *changed = !occurs[t as usize][other];
+    }
+    const BLOCK: usize = UNCHANGED.len();
+    // A sum as wide as a mark fills the lanes of a vector.
+    let count = |part: &[bool]| usize::from(part.iter().map(|&it| u8::from(!it)).sum::<u8>());
+    let kept = changed.chunks(1 << 7).map(count).sum();
     let (mut rest, mut len) = (vec![0; kept], 0);
-    for (&t, &changed) in tokens.iter().zip(&*changed) {
-        let Some(slot) = rest.get_mut(len) else { break };
-        *slot = t;
-        len += usize::from(!changed);
+    for (tokens, changed) in tokens.chunks(BLOCK).zip(changed.chunks(BLOCK)) {
+        if *changed == UNCHANGED {
+            rest[len..len + BLOCK].copy_from_slice(tokens);
+            len += BLOCK;
+        } else if *changed != [true; BLOCK] {
+            for (&t, &changed) in tokens.iter().zip(changed) {
+                let Some(slot) = rest.get_mut(len) else { break };
+                *slot = t;
+                len += usize::from(!changed);
+            }
+        }
     }
     Cow::Owned(rest)
 }
@@ -1942,9 +1994,8 @@ impl CharDiff {
         };
         if ma.is_empty() || mb.is_empty() {
             hunks.push(whole);
-        } else if let Some((long_is_a, at)) = contains(ma, mb) {
+        } else if let Some((ga, gb)) = contains(ma, mb) {
             // The shorter side appears verbatim inside the longer one.
-            let (ga, gb) = if long_is_a { (at, 0) } else { (0, at) };
             let common = ma.len().min(mb.len());
             push_nonempty(
                 hunks,
@@ -2001,12 +2052,12 @@ fn push_nonempty(hunks: &mut Vec<Hunk>, h: Hunk) {
     }
 }
 
-/// If the shorter of `a`/`b` occurs inside the longer: (longer is a, offset).
-fn contains(a: &[u8], b: &[u8]) -> Option<(bool, usize)> {
+/// If the shorter of `a`/`b` occurs inside the longer: where it starts in `a` and in `b`.
+fn contains(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
     if a.len() >= b.len() {
-        index_of_by_start(a, b).map(|i| (true, i))
+        index_of_by_start(a, b).map(|i| (i, 0))
     } else {
-        index_of_by_start(b, a).map(|i| (false, i))
+        index_of_by_start(b, a).map(|i| (0, i))
     }
 }
 
@@ -2402,12 +2453,10 @@ fn cleanup_semantic_lossless(hunks: &mut Vec<Hunk>, a: &[u8], b: &[u8]) {
 
 /// Scores how good a boundary between `one` and `two` is; 6 (best) to 0.
 fn semantic_score(one: &[u8], two: &[u8]) -> u32 {
-    if one.is_empty() || two.is_empty() {
+    let (Some(&char1), Some(&char2)) = (one.last(), two.first()) else {
         // Edges are the best.
         return 6;
-    }
-    let char1 = one[one.len() - 1];
-    let char2 = two[0];
+    };
     let non_alphanumeric1 = !char1.is_ascii_alphanumeric();
     let non_alphanumeric2 = !char2.is_ascii_alphanumeric();
     let whitespace1 = non_alphanumeric1 && char1.is_ascii_whitespace();

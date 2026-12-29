@@ -7,7 +7,7 @@ use super::declaration_kinds::{
 use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::namespace_exports::is_block_binding;
 use super::{BindingKind, EarlyRedeclaration, FunctionFlags, ParameterVarCopy};
-use crate::atom::Atom;
+use crate::atom::{Atom, known};
 use crate::bind::{Decl, ScopeId, ScopeKind, SymFlags, SymbolId};
 use crate::hir::*;
 use crate::util::SharedSort;
@@ -138,7 +138,7 @@ impl Declarations<'_, '_> {
             (Some(Decl::ImportDefault(default)), Decl::ImportNamespace(star)) if default == star
         );
         let is_import = |first: &Declaration| first.kind == DeclarationKind::Import;
-        !self.hir.is_js
+        !self.hir.is_js()
             && matches!(
                 later.kind,
                 DeclarationKind::Import | DeclarationKind::ImportEquals
@@ -347,7 +347,7 @@ impl Declarations<'_, '_> {
         declarations.declared_symbols.push((key, target));
     }
 
-    fn has_body_variables(&self, scope: ScopeId) -> bool {
+    pub(super) fn has_body_variables(&self, scope: ScopeId) -> bool {
         matches!(self.bound.scopes[scope.idx()].kind, ScopeKind::Fn(f)
             if self.bound.runtime.function_flags[f.idx()]
                 .contains(FunctionFlags::HAS_PARAMETER_EXPRESSIONS)
@@ -393,7 +393,7 @@ impl Declarations<'_, '_> {
             | (_, Kind::NoBinding | Kind::ImplicitBlockFunction | Kind::BlockScopedRequire) => {
                 Conflict::No
             }
-            (Kind::Import, _) | (_, Kind::Import) if !self.hir.is_js => Conflict::No,
+            (Kind::Import, _) | (_, Kind::Import) if !self.hir.is_js() => Conflict::No,
             (Kind::Enum | Kind::Namespace, Kind::Enum | Kind::Namespace) => Conflict::No,
             (_, Kind::Namespace) if self.is_written_above_namespace(earlier.decl, later.decl) => {
                 Conflict::No
@@ -417,7 +417,7 @@ impl Declarations<'_, '_> {
                 // The rest of the file is printed anew, without its directives.
                 Decl::Fn(f)
                     if self.hir.is_in_known_evaluation(self.hir[f].start)
-                        && self.hir[f].is_strict =>
+                        && self.hir[f].is_strict() =>
                 {
                     Conflict::Always
                 }
@@ -526,9 +526,38 @@ impl Declarations<'_, '_> {
                     .contains(SymFlags::PARAMETER)
                 {
                     self.create_body_variable(FnId(index as u32), scope, symbol);
+                } else if self.begins_as_arguments_object(FnId(index as u32), symbol) {
+                    let copies = &mut self.bound.runtime.declarations.parameter_var_copies;
+                    copies.push(ParameterVarCopy {
+                        function: FnId(index as u32),
+                        parameter: SymbolId::NONE,
+                        variable: symbol,
+                    });
                 }
             }
+            let appended = self
+                .scopes
+                .appended_bindings
+                .get(&(scope, known::arguments));
+            if let Some(&(variable, _)) = appended
+                && self.begins_as_arguments_object(FnId(index as u32), variable)
+            {
+                let copies = &mut self.bound.runtime.declarations.parameter_var_copies;
+                copies.push(ParameterVarCopy {
+                    function: FnId(index as u32),
+                    parameter: SymbolId::NONE,
+                    variable,
+                });
+            }
         }
+    }
+
+    /// Where parameters have expressions, what the parameters see as `arguments` is not the variable of the body.
+    fn begins_as_arguments_object(&self, function: FnId, symbol: SymbolId) -> bool {
+        let declared = &self.bound.symbols[symbol.idx()];
+        declared.name == known::arguments
+            && self.bound.has_arguments(self.hir, function)
+            && self.var_declarations(symbol).len() == declared.decls.len()
     }
 
     fn create_body_variable(&mut self, function: FnId, scope: ScopeId, parameter: SymbolId) {

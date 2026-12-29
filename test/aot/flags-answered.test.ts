@@ -19,6 +19,7 @@ const declarations = "--dts requires --outdir, and cannot be used with --compile
 const refused: [string[], string][] = [
   [[...build, "--watch", "./entry.js", "--outfile", app], "--aot does not support --watch"],
   [["compile", "--watch", "./entry.js", "--outfile", app], "bun compile does not support --watch"],
+  [[...build, "--tsconfig-raw={}", "./entry.js", "--outfile", app], "--aot does not support --tsconfig-raw"],
   [[...build, "--no-aot", "./entry.js", "--outfile", app], both],
   [["build", "--compile", "--no-aot", "--aot", "./entry.js", "--outfile", app], both],
   [["test", "--aot", "--no-aot"], both],
@@ -105,9 +106,10 @@ test.each([["compile"], build])(
     for await (const chunk of watcher.stdout) {
       said += new TextDecoder().decode(chunk);
       if (isChanged && isRebuilt()) break;
-      if (!isChanged && said.includes("Bundled ")) {
+      if (!isChanged && said.includes("out.html")) {
         isChanged = true;
-        writeFileSync(join(root, "page.html"), "<!doctype html>\n<p>second</p>\n");
+        // One write: the build that it starts must not find the file empty.
+        writeFileSync(join(root, "page.html"), "<!doctype html>\n<p>second</p>\n", { flag: "r+" });
       }
     }
     expect(readFileSync(join(root, "out.html"), "utf8")).toContain("second");

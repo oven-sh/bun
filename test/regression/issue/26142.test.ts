@@ -73,9 +73,6 @@ export default {
     stderr: "pipe",
   });
 
-  // Set a timeout to kill the server after checking output
-  const timeout = setTimeout(() => proc.kill(), 3000);
-
   try {
     // Wait for first bit of stdout to verify server started
     const reader = proc.stdout.getReader();
@@ -89,7 +86,6 @@ export default {
     // Should have started the server (look for the debug message on stdout)
     expect(output).toContain("Started");
   } finally {
-    clearTimeout(timeout);
     proc.kill();
     await proc.exited;
   }

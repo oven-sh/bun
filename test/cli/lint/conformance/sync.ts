@@ -6,15 +6,16 @@
 //   bun test/cli/lint/conformance/sync.ts --more <name> <directory>   # replaces `more/<name>/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --oxlint <directory>        # replaces `oxlint/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --plugin <name> <fixtures>  # replaces `<name>/` with `<fixtures>/<name>/<rule>.json`
+//   bun test/cli/lint/conformance/sync.ts --file <path in the bundle> <file>   # replaces that one file with `<file>`
 //   bun test/cli/lint/conformance/sync.ts --extract <part of a path, or ""> <directory>
 //
-// Each of the first four leaves the rest of the bundle untouched.
+// Each of the first five leaves the rest of the bundle untouched.
 //
 // The eslint-plugin-import, -react and -prettier suites are recorded with the published packages. A rule's suite is
 // added to the bundle once the rule here passes all of it. Only `--plugin` replaces them. See `RECORDED`.
 import { $ } from "bun";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { collect, extract, readBundle, writeBundle } from "../../format/bundle.ts";
 
 const here = import.meta.dir;
@@ -119,9 +120,18 @@ if (first === "--extract" && rest.length === 2) {
   for (const [path, bytes] of found) files.set(path, bytes);
   writeBundle(bundle, files);
   console.log(`${name}: ${summary(found)}. In all: ${summary(files)}`);
+} else if (first === "--file" && rest.length === 2) {
+  const [path, file] = rest;
+  const files = kept(() => true);
+  if (!files.has(path)) throw new Error(`${path} is not in the bundle`);
+  const found = new Map<string, Uint8Array>([[path, readFileSync(file)]]);
+  clean(found, [dirname(resolve(file)), ...SOURCES.flatMap(it => process.env[it[1]] ?? [])]);
+  files.set(path, found.get(path)!);
+  writeBundle(bundle, files);
+  console.log(`${path}: ${summary(found)}. In all: ${summary(files)}`);
 } else if (first?.startsWith("--")) {
   console.error(
-    "usage: bun sync.ts [<fixtures>] | --more <name> <directory> | --oxlint <directory> | --plugin <name> <fixtures> | --extract <part of a path> <directory>",
+    "usage: bun sync.ts [<fixtures>] | --more <name> <directory> | --oxlint <directory> | --plugin <name> <fixtures> | --file <path in the bundle> <file> | --extract <part of a path> <directory>",
   );
   process.exit(1);
 } else {

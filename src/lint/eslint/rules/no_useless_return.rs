@@ -127,8 +127,6 @@ impl ReturnSets {
 
 struct ScopeInfo<'a> {
     code_path: CodePath<'a>,
-    /// True for the code path being checked. Nothing is recorded for the others.
-    is_active: bool,
     /// The `block` of each `try` statement that encloses the current node, once the traversal has exited the block.
     traversed_try_blocks: Vec<Span>,
 }
@@ -145,8 +143,9 @@ pub struct State<'a> {
     functions: AncestorMemo<'a, Func<'a>>,
     /// True if a `return` statement is in a loop or in a `finally` block.
     in_loop_or_finally: AncestorMemo<'a, bool>,
-    /// One for each code path enclosing the current node, innermost last.
-    scopes: Vec<ScopeInfo<'a>>,
+    /// One for each code path enclosing the current node, innermost last. `Some` for the code path being checked.
+    /// Nothing is recorded for the others.
+    scopes: Vec<Option<ScopeInfo<'a>>>,
     segments: SegmentInfoMap,
     /// ESLint's `scopeInfo.uselessReturns` for the code path being checked. Removed entries stay in the list, with
     /// `false`.
@@ -215,10 +214,10 @@ impl<'a> State<'a> {
     /// ESLint's `markReturnStatementsOnCurrentSegmentsAsUsed`, for the code path at `index` of
     /// `scopes`.
     fn mark_return_statements_on_current_segments_as_used(&mut self, index: usize) {
-        let Some(scope) = self.scopes.get(index) else {
+        let Some(Some(scope)) = self.scopes.get(index) else {
             return;
         };
-        if !scope.is_active || self.useless_count == 0 {
+        if self.useless_count == 0 {
             return;
         }
         let mut pending = scope.code_path.current_segments();
@@ -259,11 +258,10 @@ impl<'a> State<'a> {
 
     /// Records a `return` without a value.
     fn add_return(&mut self, statement: Stmt<'a>) {
-        let Some(scope) = self.scopes.last() else {
+        let Some(Some(scope)) = self.scopes.last() else {
             return;
         };
-        if !scope.is_active
-            || !scope.code_path.is_current_reachable()
+        if !scope.code_path.is_current_reachable()
             || self
                 .in_loop_or_finally
                 .find(statement.into(), is_in_loop_or_finally)
@@ -463,7 +461,7 @@ impl NoUselessReturn {
         for step in steps_of_code_path(root, STATEMENTS, [StmtTag::Block, StmtTag::Try]) {
             match step {
                 Step::Event(Event::CodePathStart(path, node)) => {
-                    self.on_code_path_start(path, node == root, cx)
+                    self.on_code_path_start((node == root).then_some(path), cx)
                 }
                 Step::Event(Event::CodePathEnd(..)) => self.on_code_path_end(cx),
                 Step::Event(Event::SegmentStart(segment, _)) => self.on_segment_start(segment, cx),
@@ -479,21 +477,16 @@ impl NoUselessReturn {
         state.used_unreachable.clear();
     }
 
-    fn on_code_path_start<'a>(
-        &self,
-        code_path: CodePath<'a>,
-        is_active: bool,
-        cx: &mut Cx<'a, Self>,
-    ) {
-        cx.state.scopes.push(ScopeInfo {
+    /// `checked` is `None` for a code path inside the one being checked.
+    fn on_code_path_start<'a>(&self, checked: Option<CodePath<'a>>, cx: &mut Cx<'a, Self>) {
+        cx.state.scopes.push(checked.map(|code_path| ScopeInfo {
             code_path,
-            is_active,
             traversed_try_blocks: Vec::new(),
-        });
+        }));
     }
 
     fn on_code_path_end<'a>(&self, cx: &mut Cx<'a, Self>) {
-        if !cx.state.scopes.pop().is_some_and(|scope| scope.is_active) {
+        if cx.state.scopes.pop().flatten().is_none() {
             return;
         }
         cx.state.useless_count = 0;
@@ -518,7 +511,7 @@ impl NoUselessReturn {
     }
 
     fn on_segment_start<'a>(&self, segment: Segment<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.state.scopes.last().is_some_and(|scope| scope.is_active) {
+        if let Some(Some(_)) = cx.state.scopes.last() {
             let useless_returns = cx.state.get_useless_returns(segment);
             cx.state.segments.insert(
                 segment.id(),
@@ -561,12 +554,9 @@ impl NoUselessReturn {
     }
 
     fn exit_statement<'a>(&self, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        let (Node::Stmt(statement), Some(scope)) = (node, cx.state.scopes.last_mut()) else {
+        let (Node::Stmt(statement), Some(Some(scope))) = (node, cx.state.scopes.last_mut()) else {
             return;
         };
-        if !scope.is_active {
-            return;
-        }
         match statement.kind() {
             StmtKind::Try { .. } => {
                 scope.traversed_try_blocks.pop();
@@ -603,7 +593,7 @@ impl Rule for NoUselessReturn {
         if !matches!(statement.as_return(), Some(None)) {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if Self::oxlint_is_useless(statement, &mut cx.state) {
                 self.report(statement, cx);
             }

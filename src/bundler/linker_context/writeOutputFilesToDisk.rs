@@ -8,28 +8,29 @@ use bun_core::{String as BunString, strings};
 use bun_paths as paths;
 use bun_wyhash::hash;
 
+use crate::Chunk;
 use crate::LinkerContext;
-use crate::chunk::{Content, Flags as ChunkFlags, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, Content, Flags as ChunkFlags, ReferencePathStyle, SourceMapShiftTracking,
+};
 use crate::linker_context::output_file_list_builder::OutputFileList;
 use crate::linker_context_mod::debug;
-use crate::options::{self, Loader, OutputFile, SourceMapOption};
+use crate::options::{self, Loader, OutputFile};
 use crate::output_file::{
-    BakeExtra, Index as OutputFileIndex, IndexOptional, Options as OutputFileInit,
+    self, BakeExtra, Index as OutputFileIndex, IndexOptional, Options as OutputFileInit,
     OptionsData as OutputFileData, SavedFile, Value as OutputFileValue,
 };
-use crate::{Chunk, cheap_prefix_normalizer};
-
-use bun_sys::{
-    FdDirExt, PathOrFileDescriptor, WriteFileArgs, WriteFileData, WriteFileEncoding, write_file,
-};
+use crate::source_map::SidecarLink;
 
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
+#[optimize(size)]
 pub(crate) fn write_output_files_to_disk(
     c: &mut LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     root_path: &[u8],
     chunks: &mut [Chunk],
+    outputs: &mut [ChunkOutput],
     output_files: &mut OutputFileList,
     standalone_chunk_contents: Option<&[Option<Box<[u8]>>]>,
     standalone_sourcemaps: &mut [Option<Box<[u8]>>],
@@ -45,8 +46,7 @@ pub(crate) fn write_output_files_to_disk(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "Failed to create output directory {} is a file. Please choose a different outdir or delete {}",
-                            quote(root_path),
+                            "Could not create the output directory {}: a file has that name. Choose another outdir, or delete the file",
                             quote(root_path),
                         ),
                     );
@@ -55,9 +55,9 @@ pub(crate) fn write_output_files_to_disk(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "Failed to create output directory {} {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the output directory {}: {}",
                         quote(root_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
             }
@@ -65,14 +65,7 @@ pub(crate) fn write_output_files_to_disk(
         }
     };
 
-    // `code()`/`code_standalone()` take both `chunk` (an element of `chunks`)
-    // and `chunks` as
-    // `&Chunk` / `&[Chunk]` (read-only), so iterate by index and reborrow
-    // shared; the only per-chunk mutation is the `intermediate_output`
-    // take/restore done via `chunks[i]`.
-    let chunks_len = chunks.len();
-
-    for chunk_index_in_chunks_list in 0..chunks_len {
+    for (chunk_index_in_chunks_list, output) in outputs.iter_mut().enumerate() {
         let chunk: &Chunk = &chunks[chunk_index_in_chunks_list];
         // In standalone mode, only write HTML chunks to disk.
         // Insert placeholder output files for non-HTML chunks to keep indices aligned.
@@ -93,20 +86,21 @@ pub(crate) fn write_output_files_to_disk(
                             None,
                             Loc::EMPTY,
                             format_args!(
-                                "{} creating outdir {} while saving sourcemap {}",
-                                bstr::BStr::new(e.name()),
+                                "Could not create the directory {} for the source map {}: {}",
                                 quote(rel_parent),
                                 quote(&*source_map_final_rel_path),
+                                bun_core::coreutils_error_map::Described(e.name()),
                             ),
                         );
                         return Err(e.into());
                     }
                 }
 
-                if let Err(e) = bun_sys::File::write_file(
-                    bun_sys::Fd::from_std_dir(&root_dir),
-                    &paths::Path::from(&source_map_final_rel_path),
+                if let Err(e) = output_file::write(
+                    root_dir.fd,
+                    &source_map_final_rel_path,
                     &output_source_map,
+                    false,
                 ) {
                     log.add_sys_error(
                         &e,
@@ -181,16 +175,16 @@ pub(crate) fn write_output_files_to_disk(
         let _trace2 = bun_core::perf::trace("Bundler.writeChunkToDisk");
 
         let rel_parent = paths::dirname_or_root(&chunk.final_rel_path);
-        if !rel_parent.is_empty() {
+        if !matches!(rel_parent, b"" | b".") {
             if let Err(e) = root_dir.make_path(rel_parent) {
                 log.add_error_fmt(
                     None,
                     Loc::EMPTY,
                     format_args!(
-                        "{} creating outdir {} while saving chunk {}",
-                        bstr::BStr::new(e.name()),
+                        "Could not create the directory {} for the chunk {}: {}",
                         quote(rel_parent),
                         quote(&chunk.final_rel_path),
+                        bun_core::coreutils_error_map::Described(e.name()),
                     ),
                 );
                 return Err(e.into());
@@ -199,16 +193,10 @@ pub(crate) fn write_output_files_to_disk(
         let mut display_size: usize = 0;
         let resolver_opts = &c.resolver.opts;
         let public_path: &[u8] = &c.options_for_chunk(chunk).public_path;
-
-        // Take `intermediate_output` by value so its `&mut self` is
-        // disjoint from the `&chunks[i]` / `&[Chunk]` reads below.
-        let mut intermediate_output =
-            core::mem::take(&mut chunks[chunk_index_in_chunks_list].intermediate_output);
-        let chunk: &Chunk = &chunks[chunk_index_in_chunks_list];
         let parse_graph = c.parse_graph();
 
         let mut code_result = if let Some(scc) = standalone_chunk_contents {
-            match intermediate_output.code_standalone(
+            match output.code_standalone(
                 None,
                 c.bundle,
                 &c.graph,
@@ -226,7 +214,7 @@ pub(crate) fn write_output_files_to_disk(
                 )),
             }
         } else {
-            match intermediate_output.code(
+            match output.code(
                 None,
                 c.bundle,
                 &c.graph,
@@ -235,9 +223,7 @@ pub(crate) fn write_output_files_to_disk(
                 chunks,
                 Some(&mut display_size),
                 ReferencePathStyle::for_chunk(chunk, resolver_opts.compile),
-                SourceMapShiftTracking::for_source_map(
-                    chunk.content.sourcemap(c.options.source_maps),
-                ),
+                SourceMapShiftTracking::for_source_map(chunk.content.sourcemap(&c.options)),
             ) {
                 Ok(r) => r,
                 Err(_e) => bun_core::Output::panic(format_args!(
@@ -245,10 +231,7 @@ pub(crate) fn write_output_files_to_disk(
                 )),
             }
         };
-        // Tail of the loop body needs `&mut chunk` (`output_source_map.finalize()`);
-        // no `&[Chunk]` is needed past this point so an exclusive reborrow is fine.
         let chunk: &mut Chunk = &mut chunks[chunk_index_in_chunks_list];
-        chunk.intermediate_output = intermediate_output;
 
         let mut source_map_output_file: Option<OutputFile> = None;
 
@@ -260,99 +243,50 @@ pub(crate) fn write_output_files_to_disk(
             &chunk.final_rel_path
         });
 
-        match chunk.content.sourcemap(c.options.source_maps) {
-            tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                let output_source_map = chunk
-                    .output_source_map
-                    .finalize(&code_result.shifts)
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to allocate memory for external source map")
-                    });
-                let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
+        let link = SidecarLink::new(public_path, &chunk.final_rel_path);
+        // Closing a file that was truncated starts to flush it, which the next truncation can wait for.
+        let _source_map_file;
+        if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link) {
+            let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
-                if tag == SourceMapOption::Linked {
-                    let [a, b] = if !public_path.is_empty() {
-                        cheap_prefix_normalizer(public_path, &source_map_final_rel_path)
-                    } else {
-                        [b"" as &[u8], paths::basename(&source_map_final_rel_path)]
-                    };
-
-                    let source_map_start = b"//# sourceMappingURL=";
-                    let total_len = code_result.buffer.len()
-                        + source_map_start.len()
-                        + a.len()
-                        + b.len()
-                        + b"\n".len();
-                    let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-                    buf.extend_from_slice(&code_result.buffer);
-                    buf.extend_from_slice(source_map_start);
-                    buf.extend_from_slice(a);
-                    buf.extend_from_slice(b);
-                    buf.push(b'\n');
-                    code_result.buffer = buf.into_boxed_slice();
+            let pieces = output.source_map_with_contents(c, &output_source_map);
+            match output_file::write_pieces(root_dir.fd, &source_map_final_rel_path, &pieces) {
+                Err(e) => {
+                    log.add_sys_error(
+                        &e,
+                        format_args!(
+                            "writing sourcemap for chunk {}",
+                            quote(&chunk.final_rel_path)
+                        ),
+                    );
+                    return Err(crate::Error::WriteFailed);
                 }
-
-                match bun_sys::File::write_file(
-                    bun_sys::Fd::from_std_dir(&root_dir),
-                    &paths::Path::from(&source_map_final_rel_path),
-                    &output_source_map,
-                ) {
-                    Err(e) => {
-                        log.add_sys_error(
-                            &e,
-                            format_args!(
-                                "writing sourcemap for chunk {}",
-                                quote(&chunk.final_rel_path)
-                            ),
-                        );
-                        return Err(crate::Error::WriteFailed);
-                    }
-                    Ok(_) => {}
-                }
-
-                source_map_output_file = Some(OutputFile::init(OutputFileInit {
-                    output_path: source_map_final_rel_path,
-                    input_path: strings::concat(&[&input_path, b".map"]),
-                    loader: Loader::Json,
-                    input_loader: Loader::File,
-                    output_kind: options::OutputKind::Sourcemap,
-                    size: Some(output_source_map.len()),
-                    data: OutputFileData::Saved(0),
-                    side: Some(options::Side::Client),
-                    entry_point_index: None,
-                    is_executable: false,
-                    hash: None,
-                    source_map_index: None,
-                    bytecode_index: None,
-                    module_info_index: None,
-                    display_size: 0,
-                    referenced_css_chunks: Box::default(),
-                    source_index: IndexOptional::NONE,
-                    bake_extra: BakeExtra::default(),
-                }));
+                Ok(file) => _source_map_file = file,
             }
-            SourceMapOption::Inline => {
-                let output_source_map = chunk
-                    .output_source_map
-                    .finalize(&code_result.shifts)
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to allocate memory for external source map")
-                    });
-                let encode_len = bun_base64::encode_len(&output_source_map);
 
-                let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";
-                let total_len = code_result.buffer.len() + source_map_start.len() + encode_len + 1;
-                let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-
-                buf.extend_from_slice(&code_result.buffer);
-                buf.extend_from_slice(source_map_start);
-                bun_base64::encode_append(&mut buf, &output_source_map);
-                buf.push(b'\n');
-                code_result.buffer = buf.into_boxed_slice();
-            }
-            SourceMapOption::None => {}
+            source_map_output_file = Some(OutputFile::init(OutputFileInit {
+                output_path: source_map_final_rel_path,
+                input_path: strings::concat(&[&input_path, b".map"]),
+                loader: Loader::Json,
+                input_loader: Loader::File,
+                output_kind: options::OutputKind::Sourcemap,
+                size: Some(pieces.len),
+                data: OutputFileData::Saved(0),
+                side: Some(options::Side::Client),
+                entry_point_index: None,
+                is_executable: false,
+                hash: None,
+                source_map_index: None,
+                bytecode_index: None,
+                module_info_index: None,
+                display_size: 0,
+                referenced_css_chunks: Box::default(),
+                source_index: IndexOptional::NONE,
+                bake_extra: BakeExtra::default(),
+            }));
         }
 
+        let is_executable = chunk.flags.contains(ChunkFlags::IS_EXECUTABLE);
         let bytecode_output_file: Option<OutputFile> = 'brk: {
             if c.options.generate_bytecode_cache {
                 if c.chunk_gets_bytecode(chunk) {
@@ -386,26 +320,21 @@ pub(crate) fn write_output_files_to_disk(
                             &chunk.final_rel_path,
                             BYTECODE_EXTENSION.as_bytes(),
                         ]);
-                        match write_file(&WriteFileArgs {
-                            data: WriteFileData::Buffer { buffer: &bytecode },
-                            encoding: WriteFileEncoding::Buffer,
-                            mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
-                                0o755
-                            } else {
-                                0o644
-                            },
-                            dirfd: bun_sys::Fd::from_std_dir(&root_dir),
-                            file: PathOrFileDescriptor::Path(&bytecode_path),
-                        }) {
+                        match output_file::write(
+                            root_dir.fd,
+                            &bytecode_path,
+                            &bytecode,
+                            is_executable,
+                        ) {
                             Ok(_) => {}
                             Err(e) => {
                                 log.add_error_fmt(
                                     None,
                                     Loc::EMPTY,
                                     format_args!(
-                                        "{} writing bytecode for chunk {}",
-                                        e,
+                                        "Could not write the bytecode of the chunk {}: {}",
                                         quote(&chunk.final_rel_path),
+                                        e,
                                     ),
                                 );
                                 return Err(crate::Error::WriteFailed);
@@ -452,19 +381,12 @@ pub(crate) fn write_output_files_to_disk(
             break 'brk None;
         };
 
-        match write_file(&WriteFileArgs {
-            data: WriteFileData::Buffer {
-                buffer: &code_result.buffer,
-            },
-            encoding: WriteFileEncoding::Buffer,
-            mode: if chunk.flags.contains(ChunkFlags::IS_EXECUTABLE) {
-                0o755
-            } else {
-                0o644
-            },
-            dirfd: bun_sys::Fd::from_std_dir(&root_dir),
-            file: PathOrFileDescriptor::Path(&chunk.final_rel_path),
-        }) {
+        match output_file::write(
+            root_dir.fd,
+            &chunk.final_rel_path,
+            &code_result.buffer,
+            is_executable,
+        ) {
             Err(e) => {
                 log.add_sys_error(
                     &e,
@@ -506,7 +428,7 @@ pub(crate) fn write_output_files_to_disk(
             module_info_index: None,
             size: Some(code_result.buffer.len()),
             display_size: display_size as u32,
-            is_executable: chunk.flags.contains(ChunkFlags::IS_EXECUTABLE),
+            is_executable,
             data: OutputFileData::Saved(0),
             side: Some(c.chunk_side(chunk)),
             entry_point_index: if output_kind == options::OutputKind::EntryPoint {
@@ -585,21 +507,17 @@ pub(crate) fn write_output_files_to_disk(
                         None,
                         Loc::EMPTY,
                         format_args!(
-                            "{} creating outdir {} while saving file {}",
-                            bstr::BStr::new(e.name()),
+                            "Could not create the directory {} for the file {}: {}",
                             quote(rel_parent),
                             quote(&*src.dest_path),
+                            bun_core::coreutils_error_map::Described(e.name()),
                         ),
                     );
                     return Err(e.into());
                 }
             }
 
-            match bun_sys::File::write_file(
-                bun_sys::Fd::from_std_dir(&root_dir),
-                &paths::Path::from(&src.dest_path),
-                &bytes,
-            ) {
+            match output_file::write(root_dir.fd, &src.dest_path, &bytes, false) {
                 Err(e) => {
                     log.add_sys_error(&e, format_args!("writing file {}", quote(&src.src_path)));
                     return Err(crate::Error::WriteFailed);

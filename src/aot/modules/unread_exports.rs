@@ -7,6 +7,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::SymbolId;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 struct DataModule {
@@ -237,7 +238,7 @@ pub(super) fn remove_unread_data_exports(rows: &mut [FileRow]) {
                 Some(_) | None => true,
             });
         row.names_left_out = names_left_out;
-        unread_exports.sort_unstable();
+        unread_exports.sort_numbers();
         unread_exports.dedup();
         row.unread_exports = unread_exports;
     }

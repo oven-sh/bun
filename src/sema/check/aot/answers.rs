@@ -1,5 +1,5 @@
 use crate::atom::Atom;
-use crate::hir::{ClassId, ExprId, FnId, MemberId, ParamId, TypeParamId};
+use crate::hir::{ClassId, ClassSide, ExprId, FnId, MemberId, ParamId, TypeParamId};
 use crate::program::{FileId, Sym};
 use crate::types::{EnumValue, SigId, TypeId};
 
@@ -211,11 +211,24 @@ impl MemberName {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-pub struct SymbolCreation {
-    pub file: FileId,
-    pub call_number: u32,
-    pub description: Option<Atom>,
-    pub is_registered: bool,
+pub enum SymbolCreation {
+    /// `Symbol.for(key)`
+    Registered { key: Atom },
+    /// `Symbol(description)`
+    Unique {
+        file: FileId,
+        call_number: u32,
+        description: Option<Atom>,
+    },
+}
+
+impl SymbolCreation {
+    pub fn description(self) -> Option<Atom> {
+        match self {
+            SymbolCreation::Registered { key } => Some(key),
+            SymbolCreation::Unique { description, .. } => description,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -325,6 +338,14 @@ pub enum ClassDeclaration {
     Class(ClassRef),
     Function(FunctionRef),
 }
+bun_sort::number_key! {
+    ClassRef: (FileId, ClassId), |it| (it.file, it.class);
+    FunctionRef: (FileId, FnId), |it| (it.file, it.function);
+    ClassDeclaration: (bool, FileId, u32), |it| match it {
+        ClassDeclaration::Class(class) => (false, class.file, class.class.0),
+        ClassDeclaration::Function(function) => (true, function.file, function.function.0),
+    };
+}
 
 impl ClassDeclaration {
     pub fn file(self) -> FileId {
@@ -353,9 +374,25 @@ pub enum UnknownParent {
 pub enum ClassMemberSource {
     Member(MemberId),
     ParameterProperty(ParamId),
-    ThisStore(ExprId),
+    ThisStore {
+        store: ExprId,
+        /// The text defines something under the name on the prototype: it may be an accessor.
+        may_be_defined_above: bool,
+    },
     PrototypeStore(ExprId),
     StaticStore(ExprId),
+}
+
+impl ClassMemberSource {
+    pub fn may_be_defined_above(self) -> bool {
+        matches!(
+            self,
+            ClassMemberSource::ThisStore {
+                may_be_defined_above: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -364,11 +401,9 @@ pub struct ClassMember {
     pub kind: ObjectMemberKind,
     pub source: ClassMemberSource,
     pub types: PositionTypes,
-    pub is_static: bool,
+    pub side: ClassSide,
     pub is_optional: bool,
     pub is_made_at_birth: bool,
-    /// The text defines something under the name on the prototype: it may be an accessor.
-    pub may_be_defined_above: bool,
     pub form: MemberForm,
 }
 

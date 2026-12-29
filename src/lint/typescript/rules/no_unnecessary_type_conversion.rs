@@ -33,9 +33,9 @@ fn does_underlying_type_match_flag(ty: Type, type_flag: TypeFlags) -> bool {
 
 /// Returns an operand's type. tsgolint replaces a type parameter with its constraint.
 fn type_of_operand(e: Expr<'_>) -> Type<'_> {
-    match e.file().language().is_oxlint {
-        true => get_constrained_type_at_location(e),
-        false => e.ty(),
+    match e.file().language().tool() {
+        Tool::Oxlint => get_constrained_type_at_location(e),
+        Tool::Eslint => e.ty(),
     }
 }
 
@@ -92,13 +92,13 @@ fn report<'a>(cx: &Context<'a>, conversion: &Conversion<'a>) {
     };
     // For tsgolint the parentheses are part of the operand, and a `+`'s range extends up to it.
     let operand = inner_node.outer_span();
-    let loc = match (cx.language().is_oxlint, node.kind()) {
-        (true, ExprKind::Unary { op: UnOp::Plus, .. }) => Span::new(loc.start, operand.start),
-        (true, ExprKind::Binary { .. }) if loc.start < operand.start => Span::new(loc.start, operand.start),
-        (true, ExprKind::Binary { .. }) => Span::new(operand.end, loc.end),
+    let loc = match (cx.language().tool(), node.kind()) {
+        (Tool::Oxlint, ExprKind::Unary { op: UnOp::Plus, .. }) => Span::new(loc.start, operand.start),
+        (Tool::Oxlint, ExprKind::Binary { .. }) if loc.start < operand.start => Span::new(loc.start, operand.start),
+        (Tool::Oxlint, ExprKind::Binary { .. }) => Span::new(operand.end, loc.end),
         _ => loc,
     };
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     // oxlint points at the converted expression.
     cx.report(if is_oxlint { operand } else { loc }, UNNECESSARY_TYPE_CONVERSION)
         .comments_apply_at(loc)
@@ -137,7 +137,7 @@ fn check_assignment<'a>(node: Expr<'a>, cx: &Context<'a>) {
         return;
     };
     // tsgolint only looks at an identifier.
-    if cx.language().is_oxlint && (target.tag() != ExprTag::Ident || target.is_parenthesized()) {
+    if cx.language().is_oxlint() && (target.tag() != ExprTag::Ident || target.is_parenthesized()) {
         return;
     }
     if is_empty_string_literal(value) && does_underlying_type_match_flag(type_of_operand(target), TypeFlags::STRING_LIKE) {
@@ -199,13 +199,13 @@ fn check_call<'a>(node: Expr<'a>, cx: &Context<'a>) {
         ExprKind::Ident(name) => return check_built_in_call(node, call, name, cx),
         ExprKind::Dot { obj, name, .. } if name.bytes() == b"toString" => (obj, name.span()),
         // tsgolint only looks at a `PropertyAccessExpression`.
-        ExprKind::Index { obj, index, .. } if !cx.language().is_oxlint && index.is_ident("toString") => {
+        ExprKind::Index { obj, index, .. } if !cx.language().is_oxlint() && index.is_ident("toString") => {
             (obj, index.span())
         }
         _ => return,
     };
     // `(a?.toString)()` calls a `ChainExpression`. tsgolint ignores a call with arguments.
-    if callee.is_chain_root() || cx.language().is_oxlint && !call.args().is_empty() {
+    if callee.is_chain_root() || cx.language().is_oxlint() && !call.args().is_empty() {
         return;
     }
     let ty = get_constrained_type_at_location(object);
@@ -258,7 +258,7 @@ fn check_built_in_call<'a>(node: Expr<'a>, call: Call<'a>, name: Name<'a>, cx: &
     let Some(argument) = call.args().first() else {
         return;
     };
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         // tsgolint requires a single argument, and checks the callee's type, not what the name is bound to.
         if call.args().len() > 1
             || !is_builtin_symbol_like(callee.ty(), builtins)

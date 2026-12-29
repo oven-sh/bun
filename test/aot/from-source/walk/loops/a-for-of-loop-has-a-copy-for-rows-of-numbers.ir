@@ -1,0 +1,15 @@
+# f1 = sum
+# -- source: a-for-of-loop-has-a-copy-for-rows-of-numbers.ts
+# declare function print(...values: unknown[]): void;
+# const rows = JSON.parse("[[1,2,3],[4,5,6],[7,8,9]]");
+# function sum(list: any) { let total = 0; for (const row of list) { const a = row[0], b = row[1], c = row[2]; total += a + b * c; } return total; }
+# let out = "";
+# for (let k = 0; k < 3; k++) out += sum(rows) + ";" + sum(JSON.parse("[[0.5,2,3],[1,1,1]]")) + ";" + sum(JSON.parse('[[1,2,3],["x",1,1]]')) + ";";
+# print(out);
+# -- end of source
+# A loop that counts an index and reads `list[i][0]` has a copy in which a row of numbers is asked once what it holds. So has the loop that steps through the list.
+# RUN: walk f1 mechanisms=all
+# CHECK: = GetArrayElement {{*}}arrayStorage=Double {{*}}level=Proven {{*}}isInBounds
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 120;8.5;7x1;120;8.5;7x1;120;8.5;7x1;
+# ANSWERS-NEXT: exited with 0

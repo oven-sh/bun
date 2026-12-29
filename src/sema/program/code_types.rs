@@ -26,6 +26,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             self.options,
             &self.atoms,
             key.path,
+            key.path,
             false,
             specifies_esm,
             Ok(parse),
@@ -47,7 +48,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     ) -> (Box<Loaded<'s, 'r>>, Box<LoadedCode<'s, 'r>>) {
         let mut module = loaded.module;
         let trees = module.trees.get_mut();
-        let no_tree = hir::File::empty_in(arena, trees.hir.lazy.session);
+        let no_tree = hir::File::empty_in(arena);
         let parse = Parse {
             hir: std::mem::replace(&mut trees.hir, no_tree),
             bound: std::mem::replace(&mut trees.bound, Bound::empty_in(arena)),
@@ -82,8 +83,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             spec: known::own_declaration,
             mode: ResolutionMode::None,
             path,
-            number: NOT_NUMBERED,
-            should_add_file: true,
+            file_to_add: Some(NOT_NUMBERED),
             increases_depth: false,
             package_id: None,
             is_importable: true,
@@ -171,7 +171,7 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
     pub(super) fn answer_types_from_code(
         &mut self,
         role: FileRole,
-        names: &[(Atom, ResolutionMode, bool)],
+        names: &[(Atom, ResolutionMode, NameUse)],
     ) -> bool {
         if role != FileRole::Inferred || self.is_in_types_program {
             return false;
@@ -249,7 +249,7 @@ pub(super) fn predicted_type_files<'r>(
     let references = loaded.references.iter();
     let references = references.map(|&(path, is_lib, _, _)| (path, is_lib));
     let imports = loaded.imports.iter().filter(|it| {
-        it.should_add_file
+        it.file_to_add.is_some()
             && it.unsupported_extension.is_none()
             && !(strings::contains(it.path, b"/node_modules/") && is_javascript_file(host, it.path))
     });
@@ -275,7 +275,7 @@ fn is_same_file(host: &dyn Host, found: &[u8], target: &CodeTarget<'_>) -> bool 
         || is_same_path(
             &host.realpath(found),
             &host.realpath(code_file),
-            host.is_case_sensitive(),
+            host.case_sensitivity(),
         )
 }
 

@@ -16,7 +16,7 @@ use super::code_file::{
 };
 use super::code_finish::find_answers_so_far;
 use super::code_imports::files_of;
-use super::code_load::{CodeEntry, CodeTarget, LoadKey, ParsedCodeFile};
+use super::code_load::{CodeEntry, CodeTarget, LoadKey, ParsedCodeFile, SharedTypeSite};
 use super::code_types::predicted_type_files;
 use super::*;
 use crate::file_analysis::{AnalyzedAgainFrom, FileAnalysis, FileInputs};
@@ -29,8 +29,8 @@ use crate::import_sites::{
 };
 use crate::module_format::ModuleFormat;
 use crate::resolve::{
-    CodeHost, CodeRead, DeclaredSideEffects, EnclosingPackage, FinishedFile, HostPayload,
-    ParsedFile, TranspileSettings, basename, is_declaration_file_name,
+    CaseSensitivity, CodeHost, CodeRead, DeclaredSideEffects, EnclosingPackage, FinishedFile,
+    HostPayload, ParsedFile, TranspileSettings, basename, is_declaration_file_name,
 };
 use bun_threading::guarded::GuardedLock;
 use bun_threading::{Condvar, Mutex};
@@ -154,10 +154,28 @@ impl PluginReadTimes {
     }
 }
 
+/// What has happened to a file that is added.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Revision {
+    Analyzed,
+    /// Only `finish_code_file` has run.
+    Finished,
+}
+
 #[derive(Default)]
 struct ImportersOfRequires {
     scanned_again: Option<Vec<u32>>,
     by_exporter: Option<FxHashMap<u32, Vec<u32>>>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+enum Progress {
+    #[default]
+    Running,
+    /// Nothing is left to do in this round.
+    Drained,
+    /// No round follows.
+    Finished,
 }
 
 #[derive(Default)]
@@ -175,8 +193,7 @@ struct WalkState<'s, 'r> {
     early_loaders: usize,
     asleep: usize,
     has_plugin_reader: bool,
-    is_drained: bool,
-    is_finished: bool,
+    progress: Progress,
     ready: VecDeque<(u32, Cow<'static, [u8]>)>,
     deferred: Vec<u32>,
     in_progress: usize,
@@ -185,7 +202,7 @@ struct WalkState<'s, 'r> {
     has_exported_requires: bool,
     importers_of_requires: ImportersOfRequires,
     has_exported_file_changers: bool,
-    names_looked_up: NamesLookedUp,
+    names_looked_up: NamesLookedUp<'r>,
     unfinished: Vec<u32>,
     askers_of_data_files: Vec<u32>,
     askers_of_other_files: Vec<u32>,
@@ -200,6 +217,10 @@ struct WalkState<'s, 'r> {
     found_by_time: Vec<u32>,
     deepest: u32,
     depths_read_by_plugins: Option<(u32, u32)>,
+    /// Files with what they loaded before they were analyzed again, if the host `notes_unreached_files()`.
+    targets_before: Option<Vec<(u32, u32)>>,
+    /// As `CodeHost::note_value_source()` gets them.
+    value_sources: Option<Vec<(u32, u32)>>,
 }
 
 impl WalkState<'_, '_> {
@@ -260,7 +281,11 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             context: self,
             spawn_background_readers,
             early_prefetch,
-            state: Guarded::new(WalkState::default()),
+            state: Guarded::new(WalkState {
+                targets_before: (self.host.notes_unreached_files()).then(Vec::new),
+                value_sources: (self.host.notes_unreached_files()).then(Vec::new),
+                ..WalkState::default()
+            }),
             paths_without_loader: ShardedMap::default(),
             has_changed: Condvar::new(),
             has_to_read: Condvar::new(),
@@ -303,6 +328,16 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             parsed,
             steps,
         } = ordered.expect("the files were put in order");
+        if let Some(targets_before) = state.targets_before.take() {
+            note_unreached_files(self.host, &state.files, targets_before);
+        }
+        let mut value_sources = state.value_sources.take().unwrap_or_default();
+        value_sources.shared_sort_unstable();
+        value_sources.dedup();
+        let path_of = |file: u32| state.files[file as usize].target.key.path;
+        for (user, source) in value_sources {
+            self.host.note_value_source(path_of(user), path_of(source));
+        }
         logged.end("files of code: their order, beside the look for stale files");
 
         let updates = entries.iter().map(|entry| {
@@ -372,12 +407,12 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         let keys = entries.iter().map(|entry| entry.key);
         let typed_files_with_other_code = keys
             .filter(|&key| self.is_in_place_of_typed_file(key))
-            .map(|key| to_path(key.path, self.is_case_sensitive).into_owned())
+            .map(|key| to_path(key.path, self.case_sensitivity).into_owned())
             .collect();
         CodeFiles {
             session: self.session,
             atoms: self.atoms,
-            is_case_sensitive: self.is_case_sensitive,
+            case_sensitivity: self.case_sensitivity,
             entries,
             entry_points,
             entry_of_file: Vec::new(),
@@ -388,10 +423,10 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     }
 
     fn canonical_key(&self, key: LoadKey<'r>) -> LoadKey<'r> {
-        if self.is_case_sensitive {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return key;
         }
-        let path = to_path(key.path, false);
+        let path = to_path(key.path, CaseSensitivity::Insensitive);
         match *path == *key.path {
             true => key,
             false => LoadKey {
@@ -421,7 +456,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
 impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     fn enqueue(&self, state: &mut WalkState<'s, 'r>, target: CodeTarget<'r>, depth: u32) -> u32 {
         let context = self.context;
-        let path = to_path(target.key.path, context.is_case_sensitive);
+        let path = to_path(target.key.path, context.case_sensitivity);
         let lookup_key = LoadKey {
             path: &path,
             loader: target.key.loader,
@@ -429,6 +464,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         if let Some(&index) = state.index_of.get(&lookup_key) {
             let known = &mut state.files[index as usize].target;
             known.host_module = known.host_module.or(target.host_module);
+            known.has_loader_attribute |= target.has_loader_attribute;
             return index;
         }
         let index = state.files.len() as u32;
@@ -478,7 +514,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         state: &mut WalkState<'s, 'r>,
         index: u32,
         mut parsed: Box<ParsedCodeFile<'s, 'r>>,
-        is_only_finished: bool,
+        revision: Revision,
     ) {
         let requests = std::mem::take(&mut parsed.code.requests);
         state.has_exported_requires |= !parsed.code.exported_requires.is_empty();
@@ -496,7 +532,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         if analysis.asks_for_main_module {
             state.askers_for_main_module.push(index);
         }
-        if !is_only_finished {
+        if revision == Revision::Analyzed {
             state.names_looked_up.note_parsed_file(index, &parsed);
             if is_finished_later(&parsed.code.analyzed.analysis) {
                 state.unfinished.push(index);
@@ -570,7 +606,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             let file = indexes[position as usize];
             for target in 0..state.files[file as usize].targets.len() {
                 let key = state.files[file as usize].code_targets()[target].key;
-                if is_same_path(key.path, &path, context.is_case_sensitive) {
+                if is_same_path(key.path, &path, context.case_sensitivity) {
                     self.follow(state, file, target);
                 }
             }
@@ -592,7 +628,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             drop_parsed_file(state, index);
         }
         let sure = found.named_by.iter();
-        let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+        let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
         let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
         let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
         let is_guess = |path: &[u8]| named.contains(path) && !sure.contains(path);
@@ -787,7 +823,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     fn starts_next_round(&self, start_plugin_reader: StartPluginReader<'_>) -> bool {
         let context = self.context;
         let mut state = self.state.lock();
-        debug_assert!(state.is_drained && state.in_progress == 0);
+        debug_assert!(state.progress == Progress::Drained && state.in_progress == 0);
         state.importers_of_requires = ImportersOfRequires::default();
         loop {
             let has_folded = fold_files_that_import_constants_again(context, &mut state);
@@ -812,7 +848,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             }
             self.log_round(&state);
             if !goes_on {
-                state.is_finished = true;
+                state.progress = Progress::Finished;
                 self.has_to_read.notify_all();
                 self.has_to_read_by_plugin.notify_all();
                 self.may_load_early.notify_all();
@@ -828,7 +864,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             state.in_progress += 1;
             (state, _) = self.queue_found_files(state, start_plugin_reader);
             state.in_progress -= 1;
-            state.is_drained = false;
+            state.progress = Progress::Running;
             self.has_to_read.notify_all();
             return true;
         }
@@ -896,7 +932,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         }
         enum Outcome<'s, 'r> {
             Unchanged(Box<ParsedCodeFile<'s, 'r>>),
-            Changed(Box<ParsedCodeFile<'s, 'r>>),
+            Changed(Revision, Box<ParsedCodeFile<'s, 'r>>),
             MustBeLoadedAgain,
         }
         if state.to_revisit.is_empty() {
@@ -917,7 +953,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             }))
         });
         let tasks: Vec<Guarded<Option<Task<'s, 'r>>>> = tasks.collect();
-        let outcomes: Vec<Guarded<Option<(u32, bool, Outcome<'s, 'r>)>>> =
+        let outcomes: Vec<Guarded<Option<(u32, Outcome<'s, 'r>)>>> =
             tasks.iter().map(|_| Guarded::new(None)).collect();
         parallel_largest_first(context.host, &sizes, &|at| {
             let task = tasks[at].lock().take().expect("a task is taken once");
@@ -928,7 +964,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             } = task.file;
             let outcome = match analyzed_again_from.zip(task.inputs) {
                 None => match finish_code_file(context, task.target, &mut loaded) {
-                    true => Outcome::Changed(loaded),
+                    true => Outcome::Changed(Revision::Finished, loaded),
                     false => Outcome::Unchanged(loaded),
                 },
                 Some((from, inputs)) => {
@@ -941,30 +977,30 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
                         from,
                     );
                     match analyzed {
-                        Some(analyzed) => Outcome::Changed(Box::new(analyzed)),
+                        Some(analyzed) => Outcome::Changed(Revision::Analyzed, Box::new(analyzed)),
                         None => Outcome::MustBeLoadedAgain,
                     }
                 }
             };
-            *outcomes[at].lock() = Some((index, analyzed_again_from.is_none(), outcome));
+            *outcomes[at].lock() = Some((index, outcome));
         });
         let outcomes = outcomes.into_iter().map(|mut it| it.get_mut().take());
         let mut changed = Vec::new();
         for outcome in outcomes {
-            let (index, is_only_finished, outcome) = outcome.expect("every task was taken");
+            let (index, outcome) = outcome.expect("every task was taken");
             match outcome {
                 Outcome::Unchanged(parsed) => state.files[index as usize].parsed = Some(parsed),
-                Outcome::Changed(parsed) => {
-                    if is_only_finished {
+                Outcome::Changed(revision, parsed) => {
+                    if revision == Revision::Finished {
                         forget_targets(state, index);
                     }
-                    changed.push((index, is_only_finished, parsed));
+                    changed.push((index, revision, parsed));
                 }
                 Outcome::MustBeLoadedAgain => state.found.push(index),
             }
         }
-        for (index, is_only_finished, parsed) in changed {
-            self.add_parsed_file(state, index, parsed, is_only_finished);
+        for (index, revision, parsed) in changed {
+            self.add_parsed_file(state, index, parsed, revision);
         }
     }
 
@@ -998,12 +1034,13 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             resolver: context.resolver,
             options: context.options,
             atoms: &context.atoms,
+            mapping: None,
             build: Some(context),
             prefetch,
             is_code_file: Some(&|path| self.is_code_file(path)),
         };
         let mut state = self.state.lock();
-        while !state.is_finished {
+        while state.progress != Progress::Finished {
             if !state.has_idle_threads() {
                 self.may_load_early.wait_guarded(&mut state);
                 if state.has_idle_threads() {
@@ -1041,7 +1078,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
                     self.has_changed.notify_all();
                     self.has_to_read.notify_all();
                 }
-            } else if state.is_finished {
+            } else if state.progress == Progress::Finished {
                 return;
             } else {
                 state.idle_plugin_readers += 1;
@@ -1097,7 +1134,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
                 if took > state.longest_load.0 {
                     state.longest_load = (took, began, bytes);
                 }
-                self.add_parsed_file(&mut state, index, parsed, false);
+                self.add_parsed_file(&mut state, index, parsed, Revision::Analyzed);
                 let queued;
                 (state, queued) = self.queue_found_files(state, start.plugin_reader);
                 state.in_progress -= 1;
@@ -1135,10 +1172,11 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
                     state = self.state.lock();
                     continue;
                 }
-                if !std::mem::replace(&mut state.is_drained, true) {
+                if state.progress == Progress::Running {
+                    state.progress = Progress::Drained;
                     self.has_changed.notify_all();
                 }
-                if processes || state.is_finished {
+                if processes || state.progress == Progress::Finished {
                     return;
                 }
                 self.has_to_read.wait_guarded(&mut state);
@@ -1190,7 +1228,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     }
 
     fn is_code_file(&self, path: &[u8]) -> bool {
-        let path = to_path(path, self.context.is_case_sensitive);
+        let path = to_path(path, self.context.case_sensitivity);
         self.paths_without_loader.get_ref(&*path).is_some()
     }
 
@@ -1409,9 +1447,8 @@ fn take_noted_files<'s, 'r>(
 }
 
 fn drop_parsed_file(state: &mut WalkState<'_, '_>, index: u32) {
-    let file = &mut state.files[index as usize];
-    file.parsed = None;
-    file.targets.clear();
+    state.files[index as usize].parsed = None;
+    clear_targets(state, index);
     state.barrels.forget_parsed_file(index);
 }
 
@@ -1460,8 +1497,73 @@ fn set_import_meta_main(state: &mut WalkState<'_, '_>, index: u32, is_main: Opti
     }
 }
 
+fn clear_targets(state: &mut WalkState<'_, '_>, index: u32) {
+    let targets = &mut state.files[index as usize].targets;
+    if let Some(targets_before) = &mut state.targets_before {
+        let loaded = targets.iter().filter(|&&target| target != NOT_LOADED);
+        targets_before.extend(loaded.map(|&target| (index, target)));
+    }
+    targets.clear();
+}
+
+/// `order_files()` has taken the files that the program has.
+fn note_unreached_files(
+    host: &dyn CodeHost,
+    files: &[WalkedFile<'_, '_>],
+    targets_before: Vec<(u32, u32)>,
+) {
+    let mut askers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for (asker, target) in targets_before {
+        askers.entry(target).or_default().push(asker);
+    }
+    let path_of = |file: u32| files[file as usize].target.key.path;
+    for (index, file) in (0..).zip(files) {
+        if let Some(parsed) = &file.parsed {
+            let mut loads = parsed.code.targets.iter().map(|target| target.key.path);
+            let askers = askers.get(&index).map_or(&[][..], |askers| &askers[..]);
+            let mut askers = askers.iter().map(|&asker| path_of(asker));
+            let payload = parsed.payload.as_ref();
+            host.note_unreached_file(path_of(index), payload, &mut loads, &mut askers);
+        }
+    }
+}
+
+/// `user` is about to be scanned again with values from the files that it loads by `specifiers`.
+fn note_value_sources(
+    state: &mut WalkState<'_, '_>,
+    user: u32,
+    specifiers: impl Iterator<Item = Atom>,
+) {
+    let Some(value_sources) = &mut state.value_sources else {
+        return;
+    };
+    let file = &state.files[user as usize];
+    let Some(parsed) = &file.parsed else {
+        return;
+    };
+    let specifiers: FxHashSet<Atom> = specifiers.collect();
+    let mut next_target = 0;
+    let sites = parsed.code.analyzed.analysis.import_sites;
+    for (site, &resolution) in sites.iter().zip(&parsed.code.resolutions) {
+        let target = next_target;
+        next_target += files_of(resolution).count();
+        let asks_for_path = matches!(
+            site.kind,
+            ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_)
+        );
+        if !asks_for_path
+            && let ImportSpecifier::Constant(specifier) = site.specifier
+            && specifiers.contains(&specifier)
+        {
+            let sources = file.targets[target..next_target].iter();
+            let sources = sources.filter(|&&source| source != NOT_LOADED);
+            value_sources.extend(sources.map(|&source| (user, source)));
+        }
+    }
+}
+
 fn forget_targets(state: &mut WalkState<'_, '_>, index: u32) {
-    state.files[index as usize].targets.clear();
+    clear_targets(state, index);
     state.barrels.forget_folded_file(index);
 }
 
@@ -1568,7 +1670,7 @@ fn find_imported_requires(
                     specifier,
                     export: require.export,
                     path: (require.path).unwrap_or_else(|| atoms.intern(exporter.target.key.path)),
-                    is_made: require.is_made,
+                    origin: require.origin,
                     other_values: require.other_values,
                 });
             }
@@ -1625,6 +1727,7 @@ fn scan_importers_of_requires_again(
     let scanned_again = importers.iter().map(|importer| importer.0).collect();
     let has_importers = !importers.is_empty();
     for (index, found) in importers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].imported_requires = found;
         scan_parsed_file_again(state, index);
     }
@@ -1755,6 +1858,7 @@ fn scan_askers_of_data_files_again(atoms: &Interner<'_>, state: &mut WalkState<'
     state.askers_of_data_files = asking;
     let has_askers = !askers.is_empty();
     for (index, found) in askers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].texts_of_data_files = found;
         scan_parsed_file_again(state, index);
     }
@@ -1832,6 +1936,7 @@ fn scan_importers_of_file_changers_again(
     });
     let has_importers = !importers.is_empty();
     for (index, found) in importers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].imported_file_changers = found;
         scan_parsed_file_again(state, index);
     }
@@ -1972,6 +2077,7 @@ fn scan_askers_of_other_files_again<'s>(
     state.askers_of_other_files = asking;
     let has_askers = !askers.is_empty();
     for (index, found) in askers {
+        note_value_sources(state, index, found.iter().map(|it| it.specifier));
         state.files[index as usize].texts_of_other_files = found;
         scan_parsed_file_again(state, index);
     }
@@ -2072,9 +2178,9 @@ fn erase_sites_nothing_asked_for(state: &mut WalkState<'_, '_>) {
 fn find_files_required_in_place_of_others<'r>(
     context: &CodeLoadContext<'_, '_, 'r>,
     state: &WalkState<'_, 'r>,
-) -> FxHashMap<u32, u32> {
+) -> FxHashMap<&'r [u8], u32> {
     let index_of = |path: &[u8]| {
-        let path = to_path(path, context.is_case_sensitive);
+        let path = to_path(path, context.case_sensitivity);
         let key = LoadKey {
             path: &path,
             loader: HostLoader::default(),
@@ -2083,17 +2189,39 @@ fn find_files_required_in_place_of_others<'r>(
     };
     let mut replacements = FxHashMap::default();
     let is_of_program = find_files_of_program(context, state);
-    for (imported, required) in context.resolver.files_required_in_place_of_others() {
-        let Some((index, required)) = index_of(imported).zip(index_of(required)) else {
-            continue;
-        };
-        if is_of_program[required as usize]
-            && state.files[index as usize].target.key.path == imported
-        {
-            replacements.insert(index, required);
+    for required in context.resolver.files_required_in_place_of_others() {
+        if let Some(index) = index_of(required).filter(|&it| is_of_program[it as usize]) {
+            replacements.insert(required, index);
         }
     }
     replacements
+}
+
+fn find_first_loads<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    state: &WalkState<'_, 'r>,
+) -> Vec<Option<CodeTarget<'r>>> {
+    let mut first_loads: Vec<Option<CodeTarget<'r>>> = vec![None; state.files.len()];
+    let mut to_visit = VecDeque::new();
+    for entry_point in context.entry_points() {
+        let key = context.canonical_key(entry_point.key);
+        if let Some(&index) = state.index_of.get(&key)
+            && first_loads[index as usize].is_none()
+        {
+            first_loads[index as usize] = Some(entry_point);
+            to_visit.push_back(index);
+        }
+    }
+    while let Some(index) = to_visit.pop_front() {
+        let file = &state.files[index as usize];
+        for (&loaded, &target) in file.targets.iter().zip(file.code_targets()) {
+            if loaded != NOT_LOADED && first_loads[loaded as usize].is_none() {
+                first_loads[loaded as usize] = Some(target);
+                to_visit.push_back(loaded);
+            }
+        }
+    }
+    first_loads
 }
 
 fn import_what_is_required<'r>(
@@ -2104,9 +2232,17 @@ fn import_what_is_required<'r>(
     if replacements.is_empty() {
         return;
     }
-    let target_of = |file: u32| state.files[file as usize].target;
-    let replacements: FxHashMap<u32, (u32, CodeTarget<'r>)> = (replacements.into_iter())
-        .map(|(imported, required)| (imported, (required, target_of(required))))
+    let first_loads = find_first_loads(context, state);
+    let target_of = |file: u32| {
+        let found = state.files[file as usize].target;
+        CodeTarget {
+            key: found.key,
+            host_module: found.host_module,
+            ..first_loads[file as usize].unwrap_or(found)
+        }
+    };
+    let replacements: FxHashMap<&[u8], (u32, CodeTarget<'r>)> = (replacements.into_iter())
+        .map(|(path, required)| (path, (required, target_of(required))))
         .collect();
     let shares = state.files.chunks_mut(FILES_OF_ONE_SHARE);
     let shares: Vec<Guarded<&mut [WalkedFile<'_, 'r>]>> = shares.map(Guarded::new).collect();
@@ -2116,11 +2252,15 @@ fn import_what_is_required<'r>(
                 continue;
             };
             for (loaded, target) in file.targets.iter_mut().zip(&mut parsed.code.targets) {
-                if let Some(&(required, required_target)) = replacements.get(loaded) {
+                let replacement = (target.required).and_then(|it| replacements.get(it));
+                let replacement = replacement.filter(|_| *loaded != NOT_LOADED);
+                if let Some(&(required, required_target)) = replacement {
                     *loaded = required;
                     *target = CodeTarget {
                         increases_depth: target.increases_depth,
+                        is_loaded_with_importer: target.is_loaded_with_importer,
                         is_name_followed: target.is_name_followed,
+                        required: None,
                         ..required_target
                     };
                 }
@@ -2144,13 +2284,19 @@ fn share_modules_among_types<'r>(
 ) {
     let is_call_with_written_type = |target: &CodeTarget<'_>| {
         builds_executable
-            && !target.has_shared_type
-            && target.has_type_of_shared_kind
+            && target.shared_type == Some(SharedTypeSite::Call)
             && target.has_loader_attribute
             && target.is_linked_by_bundler
     };
-    let is_shared =
-        |target: &CodeTarget<'_>| target.has_shared_type || is_call_with_written_type(target);
+    let is_statement_with_type = |target: &CodeTarget<'_>| {
+        matches!(
+            target.shared_type,
+            Some(SharedTypeSite::Statement | SharedTypeSite::CodeExport)
+        )
+    };
+    let is_shared = |target: &CodeTarget<'_>| {
+        is_statement_with_type(target) || is_call_with_written_type(target)
+    };
     let has_shared_type = |file: &WalkedFile<'_, '_>| file.code_targets().iter().any(is_shared);
     if !files.iter().any(has_shared_type) {
         return;
@@ -2165,7 +2311,7 @@ fn share_modules_among_types<'r>(
         false => vec![entry_points],
     };
     for mut later in graphs {
-        let mut first_forms: FxHashMap<&'r [u8], u32> = FxHashMap::default();
+        let mut first_forms = FirstForms::default();
         // What one load reaches by statements runs before the calls in it do.
         while let Some(root) = later.pop_front() {
             let mut level = VecDeque::from([root]);
@@ -2177,7 +2323,7 @@ fn share_modules_among_types<'r>(
                 loaded_together.push(index);
                 for next in 0..files[index as usize].code_targets().len() {
                     let target = files[index as usize].code_targets()[next];
-                    if target.has_shared_type {
+                    if is_statement_with_type(&target) {
                         share_form(host, files, &mut first_forms, index, next);
                     }
                     let reached = files[index as usize].targets[next];
@@ -2198,10 +2344,46 @@ fn share_modules_among_types<'r>(
     }
 }
 
+#[derive(Default)]
+struct FirstForms<'r> {
+    imports: FxHashMap<&'r [u8], u32>,
+    code_exports: FxHashMap<&'r [u8], u32>,
+}
+
+impl<'r> FirstForms<'r> {
+    fn import_form(
+        &mut self,
+        host: &dyn CodeHost,
+        LoadKey { path, loader }: LoadKey<'r>,
+        asked_for: u32,
+    ) -> u32 {
+        let exported = match host.loads_as_code(path, loader) {
+            true => self.code_exports.get(path).copied(),
+            false => None,
+        };
+        let first = exported.unwrap_or(asked_for);
+        *self.imports.entry(path).or_insert(first)
+    }
+
+    fn code_export_form(
+        &mut self,
+        host: &dyn CodeHost,
+        files: &[WalkedFile<'_, 'r>],
+        path: &'r [u8],
+        asked_for: u32,
+    ) -> u32 {
+        let imported = self.imports.get(path).copied().filter(|&it| {
+            let LoadKey { path, loader } = files[it as usize].target.key;
+            host.loads_as_code(path, loader)
+        });
+        imported.unwrap_or_else(|| *self.code_exports.entry(path).or_insert(asked_for))
+    }
+}
+
 fn share_form<'r>(
     host: &dyn CodeHost,
     files: &mut [WalkedFile<'_, 'r>],
-    first_forms: &mut FxHashMap<&'r [u8], u32>,
+    first_forms: &mut FirstForms<'r>,
     index: u32,
     next: usize,
 ) {
@@ -2213,10 +2395,20 @@ fn share_form<'r>(
         let payload = parsed.and_then(|it| it.payload.as_ref());
         payload.is_some_and(|it| host.stands_for_text_that_cannot_be_read(it))
     };
-    if !first_forms.contains_key(path) && cannot_be_read() {
+    let CodeTarget {
+        key, shared_type, ..
+    } = file.code_targets()[next];
+    if !first_forms.imports.contains_key(path) && cannot_be_read() {
         return;
     }
-    let reached = *first_forms.entry(path).or_insert(asked_for);
+    let reached = match shared_type {
+        Some(SharedTypeSite::CodeExport) => {
+            first_forms.code_export_form(host, files, path, asked_for)
+        }
+        Some(SharedTypeSite::Call | SharedTypeSite::Statement) | None => {
+            first_forms.import_form(host, key, asked_for)
+        }
+    };
     retarget_load(files, index, next, reached);
 }
 
@@ -2416,7 +2608,7 @@ impl<'s, 'r> CopiesInSession<'s, 'r> {
         let session = context.session;
         let arena = session.arena();
         let analyzed = &parsed.code.analyzed;
-        let keep_settings = || session.keep(analyzed.settings.clone());
+        let keep_settings = || &*session.keep(analyzed.settings.clone());
         update.settings =
             Some(*(self.settings.lock().entry(analyzed.settings)).or_insert_with(keep_settings));
         update.package = analyzed.package.map(|package| {

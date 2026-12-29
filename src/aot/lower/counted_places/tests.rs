@@ -10,7 +10,9 @@ fn lower(source: &str) -> Fragment {
         reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: true,
         runs_tests: false,
         divides_small_files: false,
@@ -98,7 +100,7 @@ export class Kept {
 }
 
 #[test]
-fn an_accessor_field_is_a_getter_a_setter_and_work_for_a_made_constructor() {
+fn an_accessor_field_is_a_getter_and_a_setter() {
     let places = describe(
         "export class Kept {
   accessor read = 1;
@@ -114,8 +116,6 @@ fn an_accessor_field_is_a_getter_a_setter_and_work_for_a_made_constructor() {
             "f 23 24 0 23",
             "o 31 32 23",
             "o 0 13 23",
-            "f 18 19 0 18",
-            "o 0 13 18",
         ]
     );
 }
@@ -165,6 +165,7 @@ export class Hidden {
             "f 97 106 0 101",
             "o 82 89 72",
             "s 76 79 3",
+            "o 51 64 97",
             "f 71 72 0 71",
             "o 51 64 71",
         ]
@@ -172,7 +173,7 @@ export class Hidden {
 }
 
 #[test]
-fn a_method_is_made_for_decorators_that_no_key_can_hold() {
+fn a_decorated_private_method_counts_as_one_function() {
     let places = describe(
         "function log(value: Function, context: unknown) {}
 export class Sealed {
@@ -188,8 +189,6 @@ export class Sealed {
             "f 0 50 0 12",
             "f 82 94 0 89",
             "o 82 89 72",
-            "f 76 79 0 76",
-            "s 76 79 4",
             "f 71 72 0 71",
             "o 51 64 71",
         ]

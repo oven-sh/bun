@@ -37,16 +37,6 @@
 
 namespace WebCore {
 
-class ActiveDOMObject;
-
-inline JSDOMGlobalObject* deprecatedGlobalObjectForPrototype(JSC::JSGlobalObject* lexicalGlobalObject)
-{
-    // FIXME: Callers to this function should be using the global object
-    // from which the object is being created, instead of assuming the lexical one.
-    // e.g. subframe.document.body should use the subframe's global object, not the lexical one.
-    return uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
-}
-
 template<typename WrapperClass> inline JSC::Structure* getDOMStructure(JSC::VM& vm, JSDOMGlobalObject& globalObject)
 {
     constexpr auto slot = DOMStructureSlotOf<WrapperClass>::value;
@@ -64,15 +54,7 @@ template<typename WrapperClass> inline JSC::JSObject* getDOMPrototype(JSC::VM& v
 template<typename WrapperClass> class JSDOMWrapperOwner final : public JSC::WeakHandleOwner {
     bool isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> handle, void*, JSC::AbstractSlotVisitor& visitor, ASCIILiteral* reason) final
     {
-        auto* wrapper = uncheckedDowncast<WrapperClass>(handle.slot()->asCell());
-        if constexpr (std::is_base_of_v<ActiveDOMObject, typename WrapperClass::DOMWrapped>) {
-            if (!wrapper->wrapped().isContextStopped() && wrapper->wrapped().hasPendingActivity()) {
-                if (reason) [[unlikely]]
-                    *reason = "ActiveDOMObject with pending activity"_s;
-                return true;
-            }
-        }
-        return wrapper->isReachableFromOpaqueRoots(visitor, reason);
+        return uncheckedDowncast<WrapperClass>(handle.slot()->asCell())->isReachableFromOpaqueRoots(visitor, reason);
     }
 
     FinalizeResult finalize(JSC::Handle<JSC::Unknown> handle, void*) final

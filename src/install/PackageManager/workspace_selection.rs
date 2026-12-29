@@ -2,16 +2,17 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use bstr::BStr;
-use bun_collections::{DynamicBitSet, HashMap, index_sort};
+use bun_collections::{DynamicBitSet, HashMap, IdVec, index_sort};
 use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 use bun_glob::Prepared;
 use bun_paths::{MAX_PATH_BYTES, Path, from_portable, to_portable};
 
+use crate::Position;
 use crate::bun_fs::FileSystem;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
 use crate::lockfile::package::PackageColumns as _;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{PackageID, PackageNameHash};
 
 pub struct Candidate<'a> {
@@ -209,8 +210,8 @@ fn parse(raw: &[u8], original_cwd: &[u8]) -> Selector {
 
     let base = if remain == b"*" || remain == b"**" {
         Base::All
-    } else if remain.len() >= 2 && remain[0] == b'{' && remain[remain.len() - 1] == b'}' {
-        Base::Subtree(resolve(&remain[1..remain.len() - 1]))
+    } else if let [b'{', inner @ .., b'}'] = remain {
+        Base::Subtree(resolve(inner))
     } else if remain.first() == Some(&b'.') {
         Base::Path(resolve(remain))
     } else {
@@ -414,38 +415,39 @@ impl WorkspaceGraph {
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
 
-        let candidate_of: Vec<u32> = pkg_resolutions
+        let candidate_of: IdVec<PackageID, Option<Position>> = pkg_resolutions
             .iter()
             .zip(name_hashes)
             .map(|(res, name_hash)| match res.tag {
-                ResolutionTag::Root => root_candidate.unwrap_or(u32::MAX),
-                ResolutionTag::Workspace => by_hash.get(name_hash).copied().unwrap_or(u32::MAX),
-                _ => u32::MAX,
+                ResolutionTag::Root => root_candidate,
+                ResolutionTag::Workspace => by_hash.get(name_hash).copied(),
+                _ => None,
             })
+            .map(|candidate| Some(Position::new(candidate? as usize)))
             .collect();
 
         let mut graph = WorkspaceGraph {
             dependencies: vec![Vec::new(); n],
             dependents: vec![Vec::new(); n],
         };
-        for (pkg_id, &from) in candidate_of.iter().enumerate() {
-            if from == u32::MAX {
+        for (pkg_id, &from) in candidate_of.iter_enumerated() {
+            let Some(from) = from else {
                 continue;
-            }
+            };
             let deps = dep_lists[pkg_id].get(dependencies);
             for (dep, &dep_pkg) in deps.iter().zip(res_lists[pkg_id].get(resolutions)) {
                 // The root's `workspaces` entries are not dependencies on the workspaces.
                 if dep.behavior == Behavior::WORKSPACE {
                     continue;
                 }
-                let Some(&to) = candidate_of.get(dep_pkg as usize) else {
+                let Some(&Some(to)) = candidate_of.get(dep_pkg) else {
                     continue;
                 };
-                if to == u32::MAX || to == from {
+                if to == from {
                     continue;
                 }
-                graph.dependencies[from as usize].push(to);
-                graph.dependents[to as usize].push(from);
+                graph.dependencies[from.index()].push(to.index() as u32);
+                graph.dependents[to.index()].push(from.index() as u32);
             }
         }
         graph
@@ -510,8 +512,8 @@ impl WorkspaceGraph {
         let n = names.len();
         let mut by_name: HashMap<&[u8], u32> = HashMap::with_capacity(n);
         for (i, &name) in names.iter().enumerate() {
-            if !name.is_empty() && !by_name.contains_key(name) {
-                by_name.insert(name, i as u32);
+            if !name.is_empty() {
+                by_name.entry(name).or_insert(i as u32);
             }
         }
 
@@ -544,10 +546,9 @@ pub fn select_lockfile_workspaces(
     let pkg_resolutions = lockfile.packages.items_resolution();
 
     let ids: Vec<PackageID> = pkg_resolutions
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, res)| matches!(res.tag, ResolutionTag::Root | ResolutionTag::Workspace))
-        .map(|(pkg_id, _)| pkg_id as PackageID)
+        .map(|(pkg_id, _)| pkg_id)
         .collect();
 
     if patterns.is_empty() {
@@ -565,9 +566,9 @@ pub fn select_lockfile_workspaces(
     let dirs: Vec<Box<[u8]>> = ids
         .iter()
         .map(|&pkg_id| {
-            let res = &pkg_resolutions[pkg_id as usize];
-            let rel: &[u8] = match res.tag {
-                ResolutionTag::Workspace => res.workspace().slice(string_buf),
+            let res = &pkg_resolutions[pkg_id];
+            let rel: &[u8] = match res.kind() {
+                ResolutionKind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b".",
             };
             abs_posix_dir(top_level_dir, rel)
@@ -578,9 +579,9 @@ pub fn select_lockfile_workspaces(
         .iter()
         .zip(&dirs)
         .map(|(&pkg_id, dir)| Candidate {
-            name: pkg_names[pkg_id as usize].slice(string_buf),
+            name: pkg_names[pkg_id].slice(string_buf),
             abs_posix_dir: dir,
-            is_root: pkg_resolutions[pkg_id as usize].tag == ResolutionTag::Root,
+            is_root: pkg_resolutions[pkg_id].tag == ResolutionTag::Root,
         })
         .collect();
 
@@ -588,7 +589,7 @@ pub fn select_lockfile_workspaces(
         let hashes: Vec<Option<PackageNameHash>> = candidates
             .iter()
             .zip(&ids)
-            .map(|(c, &pkg_id)| (!c.is_root).then(|| name_hashes[pkg_id as usize]))
+            .map(|(c, &pkg_id)| (!c.is_root).then(|| name_hashes[pkg_id]))
             .collect();
         WorkspaceGraph::from_lockfile(lockfile, &hashes)
     });
@@ -653,7 +654,7 @@ impl LinkTargets {
         importers: impl Iterator<Item = Option<PackageNameHash>>,
     ) -> LinkTargets {
         let mut importers: Vec<Option<PackageNameHash>> = importers.collect();
-        index_sort::sort_vec_unstable_by(&mut importers, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut importers, |a, b| a.cmp(b));
         importers.dedup();
         LinkTargets {
             importers: importers.into_boxed_slice(),
@@ -663,7 +664,7 @@ impl LinkTargets {
     pub(crate) fn package_ids(&self, lockfile: &Lockfile) -> Vec<PackageID> {
         let tags = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
-        (0..tags.len())
+        tags.ids()
             .filter(|&i| match tags[i].tag {
                 ResolutionTag::Root => self.importers.binary_search(&None).is_ok(),
                 ResolutionTag::Workspace => {
@@ -671,7 +672,6 @@ impl LinkTargets {
                 }
                 _ => false,
             })
-            .map(|i| i as PackageID)
             .collect()
     }
 }

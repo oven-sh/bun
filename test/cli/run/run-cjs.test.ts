@@ -18,6 +18,21 @@ describe.concurrent("run-cjs", () => {
     expect(stdout).toEqual("hello world\n");
   });
 
+  test.each([
+    ["a top-level return makes a file CommonJS", `console.log(1); if (!globalThis.never) return; console.log(2)`, "1"],
+    ["a dead top-level return does not", `import "node:fs"; if (false) return; console.log(1)`, "1"],
+    [
+      "top-level this is undefined in an ES module",
+      `console.log(this, (() => typeof this)()); export {}`,
+      "undefined undefined",
+    ],
+  ])("%s", async (_, code, expected) => {
+    using dir = tempDir("run-cjs-top-level", { "entry.js": code });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+
   test("a pre-bundled entry point still consults require.extensions", async () => {
     // `bun build --target=bun --format=cjs` emits this header, and the `// @bun`
     // pragma makes the parser hand the source straight to JSC without printing

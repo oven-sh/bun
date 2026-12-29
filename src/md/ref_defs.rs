@@ -1,5 +1,3 @@
-use bun_alloc::AllocError;
-
 use crate::compat;
 use crate::helpers;
 use crate::links::{ParsedDest, scan_link_destination};
@@ -71,9 +69,7 @@ impl Parser<'_> {
             }
         }
         // Strip trailing space
-        if !result.is_empty() && result[result.len() - 1] == b' ' {
-            result.truncate(result.len() - 1);
-        }
+        result.pop_if(|last| *last == b' ');
         result
     }
 
@@ -294,7 +290,7 @@ impl Parser<'_> {
         Some(ParsedTitle { title, end_pos: p })
     }
 
-    pub(crate) fn build_ref_def_hashtable(&mut self) -> Result<(), AllocError> {
+    pub(crate) fn build_ref_def_hashtable(&mut self) {
         let mut blocks = core::mem::take(&mut self.blocks);
         let mut block_lines = core::mem::take(&mut self.block_lines);
         let mut rest = block_lines.as_mut_slice();
@@ -348,7 +344,7 @@ impl Parser<'_> {
                 }
                 let label = norm_label.into_boxed_slice();
                 if !self.ref_def_labels.contains(&label) {
-                    let _ = self.ref_def_labels.insert(&label);
+                    self.ref_def_labels.insert(&label);
                     // Dupe dest and title since they point into self.buffer which gets reused
                     let dest_dupe: Box<[u8]> = Box::from(result.dest);
                     let title_dupe: Box<[u8]> = Box::from(result.title);
@@ -371,7 +367,7 @@ impl Parser<'_> {
                 {
                     newlines += 1;
                 }
-                if self.track {
+                if self.track.is_some() {
                     let first = lines.get(lines_consumed as usize);
                     let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);
                     if let (Some(first), Some(last)) = (first, last) {
@@ -408,6 +404,5 @@ impl Parser<'_> {
 
         self.blocks = blocks;
         self.block_lines = block_lines;
-        Ok(())
     }
 }

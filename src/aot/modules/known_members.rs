@@ -1,4 +1,6 @@
+use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell, RefMut};
+use core::mem::replace;
 use core::ops::Range;
 
 use bun_core::strings;
@@ -543,7 +545,7 @@ impl<'a, 's> KnownObjects<'a, 's> {
                 }
             }
         }
-        members.sort_unstable_by_key(|member| member.name.0);
+        members.sort_by_number(|member| member.name.0);
         let runs = members.chunk_by(|a, b| a.name == b.name);
         runs.filter_map(|run| match run {
             [only] => Some(*only),
@@ -853,6 +855,47 @@ impl<'a, 's> KnownObjects<'a, 's> {
     }
 
     fn find_data_value(&self, file: FileId, access: ExprId) -> Option<(Sym, Constant)> {
+        let (object, value) = self.find_data_at(file, access)?;
+        match Decision::of_data(value) {
+            Decision::Constant(value) => Some((object, value)),
+            _ => None,
+        }
+    }
+
+    /// The array or the object that the initializer of a variable in a data file reads off the file's object.
+    pub(crate) fn find_data_member(
+        &self,
+        file: FileId,
+        initializer: ExprId,
+    ) -> Option<(Sym, &'s DataValue<'s>)> {
+        if !self.is_data_module(file) {
+            return None;
+        }
+        let (object, value) = self.find_data_at(file, initializer)?;
+        matches!(value, DataValue::Array(_) | DataValue::Object(_)).then_some((object, value))
+    }
+
+    /// The object that `variable` holds a member of, if `variable` may hold it without the object.
+    pub(crate) fn find_object_with_data_member(&self, variable: Sym) -> Option<Sym> {
+        if !self.is_data_module(variable.file) || self.may_be_replaced(variable) {
+            return None;
+        }
+        let object = self.find_data_object(variable.file)?;
+        let (hir, bound) = (
+            self.files.hir(variable.file),
+            self.files.bound(variable.file),
+        );
+        let BindingInitializer::Expression(initializer) =
+            bound.binding_initializer(hir, variable.id)
+        else {
+            return None;
+        };
+        self.find_data_member(variable.file, initializer)
+            .is_some_and(|member| member.0 == object)
+            .then_some(object)
+    }
+
+    fn find_data_at(&self, file: FileId, access: ExprId) -> Option<(Sym, &'s DataValue<'s>)> {
         let row = self.find_row(file)?;
         if row.interop.kind != ModuleKind::Data && row.imports.is_empty() {
             return None;
@@ -896,9 +939,6 @@ impl<'a, 's> KnownObjects<'a, 's> {
             }
             value = &entries.iter().rfind(|entry| entry.0 == name)?.1;
         }
-        let Decision::Constant(value) = Decision::of_data(value) else {
-            return None;
-        };
         is_plain_read(hir, bound, access).then_some((object, value))
     }
 
@@ -926,21 +966,21 @@ impl<'a, 's> KnownObjects<'a, 's> {
     }
 
     fn values_of(&self, declaration: DeclarationKey) -> Evaluated {
-        if let Evaluation::Done(evaluated) = self.known.evaluation(declaration) {
-            return evaluated;
-        }
         let mut waiting: SmallVec<[DeclarationKey; 4]> = SmallVec::new();
-        waiting.push(declaration);
-        while let Some(&next) = waiting.last() {
-            if let Evaluation::Done(_) = self.known.evaluation(next) {
-                waiting.pop();
+        let mut next = declaration;
+        loop {
+            if let Evaluation::Done(evaluated) = self.known.evaluation(next) {
+                let Some(asker) = waiting.pop() else {
+                    return evaluated;
+                };
+                next = asker;
                 continue;
             }
             self.known.set_evaluation(next, Evaluation::Waiting);
             match self.compute_values(next) {
                 Ok(values) => self.known.keep(next, &values),
                 Err(asked_for) => match self.known.evaluation(asked_for) {
-                    Evaluation::NotAsked => waiting.push(asked_for),
+                    Evaluation::NotAsked => waiting.push(replace(&mut next, asked_for)),
                     Evaluation::Waiting | Evaluation::Done(_) => {
                         debug_assert!(false, "enums are made of each other");
                         let nothing = DeclarationValues {
@@ -951,12 +991,6 @@ impl<'a, 's> KnownObjects<'a, 's> {
                         self.known.keep(next, &nothing);
                     }
                 },
-            }
-        }
-        match self.known.evaluation(declaration) {
-            Evaluation::Done(evaluated) => evaluated,
-            Evaluation::NotAsked | Evaluation::Waiting => {
-                unreachable!("the loop ends when the declaration is evaluated")
             }
         }
     }

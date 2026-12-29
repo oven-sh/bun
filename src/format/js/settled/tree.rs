@@ -2,6 +2,13 @@
 
 use super::lexer::T;
 
+/// Which operand of a binary expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Left,
+    Right,
+}
+
 pub(super) type Id = u32;
 pub(super) const NONE: Id = 0;
 

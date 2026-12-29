@@ -1,0 +1,2 @@
+[bun_lint]
+"generic_body_not_generic:src/lint/linter/syntax/typescript_estree.rs" = 1

@@ -508,22 +508,15 @@ fn callbacks_return_function_source() {
         None,
         Some(ModuleSource::new(b"/p/b.js", TEXT)),
     ]);
-    let mut owner = ProgramOwner {
-        program: None,
-        frees_on_pool_thread: false,
-        texts: &texts,
-    };
-    let owner = (&raw mut owner).cast::<c_void>();
-    // SAFETY: `owner` is a `ProgramOwner` that outlives the calls, and nothing changes its `texts`.
-    let sizes = [0, 1, 2, 3].map(|module| unsafe { function_source_size(owner, module) });
+    let sizes = [0, 1, 2, 3].map(|module| function_source_size(&texts, module));
     assert_eq!(sizes, [TEXT.len(), 0, 0, 0]);
     let mut destination = [0u8; TEXT.len()];
     for module in [1, 2, 3] {
-        // SAFETY: as above, and the function source of the module is empty.
-        unsafe { copy_function_source(owner, module, destination.as_mut_ptr()) };
+        // SAFETY: the function source of the module is empty.
+        unsafe { copy_function_source(&texts, module, destination.as_mut_ptr()) };
         assert_eq!(destination, [0; TEXT.len()]);
     }
-    // SAFETY: as above, and `destination` has room for the size that was returned.
-    unsafe { copy_function_source(owner, 0, destination.as_mut_ptr()) };
+    // SAFETY: `destination` has room for the size that was returned.
+    unsafe { copy_function_source(&texts, 0, destination.as_mut_ptr()) };
     assert_eq!(destination, TEXT);
 }

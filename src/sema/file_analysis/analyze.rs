@@ -1,11 +1,15 @@
-use super::{AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, has_live_top_level_await};
+use super::{
+    AnalyzedAgain, AnalyzedAgainFrom, FileAnalysis, FileInputs, TreeChanges,
+    has_live_top_level_await,
+};
 use crate::atom::Interner;
 use crate::bind::{BindOptions, Bound, bind_below_defines};
 use crate::fold::{FoldError, FoldInputs, FoldResult, fold_file};
-use crate::hir::{File, FileKind};
-use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites};
+use crate::hir::{File, FileKind, Strictness};
+use crate::import_sites::{ImportScan, ScanInputs, collect_import_sites, macro_import_symbols};
 use crate::module_format::{
     EsmSyntax, FormatDecision, ModuleFormat, decide_module_format, file_esm_syntax,
+    find_format_by_syntax,
 };
 use crate::session::Arena;
 use bun_core::file_steps::{self, FileStep};
@@ -31,17 +35,56 @@ pub(super) fn run<'s>(
     file: &FileInputs<'s>,
     atoms: &Interner<'s>,
     arena: &'s Arena,
+    changes: Option<&mut dyn TreeChanges<'s>>,
 ) -> (Bound<'s>, FileAnalysis<'s>) {
     let names_in_place = inputs.names_in_place();
     let mut bound = bind(hir, options, inputs, atoms, arena);
     if bound.ran_out_of_stack {
         return (bound, FileAnalysis::default());
     }
-    let (mut folded, mut scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+    let known_format = find_format_by_syntax(hir).filter(|&format| {
+        format == ModuleFormat::CommonJs || hir.strictness == Strictness::BySyntax
+    });
+    let mut changes = changes.filter(|_| macro_import_symbols(hir, &bound).is_empty());
+    if let (Some(changes), Some(format)) = (&mut changes, known_format) {
+        loop {
+            bound
+                .runtime
+                .set_module_goal(format, hir.makes_sloppy_functions());
+            if !changes.change_bound_tree(hir, &bound) {
+                break;
+            }
+            drop(bound);
+            bound = bind(hir, options, inputs, atoms, arena);
+            if bound.ran_out_of_stack {
+                return (bound, FileAnalysis::default());
+            }
+        }
+        bound.runtime.reset_module_goal();
+    }
+    let mut folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+    if let (Some(changes), Some(format)) = (changes, known_format) {
+        loop {
+            bound
+                .runtime
+                .set_module_goal(format, hir.makes_sloppy_functions());
+            if !changes.change_folded_tree(hir, &bound, &folded.decisions) {
+                break;
+            }
+            drop(bound);
+            bound = bind(hir, options, inputs, atoms, arena);
+            if bound.ran_out_of_stack {
+                return (bound, FileAnalysis::default());
+            }
+            folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+        }
+        bound.runtime.reset_module_goal();
+    }
+    let mut scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
     let decision = decide_format(hir, &bound, &folded, &scan);
-    let is_module = decision.formats.get(file.declared_module_type) == ModuleFormat::Esm;
+    let format = decision.formats.get(file.declared_module_type);
     let has_sloppy_functions = hir.makes_sloppy_functions();
-    if is_module && !hir.is_strict_by_syntax {
+    if format == ModuleFormat::Esm && hir.strictness != Strictness::BySyntax {
         hir.set_strict();
         if has_sloppy_functions || bound.runtime.depends_on_sloppy_mode() {
             drop(bound);
@@ -51,12 +94,11 @@ pub(super) fn run<'s>(
             if bound.ran_out_of_stack {
                 return (bound, FileAnalysis::default());
             }
-            (folded, scan) = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+            folded = fold_bound_file(hir, &bound, inputs, file, atoms, arena);
+            scan = scan_folded_file(hir, &bound, inputs, file, &folded, atoms, arena);
         }
     }
-    bound
-        .runtime
-        .set_module_goal(is_module, has_sloppy_functions);
+    bound.runtime.set_module_goal(format, has_sloppy_functions);
     let analysis = create_analysis(hir, &folded, &scan, &decision, file, arena);
     (bound, analysis)
 }
@@ -72,10 +114,7 @@ pub(super) fn run_again<'s>(
     arena: &'s Arena,
 ) -> Option<AnalyzedAgain<'s>> {
     let folded = match from {
-        AnalyzedAgainFrom::Folding => {
-            let _step = file_steps::count(FileStep::Fold);
-            fold_file(hir, bound, inputs, file, atoms, arena)
-        }
+        AnalyzedAgainFrom::Folding => fold_bound_file(hir, bound, inputs, file, atoms, arena),
         AnalyzedAgainFrom::ImportScan => FoldResult {
             decisions: previous.decisions,
             errors: previous
@@ -159,6 +198,7 @@ fn create_analysis<'s>(
         folders_entered: scan.folders_entered,
         reads_below_working_folder: scan.reads_below_working_folder,
         named_paths: scan.named_paths,
+        kept_paths: scan.kept_paths,
         paths_created: scan.paths_created,
         web_assembly_names: scan.web_assembly_names,
         reading_functions: scan.reading_functions,
@@ -202,12 +242,9 @@ fn fold_bound_file<'s>(
     file: &FileInputs<'s>,
     atoms: &Interner<'s>,
     arena: &'s Arena,
-) -> (FoldResult<'s>, ImportScan<'s>) {
-    let step = file_steps::count(FileStep::Fold);
-    let folded = fold_file(hir, bound, inputs, file, atoms, arena);
-    drop(step);
-    let scan = scan_folded_file(hir, bound, inputs, file, &folded, atoms, arena);
-    (folded, scan)
+) -> FoldResult<'s> {
+    let _step = file_steps::count(FileStep::Fold);
+    fold_file(hir, bound, inputs, file, atoms, arena)
 }
 
 #[inline(never)]

@@ -10,19 +10,38 @@ const values = {
   "an object of the program's": () => ({ made: "up" }),
 };
 
+function afterTurns(count, callback) {
+  if (count) setImmediate(afterTurns, count - 1, callback);
+  else callback();
+}
+
 function run(value, moment, hasBody) {
   return new Promise(resolve => {
     const log = [];
     const other = new Readable({ read() {} });
     other.on("end", () => log.push("the other ends"));
     other.on("close", () => log.push("the other closes"));
+    let client;
+    let openSides = 2;
+    const closeSide = () => {
+      if (--openSides) return;
+      server.close();
+      afterTurns(10, () =>
+        resolve(log.join(" | ") + " | the other: ended " + other.readableEnded + " closed " + other.closed),
+      );
+    };
     const server = http.createServer((req, res) => {
+      const answerLateIfNotEnded = () =>
+        afterTurns(10, () => {
+          if (!res.writableEnded) res.end("late");
+        });
       const act = () => {
         log.push("deed");
         req._readableState = value(other);
       };
       req.on("data", chunk => {
         log.push("data " + chunk.length);
+        answerLateIfNotEnded();
         if (moment === "a tick behind data") process.nextTick(act);
       });
       req.on("end", () => {
@@ -32,26 +51,20 @@ function run(value, moment, hasBody) {
         if (moment === "a tick behind end") process.nextTick(act);
       });
       req.on("close", () => log.push("close"));
-      setTimeout(() => {
-        if (!res.writableEnded) res.end("late");
-      }, 150);
+      if (hasBody) client.write("hello");
+      else answerLateIfNotEnded();
     });
+    server.on("connection", socket => socket.on("close", closeSide));
     server.listen(0, "127.0.0.1", () => {
-      const client = net.connect(server.address().port, "127.0.0.1");
-      const limit = setTimeout(() => client.destroy(), 500);
+      client = net.connect(server.address().port, "127.0.0.1");
       client.write(
         hasBody
           ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
           : "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
       );
-      if (hasBody) setTimeout(() => client.write("hello"), 20);
       client.on("data", () => {});
       client.on("error", () => {});
-      client.on("close", () => {
-        clearTimeout(limit);
-        server.close();
-        setTimeout(() => resolve(log.join(" | ") + " | the other: ended " + other.readableEnded + " closed " + other.closed), 60);
-      });
+      client.on("close", closeSide);
     });
   });
 }

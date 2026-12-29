@@ -486,7 +486,7 @@ describe("pick_first load balancing policy", () => {
   });
   describe("Address list randomization", () => {
     const shuffleConfig = new PickFirstLoadBalancingConfig(true);
-    it("Should pick different subchannels after multiple updates", done => {
+    it("Should pick different subchannels after multiple updates", async () => {
       const pickedSubchannels: Set<string> = new Set();
       const channelControlHelper = createChildChannelControlHelper(baseChannelControlHelper, {
         createSubchannel: (subchannelAddress, subchannelArgs) => {
@@ -511,27 +511,14 @@ describe("pick_first load balancing policy", () => {
         endpoints.push({ addresses: [{ host: "localhost", port: i + 1 }] });
       }
       const pickFirst = new PickFirstLoadBalancer(channelControlHelper, creds, {});
-      /* Pick from 10 subchannels 5 times, with address randomization enabled,
-       * and verify that at least two different subchannels are picked. The
-       * probability choosing the same address every time is 1/10,000, which
-       * I am considering an acceptable flake rate */
-      pickFirst.updateAddressList(endpoints, shuffleConfig);
-      process.nextTick(() => {
+      /* Pick from 10 subchannels, with address randomization enabled, and
+       * verify that at least two different subchannels are picked.
+       * Bun: 20 times. With 5, all are the same in one run of 10,000. */
+      for (let i = 0; i < 20; i++) {
         pickFirst.updateAddressList(endpoints, shuffleConfig);
-        process.nextTick(() => {
-          pickFirst.updateAddressList(endpoints, shuffleConfig);
-          process.nextTick(() => {
-            pickFirst.updateAddressList(endpoints, shuffleConfig);
-            process.nextTick(() => {
-              pickFirst.updateAddressList(endpoints, shuffleConfig);
-              process.nextTick(() => {
-                assert(pickedSubchannels.size > 1);
-                done();
-              });
-            });
-          });
-        });
-      });
+        await new Promise(process.nextTick);
+      }
+      assert(pickedSubchannels.size > 1);
     });
     it("Should pick the same subchannel if address randomization is disabled", done => {
       /* This is the same test as the previous one, except using the config

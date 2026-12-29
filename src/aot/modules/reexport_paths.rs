@@ -296,26 +296,33 @@ impl ReexportPaths {
     }
 }
 
+#[derive(Copy, Clone)]
+enum Step {
+    Enter,
+    Leave,
+}
+
 fn number_tree(parents: &[Option<usize>]) -> Vec<(usize, usize)> {
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); parents.len()];
     let mut work = Vec::new();
     for (node, parent) in parents.iter().enumerate() {
         match parent {
             Some(parent) => children[*parent].push(node),
-            None => work.push((node, false)),
+            None => work.push((node, Step::Enter)),
         }
     }
     let mut ranges = vec![(0, 0); parents.len()];
     let mut next = 0;
-    while let Some((node, is_done)) = work.pop() {
-        if is_done {
-            ranges[node].1 = next;
-            continue;
+    while let Some((node, step)) = work.pop() {
+        match step {
+            Step::Enter => {
+                ranges[node].0 = next;
+                next += 1;
+                work.push((node, Step::Leave));
+                work.extend(children[node].iter().map(|&child| (child, Step::Enter)));
+            }
+            Step::Leave => ranges[node].1 = next,
         }
-        ranges[node].0 = next;
-        next += 1;
-        work.push((node, true));
-        work.extend(children[node].iter().map(|&child| (child, false)));
     }
     ranges
 }

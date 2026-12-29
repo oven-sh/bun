@@ -7,6 +7,7 @@ use bun_sema::hir::{
 };
 use bun_sema::node::NodeData;
 
+use super::edges::Construct;
 use crate::diagnostics::{Int32Flow, Int32FlowValue, range_of_node};
 use crate::ir::{DeclaredType, FunctionKey, PositionFlags};
 use crate::lower::{CheckerTypeId, FileLowering, FunctionLowering};
@@ -442,15 +443,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         position: DeclaredType,
         stored: Option<ExprId>,
-        is_assertion: bool,
+        construct: Construct,
     ) {
         let (true, Some(stored)) = (owes_proof(position), stored) else {
             return;
         };
         let at = self.position();
-        let subject = match is_assertion {
-            true => Some(b"This expression".to_vec()),
-            false => self.file.text_of_position_around(stored),
+        let subject = match construct {
+            Construct::Assertion => Some(b"This expression".to_vec()),
+            Construct::Flow | Construct::CallResult(_) | Construct::InstantiatedCallResult => {
+                self.file.text_of_position_around(stored)
+            }
         };
         let subject = subject.unwrap_or_else(|| b"The value".to_vec());
         let value = self.file.describe_flowing_expression(stored);

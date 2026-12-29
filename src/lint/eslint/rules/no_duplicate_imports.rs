@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use rustc_hash::FxHashMap;
@@ -26,6 +27,13 @@ enum Type {
     SideEffectImport,
 }
 
+/// ESLint's `declarationType`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DeclarationType {
+    Import,
+    Export,
+}
+
 /// An import or export from a module.
 pub struct Entry<'a> {
     statement: Stmt<'a>,
@@ -34,7 +42,7 @@ pub struct Entry<'a> {
     name: Option<u32>,
     ty: Type,
     is_type_only: bool,
-    is_export: bool,
+    declaration_type: DeclarationType,
 }
 
 /// ESLint's `isImportExportCanBeMerged`.
@@ -110,7 +118,7 @@ impl NoDuplicateImports {
         };
         // A module that's imported only once can't be reported.
         let mut modules: SmallVec<[u32; 32]> = imports().map(|it| it.1.spec().atom().0).collect();
-        modules.sort_unstable();
+        modules.sort_numbers();
         if modules.iter().zip(modules.iter().skip(1)).all(|(a, b)| a != b) {
             return;
         }
@@ -165,7 +173,11 @@ impl NoDuplicateImports {
     }
 
     fn collect<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        let (module, ty, is_type_only, is_export) = match statement.kind() {
+        let (module, ty, is_type_only, declaration_type) = match statement.kind() {
+            // `import source a from "a"` can't be merged with another import.
+            StmtKind::Import(import) if import.is_source_phase() && !cx.language().is_oxlint() => {
+                return;
+            }
             StmtKind::Import(import) => {
                 let ty = if import.namespace().is_some() {
                     Type::Namespace
@@ -176,21 +188,21 @@ impl NoDuplicateImports {
                 } else {
                     Type::SideEffectImport
                 };
-                (Some(import.spec()), ty, import.is_type_only(), false)
+                (Some(import.spec()), ty, import.is_type_only(), DeclarationType::Import)
             }
             StmtKind::ExportNamed(export) => {
                 let ty = match export.items().is_empty() {
                     true => Type::SideEffectImport,
                     false => Type::Named,
                 };
-                (export.spec(), ty, export.is_type_only(), true)
+                (export.spec(), ty, export.is_type_only(), DeclarationType::Export)
             }
             StmtKind::ExportStar { spec, alias, type_only } => {
                 let ty = match alias {
                     Some(_) => Type::Namespace,
                     None => Type::ExportAll,
                 };
-                (spec, ty, type_only, true)
+                (spec, ty, type_only, DeclarationType::Export)
             }
             _ => return,
         };
@@ -203,15 +215,15 @@ impl NoDuplicateImports {
                 name: name.filter(|_| module.len() == raw_module.len()),
                 ty,
                 is_type_only,
-                is_export,
+                declaration_type,
             });
         }
     }
 
     /// ESLint's `shouldReportImportExport`, against either the exports or the imports in `previous`.
-    fn should_report(&self, entry: &Entry, previous: &[&Entry], exports: bool) -> bool {
+    fn should_report(&self, entry: &Entry, previous: &[&Entry], against: DeclarationType) -> bool {
         previous.iter().any(|it| {
-            it.is_export == exports
+            it.declaration_type == against
                 && (!self.allow_separate_type_imports || it.is_type_only == entry.is_type_only)
                 && can_be_merged(entry, it)
         })
@@ -234,7 +246,7 @@ impl Rule for NoDuplicateImports {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         match self.include_exports {
             true => On::new().stmts(&[StmtTag::Import, StmtTag::ExportNamed, StmtTag::ExportStar]).finish(),
-            false if file.language().is_oxlint => On::new().finish(),
+            false if file.language().is_oxlint() => On::new().finish(),
             false => On::new().stmts(&[StmtTag::Import]).finish(),
         }
     }
@@ -251,7 +263,7 @@ impl Rule for NoDuplicateImports {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let mut entries = std::mem::take(&mut cx.state);
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if is_oxlint && !self.include_exports {
             let has_module_name = |it: Stmt| {
                 it.as_import().is_some_and(|import| !strings::trim_js_whitespace(import.spec().bytes()).is_empty())
@@ -263,17 +275,18 @@ impl Rule for NoDuplicateImports {
         }
         // A module that's mentioned only once can't be reported.
         let mut names: SmallVec<[u32; 32]> = entries.iter().filter_map(|it| it.name).collect();
-        names.sort_unstable();
+        names.sort_numbers();
         if names.len() == entries.len() && names.iter().zip(names.iter().skip(1)).all(|(a, b)| a != b) {
             return;
         }
         // oxlint only looks at imports without names if the file has no other imports.
-        let imports_names = |it: &Entry| !it.is_export && it.ty != Type::SideEffectImport;
+        let imports_names =
+            |it: &Entry| it.declaration_type == DeclarationType::Import && it.ty != Type::SideEffectImport;
         if is_oxlint && entries.iter().any(imports_names) {
-            entries.retain(|it| it.is_export || it.ty != Type::SideEffectImport);
+            entries.retain(|it| it.declaration_type == DeclarationType::Export || it.ty != Type::SideEffectImport);
         }
         // oxlint visits all of a file's imports before its exports.
-        let is_later = |it: &Entry| is_oxlint && it.is_export;
+        let is_later = |it: &Entry| is_oxlint && it.declaration_type == DeclarationType::Export;
         utils::sort::sort_by(&mut entries, |a, b| {
             (a.module.cmp(b.module))
                 .then_with(|| is_later(a).cmp(&is_later(b)))
@@ -283,12 +296,13 @@ impl Rule for NoDuplicateImports {
             // One entry of each kind among those before `entry`. There are 20 kinds.
             let mut previous: SmallVec<[&Entry; 4]> = SmallVec::new();
             for entry in module_entries {
-                let messages = match entry.is_export {
-                    true => [(EXPORT, true), (EXPORT_AS, false)],
-                    false => [(IMPORT, false), (IMPORT_AS, true)],
+                use DeclarationType::{Export, Import};
+                let messages = match entry.declaration_type {
+                    Export => [(EXPORT, Export), (EXPORT_AS, Import)],
+                    Import => [(IMPORT, Import), (IMPORT_AS, Export)],
                 };
-                for (message, exports) in messages {
-                    if self.should_report(entry, &previous, exports) {
+                for (message, against) in messages {
+                    if self.should_report(entry, &previous, against) {
                         let report_span = if is_oxlint { oxlint_report_span(entry.statement) } else { entry.statement.span() };
                         cx.report(report_span, message).data("module", entry.module).labels_with(|labels| {
                             let first = module_entries.first().map(|it| oxlint_report_span(it.statement)).unwrap_or_default();
@@ -302,7 +316,9 @@ impl Rule for NoDuplicateImports {
                     }
                 }
                 let is_same_sort = |it: &&Entry| {
-                    it.ty == entry.ty && it.is_type_only == entry.is_type_only && it.is_export == entry.is_export
+                    it.ty == entry.ty
+                        && it.is_type_only == entry.is_type_only
+                        && it.declaration_type == entry.declaration_type
                 };
                 if !previous.iter().any(is_same_sort) {
                     previous.push(entry);

@@ -20,7 +20,7 @@ mod tokenizer;
 mod verify;
 
 use crate::css::doc::{self, Elements};
-use crate::options::{HtmlWhitespaceSensitivity, QuoteStyle};
+use crate::options::HtmlWhitespaceSensitivity;
 use crate::range::{Offsets, normalized_len};
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejected, Rejection};
@@ -203,7 +203,6 @@ pub fn format(
             options.html_whitespace_sensitivity,
             HtmlWhitespaceSensitivity::Ignore
         ),
-        single_quote: matches!(options.quote_style, QuoteStyle::Single),
         out: &mut scratch.elements,
         pre_depth: 0,
         stack: Stack::for_tree(),

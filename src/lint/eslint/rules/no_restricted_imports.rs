@@ -1,5 +1,5 @@
 use bun_core::strings;
-pub use bun_lint::ignore::{IgnoreOptions, IgnoreRules};
+pub use bun_lint::ignore::{IgnoreFlavor, IgnoreRules};
 use bun_lint::prelude::*;
 use bun_lint::tokens::token_len;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -232,7 +232,7 @@ impl Globs {
 
 /// `ignore({ allowRelativePaths: true, ignoreCase }).add(group)`
 pub fn ignore_rules(group: &[&str], ignores_case: bool) -> IgnoreRules {
-    IgnoreRules::from_lines(group.iter().map(|it| it.as_bytes()), IgnoreOptions { has_braces: false, ignores_case })
+    IgnoreRules::from_lines(group.iter().map(|it| it.as_bytes()), IgnoreFlavor::Package { ignores_case })
 }
 
 /// Selects the modules a restriction applies to.
@@ -369,7 +369,7 @@ pub const STATEMENTS: [StmtTag; 4] = [
 /// Returns the module that `statement` imports from.
 pub fn import_source<'a>(statement: Stmt<'a>, dialect: Dialect) -> Option<&'a [u8]> {
     // oxlint doesn't trim it.
-    let is_oxlint = statement.file().language().is_oxlint;
+    let is_oxlint = statement.file().language().is_oxlint();
     let trim = |it: &'a [u8]| if is_oxlint { it } else { strings::trim_js_whitespace(it) };
     match statement.kind() {
         StmtKind::Import(import) => Some(trim(import.spec().bytes())),
@@ -423,7 +423,7 @@ struct Imported<'a> {
 impl<'a> Imported<'a> {
     fn new(statement: Stmt<'a>, dialect: Dialect, source: &'a [u8]) -> Imported<'a> {
         // oxlint reports a `*` at the statement, and `a as b` at the `a`.
-        let is_oxlint = statement.file().language().is_oxlint;
+        let is_oxlint = statement.file().language().is_oxlint();
         let mut specifiers = SmallVec::new();
         let mut add = |name: &'a [u8], span: Span, is_type_only: bool| {
             specifiers.push(Specifier {
@@ -514,7 +514,7 @@ impl Restriction {
     /// ESLint's `checkRestrictedPathAndReport` for one entry, and `reportPathForPatterns`. `report_at` is the rule's
     /// [`Cx::report`]. Two rules call this, and taking a `dyn Fn` compiles it only once.
     #[inline(never)]
-    fn check<'a>(&self, report_at: ReportAt<'_, 'a>, is_oxlint: bool, imported: &Imported<'a>) {
+    fn check<'a>(&self, report_at: ReportAt<'_, 'a>, tool: Tool, imported: &Imported<'a>) {
         if self.allow_type_imports && imported.is_type_only {
             return;
         }
@@ -527,13 +527,13 @@ impl Restriction {
             .data("importSource", imported.source)
         };
         // oxlint joins the names with commas, and prints a pattern as written in the config.
-        let list = |names: &[Box<[u8]>]| match is_oxlint {
-            true => names.join(&b", "[..]),
-            false => format_import_names(names),
+        let list = |names: &[Box<[u8]>]| match tool {
+            Tool::Oxlint => names.join(&b", "[..]),
+            Tool::Eslint => format_import_names(names),
         };
-        let pattern_text = |pattern: &NamePattern| match is_oxlint {
-            true => pattern.text.get(1..pattern.text.len().saturating_sub(2)).unwrap_or_default().to_vec(),
-            false => pattern.text.clone(),
+        let pattern_text = |pattern: &NamePattern| match tool {
+            Tool::Oxlint => pattern.text.get(1..pattern.text.len().saturating_sub(2)).unwrap_or_default().to_vec(),
+            Tool::Eslint => pattern.text.clone(),
         };
         let is_path = matches!(self.matcher, Matcher::Path(_));
         let restricted = self.import_names.as_deref();
@@ -541,15 +541,15 @@ impl Restriction {
         let allowed = self.allow_import_names.as_deref();
         let allowed_pattern = self.allow_import_name_pattern.as_ref();
 
-        let restricts_whole_module = match is_oxlint {
-            true => imported.specifiers.is_empty(),
-            false => !self.restricts_names(),
+        let restricts_whole_module = match tool {
+            Tool::Oxlint => imported.specifiers.is_empty(),
+            Tool::Eslint => !self.restricts_names(),
         };
         if restricts_whole_module {
             report(imported.node, if is_path { PATH } else { PATTERNS });
             return;
         }
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             // For each specifier, either the whole module is restricted, or this name is, or nothing is. A `*` is
             // always restricted.
             let mut has_reported_module = false;
@@ -714,21 +714,21 @@ impl Restrictions {
         statement: Stmt<'a>,
         dialect: Dialect,
     ) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let Some(source) = import_source(statement, dialect) else {
-            if is_oxlint && statement.tag() == StmtTag::ExportNamed {
+            if tool == Tool::Oxlint && statement.tag() == StmtTag::ExportNamed {
                 self.check_reexported_imports(cx, dialect);
             }
             return;
         };
-        let applying = self.restrictions_for(source, is_oxlint);
+        let applying = self.restrictions_for(source, tool);
         if applying.is_empty() {
             return;
         }
         let imported = Imported::new(statement, dialect, source);
-        if !is_oxlint || !imported.specifiers.is_empty() {
+        if tool == Tool::Eslint || !imported.specifiers.is_empty() {
             for restriction in applying {
-                restriction.check(&|at, message| cx.report(at, message), is_oxlint, &imported);
+                restriction.check(&|at, message| cx.report(at, message), tool, &imported);
             }
             return;
         }
@@ -747,7 +747,7 @@ impl Restrictions {
                 Matcher::Group(..) => Some(i) == last_group,
             };
             if is_in_effect {
-                restriction.check(&|at, message| cx.report(at, message), is_oxlint, &imported);
+                restriction.check(&|at, message| cx.report(at, message), tool, &imported);
             }
         }
     }
@@ -812,18 +812,18 @@ impl Restrictions {
             }
         }
         for imported in &reexporting_imports {
-            for restriction in self.restrictions_for(imported.source, true) {
-                restriction.check(&|at, message| cx.report(at, message), true, imported);
+            for restriction in self.restrictions_for(imported.source, Tool::Oxlint) {
+                restriction.check(&|at, message| cx.report(at, message), Tool::Oxlint, imported);
             }
         }
     }
 
     /// Returns the restrictions that apply to the module `source`.
-    fn restrictions_for(&self, source: &[u8], is_oxlint: bool) -> SmallVec<[&Restriction; 4]> {
+    fn restrictions_for(&self, source: &[u8], tool: Tool) -> SmallVec<[&Restriction; 4]> {
         let mut found: SmallVec<[&Restriction; 4]> = SmallVec::new();
         for restriction in &self.all {
             let applies = match &restriction.matcher {
-                Matcher::Group(_, globs) if is_oxlint => match globs.result(source) {
+                Matcher::Group(_, globs) if tool == Tool::Oxlint => match globs.result(source) {
                     GlobResult::Found => true,
                     GlobResult::None => false,
                     GlobResult::Whitelist => {
@@ -831,7 +831,7 @@ impl Restrictions {
                         break;
                     }
                 },
-                Matcher::Regex(_, Some(oxlint_regex)) if is_oxlint => oxlint_regex.test(source),
+                Matcher::Regex(_, Some(oxlint_regex)) if tool == Tool::Oxlint => oxlint_regex.test(source),
                 _ => restriction.applies_to(source),
             };
             if applies {
@@ -855,10 +855,10 @@ impl Restrictions {
             is_type_only: false,
             specifiers: SmallVec::new(),
         };
-        let is_oxlint = cx.language().is_oxlint;
-        for restriction in self.restrictions_for(imported.source, is_oxlint) {
+        let tool = cx.language().tool();
+        for restriction in self.restrictions_for(imported.source, tool) {
             if !restriction.restricts_names() {
-                restriction.check(&|at, message| cx.report(at, message), is_oxlint, &imported);
+                restriction.check(&|at, message| cx.report(at, message), tool, &imported);
             }
         }
     }
@@ -877,7 +877,7 @@ impl Rule for NoRestrictedImports {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&STATEMENTS);
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::ImportCall]);
         }
         on

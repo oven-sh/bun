@@ -2,7 +2,7 @@ import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import fs, { closeSync, openSync } from "fs";
 import { open } from "fs/promises";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, substDrive, tempDir } from "harness";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import net from "node:net";
@@ -23,6 +23,23 @@ test('openSync("/dev/null") works on windows', async () => {
 test('open("/dev/null") works on windows', async () => {
   const handle = await open("/dev/null", "r");
   await handle.close();
+});
+
+test.skipIf(!isWindows)('Bun.write("/dev/null") writes to no file in a folder \\dev', async () => {
+  using dir = tempDir("dev-null", {
+    "dev/other": "",
+    "write.js": `
+      const written = [];
+      for (const data of ["text", new Uint8Array(10), Buffer.alloc(300_000)])
+        written.push(await Bun.write("/dev/null", data));
+      console.log(written.join());
+    `,
+  });
+  using drive = substDrive(String(dir));
+  await using proc = Bun.spawn({ cmd: [bunExe(), "write.js"], cwd: drive.root, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "4,10,300000\n", stderr: "", exitCode: 0 });
+  expect(fs.readdirSync(join(String(dir), "dev"))).toEqual(["other"]);
 });
 
 function openFile(path: string, flags: string) {
@@ -569,6 +586,57 @@ test.skipIf(!isWindows)("relative paths resolve against the cwd at call time", a
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "inherit" });
   expect((await proc.stdout.text()).replace(/\s+/g, " ").trim()).toBe(`Set(3) { 5, 6, "source", }`);
   expect(await proc.exited).toBe(0);
+});
+
+describe.skipIf(!isWindows)("if long paths are off", () => {
+  async function run(cwd: string, script: string) {
+    const turnOff = `
+      const { dlopen, toArrayBuffer } = require("bun:ffi");
+      const { RtlGetCurrentPeb } = dlopen("ntdll.dll", { RtlGetCurrentPeb: { returns: "ptr" } }).symbols;
+      // IsLongPathAwareProcess, which is not set if LongPathsEnabled is 0.
+      new Uint8Array(toArrayBuffer(RtlGetCurrentPeb(), 3, 1))[0] &= 0x7f;
+      const report = async promises =>
+        console.log(...new Set((await Promise.allSettled(promises)).map(result => result.reason?.code)));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", turnOff + script], env: bunEnv, cwd, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { stdout, exitCode, entries: fs.readdirSync(cwd, { recursive: true }).sort() };
+  }
+  const [folder, file] = [Buffer.alloc(100, "a").toString(), Buffer.alloc(160, "b").toString()];
+
+  test.each([
+    ["relative", `""`],
+    ["rooted", `process.cwd().slice(2) + "/"`],
+  ])("a %s path longer than MAX_PATH fails like in node:fs", async (_, prefix) => {
+    using dir = tempDir("bun-file-long-paths-off", { source: "source" });
+    await Bun.write(join(String(dir), folder, file), "old");
+    const result = await run(
+      String(dir),
+      `const path = ${prefix} + "${folder}/${file}";
+       await report([
+         fs.promises.lstat(path),
+         Bun.file(path).text(),
+         Bun.write(path, "new"),
+         Bun.write(path, new Blob(["new"])),
+         Bun.write(path, Bun.file("source")),
+         Bun.write("copy", Bun.file(path)),
+         Bun.write(${prefix} + "new/${folder}/${file}", "new"),
+       ]);`,
+    );
+    expect(result).toEqual({ stdout: "ENOENT\n", exitCode: 0, entries: [folder, join(folder, file), "source"] });
+    expect(await Bun.file(join(String(dir), folder, file)).text()).toBe("old");
+  });
+
+  test("a path that is too long at call time fails after process.chdir() too", async () => {
+    using dir = tempDir("bun-file-long-paths-off-chdir", { [folder]: {} });
+    const result = await run(
+      String(dir),
+      `process.chdir("${folder}");
+       const writes = Array.from({ length: 20 }, (_, i) => Bun.write("${file}" + i, new Blob(["new"])));
+       process.chdir("..");
+       await report(writes);`,
+    );
+    expect(result).toEqual({ stdout: "ENOENT\n", exitCode: 0, entries: [folder] });
+  });
 });
 
 describe.concurrent("unawaited writes at exit", () => {

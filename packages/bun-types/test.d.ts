@@ -1581,7 +1581,7 @@ declare module "bun:test" {
      *  try {
      *     require("!!abc!!");
      *     expect.unreachable();
-     *  } catch(e) {
+     *  } catch (e: any) {
      *     expect(e.name).not.toBe("UnreachableError");
      *  }
      * });

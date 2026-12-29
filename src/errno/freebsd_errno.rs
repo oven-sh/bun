@@ -119,7 +119,8 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 99;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 99;
 
     /// On FreeBSD `ENOTSUP` is not a distinct errno; libc aliases it to
     /// `EOPNOTSUPP` (45). Provide the alias so cross-platform call sites that

@@ -28,13 +28,13 @@ async function build(
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   const said = stderr.match(
-    /^(warn|note|error): (Silenced by bun-ignore: )?TS\d+(: This comment silences nothing: .*)?/gm,
+    /^(warn|note|error): (Silenced by bun-ignore: )?TS\d+(: This ignore comment has no effect: .*)?/gm,
   );
   return { said: said ?? [], exitCode };
 }
 
 const nothing = { said: [], exitCode: 0 };
-const stale = (reason: string) => `warn: TS100073: This comment silences nothing: ${reason}`;
+const stale = (reason: string) => `warn: TS100073: This ignore comment has no effect: ${reason}`;
 
 test("without a comment the build warns", async () => {
   expect(await build({ "main.cjs": `require(${path});\nBun.resolveSync("./left-out.cjs", __dirname);\n` })).toEqual({
@@ -77,7 +77,7 @@ test("a comment silences one line and the codes that it names", async () => {
 test("a comment at the end of a line doesn't reach the next line", async () => {
   const text = `console.log(1); // bun-ignore TS100064\nrequire(${path});\n`;
   expect(await build({ "main.cjs": text })).toEqual({
-    said: [stale("the build reports no TS100064 on the line that it applies to"), "warn: TS100064"],
+    said: [stale("the build reports no TS100064 on the line it applies to"), "warn: TS100064"],
     exitCode: 0,
   });
 });
@@ -85,7 +85,7 @@ test("a comment at the end of a line doesn't reach the next line", async () => {
 test("a comment that silences nothing gets a warning for each code", async () => {
   const text = `// bun-ignore TS100064, TS100099\nrequire(${path});\n`;
   expect(await build({ "main.cjs": text })).toEqual({
-    said: [stale("the build reports no TS100099 on the line that it applies to")],
+    said: [stale("the build reports no TS100099 on the line it applies to")],
     exitCode: 0,
   });
 });
@@ -94,7 +94,10 @@ test.each([`// bun-ignore`, `// bun-ignore all`, `// bun-ignore the plugins are 
   "there is no form that silences everything: %s",
   async comment => {
     expect(await build({ "main.cjs": `${comment}\nrequire(${path});\n` })).toEqual({
-      said: [stale("it names no warning. Write the codes after it, as in // bun-ignore TS100064"), "warn: TS100064"],
+      said: [
+        stale("it doesn't name a warning. Write the codes after it, as in // bun-ignore TS100064"),
+        "warn: TS100064",
+      ],
       exitCode: 0,
     });
   },
@@ -163,7 +166,7 @@ test("an error of the compiler is not silenced", async () => {
 test("the warning of a stale comment can't be silenced", async () => {
   const text = `// bun-ignore TS100073\n// bun-ignore TS100064\nconsole.log(1);\n`;
   const { said } = await build({ "main.cjs": text });
-  expect(said).toContain(stale("the build reports no TS100064 on the line that it applies to"));
+  expect(said).toContain(stale("the build reports no TS100064 on the line it applies to"));
   expect(said).toContain(stale("TS100073 can't be silenced"));
 });
 
@@ -172,7 +175,7 @@ test.each(["js", "ts", "jsx", "tsx", "mjs", "cjs"])("in a .%s file", async exten
   const text = `// bun-ignore TS100064\nimport(${path}).catch(() => {});\n`;
   expect(await build({ [entry]: text }, [entry])).toEqual(nothing);
   expect(await build({ [entry]: text.replace("TS100064", "TS100058") }, [entry])).toEqual({
-    said: [stale("the build reports no TS100058 on the line that it applies to"), "warn: TS100064"],
+    said: [stale("the build reports no TS100058 on the line it applies to"), "warn: TS100064"],
     exitCode: 0,
   });
 });
@@ -237,7 +240,7 @@ test("a comment in a build where every file is an entry point", async () => {
 test("a comment in code that runs is still stale where nothing is to silence", async () => {
   const text = `function load() {\n  // bun-ignore TS100064\n  return 1;\n}\nload();\n`;
   expect(await build({ "main.cjs": text })).toEqual({
-    said: [stale("the build reports no TS100064 on the line that it applies to")],
+    said: [stale("the build reports no TS100064 on the line it applies to")],
     exitCode: 0,
   });
 });
@@ -275,7 +278,10 @@ test.each([
 
 test("letters behind a code make it no code", async () => {
   expect(await build({ "main.cjs": `// bun-ignore TS100064x\nrequire(${path});\n` })).toEqual({
-    said: [stale("it names no warning. Write the codes after it, as in // bun-ignore TS100064"), "warn: TS100064"],
+    said: [
+      stale("it doesn't name a warning. Write the codes after it, as in // bun-ignore TS100064"),
+      "warn: TS100064",
+    ],
     exitCode: 0,
   });
 });

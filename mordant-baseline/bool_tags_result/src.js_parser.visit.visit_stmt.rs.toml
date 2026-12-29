@@ -1,0 +1,2 @@
+[bun_js_parser]
+"bool_tags_result:src/js_parser/visit/visit_stmt.rs" = 1

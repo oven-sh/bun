@@ -176,7 +176,9 @@ for (const [name, file, text, isProduct] of importers)
         : loaded.said;
       const importer = file === "lib/again.ts" ? "main.ts" : file;
       const why = isProduct
-        ? [`support/imports.ts is part of your program: ${importer} imports it, and that's no file of your tests.`]
+        ? [
+            `support/imports.ts is part of your program, not your tests: ${importer} imports it. If your program doesn't need that import, remove it, and tests can load any file through support/imports.ts.`,
+          ]
         : [];
       for (const [, words] of waysFor(forms, file === "main.ts" || file === "other/b.test.ts"))
         expect(await testRun(String(directory), ["--aot"], words, ["./tests"])).toEqual({ said, why, exitCode: 0 });

@@ -9,6 +9,7 @@
 # function constructs() { return new (Mine as any)(); }
 # function calls(holder: unknown) { const made = Mine.call(holder); sink(made); return made; }
 # sink(constructs, calls);
+# for (let turn = 0; turn < 2; turn++) calls(turn);
 # -- end of source
 # RUN: walk f3 mechanisms=all
 # CHECK-LABEL: code f3:Body

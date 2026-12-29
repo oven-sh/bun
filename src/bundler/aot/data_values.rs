@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::io::Write;
 
 use bun_alloc::Arena;
 use bun_aot::statistics::{LimitId, LimitValues};
 use bun_ast::expr::Data;
 use bun_ast::{E, Expr, G, Loc, Log, StoreRef};
-use bun_core::strings::{is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8};
+use bun_core::fmt::format_json_string_utf8;
+use bun_core::strings::{is_valid_utf8, wtf8_decoded_units, wtf16_to_wtf8};
 use bun_sema::atom::{Atom, Interner, number_to_string};
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::session::{ArenaHashSet, map_in, set_in};
@@ -39,6 +41,8 @@ enum PropertyKey<'e> {
     Number(f64),
     Boolean(bool),
     Null,
+    Array(&'e E::Array),
+    Object,
 }
 
 enum Step<'e> {
@@ -63,7 +67,6 @@ impl Step<'_> {
 struct ExprWriter<'e, 'a, S> {
     stack: Vec<Step<'e>>,
     open_nodes: ArenaHashSet<'a, *const ()>,
-    scratch: &'a Arena,
     sink: &'a mut S,
 }
 
@@ -79,7 +82,6 @@ pub(crate) fn write_expr(
     let mut writer = ExprWriter {
         stack: vec![Step::Expr(root)],
         open_nodes: set_in(scratch),
-        scratch,
         sink,
     };
     let max_value_count = max_data_nodes();
@@ -104,7 +106,7 @@ impl<'e, S: ValueSink> ExprWriter<'e, '_, S> {
             Step::Hole => self.sink.undefined(),
             Step::Json(value) => self.write_json(value),
             Step::Key(key) => {
-                let text = property_key_text(key, self.scratch)?;
+                let text = property_key_text(key)?;
                 self.sink.key(&text);
             }
             Step::JsonKey(text) => self.sink.key(&to_canonical_wtf8(text.slice())),
@@ -128,13 +130,13 @@ impl<'e, S: ValueSink> ExprWriter<'e, '_, S> {
                 self.sink.boolean(boolean.value);
             }
             Data::ENumber(number) => self.sink.number(number.value()),
-            Data::EString(text) => match text.get().toml_datetime {
+            Data::EString(text) => match text.get().toml_datetime() {
                 Some(kind) => {
                     let text = text.get().slice8();
                     self.sink.temporal(kind.temporal_class(), text);
                 }
                 None => {
-                    let text = string_text(text.get(), self.scratch)?;
+                    let text = text.get().wtf8();
                     self.sink.string(&text);
                 }
             },
@@ -247,36 +249,61 @@ fn property_key(key: &Expr) -> Result<PropertyKey<'_>, NotData> {
             Ok(PropertyKey::Boolean(boolean.value))
         }
         Data::ENull(_) => Ok(PropertyKey::Null),
+        Data::EArray(array) => Ok(PropertyKey::Array(array.get())),
+        Data::EObject(_) => Ok(PropertyKey::Object),
         _ => Err(NotData::Expression),
     }
 }
 
-fn property_key_text<'t>(
-    key: PropertyKey<'t>,
-    scratch: &'t Arena,
-) -> Result<Cow<'t, [u8]>, NotData> {
+fn property_key_text(key: PropertyKey<'_>) -> Result<Cow<'_, [u8]>, NotData> {
     let keyword: &[u8] = match key {
-        PropertyKey::String(text) => return string_text(text, scratch),
+        PropertyKey::String(text) => return Ok(text.wtf8()),
         PropertyKey::Number(value) => return Ok(Cow::Owned(number_to_string(value))),
         PropertyKey::Boolean(true) => b"true",
         PropertyKey::Boolean(false) => b"false",
         PropertyKey::Null => b"null",
+        PropertyKey::Object => b"[object Object]",
+        PropertyKey::Array(array) => {
+            let mut text = Vec::new();
+            join_items(array, &mut Vec::new(), &mut text)?;
+            return Ok(Cow::Owned(text));
+        }
     };
     Ok(Cow::Borrowed(keyword))
 }
 
-fn string_text<'t>(string: &'t E::EString, scratch: &'t Arena) -> Result<Cow<'t, [u8]>, NotData> {
-    if string.is_utf16 {
-        return Ok(Cow::Owned(wtf16_to_wtf8(string.slice16())));
+/// The text of a list that YAML has as a key, as Array.prototype.toString() gives it.
+fn join_items(
+    array: &E::Array,
+    open: &mut Vec<*const E::Array>,
+    text: &mut Vec<u8>,
+) -> Result<(), NotData> {
+    let address = core::ptr::from_ref(array);
+    if open.contains(&address) {
+        return Ok(());
     }
-    Ok(to_canonical_wtf8(string.flattened(scratch).data.slice()))
+    open.push(address);
+    for (index, item) in array.items.iter().enumerate() {
+        if index > 0 {
+            text.push(b',');
+        }
+        if let Data::EMissing(_) | Data::EUndefined(_) | Data::ENull(_) = item.data {
+            continue;
+        }
+        match property_key(item)? {
+            PropertyKey::Array(inner) => join_items(inner, open, text)?,
+            key => text.extend_from_slice(&property_key_text(key)?),
+        }
+    }
+    open.pop();
+    Ok(())
 }
 
 fn to_canonical_wtf8(text: &[u8]) -> Cow<'_, [u8]> {
     if is_valid_utf8(text) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(wtf16_to_wtf8(&wtf8_to_utf16(text)))
+    Cow::Owned(wtf16_to_wtf8(&Vec::from_iter(wtf8_decoded_units(text))))
 }
 
 #[allow(clippy::needless_pass_by_value)] // the end of the error
@@ -423,6 +450,56 @@ pub(crate) fn data_value_from_expr<'s>(
     let mut builder = DataValueBuilder::new(arena, atoms);
     write_expr(root, scratch, &mut builder)?;
     Ok(builder.finish())
+}
+
+/// JSON of the same type as `value`, with one array item per shape. What JSON lacks, like a TOML date, is `{}`.
+pub(crate) fn write_json_with_type_of(
+    value: &Data,
+    depth: u8,
+    scratch: &Arena,
+    json: &mut Vec<u8>,
+) {
+    match value {
+        // The type checker gives up on a file that is nested too deeply.
+        _ if depth == u8::MAX => json.extend(b"{}"),
+        Data::ENull(_) => json.extend(b"null"),
+        Data::EBoolean(_) => json.extend(b"true"),
+        Data::ENumber(_) => json.push(b'0'),
+        Data::EString(_) => json.extend(b"\"\""),
+        Data::EArray(array) => {
+            json.push(b'[');
+            let mut written = set_in(scratch);
+            for item in array.items.iter() {
+                let start = json.len();
+                write_json_with_type_of(&item.data, depth + 1, scratch, json);
+                match written.insert(bun_wyhash::hash(&json[start..])) {
+                    true => json.push(b','),
+                    false => json.truncate(start),
+                }
+            }
+            json.push(b']');
+        }
+        Data::EObject(object) => {
+            json.push(b'{');
+            for property in object.properties.iter() {
+                let (Some(key), Some(value)) = (&property.key, &property.value) else {
+                    continue;
+                };
+                let Ok(key) = property_key(key).and_then(property_key_text) else {
+                    continue;
+                };
+                let _ = write!(
+                    json,
+                    "{}:",
+                    format_json_string_utf8(&key, Default::default())
+                );
+                write_json_with_type_of(&value.data, depth + 1, scratch, json);
+                json.push(b',');
+            }
+            json.push(b'}');
+        }
+        _ => json.extend(b"{}"),
+    }
 }
 
 #[cfg(test)]

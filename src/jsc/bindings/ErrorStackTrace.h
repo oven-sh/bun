@@ -183,7 +183,7 @@ public:
 
     size_t size() const { return m_frames.size(); }
     bool isEmpty() const { return m_frames.isEmpty(); }
-    JSCStackFrame& at(size_t i) { return m_frames.at(i); }
+    JSCStackFrame& at(size_t i) LIFETIME_BOUND { return m_frames.at(i); }
 
     WTF::Vector<JSCStackFrame>&& frames() { return WTF::move(m_frames); }
 
@@ -222,14 +222,10 @@ String displayPath(const JSC::AOT::TraceFrame&, const JSC::AOT::SourcePosition&)
 // The position of a compiled frame was recorded at build time, in the original source or in an external source map: no source map applies to it at run time.
 inline bool hasOriginalSourcePosition(const JSC::StackFrame& frame)
 {
-#if ENABLE(AOT)
     if (frame.isCompiledFrame()) [[unlikely]] {
         auto position = frame.compiledPosition();
         return position && (position->source || hasExternalSourceMap());
     }
-#else
-    UNUSED_PARAM(frame);
-#endif
     return false;
 }
 

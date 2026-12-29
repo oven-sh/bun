@@ -1,4 +1,4 @@
-//! One-shot DEFLATE, gzip and zlib, derived from libdeflate 1.26 (LICENSE.md).
+//! What `bun_zlib` compresses and decompresses blocks with. Parts are derived from libdeflate 1.26 (LICENSE.md).
 #![forbid(unsafe_code)]
 // Streams come from anywhere and a panic aborts the process.
 #![deny(
@@ -9,12 +9,7 @@
     clippy::unreachable
 )]
 #![warn(unused_must_use)]
-#![feature(
-    hint_prefetch,
-    iter_advance_by,
-    stmt_expr_attributes,
-    vec_push_within_capacity
-)]
+#![feature(allocator_ext, core_io_borrowed_buf, stmt_expr_attributes)]
 
 /// `core::array::from_fn` for constants.
 macro_rules! table {
@@ -32,32 +27,19 @@ macro_rules! table {
     }};
 }
 
-mod binary_trees;
-mod bit_reader;
-mod bit_writer;
-mod block;
-mod block_splitter;
-mod compressor;
-mod decode_tables;
-mod decompressor;
+pub mod encoder;
 mod error;
 pub mod format;
 pub mod gzip;
-mod hash_chains;
-mod hash_lists;
-mod hash_table;
-mod huffman;
-mod match_cache;
-mod near_optimal;
-mod output;
-mod parser;
-mod window;
-mod zlib;
+pub mod lanes;
 
-pub use compressor::{Compressor, Format, Level, compress_bound, compress_to_vec};
-pub use decompressor::{Decompressed, gunzip, inflate, inflate_message};
 pub use error::{Error, Result};
-pub use output::Output;
+
+/// What this thread keeps for the next stream that it decompresses or compresses, less than 500 KiB.
+pub fn free_spare_memory() {
+    lanes::free_spare();
+    encoder::Scratch::free_spare();
+}
 
 /// The `N` items from `at` on.
 #[inline(always)]
@@ -79,24 +61,10 @@ fn chunk_at_mut<T, const N: usize>(items: &mut [T], at: usize) -> Option<&mut [T
 
 /// Copies as many items as both have. Returns how many.
 #[inline(always)]
-fn copy_prefix<T: Copy>(to: &mut [T], from: &[T]) -> usize {
+pub fn copy_prefix<T: Copy>(to: &mut [T], from: &[T]) -> usize {
     let len = to.len().min(from.len());
     to.split_at_mut(len).0.copy_from_slice(from.split_at(len).0);
     len
-}
-
-/// Makes `storage` at least `len` long, with zeros after what an earlier input left in it.
-fn grow<T: Copy + Default>(storage: &mut Vec<T>, len: usize) -> Result<&mut [T]> {
-    if let Some(more) = len.checked_sub(storage.len()) {
-        storage.try_reserve_exact(more)?;
-        storage.resize(len, T::default());
-    }
-    Ok(storage)
-}
-
-fn grow_to_array<T: Copy + Default, const N: usize>(storage: &mut Vec<T>) -> Result<&mut [T; N]> {
-    let array = grow(storage, N)?.first_chunk_mut();
-    array.ok_or(Error::Alloc(bun_alloc::AllocError))
 }
 
 /// `table[index % N]`, which the compiler knows to be in bounds.

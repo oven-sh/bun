@@ -71,3 +71,37 @@ pub(crate) fn encode(
 ) -> Result<Vec<u8>, codecs::Error> {
     bun_jpeg::encode(rgba, w, h, quality, progressive, icc_profile).map_err(encode_error)
 }
+
+const MAX_BISECTIONS: u8 = 5;
+
+/// The last encode that fits, or else the smallest. `quality` is from 1 to 100.
+pub(crate) fn encode_within(
+    max_bytes: u64,
+    quality: u8,
+    encode: impl Fn(u8) -> Result<Vec<u8>, codecs::Error>,
+) -> Result<Vec<u8>, codecs::Error> {
+    let fits = |out: &[u8]| out.len() as u64 <= max_bytes;
+    let mut best = encode(quality)?;
+    if fits(&best) {
+        return Ok(best);
+    }
+    let (mut low, mut high) = (1, quality - 1);
+    for _ in 0..MAX_BISECTIONS {
+        if low > high {
+            break;
+        }
+        let middle = low.midpoint(high);
+        let out = encode(middle)?;
+        if fits(&out) {
+            low = middle + 1;
+            best = out;
+        } else {
+            high = middle - 1;
+            // One that fits is smaller than this one.
+            if out.len() < best.len() {
+                best = out;
+            }
+        }
+    }
+    Ok(best)
+}

@@ -49,21 +49,28 @@ pub(crate) enum Brace {
     InValue,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum JsPlace {
+    /// The expression of `{#if ..}` and the like: `forceSingleLine`
+    BlockExpression,
+    AfterBrace {
+        brace: Brace,
+        /// `forceSingleQuote`
+        has_single_quotes: bool,
+    },
+    Elsewhere,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Js<'a> {
     /// `getText(node, options, true)`
     pub(crate) text: Cow<'a, [u8]>,
     pub(crate) kind: JsKind,
-    /// `forceSingleQuote`
-    pub(crate) has_single_quotes: bool,
-    /// `forceSingleLine`
-    pub(crate) is_on_one_line: bool,
+    pub(crate) place: JsPlace,
     /// `removeParentheses`
     pub(crate) remove_parentheses: bool,
     /// Svelte resumes parsing right where the code ends and doesn't allow a comment there: `{#each a}`.
     pub(crate) forbids_trailing_comment: bool,
-    /// Set if the code comes right after a `{`.
-    pub(crate) follows: Option<Brace>,
 }
 
 #[derive(Debug, Clone)]

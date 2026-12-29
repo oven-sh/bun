@@ -31,22 +31,22 @@ export function canWriteProgram(bun: string, env: Record<string, string | undefi
   }
 }
 
-/** Why no script of this folder can be started with these, in words for whoever reads the log. `unsupported`: why that Bun has no compiler. */
+/** Why no script of this folder can be started with these, in words for whoever reads the log. `unsupported`: why that Bun refuses `--aot`. */
 export const whyNoScriptStarts = (
   bun: string,
   unsupported: string | undefined,
   { jsc, testaot, python, frontEnd }: Record<"jsc" | "testaot" | "python" | "frontEnd", string | null | undefined>,
 ) =>
   process.platform === "win32"
-    ? "the scripts of test/aot/shell are not tried on Windows"
+    ? "the scripts in test/aot/shell don't run on Windows"
     : unsupported
       ? unsupported
       : !jsc
-        ? `there is no jsc shell: not in $JSC, not beside ${bun}, not in build/release-local or build/release`
+        ? `jsc not found: $JSC is not set, and there is no jsc next to ${bun} or in build/release-local or build/release`
         : !testaot
-          ? `there is no testaot: not in $TESTAOT, not beside ${bun}, not in build/release-local or build/release`
+          ? `testaot not found: $TESTAOT is not set, and there is no testaot next to ${bun} or in build/release-local or build/release`
           : !python
             ? "python3 is not installed"
             : !frontEnd
-              ? "there is no front end: this Bun does not write the program (bun compile --aot-out=<file>), and $FRONT_END names none"
+              ? "no AOT front end: this Bun can't write the program with bun compile --aot-out=<file>, and $FRONT_END is not set"
               : undefined;

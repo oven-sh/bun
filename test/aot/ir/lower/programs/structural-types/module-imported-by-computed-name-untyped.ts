@@ -171,33 +171,51 @@ export const count = "texts";
 // CHECK-NEXT: v2 = Add v1, v0
 // CHECK-NEXT: v3 = String string=".js"
 // CHECK-NEXT: v4 = Add v2, v3
-// CHECK-NEXT: SwitchString v4 strings=["./kinds/honest.js", "./kinds/list.js", "./kinds/nothing.js", "./kinds/partial.js", "./kinds/swapped.js", "./kinds/text.js", "./kinds/texts.js"] -> case b1(), case b2(), case b3(), case b4(), case b5(), case b6(), case b7(), otherwise b8()
+// CHECK-NEXT: SwitchString v4 strings=["./kinds/honest.js", "./kinds/list.js", "./kinds/nothing.js", "./kinds/partial.js", "./kinds/swapped.js", "./kinds/text.js", "./kinds/texts.js"] -> case b3(), case b4(), case b5(), case b6(), case b7(), case b8(), case b9(), otherwise b1()
 // CHECK-NEXT: b1():
-// CHECK-NEXT: v5 = ImportModule module=[[m_2]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v5)
+// CHECK-NEXT: v5 = TypeTest v4 testedType=string
+// CHECK-NEXT: Branch v5 -> taken b2(), notTaken b10()
 // CHECK-NEXT: b2():
-// CHECK-NEXT: v6 = ImportModule module=[[m_3]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v6)
+// CHECK-NEXT: v6 = Builtin builtin=StringPrototypeReplaceAll [isNotReadFromHolder]
+// CHECK-NEXT: v7 = String string="/"
+// CHECK-NEXT: v8 = String string="\u{0}/"
+// CHECK-NEXT: v9 = Call v6, v4, v7, v8
+// CHECK-NEXT: v10 = String string="/.\u{0}"
+// CHECK-NEXT: v11 = String string=""
+// CHECK-NEXT: v12 = Call v6, v9, v10, v11
+// CHECK-NEXT: v13 = String string="/\u{0}"
+// CHECK-NEXT: v14 = String string=""
+// CHECK-NEXT: v15 = Call v6, v12, v13, v14
+// CHECK-NEXT: v16 = String string="\u{0}/"
+// CHECK-NEXT: v17 = String string="/"
+// CHECK-NEXT: v18 = Call v6, v15, v16, v17
+// CHECK-NEXT: SwitchString v18 strings=["./kinds/honest.js", "./kinds/list.js", "./kinds/nothing.js", "./kinds/partial.js", "./kinds/swapped.js", "./kinds/text.js", "./kinds/texts.js"] -> case b3(), case b4(), case b5(), case b6(), case b7(), case b8(), case b9(), otherwise b10()
 // CHECK-NEXT: b3():
-// CHECK-NEXT: v7 = ImportModule module=[[m_4]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v7)
+// CHECK-NEXT: v19 = ImportModule module=[[m_2]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v19)
 // CHECK-NEXT: b4():
-// CHECK-NEXT: v8 = ImportModule module=[[m_5]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v8)
+// CHECK-NEXT: v20 = ImportModule module=[[m_3]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v20)
 // CHECK-NEXT: b5():
-// CHECK-NEXT: v9 = ImportModule module=[[m_6]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v9)
+// CHECK-NEXT: v21 = ImportModule module=[[m_4]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v21)
 // CHECK-NEXT: b6():
-// CHECK-NEXT: v10 = ImportModule module=[[m_7]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v10)
+// CHECK-NEXT: v22 = ImportModule module=[[m_5]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v22)
 // CHECK-NEXT: b7():
-// CHECK-NEXT: v11 = ImportModule module=[[m_8]] referrer=[[m_0]]
-// CHECK-NEXT: Jump -> next b9(v11)
+// CHECK-NEXT: v23 = ImportModule module=[[m_6]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v23)
 // CHECK-NEXT: b8():
-// CHECK-NEXT: v12 = ImportDynamic v4 referrer=[[m_0]] [namesNoLibraryModule]
-// CHECK-NEXT: Jump -> next b9(v12)
-// CHECK-NEXT: b9(v13):
-// CHECK-NEXT: Return v13
+// CHECK-NEXT: v24 = ImportModule module=[[m_7]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v24)
+// CHECK-NEXT: b9():
+// CHECK-NEXT: v25 = ImportModule module=[[m_8]] referrer=[[m_0]]
+// CHECK-NEXT: Jump -> next b11(v25)
+// CHECK-NEXT: b10():
+// CHECK-NEXT: v26 = ImportDynamic v4 referrer=[[m_0]] [namesNoLibraryModule]
+// CHECK-NEXT: Jump -> next b11(v26)
+// CHECK-NEXT: b11(v27):
+// CHECK-NEXT: Return v27
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="Holder"
 // CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} kind=BaseConstructor flags=[HasNewTarget, IsChecked, HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|[[L_1]] flags=[OmitsNull, OmitsUndefined]}, {type=number}] results=[{type=object flags=[IsFromCompiler]}] {

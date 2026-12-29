@@ -335,6 +335,10 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkHook(name, createConsoleHook);", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleRequire();", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleImport();", unpublishedChannels],
+    [
+      "if (IS_COMPILED_AHEAD_OF_TIME) {",
+      "parallel/diagnostics-channels/what-a-tracing-channel-says-of-its-subscribers.mjs",
+    ],
   ],
 };
 
@@ -354,7 +358,6 @@ const owed: Record<string, number> = {
   "ahead-of-time/internal/streams/utils.ts": 1,
   "node/async_hooks.ts": 6,
   "ahead-of-time/node/events.ts": 9,
-  "ahead-of-time/node/http2.ts": 2,
 };
 
 test("every arm for compiled programs names a program that reaches it", () => {

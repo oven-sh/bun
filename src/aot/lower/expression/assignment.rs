@@ -5,8 +5,8 @@ use bun_sema::hir::{
     BinOp, ExprFlags, ExprId, ExprKind, IdList, PropId, Span, UnOp, find_transpiled_mark,
 };
 
-use super::ResultUsage;
 use super::logical::LogicalOperator;
+use super::{ResultUsage, Stepped, UpdateStep, UpdateValue};
 use crate::ir::ValueId;
 use crate::lower::member::{KeyConversion, Reference};
 use crate::lower::scope::{BindingForm, IdentifierTarget};
@@ -97,22 +97,19 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(super) fn lower_assignment(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    op: Option<BinOp>,
+    target: ExprId,
+    value: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
-    let ExprKind::Assign { op, target, value } = lowering.file.hir[expression].kind else {
-        unreachable!("lower_assignment takes an Assign expression");
+    let mut lower_logical = |operator: LogicalOperator| {
+        lower_logical_assignment(lowering, expression, operator, target, value, usage)
     };
     match op {
+        Some(BinOp::And) => lower_logical(LogicalOperator::And),
+        Some(BinOp::Or) => lower_logical(LogicalOperator::Or),
+        Some(BinOp::Nullish) => lower_logical(LogicalOperator::Nullish),
         None => lowering.lower_plain_assignment(target, value, usage),
-        Some(BinOp::And) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::And, usage)
-        }
-        Some(BinOp::Or) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::Or, usage)
-        }
-        Some(BinOp::Nullish) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::Nullish, usage)
-        }
         Some(
             op @ (BinOp::Add
             | BinOp::Sub
@@ -224,12 +221,11 @@ fn lower_logical_assignment(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
     operator: LogicalOperator,
+    target: ExprId,
+    value: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Assign { target, value, .. } = hir[expression].kind else {
-        unreachable!("lower_logical_assignment takes an Assign expression");
-    };
     let reference = lowering.lower_reference(target, KeyConversion::Once);
     let old = lowering.get_reference(&reference);
     let result = (usage == ResultUsage::Value).then(|| lowering.builder.create_variable(None));
@@ -261,42 +257,43 @@ fn lower_logical_assignment(
 pub(super) fn lower_update(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    op: UnOp,
+    operand: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
-    let hir = lowering.file.hir;
-    let ExprKind::Unary { op, operand } = hir[expression].kind else {
-        unreachable!("lower_update takes a Unary expression");
+    let step = if matches!(op, UnOp::PreInc | UnOp::PostInc) {
+        UpdateStep::Increment
+    } else {
+        UpdateStep::Decrement
     };
-    let is_increment = matches!(op, UnOp::PreInc | UnOp::PostInc);
     let is_postfix = matches!(op, UnOp::PostInc | UnOp::PostDec);
-    let is_old_kept = is_postfix && usage == ResultUsage::Value;
-    if let Some(value) =
-        lowering.try_lower_update_of_private_state(operand, is_increment, is_old_kept)
-    {
+    let yielded = if is_postfix && usage == ResultUsage::Value {
+        UpdateValue::Old
+    } else {
+        UpdateValue::New
+    };
+    if let Some(value) = lowering.try_lower_update_of_private_state(operand, step, yielded) {
         return value;
     }
     let reference = lowering.lower_reference(operand, KeyConversion::Once);
     let old = lowering.get_reference(&reference);
     let old = lowering.convert_through_assertions(operand, old);
-    let (is_increment, is_postfix) = match op {
-        UnOp::PreInc => (true, false),
-        UnOp::PreDec => (false, false),
-        UnOp::PostInc => (true, true),
-        UnOp::PostDec => (false, true),
+    let (step, is_postfix) = match op {
+        UnOp::PreInc => (UpdateStep::Increment, false),
+        UnOp::PreDec => (UpdateStep::Decrement, false),
+        UnOp::PostInc => (UpdateStep::Increment, true),
+        UnOp::PostDec => (UpdateStep::Decrement, true),
         _ => {
             debug_assert!(false, "not an update operator");
             return old;
         }
     };
-    let is_old_kept = is_postfix && usage == ResultUsage::Value;
-    let old = match is_old_kept {
-        true => lowering.builder.to_numeric(old),
-        false => old,
+    let yielded = if is_postfix && usage == ResultUsage::Value {
+        UpdateValue::Old
+    } else {
+        UpdateValue::New
     };
-    let updated = match is_increment {
-        true => lowering.builder.increment(old),
-        false => lowering.builder.decrement(old),
-    };
+    let Stepped { old, updated } = lowering.emit_step(old, step, yielded);
     let stored = lowering.put_reference(&reference, updated, Some(expression));
-    if is_old_kept { old } else { stored }
+    yielded.pick(old, stored)
 }

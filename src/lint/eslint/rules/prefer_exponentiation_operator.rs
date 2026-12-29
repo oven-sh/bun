@@ -128,7 +128,7 @@ fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, call: Call<'a>) -> Option<Fix> {
     {
         return None;
     }
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         return Some(fix_as_oxlint(fixer, node, base, exponent));
     }
     let should_parenthesize_base = does_base_need_parens(base);
@@ -211,7 +211,7 @@ impl Rule for PreferExponentiationOperator {
             // oxlint requires exactly two arguments and a literal `Math.pow`, with nothing in parentheses.
             let object = as_member_expression(call.callee()).and_then(Expr::object);
             let is_literal_math_pow = object.is_some_and(|it| !it.is_parenthesized() && !it.is_chain_root());
-            if cx.language().is_oxlint && !(is_literal_math_pow && call.args().len() == 2) {
+            if cx.language().is_oxlint() && !(is_literal_math_pow && call.args().len() == 2) {
                 continue;
             }
             cx.report(node, USE_EXPONENTIATION).fix(|fixer| fix(fixer, node, call));

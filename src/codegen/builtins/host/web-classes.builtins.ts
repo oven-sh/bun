@@ -21,6 +21,8 @@ const operandCodeOnly = {
 const anyCode = { capability: "js", throws: true, implementation: b.hostCall } as const;
 
 const primitiveOrAbsent = b.primitiveValue.optional;
+// JSON.stringify asks a BigInt for its toJSON.
+const primitiveWithoutToJSON = b.union(b.undefined, b.strictNull, b.bool, b.f64, b.string, b.symbol).optional;
 const anythingOrAbsent = b.any.optional;
 const typedArrayOrBuffer = b.union(
   b.instance("TypedArray"),
@@ -187,7 +189,7 @@ const responseConstructionFromParts = [
 
 // A call without a value makes an empty body, and a call with undefined throws.
 const responseFromJSON = [
-  { ...nativeOnly, args: { value: primitiveOrAbsent, init: primitiveOrAbsent }, returns: newResponse },
+  { ...nativeOnly, args: { value: primitiveWithoutToJSON, init: primitiveOrAbsent }, returns: newResponse },
   {
     ...operandCodeOnly,
     args: { value: anythingOrAbsent, init: primitiveOrAbsent },
@@ -301,8 +303,7 @@ const parsedBody = { typedResultForm: { form: "ParsedBody", source: "this" } } a
 const readsFormData = readsBody(b.anyMadeOf("FormData"));
 
 const membersOfMessage = (className: string) => ({
-  // A stream whose only chunk is a string settles with a Uint8Array.
-  arrayBuffer: readsBody(b.union(b.instance("ArrayBuffer"), b.instance("Uint8Array").exactly).fresh),
+  arrayBuffer: readsBody(b.instance("ArrayBuffer").fresh),
   blob: readsBody(newBlobOverSameBytes),
   bytes: readsBody(b.instance("Uint8Array").exactly.fresh),
   clone: {

@@ -1,10 +1,11 @@
 //! HTTP request handling: routing `/_bun/*` paths, host and origin checks, and static responses.
 
 use super::*;
+use crate::server::server_config::AllowedHosts;
 
-/// Handler dispatch for `dev_route_tramp`. A fn pointer cannot be a const
+/// Handler dispatch for `on_dev_route`. A fn pointer cannot be a const
 /// generic, so use a `ConstParamTy` enum instead and
-/// `match` inside the trampoline (the optimizer folds the constant `match`).
+/// `match` on it (the optimizer folds the constant `match`).
 #[derive(Copy, Clone, Eq, PartialEq, ::core::marker::ConstParamTy)]
 pub(super) enum DevHandlerId {
     JsRequest,
@@ -16,36 +17,35 @@ pub(super) enum DevHandlerId {
     Request,
 }
 
-/// DNS-rebinding guard for `/_bun/...` internal routes and the Chrome
-/// DevTools `/.well-known/...` route. A rebound origin
-/// (`attacker.com` → 127.0.0.1) presents `Host: attacker.com`; rejecting
-/// non-loopback / non-IP / non-configured hostnames prevents the attacker's
-/// page from reading bundled source via same-origin fetch.
+/// DNS-rebinding guard for `/_bun/...`, the HTML routes and the HMR WebSocket. A rebound origin (`attacker.com` →
+/// 127.0.0.1) presents `Host: attacker.com`, so only known hostnames pass.
+/// `allowedHosts` extends the list; it does not relax `is_allowed_dev_origin`.
 pub(crate) fn is_allowed_dev_host(dev: &DevServer, req: &Request) -> bool {
-    is_allowed_host_header(
-        req,
-        dev.server.as_ref().map(|server| &server.config().address),
-    )
+    let config = dev.server.as_ref().map(|server| server.config());
+    let allowed_hosts = config.and_then(|config| config.allowed_hosts.as_ref());
+    is_allowed_host_header(req, config, allowed_hosts.unwrap_or(&AllowedHosts::BuiltIn))
 }
 
+/// The routes that describe this machine pass `AllowedHosts::BuiltIn`: behind a tunnel every visitor has a loopback address.
 pub(crate) fn is_allowed_host_header(
     req: &Request,
-    address: Option<&crate::server::server_config::Address>,
+    config: Option<&crate::server::server_config::ServerConfig>,
+    allowed_hosts: &AllowedHosts,
 ) -> bool {
+    use crate::server::server_config::Address;
+
+    if matches!(allowed_hosts, AllowedHosts::Any) {
+        return true;
+    }
     let Some(host) = req.header(b"host") else {
         return false;
     };
     let host = host_without_port(host);
-    if strings::eql_case_insensitive_ascii(host, b"localhost", true) {
-        return true;
+    if host.is_empty() {
+        return false;
     }
-    const DOT_LOCALHOST: &[u8] = b".localhost";
-    if host.len() > DOT_LOCALHOST.len()
-        && strings::eql_case_insensitive_ascii(
-            &host[host.len() - DOT_LOCALHOST.len()..],
-            DOT_LOCALHOST,
-            true,
-        )
+    if strings::eql_case_insensitive_ascii(host, b"localhost", true)
+        || has_domain_suffix(host, b".localhost")
     {
         return true;
     }
@@ -57,13 +57,30 @@ pub(crate) fn is_allowed_host_header(
     {
         return true;
     }
-    use crate::server::server_config::Address;
-    match address {
-        Some(Address::Tcp {
-            hostname: Some(h), ..
-        }) => strings::eql_case_insensitive_ascii(host, h.as_bytes(), true),
-        Some(Address::Tcp { hostname: None, .. }) | Some(Address::Unix(_)) | None => false,
+    if let Some(Address::Tcp {
+        hostname: Some(h), ..
+    }) = config.map(|config| &config.address)
+        && strings::eql_case_insensitive_ascii(host, h.as_bytes(), true)
+    {
+        return true;
     }
+    if let AllowedHosts::List(list) = allowed_hosts {
+        return list.iter().any(|entry| {
+            if entry.first() == Some(&b'.') {
+                strings::eql_case_insensitive_ascii(host, &entry[1..], true)
+                    || has_domain_suffix(host, entry)
+            } else {
+                strings::eql_case_insensitive_ascii(host, entry, true)
+            }
+        });
+    }
+    false
+}
+
+/// `a.example.com` matches `.example.com`; `.example.com` alone does not.
+fn has_domain_suffix(host: &[u8], suffix: &[u8]) -> bool {
+    host.len() > suffix.len()
+        && strings::eql_case_insensitive_ascii(&host[host.len() - suffix.len()..], suffix, true)
 }
 
 /// `host[":" port]` / `"[" v6 "]" [":" port]` → host (brackets retained for IPv6).
@@ -106,16 +123,8 @@ pub(super) fn is_allowed_dev_origin(req: &Request) -> bool {
         return false;
     };
     let origin_host = host_without_port(&origin[scheme_end + 3..]);
-    if strings::eql_case_insensitive_ascii(origin_host, b"localhost", true) {
-        return true;
-    }
-    const DOT_LOCALHOST: &[u8] = b".localhost";
-    if origin_host.len() > DOT_LOCALHOST.len()
-        && strings::eql_case_insensitive_ascii(
-            &origin_host[origin_host.len() - DOT_LOCALHOST.len()..],
-            DOT_LOCALHOST,
-            true,
-        )
+    if strings::eql_case_insensitive_ascii(origin_host, b"localhost", true)
+        || has_domain_suffix(origin_host, b".localhost")
     {
         return true;
     }
@@ -130,7 +139,13 @@ pub(super) fn is_allowed_dev_origin(req: &Request) -> bool {
 pub(super) fn host_forbidden(resp: AnyResponse) {
     resp.corked(move || {
         resp.write_status(b"403 Forbidden");
-        resp.end(b"Blocked: Host header does not match the dev server", false);
+        resp.end(
+            b"Blocked: Host header does not match the dev server.\n\
+              To allow this hostname, add it to allowedHosts: \
+              \"development.allowedHosts\" in Bun.serve(), \
+              or \"allowedHosts\" under [serve.static] in bunfig.toml.\n",
+            false,
+        );
     });
 }
 
@@ -144,90 +159,35 @@ pub(super) fn origin_forbidden(resp: AnyResponse) {
     });
 }
 
-/// `extern "C"` trampoline: recovers `&mut DevServer` from user-data and wraps
-/// the raw `uws_res` as `AnyResponse`, then calls the handler for `ID`.
-pub(super) extern "C" fn dev_route_tramp<const SSL: bool, const ID: DevHandlerId>(
-    res: *mut bun_uws_sys::uws_res,
-    req: *mut bun_uws_sys::Request,
-    ud: *mut c_void,
-) {
-    // SAFETY: `ud` is the `DevServer` that `set_routes` registered; the server clears
-    // the routes before it drops it. uWS passes a non-null `Request*` that is valid
-    // for the callback and that nothing else uses meanwhile. Every handler below takes
-    // `&mut DevServer`, so this asks for no more exclusivity than they do.
-    let (dev, req) = unsafe { (&mut *ud.cast::<DevServer>(), &mut *req) };
-    let resp = if SSL {
-        AnyResponse::SSL(res.cast::<bun_uws_sys::response::TLSResponse>())
-    } else {
-        AnyResponse::TCP(res.cast::<bun_uws_sys::response::TCPResponse>())
-    };
+pub(super) fn on_dev_route<const SSL: bool, const ID: DevHandlerId>(
+    dev: &mut DevServer,
+    req: &Request,
+    res: &bun_uws_sys::response::Response<SSL>,
+) -> JsResult<()> {
+    let resp = AnyResponse::from(res);
     if !is_allowed_dev_host(dev, req) {
-        return host_forbidden(resp);
+        host_forbidden(resp);
+        return Ok(());
     }
     if matches!(ID, DevHandlerId::ReportError | DevHandlerId::UnrefSourceMap)
         && !is_allowed_dev_origin(req)
     {
-        return origin_forbidden(resp);
+        origin_forbidden(resp);
+        return Ok(());
     }
     match ID {
         DevHandlerId::JsRequest => on_js_request(dev, req, resp),
         DevHandlerId::AssetRequest => on_asset_request(dev, req, resp),
         DevHandlerId::SrcRequest => on_src_request(dev, req, resp),
-        DevHandlerId::ReportError => on_report_error_request(dev, req, resp),
-        DevHandlerId::UnrefSourceMap => on_unref_source_map_request(dev, req, resp),
+        DevHandlerId::ReportError => ErrorReportRequest::run(dev, req, res),
+        DevHandlerId::UnrefSourceMap => UnrefSourceMapRequest::run(dev, req, res),
         DevHandlerId::NotFound => on_not_found(dev, req, resp),
-        DevHandlerId::Request => {
-            // The catch-all route can reach a framework request handler; this
-            // trampoline folds what bundling for it left pending.
-            crate::dispatch::fold(on_request(dev, req, resp));
-        }
+        DevHandlerId::Request => return on_request(dev, req, resp),
     }
+    Ok(())
 }
 
-fn on_report_error_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
-    use bun_uws_sys::thunk::OpaqueHandle as _;
-    match resp {
-        AnyResponse::SSL(r) => {
-            ErrorReportRequest::run(dev, req, bun_uws_sys::response::TLSResponse::as_handle(r))
-        }
-        AnyResponse::TCP(r) => {
-            ErrorReportRequest::run(dev, req, bun_uws_sys::response::TCPResponse::as_handle(r))
-        }
-        AnyResponse::H3(_) | AnyResponse::H2(_) => not_found(resp),
-    }
-}
-
-fn on_unref_source_map_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
-    use bun_uws_sys::thunk::OpaqueHandle as _;
-    match resp {
-        AnyResponse::SSL(r) => {
-            UnrefSourceMapRequest::run(dev, req, bun_uws_sys::response::TLSResponse::as_handle(r))
-        }
-        AnyResponse::TCP(r) => {
-            UnrefSourceMapRequest::run(dev, req, bun_uws_sys::response::TCPResponse::as_handle(r))
-        }
-        AnyResponse::H3(_) | AnyResponse::H2(_) => not_found(resp),
-    }
-}
-
-// `ResponseLike` for the concrete `Response<SSL>` (used by `on_websocket_upgrade`).
-impl<const SSL: bool> ResponseLike for bun_uws_sys::response::Response<SSL> {
-    fn write_status(&mut self, status: &[u8]) {
-        bun_uws_sys::response::Response::<SSL>::write_status(self, status)
-    }
-    fn end(&mut self, data: &[u8], close_connection: bool) {
-        bun_uws_sys::response::Response::<SSL>::end(self, data, close_connection)
-    }
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse {
-        if SSL {
-            bun_uws::AnyResponse::SSL(std::ptr::from_mut::<Self>(self).cast())
-        } else {
-            bun_uws::AnyResponse::TCP(std::ptr::from_mut::<Self>(self).cast())
-        }
-    }
-}
-
-fn on_not_found(_: &mut DevServer, _: &mut Request, resp: AnyResponse) {
+fn on_not_found(_: &mut DevServer, _: &Request, resp: AnyResponse) {
     not_found(resp);
 }
 
@@ -253,7 +213,7 @@ pub(super) fn on_outdated_js_corked(resp: AnyResponse) {
     );
 }
 
-fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_js_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     let route_id = req.parameter(0);
     let is_map = strings::has_suffix_comptime(route_id, b".js.map");
     if !is_map && !strings::has_suffix_comptime(route_id, b".js") {
@@ -280,7 +240,7 @@ fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
         let json_bytes =
             bun_core::handle_oom(entry.render_json(source_id.kind(), bake::Side::Client));
         let response = StaticRoute::init_from_any_blob(
-            crate::webcore::blob::Any::from_array_list(json_bytes),
+            crate::webcore::blob::Any::from_owned_slice(json_bytes),
             crate::server::static_route::InitFromBytesOptions {
                 server: dev.server,
                 mime_type: Some(&MimeType::JSON),
@@ -308,7 +268,7 @@ fn on_js_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
     );
 }
 
-fn on_asset_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_asset_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     let param = req.parameter(0);
     if param.len() < ::core::mem::size_of::<u64>() * 2 {
         return not_found(resp);
@@ -327,7 +287,7 @@ fn on_asset_request(dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
 
 pub(super) use bun_core::fmt::parse_hex_to_u64;
 
-fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
+fn on_src_request(_dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     if req.header(b"open-in-editor").is_none() {
         resp.write_status(b"501 Not Implemented");
         resp.end(
@@ -342,15 +302,14 @@ fn on_src_request(_dev: &mut DevServer, req: &mut Request, resp: AnyResponse) {
     resp.end(b"TODO", false);
 }
 
-fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> JsResult<()> {
-    let mut params: router::MatchedParams = Default::default();
+fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult<()> {
     let pathname = extract_pathname_from_url(req.url());
-    if let Some(route_index) = dev.router.match_slow(pathname, &mut params) {
-        let route_bundle_index = dev
-            .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-            .expect("oom");
+    let matched = dev.router.match_slow(pathname, &mut Default::default());
+    if let Some(route_index) = matched {
+        let route_bundle_index =
+            dev.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index));
         let mut ctx = RequestEnsureRouteBundledCtx {
-            req: ReqOrSaved::Req(req),
+            req,
             resp,
             kind: deferred_request::HandlerKind::ServerHandler,
             route_bundle_index,
@@ -377,11 +336,11 @@ fn on_request(dev: &mut DevServer, req: &mut Request, mut resp: AnyResponse) -> 
         return Ok(());
     }
 
-    send_built_in_not_found(&mut resp);
+    send_built_in_not_found(resp);
     Ok(())
 }
 
-fn send_built_in_not_found<R: ResponseLike>(resp: &mut R) {
+fn send_built_in_not_found(resp: AnyResponse) {
     let message = b"404 Not Found";
     resp.write_status(b"404 Not Found");
     resp.end(message, true);
@@ -400,10 +359,11 @@ impl bun_uws_sys::body_reader_mixin::BodyReaderHandler for UnrefSourceMapRequest
 }
 
 impl UnrefSourceMapRequest {
-    fn run<R>(dev: &mut DevServer, _: &mut Request, resp: &mut R)
-    where
-        R: bun_uws_sys::body_reader_mixin::BodyResponse,
-    {
+    fn run<const SSL: bool>(
+        dev: &mut DevServer,
+        _: &Request,
+        resp: &bun_uws_sys::response::Response<SSL>,
+    ) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new_mut(dev));
         uws::BodyReaderMixin::read_body(UnrefSourceMapRequest { dev }, resp);
     }

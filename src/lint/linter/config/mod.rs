@@ -57,7 +57,6 @@ mod for_eslint;
 mod ignore_lines;
 mod merge;
 mod number_of_rules;
-mod oxlint_fields;
 mod oxlint_options;
 mod presets;
 mod rc;
@@ -75,18 +74,21 @@ use super::resolved::{
 use super::schema;
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::{GlobalsFromOptions, InferGlobals, LanguageOptions};
+use crate::language::{ConfigFlavor, GlobalsFromOptions, InferGlobals, LanguageOptions, Tool};
 use crate::languages::{Dialect, Language, Rejection};
 use crate::options::Json;
 use crate::paths;
+use crate::paths::PathKind;
 use crate::rule::{Frameworks, Meta, Plugin};
 use crate::runner::RuleEntry;
 use bun_glob::Candidate;
+use bun_sort::SortByNumber;
 use cache::Cache;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
 pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
+pub(crate) use merge::Written;
 pub use rc::{
     LoadPlugin, is_missing_in_oxlint, is_oxlint_plugin, oxlint_category, oxlint_runs_on, strings_of,
 };
@@ -103,12 +105,7 @@ use std::sync::Arc;
 struct Pattern {
     /// For ESLint, the pattern without its leading `!`s.
     matcher: bun_glob::Pattern,
-    /// The pattern starts with `!`.
-    is_negated: bool,
-    /// The pattern starts with an odd number of `!`, which inverts the result.
-    is_inverted: bool,
-    /// The pattern starts with `#`. minimatch treats it as a comment that matches nothing.
-    is_comment: bool,
+    prefix: Prefix,
     /// Directory paths end with `/`. minimatch lets `a` match `a/`, so ESLint patterns also try the path without the slash.
     matches_without_slash: bool,
     /// `*`, `!..`, `../*`, `../**`: it doesn't make ESLint lint a file that nothing else matches.
@@ -116,14 +113,31 @@ struct Pattern {
     /// Everything it matches ends with `.` and one of these, [packed](packed_extension). Empty if that can't be
     /// determined.
     extensions: SmallVec<[u64; 8]>,
-    /// It's `**/*.` plus `extensions`, so it gives the same answer for all files in a directory with the same
-    /// extension.
-    is_by_extension: bool,
-    /// It ends with `/**`, so it gives the same answer for all files in a directory.
-    matches_whole_directory: bool,
+    depends_on: DependsOn,
     /// For a pattern like `**/*{.,_}{test,spec}.{js,ts}`, which only tests the end of the file name and has more than
     /// one brace group: the parts after `**/*`, last one first, each with its alternatives. Otherwise empty.
     ending: Vec<SmallVec<[Box<[u8]>; 8]>>,
+}
+
+/// What a [`Pattern`] starts with.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Prefix {
+    None,
+    /// `#`. minimatch treats the pattern as a comment that matches nothing.
+    Comment,
+    /// An odd number of `!`, which inverts the result.
+    OddBangs,
+    EvenBangs,
+}
+
+/// What a [`Pattern`]'s answer for the files in one directory depends on.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DependsOn {
+    Name,
+    /// It's `**/*.` plus `extensions`, so files with the same extension get the same answer.
+    Extension,
+    /// It ends with `/**`, so all files get the same answer.
+    Directory,
 }
 
 /// [`Pattern::ending`] for a pattern without a leading `!`.
@@ -209,32 +223,41 @@ impl Pattern {
             raw_pattern => raw_pattern.to_vec(),
         };
         let bangs = normalized.iter().take_while(|it| **it == b'!').count();
-        let is_positive_pattern = bangs == 0 && !normalized.starts_with(b"#");
-        let extensions = match is_positive_pattern {
-            true => extensions_of(&normalized),
-            false => SmallVec::new(),
+        let prefix = match bangs {
+            0 if normalized.starts_with(b"#") => Prefix::Comment,
+            0 => Prefix::None,
+            _ if bangs % 2 == 1 => Prefix::OddBangs,
+            _ => Prefix::EvenBangs,
+        };
+        let extensions = match prefix {
+            Prefix::None => extensions_of(&normalized),
+            Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => SmallVec::new(),
         };
         Pattern {
             matcher: bun_glob::Pattern::with_dots(
                 &crate::glob::from_minimatch(&normalized[bangs..]),
                 bun_glob::Dots::SkipTraversal,
             ),
-            is_negated: bangs > 0,
-            is_inverted: bangs % 2 == 1,
-            is_comment: normalized.starts_with(b"#"),
+            prefix,
             matches_without_slash: true,
             is_universal: normalized == b"*"
                 || normalized.starts_with(b"!")
                 || normalized.ends_with(b"/*")
                 || normalized.ends_with(b"/**"),
-            is_by_extension: !extensions.is_empty()
+            depends_on: if !extensions.is_empty()
                 && normalized.starts_with(b"**/*.")
-                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4),
+                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4)
+            {
+                DependsOn::Extension
+            } else if prefix == Prefix::None && normalized.ends_with(b"/**") {
+                DependsOn::Directory
+            } else {
+                DependsOn::Name
+            },
             extensions,
-            matches_whole_directory: is_positive_pattern && normalized.ends_with(b"/**"),
-            ending: match is_positive_pattern {
-                true => ending_of(&normalized),
-                false => Vec::new(),
+            ending: match prefix {
+                Prefix::None => ending_of(&normalized),
+                Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => Vec::new(),
             },
         }
     }
@@ -253,14 +276,11 @@ impl Pattern {
     fn for_override(matcher: bun_glob::Pattern) -> Pattern {
         Pattern {
             matcher,
-            is_negated: false,
-            is_inverted: false,
-            is_comment: false,
+            prefix: Prefix::None,
             matches_without_slash: false,
             is_universal: true,
             extensions: SmallVec::new(),
-            is_by_extension: false,
-            matches_whole_directory: false,
+            depends_on: DependsOn::Name,
             ending: Vec::new(),
         }
     }
@@ -296,7 +316,11 @@ impl Pattern {
                 .matches_by_ending(path)
                 .unwrap_or_else(|| self.matcher.matches_candidate(path)),
         };
-        !self.is_comment && hit != (self.is_inverted && !flip_negate)
+        match self.prefix {
+            Prefix::Comment => false,
+            Prefix::OddBangs if !flip_negate => !hit,
+            Prefix::None | Prefix::OddBangs | Prefix::EvenBangs => hit,
+        }
     }
 }
 
@@ -307,12 +331,8 @@ struct ConfigObject {
     /// One of these lists has to match, with all of its patterns.
     files: Option<Vec<Vec<Pattern>>>,
     ignores: Option<Vec<Pattern>>,
-    /// oxlint's or ESLint 8's `ignorePatterns`, used in place of `ignores`.
-    ignore_lines: Option<IgnoreLines>,
-    /// It only has `ignores`, so what it ignores is ignored globally.
-    is_global_ignores: bool,
-    /// oxlint's `ignorePatterns`, which don't apply outside the base path.
-    ignores_inside_only: bool,
+    /// Set if what it ignores is ignored globally.
+    global_ignores: Option<GlobalIgnores>,
     language_options: Json,
     linter_options: Json,
     /// Set if `settings` is an object. Files for which no other object has settings share this `Arc`.
@@ -351,26 +371,31 @@ struct ConfigObject {
     without_rules: Vec<Plugin>,
 }
 
+struct GlobalIgnores {
+    /// oxlint's or ESLint 8's `ignorePatterns`, used in place of `ignores`. `None` if the object only has `ignores`.
+    lines: Option<IgnoreLines>,
+}
+
 impl ConfigObject {
     /// True if only the file's directory determines whether it applies.
     fn depends_only_on_directory(&self) -> bool {
         let mut patterns = self.files.iter().flatten().flatten();
         self.files.is_some()
             && self.ignores.is_none()
-            && patterns.all(|it| it.matches_whole_directory)
+            && patterns.all(|it| it.depends_on == DependsOn::Directory)
     }
 
     /// The [`BeforeName`] of the entries of `directory` (absolute) relative to its own base path, if it has one.
     /// `before_name` is the one for [`Config::relative`].
     fn see(&self, config: &Config, directory: &[u8], before_name: &[u8]) -> BeforeName {
         let base_path = self.base_path.as_ref()?;
-        match self.is_global_ignores {
+        match self.global_ignores {
             // Computed the same way as in `is_ignored_globally_as`.
-            true => paths::relative_to_base_before_name(
+            Some(_) => paths::relative_to_base_before_name(
                 base_path,
                 &paths::resolve(&config.base_path, before_name),
             ),
-            false => paths::relative_to_base_before_name(base_path, directory),
+            None => paths::relative_to_base_before_name(base_path, directory),
         }
     }
 
@@ -382,11 +407,13 @@ impl ConfigObject {
 
 /// True if merging `settings` into nothing yields the same value. The merge drops `__proto__`, and a flat config keeps
 /// only one entry of a duplicated key.
-fn merge_is_identity(settings: &Json, is_legacy: bool) -> bool {
+fn merge_is_identity(settings: &Json, flavor: ConfigFlavor) -> bool {
     let entries = settings.as_object().unwrap_or_default();
     let is_again = |at: usize, key: &[u8]| entries.iter().take(at).any(|it| it.0 == key);
     let mut entries = entries.iter().enumerate();
-    entries.all(|(at, it)| it.0 != b"__proto__" && (is_legacy || !is_again(at, &it.0)))
+    entries.all(|(at, it)| {
+        it.0 != b"__proto__" && (flavor == ConfigFlavor::EslintRc || !is_again(at, &it.0))
+    })
 }
 
 impl Default for ConfigObject {
@@ -395,9 +422,7 @@ impl Default for ConfigObject {
             base_path: None,
             files: None,
             ignores: None,
-            ignore_lines: None,
-            is_global_ignores: false,
-            ignores_inside_only: false,
+            global_ignores: None,
             language_options: Json::Null,
             linter_options: Json::Null,
             settings: None,
@@ -505,7 +530,7 @@ struct ExtensionMatches {
 
 /// The possible starts of a path that all of `patterns` match. One pattern that determines them is enough.
 fn heads_of(patterns: &[Pattern]) -> Option<Vec<&[u8]>> {
-    let is_plain_pattern = |it: &&Pattern| !it.is_inverted && !it.is_comment;
+    let is_plain_pattern = |it: &&Pattern| matches!(it.prefix, Prefix::None | Prefix::EvenBangs);
     patterns
         .iter()
         .filter(is_plain_pattern)
@@ -562,7 +587,7 @@ impl Heads {
             }
         };
         let mut extensions: Vec<u64> = elements().flat_map(extensions_of).copied().collect();
-        extensions.sort_unstable();
+        extensions.sort_numbers();
         extensions.dedup();
         let by_extension = extensions.iter().map(|&it| (it, for_extension(Some(it))));
         heads.by_extension = by_extension.collect();
@@ -573,10 +598,9 @@ impl Heads {
         }
         let (mut by_name, mut follows) = (Vec::new(), true);
         for (at, object) in objects.iter().enumerate() {
-            follows &= object.ignores.is_none() || object.is_global_ignores;
+            follows &= object.ignores.is_none() || object.global_ignores.is_some();
             for (element, patterns) in object.files.iter().flatten().enumerate() {
-                let looks_at_name =
-                    |it: &&Pattern| !it.is_by_extension && !it.matches_whole_directory;
+                let looks_at_name = |it: &&Pattern| it.depends_on == DependsOn::Name;
                 for (pattern, _) in patterns
                     .iter()
                     .enumerate()
@@ -668,12 +692,7 @@ impl Heads {
 pub struct Config {
     base_path: Vec<u8>,
     objects: Vec<ConfigObject>,
-    /// A rule setting that's only a severity keeps the options of the one it overrides.
-    keeps_options: bool,
-    /// Any plugin that isn't built in counts as configured.
-    accepts_all_plugins: bool,
-    /// It's built from ESLint 8's files.
-    is_legacy: bool,
+    flavor: ConfigFlavor,
     /// [`LanguageOptions::eslint_major`]
     eslint_major: u8,
     /// [`LanguageOptions::without_modules`]
@@ -685,10 +704,6 @@ pub struct Config {
     lints_all_named_files: bool,
     /// The index of the object with the patterns that make ESLint 8 ignore dotfiles.
     dot_patterns: Option<usize>,
-    /// An ESLint rule that typescript-eslint extends means the extension rule, as in oxlint.
-    prefers_typescript_rules: bool,
-    /// [`ResolvedConfig::has_every_rule`]
-    has_every_rule: bool,
     /// The `options` of an `.oxlintrc.json` and of the files it extends.
     oxlintrc_options: Vec<(Vec<u8>, Json)>,
     /// [`Config::oxlint_print_config`]
@@ -725,23 +740,38 @@ pub struct Seen {
 pub struct Within<'c> {
     config: &'c Config,
     seen: &'c Seen,
-    /// `seen.before_name`
-    before_name: Option<Candidate<'c>>,
+    /// For `None`, see [`BeforeName`].
+    shared: Option<Shared<'c>>,
     /// The offset of the name in an entry's path.
     name_at: usize,
-    /// [`Config::relative`] of the last entry that was looked up.
-    relative: Vec<u8>,
     /// The last merged objects, and the result.
     merged: Option<(Indices, Arc<ResolvedConfig>)>,
-    directory_verdicts: DirectoryVerdicts,
-    known: Known,
     /// [`Config::missing_frameworks`] for this directory. Set by [`Within::with_frameworks`].
     missing_frameworks: Frameworks,
 }
 
-/// For objects that are [about directories](ConfigObject::depends_only_on_directory), by index: whether the object
-/// applies to the directory's files, and whether that makes ESLint lint them.
-type DirectoryVerdicts = std::cell::RefCell<SmallVec<[(u32, bool, bool); 2]>>;
+/// What the entries of a [`Within`]'s directory share.
+struct Shared<'c> {
+    /// `seen.before_name`
+    before_name: Candidate<'c>,
+    /// [`Config::relative`] of the last entry that was looked up.
+    relative: Vec<u8>,
+    directory_verdicts: DirectoryVerdicts,
+    known: Known,
+}
+
+/// What an object means for a file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Effect {
+    None,
+    Applies,
+    /// It applies, and that makes ESLint lint the file.
+    MakesLinted,
+}
+
+/// For objects that are [about directories](ConfigObject::depends_only_on_directory), by index: what the object means
+/// for the directory's files.
+type DirectoryVerdicts = std::cell::RefCell<SmallVec<[(u32, Effect); 2]>>;
 
 /// Cached [`Config::matching`] results for the directory's files, keyed by [`Heads::name_match_key`].
 type Known = std::cell::RefCell<Vec<(NameMatchKey, Option<Indices>)>>;
@@ -764,10 +794,10 @@ impl Entry<'_> {
         Some([objects.get(at)?.1.as_deref()?, self.name].concat())
     }
 
-    fn directory_verdict(&self, index: usize) -> Option<(bool, bool)> {
+    fn directory_verdict(&self, index: usize) -> Option<Effect> {
         let verdicts = self.directory_verdicts.borrow();
         let found = verdicts.iter().find(|it| it.0 as usize == index)?;
-        Some((found.1, found.2))
+        Some(found.1)
     }
 }
 
@@ -781,25 +811,21 @@ impl Within<'_> {
 
     /// Returns the entry at `path` and the relative path that patterns match against, which ends with a slash for a
     /// directory. For `None`, see [`BeforeName`].
-    fn see<'w>(
-        &'w mut self,
-        path: &'w [u8],
-        is_directory: bool,
-    ) -> Option<(Candidate<'w>, Entry<'w>)> {
-        let (name, before_name) = (path.get(self.name_at..)?, self.before_name.as_ref()?);
-        self.relative.truncate(before_name.path().len());
-        self.relative.extend_from_slice(name);
-        debug_assert_eq!(self.relative, self.config.relative(path));
-        if is_directory {
-            self.relative.push(b'/');
+    fn see<'w>(&'w mut self, path: &'w [u8], kind: PathKind) -> Option<(Candidate<'w>, Entry<'w>)> {
+        let (name, shared) = (path.get(self.name_at..)?, self.shared.as_mut()?);
+        shared.relative.truncate(shared.before_name.path().len());
+        shared.relative.extend_from_slice(name);
+        debug_assert_eq!(shared.relative, self.config.relative(path));
+        if kind == PathKind::Directory {
+            shared.relative.push(b'/');
         }
         Some((
-            before_name.entry(&self.relative),
+            shared.before_name.entry(&shared.relative),
             Entry {
                 name,
                 prefixes_by_object: &self.seen.by_objects,
-                directory_verdicts: &self.directory_verdicts,
-                known: &self.known,
+                directory_verdicts: &shared.directory_verdicts,
+                known: &shared.known,
             },
         ))
     }
@@ -832,7 +858,7 @@ impl Within<'_> {
     /// directory isn't ignored.
     pub fn is_directory_ignored(&mut self, path: &[u8], dotfiles: Dotfiles) -> bool {
         let config = self.config;
-        match self.see(path, true) {
+        match self.see(path, PathKind::Directory) {
             Some((parts, _)) if paths::is_external(parts.path()) => true,
             Some((parts, entry)) => config.is_ignored_globally_as(&parts, Some(&entry), dotfiles),
             None => config.is_directory_ignored_in(path, dotfiles),
@@ -849,10 +875,10 @@ impl Within<'_> {
         is_selected: bool,
     ) -> FileConfig {
         let config = self.config;
-        let must_match = !(is_selected && config.is_legacy);
+        let must_match = !(is_selected && config.flavor == ConfigFlavor::EslintRc);
         let missing = self.missing_frameworks;
         let matching = {
-            let Some((parts, entry)) = self.see(path, false) else {
+            let Some((parts, entry)) = self.see(path, PathKind::File) else {
                 return match config.is_file_ignored_in(path, dotfiles) {
                     _ if config.is_outside(path) => FileConfig::External,
                     true => FileConfig::Ignored,
@@ -909,9 +935,11 @@ impl Within<'_> {
 /// `shouldIgnorePath` for the `ignores` of one object.
 fn is_ignored_by(ignores: &[Pattern], path: &Candidate, mut is_ignored: bool) -> bool {
     for pattern in ignores {
-        match (is_ignored, pattern.is_negated) {
-            (false, false) => is_ignored = pattern.matches(path, false),
-            (true, true) => is_ignored = !pattern.matches(path, true),
+        match (is_ignored, pattern.prefix) {
+            (false, Prefix::None | Prefix::Comment) => is_ignored = pattern.matches(path, false),
+            (true, Prefix::OddBangs | Prefix::EvenBangs) => {
+                is_ignored = !pattern.matches(path, true)
+            }
             _ => {}
         }
     }
@@ -1020,7 +1048,7 @@ impl Config {
         let mut seen: Vec<&[u8]> = Vec::new();
         let settings = self.objects.iter().flat_map(|it| &it.rules);
         for setting in
-            settings.filter(|_| self.prefers_typescript_rules && !self.js_plugins.is_empty())
+            settings.filter(|_| self.flavor == ConfigFlavor::Oxlint && !self.js_plugins.is_empty())
         {
             let id = &setting.id[..];
             let is_on = setting.severity != Severity::Off && setting.builtin_plugin.is_none();
@@ -1078,13 +1106,18 @@ impl Config {
         let is_outside = relative.starts_with(b"/");
         let skipped = self.dot_patterns.filter(|_| dotfiles == Dotfiles::Linted);
         let objects = self.objects.iter().enumerate();
-        for (index, object) in objects.filter(|it| it.1.is_global_ignores) {
-            if is_outside && object.ignores_inside_only || skipped == Some(index) {
+        for (index, object) in objects {
+            let Some(GlobalIgnores { lines }) = &object.global_ignores else {
+                continue;
+            };
+            if is_outside && lines.as_ref().is_some_and(IgnoreLines::applies_inside_only)
+                || skipped == Some(index)
+            {
                 continue;
             }
             let ignores = object.ignores.as_deref().unwrap_or_default();
             let Some(base_path) = &object.base_path else {
-                is_ignored = match &object.ignore_lines {
+                is_ignored = match lines {
                     Some(lines) => lines.is_ignored(relative, is_ignored),
                     None => is_ignored_by(ignores, parts, is_ignored),
                 };
@@ -1101,7 +1134,7 @@ impl Config {
             if relative.ends_with(b"/") {
                 own.push(b'/');
             }
-            is_ignored = match &object.ignore_lines {
+            is_ignored = match lines {
                 Some(lines) => lines.is_ignored(&own, is_ignored),
                 None => is_ignored_by(ignores, &Candidate::new(&own), is_ignored),
             };
@@ -1113,7 +1146,7 @@ impl Config {
     /// nothing is outside a config, so a path outside the base path is matched as an absolute path.
     fn relative(&self, path: &[u8]) -> Vec<u8> {
         let relative = paths::relative_to_base(&self.base_path, path);
-        match self.prefers_typescript_rules && paths::is_external(&relative) {
+        match self.flavor == ConfigFlavor::Oxlint && paths::is_external(&relative) {
             true => paths::rooted(path),
             false => relative,
         }
@@ -1128,7 +1161,7 @@ impl Config {
     pub fn see(&self, directory: &[u8]) -> Seen {
         let before_name = paths::relative_to_base_before_name(&self.base_path, directory);
         let before_name = before_name.map(|seen| {
-            if !(self.prefers_typescript_rules && paths::is_external(&seen)) {
+            if !(self.flavor == ConfigFlavor::Oxlint && paths::is_external(&seen)) {
                 return seen;
             }
             let mut rooted = paths::rooted(directory);
@@ -1154,12 +1187,14 @@ impl Config {
         Within {
             config: self,
             seen,
-            before_name: seen.before_name.as_deref().map(Candidate::new),
+            shared: seen.before_name.as_deref().map(|before_name| Shared {
+                before_name: Candidate::new(before_name),
+                relative: before_name.to_vec(),
+                directory_verdicts: DirectoryVerdicts::default(),
+                known: Known::default(),
+            }),
             name_at: directory.len() + usize::from(!directory.ends_with(b"/")),
-            relative: seen.before_name.clone().unwrap_or_default(),
             merged: None,
-            directory_verdicts: DirectoryVerdicts::default(),
-            known: Known::default(),
             missing_frameworks: Frameworks::empty(),
         }
     }
@@ -1231,7 +1266,12 @@ impl Config {
         }
         // ESLint 8 lints every file it's given, whatever its name.
         let missing = self.missing_frameworks(detected);
-        self.get_if(registry, file, !self.is_legacy, missing)
+        self.get_if(
+            registry,
+            file,
+            self.flavor != ConfigFlavor::EslintRc,
+            missing,
+        )
     }
 
     /// The same for a file that's known to be inside the base path and not ignored: the code that walks the directories
@@ -1306,13 +1346,11 @@ impl Config {
             // Already computed for another file in the directory.
             let directory_entry =
                 entry.filter(|_| has_bit(&self.heads.directory_only_objects, index));
-            if let Some((applies, is_linted)) =
-                directory_entry.and_then(|it| it.directory_verdict(index))
-            {
-                if applies {
+            if let Some(effect) = directory_entry.and_then(|it| it.directory_verdict(index)) {
+                if effect != Effect::None {
                     matching.push(index as u32);
                 }
-                is_matched |= is_linted;
+                is_matched |= effect == Effect::MakesLinted;
                 continue;
             }
             let own = object.base_path.as_ref().map(|base_path| {
@@ -1327,11 +1365,13 @@ impl Config {
                 continue;
             }
             let ignores = object.ignores.as_deref();
-            // Returns whether the object applies, and whether that makes ESLint lint the file.
-            let status = |parts: &Candidate| -> (bool, bool) {
+            let status = |parts: &Candidate| -> Effect {
                 let Some(files) = &object.files else {
                     let is_ignored = || ignores.is_some_and(|it| is_ignored_by(it, parts, false));
-                    return (!object.is_global_ignores && !is_ignored(), false);
+                    return match object.global_ignores.is_none() && !is_ignored() {
+                        true => Effect::Applies,
+                        false => Effect::None,
+                    };
                 };
                 let can_match = (files.iter().enumerate())
                     .filter(|it| {
@@ -1341,19 +1381,19 @@ impl Config {
                     })
                     .map(|it| it.1);
                 let is_universal = |all: &&Vec<Pattern>| all.iter().all(|it| it.is_universal);
-                match path_matches(
+                if path_matches(
                     can_match.clone().filter(|it| !is_universal(it)),
                     ignores,
                     parts,
                 ) {
-                    true => (true, true),
-                    false => (
-                        path_matches(can_match.filter(is_universal), ignores, parts),
-                        false,
-                    ),
+                    Effect::MakesLinted
+                } else if path_matches(can_match.filter(is_universal), ignores, parts) {
+                    Effect::Applies
+                } else {
+                    Effect::None
                 }
             };
-            let (applies, is_linted) = match &own {
+            let effect = match &own {
                 Some(own) => status(&Candidate::new(own)),
                 None => status(parts),
             };
@@ -1361,12 +1401,12 @@ impl Config {
                 entry
                     .directory_verdicts
                     .borrow_mut()
-                    .push((index as u32, applies, is_linted));
+                    .push((index as u32, effect));
             }
-            if applies {
+            if effect != Effect::None {
                 matching.push(index as u32);
             }
-            is_matched |= is_linted;
+            is_matched |= effect == Effect::MakesLinted;
         }
         (is_matched || !must_match).then_some(matching)
     }
@@ -1381,7 +1421,7 @@ impl Config {
         let meta = entry.meta;
         let is_extension =
             meta.plugin == Plugin::TypeScript && meta.extends_base_rule == Some(meta.name);
-        if !self.prefers_typescript_rules || !is_extension {
+        if self.flavor != ConfigFlavor::Oxlint || !is_extension {
             return meta;
         }
         // A few are in both plugins.
@@ -1425,9 +1465,43 @@ impl Config {
     /// ESLint's or oxlint's error for options that the schema of a JavaScript plugin's rule rejects. `lines` come from
     /// [`schema::validate_js`].
     fn js_options_error(&self, rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
-        match self.prefers_typescript_rules {
-            true => oxlint_js_options_error(rule, options, lines),
-            false => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
+        match self.flavor.tool() {
+            Tool::Oxlint => oxlint_js_options_error(rule, options, lines),
+            Tool::Eslint => [b"Key \"rules\": Key \"", &rule.id[..], b"\":\n", lines].concat(),
+        }
+    }
+
+    /// Adds what applies to a rule however it's turned on. The config file, `--rule` and bunfig.toml end up in `rules`. A
+    /// comment in a file starts from what the config has for the rule, so a setting that's off takes it there.
+    fn add_implied_settings(&self, rules: &mut Vec<RuleSetting>) {
+        fn setting_of<'r>(
+            rules: &'r mut Vec<RuleSetting>,
+            id: &[u8],
+        ) -> Option<&'r mut RuleSetting> {
+            let at = rules.iter().position(|it| *it.id == *id).or_else(|| {
+                let off = RuleSetting::new(id, &Json::Number(0.0));
+                rules.extend(off.map(|it| RuleSetting {
+                    written: Some(Written::Nothing),
+                    ..it
+                }));
+                rules.len().checked_sub(1)
+            });
+            rules.get_mut(at?)
+        }
+        for id in Registry::RENAMED {
+            setting_of(rules, id.as_bytes());
+        }
+        // An `.eslintrc` has them already.
+        if self.eslint_major == 8 && self.flavor != ConfigFlavor::EslintRc {
+            let all = eslintrc::default_options_of_eslint_8();
+            for (id, defaults) in all.as_object().unwrap_or_default() {
+                if let Some(setting) = setting_of(rules, id) {
+                    let merged = eslintrc::migrate_options(all, id, &setting.options);
+                    let written = std::mem::replace(&mut setting.options, merged);
+                    setting.written.get_or_insert(Written::Options(written));
+                    setting.defaults = defaults.as_array().unwrap_or_default().to_vec();
+                }
+            }
         }
     }
 
@@ -1440,11 +1514,13 @@ impl Config {
         options: Arc<[Json]>,
     ) -> ConfiguredJsRule {
         // ESLint 8 has already validated them, and accepts anything for a rule without a schema.
-        let validated = match self.is_legacy {
+        let validated = match self.flavor == ConfigFlavor::EslintRc {
             true => Ok(schema::with_js_defaults(rule, &options)),
             false => schema::validate_js(rule, &options),
         };
+        let is_checked = !(self.flavor == ConfigFlavor::Oxlint && options.is_empty());
         if severity != Severity::Off
+            && is_checked
             && config.error.is_none()
             && let Err(lines) = &validated
         {
@@ -1472,10 +1548,7 @@ impl Config {
         };
         let mut rules: Vec<RuleSetting> = Vec::new();
         let mut config = ResolvedConfig {
-            skips_unknown_rules: self.accepts_all_plugins,
-            prefers_typescript_rules: self.prefers_typescript_rules,
-            has_every_rule: self.has_every_rule,
-            understands_oxlint_comments: self.prefers_typescript_rules,
+            flavor: self.flavor,
             ..ResolvedConfig::default()
         };
         let mut plugins: Vec<&[u8]> = Vec::new();
@@ -1513,13 +1586,13 @@ impl Config {
                 }
                 plugin_indices.push(plugin_index);
             }
-            let merge_into = match self.is_legacy {
+            let merge_into = match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_into,
                 false => merge::deep_merge_into,
             };
             merge_into(&mut language_options, &object.language_options);
             if let Some(object_settings) = &object.settings {
-                if settings.is_none() && merge_is_identity(object_settings, self.is_legacy) {
+                if settings.is_none() && merge_is_identity(object_settings, self.flavor) {
                     settings = Some(Arc::clone(object_settings));
                 } else {
                     let merged = settings.get_or_insert_with(|| Arc::new(Json::Null));
@@ -1527,7 +1600,7 @@ impl Config {
                 }
             }
             linter.merge_json(&object.linter_options);
-            match self.is_legacy {
+            match self.flavor == ConfigFlavor::EslintRc {
                 true => eslintrc::merge_rules(&mut rules, &object.rules),
                 false => {
                     let skipped = match object.override_plugin_sets.is_some() && !have_categories {
@@ -1539,7 +1612,7 @@ impl Config {
                         }
                     };
                     let settings = object.rules.get(skipped..).unwrap_or_default();
-                    merge::merge_rules(&mut rules, settings, self.keeps_options);
+                    merge::merge_rules(&mut rules, settings, self.flavor.keeps_options());
                 }
             }
             for plugin in &object.foreign_plugins {
@@ -1560,7 +1633,9 @@ impl Config {
                 (config.processor_location).clone_from(&object.processor_location);
             }
         }
-        let eslint_8 = match (self.is_legacy).then(|| eslintrc::resolve(&mut language_options)) {
+        let resolved = (self.flavor == ConfigFlavor::EslintRc)
+            .then(|| eslintrc::resolve(&mut language_options, self.eslint_major));
+        let eslint_8 = match resolved {
             Some(Ok(eslint_8)) => Some(Arc::new(eslint_8)),
             Some(Err(message)) => {
                 config.error = Some(message);
@@ -1590,28 +1665,27 @@ impl Config {
             None => None,
         };
         config.line_breaks = line_breaks;
-        let env_tables = match (self.is_legacy, self.prefers_typescript_rules) {
-            (true, _) => Tables::Eslint8,
-            (false, true) => Tables::Oxlint,
-            (false, false) => Tables::Today,
+        let env_tables = match self.flavor {
+            ConfigFlavor::EslintRc => Tables::Eslint8,
+            ConfigFlavor::Oxlint => Tables::Oxlint,
+            ConfigFlavor::Eslint | ConfigFlavor::BuiltIn => Tables::Today,
         };
         let settings = settings.unwrap_or_else(|| Arc::new(Json::Null));
         // oxlint has no such setting.
         config.has_unknown_resolver =
-            !self.prefers_typescript_rules && flat::settings_have_unknown_resolver(&settings);
+            self.flavor != ConfigFlavor::Oxlint && flat::settings_have_unknown_resolver(&settings);
         let make = || GlobalsFromOptions::new(&language_options, env_tables);
         let globals = self.cache.globals(&language_options, make);
         config.language = LanguageOptions::from_json_with(&language_options, settings, globals);
         // oxlint has no `parser`.
-        config.language.rejects_what_parser_rejects = !self.prefers_typescript_rules;
-        config.language.is_oxlint = self.prefers_typescript_rules;
-        config.language.has_no_foreign_config = self.has_every_rule;
-        config.language.has_oxc_scopes = self.prefers_typescript_rules;
+        config.language.rejects_what_parser_rejects = self.flavor != ConfigFlavor::Oxlint;
+        config.language.flavor = self.flavor;
+        config.language.has_oxc_scopes = self.flavor == ConfigFlavor::Oxlint;
         config.language.eslint_8 = eslint_8;
         config.language.eslint_major = self.eslint_major;
         config.language.without_modules = self.without_modules;
         config.language.infers_globals = self.infers_globals;
-        let decides_by_syntax = self.has_every_rule
+        let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn
             && match config.language.resolve_source_type(&language_options) {
                 Ok(decides_by_syntax) => decides_by_syntax,
                 Err(message) => {
@@ -1643,9 +1717,6 @@ impl Config {
                 .collect(),
         };
         config.linter = linter;
-        config.parser_name = (language_options.get(b"parser"))
-            .and_then(Json::as_str)
-            .map(Box::from);
         config.changes_linter = (indices.iter())
             .any(|index| (self.objects.get(*index as usize)).is_some_and(|it| it.changes_linter));
         if config.may_route_to_eslint() && !config.changes_linter {
@@ -1662,11 +1733,12 @@ impl Config {
             })
             .map(Arc::new);
         }
-        for setting in rules {
+        self.add_implied_settings(&mut rules);
+        for mut setting in rules {
             // ESLint's `throwRuleNotFoundError`, where it's certain that ESLint has no such rule.
             if setting.severity != Severity::Off
-                && !self.accepts_all_plugins
-                && !self.has_every_rule
+                && !self.flavor.accepts_all_plugins()
+                && self.flavor != ConfigFlavor::BuiltIn
                 && config.error.is_none()
             {
                 let problem = match &setting.plugin[..] {
@@ -1707,7 +1779,7 @@ impl Config {
                 continue;
             }
             let foreign = &config.foreign_plugins;
-            if !self.prefers_typescript_rules
+            if self.flavor != ConfigFlavor::Oxlint
                 && let Some(rule) =
                     find_formatting_rule(registry, &setting.id, foreign, &js_plugins)
             {
@@ -1728,9 +1800,9 @@ impl Config {
             // Except for a rule written with oxlint's name for the built-in plugin (`node/..`), or one that comes from
             // a category.
             let is_native_for_oxlint =
-                self.prefers_typescript_rules && setting.builtin_plugin.is_some();
+                self.flavor == ConfigFlavor::Oxlint && setting.builtin_plugin.is_some();
             let is_hidden = js.is_some()
-                && self.accepts_all_plugins
+                && self.flavor.accepts_all_plugins()
                 && !is_native_for_oxlint
                 && !config.prefers_native_rules_of(registry, prefix);
             let native = match is_hidden {
@@ -1739,13 +1811,48 @@ impl Config {
             };
             // An extra instance of a rule, under a name. If one of the config's plugins has the prefix, the name
             // belongs to that plugin instead.
-            let is_free = native.is_none()
-                && js.is_none()
-                && !config.foreign_plugins.iter().any(|it| **it == *prefix);
+            let is_foreign = config.foreign_plugins.iter().any(|it| **it == *prefix);
+            let is_free = native.is_none() && js.is_none() && !is_foreign;
+            // The installed package still has the rule under its old name, which stays its name here.
+            let is_of_package = || {
+                let location = js_locations.iter().find(|it| *it.0 == *prefix);
+                let module = || location?.1.get(b"module")?.as_str().map(paths::package_of);
+                let plugin = js_plugins.iter().find(|it| *it.name == *prefix);
+                plugin
+                    .and_then(|it| it.package())
+                    .or_else(module)
+                    .as_deref()
+                    == Some(b"@typescript-eslint/eslint-plugin")
+            };
+            let renamed = match (native, js) {
+                (None, Some(Some(old))) if !is_foreign && is_of_package() => {
+                    registry.renamed(&setting.id).map(|new| (new, old))
+                }
+                _ => None,
+            };
             let base = match is_free {
                 true => registry.base_of(&setting.id),
-                false => None,
+                false => renamed.map(|it| it.0),
             };
+            if let Some((_, old)) = renamed {
+                // The options are the old rule's. ESLint 8 has already validated them.
+                if self.flavor != ConfigFlavor::EslintRc
+                    && setting.severity != Severity::Off
+                    && config.error.is_none()
+                    && let Err(lines) = schema::validate_js(old, &setting.options)
+                {
+                    config.error = Some(self.js_options_error(old, &setting.options, &lines));
+                }
+                // No schema allows a second option. It tells the rule which name it runs under.
+                let mark = Json::Object(vec![(b"hasOldName".to_vec(), Json::Bool(true))]);
+                setting.defaults = vec![Json::Object(Vec::new()), mark];
+                let marked = schema::deep_merge_arrays(&setting.defaults, &setting.options);
+                let written = std::mem::replace(&mut setting.options, marked);
+                setting.written.get_or_insert(Written::Options(written));
+            } else if native.is_none() && matches!(setting.written, Some(Written::Nothing)) {
+                // The old name isn't this config's to run under.
+                continue;
+            }
             let name: Option<Arc<[u8]>> = base.map(|_| Arc::from(&setting.id[..]));
             let entry = match (native.or(base), js) {
                 (Some(entry), _) => entry,
@@ -1771,10 +1878,15 @@ impl Config {
             let (options, defaults): (Arc<[Json]>, _) = (setting.options.into(), setting.defaults);
             // Many configs have the same options for a rule. A config that has an error, or has the rule off, doesn't
             // validate anything.
-            let is_validated =
-                !options.is_empty() && config.error.is_none() && setting.severity != Severity::Off;
+            let is_validated = !options.is_empty()
+                && config.error.is_none()
+                && setting.severity != Severity::Off
+                && renamed.is_none();
             let index = is_validated.then(|| registry.index_of(entry)).flatten();
-            if !self.is_legacy && !index.is_some_and(|it| self.cache.is_valid(it, &options)) {
+            if self.flavor != ConfigFlavor::EslintRc
+                && renamed.is_none()
+                && !index.is_some_and(|it| self.cache.is_valid(it, &options))
+            {
                 config.validate(entry, name.as_deref(), setting.severity, &options);
                 if let Some(index) = index.filter(|_| config.error.is_none()) {
                     self.cache.set_valid(index, &options);
@@ -1797,12 +1909,13 @@ impl Config {
             config.rules.push(
                 ConfiguredRule::new(entry, setting.severity, options)
                     .with_defaults(defaults)
+                    .written(setting.written)
                     .report_as(reported_as)
                     .named(name)
                     .or(or_else),
             );
         }
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let makes_variables = |it: &ConfiguredRule| {
                 it.severity != Severity::Off && it.entry.meta.name == "no-unused-vars"
             };
@@ -1813,14 +1926,14 @@ impl Config {
             config.language.rules_missing_in_oxlint = lacking.map(|it| it.entry.meta).collect();
         }
         // oxlint looks up the severity of a tsgolint report by the rule's bare name, and finds ESLint's rule first if it's on.
-        if self.prefers_typescript_rules {
+        if self.flavor == ConfigFlavor::Oxlint {
             let is_on = |it: &ConfiguredRule, plugin: Plugin| {
                 it.severity != Severity::Off && it.entry.meta.plugin == plugin
             };
             for at in 0..config.rules.len() {
                 let meta = config.rules[at].entry.meta;
                 if !is_on(&config.rules[at], Plugin::TypeScript)
-                    || !meta.requires_types
+                    || !meta.needs_types()
                     || meta.extends_base_rule != Some(meta.name)
                 {
                     continue;
@@ -1834,7 +1947,9 @@ impl Config {
         if !self.js_plugins.is_empty() {
             // ESLint looks for a rule in the plugins of the objects that apply to the file.
             let has = |it: &&Arc<js_plugin::Plugin>| {
-                self.accepts_all_plugins || self.has_every_rule || plugins.contains(&&it.name[..])
+                self.flavor.accepts_all_plugins()
+                    || self.flavor == ConfigFlavor::BuiltIn
+                    || plugins.contains(&&it.name[..])
             };
             config.js_plugins = js_plugins.iter().filter(has).cloned().collect();
             let sources: Vec<&Json> = indices
@@ -1848,7 +1963,7 @@ impl Config {
             ));
         }
         // Only set from here on, because a rule that's turned off can be configured without its plugin.
-        if !self.accepts_all_plugins && !self.has_every_rule {
+        if !self.flavor.accepts_all_plugins() && self.flavor != ConfigFlavor::BuiltIn {
             let mut implemented: Vec<Plugin> = Vec::new();
             let is_foreign =
                 |it: &&&[u8]| config.foreign_plugins.iter().any(|other| **other == ***it);
@@ -1860,7 +1975,7 @@ impl Config {
             }
             config.plugins = Some(implemented);
         }
-        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.requires_types);
+        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.needs_types());
         if decides_by_syntax {
             config.language.decide_by_syntax();
             let commonjs = config.language.without_module_syntax.as_deref();
@@ -1916,8 +2031,8 @@ impl Config {
         let (prefix, name) = (&full_name[..slash], &full_name[slash + 1..]);
         let is_built_in = plugins.contains(&prefix)
             && !config.foreign_plugins.iter().any(|it| **it == *prefix)
-            && !self.is_legacy
-            && !self.prefers_typescript_rules;
+            && self.flavor != ConfigFlavor::EslintRc
+            && self.flavor != ConfigFlavor::Oxlint;
         let language = registry.language(Plugin::from_prefix(prefix)?, name)?;
         is_built_in.then_some((language, name))
     }

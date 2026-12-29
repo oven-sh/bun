@@ -2,8 +2,8 @@ use crate::atom::{Atom, Interner};
 use crate::hir::{
     Alias, AliasId, Chain, Class, ClassId, ExprId, ExprKind, File, FileBuilder, FileKind, Flags,
     FnBody, FnId, FnKind, Func, IdList, Interface, InterfaceId, Keyword, Member, MemberKind,
-    Module, ModuleId, ModuleName, ParamId, PatKind, PropKey, Span, StmtId, StmtKind, TextRange,
-    TypeNodeId, TypeNodeKind, VarDecl, VarDeclId, VarKind,
+    Module, ModuleId, ModuleName, ParamId, PatKind, PropKey, Span, StmtId, StmtKind, Strictness,
+    TextRange, TypeNodeId, TypeNodeKind, VarDecl, VarDeclId, VarKind,
 };
 use crate::json::Json;
 use crate::resolve::{
@@ -140,7 +140,7 @@ impl Host for DeclarationsHost<'_> {
 fn build_tree<'s>(source: &SourceFile, atoms: &Interner<'s>, arena: &'s Arena) -> File<'s> {
     let (kind, flags) = match is_declaration_file_name(source.path.as_bytes()) {
         true => (FileKind::Declaration, Flags::AMBIENT),
-        false => (FileKind::Ts, Flags::empty()),
+        false => (FileKind::Code(ScriptKind::Ts), Flags::empty()),
     };
     let mut tree = TreeBuilder {
         file: FileBuilder {
@@ -286,8 +286,7 @@ impl TreeBuilder<'_, '_> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         })
     }
 
@@ -439,6 +438,7 @@ impl TreeBuilder<'_, '_> {
             name,
             name_pos,
             flags,
+            attributes: TypeNodeId::NONE,
             body,
             has_body: true,
             specifies_module: false,

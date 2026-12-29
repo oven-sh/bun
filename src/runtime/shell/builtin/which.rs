@@ -4,47 +4,56 @@
 //! is not found, exit code becomes 1, but continues execution until all args
 //! are processed.
 
+use std::io::Write as _;
+
 use bstr::BStr;
 
 use crate::shell::ExitCode;
-use crate::shell::builtin::{Builtin, IoKind, Sink, State};
+use crate::shell::builtin::{Arg, Args, Builtin, IoKind, Sink, State};
 use crate::shell::interpreter::{Interpreter, NodeId};
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    if Builtin::of(interp, cmd).args().is_empty() {
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) -> Yield {
+    if args.is_empty() {
         return Builtin::finish(interp, cmd, IoKind::Stdout, b"\n", 1);
     }
-    print(interp, cmd, 0, false)
+    print(interp, cmd, core::mem::take(args).into_iter(), false)
 }
 
-/// One write per argument, from `first` on.
-pub(crate) fn print(interp: &Interpreter, cmd: NodeId, first: usize, mut missing: bool) -> Yield {
+/// One write per argument when stdout is a file descriptor.
+pub(crate) fn print(
+    interp: &mut Interpreter,
+    cmd: NodeId,
+    mut args: Args,
+    mut missing: bool,
+) -> Yield {
+    let is_fd = matches!(
+        Builtin::sink_and_state(interp, cmd, IoKind::Stdout).0,
+        Sink::Fd(_)
+    );
     let shell = Builtin::shell(interp, cmd);
     let (path_env, cwd) = (shell.export_env.get(b"PATH"), shell.cwd());
-    for (i, arg) in Builtin::of(interp, cmd)
-        .args()
-        .iter()
-        .enumerate()
-        .skip(first)
-    {
-        let found = bun_which::which(path_env.unwrap_or_default(), cwd, arg);
+    let mut out = Vec::new();
+    for arg in args.by_ref() {
+        let found = bun_which::which(path_env.unwrap_or_default(), cwd, &arg);
         missing |= found.is_none();
-        let (prefix, name, suffix) = match &found {
-            Some(path) => ("", BStr::new(path.as_bytes()), ""),
-            None => ("which: ", BStr::new(arg.get()), " not found"),
-        };
-        match Builtin::sink(interp, cmd, IoKind::Stdout) {
-            Sink::Fd(fd) => {
-                let next = i + 1;
-                Builtin::of_mut(interp, cmd).state = State::Which { next, missing };
-                return fd.enqueue(format!("{name}{suffix}\n").as_bytes());
-            }
+        let _ = match &found {
+            Some(path) => writeln!(out, "{}", BStr::new(path.as_bytes())),
+            None if is_fd => writeln!(out, "{} not found", BStr::new(&arg)),
             // Only captured output has the prefix.
-            Sink::Memory(memory) => {
-                let _ = memory.write(format!("{prefix}{name}{suffix}\n").as_bytes());
-            }
+            None => writeln!(out, "which: {} not found", BStr::new(&arg)),
+        };
+        if is_fd {
+            break;
         }
+    }
+    match Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
+        (Sink::Fd(_), _) if out.is_empty() => {}
+        (Sink::Fd(fd), state) => {
+            *state = State::Which { args, missing };
+            return fd.enqueue(&out);
+        }
+        (Sink::Memory(memory), _) => drop(memory.write(&out)),
     }
     Builtin::done(interp, cmd, ExitCode::from(missing))
 }

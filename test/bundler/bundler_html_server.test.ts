@@ -53,6 +53,22 @@ describe.concurrent("bundler", () => {
       },
     });
 
+    itBundled(`compile/${backend}/HTMLServerClientIsNotBun`, {
+      compile: true,
+      backend,
+      files: {
+        "/entry.ts": /* js */ `
+          import index from "./index.html";
+          const script = await Bun.file(index.files.find(file => file.path.endsWith(".js")).path).text();
+          new Function("process", script)({ env: {} });
+          console.log(typeof process.versions?.bun);
+        `,
+        "/index.html": `<script type="module" src="./app.js"></script>`,
+        "/app.js": `console.log(process.versions?.bun, process?.platform, process["arch"]);`,
+      },
+      run: { stdout: "undefined undefined undefined\nstring" },
+    });
+
     itBundled(`compile/${backend}/HTMLServerMultipleRoutes`, {
       compile: true,
       backend: backend,

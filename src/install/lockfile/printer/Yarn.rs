@@ -1,6 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
 
-use bun_collections::index_sort;
+use crate::OptionalPackageID;
+use bun_collections::{IdSlice, IdVec, index_sort};
 use bun_core::strings;
 use bun_semver::String as SemverString;
 
@@ -30,42 +31,44 @@ pub(crate) fn print(
 
 fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), crate::Error> {
     let pkgs = &lockfile.packages;
-    let names: &[SemverString] = pkgs.items_name();
-    let resolved: &[Resolution] = pkgs.items_resolution();
-    let metas: &[package::Meta] = pkgs.items_meta();
+    let names: &IdSlice<PackageID, SemverString> = pkgs.items_name();
+    let resolved: &IdSlice<PackageID, Resolution> = pkgs.items_resolution();
+    let metas: &IdSlice<PackageID, package::Meta> = pkgs.items_meta();
     if names.is_empty() {
         return Ok(());
     }
     let dependency_lists = pkgs.items_dependencies();
-    let resolutions_buffer: &[PackageID] = lockfile.buffers.resolutions.as_slice();
-    let dependencies_buffer: &[Dependency] = lockfile.buffers.dependencies.as_slice();
+    let resolutions_buffer: &IdSlice<DependencyID, OptionalPackageID> =
+        lockfile.buffers.resolutions.as_slice();
+    let dependencies_buffer: &IdSlice<DependencyID, Dependency> =
+        lockfile.buffers.dependencies.as_slice();
 
     let package_count = names.len();
-    let mut alphabetized_names: Vec<PackageID> = (1..package_count as PackageID).collect();
+    let mut alphabetized_names: Vec<PackageID> = PackageID::range(1..package_count).collect();
 
     let string_buf: &[u8] = lockfile.buffers.string_bytes.as_slice();
 
     // The dependencies that resolved to package `i` are `requested[starts[i]..starts[i + 1]]`.
     let mut starts: Vec<usize> = vec![0; package_count + 1];
     for &package_id in resolutions_buffer {
-        if (package_id as usize) < package_count {
-            starts[package_id as usize + 1] += 1;
+        if let Some(package_id) = package_id.within(names) {
+            starts[package_id.index() + 1] += 1;
         }
     }
     for i in 1..=package_count {
         starts[i] += starts[i - 1];
     }
-    let mut requested: Vec<DependencyID> = vec![0; starts[package_count]];
-    let mut cursors = starts.clone();
-    for (dependency_id, &package_id) in resolutions_buffer.iter().enumerate() {
-        if (package_id as usize) < package_count {
-            requested[cursors[package_id as usize]] = dependency_id as DependencyID;
-            cursors[package_id as usize] += 1;
+    let mut requested = vec![DependencyID::default(); starts[package_count]];
+    let mut cursors: IdVec<PackageID, usize> = starts.clone().into();
+    for (dependency_id, &package_id) in resolutions_buffer.iter_enumerated() {
+        if let Some(package_id) = package_id.within(names) {
+            requested[cursors[package_id]] = dependency_id;
+            cursors[package_id] += 1;
         }
     }
 
     let requested_as = |dependency_id: DependencyID| -> &[u8] {
-        let version = &dependencies_buffer[dependency_id as usize].version;
+        let version = &dependencies_buffer[dependency_id].version;
         // Only the package.json parser gives the root's dependency on a workspace a literal, which
         // is the workspace's path.
         if version.literal.is_empty()
@@ -76,50 +79,45 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
         version.literal.slice(string_buf)
     };
     // Yarn looks up an `npm:` alias by its name in package.json, not by the package's real name.
-    let requested_name = |dependency_id: DependencyID| -> &[u8] {
+    let requested_name = |package_id: PackageID, dependency_id: DependencyID| -> &[u8] {
         let name = if requested_as(dependency_id).starts_with(b"npm:") {
-            &dependencies_buffer[dependency_id as usize].name
+            &dependencies_buffer[dependency_id].name
         } else {
-            &names[resolutions_buffer[dependency_id as usize] as usize]
+            &names[package_id]
         };
         name.slice(string_buf)
     };
     for i in 1..package_count {
-        index_sort::sort_indices(&mut requested[starts[i]..starts[i + 1]], &mut |a, b| {
-            let tag_of = |id: DependencyID| dependencies_buffer[id as usize].version.tag();
-            strings::order(requested_name(a), requested_name(b))
+        let package_id = PackageID::from_index(i);
+        index_sort::sort_ids(&mut requested[starts[i]..starts[i + 1]], |a, b| {
+            let tag_of = |id: DependencyID| dependencies_buffer[id].version.tag();
+            strings::order(requested_name(package_id, a), requested_name(package_id, b))
                 .then_with(|| tag_of(a).cmp(tag_of(b)))
                 .then_with(|| strings::order(requested_as(a), requested_as(b)))
         });
     }
 
     {
-        let alphabetizer = Alphabetizer::<u64> {
-            names: names.into(),
-            buf: string_buf.into(),
-            resolutions: resolved.into(),
+        let alphabetizer = Alphabetizer {
+            names,
+            buf: string_buf,
+            resolutions: resolved,
         };
-        index_sort::sort_indices_unstable(&mut alphabetized_names, &mut |a, b| {
-            alphabetizer.order(a, b)
-        });
+        index_sort::sort_ids_unstable(&mut alphabetized_names, |a, b| alphabetizer.order(a, b));
     }
 
     let mut dependencies: Vec<DependencyID> = Vec::new();
 
     // When printing, we start at 1
     for &i in alphabetized_names.iter() {
-        let resolution = &resolved[i as usize];
-        let meta = &metas[i as usize];
+        let resolution = &resolved[i];
+        let meta = &metas[i];
         // The manifest's order in a fresh install, this order once loaded from bun.lock.
-        let dependency_list = dependency_lists[i as usize];
+        let dependency_list = dependency_lists[i];
         dependencies.clear();
-        dependencies.extend(dependency_list.begin()..dependency_list.end());
-        index_sort::sort_indices(&mut dependencies, &mut |a, b| {
-            Dependency::cmp(
-                string_buf,
-                &dependencies_buffer[a as usize],
-                &dependencies_buffer[b as usize],
-            )
+        dependencies.extend(dependency_list.ids());
+        index_sort::sort_ids(&mut dependencies, |a, b| {
+            Dependency::cmp(string_buf, &dependencies_buffer[a], &dependencies_buffer[b])
         });
         let version_formatter = resolution.fmt(string_buf, bun_core::fmt::PathSep::Posix);
 
@@ -127,15 +125,15 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
         // "@babel/core@7.9.0":
         {
             writer.write_all(b"\n")?;
-            let requests = &requested[starts[i as usize]..starts[i as usize + 1]];
+            let requests = &requested[starts[i.index()]..starts[i.index() + 1]];
 
             let mut needs_comma = false;
             for (nth, &request) in requests.iter().enumerate() {
-                let name: &[u8] = requested_name(request);
+                let name: &[u8] = requested_name(i, request);
                 let version_name: &[u8] = requested_as(request);
                 // one key per requested spec as written
                 if requests[..nth].iter().any(|&earlier| {
-                    requested_name(earlier) == name && requested_as(earlier) == version_name
+                    requested_name(i, earlier) == name && requested_as(earlier) == version_name
                 }) {
                     continue;
                 }
@@ -220,7 +218,7 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
             {
                 let mut group: &[u8] = b"";
                 for &dependency_id in &dependencies {
-                    let dep = &dependencies_buffer[dependency_id as usize];
+                    let dep = &dependencies_buffer[dependency_id];
                     let group_of_dep: &[u8] = if dep.behavior.is_optional() {
                         b"  optionalDependencies:\n"
                     } else if dep.behavior.is_prod() {

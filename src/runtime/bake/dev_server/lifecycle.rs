@@ -1,6 +1,7 @@
 //! Creating and destroying the dev server, and loading the framework's server runtime.
 
 use super::*;
+use bun_uws_sys::router::{Router, Routes as _};
 use std::sync::Arc;
 
 /// DevServer is stored on the heap, storing its allocator.
@@ -22,30 +23,30 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     let root = paths::without_trailing_sep(options.root.as_bytes());
     let global = options.vm.global();
 
-    let generic_action = "while initializing development server";
+    let generic_action = "Failed to start the development server";
     // FileSystem is a process-lifetime singleton; `init` interns the path into
     // the `DirnameStore` (process-lifetime arena) so no caller-side leak is
     // needed for the `'static` it stores.
-    let _fs = match bun_resolver::fs::FileSystem::init(Some(root)) {
-        Ok(fs) => fs,
-        Err(err) => return Err(global.throw_error(err, generic_action)),
-    };
+    bun_resolver::fs::FileSystem::init(Some(root))
+        .map_err(|err| global.throw_error(err, generic_action))?;
     let top_level_dir: &'static [u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: `options.arena` outlives every `Transpiler` field it backs (see
-    // `Options::arena` doc — "must live until DevServer drops").
-    let arena: &'static Arena = unsafe { bun_ptr::detach_lifetime_ref(options.arena) };
+    let log = bun_ptr::AliasableBox::new(Log::init());
+    // SAFETY: both outlive the transpilers, see `Options::arena` and `DevServer::log`. Only this
+    // thread uses the log; each bundler worker has its own.
+    let (arena, transpiler_log): (&'static Arena, &'static Log) =
+        unsafe { (bun_ptr::detach_lifetime_ref(options.arena), &*log.as_ptr()) };
     let unresolved_view = options.framework.as_bundler_view();
-    let mut log = Log::init();
-    let mut init_transpiler = |renderer, bundler_options| {
+    let init_transpiler = |renderer, bundler_options| {
         (options.framework)
             .init_transpiler(
                 arena,
-                &mut log,
+                transpiler_log,
                 bake::Mode::Development,
                 renderer,
                 &unresolved_view,
                 bundler_options,
+                global.bun_vm().transpiler.get().options.cli_args(),
             )
             .map_err(|err| global.throw_error(err, generic_action))
     };
@@ -66,7 +67,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         Err(err) => {
             return Err(global.throw_error(
                 err,
-                "while initializing file watcher for development server",
+                "Failed to start the file watcher of the development server",
             ));
         }
     };
@@ -86,7 +87,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 routes: Vec::new(),
                 static_routes: Default::default(),
                 dynamic_routes: Default::default(),
-                pattern_string_arena: Arena::new(),
+                part_payloads: Vec::new(),
             },
             route_bundles: Vec::new(),
             graph_safety_lock: ThreadLock::init_unlocked(),
@@ -142,24 +143,19 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 .broadcast_console_log_from_browser_to_server,
         },
     );
-    let dev_ptr: *mut DevServer = &raw mut *dev;
 
     let _unlock = dev.graph_safety_lock.guard();
 
     if let Err(err) = dev.bun_watcher.start() {
         return Err(global.throw_error(
             err,
-            "while initializing file watcher thread for development server",
+            "Failed to start the file watcher thread of the development server",
         ));
     }
 
     let watcher = Some(Arc::clone(&dev.bun_watcher));
-    // The transpilers still point at the local that `log` moved out of.
-    let log = &raw mut dev.log;
     for transpiler in dev.transpilers_mut() {
-        transpiler.set_log(log);
-        transpiler.options.log = log;
-        transpiler.options.dev_server = dev_ptr as *const ();
+        transpiler.options.has_dev_server = true;
         transpiler.resolver.watcher.clone_from(&watcher);
     }
 
@@ -175,7 +171,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         .is_err()
     {
         if dev.framework.is_built_in_react {
-            bake::Framework::add_react_install_command_note(&mut dev.log);
+            bake::Framework::add_react_install_command_note(&dev.log);
         }
         return Err(global.throw_value(dev.log.to_js_aggregate_error(
             global,
@@ -293,7 +289,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         // out so the refresh runtime is registered at index 0 in all builds.
         let idx = dev
             .graphs
-            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client)?;
+            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client);
         debug_assert!(idx == incremental_graph::FileIndex::<{ bake::Side::Client }>::init(0));
     }
 
@@ -320,7 +316,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 &fsr.entry_server,
                 bake::Graph::Server,
                 incremental_graph::RouteKind::Route,
-            )?;
+            );
 
             // Types with a missing root were skipped above, so this can differ from the index in the config.
             let type_index = router::TypeIndex::init(u8::try_from(types.len()).expect("int cast"));
@@ -341,24 +337,22 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 allow_layouts: fsr.allow_layouts,
                 client_pages: fsr.client_pages,
                 server_file: to_opaque_file_id::<{ bake::Side::Server }>(server_file),
-                client_file: if let Some(client) = &fsr.entry_client {
-                    Some(to_opaque_file_id::<{ bake::Side::Client }>(
+                client_file: fsr.entry_client.as_ref().map(|client| {
+                    to_opaque_file_id::<{ bake::Side::Client }>(
                         dev.graphs
-                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client)?,
-                    ))
-                } else {
-                    None
-                },
+                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client),
+                    )
+                }),
                 server_file_string: jsc::StrongOptional::empty(),
             });
 
             dev.graphs.route_lookup.put(
                 server_file,
                 RouteIndexAndRecurseFlag::new(router::Type::root_route_index(type_index), true),
-            )?;
+            );
         }
 
-        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice())?;
+        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice());
     };
 
     // TODO: move scanning to be one tick after server startup. this way the
@@ -437,15 +431,7 @@ impl Drop for DevServer {
         }
 
         // WebSockets should be deinitialized before other parts.
-        for &s in ::core::mem::take(&mut self.active_websocket_connections).keys() {
-            // SAFETY: a socket is live until it is closed. The borrow ends before that.
-            let socket = unsafe { &mut *s };
-            socket.release(self);
-            socket.dev = ::core::ptr::null_mut();
-            if let Some(websocket) = socket.underlying {
-                websocket.close();
-            }
-        }
+        self.close_hmr_sockets();
 
         self.graph_safety_lock.lock();
 
@@ -561,73 +547,71 @@ impl DevServer {
             &mut self.server_transpiler.resolver,
             router::InsertionContext::wrap(&mut self.graphs),
         )?;
-
-        self.graphs.server.ensure_stale_bit_capacity(true)?;
-        self.graphs.client.ensure_stale_bit_capacity(true)?;
         Ok(())
     }
 
     /// Returns true if a catch-all handler was attached.
-    pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
+    #[inline(never)] // --trim cuts the routes of the development server at this call.
+    #[must_use]
+    pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
-        server: &crate::server::NewServer<SSL, DEBUG>,
-        app: &mut uws::NewApp<SSL>,
-    ) -> crate::Result<bool> {
+        server: &crate::server::NewServer<SSL>,
+        router: Router<'_, uws::NewApp<SSL>>,
+    ) -> bool {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
         self.report_pages_hidden_by_server_routes();
-        let dev = std::ptr::from_mut::<Self>(self).cast::<c_void>();
+        let dev = std::ptr::from_mut::<Self>(self);
 
-        // Each `dev_route_tramp::<SSL, ID>` is a distinct C function with its handler baked in.
         macro_rules! route {
-            ($method:ident, $pattern:expr, $id:expr) => {
-                app.$method($pattern, Some(dev_route_tramp::<SSL, { $id }>), dev)
+            ($method:expr, $pattern:expr, $id:expr) => {
+                router.route_raw($method, $pattern, dev, |dev, req, resp| {
+                    // SAFETY: the server clears the routes, or destroys the app, before it drops `dev`.
+                    // Every handler takes `&mut DevServer`, so this borrow adds no aliasing requirement to theirs.
+                    let result = on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp);
+                    // Reports a pending exception from bundling for a framework request handler.
+                    crate::dispatch::fold(result)
+                })
             };
         }
 
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(CLIENT_PREFIX, "/:route").as_bytes(),
             DevHandlerId::JsRequest
         );
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(ASSET_PREFIX, "/:asset").as_bytes(),
             DevHandlerId::AssetRequest
         );
         route!(
-            get,
+            Some(Method::GET),
             const_format::concatcp!(INTERNAL_PREFIX, "/src/*").as_bytes(),
             DevHandlerId::SrcRequest
         );
         route!(
-            post,
+            Some(Method::POST),
             const_format::concatcp!(INTERNAL_PREFIX, "/report_error").as_bytes(),
             DevHandlerId::ReportError
         );
         route!(
-            post,
+            Some(Method::POST),
             const_format::concatcp!(INTERNAL_PREFIX, "/unref").as_bytes(),
             DevHandlerId::UnrefSourceMap
         );
-        route!(any, INTERNAL_PREFIX.as_bytes(), DevHandlerId::NotFound);
+        route!(None, INTERNAL_PREFIX.as_bytes(), DevHandlerId::NotFound);
 
-        app.ws::<Self, HmrSocket>(
-            const_format::concatcp!(INTERNAL_PREFIX, "/hmr").as_bytes(),
-            dev,
-            0,
-            Default::default(),
-            dev,
-        );
+        self.set_hmr_route(router);
 
         // Only attach a catch-all handler if the framework has filesystem
         // router types. Otherwise, this can just be Bun.serve's default handler.
         if !self.framework.file_system_router_types.is_empty() {
-            route!(any, b"/*", DevHandlerId::Request);
-            Ok(true)
+            route!(None, b"/*", DevHandlerId::Request);
+            true
         } else {
-            Ok(false)
+            false
         }
     }
 }

@@ -62,7 +62,8 @@ function onTcpConnection(socket: net.Socket) {
 // The resolver talks to one server address on both UDP and TCP, so both listeners
 // must share a port. Bind UDP on an ephemeral port and then try TCP on the
 // same number; the kernel only guarantees that port was free for UDP, so if
-// TCP is already taken (EADDRINUSE) drop both and pick another.
+// TCP is already taken (EADDRINUSE) or Windows reserves the port (EACCES), drop
+// both and pick another.
 async function bindPair(): Promise<{ udp: dgram.Socket; tcp: net.Server; port: number }> {
   let lastErr: unknown;
   for (let i = 0; i < 32; i++) {
@@ -81,7 +82,8 @@ async function bindPair(): Promise<{ udp: dgram.Socket; tcp: net.Server; port: n
       lastErr = e;
       udp.close();
       tcp.close();
-      if ((e as NodeJS.ErrnoException).code === "EADDRINUSE") continue;
+      const { code } = e as NodeJS.ErrnoException;
+      if (code === "EADDRINUSE" || code === "EACCES") continue;
       throw e;
     }
     return { udp, tcp, port };

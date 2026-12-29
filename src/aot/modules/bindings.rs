@@ -8,9 +8,11 @@ use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::hir::ExprId;
 use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::program::Sym;
+use bun_sort::SortByNumber;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SyntheticExportId(pub u32);
+bun_sort::id_key! { SyntheticExportId, |it| it.0, |number| SyntheticExportId(number); }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Holder {
@@ -55,7 +57,8 @@ pub struct AnswerMember {
 pub struct AccessedModule {
     pub module: ModuleRef,
     pub name: Atom,
-    pub is_imported: bool,
+    /// `Import` only through an imported namespace.
+    pub request_kind: ModuleRequestKind,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -102,11 +105,16 @@ pub enum ExportBinding {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ExportOrigin {
+    Own,
+    Star { can_be_ambiguous: bool },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ModuleExport {
     pub name: Atom,
     pub binding: ExportBinding,
-    pub is_from_star_export: bool,
-    pub can_be_ambiguous: bool,
+    pub origin: ExportOrigin,
     pub is_read_from_object: bool,
 }
 
@@ -139,13 +147,28 @@ pub struct ExportStatement {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub enum AskingExport {
+    Named {
+        statement: ExportStatement,
+        drops_if_absent: bool,
+    },
+    Star(ExportStatement),
+}
+
+impl AskingExport {
+    pub fn statement(self) -> ExportStatement {
+        match self {
+            AskingExport::Named { statement, .. } | AskingExport::Star(statement) => statement,
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct RequiredName {
     pub module: ModuleRef,
     pub name: Atom,
-    pub asked_by: Option<ExportStatement>,
+    pub asked_by: Option<AskingExport>,
     pub is_found_unless_mocked: bool,
-    pub drops_export_if_absent: bool,
-    pub is_requested_by_star_export: bool,
 }
 
 impl RequiredName {
@@ -155,21 +178,29 @@ impl RequiredName {
             name,
             asked_by: None,
             is_found_unless_mocked: false,
-            drops_export_if_absent: false,
-            is_requested_by_star_export: false,
         }
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum StarExport {
+    None,
+    Static,
+    Dynamic,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RequestForm {
+    Import { is_hoisted: bool },
+    Require { completes: bool },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ModuleRequest {
     pub target: ModuleRef,
     pub phase: ImportPhase,
-    pub is_star_export: bool,
-    pub is_dynamic_star_export: bool,
-    pub kind: ModuleRequestKind,
-    pub completes: bool,
-    pub is_hoisted: bool,
+    pub star_export: StarExport,
+    pub form: RequestForm,
     pub star_place: u32,
 }
 
@@ -179,7 +210,7 @@ pub(super) fn list_in_order_of_stars(requests: &[ModuleRequest]) -> Vec<ModuleRe
     let stars = requests.iter();
     let mut stars: Vec<&ModuleRequest> =
         stars.filter(|it| it.star_place != NO_STAR_PLACE).collect();
-    stars.sort_by_key(|it| it.star_place);
+    stars.sort_by_number(|it| it.star_place);
     let mut is_mentioned = vec![false; stars.len()];
     let mut listed = Vec::with_capacity(requests.len() + stars.len());
     let mut next = 0;
@@ -192,8 +223,7 @@ pub(super) fn list_in_order_of_stars(requests: &[ModuleRequest]) -> Vec<ModuleRe
         is_mentioned[rank] = true;
         if rank != next {
             listed.push(ModuleRequest {
-                is_star_export: false,
-                is_dynamic_star_export: false,
+                star_export: StarExport::None,
                 star_place: NO_STAR_PLACE,
                 ..*request
             });
@@ -212,28 +242,39 @@ impl ModuleRequest {
         ModuleRequest {
             target,
             phase: ImportPhase::Evaluation,
-            is_star_export: false,
-            is_dynamic_star_export: false,
-            kind: ModuleRequestKind::Import,
-            completes: true,
-            is_hoisted: false,
+            star_export: StarExport::None,
+            form: RequestForm::Import { is_hoisted: false },
             star_place: NO_STAR_PLACE,
         }
     }
 
     pub fn hoisted_import(target: ModuleRef) -> ModuleRequest {
         ModuleRequest {
-            is_hoisted: true,
+            form: RequestForm::Import { is_hoisted: true },
             ..ModuleRequest::import(target)
         }
     }
 
     pub fn require(target: ModuleRef, completes: bool) -> ModuleRequest {
         ModuleRequest {
-            kind: ModuleRequestKind::Require,
-            completes,
+            form: RequestForm::Require { completes },
             ..ModuleRequest::import(target)
         }
+    }
+
+    pub fn kind(&self) -> ModuleRequestKind {
+        match self.form {
+            RequestForm::Import { .. } => ModuleRequestKind::Import,
+            RequestForm::Require { .. } => ModuleRequestKind::Require,
+        }
+    }
+
+    pub fn is_star_export(&self) -> bool {
+        self.star_export != StarExport::None
+    }
+
+    pub fn is_dynamic_star_export(&self) -> bool {
+        self.star_export == StarExport::Dynamic
     }
 }
 
@@ -261,7 +302,7 @@ impl<'g> Candidates<'g> {
     pub fn hold_every_name(self, analysis: &FileAnalysis<'_>, written: &ImportSpecifier) -> bool {
         let spelled_modules = self.spelled_modules().iter();
         let mut spellings: Vec<u32> = spelled_modules.map(|it| it.spelling.0).collect();
-        spellings.sort_unstable();
+        spellings.sort_numbers();
         let alternatives = analysis.alternatives_of(written);
         !alternatives.is_empty()
             && alternatives.iter().all(|alternative| match alternative {

@@ -1,5 +1,5 @@
 use bun_sema::hir::MemberId;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use crate::ir::PropertyKeyId;
@@ -81,7 +81,7 @@ impl OwnFields {
             "a key names one own field"
         );
         self.fields_by_key = by_key;
-        self.accessor_storages.sort_unstable_by_key(|entry| entry.0);
+        self.accessor_storages.sort_by_number(|entry| entry.0);
         self
     }
 

@@ -151,10 +151,18 @@ fn split_partitions(bytes: &[u8], count: usize) -> Result<[BoolReader<'_>; MAX_P
     Ok(partitions)
 }
 
+/// What the values of a segment do to those of the frame.
+#[derive(Default)]
+enum SegmentMode {
+    #[default]
+    Disabled,
+    Absolute,
+    Delta,
+}
+
 #[derive(Default)]
 struct Segmentation {
-    is_enabled: bool,
-    is_relative: bool,
+    mode: SegmentMode,
     quantizers: [i32; SEGMENTS],
     filter_levels: [i32; SEGMENTS],
     probabilities: Option<[u8; SEGMENTS - 1]>,
@@ -166,10 +174,12 @@ impl Segmentation {
         if !reader.read_flag() {
             return this;
         }
-        this.is_enabled = true;
+        this.mode = SegmentMode::Absolute;
         let has_map = reader.read_flag();
         if reader.read_flag() {
-            this.is_relative = !reader.read_flag();
+            if !reader.read_flag() {
+                this.mode = SegmentMode::Delta;
+            }
             let mut read =
                 |bits| [(); SEGMENTS].map(|()| reader.read_optional_signed(bits).unwrap_or(0));
             this.quantizers = read(7);
@@ -185,10 +195,10 @@ impl Segmentation {
     }
 
     fn adjust(&self, frame_value: i32, values: &[i32; SEGMENTS], segment: usize) -> i32 {
-        match (self.is_enabled, self.is_relative) {
-            (false, _) => frame_value,
-            (true, false) => *values.at(segment),
-            (true, true) => frame_value + values.at(segment),
+        match self.mode {
+            SegmentMode::Disabled => frame_value,
+            SegmentMode::Absolute => *values.at(segment),
+            SegmentMode::Delta => frame_value + values.at(segment),
         }
     }
 }

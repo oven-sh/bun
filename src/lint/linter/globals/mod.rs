@@ -9,7 +9,7 @@
 //! | `variable.eslintExplicitGlobal` | `!variable.comments.is_empty()` |
 //! | `variable.eslintExplicitGlobalComments` | [`GlobalVariable::comments`] |
 //! | `variable.eslintExported` | [`GlobalVariable::is_exported`] |
-//! | `variable instanceof ImplicitLibVariable` | [`GlobalVariable::is_in_lib`] |
+//! | `variable instanceof ImplicitLibVariable` | [`GlobalVariable::lib`] |
 //! | `variable.isTypeVariable`, `isValueVariable` | [`GlobalVariable::is_type`], [`GlobalVariable::is_value`] |
 //! | the variables with `eslintExplicitGlobal` | [`File::globals_in_comments`] |
 //! | `astUtils.getNameLocationInGlobalDirectiveComment` | [`File::name_in_global_comment`] |
@@ -222,7 +222,7 @@ impl ConfigGlobals {
             for &(_, start, len) in tables::ECMA_VERSIONS.iter().filter(|it| it.0 <= edition) {
                 settings.extend(
                     variables(start, len)
-                        .filter(|it| !language.is_oxlint || is_builtin_global_of_oxlint(it.0))
+                        .filter(|it| !language.is_oxlint() || is_builtin_global_of_oxlint(it.0))
                         .map(|(name, setting)| (Cow::Borrowed(name), setting)),
                 );
             }
@@ -244,7 +244,7 @@ impl ConfigGlobals {
         let mut shadowed_by_off: Vec<(Cow<'static, [u8]>, Global)> = Vec::new();
         settings.dedup_by(|dropped, kept| {
             let is_same = dropped.0 == kept.0;
-            if is_same && language.is_oxlint && kept.1 == Global::Off {
+            if is_same && language.is_oxlint() && kept.1 == Global::Off {
                 shadowed_by_off.push(dropped.clone());
             }
             is_same
@@ -263,10 +263,19 @@ impl ConfigGlobals {
     fn libs(language: &LanguageOptions) -> (Box<[u8]>, Box<[u16]>) {
         let mut flags = vec![0u8; tables::NAME_ENDS.len().div_ceil(4)].into_boxed_slice();
         let mut order = Vec::new();
-        let find = |name: &[u8]| {
+        let known = |name: &[u8]| {
             tables::LIBS
                 .binary_search_by(|it| it.0.as_bytes().cmp(name))
                 .ok()
+        };
+        // typescript-eslint's table ends at an earlier edition than TypeScript's libraries. What a later one has is in
+        // `esnext` there.
+        let find = |name: &[u8]| {
+            known(name).or_else(|| match name.starts_with(b"es2") {
+                true if name.ends_with(b".full") => known(b"esnext.full"),
+                true => known(b"esnext"),
+                false => None,
+            })
         };
         let mut included: Vec<usize> = match &language.lib {
             Some(libs) => libs.iter().filter_map(|lib| find(lib)).collect(),
@@ -406,25 +415,38 @@ pub struct GlobalVariable<'f> {
     pub is_type: bool,
     /// typescript-eslint's `variable.isValueVariable`.
     pub is_value: bool,
-    /// A TypeScript library defines it, whether or not anything else does: typescript-eslint's
-    /// `variable instanceof ImplicitLibVariable`.
-    pub is_in_lib: bool,
-    /// Only a TypeScript library defines it. A reference then only resolves to it if the reference's kind (type or
-    /// value) matches the variable's.
-    pub is_only_in_lib: bool,
-    /// Only the types of the file's program define it: [`File::inferred_globals`]. References resolve as for
-    /// `is_only_in_lib`.
-    pub is_inferred: bool,
+    pub lib: LibDefinition,
+    /// A reference only resolves to it if the reference's kind (type or value) matches the variable's.
+    pub(crate) checks_reference_kind: bool,
     /// ESLint's `variable.eslintExported`, which also sets `variable.eslintUsed`: an `/* exported */` comment lists it.
     pub is_exported: bool,
 }
 
+/// Whether a TypeScript library defines a variable: typescript-eslint's `variable instanceof ImplicitLibVariable`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LibDefinition {
+    Absent,
+    /// Something else defines it too.
+    Shared,
+    Sole,
+}
+
+/// What a reference asks a name for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Meaning {
+    Value,
+    Type,
+}
+
 impl GlobalVariable<'_> {
-    /// True if a reference resolves to it. `is_type` tells whether the reference is in a type.
+    /// True if a reference that asks for `meaning` resolves to it.
     #[inline]
-    pub fn accepts(&self, is_type: bool) -> bool {
-        let checks_reference_kind = self.is_only_in_lib || self.is_inferred;
-        !checks_reference_kind || if is_type { self.is_type } else { self.is_value }
+    pub fn accepts(&self, meaning: Meaning) -> bool {
+        !self.checks_reference_kind
+            || match meaning {
+                Meaning::Value => self.is_value,
+                Meaning::Type => self.is_type,
+            }
     }
 }
 
@@ -492,9 +514,8 @@ impl<'a> File<'a> {
                 comments: &[],
                 is_type: found.is_type,
                 is_value: found.is_value,
-                is_in_lib: false,
-                is_only_in_lib: false,
-                is_inferred: true,
+                lib: LibDefinition::Absent,
+                checks_reference_kind: true,
                 is_exported,
             });
         }
@@ -506,10 +527,11 @@ impl<'a> File<'a> {
                 comments: &[],
                 is_type: lib & TYPE != 0,
                 // oxlint has no libraries, so `Temporal` isn't defined.
-                is_value: lib & VALUE != 0 && !self.language().is_oxlint,
-                is_in_lib: true,
-                is_only_in_lib: true,
-                is_inferred: false,
+                is_value: lib & VALUE != 0 && !self.language().is_oxlint(),
+                lib: LibDefinition::Sole,
+                // `Promise` and `Symbol` are only types in typescript-eslint's libraries. Before ESLint 10, a reference
+                // that typescript-eslint left unresolved resolves to any global variable with its name.
+                checks_reference_kind: self.language().eslint_major >= 10,
                 is_exported,
             }),
             Some(setting) => Some(GlobalVariable {
@@ -518,9 +540,11 @@ impl<'a> File<'a> {
                 comments: comment.map_or(&[], |it| &it.comments),
                 is_type: lib == 0 || lib & TYPE != 0,
                 is_value: lib == 0 || lib & VALUE != 0,
-                is_in_lib: lib != 0,
-                is_only_in_lib: false,
-                is_inferred: false,
+                lib: match lib {
+                    0 => LibDefinition::Absent,
+                    _ => LibDefinition::Shared,
+                },
+                checks_reference_kind: false,
                 is_exported,
             }),
         }
@@ -547,8 +571,7 @@ impl<'a> File<'a> {
             };
             let is_separated = separator > 0 && at - separator >= floor;
             if is_separated
-                && (after.is_empty()
-                    || matches!(after[0], b',' | b':')
+                && (matches!(after.first(), None | Some(b',' | b':'))
                     || strings::js_whitespace_len(after) > 0)
             {
                 let start = comment.start + 2 + at as u32;

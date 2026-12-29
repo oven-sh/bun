@@ -20,12 +20,13 @@
 //   //@ fails-today <why>   it does not pass today, runs every time and is red the day it passes
 //   //@ not-seen            the build does not see that the call reaches an evaluator: both executables end with the same EvalError
 //   //@ evaluated-code-uses-removed-api   where --trim removed the feature, the call in the evaluated code throws
-import { describe, expect, test } from "bun:test";
+import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canTrim, featureOf, model } from "../../bundler/compile-trim-features";
 import { unsupported } from "../harness/compiler";
+import { test } from "../harness/default-timeout";
 import { inTurn } from "../harness/shared-builds";
 import { withoutDebugInformation } from "../harness/without-debug-information";
 import { readRemovedFeatures } from "../trimmed-against-whole/removed-features";

@@ -9,7 +9,7 @@ use crate::i18n::gregoimp::{
     U_MILLIS_PER_DAY, U_MILLIS_PER_HOUR, U_MILLIS_PER_SECOND, UDate, grego,
 };
 use crate::i18n::simpletz::SimpleRules;
-use crate::i18n::timezone::{LocalOptions, TimeZone};
+use crate::i18n::timezone::{LocalOption, LocalOptions, TimeZone};
 use crate::i18n::tzrule::{TimeZoneRule, TimeZoneTransition};
 use crate::i18n::zonemeta;
 use std::ops::Range;
@@ -154,11 +154,17 @@ impl History {
             raw_before.wrapping_add(dst_before),
             raw_after.wrapping_add(dst_after),
         );
-        let is_gap = after.wrapping_sub(before) >= 0;
-        if options.picks_latter(is_gap) == is_gap {
-            before
+        // The former offsets last until the later wall time. The latter start at the earlier one.
+        if after.wrapping_sub(before) >= 0 {
+            match options.skipped {
+                LocalOption::Former => after,
+                LocalOption::Latter => before,
+            }
         } else {
-            after
+            match options.repeated {
+                LocalOption::Former => before,
+                LocalOption::Latter => after,
+            }
         }
     }
 

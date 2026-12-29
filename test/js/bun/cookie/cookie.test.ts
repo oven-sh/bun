@@ -1,3 +1,4 @@
+import { jscDescribe } from "bun:jsc";
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
@@ -125,6 +126,29 @@ describe("Expires serialization", () => {
 });
 
 console.log("describe Bun.serve() cookies");
+test("the getters and toJSON() return what was set, whatever the length and the width", () => {
+  const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+  const long = Buffer.alloc(300, "a").toString();
+  const ascii = ["a", wide("b"), "ab", wide("cd"), long, wide(long)];
+  for (const name of ascii) {
+    const cookie = new Bun.Cookie(name, "");
+    expect([cookie.name, cookie.name, cookie.toJSON().name]).toEqual([name, name, name]);
+  }
+  const cookie = new Bun.Cookie("name", "value");
+  for (const [key, texts] of [
+    ["value", ["", ...ascii, "\xff", "\u0100", "\u3042", "\u3042\u3044"]],
+    ["domain", ascii],
+    ["path", ["", ...ascii]],
+  ] as const) {
+    for (const text of texts) {
+      cookie[key] = text;
+      expect([cookie[key], cookie[key], cookie.toJSON()[key]]).toEqual([text, text, text]);
+    }
+  }
+  cookie.domain = "";
+  expect([cookie.domain, "domain" in cookie.toJSON()]).toEqual(["", false]);
+});
+
 describe("Bun.serve() cookies", () => {
   const server = Bun.serve({
     port: 0,
@@ -476,6 +500,171 @@ describe("cookie name parsing from Cookie header", () => {
   });
 });
 
+// The value of a cookie made from a cookie string is the text of that string.
+// toString() must not percent-encode that text a second time.
+describe("the value of a cookie made from a cookie string", () => {
+  // Each value is an RFC 6265 cookie-value.
+  const keptPairs = [
+    "a=b%20c",
+    "sid=s%3Aabc",
+    "connect.sid=s%3Aabc.def%2Fghi",
+    "j=%7B%22a%22%3A1%7D",
+    "u=%e8%af%bb",
+    "x=%fF",
+    "l=caf%E9",
+    "tok=YWJj+/==",
+    "k=a=b==",
+    "p=!#$&'()*+-./:<>?@[]^_`{|}~",
+    'q="abc"',
+    'q="b%20c"',
+    'e=""',
+    "n=",
+    // a "%" that does not start an escape
+    "a=100%",
+    "a=50%-off",
+    "a=%zz",
+    "a=a%2",
+    "a=%",
+    "a=x%%20y",
+    "a=a%2Gb",
+    "a=%G2",
+    "a=%u00e9",
+    'a="a%"',
+  ];
+  // [pair, the pair that toString() writes]. These values keep the bytes that Bun 1.4.3 writes.
+  const encodedPairs: [string, string][] = [
+    // a character that is not a cookie-octet
+    ["a=b c", "a=b%20c"],
+    ["a=b\tc", "a=b%09c"],
+    ["a=x,y", "a=x%2Cy"],
+    ["a=b\\c", "a=b%5Cc"],
+    ["a=b\x01c", "a=b%01c"],
+    ["a=b\x7Fc", "a=b%7Fc"],
+    ["a=caf\u00e9", "a=caf%C3%A9"],
+    // a double quote that is not one of a pair around cookie-octets
+    ['a="b c"', "a=%22b%20c%22"],
+    ['a="abc', "a=%22abc"],
+    ['a=abc"', "a=abc%22"],
+    ['a=b"c', "a=b%22c"],
+    ['a="', "a=%22"],
+    // one such character sends the whole value to the encoder
+    ["a=b%20c d", "a=b%2520c%20d"],
+    ["a=caf\u00e9%20x", "a=caf%C3%A9%2520x"],
+  ];
+  const valueOf = (pair: string) => pair.slice(pair.indexOf("=") + 1);
+  // The same text in a string that JavaScriptCore holds in 16 bits. The value of the cookie is then 16-bit too.
+  const as16Bit = (text: string) => {
+    const wide = Buffer.from(text, "utf16le").toString("utf16le");
+    expect(jscDescribe(wide)).toContain("8Bit:(0)");
+    return wide;
+  };
+
+  describe.each([
+    ["Bun.Cookie.parse(string)", (cookieString: string) => Bun.Cookie.parse(cookieString)],
+    ["new Bun.Cookie(string)", (cookieString: string) => new Bun.Cookie(cookieString)],
+    [
+      "new (class extends Bun.Cookie)(string)",
+      (cookieString: string) => new (class extends Bun.Cookie {})(cookieString),
+    ],
+  ])("%s", (_, make) => {
+    test.each([
+      ["an 8-bit string", (text: string) => text],
+      ["a 16-bit string", as16Bit],
+    ])("writes a cookie-value from %s back as it is", (_, encoding) => {
+      const actual = keptPairs.map(pair => {
+        const cookie = make(encoding(pair + "; Path=/p; HttpOnly"));
+        return [cookie.value, cookie.toJSON().value, cookie.toString(), cookie.serialize(), `${cookie}`];
+      });
+      expect(actual).toEqual(
+        keptPairs.map(pair => {
+          const written = pair + "; Path=/p; HttpOnly; SameSite=Lax";
+          return [valueOf(pair), valueOf(pair), written, written, written];
+        }),
+      );
+    });
+
+    test.each([
+      ["an 8-bit string", (text: string) => text],
+      ["a 16-bit string", as16Bit],
+    ])("percent-encodes every other value from %s", (_, encoding) => {
+      const actual = encodedPairs.map(([pair]) => {
+        const cookie = make(encoding(pair));
+        return [cookie.value, cookie.toString()];
+      });
+      expect(actual).toEqual(
+        encodedPairs.map(([pair, written]) => [valueOf(pair), written + "; Path=/; SameSite=Lax"]),
+      );
+    });
+  });
+
+  test("toString() does not change when its output is parsed again", () => {
+    const pairs = [...keptPairs, ...encodedPairs.map(([pair]) => pair)];
+    const first = pairs.map(pair => Bun.Cookie.parse(pair).toString());
+    const third = first.map(header => Bun.Cookie.parse(Bun.Cookie.parse(header).toString()).toString());
+    expect(third).toEqual(first);
+  });
+
+  test("a change to an attribute does not change how the value is written", () => {
+    const cookie = Bun.Cookie.parse("a=b%20c");
+    cookie.domain = "example.com";
+    cookie.path = "/x";
+    cookie.maxAge = 60;
+    cookie.secure = true;
+    cookie.httpOnly = true;
+    cookie.partitioned = true;
+    cookie.sameSite = "strict";
+    expect(cookie.toString()).toBe(
+      "a=b%20c; Domain=example.com; Path=/x; Max-Age=60; Secure; HttpOnly; Partitioned; SameSite=Strict",
+    );
+  });
+
+  test("a value that is assigned is text, so toString() percent-encodes it", () => {
+    const cookie = Bun.Cookie.parse("a=b%20c");
+    cookie.value = "x y";
+    expect(cookie.toString()).toBe("a=x%20y; Path=/; SameSite=Lax");
+    cookie.value = "b%20c";
+    expect(cookie.toString()).toBe("a=b%2520c; Path=/; SameSite=Lax");
+
+    const assignedToItself = Bun.Cookie.parse("a=b%20c");
+    assignedToItself.value = assignedToItself.value;
+    expect(assignedToItself.toString()).toBe("a=b%2520c; Path=/; SameSite=Lax");
+  });
+
+  test("a copy made from a cookie string is written like its source", () => {
+    const cookie = Bun.Cookie.parse("a=b%20c; Path=/p; HttpOnly");
+    expect([
+      Bun.Cookie.parse(cookie.toString()).toString(),
+      new Bun.Cookie(`${cookie.name}=${cookie.value}`).toString(),
+    ]).toEqual(["a=b%20c; Path=/p; HttpOnly; SameSite=Lax", "a=b%20c; Path=/; SameSite=Lax"]);
+  });
+
+  test("a copy made from the name and the value is text, so toString() percent-encodes it", () => {
+    const cookie = Bun.Cookie.parse("a=b%20c");
+    const copies = [
+      new Bun.Cookie("a", "b%20c"),
+      new Bun.Cookie(cookie.name, cookie.value),
+      Bun.Cookie.from(cookie.name, cookie.value),
+      new Bun.Cookie(cookie.toJSON()),
+      // The constructor reads a Cookie the way it reads any object with a name and a value.
+      new Bun.Cookie(cookie),
+    ];
+    expect(copies.map(copy => copy.toString())).toEqual([
+      "a=b%2520c; Path=/; SameSite=Lax",
+      "a=b%2520c; Path=/; SameSite=Lax",
+      "a=b%2520c; Path=/; SameSite=Lax",
+      "a=b%2520c; Path=/; SameSite=Lax",
+      "a=b%2520c; Path=/; SameSite=Lax",
+    ]);
+  });
+
+  test("Bun.CookieMap reads back a written value with a '%' that does not start an escape", () => {
+    const pairs = keptPairs.filter(pair => /%(?![0-9a-f]{2})/i.test(pair));
+    const readBack = pairs.map(pair => new Bun.CookieMap(Bun.Cookie.parse(pair).toString().split(";")[0]).get("a"));
+    expect(readBack).toEqual(pairs.map(pair => new Bun.CookieMap(pair).get("a")));
+    expect(readBack.filter(value => !value || value.includes("\uFFFD"))).toEqual([]);
+  });
+});
+
 test("throws when a cookie is too long to serialize, and Bun.serve responds without it", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -515,4 +704,10 @@ test("throws when a cookie is too long to serialize, and Bun.serve responds with
   expect(stdout).toBe("RangeError Out of memory\nRangeError Out of memory\n200 null hello\n");
   expect(stderr).toContain("RangeError: Out of memory");
   expect(exitCode).toBe(0);
+});
+
+test.each(["Cookie", "CookieMap"] as const)("Bun.%s is a function like any other", name => {
+  const constructor = Bun[name];
+  expect(Object.getPrototypeOf(constructor)).toBe(Function.prototype);
+  expect(constructor).toBeInstanceOf(Function);
 });

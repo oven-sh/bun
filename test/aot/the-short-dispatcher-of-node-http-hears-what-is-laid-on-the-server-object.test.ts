@@ -51,7 +51,7 @@ test.each([
     expect(built.exitCode).toBe(0);
     const plain = read((await run([bunExe(), "deeds.mjs"], String(dir), bunEnv)).stdout);
     const compiled = read((await run([executable], String(dir), bunEnv)).stdout);
-    expect(plain.answers.length).toBe(16);
+    expect(plain.answers.length).toBe(18);
     expect(compiled.answers).toEqual(plain.answers);
     // The case holds nothing unless there are two roads to tell apart.
     expect(compiled.roadsDiffer).toBe(true);

@@ -10,6 +10,9 @@ pub struct Mmap {
     len: usize,
 }
 
+// SAFETY: `Mmap` owns the pages, which any thread can unmap.
+unsafe impl Send for Mmap {}
+
 impl Mmap {
     /// `offset` need not be a multiple of the page size. Panics if `flags` has `MAP_FIXED`.
     #[cfg(unix)]
@@ -96,8 +99,7 @@ mod tests {
     use crate::File;
 
     fn file_of(bytes: &[u8]) -> File {
-        // SAFETY: the name ends in a NUL.
-        let fd = unsafe { libc::memfd_create(c"mmap".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        let fd = crate::safe_libc::memfd_create(c"mmap".into(), libc::MFD_ALLOW_SEALING);
         let file = File::from_fd(Fd::from_native(fd));
         file.write_all(bytes).unwrap();
         file

@@ -17,6 +17,8 @@ use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 pub(crate) struct CopyFile {
     source: Target,
     destination: Target,
+    /// In the source.
+    offset: SizeType,
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
@@ -72,6 +74,7 @@ impl CopyFile {
     pub(crate) fn create(
         destination_store: RefPtr<Store>,
         source_store: RefPtr<Store>,
+        offset: SizeType,
         max_length: SizeType,
         cx: &JsThread<'_>,
         mkdirp_if_not_exists: bool,
@@ -84,6 +87,7 @@ impl CopyFile {
         let copy = CopyFile {
             source,
             destination,
+            offset,
             max_length,
             mkdirp_if_not_exists,
             destination_mode,
@@ -97,9 +101,12 @@ impl CopyFile {
 
     /// `None` if the copy needs the read/write loop.
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
+        if self.offset > 0 {
+            return None;
+        }
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
             Target::Path {
-                resolved_path,
+                resolved_path: Ok(resolved_path),
                 original_path,
             } if can_use_copy_file(resolved_path.as_bytes()) => {
                 Some((resolved_path.as_zstr(), &**original_path))
@@ -119,15 +126,15 @@ impl CopyFile {
         };
         let stat = (source.stat().ok()).filter(|stat| sys::S::ISREG(stat.st_mode as _))?;
         let is_source = |path| sys::stat(path).is_ok_and(|other| other.is_same_file(&stat));
-        let path = w::verbatim_path(&sys::get_fd_path_owned(source.fd()).ok()?)?;
-        let has_path = || {
-            w::is_delete_pending(source.fd().native()) == Some(false) && is_source(path.as_zstr())
-        };
+        let mut path = sys::get_fd_path_owned(source.fd()).ok()?;
+        path.make_long_path();
+        let has_path =
+            || w::is_delete_pending(source.fd().native()) == Some(false) && is_source(&path);
         // `CopyFileW` refuses streams, and needs two different files.
         if !has_path() || !stream_name(path.as_bytes()).is_empty() || is_source(to.0) {
             return None;
         }
-        let result = self.copy_file((path.as_zstr(), path.as_bytes()), to, Some(&stat));
+        let result = self.copy_file((&path, path.as_bytes()), to, Some(&stat));
         // The descriptor still works if the file has been renamed or deleted meanwhile.
         let is_final = |err: &sys::Error| err.get_errno() != E::ECANCELED && has_path();
         Some(result).filter(|result| result.as_ref().err().is_none_or(is_final))
@@ -242,9 +249,11 @@ impl CopyFile {
         };
 
         Ok(Transfer {
-            should_read_from_start: source.is_borrowed()
-                && source_stat.is_some()
-                && !(destination.is_borrowed() && destination_can_block),
+            offset: self.offset,
+            should_read_at_offset: source_stat.is_some()
+                && (self.offset > 0
+                    || source.is_borrowed()
+                        && !(destination.is_borrowed() && destination_can_block)),
             is_same_file: source_stat
                 .zip(destination_stat)
                 .is_some_and(|(source, destination)| {
@@ -296,8 +305,10 @@ struct Transfer {
     source_can_block: bool,
     /// 0 if unknown.
     source_size: u64,
+    /// In the source.
+    offset: SizeType,
     /// The file position of the source is neither used nor moved.
-    should_read_from_start: bool,
+    should_read_at_offset: bool,
     destination: JobFile,
     destination_can_block: bool,
     /// `u64::MAX` if unknown.
@@ -314,7 +325,7 @@ impl Transfer {
     }
 
     fn run_inner(&self, blocking_io: &BlockingIo) -> sys::Result<SizeType> {
-        let copied = if self.is_same_file {
+        let copied = if self.is_same_file && self.offset == 0 {
             self.source_size.min(self.max_length)
         } else {
             self.copy(blocking_io)?
@@ -335,14 +346,28 @@ impl Transfer {
         const CHUNK_SIZE: SizeType = 256 * 1024;
         const MAX_SECTOR_SIZE: SizeType = 4096;
         let limit = match self.source_size {
+            0 if self.is_same_file => 0,
             0 => self.max_length,
-            size => size.min(self.max_length),
+            size => size.saturating_sub(self.offset).min(self.max_length),
+        };
+        // Only a move towards the end of the file overwrites parts that have not been read. The caller's file may be at any position,
+        // and reading moves it if it's both the source and the destination.
+        let overwrites_source = || {
+            let target = sys::lseek(self.destination.fd(), 0, libc::SEEK_CUR);
+            self.source.is_borrowed()
+                || target.map_or(true, |target| {
+                    let target = target as u64;
+                    self.offset < target && target < self.offset + limit
+                })
+        };
+        let reads_all_first =
+            self.is_same_file && self.destination.is_borrowed() && overwrites_source();
+        let chunk_size = match reads_all_first {
+            true => limit,
+            false => limit.min(CHUNK_SIZE),
         };
         let mut buf = Vec::new();
-        if buf
-            .try_reserve_exact(limit.min(CHUNK_SIZE) as usize)
-            .is_err()
-        {
+        if buf.try_reserve_exact(chunk_size as usize).is_err() {
             return Err(sys::Error::oom());
         }
         let mut source = ReopenableFile::new(&self.source, O::RDONLY);
@@ -360,7 +385,9 @@ impl Transfer {
                 let fd = source.fd();
                 append_with(&mut buf, read_len, |spare| match source_io {
                     Some(io) => io.read(fd, spare, None),
-                    None if self.should_read_from_start => sys::pread_buf(fd, spare, copied as i64),
+                    None if self.should_read_at_offset => {
+                        sys::pread_buf(fd, spare, (self.offset + copied) as i64)
+                    }
                     None => sys::read_buf(fd, spare),
                 })
             })?;

@@ -35,7 +35,37 @@ const pointedAt = (name: string, folder: string) => ({
   [`node_modules/${name}/register/package.json`]: folder,
 });
 
-const projects: Record<string, { files: Record<string, string>; says: string }> = {
+const shelf = (...sideEffects: string[]) => ({
+  files: {
+    "main.mjs": `import { One } from "shelf";\nconsole.log(One.first(1), globalThis.ran.join());\n`,
+    "node_modules/shelf/package.json": JSON.stringify({
+      name: "shelf",
+      version: "1.0.0",
+      main: "./index.mjs",
+      sideEffects,
+    }),
+    "node_modules/shelf/index.mjs": `(globalThis.ran ??= []).push("index");\nexport * as One from "./one.mjs";\nexport * as Two from "./two.mjs";\nexport * as Listed from "./in/listed.mjs";\n`,
+    "node_modules/shelf/one.mjs": `const answer = value => value;\nexport const first = function () { return answer.apply(this, arguments); };\n`,
+    "node_modules/shelf/two.mjs": `(globalThis.ran ??= []).push("two");\nexport const second = 2;\n`,
+    "node_modules/shelf/in/listed.mjs": `(globalThis.ran ??= []).push("listed");\nexport const third = 3;\n`,
+  },
+  says: "1 listed,index\n",
+  plainSays: "1 two,listed,index\n",
+});
+// A list as a package may spell it. None of them names two.mjs, which hands on a namespace that nobody uses.
+const spellings = [
+  ["./in/listed.mjs"],
+  ["in/listed.mjs"],
+  ["/in/listed.mjs"],
+  ["./in/*.mjs"],
+  ["in/**"],
+  ["**/listed.mjs"],
+  ["in\\listed.mjs"],
+  ["in\\*.mjs"],
+  ["*.css", "./in/{listed,other}.mjs"],
+];
+
+const projects: Record<string, { files: Record<string, string>; says: string; plainSays?: string }> = {
   "a nearer manifest without a name lists the file": {
     files: {
       "main.mjs": main("kit"),
@@ -119,13 +149,17 @@ const projects: Record<string, { files: Record<string, string>; says: string }> 
   },
 };
 
+for (const list of spellings)
+  projects[`a file that isn't in ${JSON.stringify(list)} hands on namespaces, of which one is used`] = shelf(...list);
+
 test.concurrent.each(Object.keys(projects))(
   "%s",
   async name => {
     using dir = tempDir("aot-manifest-that-lists-a-file", { ...app, ...projects[name].files });
     const cwd = String(dir);
     const plain = await run([bunExe(), "./main.mjs"], cwd, bunEnv);
-    expect({ stdout: plain.stdout, exitCode: plain.exitCode }).toEqual({ stdout: projects[name].says, exitCode: 0 });
+    const { says, plainSays = says } = projects[name];
+    expect({ stdout: plain.stdout, exitCode: plain.exitCode }).toEqual({ stdout: plainSays, exitCode: 0 });
     const executable = join(cwd, isWindows ? "compiled.exe" : "compiled");
     const build = await run(
       [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", executable],
@@ -138,7 +172,7 @@ test.concurrent.each(Object.keys(projects))(
     });
     const compiled = await run([executable], cwd, bunEnv);
     expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({
-      stdout: projects[name].says,
+      stdout: says,
       exitCode: 0,
     });
   },

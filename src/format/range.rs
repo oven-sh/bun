@@ -11,7 +11,7 @@ use crate::js::ast_nodes::{
     AstNodes, ExpressionStatement, Program, node_as_ast_nodes, type_parameters_of,
 };
 use crate::js::print::program::ends_before_semicolon;
-use crate::options::LineEnding;
+use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
 use bun_lint::ast::{File, FnBody, FnKind, Node, Stmt, StmtKind};
@@ -41,7 +41,7 @@ pub fn format_with_cursor<'a>(
                 StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportDefault(_)
             )
     };
-    if options.is_mdx_es_syntax && !file.body().iter().all(is_import_or_export) {
+    if options.mdx == Some(MdxBlock::EsSyntax) && !file.body().iter().all(is_import_or_export) {
         return Err(FormatError::SyntaxError);
     }
     let first = if text.starts_with(BOM) { BOM.len() } else { 0 };
@@ -106,7 +106,7 @@ pub fn format_with_cursor<'a>(
     // Assemble everything with `\n`, and convert the line endings at the end.
     let mut whole = Vec::with_capacity(text.len() + formatted.len());
     let mut cursor_in_whole = None;
-    write_with_line_ending(before, b"\n", &mut whole);
+    write_with_line_ending(before, LineEnding::Lf, &mut whole);
     if let Some(cursor) = cursor.filter(|&cursor| cursor <= start) {
         cursor_in_whole =
             Some(whole.len() - normalized_len(before.get(cursor..).unwrap_or_default()));
@@ -119,9 +119,9 @@ pub fn format_with_cursor<'a>(
         cursor_in_whole =
             Some(whole.len() + normalized_len(text.get(end..cursor).unwrap_or_default()));
     }
-    write_with_line_ending(after, b"\n", &mut whole);
+    write_with_line_ending(after, LineEnding::Lf, &mut whole);
 
-    let line_ending = options.line_ending.resolve(&text[first..]).as_bytes();
+    let line_ending = options.line_ending.resolve(&text[first..]);
     let out_start = out.len();
     let cursor_in_whole = cursor_in_whole.map(|cursor| cursor.min(whole.len()));
     let (up_to_cursor, rest) = whole.split_at(cursor_in_whole.unwrap_or(0));
@@ -196,10 +196,10 @@ pub(crate) fn alignment_size(before: &[u8], tab_width: u32) -> usize {
 }
 
 /// Appends `text` with each `\r\n`, `\r` and `\n` replaced by `line_ending`.
-pub(crate) fn write_with_line_ending(mut text: &[u8], line_ending: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn write_with_line_ending(mut text: &[u8], line_ending: LineEnding, out: &mut Vec<u8>) {
     while let Some(at) = bun_core::strings::index_of_any(text, b"\r\n") {
         out.extend_from_slice(&text[..at]);
-        out.extend_from_slice(line_ending);
+        out.extend_from_slice(line_ending.as_bytes());
         let len = if text[at..].starts_with(b"\r\n") {
             2
         } else {
@@ -236,12 +236,19 @@ fn write_aligned<'a>(file: &'a File<'a>, alignment: usize, f: &mut Formatter<'a>
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Edge {
+pub(crate) enum Edge {
     Start,
     End,
 }
 
 impl Edge {
+    pub(crate) fn byte_of(self, text: &[u8]) -> Option<&u8> {
+        match self {
+            Edge::Start => text.first(),
+            Edge::End => text.last(),
+        }
+    }
+
     /// True if a node at `span` is a candidate for `offset`. A range doesn't start in a node that
     /// ends at its start, and doesn't end in a node that starts at its end.
     fn is_in(self, offset: u32, span: Span) -> bool {

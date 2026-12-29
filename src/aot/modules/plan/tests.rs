@@ -131,7 +131,10 @@ fn require_of_an_es_module_is_an_import_at_that_point() {
         assert_eq!(member("c"), Some(plan.exported("m.mjs", "c")));
         assert_eq!(member("f"), Some(plan.exported("m.mjs", "f")));
         assert_eq!(member("missing"), Some(Member::Undefined));
-        assert_eq!(member("__esModule"), Some(Member::Marker(true)));
+        assert_eq!(
+            member("__esModule"),
+            Some(Member::Marker(KnownMarker::Present))
+        );
         assert_eq!(plan.reads_as_value("main.mjs"), [false]);
         assert_eq!(plan.shape("m.mjs"), Shape::EsModule);
     });
@@ -476,7 +479,10 @@ fn a_pattern_evaluates_the_es_modules_that_a_written_name_evaluates() {
 #[test]
 fn a_site_in_a_function_is_not_bare_and_still_binds() {
     let main = "require('./m.cjs'); exports.f = function () { const a = require('./m.cjs'); return a.c; };";
-    let files = [("main.cjs", main), ("m.cjs", "exports.c = 1;")];
+    let files = [
+        ("main.cjs", main),
+        ("m.cjs", "exports.c = globalThis.run();"),
+    ];
     with_plan(&files, |plan| {
         let sites = [
             plan.evaluates("m.cjs", true),
@@ -747,9 +753,9 @@ fn the_commonjs_files_of_a_graph_run_first() {
     ];
     with_plan(&files, |plan| {
         let expected = [
-            "request k1.cjs hoisted",
-            "request k2.cjs hoisted",
             "request k3.cjs hoisted",
+            "request k2.cjs hoisted",
+            "request k1.cjs hoisted",
             "request a.mjs",
             "request k1.cjs",
         ];
@@ -759,6 +765,73 @@ fn the_commonjs_files_of_a_graph_run_first() {
         let written: Vec<ModuleRef> = written.map(|request| request.target).collect();
         assert_eq!(written, [plan.module("a.mjs"), plan.module("k1.cjs")]);
     });
+}
+
+#[test]
+fn commonjs_files_run_in_the_order_of_the_imports() {
+    let import = |names: &str| -> String {
+        let names = names.split(' ');
+        names.map(|name| format!("import './{name}'; ")).collect()
+    };
+    let graphs: [(&[(&str, &str)], &[&str]); 5] = [
+        (
+            &[("main.mjs", "a.mjs k1.cjs"), ("a.mjs", "k2.cjs")],
+            &["k2.cjs", "k1.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "k1.cjs a.mjs k2.cjs k3.cjs"),
+                ("a.mjs", "k4.cjs b.mjs k3.cjs"),
+                ("b.mjs", "c.mjs d.mjs"),
+                ("c.mjs", "k5.cjs k1.cjs"),
+                ("d.mjs", "k6.cjs"),
+            ],
+            &["k1.cjs", "k4.cjs", "k5.cjs", "k6.cjs", "k3.cjs", "k2.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs k1.cjs"),
+                ("a.mjs", "k1.cjs b.mjs"),
+                ("b.mjs", "k2.cjs k3.cjs"),
+            ],
+            &["k1.cjs", "k2.cjs", "k3.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs b.mjs k1.cjs"),
+                ("a.mjs", "b.mjs k2.cjs"),
+                ("b.mjs", "k3.cjs a.mjs k1.cjs"),
+            ],
+            &["k3.cjs", "k1.cjs", "k2.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs k1.cjs k2.cjs"),
+                ("a.mjs", "b.mjs"),
+                ("b.mjs", "c.mjs"),
+                ("c.mjs", "k2.cjs"),
+            ],
+            &["k2.cjs", "k1.cjs"],
+        ),
+    ];
+    for (imports, expected) in graphs {
+        let mut files: Vec<(&str, String)> = Vec::new();
+        for &(importer, imported) in imports {
+            files.push((importer, import(imported)));
+        }
+        for name in ["k1.cjs", "k2.cjs", "k3.cjs", "k4.cjs", "k5.cjs", "k6.cjs"] {
+            files.push((name, "exports.one = 1;".to_owned()));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|it| (it.0, &it.1[..])).collect();
+        with_plan(&files, |plan| {
+            let requests = plan.requests("main.mjs");
+            let hoisted = requests.iter().filter_map(|it| {
+                let name = it.strip_prefix("request ")?;
+                name.strip_suffix(" hoisted")
+            });
+            assert_eq!(hoisted.collect::<Vec<_>>(), expected);
+        });
+    }
 }
 
 #[test]
@@ -961,7 +1034,7 @@ fn the_run_time_answers_a_require_of_a_file_that_a_module_it_requires_imports() 
         ),
         ("k.cjs", "exports.one = 1; require('./other.mjs');"),
         ("other.mjs", "import './k.cjs';"),
-        ("beside.cjs", "exports.two = 2;"),
+        ("beside.cjs", "exports.two = globalThis.run();"),
         (
             "late.cjs",
             "exports.f = () => require('./k.cjs').one + require('./beside.cjs').two;",
@@ -1147,10 +1220,114 @@ init_y();
         assert_eq!(targets_of(plan.module("main.mjs")), [y]);
         assert_eq!(targets_of(y), [x]);
         assert!(targets_of(x).is_empty());
-        assert!(!plan.graph.caches_evaluation_error(x));
+        assert!(plan.graph.caches_evaluation_error(x));
         let mut holders = plan.graph.wrapped().of_file(file).iter();
         assert!(holders.all(|inner| plan.graph.erased(file, inner.statement)));
     });
+}
+
+#[test]
+fn a_wrapped_module_whose_error_may_be_caught_can_be_required_again() {
+    let calls = [
+        ("require_x();", true),
+        ("if (globalThis.x) require_x();", true),
+        ("try { require_x(); } catch {}", false),
+        ("export function f() { return require_x(); }", false),
+        (
+            "var require_y = __commonJS(() => { require_x(); }); try { require_y(); } catch {}",
+            false,
+        ),
+    ];
+    for (call, expected) in calls {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports) => {{ exports.n = 1; }});\n{call}\n"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.caches_evaluation_error(x), expected, "{call}");
+        });
+    }
+}
+
+#[test]
+fn a_literal_that_a_wrapped_module_exports_under_a_name_shows_its_names() {
+    let bodies = [
+        ("var keys = { a: 1 }; module.exports = keys;", true),
+        (
+            "var keys = { a: 1 }; globalThis.k = keys; module.exports = keys;",
+            false,
+        ),
+        ("module.exports = { a: 1 };", true),
+    ];
+    for (body, expected) in bodies {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ {body} }});
+console.log(require_x().a);
+"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.shape(x) == Shape::Names, expected, "{body}");
+        });
+    }
+}
+
+#[test]
+fn a_wrapped_module_that_runs_its_own_code_alone_is_never_found_half_done() {
+    let bodies = [
+        ("module.exports = { a: 1 };", false),
+        ("exports.a = 1; exports.b = () => 2;", false),
+        ("module.exports = { a: globalThis.f() };", true),
+    ];
+    for (body, expected) in bodies {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ {body} }});
+export function f() {{ return require_x(); }}
+console.log(require_x().a);
+"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.half(x), expected, "{body}");
+        });
+    }
+}
+
+#[test]
+fn a_wrapped_module_of_a_chunk_that_is_imported_late_is_never_found_half_done() {
+    let chunk = format!(
+        "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ module.exports = {{ a: globalThis.f() }}; }});
+export const x = require_x();
+"
+    );
+    let loads = [
+        ("import('./chunk.mjs');", false),
+        (
+            "export const f = () => import('./chunk.mjs').catch(() => {});",
+            false,
+        ),
+        (
+            "export const f = () => import.meta.require('./chunk.mjs');",
+            true,
+        ),
+    ];
+    for (main, expected) in loads {
+        with_plan(
+            &[("main.mjs", main), ("chunk.mjs", chunk.as_str())],
+            |plan| {
+                let file = plan.file("chunk.mjs");
+                let callback = plan.graph.inner_modules(file)[0];
+                let x = ModuleRef::Inner { file, callback };
+                assert_eq!(plan.graph.half(x), expected, "{main}");
+            },
+        );
+    }
 }
 
 #[test]
@@ -1286,6 +1463,64 @@ fn a_copy_that_is_asked_for_more_than_the_module_surely_has_is_made_as_written()
             assert_eq!(plan.graph.holder_of_copy(file, a), None, "{used}");
             let default = member_named(plan.input, file, "default");
             assert_eq!(plan.graph.answer_member(file, default), None, "{used}");
+        });
+    }
+}
+
+#[test]
+fn a_default_that_does_not_read_this_is_called_without_the_copy() {
+    for (required, holds_answer) in [
+        ("module.exports = function () { return 1; };", true),
+        (
+            "function f() {} module.exports = f; module.exports.g = f;",
+            true,
+        ),
+        (
+            "function make() { function f() {} return f; } module.exports = make();",
+            false,
+        ),
+        ("module.exports = function () { return this; };", false),
+        ("module.exports = globalThis.made;", false),
+    ] {
+        with_copy("a.default();", required, |plan, file, a| {
+            let answer = plan.graph.holder_of_answer(file, a);
+            assert_eq!(answer.is_some(), holds_answer, "{required}");
+        });
+    }
+}
+
+#[test]
+fn the_default_is_known_where_a_function_of_the_module_makes_it() {
+    for (required, holds_answer) in [
+        (
+            "function make() { function f() {} return f; } module.exports = make();",
+            true,
+        ),
+        (
+            "const make = () => ({ x: 1 }); module.exports = make();",
+            false,
+        ),
+        ("module.exports = (() => ({ x: 1 }))();", true),
+        (
+            "function make() { return globalThis.made; } module.exports = make();",
+            false,
+        ),
+        (
+            "function make(a) { if (a) return {}; return a; } module.exports = make();",
+            false,
+        ),
+        (
+            "async function make() { return {}; } module.exports = make();",
+            false,
+        ),
+        (
+            "function make() { return make(); } module.exports = make();",
+            false,
+        ),
+    ] {
+        with_copy("console.log(a.default);", required, |plan, file, a| {
+            let answer = plan.graph.holder_of_answer(file, a);
+            assert_eq!(answer.is_some(), holds_answer, "{required}");
         });
     }
 }

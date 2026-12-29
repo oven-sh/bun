@@ -8,7 +8,7 @@ use crate::ir::generated::TypeTestFailure;
 use crate::ir::ids::{ABSENT_WORD, ModuleId};
 use crate::report::ReportEntry;
 use crate::report::testing::{DEPENDENCY, LINE_2_COLUMN_14, PROGRAM, RUNTIME, ReportFixture};
-use crate::report::wording::{GUARD_FIX, GUARD_HEADLINE, failure_code, failure_sentence};
+use crate::report::wording::failure_code;
 
 const NO_LOCATION: SourceLocation = SourceLocation {
     module: ABSENT_WORD,
@@ -21,9 +21,11 @@ const ITEM: u32 = 0;
 const UNNAMED_LAYOUT: u32 = 9;
 
 const MAX_SHOWN: usize = 200;
-const NO_GUARD: &str = "No type guard can fail at run time.";
-const NOT_SHOWN: &str =
-    " not shown. Use --explain=guards-json to print all of them, one JSON object per line.";
+const NO_GUARD: &str = "No type guard can fail at run time. Nothing to fix.";
+const NEXT_STEP: &str = concat!(
+    "Only a guard that fails in code that runs a lot is worth a fix. ",
+    "--explain shows where a value loses its type, and what to change.",
+);
 
 fn at(module: u32, offset: u32) -> Option<Position> {
     Some(Position {
@@ -81,8 +83,8 @@ fn text_report(records: &[TypeTestRecord]) -> Vec<ReportEntry> {
 
 fn only_entry(record: TypeTestRecord) -> ReportEntry {
     let mut report = text_report(&[record]);
-    assert_eq!(report.len(), 2);
-    report.pop().expect("the entry of the guard")
+    assert_eq!(report.len(), 3);
+    report.swap_remove(1)
 }
 
 fn json_lines(records: &[TypeTestRecord]) -> Vec<String> {
@@ -125,24 +127,17 @@ fn texts_of(entries: &[ReportEntry]) -> Vec<BString> {
     entries.iter().map(text_of).collect()
 }
 
-fn note_texts(entry: &ReportEntry) -> Vec<BString> {
-    let notes = entry.notes.iter();
-    notes.map(|note| BString::from(&note[..])).collect()
-}
-
 fn positions_of(report: &[ReportEntry]) -> Vec<Option<Position>> {
-    report[1..].iter().map(|entry| entry.position).collect()
+    let guards = &report[1..report.len() - 1];
+    guards.iter().map(|entry| entry.position).collect()
 }
 
 fn last_line(report: &[ReportEntry]) -> BString {
     text_of(report.last().expect("a report has a heading"))
 }
 
-fn notes_without_names(failure: TypeTestFailure) -> [String; 2] {
-    [
-        failure_sentence(failure).to_owned(),
-        format!("fix: {GUARD_FIX}"),
-    ]
+fn closing_with_hidden(counted: &str) -> String {
+    format!("Not shown: {counted}. --explain=guards-json lists all of them.\n{NEXT_STEP}")
 }
 
 fn assert_heading(report: &[ReportEntry], counted: &str) {
@@ -171,7 +166,7 @@ fn single_guard_is_singular() {
 fn counts_have_digit_groups() {
     let report = text_report(&vec![guard(PROGRAM, 0); 1204]);
     assert_heading(&report, "1,204 type guards");
-    assert_eq!(last_line(&report), format!("1,004 more guards{NOT_SHOWN}"));
+    assert_eq!(last_line(&report), closing_with_hidden("1,004 more guards"));
 }
 
 #[test]
@@ -226,19 +221,14 @@ fn guards_sort_by_position_then_function() {
 }
 
 #[test]
-fn text_entry_names_function_type_and_cost() {
-    let text = format!("1. {GUARD_HEADLINE}").into_bytes();
-    let mut expected = ReportEntry::at(ExplainSet::CHECKS, text, at(PROGRAM, LINE_2_COLUMN_14));
-    expected.add_note(b"in function 'double'".to_vec());
-    expected.add_note(b"type 'Item'".to_vec());
-    for note in notes_without_names(TypeTestFailure::ExitsToSlowVersion) {
-        expected.add_note(note.into_bytes());
-    }
+fn guard_that_leaves_names_type_and_function() {
+    let text = b"If this isn't of type 'Item', the rest of double() runs slower".to_vec();
+    let expected = ReportEntry::at(ExplainSet::CHECKS, text, at(PROGRAM, LINE_2_COLUMN_14));
     assert_eq!(only_entry(property_read()), expected);
 }
 
 #[test]
-fn text_entry_omits_absent_names() {
+fn text_entry_does_without_absent_names() {
     let unnamed = TypeTestRecord {
         layout: UNNAMED_LAYOUT,
         ..unlocated(UNNAMED_FUNCTION)
@@ -246,10 +236,9 @@ fn text_entry_omits_absent_names() {
     for record in [unlocated(ABSENT_WORD), unnamed] {
         let entry = only_entry(record);
         assert_eq!(entry.position, None);
-        assert_eq!(text_of(&entry), format!("1. {GUARD_HEADLINE}"));
         assert_eq!(
-            note_texts(&entry),
-            notes_without_names(TypeTestFailure::ExitsToSlowVersion)
+            text_of(&entry),
+            "If this isn't of the expected type, the rest of this function runs slower"
         );
     }
 }
@@ -258,12 +247,12 @@ fn text_entry_omits_absent_names() {
 fn only_the_201st_guard_is_hidden() {
     let records = vec![guard(PROGRAM, 0); MAX_SHOWN + 1];
     let all_shown = text_report(&records[..MAX_SHOWN]);
-    assert_eq!(all_shown.len(), 1 + MAX_SHOWN);
-    assert!(last_line(&all_shown).starts_with(b"200. "));
+    assert_eq!(positions_of(&all_shown).len(), MAX_SHOWN);
+    assert_eq!(last_line(&all_shown), NEXT_STEP);
 
     let one_hidden = text_report(&records);
-    assert_eq!(one_hidden.len(), 1 + MAX_SHOWN + 1);
-    assert_eq!(last_line(&one_hidden), format!("1 more guard{NOT_SHOWN}"));
+    assert_eq!(positions_of(&one_hidden).len(), MAX_SHOWN);
+    assert_eq!(last_line(&one_hidden), closing_with_hidden("1 more guard"));
 }
 
 #[test]
@@ -292,15 +281,17 @@ fn json_entry_without_location() {
 
 #[test]
 fn every_failure_has_its_sentence_and_code() {
-    for failure in TypeTestFailure::ALL {
+    let sentences = [
+        "If this isn't of the expected type, only this one operation runs slower",
+        "If this isn't of the expected type, it throws, as in plain JavaScript. Nothing runs slower",
+        "If this isn't of type 'Item', the rest of double() runs slower",
+    ];
+    for (failure, sentence) in TypeTestFailure::ALL.into_iter().zip(sentences) {
         let record = TypeTestRecord {
             failure,
-            ..guard(PROGRAM, 0)
+            ..property_read()
         };
-        assert_eq!(
-            note_texts(&only_entry(record)),
-            notes_without_names(failure)
-        );
+        assert_eq!(text_of(&only_entry(record)), sentence);
         let lines = json_lines(&[record]);
         let member = format!(r#","failure":"{}","#, failure_code(failure));
         assert!(lines[0].contains(&member), "{}", lines[0]);

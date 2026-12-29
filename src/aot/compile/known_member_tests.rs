@@ -21,9 +21,7 @@ fn with_left_out_declarations<R>(
     then: impl FnOnce(&Files<'_>, &LeftOutDeclarations) -> R,
 ) -> R {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         then(files, &bound.projects.application.left_out.declarations)
     })
@@ -65,6 +63,37 @@ fn object_of_a_json_file_that_is_read_by_names_alone_is_not_made() {
     ] {
         let main = format!("{USES_READER} {main}");
         assert!(!makes_object_of_data(&[("main.ts", &main)]), "{main}");
+    }
+}
+
+#[test]
+fn member_of_a_json_file_that_is_imported_by_name_is_made_alone() {
+    for main in [
+        "import { list } from './data.json'; console.log(list);",
+        "import { nested } from './data.json'; console.log(nested.port);",
+        "import { list, version } from './data.json'; console.log(list, version);",
+        "import { list, nested } from './data.json'; console.log(list, nested);",
+        "import * as all from './data.json'; console.log(all.list, all.version);",
+        "import './other'; import { list } from './data.json'; console.log(list);",
+        "export { list } from './data.json';",
+    ] {
+        let other = (
+            "other.ts",
+            "import { list, nested } from './data.json'; list.push(nested.port);",
+        );
+        let files = [("main.ts", main), other];
+        assert!(!makes_object_of_data(&files), "{main}");
+    }
+    for main in [
+        "import data, { list } from './data.json'; console.log(list, data.version);",
+        "import data, { list } from './data.json'; console.log(data.version); console.log(list);",
+        "import data, { list } from './data.json'; console.log(list, data.list);",
+        "import { read } from './reader'; import { list } from './data.json'; console.log(list, read());",
+        "import { read } from './reader'; import { list } from './data.json'; console.log(read()); console.log(list);",
+        "import { list } from './data.json'; import * as all from './data.json'; console.log(list, all);",
+        "import { list } from './data.json'; console.log(list, require('./data.json').list);",
+    ] {
+        assert!(makes_object_of_data(&[("main.ts", main)]), "{main}");
     }
 }
 

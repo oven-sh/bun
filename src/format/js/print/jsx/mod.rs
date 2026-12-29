@@ -83,14 +83,25 @@ fn ignore_comment_applies_to_fragment_tag(f: &Formatter<'_>) -> bool {
     !f.options().flavor.is_oxfmt()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragmentTag {
+    /// `<>`
+    Opening,
+    /// `</>`
+    Closing,
+}
+
 /// `<>` or `</>` at `tag`, with the `comments` inside the tag. Prettier's `printJsxOpeningClosingFragment`.
 fn write_jsx_fragment_tag<'a>(
     tag: Span,
     comments: CommentList<'a>,
-    is_closing: bool,
+    tag_kind: FragmentTag,
     f: &mut Formatter<'a>,
 ) {
-    let open = if is_closing { "</" } else { "<" };
+    let open = match tag_kind {
+        FragmentTag::Closing => "</",
+        FragmentTag::Opening => "<",
+    };
     if comments.is_empty() {
         return write!(f, [open, ">"]);
     }
@@ -103,7 +114,7 @@ fn write_jsx_fragment_tag<'a>(
     let format_comments = format_with(|f| {
         if has_line_comment {
             write!(f, hard_line_break());
-        } else if is_closing {
+        } else if tag_kind == FragmentTag::Closing {
             write!(f, space());
         }
         write!(

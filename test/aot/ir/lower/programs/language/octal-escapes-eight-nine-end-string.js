@@ -1,9 +1,8 @@
 // RUN: lower
 // OPTIONS: builtin-modules
-// DIAGNOSTIC: TS1487 14
+// DIAGNOSTIC: TS1487 1
 
-// Octal escapes of one or two digits with an 8, a 9 or the end of the string behind them: `bun run` reports each and runs nothing, and so does the build.
-console.log("never printed");
+// Octal escapes of one or two digits with an 8, a 9 or the end of the string behind them: `bun run` reports the one in the class, which is strict, and so does the build.
 console.log("\1".length);
 console.log('\2'.length);
 console.log("a\03".length);

@@ -1,4 +1,4 @@
-// STATISTIC: StringsToldApartByNames >= 1
+// STATISTIC: ArrayAccessesSplitByKind >= 1
 // A string in a local variable has a version where loops reach the function; elsewhere the loop is right without one.
 const parse = value => JSON.parse(JSON.stringify(value));
 const texts = parse(["the quick  brown 12 fox", "", " ", "a,b,,c", "x"]),

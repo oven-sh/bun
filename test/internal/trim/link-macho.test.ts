@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { copyFileSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { reach } from "../../../scripts/build/trim/graph.ts";
@@ -66,7 +66,8 @@ import {
   wholeSpellingsOutput,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-macho.test.ts";
 if (!canLink) skipNotice(testFile, linkSkipReason);

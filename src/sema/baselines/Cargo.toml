@@ -8,7 +8,7 @@ path = "lib.rs"
 
 [dependencies]
 bun_sema = { workspace = true, features = ["baselines"] }
-bun_sema_driver.workspace = true
+bun_sema_driver = { workspace = true, features = ["baselines"] }
 bun_threading.workspace = true
 bun_core.workspace = true
 bun_sys.workspace = true

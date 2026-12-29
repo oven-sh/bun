@@ -35,16 +35,13 @@ pub struct SocketGroup {
     iterator: Cell<*mut us_socket_t>,
     prev: Cell<*mut SocketGroup>,
     next: Cell<*mut SocketGroup>,
-    global_tick: Cell<u32>,
     /// Sockets currently parked in `loop.data.low_prio_head` with
     /// `s->group == this`. They are NOT in `head_sockets` while queued, so
     /// `close_all`/`drop` must account for them separately.
-    low_prio_count: Cell<u16>,
-    timestamp: Cell<u8>,
-    long_timestamp: Cell<u8>,
+    low_prio_count: Cell<u32>,
     linked: Cell<u8>,
     /// `us_socket_group_init` zeroes the tail padding too.
-    _padding: Cell<[u8; 7]>,
+    _padding: Cell<[u8; 3]>,
 }
 
 #[repr(C)]
@@ -55,7 +52,6 @@ pub struct VTable<S = us_socket_t, C = ConnectingSocket> {
     pub on_writable: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
     pub on_close: Option<unsafe extern "C" fn(&S, c_int, *mut c_void) -> *mut us_socket_t>,
     pub on_timeout: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
-    pub on_long_timeout: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
     pub on_end: Option<unsafe extern "C" fn(&S) -> *mut us_socket_t>,
     pub on_connect_error: Option<unsafe extern "C" fn(&S, c_int) -> *mut us_socket_t>,
     pub on_connecting_error: Option<unsafe extern "C" fn(&C, c_int) -> *mut ConnectingSocket>,
@@ -63,13 +59,13 @@ pub struct VTable<S = us_socket_t, C = ConnectingSocket> {
 }
 
 // Must match `struct us_socket_group_t` in libusockets.h.
-// 9 ptrs + u32 + u16 + 3×u8, padded to 8-byte alignment.
+// 9 ptrs + u32 + u8, padded to 8-byte alignment.
 const _: () = assert!(
-    core::mem::size_of::<SocketGroup>() == 9 * core::mem::size_of::<*mut c_void>() + 16,
+    core::mem::size_of::<SocketGroup>() == 9 * core::mem::size_of::<*mut c_void>() + 8,
     "SocketGroup layout drifted from us_socket_group_t"
 );
 const _: () = assert!(
-    core::mem::size_of::<VTable>() == 11 * core::mem::size_of::<*mut c_void>(),
+    core::mem::size_of::<VTable>() == 10 * core::mem::size_of::<*mut c_void>(),
     "VTable layout drifted from us_socket_vtable_t"
 );
 
@@ -172,7 +168,28 @@ impl SocketGroup {
     /// All but the listen sockets.
     pub fn close_all(&self) {
         // SAFETY: a listen socket stays with its owner.
-        unsafe { us_socket_group_close_all_ex(self, 0) }
+        unsafe { us_socket_group_close_all_ex(self, 0, 0) }
+    }
+
+    /// [`close_all`](Self::close_all) for a thread that ends: see `thread_ends` in libusockets.h.
+    pub fn close_all_as_thread_ends(&self) {
+        // SAFETY: as in `close_all`.
+        unsafe { us_socket_group_close_all_ex(self, 0, 1) }
+    }
+
+    /// Decodes an error uSockets reported for a listen, a connect or a close: an errno, or a Windows error code.
+    pub fn errno(err: c_int) -> Option<bun_errno::SystemErrno> {
+        if err == 0 {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            bun_errno::SystemErrno::init(err.unsigned_abs())
+        }
+        #[cfg(not(windows))]
+        {
+            bun_errno::SystemErrno::init(i64::from(err))
+        }
     }
 
     /// Recover the embedding owner. Only valid for groups whose `init` passed a
@@ -276,6 +293,7 @@ impl InitializedGroup<'_> {
         target: ListenTarget<'_>,
         options: c_int,
         err: &mut c_int,
+        dns_err: &mut c_int,
     ) -> Option<OwnedListenSocket> {
         let (group, kind) = (self.0, kind as u8);
         // SAFETY: fn contract.
@@ -283,7 +301,9 @@ impl InitializedGroup<'_> {
             match target {
                 ListenTarget::Host(host, port) => {
                     let host = host.as_ptr();
-                    us_socket_group_listen(group, kind, ssl_ctx, host, port, options, EXT_SIZE, err)
+                    us_socket_group_listen(
+                        group, kind, ssl_ctx, host, port, options, EXT_SIZE, err, dns_err,
+                    )
                 }
                 ListenTarget::Unix(path) => {
                     let (path, len) = (path.as_ptr(), path.len());
@@ -309,7 +329,11 @@ unsafe extern "C" {
     fn us_socket_group_deinit(group: *const SocketGroup);
     /// SAFETY: the owners of the listen sockets drop them before the tick ends.
     pub fn us_socket_group_close_all(group: *const SocketGroup);
-    fn us_socket_group_close_all_ex(group: *const SocketGroup, also_listeners: c_int);
+    fn us_socket_group_close_all_ex(
+        group: *const SocketGroup,
+        also_listeners: c_int,
+        thread_ends: c_int,
+    );
     fn us_socket_group_listen(
         group: *const SocketGroup,
         kind: u8,
@@ -319,6 +343,7 @@ unsafe extern "C" {
         options: c_int,
         socket_ext_size: c_int,
         err: *mut c_int,
+        dns_err: *mut c_int,
     ) -> Option<OwnedListenSocket>;
     fn us_socket_group_listen_unix(
         group: *const SocketGroup,

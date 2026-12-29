@@ -1,9 +1,7 @@
-use std::io::Write as _;
-
 use bstr::BStr;
-use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData, Loc, StoreRef, StoreStr};
 use bun_collections::VecExt as _;
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::for_terminal;
 use bun_core::{Global, Output, strings};
 use bun_semver::{self as Semver, SlicedString};
@@ -12,7 +10,7 @@ use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
-    Dependency, INVALID_PACKAGE_ID, Lockfile, PackageID, PackageNameHash, resolution,
+    Dependency, Lockfile, OptionalPackageID, PackageID, PackageNameHash, resolution,
 };
 use bun_install_types::DependencyGroup;
 
@@ -183,11 +181,7 @@ fn reference_literal<'a>(arena: &'a bun_alloc::Arena, name: &[u8]) -> &'a [u8] {
     arena.alloc_slice_copy(&literal)
 }
 
-fn set_property(mut object: Expr, arena: &bun_alloc::Arena, key: &[u8], value: Expr) {
-    let obj = object
-        .data
-        .e_object_mut()
-        .expect("infallible: caller checked object");
+fn set_property(mut obj: StoreRef<E::Object>, arena: &bun_alloc::Arena, key: &[u8], value: Expr) {
     match obj.as_property(key) {
         Some(q) => obj.properties.slice_mut()[q.i as usize].value = Some(value),
         None => obj.append_property(estring(arena, key), value),
@@ -195,22 +189,25 @@ fn set_property(mut object: Expr, arena: &bun_alloc::Arena, key: &[u8], value: E
 }
 
 fn object_property(
-    mut container: Expr,
+    mut obj: StoreRef<E::Object>,
     key: &[u8],
     create: Option<&bun_alloc::Arena>,
-) -> Option<Expr> {
-    let obj = container.data.e_object_mut()?;
+) -> Option<StoreRef<E::Object>> {
     let existing = obj.as_property(key);
-    if let Some(q) = &existing {
-        if matches!(q.expr.data, ExprData::EObject(_)) {
-            return Some(q.expr);
-        }
+    if let Some(q) = &existing
+        && let Some(object) = q.expr.data.e_object()
+    {
+        return Some(object);
     }
     let arena = create?;
-    let created = Expr::allocate(arena, E::Object::default(), Loc::EMPTY);
+    let created = StoreRef::from_bump(arena.alloc(E::Object::default()));
+    let value = Expr {
+        loc: Loc::EMPTY,
+        data: ExprData::EObject(created),
+    };
     match existing {
-        Some(q) => obj.properties.slice_mut()[q.i as usize].value = Some(created),
-        None => obj.append_property(estring(arena, key), created),
+        Some(q) => obj.properties.slice_mut()[q.i as usize].value = Some(value),
+        None => obj.append_property(estring(arena, key), value),
     }
     Some(created)
 }
@@ -238,7 +235,10 @@ fn catalogs_container(root: &Expr) -> Option<Expr> {
     })
 }
 
-fn default_group_objects(container: Expr, group: &[u8]) -> [Option<Expr>; 2] {
+fn default_group_objects(
+    container: StoreRef<E::Object>,
+    group: &[u8],
+) -> [Option<StoreRef<E::Object>>; 2] {
     let singular = object_property(container, b"catalog", None);
     let in_catalogs = object_property(container, b"catalogs", None)
         .and_then(|catalogs| object_property(catalogs, b"default", None));
@@ -254,7 +254,7 @@ fn entries_object(
     group: &[u8],
     dep: &[u8],
     create: Option<&bun_alloc::Arena>,
-) -> Option<Expr> {
+) -> Option<StoreRef<E::Object>> {
     let Some(container) = catalogs_container(root) else {
         if create.is_some() {
             Output::err_generic(
@@ -265,6 +265,7 @@ fn entries_object(
         }
         return None;
     };
+    let container = container.data.e_object()?;
 
     if !CatalogMap::same_name(group, b"") {
         let catalogs = object_property(container, b"catalogs", create)?;
@@ -284,20 +285,16 @@ fn entries_object(
     object_property(container, b"catalog", create)
 }
 
-fn request_literal(request: &UpdateRequest) -> &[u8] {
-    request.version.literal.slice(request.version_buf())
-}
-
 /// `bun add foo` parses as a DistTag with an empty literal, so the tag alone cannot tell a bare name from `foo@latest`.
-fn has_explicit_version(request: &UpdateRequest) -> bool {
-    request.version.tag() != dependency::Tag::Uninitialized && !request_literal(request).is_empty()
+fn has_explicit_version(request: &UpdateRequest, lockfile: &Lockfile) -> bool {
+    request.version.tag() != dependency::Tag::Uninitialized && !request.literal(lockfile).is_empty()
 }
 
 fn collect_root_entries(root: &Expr, group: &[u8], out: &mut Vec<RootEntry>) {
-    let Some(container) = catalogs_container(root) else {
+    let Some(container) = catalogs_container(root).and_then(|it| it.data.e_object()) else {
         return;
     };
-    let objects: [Option<Expr>; 2] = if CatalogMap::same_name(group, b"") {
+    let objects = if CatalogMap::same_name(group, b"") {
         default_group_objects(container, group)
     } else {
         [
@@ -306,10 +303,7 @@ fn collect_root_entries(root: &Expr, group: &[u8], out: &mut Vec<RootEntry>) {
             None,
         ]
     };
-    for object in objects.iter().flatten() {
-        let Some(obj) = object.data.e_object() else {
-            continue;
-        };
+    for obj in objects.iter().flatten() {
         let entries = obj.properties.slice().iter();
         out.extend(
             entries
@@ -346,16 +340,17 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
 
     if let Some(group) = manager.options.add_catalog {
         for request in updates {
-            if local_relative_path(request).is_some() {
-                if request.is_aliased {
+            let literal = || BStr::new(request.literal(&manager.lockfile));
+            if local_relative_path(request, &manager.lockfile).is_some() {
+                if request.is_aliased() {
                     Output::err_generic(
                         "--catalog cannot add \"{s}@{s}\": a local path in the catalog would resolve from the workspace root, not from the package that added it",
-                        (BStr::new(request.name), BStr::new(request_literal(request))),
+                        (BStr::new(request.name), literal()),
                     );
                 } else {
                     Output::err_generic(
                         "--catalog cannot add \"{s}\": a local path in the catalog would resolve from the workspace root, not from the package that added it",
-                        (BStr::new(request_literal(request)),),
+                        (literal(),),
                     );
                 }
                 Global::crash();
@@ -363,13 +358,13 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
             if request.version.tag() == dependency::Tag::Workspace {
                 Output::err_generic(
                     "--catalog cannot add a workspace package, but got \"{s}@{s}\"",
-                    (BStr::new(request.name), BStr::new(request_literal(request))),
+                    (BStr::new(request.name), literal()),
                 );
                 Global::crash();
             }
         }
         let ws = load_workspace_members(manager);
-        for request in updates.iter().filter(|request| request.is_aliased) {
+        for request in updates.iter().filter(|request| request.is_aliased()) {
             if *ws.root_name == *request.name {
                 Output::err_generic(
                     "--catalog cannot add a workspace package, but \"{s}\" is the workspace root",
@@ -410,7 +405,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
         return;
     }
     manager.catalog_add.enabled = true;
-    for request in updates.iter().filter(|request| request.is_aliased) {
+    for request in updates.iter().filter(|request| request.is_aliased()) {
         let Some(entries) = entries_object(&root, b"", request.name, None) else {
             continue;
         };
@@ -420,7 +415,8 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
         let Some(entry_text) = q.expr.as_utf8_string_literal() else {
             continue;
         };
-        if !has_explicit_version(request) || request_literal(request) == entry_text {
+        let lockfile = &manager.lockfile;
+        if !has_explicit_version(request, lockfile) || request.literal(lockfile) == entry_text {
             manager.catalog_add.auto_use.push(request.name_hash);
         }
     }
@@ -428,7 +424,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
 
 fn existing_slot(package_json: &Expr, name: &[u8]) -> Option<StoreStr> {
     for group in DependencyGroup::FOUR {
-        let Some(list) = package_json.get(group.prop) else {
+        let Some(list) = package_json.get(group.prop()) else {
             continue;
         };
         if !matches!(list.data, ExprData::EObject(_)) {
@@ -478,31 +474,28 @@ fn catalogable_verbatim(literal: &[u8]) -> bool {
 fn record_add(
     state: &mut State,
     request: &UpdateRequest,
+    lockfile: &Lockfile,
     group: &[u8],
     declared: Option<&[u8]>,
     target: &[u8],
     quiet: bool,
 ) -> Decision {
-    let push = |adds: &mut Vec<Add>, candidate: Candidate| {
-        adds.push(Add {
-            name: request.name.into(),
-            name_hash: request.name_hash,
-            group: group.into(),
-            candidate,
-            outcome: Outcome::Pending,
-            targets: Vec::new(),
-        });
+    let new_add = |candidate: Candidate| Add {
+        name: request.name.into(),
+        name_hash: request.name_hash,
+        group: group.into(),
+        candidate,
+        outcome: Outcome::Pending,
+        targets: Vec::new(),
     };
 
-    if has_explicit_version(request) {
-        if find_add(&mut state.adds, request.name_hash, group).is_none() {
-            push(
-                &mut state.adds,
-                Candidate::Explicit(request_literal(request).into()),
-            );
-        }
-        let add =
-            find_add(&mut state.adds, request.name_hash, group).expect("infallible: pushed above");
+    if has_explicit_version(request, lockfile) {
+        let add = match find_add(&mut state.adds, request.name_hash, group) {
+            Some(add) => add,
+            None => (state.adds).push_mut(new_add(Candidate::Explicit(
+                request.literal(lockfile).into(),
+            ))),
+        };
         add.targets.push(target.into());
         return Decision::Convert;
     }
@@ -521,13 +514,13 @@ fn record_add(
             note_follows(quiet, request.name, target, entry, declared);
         }
         if find_add(&mut state.adds, request.name_hash, group).is_none() {
-            push(&mut state.adds, candidate());
+            state.adds.push(new_add(candidate()));
         }
         return Decision::Convert;
     }
 
     let Some(add) = find_add(&mut state.adds, request.name_hash, group) else {
-        push(&mut state.adds, candidate());
+        state.adds.push(new_add(candidate()));
         return Decision::Convert;
     };
     match (&add.candidate, declared) {
@@ -551,6 +544,7 @@ fn record_add(
 
 fn drop_already_cataloged(
     updates: &mut &mut [UpdateRequest],
+    lockfile: &Lockfile,
     package_json: &Expr,
     root_entries: &[RootEntry],
     flag: &[u8],
@@ -558,9 +552,9 @@ fn drop_already_cataloged(
     let mut i = 0;
     while i < updates.len() {
         let request = &updates[i];
-        let already = !request.is_aliased
+        let already = !request.is_aliased()
             && root_entries.iter().any(|(entry_name, text)| {
-                &text[..] == request_literal(request)
+                &text[..] == request.literal(lockfile)
                     && existing_slot(package_json, entry_name)
                         .is_some_and(|slot| references_flag_group(slot.slice(), flag))
             });
@@ -574,9 +568,9 @@ fn drop_already_cataloged(
     }
 }
 
-fn keys_named(package_json: &Expr, dependency_list: &[u8], name: &[u8]) -> usize {
+fn keys_named(package_json: &Expr, dependency_list: DependencyGroup, name: &[u8]) -> usize {
     package_json
-        .get(dependency_list)
+        .get(dependency_list.prop())
         .and_then(|list| list.data.e_object())
         .map_or(0, |list| {
             list.properties
@@ -611,10 +605,10 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
     for request in manager
         .update_requests
         .iter()
-        .filter(|request| !request.is_aliased)
+        .filter(|request| !request.is_aliased())
     {
-        let literal = request_literal(request);
-        for (pkg_id, list) in dependency_lists.iter().enumerate() {
+        let literal = request.literal(lockfile);
+        for (pkg_id, list) in dependency_lists.iter_enumerated() {
             if !matches!(
                 resolutions[pkg_id].tag,
                 resolution::Tag::Root | resolution::Tag::Workspace
@@ -654,16 +648,17 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
 fn settle_resolved_positional(
     state: &mut State,
     request: &UpdateRequest,
+    package_id: PackageID,
     lockfile: &Lockfile,
     package_json: &Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     flag: &[u8],
     e_string: StoreRef<E::EString>,
     target: &[u8],
     quiet: bool,
 ) -> Decision {
     let name: &[u8] = request.get_resolved_name(lockfile);
-    let name_hash = lockfile.packages.items_name_hash()[request.package_id as usize];
+    let name_hash = lockfile.packages.items_name_hash()[package_id];
     let literal: &[u8] = e_string.data.slice();
 
     if keys_named(package_json, dependency_list, name) > 1 {
@@ -705,12 +700,12 @@ pub(crate) fn edit_target(
     manager: &mut PackageManager,
     updates: &mut &mut [UpdateRequest],
     package_json: &mut Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     options: EditOptions,
-) -> Result<(), AllocError> {
+) {
     if !manager.catalog_add.enabled {
-        PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options)?;
-        return Ok(());
+        PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options);
+        return;
     }
     let quiet = manager.options.log_level == LogLevel::Silent;
     let flag = manager.options.add_catalog;
@@ -720,6 +715,7 @@ pub(crate) fn edit_target(
         if let Some(flag) = flag {
             drop_already_cataloged(
                 updates,
+                &manager.lockfile,
                 package_json,
                 &manager.catalog_add.root_entries,
                 flag,
@@ -729,33 +725,34 @@ pub(crate) fn edit_target(
 
     let captured: Vec<(PackageNameHash, StoreStr)> = updates
         .iter()
-        .filter(|request| request.is_aliased)
+        .filter(|request| request.is_aliased())
         .filter_map(|request| {
             existing_slot(package_json, request.name).map(|slot| (request.name_hash, slot))
         })
         .collect();
 
-    PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options)?;
+    PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options);
 
     let arena = &manager.ast_arena;
     let lockfile: &Lockfile = &manager.lockfile;
     let state = &mut manager.catalog_add;
-    let flag_literal = flag.map(|name| StoreStr::new(reference_literal(arena, name)));
+    let flag = flag.map(|name| (name, StoreStr::new(reference_literal(arena, name))));
 
     for request in updates.iter_mut() {
         let Some(mut e_string) = request.e_string else {
             continue;
         };
-        if !request.is_aliased {
-            let Some(flag) = flag else {
+        if !request.is_aliased() {
+            let Some((flag, flag_literal)) = flag else {
                 continue;
             };
-            if options.before_install || request.package_id == INVALID_PACKAGE_ID {
+            let Some(package_id) = request.package_id().filter(|_| !options.before_install) else {
                 continue;
-            }
+            };
             let decision = settle_resolved_positional(
                 state,
                 request,
+                package_id,
                 lockfile,
                 package_json,
                 dependency_list,
@@ -765,7 +762,7 @@ pub(crate) fn edit_target(
                 quiet,
             );
             if decision == Decision::Convert {
-                e_string.data = flag_literal.expect("infallible: flag is Some");
+                e_string.data = flag_literal;
             }
             continue;
         }
@@ -786,6 +783,7 @@ pub(crate) fn edit_target(
                     record_add(
                         state,
                         request,
+                        lockfile,
                         catalog_group_of(reference.slice()),
                         None,
                         &label,
@@ -793,11 +791,11 @@ pub(crate) fn edit_target(
                     );
                     reference
                 }
-                (Some(reference), None) if !has_explicit_version(request) => reference,
-                (None, Some(name)) => {
+                (Some(reference), None) if !has_explicit_version(request, lockfile) => reference,
+                (None, Some((name, flag_literal))) => {
                     let declared = existing.map(|slot| slot.slice());
-                    match record_add(state, request, name, declared, &label, quiet) {
-                        Decision::Convert => flag_literal.expect("infallible: flag is Some"),
+                    match record_add(state, request, lockfile, name, declared, &label, quiet) {
+                        Decision::Convert => flag_literal,
                         Decision::Keep => {
                             if let Some(slot) = existing {
                                 e_string.data = slot;
@@ -815,20 +813,16 @@ pub(crate) fn edit_target(
         };
         e_string.data = literal;
     }
-    Ok(())
 }
 
 fn exact_within(wanted: &[u8], entry: &[u8]) -> bool {
-    let Some(version) = Semver::query::parse(wanted, SlicedString::init(wanted, wanted))
-        .ok()
-        .and_then(|group| group.get_exact_version())
+    let Some(version) =
+        Semver::query::parse(wanted, SlicedString::init(wanted, wanted)).get_exact_version()
     else {
         return false;
     };
-    match Semver::query::parse(entry, SlicedString::init(entry, entry)) {
-        Ok(group) => !group.is_empty() && group.satisfies(version, entry, wanted),
-        Err(_) => false,
-    }
+    let group = Semver::query::parse(entry, SlicedString::init(entry, entry));
+    !group.is_empty() && group.satisfies(version, entry, wanted)
 }
 
 fn alphabetize_appended(root: &Expr, adds: &[Add], appended: &[usize]) {
@@ -840,22 +834,15 @@ fn alphabetize_appended(root: &Expr, adds: &[Add], appended: &[usize]) {
         {
             continue;
         }
-        let mut entries = entries_object(root, group, &adds[i].name, None)
+        let mut obj = entries_object(root, group, &adds[i].name, None)
             .expect("infallible: created by the caller");
-        let obj = entries
-            .data
-            .e_object_mut()
-            .expect("infallible: entries_object returns objects");
         if obj.properties.len_u32() > 1 {
             obj.alphabetize_properties();
         }
     }
 }
 
-pub(crate) fn edit_root_before_install(
-    manager: &mut PackageManager,
-    root_package_json: &Expr,
-) -> Result<(), AllocError> {
+pub(crate) fn edit_root_before_install(manager: &mut PackageManager, root_package_json: &Expr) {
     let quiet = manager.options.log_level == LogLevel::Silent;
     let mut replaced: Vec<(usize, Box<[u8]>)> = Vec::new();
     {
@@ -911,7 +898,6 @@ pub(crate) fn edit_root_before_install(
         let add = &manager.catalog_add.adds[i];
         note_replaced(&add.name, &entry, add.candidate.literal(), &also_used_by);
     }
-    Ok(())
 }
 
 /// Labels of the packages whose declaration follows the replaced entry but that were not targets of this add.
@@ -951,24 +937,20 @@ pub(crate) fn edit_root_entry_before_install(
     manager: &mut PackageManager,
     root: Expr,
     path: &[u8],
-) -> Result<(), crate::Error> {
+) {
     if manager.catalog_add.adds.is_empty() {
-        return Ok(());
+        return;
     }
-    edit_root_before_install(manager, &root)?;
-    let log = manager.log_mut();
+    edit_root_before_install(manager, &root);
+    let log = manager.log;
     save_entry(package_json_entry_or_crash(manager, log, path), root, log);
-    Ok(())
 }
 
 /// Runs after `clean_with_logger`: puts moved entries back, replaces dist-tag seeds with the resolved range and writes the entries of nameless positionals; the lockfile catalog is re-derived from the file by `package_json_write_back`.
-pub(crate) fn edit_root_after_install(
-    manager: &PackageManager,
-    root_package_json: &Expr,
-) -> Result<bool, AllocError> {
+pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_json: &Expr) -> bool {
     let adds = &manager.catalog_add.adds;
     if adds.is_empty() {
-        return Ok(false);
+        return false;
     }
     let _guard = ExprDisabler::scope();
 
@@ -978,7 +960,7 @@ pub(crate) fn edit_root_after_install(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
 
-    let mut resolved: Vec<PackageID> = vec![INVALID_PACKAGE_ID; adds.len()];
+    let mut resolved = vec![OptionalPackageID::NONE; adds.len()];
     let mut missing = adds
         .iter()
         .filter(|add| matches!(add.outcome, Outcome::Seeded))
@@ -993,10 +975,7 @@ pub(crate) fn edit_root_after_install(
             let dependency::Value::Catalog(catalog) = &dep.version.value else {
                 continue;
             };
-            if pkg_id == INVALID_PACKAGE_ID
-                || (pkg_id as usize) >= resolutions.len()
-                || resolutions[pkg_id as usize].tag != resolution::Tag::Npm
-            {
+            if (resolutions.get(pkg_id)).is_none_or(|res| res.tag != resolution::Tag::Npm) {
                 continue;
             }
             let Some(i) = adds.iter().position(|add| {
@@ -1006,7 +985,7 @@ pub(crate) fn edit_root_after_install(
             }) else {
                 continue;
             };
-            if resolved[i] != INVALID_PACKAGE_ID {
+            if resolved[i].is_some() {
                 continue;
             }
             resolved[i] = pkg_id;
@@ -1045,9 +1024,9 @@ pub(crate) fn edit_root_after_install(
             Outcome::Reused => continue,
             Outcome::Moved { entry } => entry.to_vec(),
             Outcome::Seeded => {
-                if pkg_id == INVALID_PACKAGE_ID {
+                let Some(pkg_id) = pkg_id.get() else {
                     continue;
-                }
+                };
                 // The seed is read back from the lockfile catalog: the requests were rebound to the `catalog:` rows by `bind_update_requests`.
                 let Some(seed) = lockfile.catalogs.find(buf, &add.group, &add.name) else {
                     continue;
@@ -1064,28 +1043,20 @@ pub(crate) fn edit_root_after_install(
                 };
                 let mut literal = Vec::new();
                 if seed.version.literal.slice(buf).starts_with(b"npm:") {
-                    write!(&mut literal, "npm:{}@", BStr::new(target.slice(buf)))
-                        .expect("infallible: in-memory write");
+                    literal.push_fmt(format_args!("npm:{}@", BStr::new(target.slice(buf))));
                 }
-                write!(
-                    &mut literal,
+                literal.push_fmt(format_args!(
                     "{}{}",
                     if exact { "" } else { "^" },
-                    resolutions[pkg_id as usize].npm().version.fmt(buf)
-                )
-                .expect("infallible: in-memory write");
+                    resolutions[pkg_id].npm().version.fmt(buf)
+                ));
                 literal
             }
         };
 
-        let Some(mut entries) = entries_object(root_package_json, &add.group, &add.name, None)
-        else {
+        let Some(mut obj) = entries_object(root_package_json, &add.group, &add.name, None) else {
             continue;
         };
-        let obj = entries
-            .data
-            .e_object_mut()
-            .expect("infallible: entries_object returns objects");
         let Some(q) = obj.as_property(&add.name) else {
             continue;
         };
@@ -1096,5 +1067,5 @@ pub(crate) fn edit_root_after_install(
         changed = true;
     }
     alphabetize_appended(root_package_json, adds, &appended);
-    Ok(changed)
+    changed
 }

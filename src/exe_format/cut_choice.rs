@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::cmp::Reverse;
 
 use crate::cut_model::{
@@ -30,7 +31,7 @@ pub(crate) fn choose_cuts(model: &CutModel, removable: &[RemovableBytes]) -> Cut
         .collect();
     let over_budget = match model.slot_costs {
         None => {
-            cuts.sort_by_key(|candidate| (Reverse(candidate.len()), candidate.start));
+            cuts.shared_sort_by_key(|candidate| (Reverse(candidate.len()), candidate.start));
             cuts.split_off(max_cuts.min(cuts.len()))
         }
         Some(_) => take_what_slots_pay_for(model, &mut cuts),
@@ -39,7 +40,7 @@ pub(crate) fn choose_cuts(model: &CutModel, removable: &[RemovableBytes]) -> Cut
         reason: UncutReason::BudgetSpent,
         bytes: over_budget.iter().map(|candidate| candidate.len()).sum(),
     });
-    cuts.sort_by_key(|cut| cut.start);
+    cuts.sort_by_number(|cut| cut.start);
     let fills = compute_fills(removable, &cuts);
     CutPlan { cuts, fills, uncut }
 }
@@ -56,7 +57,7 @@ fn take_what_slots_pay_for(model: &CutModel, cuts: &mut Vec<AddressRange>) -> Ve
         }
         slots > 0
     });
-    priced.sort_by(|(a, a_slots), (b, b_slots)| {
+    priced.shared_sort_by(|(a, a_slots), (b, b_slots)| {
         let bytes_for_a_slot =
             |cut: &AddressRange, other_slots: isize| u128::from(cut.len()) * other_slots as u128;
         (bytes_for_a_slot(b, *a_slots).cmp(&bytes_for_a_slot(a, *b_slots)))
@@ -155,7 +156,7 @@ fn compute_fills(removable: &[RemovableBytes], cuts: &[AddressRange]) -> Vec<Fil
             if element.can_be_filled && start < end {
                 fills.push(Fill {
                     range: AddressRange { start, end },
-                    is_code: element.is_code,
+                    contents: element.contents,
                 });
             }
         };
@@ -178,7 +179,7 @@ fn compute_fills(removable: &[RemovableBytes], cuts: &[AddressRange]) -> Vec<Fil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cut_model::SlotCosts;
+    use crate::cut_model::{Contents, SlotCosts};
     use crate::image::ExecutableFormat;
 
     const PAGE: u64 = 4096;
@@ -198,10 +199,10 @@ mod tests {
         AddressRange { start, end }
     }
 
-    fn cuttable(start: u64, end: u64, is_code: bool) -> RemovableBytes {
+    fn cuttable(start: u64, end: u64, contents: Contents) -> RemovableBytes {
         RemovableBytes {
             range: range(start, end),
-            is_code,
+            contents,
             can_be_cut: true,
             can_be_filled: true,
         }
@@ -210,7 +211,7 @@ mod tests {
     fn fill_only(start: u64, end: u64) -> RemovableBytes {
         RemovableBytes {
             range: range(start, end),
-            is_code: false,
+            contents: Contents::Data,
             can_be_cut: false,
             can_be_filled: true,
         }
@@ -219,16 +220,16 @@ mod tests {
     fn cut_only(start: u64, end: u64) -> RemovableBytes {
         RemovableBytes {
             range: range(start, end),
-            is_code: false,
+            contents: Contents::Data,
             can_be_cut: true,
             can_be_filled: false,
         }
     }
 
-    fn fill(start: u64, end: u64, is_code: bool) -> Fill {
+    fn fill(start: u64, end: u64, contents: Contents) -> Fill {
         Fill {
             range: range(start, end),
-            is_code,
+            contents,
         }
     }
 
@@ -271,7 +272,7 @@ mod tests {
             .iter()
             .map(|element| Fill {
                 range: element.range,
-                is_code: element.is_code,
+                contents: element.contents,
             })
             .collect()
     }
@@ -309,7 +310,7 @@ mod tests {
         let is_in_fillable_element = |fill: &Fill| {
             removable.iter().any(|element| {
                 element.can_be_filled
-                    && element.is_code == fill.is_code
+                    && element.contents == fill.contents
                     && element.range.contains(fill.range)
             })
         };
@@ -319,61 +320,76 @@ mod tests {
     #[test]
     fn adjacent_ranges_form_one_cut_rounded_inward() {
         let removable = [
-            cuttable(100, 5000, true),
-            cuttable(5000, 20000, false),
-            cuttable(20000, 30000, true),
+            cuttable(100, 5000, Contents::Code),
+            cuttable(5000, 20000, Contents::Data),
+            cuttable(20000, 30000, Contents::Code),
         ];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(4096, 28672)]);
         assert_eq!(
             plan.fills,
-            [fill(100, 4096, true), fill(28672, 30000, true)]
+            [
+                fill(100, 4096, Contents::Code),
+                fill(28672, 30000, Contents::Code)
+            ]
         );
         assert_eq!(plan.uncut, None);
     }
 
     #[test]
     fn ragged_ends_keep_element_kind() {
-        let removable = [cuttable(100, 5000, false), cuttable(5000, 30000, true)];
+        let removable = [
+            cuttable(100, 5000, Contents::Data),
+            cuttable(5000, 30000, Contents::Code),
+        ];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(4096, 28672)]);
         assert_eq!(
             plan.fills,
-            [fill(100, 4096, false), fill(28672, 30000, true)]
+            [
+                fill(100, 4096, Contents::Data),
+                fill(28672, 30000, Contents::Code)
+            ]
         );
     }
 
     #[test]
     fn gap_of_one_byte_makes_two_runs() {
-        let removable = [cuttable(0, 16384, true), cuttable(16385, 32769, true)];
+        let removable = [
+            cuttable(0, 16384, Contents::Code),
+            cuttable(16385, 32769, Contents::Code),
+        ];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(0, 16384), range(20480, 32768)]);
         assert_eq!(
             plan.fills,
-            [fill(16385, 20480, true), fill(32768, 32769, true)]
+            [
+                fill(16385, 20480, Contents::Code),
+                fill(32768, 32769, Contents::Code)
+            ]
         );
     }
 
     #[test]
     fn range_without_cut_splits_runs_and_is_filled() {
         let removable = [
-            cuttable(0, 16384, true),
+            cuttable(0, 16384, Contents::Code),
             fill_only(16384, 20480),
-            cuttable(20480, 36864, true),
+            cuttable(20480, 36864, Contents::Code),
         ];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(0, 16384), range(20480, 36864)]);
-        assert_eq!(plan.fills, [fill(16384, 20480, false)]);
+        assert_eq!(plan.fills, [fill(16384, 20480, Contents::Data)]);
     }
 
     #[test]
     fn longest_candidates_are_cut_in_address_order() {
         let removable = [
-            cuttable(0, 3 * PAGE, true),
-            cuttable(10 * PAGE, 16 * PAGE, true),
-            cuttable(20 * PAGE, 24 * PAGE, true),
-            cuttable(30 * PAGE, 35 * PAGE, true),
-            cuttable(40 * PAGE, 42 * PAGE, true),
+            cuttable(0, 3 * PAGE, Contents::Code),
+            cuttable(10 * PAGE, 16 * PAGE, Contents::Code),
+            cuttable(20 * PAGE, 24 * PAGE, Contents::Code),
+            cuttable(30 * PAGE, 35 * PAGE, Contents::Code),
+            cuttable(40 * PAGE, 42 * PAGE, Contents::Code),
         ];
         let limits = Limits {
             alignment: PAGE,
@@ -391,8 +407,8 @@ mod tests {
     #[test]
     fn lower_candidate_wins_tie() {
         let removable = [
-            cuttable(0, 4 * PAGE, true),
-            cuttable(10 * PAGE, 14 * PAGE, true),
+            cuttable(0, 4 * PAGE, Contents::Code),
+            cuttable(10 * PAGE, 14 * PAGE, Contents::Code),
         ];
         let limits = Limits {
             alignment: PAGE,
@@ -417,7 +433,11 @@ mod tests {
                 let end = address + 1 + next(6 * PAGE);
                 removable.push(RemovableBytes {
                     range: range(address, end),
-                    is_code: next(2) == 0,
+                    contents: if next(2) == 0 {
+                        Contents::Code
+                    } else {
+                        Contents::Data
+                    },
                     can_be_cut: next(5) != 0,
                     can_be_filled: next(4) != 0,
                 });
@@ -438,8 +458,8 @@ mod tests {
     #[test]
     fn run_shorter_than_aligned_unit_is_only_filled() {
         for removable in [
-            [cuttable(0, PAGE - 1, true)],
-            [cuttable(1, 2 * PAGE - 1, true)],
+            [cuttable(0, PAGE - 1, Contents::Code)],
+            [cuttable(1, 2 * PAGE - 1, Contents::Code)],
         ] {
             let plan = choose(&removable, LIMITS);
             assert!(plan.cuts.is_empty());
@@ -450,7 +470,7 @@ mod tests {
 
     #[test]
     fn candidate_shorter_than_alignment_is_only_filled() {
-        let removable = [cuttable(0, 4 * PAGE, true)];
+        let removable = [cuttable(0, 4 * PAGE, Contents::Code)];
         let limits = Limits {
             alignment: 8 * PAGE,
             max_cuts: 16,
@@ -460,7 +480,10 @@ mod tests {
 
     #[test]
     fn one_page_run_is_cut_while_budget_lasts() {
-        let removable = [cuttable(0, PAGE, true), cuttable(2 * PAGE, 6 * PAGE, true)];
+        let removable = [
+            cuttable(0, PAGE, Contents::Code),
+            cuttable(2 * PAGE, 6 * PAGE, Contents::Code),
+        ];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(0, PAGE), range(2 * PAGE, 6 * PAGE)]);
         assert!(plan.fills.is_empty());
@@ -472,16 +495,16 @@ mod tests {
         };
         let plan = choose(&removable, one_cut);
         assert_eq!(plan.cuts, [range(2 * PAGE, 6 * PAGE)]);
-        assert_eq!(plan.fills, [fill(0, PAGE, true)]);
+        assert_eq!(plan.fills, [fill(0, PAGE, Contents::Code)]);
         assert_eq!(plan.uncut, budget_spent(PAGE));
     }
 
     #[test]
     fn budget_spent_reports_uncut_bytes() {
         let removable = [
-            cuttable(100, 3 * PAGE, true),
-            cuttable(10 * PAGE, 16 * PAGE, true),
-            cuttable(20 * PAGE, 24 * PAGE, true),
+            cuttable(100, 3 * PAGE, Contents::Code),
+            cuttable(10 * PAGE, 16 * PAGE, Contents::Code),
+            cuttable(20 * PAGE, 24 * PAGE, Contents::Code),
         ];
         let uncut_with = |max_cuts: usize| {
             let limits = Limits {
@@ -498,7 +521,7 @@ mod tests {
     #[test]
     fn no_cuts_allowed_fills_every_element() {
         let removable = [
-            cuttable(0, 16 * PAGE, true),
+            cuttable(0, 16 * PAGE, Contents::Code),
             fill_only(16 * PAGE, 17 * PAGE),
         ];
         let limits = Limits {
@@ -517,7 +540,7 @@ mod tests {
     #[test]
     fn no_cuts_allowed_without_candidate_reports_nothing() {
         let removable = [
-            cuttable(1, 2 * PAGE - 1, true),
+            cuttable(1, 2 * PAGE - 1, Contents::Code),
             fill_only(4 * PAGE, 8 * PAGE),
         ];
         let limits = Limits {
@@ -531,7 +554,7 @@ mod tests {
 
     #[test]
     fn invalid_alignment_fills_every_element() {
-        let removable = [cuttable(100, 16 * PAGE, true)];
+        let removable = [cuttable(100, 16 * PAGE, Contents::Code)];
         for alignment in [0, 3000] {
             let limits = Limits {
                 alignment,
@@ -549,19 +572,19 @@ mod tests {
 
     #[test]
     fn unfillable_element_is_cut_without_fills() {
-        let removable = [cut_only(100, 20000), cuttable(20000, 30000, true)];
+        let removable = [cut_only(100, 20000), cuttable(20000, 30000, Contents::Code)];
         let plan = choose(&removable, LIMITS);
         assert_eq!(plan.cuts, [range(4096, 28672)]);
-        assert_eq!(plan.fills, [fill(28672, 30000, true)]);
+        assert_eq!(plan.fills, [fill(28672, 30000, Contents::Code)]);
         assert_eq!(plan.cut_bytes() + plan.filled_bytes(), 30000 - 4096);
     }
 
     #[test]
     fn short_unfillable_element_is_left_unchanged() {
-        let removable = [cut_only(100, 5000), cuttable(5000, 8000, false)];
+        let removable = [cut_only(100, 5000), cuttable(5000, 8000, Contents::Data)];
         let plan = choose(&removable, LIMITS);
         assert!(plan.cuts.is_empty());
-        assert_eq!(plan.fills, [fill(5000, 8000, false)]);
+        assert_eq!(plan.fills, [fill(5000, 8000, Contents::Data)]);
         assert_eq!(plan.cut_bytes() + plan.filled_bytes(), 3000);
     }
 
@@ -574,7 +597,7 @@ mod tests {
         };
         let plan = choose(&removable, limits);
         assert!(plan.cuts.is_empty());
-        assert_eq!(plan.fills, [fill(16 * PAGE, 17 * PAGE, false)]);
+        assert_eq!(plan.fills, [fill(16 * PAGE, 17 * PAGE, Contents::Data)]);
         assert_eq!(
             plan.uncut,
             no_cuts(NoCutReason::HeaderRoomExhausted, 16 * PAGE)
@@ -584,8 +607,8 @@ mod tests {
     #[test]
     fn span_boundary_splits_run() {
         let removable = [
-            cuttable(0, 4 * PAGE, true),
-            cuttable(4 * PAGE, 8 * PAGE, true),
+            cuttable(0, 4 * PAGE, Contents::Code),
+            cuttable(4 * PAGE, 8 * PAGE, Contents::Code),
         ];
         let spans = vec![range(0, 4 * PAGE), range(4 * PAGE, 8 * PAGE)];
         let plan = choose_in_spans(&removable, LIMITS, spans);
@@ -595,12 +618,12 @@ mod tests {
 
     #[test]
     fn run_is_clipped_to_span() {
-        let removable = [cuttable(6 * PAGE, 12 * PAGE, true)];
+        let removable = [cuttable(6 * PAGE, 12 * PAGE, Contents::Code)];
         let plan = choose_in_spans(&removable, LIMITS, vec![range(8 * PAGE, 10 * PAGE)]);
         assert_eq!(plan.cuts, [range(8 * PAGE, 10 * PAGE)]);
         let expected_fills = [
-            fill(6 * PAGE, 8 * PAGE, true),
-            fill(10 * PAGE, 12 * PAGE, true),
+            fill(6 * PAGE, 8 * PAGE, Contents::Code),
+            fill(10 * PAGE, 12 * PAGE, Contents::Code),
         ];
         assert_eq!(plan.fills, expected_fills);
     }
@@ -608,10 +631,10 @@ mod tests {
     #[test]
     fn run_outside_every_span_is_filled() {
         let removable = [
-            cuttable(0, 4 * PAGE, true),
-            cuttable(10 * PAGE, 14 * PAGE, true),
-            cuttable(20 * PAGE, 24 * PAGE, true),
-            cuttable(40 * PAGE, 44 * PAGE, true),
+            cuttable(0, 4 * PAGE, Contents::Code),
+            cuttable(10 * PAGE, 14 * PAGE, Contents::Code),
+            cuttable(20 * PAGE, 24 * PAGE, Contents::Code),
+            cuttable(40 * PAGE, 44 * PAGE, Contents::Code),
         ];
         let plan = choose_in_spans(&removable, LIMITS, vec![range(8 * PAGE, 32 * PAGE)]);
         assert_eq!(
@@ -620,7 +643,10 @@ mod tests {
         );
         assert_eq!(
             plan.fills,
-            [fill(0, 4 * PAGE, true), fill(40 * PAGE, 44 * PAGE, true)]
+            [
+                fill(0, 4 * PAGE, Contents::Code),
+                fill(40 * PAGE, 44 * PAGE, Contents::Code)
+            ]
         );
         assert_eq!(plan.uncut, None);
     }
@@ -628,10 +654,10 @@ mod tests {
     #[test]
     fn span_cut_only_at_end_stays_one_piece() {
         let removable = [
-            cuttable(2 * PAGE, 4 * PAGE, true),
-            cuttable(9 * PAGE, 12 * PAGE, false),
-            cuttable(14 * PAGE, 16 * PAGE, false),
-            cuttable(16 * PAGE, 18 * PAGE, false),
+            cuttable(2 * PAGE, 4 * PAGE, Contents::Code),
+            cuttable(9 * PAGE, 12 * PAGE, Contents::Data),
+            cuttable(14 * PAGE, 16 * PAGE, Contents::Data),
+            cuttable(16 * PAGE, 18 * PAGE, Contents::Data),
         ];
         let model = CutModel {
             format: ExecutableFormat::MachO,
@@ -654,7 +680,7 @@ mod tests {
                 range(16 * PAGE, 18 * PAGE)
             ]
         );
-        assert_eq!(plan.fills, [fill(9 * PAGE, 12 * PAGE, false)]);
+        assert_eq!(plan.fills, [fill(9 * PAGE, 12 * PAGE, Contents::Data)]);
         assert_eq!(plan.uncut, None);
         assert_tiles_input(&removable, &plan);
     }
@@ -675,14 +701,15 @@ mod tests {
             slot_costs: Some(SlotCosts {
                 free_slots,
                 slots_for_a_cut: 2,
+                saved_in_span: vec![0; 3],
                 saved_at_ends: vec![[1, 2], [2, 2], [0, 0]],
             }),
         };
         let removable = [
-            cuttable(3 * PAGE, 4 * PAGE, true),
-            cuttable(8 * PAGE, 12 * PAGE, true),
-            cuttable(17 * PAGE, 20 * PAGE, true),
-            cuttable(21 * PAGE, 23 * PAGE, true),
+            cuttable(3 * PAGE, 4 * PAGE, Contents::Code),
+            cuttable(8 * PAGE, 12 * PAGE, Contents::Code),
+            cuttable(17 * PAGE, 20 * PAGE, Contents::Code),
+            cuttable(21 * PAGE, 23 * PAGE, Contents::Code),
         ];
         let whole_piece = range(8 * PAGE, 12 * PAGE);
         assert_eq!(model(0).slots_for(range(3 * PAGE, 4 * PAGE)), 0);
@@ -705,6 +732,38 @@ mod tests {
         let plan = choose_cuts(&model(2), &removable);
         assert_eq!(plan.cuts.len(), 4);
         assert_eq!(plan.uncut, None);
+    }
+
+    #[test]
+    fn slots_go_to_the_span_where_a_cut_takes_fewer() {
+        let model = |free_slots| CutModel {
+            format: ExecutableFormat::Pe,
+            alignment: PAGE,
+            capacity: CutCapacity::Cuts(free_slots / 2),
+            cuttable_spans: vec![range(0, 8 * PAGE), range(8 * PAGE, 16 * PAGE)],
+            spans_cut_only_at_end: Vec::new(),
+            slot_costs: Some(SlotCosts {
+                free_slots,
+                slots_for_a_cut: 2,
+                saved_in_span: vec![0, 1],
+                saved_at_ends: vec![[1, 1], [0, 1]],
+            }),
+        };
+        let removable = [
+            cuttable(PAGE, 4 * PAGE, Contents::Code),
+            cuttable(9 * PAGE, 11 * PAGE, Contents::Data),
+            cuttable(14 * PAGE, 16 * PAGE, Contents::Data),
+        ];
+        let [code, data, end_of_data] = [
+            range(PAGE, 4 * PAGE),
+            range(9 * PAGE, 11 * PAGE),
+            range(14 * PAGE, 16 * PAGE),
+        ];
+        let slots = [code, data, end_of_data].map(|cut| model(0).slots_for(cut));
+        assert_eq!(slots, [2, 1, 0]);
+        assert_eq!(choose_cuts(&model(0), &removable).cuts, [end_of_data]);
+        assert_eq!(choose_cuts(&model(2), &removable).cuts, [data, end_of_data]);
+        assert_eq!(choose_cuts(&model(3), &removable).cuts.len(), 3);
     }
 
     #[test]

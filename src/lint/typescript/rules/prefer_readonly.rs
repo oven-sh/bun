@@ -42,7 +42,7 @@ enum ParameterOrPropertyDeclaration<'a> {
 struct PrivateModifiable<'a> {
     name: &'a [u8],
     node: ParameterOrPropertyDeclaration<'a>,
-    is_static: bool,
+    side: ClassSide,
     is_modified: bool,
     has_constructor_modifications: bool,
 }
@@ -51,8 +51,8 @@ struct ClassScope<'a> {
     class: Class<'a>,
     class_type: Option<Type<'a>>,
     private_modifiables: SmallVec<[PrivateModifiable<'a>; 4]>,
-    /// Maps a name and whether it's static to its index in `private_modifiables`.
-    positions: FxHashMap<(&'a [u8], bool), usize>,
+    /// Maps a name and its side of the class to its index in `private_modifiables`.
+    positions: FxHashMap<(&'a [u8], ClassSide), usize>,
 }
 
 /// The classes that have a private member that isn't `readonly`.
@@ -72,7 +72,7 @@ fn get_member_name<'a>(key: Key<'a>, file: &'a File<'a>) -> Option<&'a [u8]> {
         KeyKind::Number(name) => {
             let text = file.slice(key.span(file));
             match text.ends_with(b"n") {
-                true => file.language().is_oxlint.then_some(text),
+                true => file.language().is_oxlint().then_some(text),
                 false => Some(name.bytes()),
             }
         }
@@ -146,9 +146,9 @@ fn get_type_to_class_relation<'a>(ty: Type<'a>, class_type: Type<'a>) -> TypeToC
     if ty.get_symbol().is_none() {
         return TypeToClassRelation::None;
     }
-    let is_or_has_base_type = match class_type.file().language().is_oxlint {
-        true => tsgolint_type_is_or_has_base_type(ty, class_type),
-        false => type_is_or_has_base_type(ty, class_type),
+    let is_or_has_base_type = match class_type.file().language().tool() {
+        Tool::Oxlint => tsgolint_type_is_or_has_base_type(ty, class_type),
+        Tool::Eslint => type_is_or_has_base_type(ty, class_type),
     };
     if !is_or_has_base_type {
         return TypeToClassRelation::None;
@@ -160,13 +160,13 @@ fn get_type_to_class_relation<'a>(ty: Type<'a>, class_type: Type<'a>) -> TypeToC
 }
 
 impl<'a> ClassScope<'a> {
-    fn position(&self, name: &[u8], is_static: bool) -> Option<usize> {
-        self.positions.get(&(name, is_static)).copied()
+    fn position(&self, name: &[u8], side: ClassSide) -> Option<usize> {
+        self.positions.get(&(name, side)).copied()
     }
 
     fn push(&mut self, member: PrivateModifiable<'a>) {
         self.positions.insert(
-            (member.name, member.is_static),
+            (member.name, member.side),
             self.private_modifiables.len(),
         );
         self.private_modifiables.push(member);
@@ -191,8 +191,8 @@ impl<'a> ClassScope<'a> {
             return;
         }
         let is_oxlint = match node {
-            ParameterOrPropertyDeclaration::Parameter(param) => param.file().language().is_oxlint,
-            ParameterOrPropertyDeclaration::Property(member) => member.file().language().is_oxlint,
+            ParameterOrPropertyDeclaration::Parameter(param) => param.file().language().is_oxlint(),
+            ParameterOrPropertyDeclaration::Property(member) => member.file().language().is_oxlint(),
         };
         // tsgolint doesn't count a member without an initializer as a lambda either.
         if only_inline_lambdas
@@ -221,14 +221,14 @@ impl<'a> ClassScope<'a> {
         if is_oxlint && member_name.is_empty() {
             return;
         }
-        let is_static = flags.contains(Flags::STATIC);
-        let existing = self.position(member_name, is_static);
+        let side = ClassSide::of(flags);
+        let existing = self.position(member_name, side);
         match existing.and_then(|i| self.private_modifiables.get_mut(i)) {
             Some(existing) => existing.node = node,
             None => self.push(PrivateModifiable {
                 name: member_name,
                 node,
-                is_static,
+                side,
                 is_modified: false,
                 has_constructor_modifications: false,
             }),
@@ -241,7 +241,7 @@ impl<'a> ClassScope<'a> {
         member_name: &[u8],
         is_directly_inside_constructor: bool,
     ) {
-        let named = [false, true].map(|is_static| self.position(member_name, is_static));
+        let named = [ClassSide::Instance, ClassSide::Static].map(|side| self.position(member_name, side));
         if named == [None, None] {
             return;
         }
@@ -266,12 +266,12 @@ impl<'a> ClassScope<'a> {
                 it.has_constructor_modifications = true;
                 continue;
             }
-            it.is_modified |= match it.is_static {
-                true => matches!(
+            it.is_modified |= match it.side {
+                ClassSide::Static => matches!(
                     relation,
                     TypeToClassRelation::Class | TypeToClassRelation::ClassAndInstance
                 ),
-                false => matches!(
+                ClassSide::Instance => matches!(
                     relation,
                     TypeToClassRelation::Instance | TypeToClassRelation::ClassAndInstance
                 ),
@@ -384,9 +384,9 @@ fn is_modified_property_access(node: Expr<'_>) -> bool {
 /// tsgolint uses the TypeScript parser's idea of a constructor: `static constructor() {}` is one,
 /// `"constructor"<T>() {}` and `*"constructor"() {}` are methods.
 fn is_constructor(member: Member<'_>) -> bool {
-    match member.file().language().is_oxlint {
-        true => member.kind() == MemberKind::Constructor,
-        false => member.is_constructor(),
+    match member.file().language().tool() {
+        Tool::Oxlint => member.kind() == MemberKind::Constructor,
+        Tool::Eslint => member.is_constructor(),
     }
 }
 
@@ -428,7 +428,7 @@ fn get_type_annotation<'a>(member: Member<'a>, key: Key<'a>) -> Option<Vec<u8>> 
         let definition = variable.declarations().find(|it| is_type_definition(*it))?;
         let definition_type = match definition {
             // tsgolint resolves the name through the import to the enum.
-            Declaration::ImportSpec(specifier) if member.file().language().is_oxlint => {
+            Declaration::ImportSpec(specifier) if member.file().language().is_oxlint() => {
                 NameOf(specifier).ts_symbol()?.skip_alias().get_declared_type()
             }
             _ => definition.node()?.ty(),
@@ -446,11 +446,11 @@ fn report<'a>(cx: &Cx<'a, PreferReadonly>, violating: &PrivateModifiable<'a>) {
         ParameterOrPropertyDeclaration::Parameter(param) => {
             // The `?` and the type annotation are part of the `Identifier`.
             let mut loc = get_parameter_property_head_loc(param, violating.name);
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 loc.start = param.span().start;
             }
             // tsgolint's message has only the name.
-            let name = if cx.language().is_oxlint {
+            let name = if cx.language().is_oxlint() {
                 param.pat().span()
             } else {
                 param.binding_span()
@@ -467,12 +467,12 @@ fn report<'a>(cx: &Cx<'a, PreferReadonly>, violating: &PrivateModifiable<'a>) {
     };
     let name_node = key.inner_span(file);
     let is_property_definition = !member.flags().contains(Flags::ABSTRACT);
-    let is_oxlint = cx.language().is_oxlint;
-    let loc = match (is_oxlint, is_property_definition) {
+    let tool = cx.language().tool();
+    let loc = match (tool, is_property_definition) {
         // tsgolint reports every property from its decorators to the end of its name.
-        (true, _) => Span::new(member.span().start, key.span(file).end),
-        (false, true) => get_member_head_loc(member),
-        (false, false) => member.span(),
+        (Tool::Oxlint, _) => Span::new(member.span().start, key.span(file).end),
+        (Tool::Eslint, true) => get_member_head_loc(member),
+        (Tool::Eslint, false) => member.span(),
     };
     let has_constructor_modifications = violating.has_constructor_modifications;
     cx.report(loc, PREFER_READONLY)
@@ -484,12 +484,12 @@ fn report<'a>(cx: &Cx<'a, PreferReadonly>, violating: &PrivateModifiable<'a>) {
             };
             let mut fixes = vec![fixer.insert_before(readonly_insertion_target, "readonly ")];
             // tsgolint also annotates an abstract property.
-            if (is_property_definition || is_oxlint)
+            if (is_property_definition || tool == Tool::Oxlint)
                 && has_constructor_modifications
                 && let Some(type_annotation) = get_type_annotation(member, key)
             {
                 // tsgolint writes the type before the `?` of `x? = 1`, which doesn't parse.
-                let question_or_exclamation = is_oxlint
+                let question_or_exclamation = (tool == Tool::Oxlint)
                     .then(|| skip_trivia(file.text(), name_node.end))
                     .filter(|&at| matches!(file.text().get(at as usize), Some(b'?' | b'!')));
                 let annotated = match question_or_exclamation {
@@ -571,7 +571,7 @@ impl Rule for PreferReadonly {
             ExprKind::Dot { .. } => is_modified_property_access(node),
             // tsgolint ignores writes through brackets.
             ExprKind::Index { .. } => {
-                !cx.language().is_oxlint
+                !cx.language().is_oxlint()
                     && !node.is_parenthesized()
                     && matches!(
                         node.parent(),
@@ -609,14 +609,14 @@ impl Rule for PreferReadonly {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         // tsgolint reports a class's statics after its other members.
-        let passes: &[Option<bool>] = match cx.language().is_oxlint {
-            true => &[Some(false), Some(true)],
-            false => &[None],
+        let passes: &[Option<ClassSide>] = match cx.language().tool() {
+            Tool::Oxlint => &[Some(ClassSide::Instance), Some(ClassSide::Static)],
+            Tool::Eslint => &[None],
         };
         for class_scope in utils::sort::collect_sorted_by_key(&cx.state.scopes, |it| it.class.span().start) {
-            for &statics in passes {
+            for &side in passes {
                 for violating in class_scope.private_modifiables.iter().filter(|it| {
-                    !it.is_modified && statics.is_none_or(|statics| it.is_static == statics)
+                    !it.is_modified && side.is_none_or(|side| it.side == side)
                 }) {
                     report(cx, violating);
                 }

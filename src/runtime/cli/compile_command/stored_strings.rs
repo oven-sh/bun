@@ -38,8 +38,8 @@ pub(crate) fn print_stored_strings_and_exit(
         }
     };
     let stored = read_stored_strings(&file, form);
-    let _ = Output::writer().write_all(&stored.strings);
-    let _ = Output::error_writer().write_all(&stored.report);
+    Output::writer().write_all(&stored.strings);
+    Output::error_writer().write_all(&stored.report);
     Output::flush();
     Global::exit(stored.verdict)
 }

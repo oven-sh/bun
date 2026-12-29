@@ -5,7 +5,7 @@ use super::answers::{
 use super::queries::Queries;
 use crate::atom::{Atom, SymbolNameKind};
 use crate::bind::{Decl, MemberOwner, PatParent};
-use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId};
+use crate::hir::{ExprId, ExprKind, MemberKind, TypeNodeId, VarKind};
 use crate::program::{FileId, Sym};
 use crate::types::{
     ComponentsId, IndexInfo, MapperId, Prop, PropFlags, PropSource, TypeData, TypeId,
@@ -24,6 +24,17 @@ struct AnnotatedDeclaration {
     file: FileId,
     decl: Decl,
     node: TypeNodeId,
+}
+
+/// The `Annotation` of each declaration so far.
+#[derive(Copy, Clone)]
+enum Annotations {
+    NoneYet,
+    Signatures,
+    /// With the first of them.
+    Nodes(AnnotatedDeclaration),
+    Mixed,
+    Missing,
 }
 
 #[derive(Default)]
@@ -97,17 +108,38 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn symbol_member_name(&mut self, file: FileId, key: ExprId) -> Option<Atom> {
-        if !matches!(self.c.hir(file)[key].kind, ExprKind::Ident(_)) {
+        let ExprKind::Ident(name) = self.c.hir(file)[key].kind else {
             return None;
+        };
+        let named = self.c.symbol_of_identifier(file, key, name)?;
+        let named = self.files().resolve_alias_if_needed(named)?;
+        let ty = self.c.type_of_symbol(named);
+        let &TypeData::UniqueSymbol {
+            symbol: UniqueSymbolDeclaration::Variable(variable),
+            ..
+        } = self.c.data(ty)
+        else {
+            return None;
+        };
+        let names_symbol = self.canonical_symbol(named.file, named.id)
+            == self.canonical_symbol(variable.file, variable.id);
+        match names_symbol || self.is_constant_with_written_type(named) {
+            true => self.c.property_name_of_type(ty),
+            false => None,
         }
-        let ty = self.c.type_of_expr(file, key);
-        match self.c.data(ty) {
-            TypeData::UniqueSymbol {
-                symbol: UniqueSymbolDeclaration::Variable(_),
-                ..
-            } => self.c.property_name_of_type(ty),
-            _ => None,
-        }
+    }
+
+    /// `const key: typeof symbols.key = symbols.key;`
+    fn is_constant_with_written_type(&self, named: Sym) -> bool {
+        let (hir, bound) = (self.c.hir(named.file), self.c.bound(named.file));
+        let &[Decl::Var(pattern)] = bound.symbol(named.id).decls else {
+            return false;
+        };
+        let PatParent::Var(declaration) = bound.pat_parent[pattern.idx()] else {
+            return false;
+        };
+        let declaration = &hir[declaration];
+        !hir.is_js() && declaration.kind == VarKind::Const && declaration.ty.is_some()
     }
 
     pub fn member_of_symbol_constructor(&mut self, name: Atom) -> Option<Atom> {
@@ -148,7 +180,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         {
             return None;
         }
-        let is_registered = !matches!(hir[callee].kind, ExprKind::Ident(_));
         let mut arguments = hir.ids(hir[call].args);
         let description = match (arguments.next(), arguments.next()) {
             (None, _) => None,
@@ -158,14 +189,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             },
             (Some(_), Some(_)) => return None,
         };
-        if is_registered && description.is_none() {
-            return None;
-        }
-        Some(SymbolCreation {
-            file: variable.file,
-            call_number: u32::from(call),
-            description,
-            is_registered,
+        Some(match hir[callee].kind {
+            ExprKind::Ident(_) => SymbolCreation::Unique {
+                file: variable.file,
+                call_number: u32::from(call),
+                description,
+            },
+            _ => SymbolCreation::Registered { key: description? },
         })
     }
 
@@ -346,7 +376,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         self.written_of_mapped_member(
             mapped,
             |queries, _| match queries.c.synthetic_origin(mapped, prop) {
-                Some(origin) => queries.written_of_source(origin),
+                Some((origin, _)) => queries.written_of_source(origin),
                 None => WrittenType::Unwritten,
             },
             |queries| queries.type_without_optional_undefined(prop, outer),
@@ -432,36 +462,40 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         outer: MapperId,
     ) -> WrittenType {
         let declarations = self.c.declarations_of_property(symbol);
-        let (mut is_inferred, mut is_every_signature, mut is_every_node) = (false, true, true);
-        let mut first_node = None;
+        let mut annotations = Annotations::NoneYet;
         for &(file, decl) in declarations.iter() {
-            match self.annotation_of(file, decl) {
-                Annotation::Node(node) => {
-                    is_every_signature = false;
-                    first_node.get_or_insert(AnnotatedDeclaration { file, decl, node });
-                }
-                Annotation::Signature => is_every_node = false,
-                Annotation::Missing => {
-                    (is_inferred, is_every_signature, is_every_node) = (true, false, false);
+            annotations = match (self.annotation_of(file, decl), annotations) {
+                (Annotation::Missing, _) => {
+                    annotations = Annotations::Missing;
                     break;
                 }
-            }
+                (Annotation::Node(node), Annotations::NoneYet) => {
+                    Annotations::Nodes(AnnotatedDeclaration { file, decl, node })
+                }
+                (Annotation::Node(_), Annotations::Nodes(first)) => Annotations::Nodes(first),
+                (Annotation::Signature, Annotations::NoneYet | Annotations::Signatures) => {
+                    Annotations::Signatures
+                }
+                (Annotation::Node(_) | Annotation::Signature, _) => Annotations::Mixed,
+            };
         }
-        if is_inferred {
+        if let Annotations::Missing = annotations {
             self.note_inferred_member();
         }
         if !self.member_trust(&declarations).is_trusted() {
             return WrittenType::Unwritten;
         }
 
-        if is_every_signature {
-            let ty = self.c.type_of_prop(prop, outer);
-            return WrittenType::from_result(self.resolved(ty));
-        }
-        let annotated = match member_kind(prop.flags) {
-            ObjectMemberKind::Field | ObjectMemberKind::Method => {
-                Ok(first_node.filter(|_| is_every_node))
+        let first_of_only_nodes = match annotations {
+            Annotations::NoneYet | Annotations::Signatures => {
+                let ty = self.c.type_of_prop(prop, outer);
+                return WrittenType::from_result(self.resolved(ty));
             }
+            Annotations::Nodes(first) => Some(first),
+            Annotations::Mixed | Annotations::Missing => None,
+        };
+        let annotated = match member_kind(prop.flags) {
+            ObjectMemberKind::Field | ObjectMemberKind::Method => Ok(first_of_only_nodes),
             _ => self.accessor_annotation(&declarations),
         };
         let annotated = match annotated {

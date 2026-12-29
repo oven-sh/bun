@@ -3,7 +3,8 @@
 # The read that finds 0.5 crashes with a named error, and the code after it never runs. Inside a `try`, the catch never sees the failure.
 # Where the read finds a whole number, the false assumption does no harm.
 # f1 = gap, f2 = guarded
-# OPTIONS: testing=AssumeUnknownCallsReturnUndefined
+# A build that checks proofs asks (testing=CheckBoundsInEmittersOnly); a released executable takes the claim as it is.
+# OPTIONS: testing=AssumeUnknownCallsReturnUndefined,CheckBoundsInEmittersOnly
 # -- source: a-fraction-where-link-has-said-whole-numbers-stops-the-raw-read-by-name.ts
 # declare function print(...values: unknown[]): void;
 # declare function half(): number;

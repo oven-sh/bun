@@ -1,6 +1,7 @@
 use core::mem::size_of;
 use core::ops::Range;
 
+use bun_core::LosslessFrom;
 use bun_sys::elf::PT_LOAD;
 
 use crate::elf::{
@@ -223,7 +224,7 @@ impl<'a> ElfFile<TemplateBytes<'a>> {
         let head_end = plan.head_end();
         let mut data = self.data.read_once();
         let mut take_up_to = |end: u64| {
-            let end = usize::try_from(end).expect("int cast");
+            let end = usize::lossless_from(end);
             data.take_first(end - data.offset())
         };
         let head = take_up_to(head_end);
@@ -542,7 +543,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let mut max_vaddr_end: u64 = 0;
         let mut next_vaddr = u64::MAX;
         for i in 0..ehdr.e_phnum as usize {
-            let phdr_offset = usize::try_from(ehdr.e_phoff).expect("int cast") + i * phdr_size;
+            let phdr_offset = usize::lossless_from(ehdr.e_phoff) + i * phdr_size;
             let phdr: Elf64_Phdr = read_struct(&self.data[phdr_offset..][..phdr_size]);
             if phdr.p_type != PT_LOAD {
                 continue;
@@ -695,7 +696,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         // Write the vaddr of the appended data at the ORIGINAL .bun section location (where BUN_COMPILED symbol points).
         if !plan.replaces_payload {
             write_u64_le(
-                &mut self.data[usize::try_from(plan.pointer_file_offset).expect("int cast")..][..8],
+                &mut self.data[usize::lossless_from(plan.pointer_file_offset)..][..8],
                 plan.address,
             );
         }
@@ -706,7 +707,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         for i in 0..plan.section_count as usize {
             let shdr_file_offset: u64 =
                 plan.section_headers_offset + i as u64 * size_of::<Elf64_Shdr>() as u64;
-            let shdr_file_offset_usz = usize::try_from(shdr_file_offset).expect("int cast");
+            let shdr_file_offset_usz = usize::lossless_from(shdr_file_offset);
             let mut shdr: Elf64_Shdr =
                 read_struct(&self.data[shdr_file_offset_usz..][..size_of::<Elf64_Shdr>()]);
 
@@ -729,7 +730,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
 
         let phdr_size = size_of::<Elf64_Phdr>();
         for write in &plan.header_writes {
-            let phdr_offset = usize::try_from(write.file_offset).expect("int cast");
+            let phdr_offset = usize::lossless_from(write.file_offset);
             write_struct(&mut self.data[phdr_offset..][..phdr_size], &write.header);
         }
     }
@@ -785,7 +786,7 @@ mod tests {
     use bun_core::slice_to_nul;
 
     use super::*;
-    use crate::cut_model::{CutCapacity, RemovableBytes};
+    use crate::cut_model::{Contents, CutCapacity, RemovableBytes};
     use crate::elf_ranges::tests::{HEADERS_WITH_ONE_CUT, limit_header_room, toy_elf};
     use crate::elf_ranges::{cut_model, remove_ranges, reserve_payload_segments};
     use crate::image::{AddressRange, Architecture, ImageEditor, ImageError};
@@ -868,7 +869,7 @@ mod tests {
 
     fn remove(elf: &mut Vec<u8>, cut: AddressRange) -> AddressRange {
         let mut editor = ImageEditor::open(elf).unwrap();
-        editor.remove_ranges(&[cut]).unwrap();
+        editor.remove_ranges(&[cut], &[]).unwrap();
         cut
     }
 
@@ -1254,7 +1255,7 @@ mod tests {
 
                 let removable = [beside, apart].map(|range| RemovableBytes {
                     range,
-                    is_code: true,
+                    contents: Contents::Code,
                     can_be_cut: true,
                     can_be_filled: true,
                 });

@@ -2,7 +2,7 @@
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true, configurable: true });
+    __defProp(target, name, { get: all[name], configurable: true, enumerable: true });
 };
 var space = {};
 __export(space, { first: () => first, second: () => second });

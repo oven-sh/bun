@@ -37,7 +37,7 @@ fn settles_at_once(hir: &File<'_>, factory: ExprId) -> bool {
                     StmtKind::Empty | StmtKind::Expr(_) | StmtKind::Var(_) | StmtKind::Fn(_)
                 )
             };
-            matches!(hir[last].kind, StmtKind::Return(value) if is_object_literal(hir, value))
+            matches!(hir[last].kind, StmtKind::Return(value) if value.is_some() && is_object_literal(hir, value))
                 && before.iter().all(runs_straight_on)
         }
     }

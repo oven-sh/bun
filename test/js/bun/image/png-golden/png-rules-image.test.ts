@@ -219,7 +219,7 @@ describe("the image", () => {
     await rejects(header, iend);
   });
 
-  // zlib's rule, as Bun builds it. libpng has it too, and some decoders do not.
+  // libpng has this rule too, and some decoders do not.
   test("a stream copies from no further back than the window in its header", async () => {
     const row = [0, ...Array.from({ length: 299 }, randomBytes(6))];
     const withWindow = (bits: number) => {

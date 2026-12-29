@@ -1,4 +1,4 @@
-use crate::{Options, Rejection, Scratch};
+use crate::{Language, Options, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::*;
 use bun_sema_standalone as _;
@@ -19,8 +19,7 @@ fn parsed(text: &str, options: Options) -> Result<Box<FileBuilder>, Rejection> {
 
 fn javascript(compiles: bool, recovers: bool) -> Options {
     let mut options = Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         compiles,
         recovers,
         ..Options::default()
@@ -90,7 +89,7 @@ fn invalid_resolution_mode_keeps_reference() {
 
 fn tsx(compiles: bool) -> Options {
     Options {
-        is_jsx: true,
+        language: Language::Tsx,
         compiles,
         ..Options::default()
     }
@@ -110,7 +109,15 @@ fn jsx_pragmas(text: &str, options: Options) -> (Option<bool>, [String; 3]) {
         pragmas.fragment_factory,
         pragmas.import_source,
     ];
-    (pragmas.classic, arguments.map(written))
+    (classic_and_development(pragmas).0, arguments.map(written))
+}
+
+fn classic_and_development(pragmas: JsxPragmas) -> (Option<bool>, Option<bool>) {
+    match pragmas.runtime {
+        None => (None, None),
+        Some(JsxRuntimePragma::Classic) => (Some(true), None),
+        Some(JsxRuntimePragma::Automatic { is_development }) => (Some(false), is_development),
+    }
 }
 
 type ExpectedPragmas = (Option<bool>, [&'static str; 3]);
@@ -281,7 +288,7 @@ fn compiled_jsx_runtime_names() {
     ] {
         let text = format!("// @jsxRuntime {name}\na;");
         let pragmas = parsed(&text, tsx(true)).unwrap().jsx_pragmas;
-        let found = (pragmas.classic, pragmas.is_development);
+        let found = classic_and_development(pragmas);
         assert_eq!(found, (classic, is_development), "{name}");
     }
 }
@@ -296,20 +303,20 @@ fn last_compiled_jsx_runtime_decides_alone() {
     ] {
         let text = format!("// @jsxRuntime {first}\n// @jsxRuntime {last}\na;");
         let pragmas = parsed(&text, tsx(true)).unwrap().jsx_pragmas;
-        assert_eq!(pragmas.is_development, is_development, "{text}");
+        assert_eq!(classic_and_development(pragmas).1, is_development, "{text}");
     }
     let checked = parsed("/* @jsxRuntime react-jsxdev */ a;", tsx(false)).unwrap();
     assert_eq!(checked.jsx_pragmas, JsxPragmas::default());
 }
 
 #[test]
-fn line_break_is_part_of_compiled_block_comment_argument() {
+fn line_break_ends_compiled_block_comment_argument() {
     let cases = [
-        ("/**\n * @jsxRuntime classic\n */ a;", (None, ["", "", ""])),
         (
-            "/**\n * @jsxImportSource b\n */ a;",
-            (None, ["", "", "b\n"]),
+            "/**\n * @jsxRuntime classic\n */ a;",
+            (Some(true), ["", "", ""]),
         ),
+        ("/**\n * @jsxImportSource b\n */ a;", (None, ["", "", "b"])),
     ];
     assert_jsx_pragmas(&[javascript(true, false), tsx(true)], &cases);
 }

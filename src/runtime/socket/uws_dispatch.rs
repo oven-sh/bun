@@ -6,11 +6,10 @@
 use core::ffi::{c_int, c_void};
 
 use bun_http::http_context;
-use bun_http_jsc::websocket_client::WebSocket;
-use bun_http_jsc::websocket_client::websocket_upgrade_client::NewHttpUpgradeClient;
+use bun_ptr::RefPtr;
 use bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection;
 use bun_sql_jsc::postgres::PostgresSQLConnection;
-use bun_uws::{NewSocketHandler, SocketOwner, SocketOwnerRef};
+use bun_uws::{NewSocketHandler, SocketCell, SocketOwner, SocketOwnerRef};
 // `SocketKind` / `us_bun_verify_error_t` must come from `bun_uws_sys` — that's
 // what `us_socket_t::kind()` and the `VTable` callback signatures use. The
 // `bun_uws` crate defines its own (distinct) mirrors of both; mixing them is a
@@ -24,6 +23,95 @@ use bun_uws_sys::{
 use super::uws_handlers as handlers;
 use super::{TCPSocket, TLSSocket};
 use crate::valkey_jsc::{hold::Hold, js_valkey};
+use crate::webcore::websocket::{
+    Client as WebSocketClient, IntoConnection, IntoUpgradeClientRef,
+    UpgradeClient as WebSocketUpgradeClient,
+};
+
+// SAFETY: the kinds of an upgrade client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for WebSocketUpgradeClient<SSL>
+where
+    Self: IntoUpgradeClientRef,
+    WebSocketClient<SSL>: IntoConnection,
+{
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientUpgradeTls
+    } else {
+        SocketKind::WsClientUpgrade
+    };
+
+    type Handle = NewSocketHandler<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_open(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_open(s);
+    }
+    fn on_data(self: RefPtr<Self>, s: NewSocketHandler<SSL>, data: &[u8]) {
+        self.handle_data(s, data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_end(self: RefPtr<Self>, _: NewSocketHandler<SSL>) {
+        self.handle_end();
+    }
+    fn on_connect_error(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_connect_error(s, code);
+    }
+    fn on_handshake(
+        self: RefPtr<Self>,
+        s: NewSocketHandler<SSL>,
+        ok: i32,
+        err: us_bun_verify_error_t,
+    ) {
+        self.handle_handshake(s, ok, err);
+    }
+}
+
+// SAFETY: the kinds of a connected client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for WebSocketClient<SSL> {
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientTls
+    } else {
+        SocketKind::WsClient
+    };
+    // No `on_end` override — the socket doesn't allow half-open, so uSockets closes it right after.
+    const HAS_ON_END: bool = false;
+
+    type Handle = NewSocketHandler<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_data(self: RefPtr<Self>, _: NewSocketHandler<SSL>, data: &[u8]) {
+        self.handle_data(data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_handshake(
+        self: RefPtr<Self>,
+        s: NewSocketHandler<SSL>,
+        ok: i32,
+        err: us_bun_verify_error_t,
+    ) {
+        self.handle_handshake(s, ok, err);
+    }
+}
 
 /// kind → vtable. Rust kinds get a monomorphized `Trampolines<H>` vtable
 /// (so the call is *still* indirect by one pointer, but the table itself is
@@ -69,10 +157,10 @@ static TABLES: std::sync::LazyLock<[Option<&'static VTable>; SOCKET_KIND_COUNT]>
 
         // WebSocket client
         removable_body!(WebSocket, ReturnDefault, {
-            register_vtable::<NewHttpUpgradeClient<false>, false>(&mut t);
-            register_vtable::<NewHttpUpgradeClient<true>, true>(&mut t);
-            register_vtable::<WebSocket<false>, false>(&mut t);
-            register_vtable::<WebSocket<true>, true>(&mut t);
+            register_vtable::<WebSocketUpgradeClient<false>, false>(&mut t);
+            register_vtable::<WebSocketUpgradeClient<true>, true>(&mut t);
+            register_vtable::<WebSocketClient<false>, false>(&mut t);
+            register_vtable::<WebSocketClient<true>, true>(&mut t);
         });
 
         // SQL drivers
@@ -175,8 +263,6 @@ us_dispatch_shims! {
         = vt.on_close(s, code, reason) or s.as_mut_ptr();
     fn us_dispatch_timeout(s: &us_socket_t) -> *mut us_socket_t
         = vt.on_timeout(s) or s.as_mut_ptr();
-    fn us_dispatch_long_timeout(s: &us_socket_t) -> *mut us_socket_t
-        = vt.on_long_timeout(s) or s.as_mut_ptr();
     fn us_dispatch_end(s: &us_socket_t) -> *mut us_socket_t
         = vt.on_end(s) or s.as_mut_ptr();
     fn us_dispatch_connect_error(s: &us_socket_t, code: c_int) -> *mut us_socket_t
@@ -200,43 +286,54 @@ unsafe extern "C" fn us_dispatch_ssl_raw_tap(
     len: c_int,
 ) -> *mut us_socket_t {
     debug_assert!(s.kind() == SocketKind::BunSocketTls);
-    if let Some(consumer) = TLSSocket::twin_consumer(s) {
-        // A negative length from the C side means there is nothing to deliver;
-        // never panic across the `extern "C"` boundary.
-        let Ok(len) = usize::try_from(len) else {
-            return s.as_mut_ptr();
-        };
-        // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
-        // guarantees the buffer outlives this call.
-        let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    // A negative length from the C side means there is nothing to deliver;
+    // never panic across the `extern "C"` boundary.
+    let Ok(len) = usize::try_from(len) else {
+        return s.as_mut_ptr();
+    };
+    // SAFETY: `data` points to `len` readable bytes from the TLS BIO; loop.c
+    // guarantees the buffer outlives this call.
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    if let Some(consumer) = TLSSocket::twin_consumer(s, slice) {
         crate::dispatch::fold(consumer.on_data(slice));
     }
     s.as_mut_ptr()
 }
 
-/// A new (resumable) TLS session is ready. BoringSSL's new-session callback
-/// parks the serialized session while `SSL_read`/`SSL_do_handshake` runs;
-/// `ssl_flush_pending_session()` dispatches it here once that stack has
-/// unwound. Mirrors Node's `NewSessionCallback` → `onnewsession` flow. Only
-/// `bun_socket_tls` sockets reach this.
+/// A session or a keylog line that BoringSSL delivered inside `SSL_read` / `SSL_do_handshake`, for either TLS engine. Returns 0 once the socket has closed or reconnected, or if nothing listens for keylog lines.
 ///
 /// # Safety
-/// `data` must point to `len` readable bytes.
+/// `bun_socket` is the live `TLSSocket` its `on_open` gave to `us_ssl_set_bun_socket`, and `data` points to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn us_dispatch_session(s: &us_socket_t, data: *const u8, len: c_int) {
-    let Some(tls) = SocketOwnerRef::<TLSSocket, true>::of(s).and_then(SocketOwnerRef::cloned)
-    else {
-        return;
-    };
-    // A negative length from the C side means there is nothing to deliver;
-    // never panic across the `extern "C"` boundary.
-    let Ok(len) = usize::try_from(len) else {
-        return;
-    };
-    // SAFETY: `data` points to `len` readable bytes owned by the caller for the
-    // duration of this call.
-    let slice = unsafe { core::slice::from_raw_parts(data, len) };
-    crate::dispatch::fold(tls.on_session(slice));
+pub(crate) unsafe extern "C" fn us_dispatch_tls_event(
+    bun_socket: *mut c_void,
+    is_keylog: c_int,
+    data: *const u8,
+    len: core::ffi::c_uint,
+) -> c_int {
+    // SAFETY: fn contract. The handler can close the socket, which drops the connection's ref.
+    let tls = unsafe { bun_ptr::RefPtr::init_ref(bun_socket.cast::<TLSSocket>()) };
+    // SAFETY: fn contract.
+    let slice = unsafe { core::slice::from_raw_parts(data, len as usize) };
+    let entered = tls.socket.get();
+    let mut is_heard = true;
+    crate::dispatch::fold(if is_keylog != 0 {
+        tls.clone().on_keylog(slice).map(|it| is_heard = it)
+    } else {
+        tls.clone().on_session(slice)
+    });
+    c_int::from(is_heard && !entered.is_detached() && tls.socket.get().socket == entered.socket)
+}
+
+/// The name check of the verify step for a Bun socket, over either TLS engine: a `US_IDENTITY_*` verdict.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn us_dispatch_bun_socket_identity(
+    bun_socket: *mut c_void,
+    ssl: &mut bun_boringssl_sys::SSL,
+) -> c_int {
+    // SAFETY: openssl.cpp passes the live `TLSSocket` whose `on_open` called `us_ssl_set_bun_socket`.
+    let tls = unsafe { &*bun_socket.cast::<TLSSocket>() };
+    tls.server_identity(ssl) as c_int
 }
 
 /// The name check of the verify step, routed to the owner of the socket in the handshake: a `US_IDENTITY_*` verdict.
@@ -246,77 +343,31 @@ pub(crate) extern "C" fn us_dispatch_server_identity(
     ssl: &mut bun_boringssl_sys::SSL,
 ) -> c_int {
     use bun_boringssl::ServerIdentity::Unchecked;
+    use bun_removable_features::removable_body_behind_value;
     let socket = NewSocketHandler::from(s);
     macro_rules! ask_owner {
-        ($($Owner:ty => $check:path,)*) => {
+        ($($feature:ident, $Owner:ty => $check:path,)*) => {
             match s.kind() {
-                // SAFETY: the kind of that handler.
-                SocketKind::HttpClientTls => unsafe {
-                    http_context::Handler::<true>::server_identity(socket, ssl)
-                },
-                $(<$Owner as SocketOwner<true>>::KIND => socket
-                    .ext::<SocketOwnerRef<$Owner, true>>()
-                    // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
-                    .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
-                    .unwrap_or(Unchecked),)*
+                SocketKind::HttpClientTls => removable_body_behind_value!(HttpClient, {
+                    // SAFETY: the kind of that handler.
+                    unsafe { http_context::Handler::<true>::server_identity(socket, ssl) }
+                }),
+                $(<$Owner as SocketOwner<true>>::KIND => removable_body_behind_value!($feature, {
+                    socket
+                        .ext::<SocketOwnerRef<$Owner, true>>()
+                        // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
+                        .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
+                        .unwrap_or(Unchecked)
+                }),)*
                 _ => Unchecked,
             }
         };
     }
     let verdict = ask_owner! {
-        TLSSocket => TLSSocket::server_identity,
-        NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
-        PostgresSQLConnection => PostgresSQLConnection::server_identity,
-        JSMySQLConnection => JSMySQLConnection::server_identity,
-        Hold => js_valkey::SocketHandler::<true>::server_identity,
+        WebSocket, WebSocketUpgradeClient<true> => WebSocketUpgradeClient::server_identity,
+        Sql, PostgresSQLConnection => PostgresSQLConnection::server_identity,
+        Sql, JSMySQLConnection => JSMySQLConnection::server_identity,
+        Valkey, Hold => js_valkey::SocketHandler::<true>::server_identity,
     };
     verdict as c_int
-}
-
-/// BoringSSL's new-session callback, routed to the owner of the socket in `SSL_read`: 1 asks for `us_dispatch_session`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn us_dispatch_new_session(
-    s: &us_socket_t,
-    session: &bun_boringssl_sys::SSL_SESSION,
-) -> c_int {
-    use bun_boringssl_sys::OwnedSslSession;
-    match s.kind() {
-        SocketKind::HttpClientTls => {
-            bun_http::session_cache::on_new_session(s, session);
-            0
-        }
-        SocketKind::BunSocketTls => NewSocketHandler::<true>::from(s)
-            .ext::<SocketOwnerRef<TLSSocket, true>>()
-            // SAFETY: the kind says what the ext holds. Replacing the session closes nothing.
-            .and_then(|ext| unsafe {
-                (*ext).with_owner(|tls| {
-                    tls.latest_session
-                        .set(Some(OwnedSslSession::retain(session)))
-                })
-            })
-            .is_some() as c_int,
-        _ => 0,
-    }
-}
-
-/// Hands an NSS key-log line parked by the keylog callback to the JS
-/// `keylog` handler.
-///
-/// # Safety
-/// `data` must point to `len` readable bytes.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn us_dispatch_keylog(s: &us_socket_t, data: *const u8, len: c_int) {
-    let Some(tls) = SocketOwnerRef::<TLSSocket, true>::of(s).and_then(SocketOwnerRef::cloned)
-    else {
-        return;
-    };
-    // A negative length from the C side means there is nothing to deliver;
-    // never panic across the `extern "C"` boundary.
-    let Ok(len) = usize::try_from(len) else {
-        return;
-    };
-    // SAFETY: `data` points to `len` readable bytes owned by the caller for the
-    // duration of this call.
-    let slice = unsafe { core::slice::from_raw_parts(data, len) };
-    crate::dispatch::fold(tls.on_keylog(slice));
 }

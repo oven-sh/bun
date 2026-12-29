@@ -6,8 +6,9 @@ use bun_ast::{ImportKind, ImportRecord, Index, Loader, Loc, Log, Source, Symbol}
 use bun_core::strings::BOM;
 
 use crate::bun_css::css_modules::{
-    ComposesGraph, ComposesVisitor, Config, ExportedName, is_module_path, scoped_name,
+    ComposesGraph, ComposesVisitor, Config, ExportedName, scoped_name,
 };
+use crate::bun_css::css_parser::ErrorRecovery;
 use crate::bun_css::{BundlerStyleSheet, ParserOptions};
 use crate::bun_fs::{FileSystem, Path, PathResolverExt as _, as_interned_path};
 use crate::{Transpiler, generic_path_with_pretty_initialized};
@@ -26,15 +27,12 @@ pub trait Host {
     /// `path` is a file that a `composes` names.
     fn watch(&mut self, _path: &[u8]) {}
 
+    /// `path` is such a file, and it was there.
+    fn note_read(&mut self, _path: &[u8], _size: usize) {}
+
     /// For a process that loads a module many times: a path that isn't interned may be added to the `FilenameStore` each time.
     fn intern(&mut self, _path: &[u8]) -> Option<&'static [u8]> {
         None
-    }
-}
-
-impl Host for Transpiler<'static> {
-    fn transpiler(&mut self) -> &mut Transpiler<'static> {
-        self
     }
 }
 
@@ -46,7 +44,7 @@ pub(crate) fn without_bom(contents: Vec<u8>) -> Vec<u8> {
 }
 
 /// `None` when the file can't be read. `log` says why.
-pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
+pub fn read(path_text: &[u8], log: &Log) -> Option<Vec<u8>> {
     match bun_sys::File::read_from(bun_sys::Fd::cwd(), path_text) {
         Ok(contents) => Some(without_bom(contents)),
         Err(err) => {
@@ -54,9 +52,9 @@ pub fn read(path_text: &[u8], log: &mut Log) -> Option<Vec<u8>> {
                 None,
                 Loc::EMPTY,
                 format_args!(
-                    "{} reading \"{}\"",
-                    BStr::new(err.name()),
+                    "Could not read \"{}\": {}",
                     BStr::new(path_text),
+                    bun_core::coreutils_error_map::Described(err.name()),
                 ),
             );
             None
@@ -68,7 +66,7 @@ struct CssModuleFile<'a> {
     source: Source<'a>,
     /// `None` when the file's loader is not CSS.
     sheet: Option<BundlerStyleSheet<'a>>,
-    symbols: Vec<Symbol>,
+    symbols: Vec<Symbol<'a>>,
     import_records: Vec<ImportRecord<'a>>,
 }
 
@@ -79,8 +77,8 @@ impl<'a> CssModuleFile<'a> {
         bump: &'a Arena,
         source_index: usize,
         path_text: &[u8],
-        contents: Option<&'a [u8]>,
-        log: &mut Log,
+        contents: Option<(Loader, &'a [u8])>,
+        log: &Log,
     ) -> Result<Self, Failure> {
         let top_level_dir = FileSystem::get().top_level_dir();
         let interned = host
@@ -106,17 +104,15 @@ impl<'a> CssModuleFile<'a> {
             symbols: Vec::new(),
             import_records: Vec::new(),
         };
-        let Some(contents) = contents else {
+        let Some((loader, contents)) = contents else {
             return Ok(file);
         };
         file.source.contents = Cow::Borrowed(contents);
 
         let mut options = ParserOptions::default(Some(log));
-        options.error_recovery = true;
-        if is_module_path(path.pretty) {
-            options.filename = path.pretty;
-            options.css_modules = Some(Config::default());
-        }
+        options.error_recovery = ErrorRecovery::All;
+        options.filename = path.pretty;
+        options.css_modules = Config::for_file(loader, path.pretty);
         match BundlerStyleSheet::parse_bundler(
             bump,
             contents,
@@ -129,7 +125,7 @@ impl<'a> CssModuleFile<'a> {
                 file.symbols = extra.symbols;
                 Ok(file)
             }
-            // With `error_recovery` on, the parser only fails when it runs out of stack.
+            // With `ErrorRecovery::All`, the parser only fails when it runs out of stack.
             Err(_) => Err(Failure::StackOverflow),
         }
     }
@@ -157,15 +153,16 @@ impl<'a> CssModuleGraph<'a> {
         host: &mut dyn Host,
         bump: &'a Arena,
         path_text: &[u8],
+        loader: Loader,
         contents: &'a [u8],
-        log: &mut Log,
+        log: &Log,
     ) -> Result<(), Failure> {
         self.0.push(CssModuleFile::parse(
             host,
             bump,
             0,
             path_text,
-            Some(contents),
+            Some((loader, contents)),
             log,
         )?);
 
@@ -178,11 +175,9 @@ impl<'a> CssModuleGraph<'a> {
                     continue;
                 }
                 let resolver = &mut host.transpiler().resolver;
-                let resolver_log =
-                    core::mem::replace(&mut resolver.log, core::ptr::NonNull::from(&mut *log));
-                let resolved =
-                    resolver.resolve(file.source.path.source_dir(), record.path.text, record.kind);
-                resolver.log = resolver_log;
+                let resolved = resolver.log.redirect_to(log, || {
+                    resolver.resolve(file.source.path.source_dir(), record.path.text, record.kind)
+                });
                 let mut resolved = match resolved {
                     Ok(resolved) => resolved,
                     Err(_) => continue,
@@ -202,9 +197,14 @@ impl<'a> CssModuleGraph<'a> {
                     None => {
                         host.watch(path.text);
                         let loaders = &host.transpiler().options.loaders;
-                        let contents = if path.loader(loaders) == Some(Loader::Css) {
+                        let contents = if let Some(loader) = path.loader(loaders)
+                            && loader.is_css()
+                        {
                             match read(path.text, log) {
-                                Some(contents) => Some(&*bump.alloc_slice_copy(&contents)),
+                                Some(contents) => {
+                                    host.note_read(path.text, contents.len());
+                                    Some((loader, &*bump.alloc_slice_copy(&contents)))
+                                }
                                 None => continue,
                             }
                         } else {
@@ -226,7 +226,7 @@ impl<'a> CssModuleGraph<'a> {
     }
 
     /// Pairs each local name in the first file with the space-separated class names it exports.
-    fn exports(&self, scratch: &Arena, log: &mut Log) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
+    fn exports(&self, scratch: &Arena, log: &Log) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
         let Some(sheet) = self.0.first().and_then(|file| file.sheet.as_ref()) else {
             return Ok(Vec::new());
         };
@@ -244,9 +244,7 @@ impl<'a> CssModuleGraph<'a> {
                         value.extend_from_slice(&scoped_name(
                             scratch,
                             file.source.path.pretty,
-                            file.symbols[ref_.inner_index() as usize]
-                                .original_name
-                                .slice(),
+                            file.symbols[ref_.inner_index() as usize].original_name,
                         ));
                     }
                     ExportedName::Global(name) => value.extend_from_slice(name),
@@ -265,15 +263,16 @@ impl<'a> CssModuleGraph<'a> {
 pub fn load_exports(
     host: &mut dyn Host,
     path_text: &[u8],
+    loader: Loader,
     contents: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Failure> {
     let bump = &Arena::new();
     let mut graph = CssModuleGraph(Vec::new());
     let mut skipped = Log::init();
 
-    graph.load(host, bump, path_text, contents, &mut skipped)?;
-    let exports = graph.exports(bump, &mut skipped)?;
-    for msg in &skipped.msgs {
+    graph.load(host, bump, path_text, loader, contents, &skipped)?;
+    let exports = graph.exports(bump, &skipped)?;
+    for msg in skipped.msgs.get_mut() {
         bun_core::scoped_log!(
             CssModule,
             "{}: skipped: {}",

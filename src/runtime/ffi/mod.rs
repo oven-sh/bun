@@ -1,7 +1,7 @@
 //! `Bun.FFI` / `bun:ffi`.
 //!
 //! `ABIType` (CType) enum and formatters live in `abi_type`; the `FFI`/
-//! `Function`/`Step`/`Compiled` structs, dlopen data path, JSC host-fn entry
+//! `Function` structs, dlopen data path, JSC host-fn entry
 //! points, and the full TinyCC compile bodies (`CompileC`,
 //! `Function::compile`, `cc`/`linkSymbols`/`callback`) live in `ffi_body`
 //! on top of `bun_tcc_sys::State`.
@@ -88,18 +88,13 @@ mod dom_call_slowpath {
 /// On Windows, this uses `GetLastError()` and formats the error code.
 /// Returns an owned byte string (heap-copied since `dlerror()`'s storage is
 /// not stable across calls).
-///
-/// Note: never fails — `Vec` write! is infallible and the POSIX path is
-/// unconditional.
 pub(crate) fn get_dl_error() -> Box<[u8]> {
     #[cfg(windows)]
     {
-        use std::io::Write as _;
         let err = bun_sys::windows::GetLastError();
-        let err_int = err as u32;
-        let mut v = Vec::new();
-        write!(&mut v, "error code {}", err_int).ok();
-        v.into_boxed_slice()
+        format!("error code {}", err as u32)
+            .into_bytes()
+            .into_boxed_slice()
     }
     #[cfg(not(windows))]
     {

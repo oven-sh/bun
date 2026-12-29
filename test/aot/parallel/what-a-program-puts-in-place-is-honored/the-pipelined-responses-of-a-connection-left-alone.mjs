@@ -1,4 +1,4 @@
-// Two requests are pipelined on one connection. The first listener finds the private name of the pipelined responses among the own symbols of the socket and leaves it alone: the control of the three files beside this one.
+// Two requests are pipelined on one connection. The first listener finds the private name of what holds the pipelined responses among the own symbols of the socket and leaves it alone: the control of the three files beside this one.
 import http from "node:http";
 import net from "node:net";
 const way = process.env.WAY ?? "untouched";
@@ -9,13 +9,13 @@ const server = http.createServer((req, res) => {
   if (req.url !== "/one") return res.end("two");
   setTimeout(() => {
     const socket = req.socket;
-    const symbol = Object.getOwnPropertySymbols(socket).find(each => each.description === "kPipelinedResponses");
+    const symbol = Object.getOwnPropertySymbols(socket).find(each => each.description === "kConnectionState");
     log.push("the name is there: " + (symbol !== undefined));
     if (symbol !== undefined) {
       const held = socket[symbol];
-      log.push("it holds " + (Array.isArray(held) ? "a list of " + held.length : String(held)));
+      log.push("it holds " + (Array.isArray(held?.outgoing) ? "a list of " + held.outgoing.length : String(held)));
       if (way === "forgotten") socket[symbol] = undefined;
-      if (way === "emptied") socket[symbol] = [];
+      if (way === "emptied") held.outgoing = [];
       if (way === "watched")
         Object.defineProperty(socket, symbol, {
           configurable: true,
@@ -35,7 +35,9 @@ const client = net.connect(server.address().port, "127.0.0.1", () => {
   client.write("GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n");
 });
 client.setEncoding("latin1");
-client.on("data", part => (bytes += part));
+const isForgotten = way === "emptied" || way === "forgotten";
+await new Promise(resolve => client.on("data", part => (bytes += part).includes("\r\n\r\n" + (isForgotten ? "one" : "two")) && resolve()));
+// A response that does not come has no event.
 await new Promise(resolve => setTimeout(resolve, 400));
 console.log(
   way +

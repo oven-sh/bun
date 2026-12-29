@@ -21,10 +21,10 @@ use bun_sema::import_sites::{ImportSite, ImportSpecifier};
 use bun_sema::json::Json;
 use bun_sema::program::{CodeAnswer, CompiledModule, ComputedTargets, FileId, Files, HostModuleId};
 use bun_sema::resolve::{
-    AOT_CONDITION, CachedConfig, CodeFailure, CodeHost, CodeImportForm, CodeImportKind,
-    CodeOptions, CodeParseRequest, CodeRequest, ComputedCandidate, ComputedCodeRequest,
-    ComputedResolution, FileSearch, FoundCode, Host, HostResolution, Options, ParseOptions,
-    ParsedCode, Paths, Resolver, ScriptKind, basename, inside, parent_directory,
+    AOT_CONDITION, CachedConfig, CaseSensitivity, CodeFailure, CodeHost, CodeImportForm,
+    CodeImportKind, CodeOptions, CodeParseRequest, CodeRequest, ComputedCandidate,
+    ComputedCodeRequest, ComputedResolution, FileSearch, FoundCode, Host, HostResolution, Options,
+    ParseOptions, ParsedCode, Paths, Resolver, ScriptKind, basename, inside, parent_directory,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema_driver::host::{Disk, from_argument, from_native, to_native};
@@ -105,7 +105,7 @@ impl Host for DiskWithBuiltinModules {
         fn realpath(&self, path: &[u8]) -> Vec<u8>;
         fn list_dir(&self, path: &[u8]) -> Vec<Vec<u8>>;
         fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>);
-        fn is_case_sensitive(&self) -> bool;
+        fn case_sensitivity(&self) -> CaseSensitivity;
         fn extra_file_extensions(&self) -> &[(Vec<u8>, ScriptKind)];
         fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>>;
         fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json>;
@@ -525,7 +525,7 @@ impl GraphDescriber<'_, '_> {
         json_object([
             ("path", self.path(file)),
             ("role", debug_name(&module.role)),
-            ("isLibrary", Json::Bool(module.is_lib)),
+            ("isLibrary", Json::Bool(module.is_lib())),
             ("isCompiled", Json::Bool(self.files.is_compiled(file))),
             ("isInTypesProgram", Json::Bool(module.is_in_types_program)),
             ("typeEdges", Json::Array(self.paths(module.edges))),
@@ -634,6 +634,7 @@ pub(crate) fn describe_code_graph(
         fold: &fold,
         atoms,
         libs: Libs::Bundled(BUNDLED),
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::new(host.threads()).unwrap_or(NonZeroUsize::MIN),
         progress: None,

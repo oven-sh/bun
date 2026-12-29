@@ -47,8 +47,13 @@ impl ErrorCode {
     #[cold]
     #[inline(never)]
     pub fn fmt(self, global: &JSGlobalObject, args: Arguments<'_>) -> JSValue {
-        let message = bun_core::String::create_format(args);
-        Bun__createErrorWithCode(global, self, &message)
+        self.with_message(global, &bun_core::String::create_format(args))
+    }
+
+    /// As [`fmt`](Self::fmt), for a message that can hold an unpaired surrogate.
+    #[cold]
+    pub fn with_message(self, global: &JSGlobalObject, message: &bun_core::String) -> JSValue {
+        Bun__createErrorWithCode(global, self, message)
     }
 
     /// `Error.throw(this, globalThis, fmt, args)` — `.fmt` then

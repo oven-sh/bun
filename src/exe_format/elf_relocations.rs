@@ -23,9 +23,10 @@ const WORDS_IN_A_BITMAP: u64 = 63;
 
 fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, ImageError> {
     let word = bytes
-        .get(offset..offset + 8)
+        .get(offset..)
+        .and_then(<[u8]>::first_chunk)
         .ok_or(ImageError::MalformedHeaders)?;
-    Ok(u64::from_le_bytes(word.try_into().expect("eight bytes")))
+    Ok(u64::from_le_bytes(*word))
 }
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {

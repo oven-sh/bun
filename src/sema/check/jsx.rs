@@ -5,9 +5,12 @@
 //! `instantiateAliasOrInterfaceWithDefaults`, `getStaticTypeOfReferencedJsxConstructor`,
 //! `getNameFromJsxElementAttributesContainer`, `getUninstantiatedJsxSignaturesOfType`,
 //! `getIntrinsicAttributesTypeFromStringLiteralType` and
-//! `createJsxAttributesTypeFromAttributesProperty` in TypeScript 7.0.2's jsx.go.
+//! `createJsxAttributesTypeFromAttributesProperty` in TypeScript 7.1's jsx.go.
 
+use super::decl::MissingTypeArgument;
 use super::*;
+use crate::check::errors_jsx::JsxFactory;
+use crate::check::services::SignatureKind;
 use crate::resolve::JsxEmit;
 use std::collections::hash_map::Entry;
 
@@ -44,7 +47,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn jsx_opening_like(&self, file: FileId, e: ExprId) -> Node {
         let hir = self.hir(file);
         let node = hir.node(e);
-        match hir.kind(node) {
+        match hir.kind_uncached(node) {
             Kind::JsxSelfClosingElement => node,
             _ => node.with(Part::Opening),
         }
@@ -77,7 +80,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         managed_sym: Sym,
         type_arguments: &[TypeId],
-        in_javascript: bool,
+        missing: MissingTypeArgument,
     ) -> Option<TypeId> {
         if self
             .files()
@@ -86,7 +89,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let params = self.local_type_params_of_symbol(managed_sym);
             if params.len() >= type_arguments.len() {
-                let args = self.fill_type_args_as(&params, type_arguments, in_javascript);
+                let args = self.fill_type_args_as(&params, type_arguments, missing);
                 return Some(self.type_reference(managed_sym, &args));
             }
         }
@@ -103,7 +106,7 @@ impl<'p, 's> Checker<'p, 's> {
         if params.len() < type_arguments.len() {
             return None;
         }
-        let args = self.fill_type_args_as(&params, type_arguments, in_javascript);
+        let args = self.fill_type_args_as(&params, type_arguments, missing);
         Some(self.type_reference(target, &args))
     }
 
@@ -115,8 +118,8 @@ impl<'p, 's> Checker<'p, 's> {
         location: Node,
     ) -> Option<TypeId> {
         let sym = self.jsx_symbol(file, location, known::ElementType)?;
-        let in_javascript = self.hir(file).is_js;
-        let t = self.instantiate_alias_or_interface_with_defaults(sym, &[], in_javascript)?;
+        let missing = MissingTypeArgument::in_file(self.hir(file));
+        let t = self.instantiate_alias_or_interface_with_defaults(sym, &[], missing)?;
         (!self.is_error_type(t)).then_some(t)
     }
 
@@ -174,9 +177,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let tag_type = self.type_of_expr(file, tag);
         let tag_type = self.apparent_type(tag_type);
-        if !self.signatures(tag_type, true).is_empty() {
+        if !self
+            .signatures(tag_type, SignatureKind::Construct)
+            .is_empty()
+        {
             JsxReferenceKind::Component
-        } else if !self.signatures(tag_type, false).is_empty() {
+        } else if !self.signatures(tag_type, SignatureKind::Call).is_empty() {
             JsxReferenceKind::Function
         } else {
             JsxReferenceKind::Mixed
@@ -214,9 +220,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let apparent = self.apparent_type(element_type);
         // "Resolve the signatures, preferring constructor"
-        let mut signatures = self.signatures(apparent, true);
+        let mut signatures = self.signatures(apparent, SignatureKind::Construct);
         if signatures.is_empty() {
-            signatures = self.signatures(apparent, false);
+            signatures = self.signatures(apparent, SignatureKind::Call);
         }
         if !signatures.is_empty() || !self.is_union(apparent) {
             return Some(signatures.into_vec());
@@ -241,7 +247,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::ANY,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -258,8 +264,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: known::props,
             ty: attributes,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         }];
         self.types().intern_synth_sig(SynthSig {
@@ -268,7 +273,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -281,7 +286,7 @@ impl<'p, 's> Checker<'p, 's> {
         attributes: TypeId,
     ) -> TypeId {
         let sig = self.jsx_intrinsic_signature(file, location, attributes);
-        self.type_of_signature(sig, true)
+        self.type_of_signature(sig, SignatureKind::Construct)
     }
 
     /// `getIntrinsicAttributesTypeFromJsxOpeningLikeElement`. Returns the type
@@ -365,7 +370,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_jsx_fragment_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
         let (hir, files) = (self.hir(file), self.files());
         let (options, atoms) = (self.module_options(file), self.atoms());
-        let name = super::errors_jsx::jsx_namespace(options, atoms, hir, true);
+        let name = super::errors_jsx::jsx_namespace(options, atoms, hir, JsxFactory::Fragment);
         if options.jsx != JsxEmit::React && options.jsx_fragment_factory.is_empty()
             || atoms.bytes(name) == b"null"
         {
@@ -410,13 +415,10 @@ impl<'p, 's> Checker<'p, 's> {
             return attributes;
         };
         let ctor_type = self.static_type_of_referenced_jsx_constructor(file, e);
-        let (type_arguments, in_javascript) = ([ctor_type, attributes], self.hir(file).is_js);
-        self.instantiate_alias_or_interface_with_defaults(
-            managed_sym,
-            &type_arguments,
-            in_javascript,
-        )
-        .unwrap_or(attributes)
+        let type_arguments = [ctor_type, attributes];
+        let missing = MissingTypeArgument::in_file(self.hir(file));
+        self.instantiate_alias_or_interface_with_defaults(managed_sym, &type_arguments, missing)
+            .unwrap_or(attributes)
     }
 
     /// `getStaticTypeOfReferencedJsxConstructor`
@@ -541,8 +543,8 @@ impl<'p, 's> Checker<'p, 's> {
                         declared
                     } else {
                         let instance = self.sig_return(sig);
-                        let in_javascript = self.hir(file).is_js;
-                        let args = self.fill_type_args_as(&params, &[instance], in_javascript);
+                        let missing = MissingTypeArgument::in_file(self.hir(file));
+                        let args = self.fill_type_args_as(&params, &[instance], missing);
                         let mapper = self.mapper_from(&params, &args);
                         self.instantiate(declared, mapper)
                     }
@@ -704,19 +706,14 @@ impl<'p, 's> Checker<'p, 's> {
         if !children.is_empty()
             && let JsxName::Name(name) = children_property_name
         {
+            // `getApparentTypeOfContextualType`: the attributes narrow a union of props types first.
+            let expected = self
+                .apparent_type_of_contextual_type_of_jsx_attributes(file, e, ContextFlags::empty())
+                .and_then(|props| self.contextual_property(props, name));
             let ty = if let [(_, only)] = children[..] {
                 only
             } else {
                 let types: Vec<TypeId> = children.iter().map(|c| c.1).collect();
-                // `getApparentTypeOfContextualType`: the attributes narrow a union of props types
-                // first.
-                let expected = self
-                    .apparent_type_of_contextual_type_of_jsx_attributes(
-                        file,
-                        e,
-                        ContextFlags::empty(),
-                    )
-                    .and_then(|props| self.contextual_property(props, name));
                 let mut is_tuple_expected = false;
                 if let Some(expected) = expected {
                     for &m in self.parts(expected) {
@@ -778,7 +775,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.synth(Shape {
                     literal: Literalness::JsxAttributes,
-                    ..(**shape).clone_in(self.arena)
+                    ..shape.to_shape(self.arena)
                 })
             }
             // A generic type isn't spread but intersected with the rest.

@@ -78,17 +78,12 @@ This is called when the event loop is active and needs to wait for I/O:
                │
                ▼
 ┌─────────────────────────────────────┐
-│  2. Update date header timer        │
+│  2. Process GC timer                │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  3. Process GC timer                │
-└──────────────┬──────────────────────┘
-               │
-               ▼
-┌─────────────────────────────────────┐
-│  4. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
+│  3. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
 │     (epoll_kqueue.c:251-320)        │
 │     - Dispatch ready polls          │
 │     - Each I/O event treated as task│
@@ -96,17 +91,17 @@ This is called when the event loop is active and needs to wait for I/O:
                │
                ▼
 ┌─────────────────────────────────────┐
-│  5. Drain timers (POSIX)            │ ← setTimeout/setInterval callbacks
+│  4. Drain timers (POSIX)            │ ← setTimeout/setInterval callbacks
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  6. Call VM.onAfterEventLoop()      │
+│  5. Call VM.onAfterEventLoop()      │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  7. Handle rejected promises        │
+│  6. Handle rejected promises        │
 └─────────────────────────────────────┘
 ```
 
@@ -227,6 +222,8 @@ Runs after microtasks to batch operations:
 - Balances latency vs. throughput
 
 The queue maintains a map of `(pointer, task_fn)` pairs and runs each task. If a task returns `true`, it remains in the queue for the next drain; if `false`, it's removed.
+
+A task that can call JavaScript sets `vm.deferred_task_called_js` (the HTTP/2 drain of `Bun.serve` resumes a stream's `pull()`). The checkpoint then runs the nextTick callbacks and microtasks once more, so that they do not wait for the next timer or I/O event. A deferred task that is posted during the pass or by those jobs, or that the removal of another task moves, may wait for the next checkpoint. The loop does not block before it.
 
 ## I/O Polling Integration
 

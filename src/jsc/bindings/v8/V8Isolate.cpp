@@ -7,6 +7,7 @@
 #include "v8_compatibility_assertions.h"
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ErrorInstance.h>
+#include <JavaScriptCore/ErrorInstanceInlines.h>
 
 static_assert(offsetof(v8::Isolate, m_roots) == real_v8::internal::Internals::kIsolateRootsOffset, "Isolate roots array is at wrong offset");
 
@@ -19,6 +20,7 @@ CHECK_ROOT_INDEX(kTheHoleValueRootIndex)
 CHECK_ROOT_INDEX(kNullValueRootIndex)
 CHECK_ROOT_INDEX(kTrueValueRootIndex)
 CHECK_ROOT_INDEX(kFalseValueRootIndex)
+CHECK_ROOT_INDEX(kEmptyStringRootIndex)
 
 namespace v8 {
 
@@ -166,11 +168,13 @@ Isolate::Isolate(shim::GlobalInternals* globalInternals)
     // (next/limit/level, see HandleScope::Extend) inside this region, and relies on it starting
     // out zeroed just like real V8's HandleScopeData::Initialize() leaves it.
     , m_padding {}
+    , m_emptyString(&shim::Map::string_map(), JSC::jsEmptyString(vm()), vm(), globalInternals)
 {
     m_roots[kUndefinedValueRootIndex] = TaggedPointer(&globalInternals->m_undefinedValue);
     m_roots[kNullValueRootIndex] = TaggedPointer(&globalInternals->m_nullValue);
     m_roots[kTrueValueRootIndex] = TaggedPointer(&globalInternals->m_trueValue);
     m_roots[kFalseValueRootIndex] = TaggedPointer(&globalInternals->m_falseValue);
+    m_roots[kEmptyStringRootIndex] = TaggedPointer(&m_emptyString);
 }
 
 shim::HandleScopeBuffer* Isolate::currentHandleScope()

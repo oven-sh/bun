@@ -22,7 +22,11 @@
 // RUN(COMPUTED): lower
 // COMPUTED-LABEL: function {{*}}name="computed"
 // COMPUTED: [[specifier]] = Add
-// COMPUTED: SwitchString [[specifier]] strings=["./imports/pages/first", "./imports/pages/first.js", {{*}}"./imports/pages/second.ts"] -> case [[first]](), {{*}}otherwise [[other]]()
+// COMPUTED: SwitchString [[specifier]] strings=["./imports/pages/first", "./imports/pages/first.js", {{*}}"./imports/pages/second.ts"] -> case [[first]](), {{*}}otherwise [[missed]]()
+// COMPUTED: [[missed]]():
+// COMPUTED-NEXT: = TypeTest
+// COMPUTED: = Builtin builtin=StringPrototypeReplaceAll
+// COMPUTED: SwitchString {{*}}-> case [[first]](), {{*}}otherwise [[other]]()
 // COMPUTED: [[first]]():
 // COMPUTED-NEXT: RecordRequire module=m
 // COMPUTED-NEXT: EvaluateModule module=m
@@ -44,6 +48,8 @@
 
 // RUN(PARTLY): lower
 // PARTLY-LABEL: function {{*}}name="partlyConstant"
+// PARTLY: SwitchString {{*}}otherwise [[missed]]()
+// PARTLY: [[missed]]():
 // PARTLY: SwitchString {{*}}otherwise [[other]]()
 // PARTLY: [[other]]():
 // PARTLY-NEXT: = RequireDynamic

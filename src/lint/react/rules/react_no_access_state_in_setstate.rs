@@ -105,6 +105,19 @@ impl Event<'_> {
     }
 }
 
+/// The nodes that upstream's `methods` has under one name, by position, each with how often it's there, up to 255.
+#[derive(Clone, Default)]
+struct Nodes(Vec<(Span, u8)>);
+
+impl Nodes {
+    fn add(&mut self, node: Span, count: u8) {
+        match self.0.binary_search_by_key(&node.start, |it| it.0.start) {
+            Ok(at) => self.0[at].1 = self.0[at].1.saturating_add(count),
+            Err(at) => self.0.insert(at, (node, count)),
+        }
+    }
+}
+
 /// An entry of `vars` that has a `variableName`.
 struct Variable<'a> {
     variable_name: &'a [u8],
@@ -253,12 +266,12 @@ fn follow_methods<'a>(
         |it: &Expr<'a>| it.callee().is_some_and(|callee| callee.tag() == ExprTag::Ident) || is_in_set_state(it);
     events.extend(cx.file().exprs_of_kind(ExprTag::Call).filter(is_lookup).map(Event::Call));
     sort::sort_by_key(&mut events, |it| (it.span().start, Reverse(it.span().end)));
-    let mut methods: FxHashMap<Option<&'a [u8]>, Vec<Span>> = FxHashMap::default();
+    let mut methods: FxHashMap<Option<&'a [u8]>, Nodes> = FxHashMap::default();
     let mut enclosing_method = AncestorMemo::default();
     for event in events {
         let node = match event {
             Event::State(node, method_name) => {
-                methods.entry(method_name).or_default().push(node.span());
+                methods.entry(method_name).or_default().add(node.span(), 1);
                 continue;
             }
             Event::Call(node) => node,
@@ -278,11 +291,14 @@ fn follow_methods<'a>(
             })
         {
             let found = methods.get(&name).cloned().unwrap_or_default();
-            methods.entry(method_name).or_default().extend(found);
+            let nodes = methods.entry(method_name).or_default();
+            found.0.into_iter().for_each(|(node, count)| nodes.add(node, count));
         }
         if is_in_set_state {
-            for node in methods.get(&name).into_iter().flatten() {
-                cx.report(*node, USE_CALLBACK);
+            for &(node, count) in methods.get(&name).into_iter().flat_map(|it| &it.0) {
+                for _ in 0..count {
+                    cx.report(node, USE_CALLBACK);
+                }
             }
         }
     }

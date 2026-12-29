@@ -16,8 +16,7 @@ pub(crate) fn from_js(
     value: JSValue,
 ) -> JsResult<Option<TimeLike>> {
     // Number is most common case
-    if value.is_number() {
-        let seconds = value.as_number();
+    if let Some(seconds) = value.get_number() {
         if seconds.is_finite() {
             if seconds < 0.0 {
                 return Ok(Some(from_now()));

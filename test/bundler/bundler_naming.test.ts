@@ -351,7 +351,7 @@ describe("bundler", () => {
     root: "/lib",
     entryPointsRaw: ["./src/entry.js"],
     bundleErrors: {
-      // "<bun>": [`FileNotFound: failed to open root directory: ${root}/lib`],
+      "<bun>": [`could not open the root directory "${root}${sep}lib": ENOENT`],
     },
   }));
   itBundled("naming/EntrypointOutsideOfRoot", {
@@ -507,4 +507,29 @@ describe("bundler", () => {
       expect(exitCode).toBe(0);
     });
   }
+
+  test.each([
+    ["browser", `import asset from "./a.wasm"`],
+    ["browser", `import source asset from "./a.wasm"`],
+    ["bun", `import source asset from "./a.wasm"`],
+  ] as const)("naming/HashCoversAssetOfPlugin %s %s", async (target, statement) => {
+    using dir = tempDir("naming-plugin-asset", { "entry.js": `${statement}; console.log(asset);`, "a.wasm": "" });
+    async function nameOfEntry(contents: string) {
+      const { outputs } = await Bun.build({
+        entrypoints: [`${dir}/entry.js`],
+        target,
+        naming: { entry: "[name]-[hash].[ext]" },
+        plugins: [
+          {
+            name: "wasm",
+            setup: build => void build.onLoad({ filter: /\.wasm$/ }, () => ({ contents, loader: "wasm" })),
+          },
+        ],
+      });
+      return outputs.find(output => output.kind === "entry-point")!.path;
+    }
+    const first = await nameOfEntry("one");
+    expect(await nameOfEntry("one")).toBe(first);
+    expect(await nameOfEntry("two")).not.toBe(first);
+  });
 });

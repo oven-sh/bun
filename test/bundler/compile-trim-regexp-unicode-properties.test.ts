@@ -11,6 +11,7 @@ import {
   canTrim,
   featureNamed,
   saysFeatureWasRemoved,
+  sizeLeftIn,
   textOf,
   withoutFeatures,
 } from "./compile-trim-features";
@@ -49,7 +50,7 @@ describe.skipIf(!canTrim || !!unsupported)("--compile --aot --trim and Unicode p
     const file = join(folder, outfile, "program") + (isWindows ? ".exe" : "");
     const bytes = readFileSync(file);
     return {
-      size: bytes.length,
+      size: sizeLeftIn(file),
       contents: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
       featuresLeftOut: readRemovedFeatures(file)?.length,
     };

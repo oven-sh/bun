@@ -15,11 +15,7 @@ namespace Bun {
 
 // The presence of this class in a JSFunction's sourceOrigin indicates that the function was compiled by Bun's node:vm implementation.
 class NodeVMScriptFetcher
-#if ENABLE(AOT)
     : public JSC::AOT::FetcherOfTextHandedIn {
-#else
-    : public JSC::ScriptFetcher {
-#endif
 public:
     static Ref<NodeVMScriptFetcher> create(JSC::VM& vm, JSC::JSValue dynamicImportCallback, JSC::JSValue owner) { return adoptRef(*new NodeVMScriptFetcher(vm, dynamicImportCallback, owner)); }
 

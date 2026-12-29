@@ -51,7 +51,7 @@ impl Rule for NoUnassignedVars {
         let Some(symbol) = decl.pat().symbol() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // In oxc, a declaration's initializer isn't a write: `var a; var a = 1;`.
         let has_writes = symbol.has_writes()
             && (!is_oxlint || symbol.references().any(|it| it.is_write() && it.expr().is_some()));

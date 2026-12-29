@@ -231,7 +231,7 @@ test.skipIf(isBroken && isMacOS)(
 
       // Check memory after second batch
       const rss2 = await getMemoryUsage(serverInfo);
-      console.log(rss1.objects);
+      console.log(rss2.objects);
       console.log(`After ${REQUESTS_COUNT * 2} aborted requests: RSS = ${formatBytes(rss2.rss)}`);
 
       // Analyze memory growth

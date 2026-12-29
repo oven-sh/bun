@@ -1,15 +1,23 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, randomPort, tempDir } from "harness";
+import { bunEnv, bunExe, isPosix, tempDir } from "harness";
+import { once } from "node:events";
+import net from "node:net";
 import { join } from "node:path";
 import stripAnsi from "strip-ansi";
 import { WebSocket } from "ws";
+import { reservedPort } from "../../_util/reserved-port";
 import { InspectorSession, JUnitReporter, connect } from "./junit-reporter";
 import { SocketFramer } from "./socket-framer";
 let inspectee: Subprocess;
 const anyPort = expect.stringMatching(/^\d+$/);
 const anyPathname = expect.stringMatching(/^\/[a-z0-9-]+$/);
+
+// The inspector listens with Bun.serve(), on whichever address that takes for "localhost".
+const probe = Bun.serve({ hostname: "localhost", port: 0, fetch: () => new Response() });
+const givenPort = await reservedPort((probe as unknown as { address: net.AddressInfo }).address.address);
+await probe.stop();
 
 /**
  * Get a function that creates a random `.sock` file in the specified temporary directory.
@@ -38,11 +46,11 @@ describe("websocket", () => {
       },
     },
     {
-      args: [`--inspect=${randomPort()}`],
+      args: [`--inspect=${givenPort}`],
       url: {
         protocol: "ws:",
         hostname: "localhost",
-        port: anyPort,
+        port: String(givenPort),
         pathname: anyPathname,
       },
     },
@@ -295,8 +303,10 @@ describe("websocket", () => {
   // FIXME: Depends on https://github.com/oven-sh/bun/pull/4649
   test.todo("bun --inspect=ws+unix:///tmp/inspect.sock");
 
-  afterEach(() => {
+  // The next one needs its port.
+  afterEach(async () => {
     inspectee?.kill();
+    await inspectee?.exited;
   });
 });
 
@@ -454,7 +464,151 @@ describe("unix domain socket without websocket", () => {
       const path = randomSocketPath();
       await runTest(path, [], { ...bunEnv, BUN_INSPECT: "unix:" + path });
     });
+
+    // The client reads nothing until the script has logged all messages, so the
+    // inspector's socket holds all of them as unsent bytes. The kernel then takes
+    // them in many partial sends.
+    test("a client that reads late receives a backlog of large console messages in order", async () => {
+      const count = 32;
+      const size = 256 * 1024;
+      const path = randomSocketPath();
+      const { promise: connection, resolve: onConnection } = Promise.withResolvers<net.Socket>();
+      // Rejects when the server or the socket fails. Each wait below races it.
+      const { promise: failed, reject: onFailure } = Promise.withResolvers<never>();
+      failed.catch(() => {});
+      const server = net.createServer(onConnection);
+      server.on("error", onFailure);
+      let socket: net.Socket | undefined;
+      try {
+        server.listen(path);
+        await once(server, "listening");
+
+        const { promise: logged, resolve: onLogged } = Promise.withResolvers<void>();
+        await using inspectee = spawn({
+          cmd: [bunExe(), "--inspect-wait=unix:" + path, join(import.meta.dir, "inspectee-console-backlog.js")],
+          env: { ...bunEnv, BACKLOG_COUNT: String(count), BACKLOG_SIZE: String(size) },
+          stdout: "ignore",
+          stderr: "inherit",
+          stdin: "ignore",
+          ipc: message => {
+            if (message === "logged") onLogged();
+          },
+        });
+        // An inspectee that exits early fails the wait at once.
+        const orFailure = <T>(wait: Promise<T>, what: string) =>
+          Promise.race([
+            failed,
+            wait,
+            inspectee.exited.then(code => {
+              throw new Error(`the inspectee exited with code ${code} before ${what}`);
+            }),
+          ]);
+
+        socket = await orFailure(connection, "it connected");
+        const { promise: received, resolve: onReceived } = Promise.withResolvers<void>();
+        const { promise: closed, resolve: onClosed } = Promise.withResolvers<void>();
+        let next = 0;
+        let mismatches = 0;
+        socket.on("error", onFailure);
+        socket.on("close", () => {
+          if (next < count) onFailure(new Error("the socket closed before the client had all messages"));
+          onClosed();
+        });
+        // Frames are a 4-byte big-endian length, then that many bytes of JSON.
+        let chunks: Buffer[] = [];
+        let buffered = 0;
+        let wanted = 4;
+        let inHeader = true;
+        socket.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+          buffered += chunk.length;
+          while (buffered >= wanted) {
+            const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+            const part = all.subarray(0, wanted);
+            chunks = all.length > wanted ? [all.subarray(wanted)] : [];
+            buffered = all.length - wanted;
+            if (inHeader) {
+              wanted = part.readUInt32BE(0);
+              inHeader = false;
+              continue;
+            }
+            wanted = 4;
+            inHeader = true;
+            const { method, params } = JSON.parse(part.toString());
+            if (method !== "Console.messageAdded") continue;
+            if (params.message.text !== `#${next} ${Buffer.alloc(size, 97 + (next % 26)).toString()}`) mismatches++;
+            if (++next === count) onReceived();
+          }
+        });
+        for (const method of ["Inspector.enable", "Console.enable", "Runtime.enable", "Inspector.initialized"]) {
+          const body = Buffer.from(JSON.stringify({ id: 1, method }));
+          const frame = Buffer.alloc(4 + body.length);
+          frame.writeUInt32BE(body.length, 0);
+          body.copy(frame, 4);
+          socket.write(frame);
+        }
+        socket.pause();
+        await orFailure(logged, "it logged all messages");
+        const receivedWhilePaused = next;
+        socket.resume();
+        await orFailure(received, "the client had all messages");
+        inspectee.send("done");
+        // The counts are final once the socket has closed.
+        const [exitCode] = await Promise.race([failed, Promise.all([inspectee.exited, closed])]);
+
+        expect({
+          receivedWhilePaused,
+          received: next,
+          mismatches,
+          bytesOfPartialFrame: buffered,
+          atFrameBoundary: inHeader,
+          exitCode,
+        }).toEqual({
+          receivedWhilePaused: 0,
+          received: count,
+          mismatches: 0,
+          bytesOfPartialFrame: 0,
+          atFrameBoundary: true,
+          exitCode: 0,
+        });
+      } finally {
+        socket?.destroy();
+        server.close();
+      }
+    });
   }
+});
+
+test("the inspectee sends the rest of an answer after the frontend's FIN, then closes", async () => {
+  const size = 8 * 1024 * 1024;
+  const { promise: closed, resolve, reject } = Promise.withResolvers<void>();
+  let received = 0;
+  using listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    allowHalfOpen: true,
+    socket: {
+      open(socket) {
+        const params = { expression: `"x".repeat(${size})`, returnByValue: true };
+        new SocketFramer(() => {}).send(socket, JSON.stringify({ id: 1, method: "Runtime.evaluate", params }));
+      },
+      data(socket, bytes) {
+        // The answer is too big for one send, so the inspectee still holds most of it.
+        if (received === 0) socket.shutdown();
+        received += bytes.length;
+      },
+      close: () => resolve(),
+      error: (_socket, error) => reject(error),
+    },
+  });
+  await using _inspectee = spawn({
+    cmd: [bunExe(), join(import.meta.dir, "inspectee.js")],
+    env: { ...bunEnv, BUN_INSPECT: `tcp://127.0.0.1:${listener.port}` },
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  await closed;
+  expect(received).toBeGreaterThan(size);
 });
 
 /// TODO: this test is flaky because the inspect may not send all messages before the process exit
@@ -710,4 +864,49 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
 
   expect(child.exitCode).toBe(null);
   webSocket.close();
+});
+
+test("--hot --inspect-wait runs the entry point with what was saved before the client was ready", async () => {
+  using dir = tempDir("inspect-wait-hot", {
+    "main.mjs": `import version from "./version.mjs";\nconsole.log(version);\nprocess.exit();`,
+    "version.mjs": `export default 1;`,
+  });
+  const versionPath = join(String(dir), "version.mjs");
+  await using child = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "--inspect-wait=ws://127.0.0.1:0/", "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let stderr = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stderr.values({ preventCancel: true })) {
+    stderr += decoder.decode(chunk);
+    if (/ws:\/\/\S+\s/.test(stderr)) break;
+  }
+  const url = stderr.match(/ws:\/\/\S+/)?.[0];
+  if (!url) throw new Error(`Unable to find the inspector URL in:\n${stderr}`);
+
+  const webSocket = new WebSocket(url);
+  const closed = once(webSocket, "close").then(() => Promise.reject(new Error("the inspector closed the socket")));
+  closed.catch(() => {});
+  await Promise.race([once(webSocket, "open"), closed]);
+  const expression = `import(${JSON.stringify(versionPath)}).then(it => (globalThis.version = it.default)), globalThis.version`;
+  async function untilImported(version: number) {
+    for (;;) {
+      webSocket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression } }));
+      const [reply] = await Promise.race([once(webSocket, "message"), closed]);
+      if (JSON.parse(reply.toString()).result?.result.value === version) return;
+    }
+  }
+
+  await untilImported(1);
+  fs.writeFileSync(versionPath, `export default 2;`);
+  await untilImported(2);
+  webSocket.send(JSON.stringify({ id: 2, method: "Inspector.initialized" }));
+
+  const [stdout, exitCode] = await Promise.all([child.stdout.text(), child.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
 });

@@ -1,9 +1,12 @@
+use bun_sema::atom::known;
 use bun_sema::bind::{Binding, CodeUnit, Decl, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start};
-use bun_sema::util::SharedSort;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sema::hir::{
+    ExprId, ExprKind, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start,
+};
+use bun_sema::util::{SharedSort, find_by_key};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -12,15 +15,53 @@ use super::prepass::{
     collect_inner_module_parameters,
 };
 use super::{
-    Context, DeclarationRead, Initialization, ScopeWalk, Task, WalkedFunction, WalkedFunctionId,
-    WalkedLoop, Walker,
+    Context, DeclarationRead, Initialization, Made, Runs, ScopeWalk, Task, WalkedFunction,
+    WalkedFunctionId, WalkedLoop, Walker, Wrapper,
 };
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
-use crate::lower::scope::analysis::{find_by_key, shared_sort_unique, sort_unique};
+use crate::lower::scope::analysis::{
+    shared_sort_unique, sort_unique, sort_unique_and_list_unrepeated,
+};
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, for_each_scope_object};
 use crate::lower::scope::{BindingRef, ScopeInput, ScopeSlot};
 use crate::modules::ModuleKind;
+
+fn find_classes_read_conditionally_first(
+    input: &ScopeInput<'_, '_>,
+    reads: &[DeclarationRead],
+) -> Vec<SymbolId> {
+    let mut first_reads: FxHashMap<SymbolId, [u32; 2]> = FxHashMap::default();
+    for read in reads.iter().filter(|read| read.reader == read.owner) {
+        let firsts = first_reads.entry(read.symbol).or_insert([u32::MAX; 2]);
+        let first = &mut firsts[usize::from(read.runs != Runs::Always)];
+        *first = read.time.min(*first);
+    }
+    let mut symbols: Vec<SymbolId> = first_reads
+        .into_iter()
+        .filter(|&(_, [always, conditionally])| conditionally < always && always != u32::MAX)
+        .map(|(symbol, _)| symbol)
+        .collect();
+    sort_unique(&mut symbols);
+    if symbols.is_empty() {
+        return symbols;
+    }
+    let (hir, bound) = (input.hir, input.bound);
+    let mut classes: Vec<SymbolId> = (hir.exprs.iter())
+        .filter_map(|expression| match expression.kind {
+            ExprKind::Dot { obj, name, .. } if name == known::prototype => Some(obj),
+            _ => None,
+        })
+        .filter(|&owner| matches!(hir[owner].kind, ExprKind::Ident(_)))
+        .filter_map(|owner| match bound.binding(owner) {
+            Binding::Symbol(symbol) => Some(symbol),
+            _ => None,
+        })
+        .collect();
+    sort_unique(&mut classes);
+    symbols.retain(|symbol| classes.binary_search(symbol).is_ok());
+    symbols
+}
 
 pub(in crate::lower::scope) fn walk_file(
     input: &ScopeInput<'_, '_>,
@@ -40,6 +81,7 @@ pub(in crate::lower::scope) fn walk_file(
     let mut read_by_nested_functions: Vec<SymbolId> =
         nested_reads.map(|read| read.symbol).collect();
     sort_unique(&mut read_by_nested_functions);
+    let read_conditionally_first = find_classes_read_conditionally_first(input, &reads);
     spread_looks_to_what_is_handed_on(input, &mut walk);
     let is_looked_at = std::mem::take(&mut walk.is_looked_at);
     for read in reads {
@@ -63,7 +105,9 @@ pub(in crate::lower::scope) fn walk_file(
         }
         let is_made_at_entry = always_read.binary_search(&read.symbol).is_ok()
             || makers.binary_search(&read.owner).is_ok();
-        if needs_shared_place && is_made_at_entry {
+        let is_read_conditionally_first =
+            read_conditionally_first.binary_search(&read.symbol).is_ok();
+        if (needs_shared_place && is_made_at_entry) || is_read_conditionally_first {
             continue;
         }
         walk.made_at_first_read.push((read.symbol, read.function));
@@ -82,7 +126,7 @@ pub(in crate::lower::scope) fn walk_file(
         }
         walk.sites_that_start
             .push((read.function, read.reader, read.time));
-        if let Some(index) = read.enclosing_loop {
+        if let Runs::InLoop(index) = read.runs {
             let innermost = &mut walk.loops[index as usize];
             innermost.stored.push(BindingRef::Symbol(read.symbol));
             let outermost = innermost.outermost as usize;
@@ -139,7 +183,7 @@ fn sort_unique_uses(
         BindingRef::Slot(..) => symbol_count,
     });
     let first_slot = by_binding.partition_point(|entry| matches!(entry.1, BindingRef::Symbol(_)));
-    by_binding[first_slot..].sort_unstable();
+    by_binding[first_slot..].sort_numbers();
     *uses = order_by(&by_binding, function_count, |entry| entry.0.0 as usize);
     uses.dedup();
 }
@@ -169,7 +213,8 @@ fn order_by<T: Copy>(list: &[T], number_count: usize, number_of: impl Fn(&T) -> 
 
 fn spread_looks_to_what_is_handed_on(input: &ScopeInput<'_, '_>, walk: &mut ScopeWalk) {
     let (hir, bound) = (input.hir, input.bound);
-    sort_unique(&mut walk.functions_that_name_arguments);
+    let naming = &mut walk.functions_that_name_arguments;
+    walk.functions_that_name_arguments_once = sort_unique_and_list_unrepeated(naming);
     let handed = std::mem::take(&mut walk.names_handed_to_declarations);
     let is_looked_at = &mut walk.is_looked_at;
     let mut taken_by: Vec<(SymbolId, SymbolId)> = Vec::with_capacity(handed.len());
@@ -201,7 +246,9 @@ fn spread_looks_to_what_is_handed_on(input: &ScopeInput<'_, '_>, walk: &mut Scop
         }
     }
     for copy in bound.runtime.parameter_var_copies() {
-        taken_by.push((copy.variable, copy.parameter));
+        if copy.parameter.is_some() {
+            taken_by.push((copy.variable, copy.parameter));
+        }
     }
     let taken_by = order_by(&taken_by, is_looked_at.len(), |entry| entry.0.idx());
     let mut looked_at: Vec<SymbolId> = taken_by.iter().map(|entry| entry.0).collect();
@@ -224,7 +271,7 @@ fn find_outermost_loop_sharing_binding(
     let scopes = &input.bound.scopes;
     let declared_in = input.bound.symbol_scope(read.symbol);
     let mut found = None;
-    let mut current = read.enclosing_loop;
+    let mut current = read.runs.enclosing_loop();
     while let Some(index) = current {
         let walked = &loops[index as usize];
         let parent_of = |&scope: &ScopeId| scopes[scope.idx()].parent.some();
@@ -265,8 +312,10 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
             continue;
         }
         if let Some(walked) = function_of_fn[function.idx()] {
-            functions[walked.index()].is_made_late = true;
-            functions[walked.index()].is_only_called_directly = is_never_made;
+            functions[walked.index()].made = match is_never_made {
+                true => Made::Never,
+                false => Made::AtFirstRead,
+            };
             functions[walked.index()].created_at = u32::MAX;
         }
     }
@@ -277,7 +326,7 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
             continue;
         };
         let started = functions[function.index()];
-        if !started.is_made_late {
+        if !started.made.is_late() {
             continue;
         }
         let mut read: Option<WalkedFunctionId> = None;
@@ -285,7 +334,7 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
         while Some(below_owner) != started.creator {
             let around = functions[below_owner.index()];
             let is_made_with_hoisted_functions =
-                around.hoisted_to.is_some() && !around.is_made_late;
+                around.hoisted_to.is_some() && !around.made.is_late();
             (start, read) = match is_made_with_hoisted_functions {
                 true => (0, None),
                 false => (around.created_at, Some(below_owner)),
@@ -296,13 +345,13 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
             };
             below_owner = creator;
         }
-        match read.filter(|read| functions[read.index()].is_made_late) {
+        match read.filter(|read| functions[read.index()].made.is_late()) {
             Some(read) => read_by.push((read.0, function.0)),
             None => found.push((start, function.0)),
         }
     }
-    read_by.sort_unstable();
-    found.sort_unstable();
+    read_by.sort_numbers();
+    found.sort_numbers();
     let mut pending: Vec<u32> = Vec::new();
     for (start, function) in found {
         pending.push(function);
@@ -348,15 +397,29 @@ impl<'x, 's> Walker<'x, 's> {
         let decisions = &input.compiled.analysis.decisions;
         let is_commonjs = input.modules.kind(input.file) == ModuleKind::CommonJs;
         let may_run_as_original = input.modules.may_run_as_original(input.file);
-        let keeps_wrapper = may_run_as_original
-            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins);
-        let wrapper_slots = match keeps_wrapper {
-            true => {
-                let may_be_reevaluated =
-                    may_run_as_original || input.modules.may_be_reevaluated(input.file);
-                commonjs::WrapperSlots::of(bound, decisions, may_be_reevaluated)
-            }
-            false => commonjs::WrapperSlots::default(),
+        let wrapper = if may_run_as_original
+            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins)
+        {
+            let may_be_reevaluated =
+                may_run_as_original || input.modules.may_be_reevaluated(input.file);
+            Wrapper::Kept(commonjs::WrapperSlots::of(
+                bound,
+                decisions,
+                may_be_reevaluated,
+            ))
+        } else if is_commonjs
+            && commonjs::keeps_first_exports(
+                input.file,
+                hir,
+                bound,
+                input.compiled,
+                input.modules,
+                input.builtins,
+            )
+        {
+            Wrapper::GoneButForFirstExports
+        } else {
+            Wrapper::Gone
         };
         let (jsx_uses, metadata_uses) = collect_implicit_uses(bound);
         let (eval_variable_scopes, parameter_eval_variable_scopes) =
@@ -398,21 +461,10 @@ impl<'x, 's> Walker<'x, 's> {
                 is_repeated_scope: vec![false; bound.scopes.len()],
                 eval_variable_scopes,
                 parameter_eval_variable_scopes,
-                has_wrapper_parameters: keeps_wrapper,
-                wrapper_slots,
+                wrapper,
                 has_values_of_each_run: is_commonjs
-                    && (!keeps_wrapper || may_run_as_original)
+                    && (!wrapper.has_parameters() || may_run_as_original)
                     && input.modules.may_be_reevaluated(input.file),
-                keeps_first_exports: is_commonjs
-                    && !keeps_wrapper
-                    && commonjs::keeps_first_exports(
-                        input.file,
-                        hir,
-                        bound,
-                        input.compiled,
-                        input.modules,
-                        input.builtins,
-                    ),
                 ..ScopeWalk::default()
             },
             stack: Vec::new(),
@@ -534,8 +586,7 @@ impl<'x, 's> Walker<'x, 's> {
             creator,
             created_at: 0,
             hoisted_to: None,
-            is_made_late: false,
-            is_only_called_directly: false,
+            made: Made::WhereDeclared,
             is_laid_in_literal: false,
         });
         WalkedFunctionId(self.walk.functions.len() as u32 - 1)
@@ -595,17 +646,17 @@ impl<'x, 's> Walker<'x, 's> {
         let context = Context {
             function,
             lexical_scope: self.lexical_owners[scope.idx()],
-            enclosing_loop: None,
+            runs: Runs::Always,
             enclosing_try: None,
-            is_repeated: self.walk.functions[function.index()].creator.is_some(),
-            is_conditional: false,
+            is_in_closure: self.walk.functions[function.index()].creator.is_some(),
         };
         self.enter_scope(scope, context);
         context
     }
 
     pub(super) fn enter_scope(&mut self, scope: ScopeId, context: Context) {
-        if scope.is_some() && context.is_repeated {
+        let is_repeated = context.is_in_closure || matches!(context.runs, Runs::InLoop(_));
+        if scope.is_some() && is_repeated {
             self.walk.is_repeated_scope[scope.idx()] = true;
         }
     }
@@ -638,7 +689,7 @@ impl<'x, 's> Walker<'x, 's> {
         if let Some(index) = context.enclosing_try {
             self.walk.tries[index as usize].stored.push(binding);
         }
-        let Some(index) = context.enclosing_loop else {
+        let Runs::InLoop(index) = context.runs else {
             return;
         };
         let innermost = &mut self.walk.loops[index as usize];
@@ -697,7 +748,7 @@ impl<'x, 's> Walker<'x, 's> {
                 time,
                 precedes_hoisted_functions,
             });
-            self.walk.is_initialized_conditionally[symbol.idx()] = context.is_conditional;
+            self.walk.is_initialized_conditionally[symbol.idx()] = context.runs != Runs::Always;
         }
     }
 }

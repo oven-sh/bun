@@ -3,6 +3,7 @@
 //! annotations.
 
 use super::{Meta, display_position, linked};
+use crate::configs::Flavor;
 use crate::paths;
 use crate::results::{Counts, FileResult};
 use bstr::BStr;
@@ -80,11 +81,8 @@ impl<'r> FileCache<'r> {
             return FileCache::default();
         };
         let printed: Vec<Problem<'r>> = printed.collect();
-        let rules: Vec<&RuleId> = (printed.iter())
-            .filter_map(|it| it.message.rule_id.as_ref())
-            .collect();
         let mut files: Vec<&FileResult> = Vec::new();
-        for Problem { result, .. } in printed {
+        for &Problem { result, .. } in &printed {
             if !files.iter().any(|it| std::ptr::eq(*it, result)) {
                 files.push(result);
             }
@@ -94,6 +92,8 @@ impl<'r> FileCache<'r> {
         let threads = (meta.pool).threads_for(files.iter().map(|it| size(it) as u64).sum());
         let mut relinted = Guarded::new(Vec::with_capacity(files.len()));
         let lint_at = |at: usize| {
+            let here = (printed.iter()).filter(|it| std::ptr::eq(it.result, files[at]));
+            let rules: Vec<&RuleId> = here.filter_map(|it| it.message.rule_id.as_ref()).collect();
             let messages = lint(files[at], &rules);
             relinted.lock().push((files[at], messages));
         };
@@ -435,7 +435,7 @@ fn write_pretty_problem<'r>(
         });
         push_lossy(&mut text, &linked(&rule, message, meta));
     }
-    let (line, column) = display_position(message, meta.is_oxlint);
+    let (line, column) = display_position(message, meta.flavor.tool());
     let source_lines = match line {
         line @ 1.. => lines(result, (line.saturating_sub(2).max(1), line), meta, cache),
         0 => Vec::new(),
@@ -535,7 +535,7 @@ fn write_pretty_summary(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) 
 
 pub(super) fn write_pretty(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     write_pretty_problems(out, results, meta);
-    if meta.is_native && !out.is_empty() {
+    if meta.flavor == Flavor::BuiltIn && !out.is_empty() {
         out.extend_from_slice(if out.ends_with(b"\n") { b"\n" } else { b"\n\n" });
         write_pretty_summary(out, results, meta);
     }
@@ -546,6 +546,7 @@ fn write_pretty_problems(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         for (i, problem) in problems.into_iter().enumerate() {
+            meta.make_room(out);
             if i > 0 {
                 out.push(b'\n');
             }
@@ -553,13 +554,13 @@ fn write_pretty_problems(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
         }
         return;
     }
-    let groups = grouped(&problems, meta.is_native);
+    let groups = grouped(&problems, meta.flavor == Flavor::BuiltIn);
     let detailed_count = groups.len().min(MAX_GROUPS);
     let cache = &mut FileCache::new(&mut groups[..detailed_count].iter().map(|it| it[0]), meta);
     for group in &groups[..detailed_count] {
         let has_notes = write_pretty_problem(out, group[0], meta, cache);
         if group.len() > 1 {
-            if has_notes && meta.is_native {
+            if has_notes && meta.flavor == Flavor::BuiltIn {
                 out.push(b'\n');
             }
             let files = by_file(group);
@@ -578,7 +579,7 @@ fn write_pretty_problems(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
                     "      {:>4}  <cyan>{}<r><d>:{}<r>\n",
                     count,
                     BStr::new(&path),
-                    display_position(first.message, meta.is_oxlint).0
+                    display_position(first.message, meta.flavor.tool()).0
                 );
             }
             if files.len() > MAX_FILES {
@@ -659,7 +660,7 @@ fn write_agent_problem<'r>(
     } else {
         "warning"
     };
-    let (line, column) = display_position(message, meta.is_oxlint);
+    let (line, column) = display_position(message, meta.flavor.tool());
     let _ = write!(
         out,
         "<{tag} file=\"{}\" line=\"{line}\" column=\"{column}\"",
@@ -717,24 +718,24 @@ fn write_agent_problem<'r>(
             let _ = writeln!(out, "<{tag}>{text}</{tag}>");
         }
     }
-    for suggestion in &message.suggestions {
+    for suggestion in message.suggestions() {
         let _ = writeln!(
             out,
             "<suggestion>{}</suggestion>",
             BStr::new(&suggestion.message)
         );
     }
-    if group.len() > 1 {
+    if let Some(also @ [_, ..]) = group.get(1..) {
         const MAX_LOCATIONS: usize = 10;
         out.extend_from_slice(b"<also>");
-        for (i, other) in group[1..].iter().take(MAX_LOCATIONS).enumerate() {
+        for (i, other) in also.iter().take(MAX_LOCATIONS).enumerate() {
             let path = display_path(&other.result.path, meta.cwd);
             let space = if i > 0 { " " } else { "" };
-            let (line, column) = display_position(other.message, meta.is_oxlint);
+            let (line, column) = display_position(other.message, meta.flavor.tool());
             let _ = write!(out, "{space}{}:{line}:{column}", BStr::new(&path));
         }
-        if group.len() - 1 > MAX_LOCATIONS {
-            let _ = write!(out, " and {} more", group.len() - 1 - MAX_LOCATIONS);
+        if also.len() > MAX_LOCATIONS {
+            let _ = write!(out, " and {} more", also.len() - MAX_LOCATIONS);
         }
         out.extend_from_slice(b"</also>\n");
     }
@@ -746,6 +747,7 @@ pub(super) fn write_agent(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         problems.iter().for_each(|problem| {
+            meta.make_room(out);
             write_agent_problem(out, std::slice::from_ref(problem), meta, cache)
         });
     } else {
@@ -788,7 +790,7 @@ pub(super) fn write_github(out: &mut Vec<u8>, results: &[FileResult], meta: &Met
             path
         };
         let signed = |(line, column): (u32, u32)| (line as i32, column as i32);
-        let (line, column) = signed(display_position(message, meta.is_oxlint));
+        let (line, column) = signed(display_position(message, meta.flavor.tool()));
         let start = (line.max(1), column.max(1));
         let end = message.end.map(signed).filter(|end| *end >= start);
         let (end_line, end_column) = end.unwrap_or(start);

@@ -1,0 +1,21 @@
+# A loop reads the characters of a text that another file holds in a variable. The test for a text stands in front of the loop, and in a cycle of imports the other file may not have run yet.
+# The read in front said that the variable had its value, so the test read through an empty word.
+# -- source: main.mjs
+# import { text } from "./text.mjs";
+# import { count } from "./count.mjs";
+# print(text, count(3));
+# -- source: text.mjs
+# import { count } from "./count.mjs";
+# export let text = JSON.parse('"aba"');
+# print(count(3));
+# -- source: count.mjs
+# import { text } from "./text.mjs";
+# export function count(k) { let n = 0; for (let i = 0; i < k; i++) { if (text[i] === "a") n++; } return n; }
+# for (const k of [0, 3]) { try { print(count(k)); } catch (e) { print(e.name); } }
+# -- end of source
+# RUN: run-in-shell mechanisms=all
+# CHECK: 0
+# CHECK-NEXT: ReferenceError
+# CHECK-NEXT: 2
+# CHECK-NEXT: aba 2
+# CHECK-NEXT: exited with 0

@@ -1,0 +1,224 @@
+warning: `checked` is only ever one of 0, 1, 2
+  --> $DIR/number_as_enum.rs:13:5
+   |
+LL |     checked: u8,
+   |     ^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:25:5
+   |
+LL |     match state {
+   |     ^^^^^^^^^^^
+   = help: make it an enum
+   = note: `#[warn(number_as_enum)]` on by default
+
+warning: `precedence` is only ever one of `LOW`, `HIGH`
+  --> $DIR/number_as_enum.rs:35:4
+   |
+LL | fn precedence(n: u8) -> u8 {
+   |    ^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:39:38
+   |
+LL |     precedence(a) < precedence(b) || precedence(a) == HIGH
+   |                                      ^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `which` is only ever one of 0, 1
+  --> $DIR/number_as_enum.rs:43:9
+   |
+LL | fn side(which: usize) -> u8 {
+   |         ^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:44:8
+   |
+LL |     if which == 0 { input() } else { 9 }
+   |        ^^^^^^^^^^
+   = help: make it an enum
+
+warning: `optional` is only ever one of -1, 1
+  --> $DIR/number_as_enum.rs:48:4
+   |
+LL | fn optional(n: u8) -> Option<i32> {
+   |    ^^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:71:8
+   |
+LL |     Ok(optional(n) == Some(1)
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `fallible` is only ever one of 4, 6
+  --> $DIR/number_as_enum.rs:55:4
+   |
+LL | fn fallible(n: u8) -> Result<u8, String> {
+   |    ^^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:72:12
+   |
+LL |         && fallible(n)? == 4
+   |            ^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: item 0 of `paired` is only ever one of 7, 8
+  --> $DIR/number_as_enum.rs:58:4
+   |
+LL | fn paired(n: u8) -> (u8, u8) {
+   |    ^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:73:12
+   |
+LL |         && paired(n).0 == 7
+   |            ^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `phase` is only ever one of 0, 1
+  --> $DIR/number_as_enum.rs:62:5
+   |
+LL |     phase: Cell<u8>,
+   |     ^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:74:12
+   |
+LL |         && shared.phase.get() == 1
+   |            ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `SUPPORT` is only ever one of -1, 0, 1
+  --> $DIR/number_as_enum.rs:64:8
+   |
+LL | static SUPPORT: AtomicI8 = AtomicI8::new(0);
+   |        ^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:75:12
+   |
+LL |         && SUPPORT.load(Ordering::Relaxed) == 0
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `family` is only ever one of 'a', 'b'
+  --> $DIR/number_as_enum.rs:69:9
+   |
+LL |     let family = if n > 2 { 'a' } else { 'b' };
+   |         ^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:70:23
+   |
+LL |     let is_first = || family == 'a';
+   |                       ^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `how` is only ever one of 1, 2
+  --> $DIR/number_as_enum.rs:85:19
+   |
+LL |     fn put(&self, how: u8) -> bool {
+   |                   ^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:86:9
+   |
+LL |         how == 1
+   |         ^^^^^^^^
+   = help: make it an enum
+
+warning: `ENABLED` is only ever one of 0, 1, 2
+  --> $DIR/number_as_enum.rs:283:8
+   |
+LL | static ENABLED: AtomicU8 = AtomicU8::new(0);
+   |        ^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:286:14
+   |
+LL |     matches!(ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed), Ok(_))
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `0` is only ever one of 'a', 'b', 'c'
+  --> $DIR/number_as_enum.rs:290:15
+   |
+LL | struct Letter(char);
+   |               ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:293:70
+   |
+LL |     [Letter(byte as char), Letter('a'), Letter('c')].iter().any(|it| it.0 == 'a')
+   |                                                                      ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `byte` is only ever one of 97, 98
+  --> $DIR/number_as_enum.rs:292:9
+   |
+LL |     let byte = if n > 1 { b'a' } else { b'b' };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:293:70
+   |
+LL |     [Letter(byte as char), Letter('a'), Letter('c')].iter().any(|it| it.0 == 'a')
+   |                                                                      ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `0` is only ever one of 0, 1
+  --> $DIR/number_as_enum.rs:347:9
+   |
+LL |     Tag(u8) = 1,
+   |         ^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:352:5
+   |
+LL |     matches!(it, Numbered::Tag(0))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `a` is only ever one of 1, 2
+  --> $DIR/number_as_enum.rs:357:10
+   |
+LL |     let (a, b) = (Cell::new(1), Cell::new(2));
+   |          ^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:359:5
+   |
+LL |     b.get() == 1
+   |     ^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `b` is only ever one of 1, 2
+  --> $DIR/number_as_enum.rs:357:13
+   |
+LL |     let (a, b) = (Cell::new(1), Cell::new(2));
+   |             ^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:359:5
+   |
+LL |     b.get() == 1
+   |     ^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `code` is only ever one of `CODE`, `CODE`
+  --> $DIR/number_as_enum.rs:371:9
+   |
+LL |     let code = if n > 1 { u8::CODE } else { u16::CODE };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:372:5
+   |
+LL |     code == 1
+   |     ^^^^^^^^^
+   = help: make it an enum
+
+warning: 17 warnings emitted
+

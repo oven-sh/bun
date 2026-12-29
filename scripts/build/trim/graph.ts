@@ -87,7 +87,6 @@ const notReached = -2;
 const notVisited = -1;
 const noComponent = -1;
 const notInterned = -1;
-const wordsPerSet = featureIndexLimit / 32;
 
 function isNode(node: number, count: number): boolean {
   return Number.isInteger(node) && node >= 0 && node < count;
@@ -300,15 +299,15 @@ function findComponents(graph: Edges, skippedEdges: Uint8Array, isExcluded: Uint
   return { count: componentCount, componentOf, memberStart, members };
 }
 
-function seedComponents(components: Components, seeds: Map<number, number[]>): Uint32Array {
+function seedComponents(components: Components, seeds: Map<number, number[]>, wordsPerSet: number): Uint32Array {
   const { componentOf } = components;
   const bits = new Uint32Array(components.count * wordsPerSet);
   for (const node of [...seeds.keys()].sort((a, b) => a - b)) {
     if (!isNode(node, componentOf.length)) throw invalidNode("a seed", node, componentOf.length);
     const component = componentOf[node]!;
     for (const feature of seeds.get(node)!) {
-      if (!(Number.isInteger(feature) && feature >= 0 && feature < featureIndexLimit)) {
-        throw new BuildError(`section graph: feature ${feature} of seed ${node} is not below ${featureIndexLimit}`);
+      if (!(Number.isInteger(feature) && feature >= 0 && feature < wordsPerSet * 32)) {
+        throw new BuildError(`section graph: feature ${feature} of seed ${node} is not below ${wordsPerSet * 32}`);
       }
       if (component !== noComponent) bits[component * wordsPerSet + (feature >>> 5)]! |= 1 << (feature & 31);
     }
@@ -316,19 +315,25 @@ function seedComponents(components: Components, seeds: Map<number, number[]>): U
   return bits;
 }
 
-function isEmptySet(bits: Uint32Array, start: number): boolean {
+function isEmptySet(bits: Uint32Array, start: number, wordsPerSet: number): boolean {
   for (let word = 0; word < wordsPerSet; word++) {
     if (bits[start + word] !== 0) return false;
   }
   return true;
 }
 
-function spreadFeatureBits(graph: Edges, skippedEdges: Uint8Array, components: Components, bits: Uint32Array): void {
+function spreadFeatureBits(
+  graph: Edges,
+  skippedEdges: Uint8Array,
+  components: Components,
+  bits: Uint32Array,
+  wordsPerSet: number,
+): void {
   const { successorStart, successors } = graph;
   const { componentOf, memberStart, members } = components;
   for (let component = components.count - 1; component >= 0; component--) {
     const source = component * wordsPerSet;
-    if (isEmptySet(bits, source)) continue;
+    if (isEmptySet(bits, source, wordsPerSet)) continue;
     for (let at = memberStart[component]!; at < memberStart[component + 1]!; at++) {
       const node = members[at]!;
       for (let edge = successorStart[node]!; edge < successorStart[node + 1]!; edge++) {
@@ -341,7 +346,7 @@ function spreadFeatureBits(graph: Edges, skippedEdges: Uint8Array, components: C
   }
 }
 
-function featuresIn(bits: Uint32Array, start: number): number[] {
+function featuresIn(bits: Uint32Array, start: number, wordsPerSet: number): number[] {
   const features: number[] = [];
   for (let word = 0; word < wordsPerSet; word++) {
     for (let rest = bits[start + word]!; rest !== 0; rest &= rest - 1) {
@@ -351,7 +356,11 @@ function featuresIn(bits: Uint32Array, start: number): number[] {
   return features;
 }
 
-function internFeatureSets(components: Components, bits: Uint32Array): { setOf: Uint32Array; sets: number[][] } {
+function internFeatureSets(
+  components: Components,
+  bits: Uint32Array,
+  wordsPerSet: number,
+): { setOf: Uint32Array; sets: number[][] } {
   const { componentOf } = components;
   const setOf = new Uint32Array(componentOf.length);
   const sets: number[][] = [[]];
@@ -361,7 +370,7 @@ function internFeatureSets(components: Components, bits: Uint32Array): { setOf: 
     const component = componentOf[node]!;
     if (component === noComponent) continue;
     if (setOfComponent[component] === notInterned) {
-      const features = featuresIn(bits, component * wordsPerSet);
+      const features = featuresIn(bits, component * wordsPerSet, wordsPerSet);
       const key = features.join();
       let set = setOfKey.get(key);
       if (set === undefined) {
@@ -381,15 +390,17 @@ export function propagateFeatureSets(
   seeds: Map<number, number[]>,
   skippedEdges: Uint8Array,
   isExcluded: Uint8Array,
+  memberLimit: number = featureIndexLimit,
 ): { setOf: Uint32Array; sets: number[][] } {
   checkSkippedEdges(graph, skippedEdges);
   if (isExcluded.length !== graph.count) {
     throw new BuildError(`section graph: isExcluded has ${isExcluded.length} bytes for ${graph.count} nodes`);
   }
   const components = findComponents(graph, skippedEdges, isExcluded);
-  const bits = seedComponents(components, seeds);
-  spreadFeatureBits(graph, skippedEdges, components, bits);
-  return internFeatureSets(components, bits);
+  const wordsPerSet = Math.ceil(memberLimit / 32);
+  const bits = seedComponents(components, seeds, wordsPerSet);
+  spreadFeatureBits(graph, skippedEdges, components, bits, wordsPerSet);
+  return internFeatureSets(components, bits, wordsPerSet);
 }
 
 export function nameInSource({ format }: Pick<SectionGraph, "format">, symbol: string): string {

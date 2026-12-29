@@ -36,28 +36,28 @@ impl Rule for ForwardRefUsesRef {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint also accepts `a["forwardRef"]`, but not a parenthesized name.
-        let is_forward_ref_call = match is_oxlint {
-            true => callee_name(call).is_some_and(|name| name.is("forwardRef")),
-            false => is_forward_ref(call.callee()),
+        let is_forward_ref_call = match tool {
+            Tool::Oxlint => callee_name(call).is_some_and(|name| name.is("forwardRef")),
+            Tool::Eslint => is_forward_ref(call.callee()),
         };
         if !is_forward_ref_call {
             return;
         }
         // oxlint only checks the first argument, and doesn't look inside parentheses.
-        let checked = if is_oxlint { 1 } else { usize::MAX };
-        for exp in call.args().iter().take(checked).filter(|it| !is_oxlint || !it.is_parenthesized()) {
+        let checked = if tool == Tool::Oxlint { 1 } else { usize::MAX };
+        for exp in call.args().iter().take(checked).filter(|it| tool == Tool::Eslint || !it.is_parenthesized()) {
             let Some(func) = exp.as_fn() else {
                 continue;
             };
             // oxlint doesn't count `this`, and ignores a rest parameter.
-            let this_param = if is_oxlint { None } else { func.this_param() };
+            let this_param = if tool == Tool::Oxlint { None } else { func.this_param() };
             let mut params = this_param.into_iter().chain(func.params());
             let (Some(param), None) = (params.next(), params.next()) else {
                 continue;
             };
-            if !is_oxlint {
+            if tool == Tool::Eslint {
                 cx.report(exp, MISSING_REF_PARAMETER)
                     .suggest(ADD_REF_PARAMETER, |fixer| {
                         let at = estree_span(Node::Param(param));

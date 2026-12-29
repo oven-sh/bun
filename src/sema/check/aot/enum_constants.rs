@@ -1,4 +1,4 @@
-use super::answers::{EnumConstant, GaveUp};
+use super::answers::EnumConstant;
 use super::queries::Queries;
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, Decl, SymFlags};
@@ -301,19 +301,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         })
     }
 
-    pub(super) fn compute_constant_enum_access(
-        &mut self,
-        access: ExprId,
-    ) -> Result<Option<EnumValue>, GaveUp> {
-        let Some((file, member)) = self.find_accessed_enum_member(access, EnumReach::ConstEnums)
-        else {
-            return Ok(None);
-        };
+    pub(super) fn compute_constant_enum_access(&mut self, access: ExprId) -> Option<EnumValue> {
+        let (file, member) = self.find_accessed_enum_member(access, EnumReach::ConstEnums)?;
         if file == self.file && !is_member_visited_before(self.hir(), member, access) {
-            return Ok(None);
+            return None;
         }
         let constant = self.compute_enum_constant(file, member);
-        Ok(constant.and_then(EnumConstant::value_known_to_build))
+        constant.and_then(EnumConstant::value_known_to_build)
     }
 
     pub(super) fn compute_accessed_enum_member(&self, access: ExprId) -> Option<EnumMemberId> {

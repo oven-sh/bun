@@ -230,6 +230,8 @@ static DECOMPRESSED: OnceLock<Vec<u8>> = OnceLock::new();
 unsafe extern "C" fn bun_icu_maybe_decompress(
     item: *const c_void,
     length: &mut i32,
+    _name: *const u8,
+    _name_length: usize,
 ) -> *const c_void {
     // SAFETY: each item has 16 bytes or more.
     if unsafe { item.cast::<[u8; 16]>().read() } != *COMPRESSED {

@@ -11,6 +11,8 @@
 // it as an atomic rather than through a plain `int`.
 extern "C" std::atomic<int32_t> Bun__defaultRemainingRunsUntilSkipReleaseAccess;
 
+extern "C" size_t Bun__EventLoop__queuedTaskCount();
+
 extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 {
     vm->heap.acquireAccess();
@@ -22,9 +24,12 @@ extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 // (JSVMClientData::idleCollectionsPending): a requested collection only advances at this thread's safepoints while this
 // thread holds the collector's conn, and a parked thread has none; without access, the conn goes to the collector thread,
 // which finishes the collection while this one sleeps.
-extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess)
+//
+// Returns whether a finalizer queued a task, in which case the wait must not block.
+extern "C" bool Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess)
 {
     ASSERT(vm);
+    const size_t queuedTasks = Bun__EventLoop__queuedTaskCount();
     const bool previouslyHadAccess = vm->heap.hasAccess();
     // sanity check for debug builds to ensure we're not doing a
     // use-after-free here
@@ -89,4 +94,5 @@ extern "C" void Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releas
         vm->heap.releaseAccess();
         *releasedHeapAccess = 1;
     }
+    return Bun__EventLoop__queuedTaskCount() > queuedTasks;
 }

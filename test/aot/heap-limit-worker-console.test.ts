@@ -1,11 +1,15 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { afterAll } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { beforeAll, describe, test } from "./supported";
 
 // In a node:worker_threads Worker, console.log writes to a stream that is written in JavaScript, so it allocates.
+
+// With hardened malloc, cells of another size do not get the blocks of the first fill.
+const leastOfSecondFill = hasHardenedMalloc ? 0 : 100;
 
 const fills = (method: string) => `let returned = 0;
 const thrown: unknown[] = [];
@@ -28,7 +32,7 @@ function fill(make: (index: number) => bigint) {
   }
   return lists.length;
 }
-const filled = fill(index => BigInt(index) + 1n) > 100 && fill(index => BigInt(index) << 64n) > 100;
+const filled = fill(index => BigInt(index) + 1n) > 100 && fill(index => BigInt(index) << 64n) > ${leastOfSecondFill};
 console.${method}("the end", filled, returned);
 for (const error of thrown) console.${method}("thrown:", error instanceof Error ? JSON.stringify(error.stack) : error);
 `;

@@ -24,15 +24,45 @@ pub struct ExternalModules {
     pub patterns: Vec<WildcardPattern>,
     pub abs_paths: StringSet,
     pub node_modules: StringSet,
+    /// The build is for Node.js. That goes for its pages too, although their target is the browser.
+    pub node_builtins: bool,
+}
+impl ExternalModules {
+    pub fn matches_pattern(&self, import_path: &[u8]) -> bool {
+        self.patterns.iter().any(|pattern| {
+            import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
+                && import_path.starts_with(&pattern.prefix)
+                && import_path.ends_with(&pattern.suffix)
+        })
+    }
+
+    pub(crate) fn matches_package(&self, import_path: &[u8]) -> bool {
+        (self.node_builtins
+            && bun_resolve_builtins::Alias::has(import_path, Target::Node, Default::default()))
+            || self.package_of(import_path).is_some()
+    }
+
+    /// If the module "foo" has been marked as external, paths into that module such as "foo/bar" are external too.
+    pub fn package_of<'p>(&self, import_path: &'p [u8]) -> Option<&'p [u8]> {
+        // Imports like "process/" need to resolve to the filesystem, not a builtin
+        if self.node_modules.count() == 0 || import_path.ends_with(b"/") {
+            return None;
+        }
+        let mut query = import_path;
+        while !self.node_modules.contains(query) {
+            query = &query[..bun_core::strings::last_index_of_char(query, b'/')?];
+        }
+        Some(query)
+    }
 }
 impl Clone for ExternalModules {
     fn clone(&self) -> Self {
-        // `StringSet::clone` is an inherent fallible method (returns
-        // `Result<_, AllocError>`), so this can't be `#[derive(Clone)]`.
+        // `StringSet::clone` is an inherent method, so this can't be `#[derive(Clone)]`.
         Self {
             patterns: self.patterns.clone(),
-            abs_paths: self.abs_paths.clone().expect("oom"),
-            node_modules: self.node_modules.clone().expect("oom"),
+            abs_paths: self.abs_paths.clone(),
+            node_modules: self.node_modules.clone(),
+            node_builtins: self.node_builtins,
         }
     }
 }
@@ -52,6 +82,21 @@ pub struct Conditions {
     pub import: crate::package_json::ConditionsMap,
     pub require: crate::package_json::ConditionsMap,
     pub style: crate::package_json::ConditionsMap,
+}
+
+impl Conditions {
+    /// The condition set is determined by the kind of import
+    pub(crate) fn of_exports(
+        &self,
+        kind: bun_ast::ImportKind,
+    ) -> &crate::package_json::ConditionsMap {
+        use bun_ast::ImportKind as K;
+        match kind {
+            K::Require | K::RequireResolve => &self.require,
+            K::At | K::AtConditional => &self.style,
+            _ => &self.import,
+        }
+    }
 }
 
 /// `Copy` tag selecting one of the extension-order lists owned by
@@ -179,10 +224,6 @@ pub struct BundleOptions {
     pub extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub framework: Option<Framework>,
     pub global_cache: bun_options_types::global_cache::GlobalCache,
-    // The bundler
-    // projects this from its own `Option<NonNull<api::BunInstall>>` field
-    // (CLI-owned `Box<BunInstall>`, process-lifetime).
-    pub install: Option<core::ptr::NonNull<bun_options_types::schema::api::BunInstall>>,
     pub load_package_json: bool,
     pub load_tsconfig_json: bool,
     pub main_field_extension_order: Box<[Box<[u8]>]>,
@@ -196,10 +237,14 @@ pub struct BundleOptions {
     pub mark_builtins_as_external: bool,
     pub polyfill_node_globals: bool,
     pub install_preference: bun_options_types::offline_mode::OfflineMode,
+    /// For the whole process: directories are cached without their real paths.
     pub preserve_symlinks: bool,
+    /// For one build, which shares the cache with others.
+    pub preserve_symlinks_in_results: bool,
     pub rewrite_jest_for_tests: bool,
     pub tsconfig_override: Option<Box<[u8]>>,
-    /// The file at `tsconfig_override`, once `Resolver::tsconfig_override` has read it.
+    pub tsconfig_raw: Option<Box<[u8]>>,
+    /// `tsconfig_raw` or the file at `tsconfig_override`, once `Resolver::tsconfig_override` has read it.
     /// `Some(None)`: it cannot be read.
     pub tsconfig_override_json: Option<Option<std::sync::Arc<crate::tsconfig_json::TSConfigJSON>>>,
     pub production: bool,
@@ -211,7 +256,6 @@ pub struct BundleOptions {
     pub compile: bool,
     pub supports_multiple_outputs: bool,
     pub tree_shaking: bool,
-    pub allow_runtime: bool,
 }
 
 impl BundleOptions {
@@ -219,6 +263,10 @@ impl BundleOptions {
     /// `.ts`. `extra_cjs_extensions` still count.
     pub fn packages_require_like_node(&mut self) {
         self.extension_order.required_by_package = owned_string_list(&[b".js", b".json", b".node"]);
+    }
+
+    pub(crate) fn overrides_tsconfig(&self) -> bool {
+        self.tsconfig_override.is_some() || self.tsconfig_raw.is_some()
     }
 
     pub fn set_production(&mut self, value: bool) {

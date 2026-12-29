@@ -31,7 +31,7 @@ export const obeyed: Record<string, string[]> = {
   ...themselves(
     "--silent --version -v --revision --bun -b --no-orphans --workspaces --parallel --sequential --no-exit-on-error",
   ),
-  ...themselves("--no-clear-screen --smol --aot-huge-heap --interactive --check --aot"),
+  ...themselves("--no-clear-screen --smol --aot-huge-heap --interactive --check --runExternalCode --aot"),
   ...themselves(
     "--if-present --no-install --prefer-offline --prefer-latest --experimental-http2-fetch --experimental-http3-fetch",
   ),
@@ -58,6 +58,7 @@ export const obeyed: Record<string, string[]> = {
   "--aot-graph-fd": ["--aot-graph-fd=9"],
   "--aot-checked": ["--aot-checked=-"],
   "--aot-decode-crash-report": ["--aot-decode-crash-report=x"],
+  "--aot-program-file": ["--aot-program-file=x"],
   "--inspect": ["--inspect", "--inspect=127.0.0.1:0"],
   "--inspect-wait": ["--inspect-wait=127.0.0.1:0"],
   "--inspect-brk": ["--inspect-brk=127.0.0.1:0"],
@@ -88,6 +89,11 @@ export const obeyed: Record<string, string[]> = {
     "--dns-result-order=verbatim",
     "--dns-result-order=nonsense",
   ],
+  "--network-family-autoselection-attempt-timeout": [
+    "--network-family-autoselection-attempt-timeout=500",
+    "--network-family-autoselection-attempt-timeout=nonsense",
+  ],
+  "--tls-keylog": ["--tls-keylog=keys.log"],
   "--redirect-warnings": ["--redirect-warnings=warnings.txt"],
   "--disable-warning": ["--disable-warning=x"],
   "--title": ["--title=x", "--title x", "--title 'two words'"],

@@ -8168,19 +8168,38 @@ describe.concurrent("bun-install", () => {
           },
         }),
       );
+      const refs = "https://bitbucket.org/kaizenmedia/private-install-test.git/info/refs?service=git-upload-pack";
+      const overHttps: string[] = [];
+      await using proxy = await urlTarballProxy(ctx, overHttps, {
+        [refs]: new Response(null, { status: 401, headers: { "www-authenticate": 'Basic realm="bitbucket.org"' } }),
+      });
+      const overSsh = join(ctx.package_dir, "ssh.log");
       const { stdout, stderr, exited } = spawn({
         cmd: [bunExe(), "install"],
         cwd: ctx.package_dir,
         stdout: "pipe",
         stdin: "ignore",
         stderr: "pipe",
-        env: { ...env, "GIT_ASKPASS": "echo", "GIT_CONFIG_NOSYSTEM": "1" },
+        env: {
+          ...proxy.env,
+          GIT_ASKPASS: "echo",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: join(ctx.package_dir, "no-gitconfig"),
+          GIT_SSL_NO_VERIFY: "1",
+          GIT_SSH_VARIANT: "ssh",
+          GIT_SSH_COMMAND: `refuse() { echo "$@" >> '${overSsh}'; return 255; }; refuse`,
+        },
       });
       const err = await stderr.text();
       expect(err.split(/\r?\n/)).toContain('error: "git clone" for "private-install" failed');
       const out = await stdout.text();
       expect(out).toEqual(expect.stringContaining("bun install v1."));
       expect(await exited).toBe(1);
+      // Without credentials, then with those of GIT_ASKPASS.
+      expect(overHttps).toEqual([refs, refs]);
+      expect(await file(overSsh).text()).toEndWith(
+        " git@bitbucket.org git-upload-pack '/kaizenmedia/private-install-test.git'\n",
+      );
       expect(urls.sort()).toBeEmpty();
       expect(ctx.requested).toBe(0);
       try {
@@ -9928,6 +9947,7 @@ describe.concurrent("bun-install", () => {
         join(ctx.package_dir, "bunfig.toml"),
         Bun.TOML.stringify({
           install: {
+            cache: false,
             frozenLockfile: true,
             registry: ctx.registry_url,
           },
@@ -16565,6 +16585,7 @@ describe.concurrent("registry manifest with an unexpected shape", () => {
 it.skipIf(isWindows)("the progress line of a running script keeps its name while another package arrives", async () => {
   const pack = (files: Record<string, string>) => new Bun.Archive(files, { compress: "gzip" }).bytes();
   const scriptStarted = Promise.withResolvers<void>();
+  const lineDrawn = Promise.withResolvers<void>();
   let hasLockfile = false;
   using server = Bun.serve({
     port: 0,
@@ -16572,6 +16593,7 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       "/one.tgz": () => new Response(one),
       "/another.tgz": async () => (hasLockfile && (await scriptStarted.promise), new Response(another)),
       "/started": () => (scriptStarted.resolve(), new Response()),
+      "/drawn": async () => (await lineDrawn.promise, new Response()),
     },
   });
   using dir = tempDir("install-progress-two-names", {
@@ -16588,7 +16610,8 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
         while (!(await Bun.file(${JSON.stringify(join(String(dir), "node_modules/another/package.json"))}).exists())) {
           if (Date.now() > deadline) throw new Error("another/package.json did not appear");
           await Bun.sleep(1);
-        }`,
+        }
+        await fetch("${server.url}drawn");`,
     }),
     pack({ "package/package.json": JSON.stringify({ name: "another" }) }),
   ]);
@@ -16601,7 +16624,13 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       stderr: "pipe",
       timeout: 30_000,
     });
-    return await Promise.all([proc.stderr.text(), proc.exited]);
+    let stderr = "";
+    for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+      stderr += chunk;
+      // The line is only drawn while the script runs.
+      if (hasLockfile && /(one|ano)\.\.\. /.test(stderr)) lineDrawn.resolve();
+    }
+    return [stderr, await proc.exited] as const;
   }
   // With a lockfile the linker downloads the tarballs, so one can arrive while a script runs.
   expect((await install(".first", "--lockfile-only"))[1]).toBe(0);

@@ -6,6 +6,7 @@ mod members;
 mod plan;
 mod slots;
 
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -21,7 +22,7 @@ use smallvec::SmallVec;
 use super::FileLowering;
 use super::decorators::Decoration;
 use super::member::PropertyName;
-use crate::ir::{LayoutId, PropertyKeyId, StringId, ValueId};
+use crate::ir::{ClassSlot, LayoutId, LayoutKey, PropertyKeyId, StringId, ValueId};
 
 pub(in crate::lower) use self::accessors::{AccessorFunction, declare_accessor_function};
 pub(in crate::lower) use self::constructor::declare_constructor_of_class;
@@ -29,10 +30,11 @@ pub(crate) use self::fields::static_field_position;
 pub(in crate::lower) use self::fields::{declare_initializer, is_called_by_evaluated_text};
 pub(in crate::lower) use self::plan::{
     brand_is_of_methods, class_slots, decorators_of, find_fields_evaluated_in_constructor,
-    find_fields_under_signed_members, find_keys_that_hold_decorators,
-    find_what_is_printed_for_each_object, has_decorators, has_instance_brand,
-    has_private_static_storage, is_auto_accessor, is_declaration_only, is_decorated_private_name,
-    is_derived_class, is_filled_by_decorators, is_printed_as_getter_and_setter, runtime_members,
+    find_fields_under_signed_members, find_first_of_more_private_names,
+    find_keys_that_hold_decorators, find_what_is_printed_for_each_object, has_decorators,
+    has_instance_brand, has_private_static_storage, is_auto_accessor, is_declaration_only,
+    is_decorated_private_name, is_derived_class, is_filled_by_decorators,
+    is_printed_as_getter_and_setter, list_more_private_names, runtime_members,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -42,17 +44,22 @@ pub(in crate::lower) enum ClassTransform {
     Legacy,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum PrintedConstructor {
+    None,
+    Written(FnId),
+    Made,
+}
+
 pub(in crate::lower) struct PrintedForEachObject {
-    pub(in crate::lower) written_constructor: Option<FnId>,
-    pub(in crate::lower) makes_constructor: bool,
+    pub(in crate::lower) constructor: PrintedConstructor,
     pub(in crate::lower) stands_at_statement: bool,
     pub(in crate::lower) fields_given_a_value: SmallVec<[MemberId; 2]>,
 }
 
 pub(in crate::lower) struct KeyThatHoldsDecorators {
-    pub(in crate::lower) member: Option<MemberId>,
-    pub(in crate::lower) private_members: SmallVec<[MemberId; 2]>,
+    pub(in crate::lower) member: MemberId,
+    pub(in crate::lower) members_without_a_key: SmallVec<[MemberId; 2]>,
     pub(in crate::lower) lists: usize,
     pub(in crate::lower) stands_behind_text_of_class: bool,
 }
@@ -73,6 +80,8 @@ pub(in crate::lower) enum FieldSemantics {
 pub(in crate::lower) enum InjectionPoint {
     Start,
     AfterSuperCall(ExprId),
+    /// The first `super()` is not a statement of the body.
+    AfterEachSuperCall,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -221,7 +230,7 @@ pub(in crate::lower) fn find_this_super_returns(
     places.extend(returns.map(|id| hir[id].loc.pos));
     let evals = bound.runtime.eval_scopes().iter();
     places.extend(evals.map(|entry| hir[entry.0].pos));
-    places.sort_unstable();
+    places.sort_numbers();
     places
 }
 
@@ -279,6 +288,33 @@ impl<'s> FileLowering<'_, '_, '_, 's> {
 
     pub(in crate::lower) fn own_class_layout(&mut self, class: ClassId) -> LayoutId {
         self.class_layout(self.own_class(class))
+    }
+
+    pub(in crate::lower) fn layout_of_private_storage(
+        &mut self,
+        class: ClassId,
+        member: MemberId,
+    ) -> LayoutId {
+        match find_first_of_more_private_names(self.hir, class, member) {
+            Some(first) => self.layout_of_more_private_names(self.own_class(class), first),
+            None => self.own_class_layout(class),
+        }
+    }
+
+    pub(in crate::lower) fn layout_of_more_private_names(
+        &mut self,
+        class: ClassRef,
+        first: MemberId,
+    ) -> LayoutId {
+        let key = LayoutKey::MorePrivateNames { class, first };
+        self.fragment.declare_layout(key)
+    }
+
+    pub(in crate::lower) fn token_slot(&self, layout: LayoutId) -> ClassSlot {
+        match self.fragment.layout_key(layout) {
+            LayoutKey::MorePrivateNames { first, .. } => ClassSlot::TokenOfMorePrivateNames(first),
+            _ => ClassSlot::ClassToken,
+        }
     }
 }
 

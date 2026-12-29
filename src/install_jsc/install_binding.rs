@@ -5,13 +5,13 @@ pub(crate) fn parse_lockfile(cx: &mut JsScope<'_>, cwd: &[u8]) -> bun_jsc::JsRes
     use core::ptr::NonNull;
 
     use bstr::BStr;
+    use bun_install::lockfile::LoadResult;
     use bun_install::lockfile::lockfile_json_stringify_for_debugging::{
         WriteStream, WriteStreamOptions, json_stringify,
     };
-    use bun_install::lockfile::{LoadResult, Lockfile};
 
     let global = cx.global();
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
     let dir = match bun_sys::open_dir_absolute_not_for_deleting_or_renaming(cwd) {
         Ok(d) => bun_sys::File::from_fd(d),
@@ -26,8 +26,6 @@ pub(crate) fn parse_lockfile(cx: &mut JsScope<'_>, cwd: &[u8]) -> bun_jsc::JsRes
 
     let lockfile_path = bun_paths::Path::resolve(&[cwd, b"bun.lockb"]);
 
-    let mut lockfile_ = Lockfile::default();
-
     let vm = global.bun_vm();
     vm.transpiler.with_mut(|t| {
         if t.resolver.env_loader.is_none() {
@@ -35,12 +33,16 @@ pub(crate) fn parse_lockfile(cx: &mut JsScope<'_>, cwd: &[u8]) -> bun_jsc::JsRes
         }
     });
 
-    // as long as we aren't migration from `package-lock.json`, leaving this undefined is okay
+    let manager = vm
+        .package_manager()
+        .map_err(|err| global.throw_error(err, "creating the package manager"))?;
     // SAFETY: loading a lockfile runs no script, so nothing else reaches the manager meanwhile.
-    let manager = unsafe { &mut *vm.package_manager() };
+    let manager = unsafe { &mut *manager };
 
-    let load_result: LoadResult =
-        lockfile_.load_from_dir::<true>(dir.fd(), Some(manager), &mut log);
+    let vm_lockfile = core::mem::take(&mut *manager.lockfile);
+    let migrate = Some(bun_install::migration::ManifestSource::Cache);
+    let load_result: LoadResult = manager.load_lockfile_from_dir(dir.fd(), cwd, &log, migrate);
+    let lockfile_ = core::mem::replace(&mut *manager.lockfile, vm_lockfile);
 
     match load_result {
         LoadResult::Err(err) => {

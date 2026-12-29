@@ -386,6 +386,28 @@ pub enum Fixable {
     Whitespace,
 }
 
+/// ESLint's `meta.hasSuggestions`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Suggestions {
+    No,
+    Yes,
+    /// Upstream sets `hasSuggestions`, but the rule never attaches a suggestion.
+    OnlyDeclared,
+}
+
+/// What a rule does with types.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum TypeUse {
+    None,
+    /// None, but this typescript-eslint rule checks the same thing with types. See [`Pairs`](crate::rule_set::Pairs),
+    /// which is built from this at compile time.
+    LeftTo(&'static str),
+    /// The rule also runs without types, and uses them in files that have them.
+    Optional,
+    /// [`Meta::needs_types`]
+    Required,
+}
+
 bitflags::bitflags! {
     /// The configs published by ESLint and typescript-eslint that enable the rule.
     #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -432,19 +454,12 @@ pub struct Meta {
     pub plugin: Plugin,
     pub kind: Kind,
     pub fixable: Fixable,
-    pub has_suggestions: bool,
+    pub suggestions: Suggestions,
     pub presets: Presets,
-    /// The rule only runs on files of a type-checked program, where [`File::types`](crate::ast::File::types) never
-    /// fails.
-    pub requires_types: bool,
-    /// The rule also runs without types, and uses them in files that have them.
-    pub uses_types: bool,
+    pub(crate) types: TypeUse,
     pub is_deprecated: bool,
     /// The ESLint rule that this typescript-eslint rule replaces.
     pub extends_base_rule: Option<&'static str>,
-    /// For a rule without types: the typescript-eslint rule that checks the same thing with types. See
-    /// [`Pairs`](crate::rule_set::Pairs), which is built from this at compile time.
-    pub(crate) with_types: Option<&'static str>,
     /// The rule looks at several files. See [`modules`](crate::modules).
     pub needs_modules: bool,
     /// The rule is a port of oxlint's version, not of the ESLint plugin's, so the messages, locations, fixes and options are
@@ -455,8 +470,6 @@ pub struct Meta {
     pub hands_back: bool,
     /// Upstream sets `fixable`, but the rule never attaches a fix. `--rules` and the docs don't list it as fixable.
     pub never_fixes: bool,
-    /// Upstream sets `hasSuggestions`, but the rule never attaches a suggestion.
-    pub never_suggests: bool,
     /// [`Meta::hints`]
     pub has_hints: bool,
     /// [`Meta::languages`]
@@ -475,18 +488,15 @@ impl Meta {
             plugin,
             kind,
             fixable: Fixable::No,
-            has_suggestions: false,
+            suggestions: Suggestions::No,
             presets: Presets::empty(),
-            requires_types: false,
-            uses_types: false,
+            types: TypeUse::None,
             is_deprecated: false,
             extends_base_rule: None,
-            with_types: None,
             needs_modules: false,
             follows_oxlint: false,
             hands_back: false,
             never_fixes: false,
-            never_suggests: false,
             has_hints: false,
             languages: &[],
             is_on_in_any_language: false,
@@ -521,7 +531,7 @@ impl Meta {
     }
 
     pub const fn has_suggestions(mut self) -> Meta {
-        self.has_suggestions = true;
+        self.suggestions = Suggestions::Yes;
         self
     }
 
@@ -531,7 +541,7 @@ impl Meta {
     }
 
     pub const fn never_suggests(mut self) -> Meta {
-        self.never_suggests = true;
+        self.suggestions = Suggestions::OnlyDeclared;
         self
     }
 
@@ -545,19 +555,26 @@ impl Meta {
         self
     }
 
+    /// [`Meta::needs_types`]
     pub const fn requires_types(mut self) -> Meta {
-        self.requires_types = true;
+        self.types = TypeUse::Required;
         self
     }
 
     pub const fn uses_types(mut self) -> Meta {
-        self.uses_types = true;
+        self.types = TypeUse::Optional;
         self
+    }
+
+    /// The rule only runs on files of a type-checked program, where [`File::types`](crate::ast::File::types) never
+    /// fails.
+    pub const fn needs_types(&self) -> bool {
+        matches!(self.types, TypeUse::Required)
     }
 
     /// True if enabling this rule gets a file type checked, provided the file's config asks for types.
     pub const fn triggers_type_check(&self) -> bool {
-        self.requires_types || self.uses_types
+        matches!(self.types, TypeUse::Required | TypeUse::Optional)
     }
 
     pub const fn needs_modules(mut self) -> Meta {
@@ -623,9 +640,9 @@ impl Meta {
         self
     }
 
-    /// [`Meta::with_types`]
+    /// For a rule without types: `name` is the typescript-eslint rule that checks the same thing with types.
     pub const fn with_types(mut self, name: &'static str) -> Meta {
-        self.with_types = Some(name);
+        self.types = TypeUse::LeftTo(name);
         self
     }
 
@@ -782,13 +799,13 @@ pub(crate) const NAME_CLASSES: usize = 128;
 #[inline]
 pub(crate) const fn name_class(text: &[u8]) -> usize {
     let len = text.len();
-    if len == 0 {
+    let (Some(&first), Some(&last)) = (text.first(), text.last()) else {
         return 0;
-    }
-    let mixed = (text[0] as u32)
+    };
+    let mixed = (first as u32)
         .wrapping_mul(0x9E37_79B1)
         .wrapping_add((text[len / 2] as u32).wrapping_mul(0x85EB_CA77))
-        .wrapping_add((text[len - 1] as u32).wrapping_mul(0xC2B2_AE3D))
+        .wrapping_add((last as u32).wrapping_mul(0xC2B2_AE3D))
         .wrapping_add((len as u32).wrapping_mul(0x27D4_EB2F));
     (mixed >> (u32::BITS - NAME_CLASSES.trailing_zeros())) as usize
 }

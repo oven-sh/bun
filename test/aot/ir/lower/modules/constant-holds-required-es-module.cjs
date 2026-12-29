@@ -12,9 +12,18 @@
 // CALLED: EvaluateModule module=m
 // CALLED-NOT: PropGet
 // CALLED: [[read]] = GetModuleVariable
-// CALLED: [[receiver]] = ModuleNamespace module=m
-// CALLED: = Call {{*}}[[receiver]]
+// CALLED-NOT: ModuleNamespace
+// CALLED: = Call
 // CALLED: Return
+
+// RUN(THIS): lower
+// THIS-LABEL: function {{*}}name="calledWithThis"
+// THIS: EvaluateModule module=m
+// THIS-NOT: PropGet
+// THIS: = GetModuleVariable
+// THIS: [[receiver]] = ModuleNamespace module=m
+// THIS: = Call {{*}}[[receiver]]
+// THIS: Return
 
 // RUN(ABSENT): lower
 // ABSENT-LABEL: function {{*}}name="absent"
@@ -81,6 +90,11 @@ function called() {
   return all.bump();
 }
 
+function calledWithThis() {
+  const all = require("./imports/reads-this");
+  return all.own();
+}
+
 function handedOn() {
   const all = require("./imports/values");
   return all;
@@ -108,4 +122,4 @@ function storedAgain() {
   return all.one;
 }
 
-module.exports = { absent, bound, called, handedOn, marker, markerOfWhatIsHandedOn, ofCommonJs, storedAgain };
+module.exports = { absent, bound, called, calledWithThis, handedOn, marker, markerOfWhatIsHandedOn, ofCommonJs, storedAgain };

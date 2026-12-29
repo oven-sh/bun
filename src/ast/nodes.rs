@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, Index, Ref, Scope, Stmt, symbol};
+use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -521,6 +521,8 @@ pub enum ImportItemStatus {
     None,
     /// The linker doesn't report import/export mismatch errors
     Generated,
+    /// Only `emitDecoratorMetadata` reads this import, so a missing export is taken for a type
+    MaybeType,
     /// The printer will replace this import with "undefined"
     Missing,
 }
@@ -628,11 +630,7 @@ impl NameMinifier {
         }
     }
 
-    pub fn number_to_minified_name(
-        &self,
-        name: &mut Vec<u8>,
-        i_: isize,
-    ) -> core::result::Result<(), bun_alloc::AllocError> {
+    pub fn number_to_minified_name(&self, name: &mut Vec<u8>, i_: isize) {
         name.clear();
         let mut i = i_;
         let mut j = usize::try_from(i.rem_euclid(54)).expect("int cast");
@@ -645,7 +643,6 @@ impl NameMinifier {
             name.extend_from_slice(&self.tail[j..j + 1]);
             i = i.div_euclid(CHAR_FREQ_COUNT as isize);
         }
-        Ok(())
     }
 }
 
@@ -982,7 +979,40 @@ impl DeclaredSymbol {
 #[derive(Copy, Clone)]
 pub struct Dependency {
     pub source_index: Index,
-    pub part_index: u32, // Index.Int
+    pub target: DependencyTarget,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub enum DependencyTarget {
+    Part(u32),
+    /// By inner index: each part that declares it. M uses of N declarations are M dependencies, not M * N.
+    Symbol(u32),
+}
+
+impl Dependency {
+    pub fn on_part(source_index: Index, part_index: u32) -> Dependency {
+        Dependency {
+            source_index,
+            target: DependencyTarget::Part(part_index),
+        }
+    }
+
+    pub fn on_symbol(
+        source_index: u32,
+        symbol: Ref,
+        declaring_parts: &[u32],
+    ) -> Option<Dependency> {
+        let target = match *declaring_parts {
+            [] => return None,
+            [part_index] => DependencyTarget::Part(part_index),
+            _ => DependencyTarget::Symbol(symbol.inner_index()),
+        };
+        debug_assert!(symbol.is_symbol() && symbol.source_index() == source_index);
+        Some(Dependency {
+            source_index: Index(source_index),
+            target,
+        })
+    }
 }
 
 pub type DependencyList = bun_alloc::AstVec<Dependency>;
@@ -997,7 +1027,8 @@ pub type DependencyList = bun_alloc::AstVec<Dependency>;
 /// splitting.
 pub struct Part {
     pub stmts: StoreSlice<Stmt>,
-    pub scopes: StoreSlice<*mut Scope>, // TODO: &'bump mut [&'bump mut Scope]
+    /// `start..end` in the module scope's `children`.
+    pub scopes: [u32; 2],
 
     /// Each is an index into the file-level import record list
     pub import_record_indices: PartImportRecordIndices,
@@ -1010,6 +1041,9 @@ pub struct Part {
 
     /// An estimate of the number of uses of all symbols used within this part.
     pub symbol_uses: PartSymbolUseMap,
+
+    /// Those of `symbol_uses` that are calls. The linker subtracts the ones that get inlined.
+    pub symbol_call_uses: crate::StoreSlice<SymbolCallUse>,
 
     /// This tracks property accesses off of imported symbols. We don't know
     /// during parsing if an imported symbol is going to be an inlined enum
@@ -1062,6 +1096,14 @@ pub type PartSymbolPropertyUseMap = ArrayHashMap<
     bun_alloc::AstAlloc,
 >;
 
+#[derive(Clone, Copy)]
+pub struct SymbolCallUse {
+    pub ref_: Ref,
+    pub is_single_non_spread_arg: bool,
+    /// The React Compiler can move the callee out of the call.
+    pub callee_may_move: bool,
+}
+
 /// The reads of one `X.name` in `Part::import_symbol_property_uses`.
 #[derive(Default, Clone, Copy)]
 pub struct PropertyUse {
@@ -1070,14 +1112,44 @@ pub struct PropertyUse {
     pub is_call_target: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<PropertyUse>() == 8);
+
+/// The type `X.a.b` in decorator metadata is a property use of `X` with a key of its own, since it may name no value.
+/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
+pub mod dotted_type {
+    use crate::{Expr, ExprData};
+
+    /// In front of each name. An ordinary read whose name starts with it (a define need not be UTF-8) is not recorded.
+    const DOT: &[u8] = b"\xFF";
+
+    pub fn key(mut value: Expr) -> Vec<u8> {
+        let mut key = Vec::new();
+        while let ExprData::EDot(dot) = value.data {
+            key = [DOT, dot.name.slice(), &key].concat();
+            value = dot.target;
+        }
+        key
+    }
+
+    /// `a` and `b`, or `None` for the key of an ordinary read.
+    pub fn names(key: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+        Some(bun_core::strings::split(key.strip_prefix(DOT)?, DOT))
+    }
+
+    pub fn first_name(key: &[u8]) -> Option<&[u8]> {
+        names(key)?.next()
+    }
+}
+
 impl Default for Part {
     fn default() -> Self {
         Self {
             stmts: StoreSlice::EMPTY,
-            scopes: StoreSlice::EMPTY,
+            scopes: [0, 0],
             import_record_indices: PartImportRecordIndices::new_in(bun_alloc::AstAlloc),
             declared_symbols: DeclaredSymbolList::default(),
             symbol_uses: PartSymbolUseMap::default(),
+            symbol_call_uses: crate::StoreSlice::EMPTY,
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,
@@ -1202,6 +1274,15 @@ pub mod math {
     #[inline]
     pub fn pow(x: f64, y: f64) -> f64 {
         Bun__JSC__operationMathPow(x, y)
+    }
+
+    /// `**` with the digits of libm, for what is compared with a program that has them. libm answers 1 where
+    /// JavaScript has NaN: `1 ** NaN`, `(-1) ** Infinity`.
+    pub fn libm_pow(base: f64, exponent: f64) -> f64 {
+        if base.abs() == 1.0 && !exponent.is_finite() {
+            return f64::NAN;
+        }
+        base.powf(exponent)
     }
 }
 // ─── from bun_bundler::v2::MangledProps ─────────────────────────────────────

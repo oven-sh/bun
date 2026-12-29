@@ -287,16 +287,6 @@ export function findAotSourceListProblems(javaScriptCore: string): string[] {
   return problems;
 }
 
-export function aotDirectories(javaScriptCore: string): string[] {
-  const directories = [join(javaScriptCore, "aot")];
-  for (const directory of directories) {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isDirectory()) directories.push(join(directory, entry.name));
-    }
-  }
-  return directories.sort(byCodeUnit);
-}
-
 export function handwrittenAotFiles(javaScriptCore: string): string[] {
   return filesUnder(javaScriptCore, "aot", name => name.endsWith(".cpp") || name.endsWith(".h"))
     .filter(path => !path.includes("/generated/"))

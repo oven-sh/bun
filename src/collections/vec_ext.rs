@@ -14,7 +14,6 @@
 //! variants are patched at the call site to `.first_mut()` / `.to_vec()` etc.
 
 use core::alloc::Allocator;
-use core::fmt;
 
 use bun_alloc::AllocError;
 use bun_core::strings;
@@ -23,7 +22,7 @@ use bun_core::strings;
 pub fn recycle_vec<T, U>(mut list: Vec<T>) -> Vec<U> {
     const { assert!(size_of::<T>() == size_of::<U>() && align_of::<T>() == align_of::<U>()) };
     list.clear();
-    list.into_iter().map(|_| unreachable!()).collect()
+    list.into_iter().filter_map(|_| None).collect()
 }
 
 pub trait VecExt<T>: Sized {
@@ -71,11 +70,6 @@ pub trait VecExt<T>: Sized {
     where
         T: Copy;
     fn ordered_remove(&mut self, index: usize) -> T;
-    /// Reserves `additional` and returns that many slots of spare capacity. The
-    /// caller writes some prefix then calls `set_len` to commit. Unlike
-    /// `spare_capacity_mut()` the returned slice is exactly `additional` long,
-    /// not `capacity - len`.
-    fn reserve_spare(&mut self, additional: usize) -> &mut [core::mem::MaybeUninit<T>];
 
     fn memory_cost(&self) -> usize;
     fn deep_clone_with<F>(&self, clone_one: F) -> Self
@@ -231,11 +225,6 @@ impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
     fn ordered_remove(&mut self, index: usize) -> T {
         self.remove(index)
     }
-    #[inline]
-    fn reserve_spare(&mut self, additional: usize) -> &mut [core::mem::MaybeUninit<T>] {
-        self.reserve(additional);
-        &mut self.spare_capacity_mut()[..additional]
-    }
 
     #[inline]
     fn memory_cost(&self) -> usize {
@@ -266,17 +255,12 @@ impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
 
 /// `Vec<u8>`-only helpers.
 pub trait ByteVecExt {
-    fn append_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), AllocError>;
     fn write(&mut self, str: &[u8]) -> Result<u32, AllocError>;
     fn write_latin1(&mut self, str: &[u8]) -> Result<u32, AllocError>;
     fn write_utf16(&mut self, str: &[u16]) -> Result<u32, AllocError>;
 }
 
 impl ByteVecExt for Vec<u8> {
-    fn append_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), AllocError> {
-        use std::io::Write;
-        write!(self, "{}", args).map_err(|_| AllocError)
-    }
     fn write(&mut self, str: &[u8]) -> Result<u32, AllocError> {
         let initial = self.len();
         self.extend_from_slice(str);
@@ -313,9 +297,8 @@ pub struct OffsetByteList {
 }
 
 impl OffsetByteList {
-    pub fn write(&mut self, bytes: &[u8]) -> Result<(), AllocError> {
+    pub fn write(&mut self, bytes: &[u8]) {
         self.byte_list.extend_from_slice(bytes);
-        Ok(())
     }
 
     pub fn remaining(&self) -> &[u8] {

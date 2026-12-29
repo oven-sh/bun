@@ -22,7 +22,7 @@ const UNSAFE_TUPLE_SPREAD: &Message = &Message::new(
 
 /// The quote around a type in a message. oxlint doesn't quote.
 fn quote(cx: &Cx<NoUnsafeArgument>) -> &'static [u8] {
-    if cx.language().is_oxlint { b"" } else { b"`" }
+    if cx.language().is_oxlint() { b"" } else { b"`" }
 }
 
 fn describe_type(ty: Type, cx: &Cx<NoUnsafeArgument>) -> Vec<u8> {
@@ -61,9 +61,9 @@ fn check_unsafe_arguments<'a>(node: Expr<'a>, cx: &Cx<'a, NoUnsafeArgument>) {
     }
 
     // tsgolint has its own `functionSignature`, with a different rest type.
-    let mut signature = match cx.language().is_oxlint {
-        true => FunctionSignature::new_function_signature(node),
-        false => FunctionSignature::create(node),
+    let mut signature = match cx.language().tool() {
+        Tool::Oxlint => FunctionSignature::new_function_signature(node),
+        Tool::Eslint => FunctionSignature::create(node),
     };
     if node.tag() == ExprTag::TaggedTemplate {
         // The first parameter is the `TemplateStringsArray`.
@@ -78,9 +78,9 @@ fn check_unsafe_arguments<'a>(node: Expr<'a>, cx: &Cx<'a, NoUnsafeArgument>) {
             let argument_type = argument.ty();
             if is_unsafe_assignment(argument_type, parameter_type, argument).is_some() {
                 // tsgolint has a node for the parentheses around an argument, and reports that node.
-                let report = match cx.language().is_oxlint {
-                    true => cx.report(argument.outer_span(), UNSAFE_ARGUMENT),
-                    false => cx.report(argument, UNSAFE_ARGUMENT),
+                let report = match cx.language().tool() {
+                    Tool::Oxlint => cx.report(argument.outer_span(), UNSAFE_ARGUMENT),
+                    Tool::Eslint => cx.report(argument, UNSAFE_ARGUMENT),
                 };
                 report
                     .data("receiver", describe_type(parameter_type, cx))

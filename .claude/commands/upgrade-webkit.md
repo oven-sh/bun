@@ -17,10 +17,15 @@ To do that:
 - Preview mode: create a working branch (e.g. `bun/upgrade-to-<upstream-short-sha>`) instead of staying on main
 - git merge upstream/main
 - Fix the merge conflicts (preserve the fork's Bun-specific changes)
+- If upstream changed offlineasm or another Ruby generator (bytecodes, Air opcodes, preferences), make the same change in its TypeScript port. The build runs only the ports, so a change to the Ruby merges without a conflict and does nothing
+  - See what changed: `git diff $OLD_BASE upstream/main -- 'Source/JavaScriptCore/*.rb' 'Source/JavaScriptCore/*.erb' Source/JavaScriptCore/Scripts/postprocess-asm Source/WTF/Scripts/GeneratePreferences.rb ':!*/BytecodeList.rb'` (`BytecodeList.rb` is read as it is)
+  - Port all of it: `offlineasm/x86.rb` → `offlineasm/x86.ts`, and so on (the fork's CLAUDE.md lists the ports)
+  - `bun Tools/Scripts/compare-jsc-generators.ts` (needs `ruby`) has to pass before you publish: the fork's CI runs it too, but releases even when it fails. It does not replace reading the diff, because it misses an instruction that nothing uses yet
 - bun run jsc:build:debug — from the bun repo root, builds just JSC (and its `jsc` shell), in bun's own build graph. File lists come from the checkout, but `scripts/build/deps/webkit.ts` restates WebKit's generator commands, compiler flags and option values by hand, and nothing checks them. Read `git diff $OLD_BASE upstream/main -- Source/cmake Source/JavaScriptCore/CMakeLists.txt Source/WTF/wtf/CMakeLists.txt Source/bmalloc/CMakeLists.txt` for changed `add_custom_command`s (→ `gen()`), compiler flags (→ `webkitFlags()`) and `WEBKIT_OPTION_*` / `SET_AND_EXPOSE_TO_BUILD` (→ `rows`), and carry them over in the bun PR
 - While it compiles, in another task review the JSC commits between $OLD_BASE and upstream/main (Source/JavaScriptCore, Source/WTF, Source/bmalloc). Write up a summary in a file called "webkit-changes.md"
 - bun run build:local — full Bun build with the local WebKit (same build directory and objects as the JSC build above)
 - After it compiles, run some code to make sure things work: `bun run build:local -p '42'`
+- Add tests. `test/js/bun/jsc/webkit-upgrade-<upstream-short-sha>.test.ts` gets one case for each change that a program can see, and one for each place where the merge changed the fork's own code. Copy upstream's new `JSTests/stress` files that pass under `test/js/bun/jsc-stress/preload.js` to `test/js/bun/jsc-stress/fixtures` and list them in `jsc-stress.test.ts`: the fork's CI runs them on Linux with glibc only
 - Publish the new WebKit:
   - Direct: cd vendor/WebKit, commit, `git push origin main`. The push triggers a release tagged `autobuild-<full-sha>`.
   - Preview: push the branch and open a PR on oven-sh/WebKit. CI publishes a prerelease tagged `autobuild-preview-pr-<PR#>-<first-8-chars-of-head-sha>`. (Auto-triggers only for authors with write access; otherwise `gh workflow run build-preview.yml --repo oven-sh/WebKit -f pr_number=<N>`.)

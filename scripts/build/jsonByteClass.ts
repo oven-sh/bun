@@ -1,11 +1,10 @@
 // Generates `json_byte_class.h` (nibble LUTs, Highway SIMD kernel) and `json_byte_class.rs` (the
 // derived 256-entry table, Rust scalar indexer): both come from this one table so they agree.
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 
 const STRUCTURAL = 0x07;
 const WHITESPACE = 0x18;
@@ -50,7 +49,7 @@ function check() {
   }
 }
 
-export function generateJsonByteClass(cfg: Pick<Config, "codegenDir">): { h: string; rs: string } {
+export function generateJsonByteClass(n: Graph, cfg: Pick<Config, "codegenDir">): { h: string; rs: string } {
   check();
 
   const banner = (comment: string) => [
@@ -104,10 +103,8 @@ export function generateJsonByteClass(cfg: Pick<Config, "codegenDir">): { h: str
     "",
   ].join("\n");
 
-  mkdirSync(cfg.codegenDir, { recursive: true });
-  const hPath = resolve(cfg.codegenDir, "json_byte_class.h");
-  const rsPath = resolve(cfg.codegenDir, "json_byte_class.rs");
-  writeIfChanged(hPath, h);
-  writeIfChanged(rsPath, rs);
-  return { h: hPath, rs: rsPath };
+  return {
+    h: n.file(resolve(cfg.codegenDir, "json_byte_class.h"), h),
+    rs: n.file(resolve(cfg.codegenDir, "json_byte_class.rs"), rs),
+  };
 }

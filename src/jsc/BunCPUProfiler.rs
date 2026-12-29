@@ -31,6 +31,7 @@ pub struct CPUProfilerConfig {
 
 // C++ function declarations
 unsafe extern "C" {
+    safe fn Bun__isCPUProfilerRunning() -> bool;
     /// `VM` is an opaque `UnsafeCell`-backed ZST handle; `&VM` is
     /// ABI-identical to a non-null `VM*`.
     safe fn Bun__startCPUProfiler(vm: &VM);
@@ -57,6 +58,18 @@ pub fn set_sampling_interval(interval: u32) {
 
 pub fn start_cpu_profiler(vm: &VM) {
     Bun__startCPUProfiler(vm);
+}
+
+/// On this thread.
+pub(crate) fn is_cpu_profiler_running() -> bool {
+    Bun__isCPUProfilerRunning()
+}
+
+/// Returns the profile as JSON.
+pub(crate) fn stop_cpu_profiler(vm: &VM) -> BunString {
+    let mut json = BunString::EMPTY;
+    Bun__stopCPUProfiler(vm, Some(&mut json), None);
+    json
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.
@@ -92,25 +105,34 @@ pub(crate) fn stop_and_write_profile(
     );
     // Write JSON format if requested and not empty
     if config.json_format && !json_string.is_empty() {
-        write_profile_to_file(&json_string, config, false)?;
+        write_profile_to_file(&json_string, config, ProfileFormat::Json)?;
     }
 
     // Write text format if requested and not empty
     if config.md_format && !text_string.is_empty() {
-        write_profile_to_file(&text_string, config, true)?;
+        write_profile_to_file(&text_string, config, ProfileFormat::Markdown)?;
     }
 
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileFormat {
+    Json,
+    Markdown,
+}
+
 fn write_profile_to_file(
     profile_string: &BunString,
     config: &CPUProfilerConfig,
-    is_md_format: bool,
+    format: ProfileFormat,
 ) -> Result<(), ProfilerError> {
     let profile_slice = profile_string.to_utf8();
 
-    let extension = if is_md_format { ".md" } else { ".cpuprofile" };
+    let extension = match format {
+        ProfileFormat::Markdown => ".md",
+        ProfileFormat::Json => ".cpuprofile",
+    };
     let mut name = config.name.to_vec();
     // Both formats would get the same custom name, so add the extension.
     if !name.is_empty() && config.md_format && config.json_format {

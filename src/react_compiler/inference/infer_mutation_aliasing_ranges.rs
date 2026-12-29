@@ -321,38 +321,30 @@ impl AliasingState {
         self.add_incoming(Incoming::CreatedFrom, index, from, into);
     }
 
-    fn connect(
-        &mut self,
-        kind: EdgeKind,
-        which: Incoming,
-        index: u32,
-        from: IdentifierId,
-        into: IdentifierId,
-    ) {
+    fn connect(&mut self, kind: EdgeKind, index: u32, from: IdentifierId, into: IdentifierId) {
         let (Some(from), Some(into)) = (self.at(from), self.at(into)) else {
             return;
         };
         let edges = &mut self.nodes[from as usize].edges;
         edges.push(&mut self.links, index, into, kind);
+        let which = match kind {
+            EdgeKind::Capture => Incoming::Captures,
+            EdgeKind::Alias => Incoming::Aliases,
+            EdgeKind::MaybeAlias => Incoming::MaybeAliases,
+        };
         self.add_incoming(which, index, from, into);
     }
 
     fn capture(&mut self, index: u32, from: IdentifierId, into: IdentifierId) {
-        self.connect(EdgeKind::Capture, Incoming::Captures, index, from, into);
+        self.connect(EdgeKind::Capture, index, from, into);
     }
 
     fn assign(&mut self, index: u32, from: IdentifierId, into: IdentifierId) {
-        self.connect(EdgeKind::Alias, Incoming::Aliases, index, from, into);
+        self.connect(EdgeKind::Alias, index, from, into);
     }
 
     fn maybe_alias(&mut self, index: u32, from: IdentifierId, into: IdentifierId) {
-        self.connect(
-            EdgeKind::MaybeAlias,
-            Incoming::MaybeAliases,
-            index,
-            from,
-            into,
-        );
+        self.connect(EdgeKind::MaybeAlias, index, from, into);
     }
 
     fn is_mutated(&self, id: IdentifierId) -> bool {

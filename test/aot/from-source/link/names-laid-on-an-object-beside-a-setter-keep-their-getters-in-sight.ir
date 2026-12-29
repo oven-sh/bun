@@ -1,0 +1,27 @@
+# -- source: names-laid-on-an-object-beside-a-setter-keep-their-getters-in-sight.mjs
+# var __defProp = Object.defineProperty;
+# var __returnValue = (v) => v;
+# function __exportSetter(name, newValue) {
+#   this[name] = __returnValue.bind(null, newValue);
+# }
+# var __export = (target, all) => {
+#   for (var name in all)
+#     __defProp(target, name, {
+#       get: all[name],
+#       enumerable: true,
+#       configurable: true,
+#       set: __exportSetter.bind(all, name)
+#     });
+# };
+# var space = {};
+# __export(space, { Made: () => Made });
+# class Made { constructor(x) { this.x = x; } }
+# var { Made: Taken } = space;
+# function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += new Taken(i).x; return s; }
+# print(sum(10));
+# -- end of source
+# The object lists none of its names: they are laid on it later, each with a getter and a setter. Neither goes to unseen code, so the class that the getter answers stays in sight.
+# RUN: link why-gone L0
+# CHECK: why-gone L0: it has not gone
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 45

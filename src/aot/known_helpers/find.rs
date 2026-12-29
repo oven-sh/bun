@@ -1,8 +1,11 @@
 use super::canonical::{CanonicalFunction, CanonicalInput, OuterName, canonical_function};
+use super::held_early::LoadOrder;
 use super::quiet::{
-    Quiet, is_absent_from_object_prototype, is_global_name, is_in_statement_of_file, plain_member,
+    Quiet, is_absent_from_object_prototype, is_global_name, is_host_call_with_plain_arguments,
+    is_in_statement_of_file, plain_member,
 };
-use super::table::{Table, TableEntry, signature_of};
+use super::table::{Signatures, Table, TableEntry, signature_of};
+use super::wrappers::{WrapperArgument, WrapperKind, find_wrapper, may_wrap_modules};
 use super::{Helper, Reference, Shape, find_by_key};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -16,13 +19,17 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Decision, Decisions};
 use bun_sema::hir::{
-    self, BinOp, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, StmtId, StmtKind,
+    self, BinOp, ExprId, ExprKind, Flags, FnBody, FnId, ImportPhase, MemberKey, PatKind, StmtId,
+    StmtKind,
 };
+use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ModuleFormat;
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::util::FxHashMap;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -81,6 +88,8 @@ pub struct BindingValues {
 pub struct FileHelpers {
     functions: Box<[(FnId, KnownFunction)]>,
     bindings: Box<[(SymbolId, BindingValues)]>,
+    imports: Box<[(SymbolId, (FileId, FnId))]>,
+    functions_may_run_early: bool,
     head_allows_reads_of_open_globals: bool,
 }
 
@@ -95,6 +104,38 @@ impl FileHelpers {
 
     pub fn binding(&self, symbol: SymbolId) -> Option<&BindingValues> {
         find_by_key(&self.bindings, symbol)
+    }
+
+    /// The function of another file that an imported name holds.
+    pub(super) fn imported_function(&self, symbol: SymbolId) -> Option<(FileId, FnId)> {
+        find_by_key(&self.imports, symbol).copied()
+    }
+
+    pub(super) fn has_imports(&self) -> bool {
+        !self.imports.is_empty()
+    }
+
+    pub(super) fn set_imports(
+        &mut self,
+        imports: Box<[(SymbolId, (FileId, FnId))]>,
+        functions_may_run_early: bool,
+    ) {
+        self.imports = imports;
+        self.functions_may_run_early = functions_may_run_early;
+    }
+
+    /// The file imports helpers, and its functions may be called before its body runs.
+    pub fn functions_may_run_early(&self) -> bool {
+        self.functions_may_run_early
+    }
+
+    fn find_permanently_held_function(&self, symbol: SymbolId) -> Option<FnId> {
+        let values = self.binding(symbol)?;
+        let [held] = values.functions[..] else {
+            return None;
+        };
+        let known = self.function(held.definition)?;
+        (values.holds_from_the_start && known.relies_on_facts).then_some(held.definition)
     }
 
     pub fn functions(&self) -> impl ExactSizeIterator<Item = (FnId, &KnownFunction)> {
@@ -159,8 +200,8 @@ enum Verdict {
     Rejected,
 }
 
-struct Matched {
-    entry: &'static TableEntry,
+struct Matched<'a> {
+    entry: Cow<'a, TableEntry>,
     canonical: CanonicalFunction,
     references: Vec<KnownReference>,
     verdict: Verdict,
@@ -172,12 +213,12 @@ struct Definition {
     value: ExprId,
     statement: Option<StmtId>,
     is_stored_again: bool,
+    is_taken_apart: bool,
 }
 
 struct Finder<'a, 's> {
     file: &'a FindInput<'a, 's>,
-    is_es_module: bool,
-    matched: FxHashMap<FnId, Matched>,
+    matched: FxHashMap<FnId, Matched<'a>>,
     bindings: FxHashMap<SymbolId, BindingValues>,
     end_of_head: OnceCell<u32>,
     end_of_silent_head: OnceCell<u32>,
@@ -213,16 +254,61 @@ pub(super) fn find_global(path: &[&str]) -> Option<BuiltinId> {
     Some(builtin)
 }
 
+pub(super) fn names_global(file: &FindInput<'_, '_>, expression: ExprId, path: &[&str]) -> bool {
+    let (hir, bound) = (file.hir, file.bound);
+    let Some((last, holders)) = path.split_last() else {
+        return false;
+    };
+    let expression = hir.skip_type_assertions(expression);
+    if file.decisions.decision(expression) != Decision::Unknown {
+        return false;
+    }
+    let is_last = |name: Atom| file.atoms.bytes(name) == last.as_bytes();
+    match hir[expression].kind {
+        ExprKind::Ident(name) => {
+            holders.is_empty() && is_last(name) && is_global_name(bound, expression)
+        }
+        _ => plain_member(hir, expression)
+            .is_some_and(|(object, name)| is_last(name) && names_global(file, object, holders)),
+    }
+}
+
+/// The functions with the signature of a published function.
+pub(super) fn find_candidates(hir: &hir::File<'_>, signatures: &Signatures) -> Vec<FnId> {
+    let mut candidates = Vec::new();
+    for function in (0..hir.fns.len() as u32).map(FnId) {
+        if !matches!(hir[function].body, FnBody::None)
+            && (signatures.note(signature_of(hir, function)) || may_wrap_modules(hir, function))
+        {
+            candidates.push(function);
+        }
+    }
+    candidates
+}
+
+pub(super) fn find_candidates_in_file(
+    files: &Files<'_>,
+    file: FileId,
+    signatures: &Signatures,
+) -> Vec<FnId> {
+    match parsed_source(files, file) {
+        Some(_) if files.compiled(file).is_some() => find_candidates(files.hir(file), signatures),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn find_in_file(
     files: &Files<'_>,
     file: FileId,
+    table: &Table,
+    candidates: &[FnId],
     names_added_to_builtins: &[(BuiltinId, Atom)],
     is_held_early: &dyn Fn() -> bool,
 ) -> FileHelpers {
     let (Some(compiled), Some(source)) = (files.compiled(file), parsed_source(files, file)) else {
         return FileHelpers::default();
     };
-    find(&FindInput {
+    let input = FindInput {
         atoms: &files.atoms,
         hir: files.hir(file),
         bound: files.bound(file),
@@ -232,20 +318,20 @@ pub(super) fn find_in_file(
         module_format: compiled.analysis.module_format,
         names_added_to_builtins,
         is_held_early,
-    })
+    };
+    find(&input, table, candidates)
 }
 
-pub(super) fn find(input: &FindInput<'_, '_>) -> FileHelpers {
+pub(super) fn find(input: &FindInput<'_, '_>, table: &Table, candidates: &[FnId]) -> FileHelpers {
     let mut finder = Finder {
         file: input,
-        is_es_module: input.module_format == ModuleFormat::Esm,
         matched: FxHashMap::default(),
         bindings: FxHashMap::default(),
         end_of_head: OnceCell::new(),
         end_of_silent_head: OnceCell::new(),
         may_start_early: OnceCell::new(),
     };
-    let functions = finder.match_functions();
+    let functions = finder.match_functions(table, candidates);
     if functions.is_empty() {
         return FileHelpers::default();
     }
@@ -272,6 +358,84 @@ enum Alternative {
     Other,
 }
 
+pub(super) fn exports_function_declaration(hir: &hir::File<'_>, bound: &Bound<'_>) -> bool {
+    hir.ids(hir.body)
+        .any(|statement| match hir[statement].kind {
+            StmtKind::Fn(function) => hir[function]
+                .flags
+                .intersects(Flags::EXPORT | Flags::DEFAULT),
+            StmtKind::ExportNamed(export) if !hir[export].has_module_specifier => hir[export]
+                .items
+                .iter()
+                .any(|item| match bound.exported_binding(item) {
+                    Binding::Symbol(symbol) => bound.binding_kind(symbol) == BindingKind::Function,
+                    Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
+                }),
+            _ => false,
+        })
+}
+
+fn find_exported_symbol(files: &Files<'_>, file: FileId, name: Atom) -> Option<SymbolId> {
+    let (hir, bound) = (files.hir(file), files.bound(file));
+    hir.ids(hir.body).find_map(|statement| {
+        let StmtKind::ExportNamed(export) = hir[statement].kind else {
+            return None;
+        };
+        if hir[export].has_module_specifier {
+            return None;
+        }
+        let mut items = hir[export].items.iter();
+        let item = items.find(|&item| hir[item].exported == name)?;
+        match bound.exported_binding(item) {
+            Binding::Symbol(symbol) => Some(symbol),
+            Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => None,
+        }
+    })
+}
+
+/// The names that an ES module imports and that hold helpers of other files before the body of the module runs.
+pub(super) fn find_imported_helpers<'o>(
+    files: &Files<'_>,
+    file: FileId,
+    helpers: &[FileHelpers],
+    find_order: &dyn Fn() -> &'o LoadOrder,
+) -> Box<[(SymbolId, (FileId, FnId))]> {
+    let mut found: Vec<(SymbolId, (FileId, FnId))> = Vec::new();
+    let (Some(compiled), Some(_)) = (files.compiled(file), parsed_source(files, file)) else {
+        return Box::default();
+    };
+    if compiled.analysis.module_format != ModuleFormat::Esm {
+        return Box::default();
+    }
+    let (hir, bound) = (files.hir(file), files.bound(file));
+    let sites = compiled.analysis.import_sites.iter();
+    for (site, answer) in sites.zip(compiled.code_answers) {
+        let (ImportSiteKind::Import(import), &CodeAnswer::File(imported)) = (site.kind, answer)
+        else {
+            continue;
+        };
+        if hir[import].phase != ImportPhase::Evaluation
+            || helpers[imported.idx()].bindings.is_empty()
+        {
+            continue;
+        }
+        let before = found.len();
+        for specifier in hir[import].named.iter() {
+            let held = find_exported_symbol(files, imported, hir[specifier].imported)
+                .and_then(|symbol| helpers[imported.idx()].find_permanently_held_function(symbol));
+            let local = bound.declared_symbol(Decl::ImportSpec(specifier));
+            if let (Some(held), Some(local)) = (held, local.some()) {
+                found.push((local, (imported, held)));
+            }
+        }
+        if found.len() > before && !find_order().runs_ahead(imported, file) {
+            found.truncate(before);
+        }
+    }
+    found.sort_by_number(|entry| entry.0);
+    found.into_boxed_slice()
+}
+
 impl<'a, 's> Finder<'a, 's> {
     fn quiet(&self) -> Quiet<'a, 's> {
         Quiet {
@@ -281,12 +445,12 @@ impl<'a, 's> Finder<'a, 's> {
             decisions: self.file.decisions,
             builtins: self.file.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_call_that_runs_nothing,
         }
     }
 
-    fn match_functions(&mut self) -> Vec<FnId> {
-        let table = Table::get();
+    fn match_functions(&mut self, table: &'a Table, candidates: &[FnId]) -> Vec<FnId> {
         let mut functions = Vec::new();
         let input = CanonicalInput {
             file: self.file,
@@ -294,19 +458,18 @@ impl<'a, 's> Finder<'a, 's> {
             is_outer_name: &|_| false,
             known: Some(&table.functions),
         };
-        for function in (0..self.file.hir.fns.len() as u32).map(FnId) {
-            if matches!(self.file.hir[function].body, FnBody::None)
-                || !table
-                    .signatures
-                    .contains(&signature_of(self.file.hir, function))
-                || self.file.decisions.is_dead_function(function)
-            {
+        for &function in candidates {
+            if self.file.decisions.is_dead_function(function) {
                 continue;
             }
-            let Some(canonical) = canonical_function(&input, function) else {
-                continue;
-            };
-            let Some(entry) = table.entries.get(canonical.bytes.as_slice()) else {
+            let published = canonical_function(&input, function).and_then(|canonical| {
+                let entry = table.entries.get(canonical.bytes.as_slice())?;
+                Some((Cow::Borrowed(entry), canonical))
+            });
+            let Some((entry, canonical)) = published.or_else(|| {
+                let (entry, canonical) = find_wrapper(self.file, function)?;
+                Some((Cow::Owned(entry), canonical))
+            }) else {
                 continue;
             };
             if entry.references.len() != canonical.outer_names.len()
@@ -345,10 +508,9 @@ impl<'a, 's> Finder<'a, 's> {
             Verdict::Rejected | Verdict::InProgress => return false,
             Verdict::Unknown => matched.verdict = Verdict::InProgress,
         }
-        let entry = matched.entry;
+        let entry_references = matched.entry.references.clone();
         let outer_names = matched.canonical.outer_names.clone();
-        let references: Option<Vec<KnownReference>> = entry
-            .references
+        let references: Option<Vec<KnownReference>> = entry_references
             .iter()
             .zip(&outer_names)
             .map(|(&reference, &outer)| self.verify_reference(function, reference, outer))
@@ -428,27 +590,24 @@ impl<'a, 's> Finder<'a, 's> {
         definition.is_some_and(|definition| {
             !definition.is_stored_again
                 && recorded == BindingStability::Stable
-                && self.names_global(definition.value, path)
+                && self.takes_global(symbol, definition.value, path)
         })
     }
 
-    fn names_global(&self, expression: ExprId, path: &[&str]) -> bool {
+    fn takes_global(&self, symbol: SymbolId, value: ExprId, path: &[&str]) -> bool {
         let (hir, bound) = (self.file.hir, self.file.bound);
-        let Some((last, holders)) = path.split_last() else {
+        let BindingInitializer::PatternProperty { path: taken, .. } =
+            bound.binding_initializer(hir, symbol)
+        else {
+            return names_global(self.file, value, path);
+        };
+        let Some(count) = path.len().checked_sub(taken.len()) else {
             return false;
         };
-        let expression = hir.skip_type_assertions(expression);
-        if self.file.decisions.decision(expression) != Decision::Unknown {
-            return false;
-        }
-        let is_last = |name: Atom| self.file.atoms.bytes(name) == last.as_bytes();
-        match hir[expression].kind {
-            ExprKind::Ident(name) => {
-                holders.is_empty() && is_last(name) && is_global_name(bound, expression)
-            }
-            _ => plain_member(hir, expression)
-                .is_some_and(|(object, name)| is_last(name) && self.names_global(object, holders)),
-        }
+        let (holder, members) = path.split_at(count);
+        let mut pairs = members.iter().zip(&taken);
+        pairs.all(|(member, &name)| self.file.atoms.bytes(name) == member.as_bytes())
+            && names_global(self.file, value, holder)
     }
 
     fn find_owner(&self, function: FnId) -> Option<SymbolId> {
@@ -527,6 +686,13 @@ impl<'a, 's> Finder<'a, 's> {
                 value,
                 statement: bound.statement_of_expr(value),
                 is_stored_again: stores.iter().any(|store| is_live(store.target)),
+                is_taken_apart: false,
+            }),
+            BindingInitializer::PatternProperty { source, .. } => Some(Definition {
+                value: source,
+                statement: bound.statement_of_expr(source),
+                is_stored_again: stores.iter().any(|store| is_live(store.target)),
+                is_taken_apart: true,
             }),
             BindingInitializer::Opaque if bound.binding_kind(symbol) == BindingKind::Var => {
                 let mut live = stores.iter().filter(|store| is_live(store.target));
@@ -554,6 +720,7 @@ impl<'a, 's> Finder<'a, 's> {
                     value,
                     statement: Some(statement),
                     is_stored_again: false,
+                    is_taken_apart: false,
                 })
             }
             _ => None,
@@ -561,7 +728,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn is_undefined_this(&self, expression: ExprId) -> bool {
-        self.is_es_module
+        self.file.module_format == ModuleFormat::Esm
             && matches!(self.file.hir[expression].kind, ExprKind::This)
             && is_in_statement_of_file(self.file.bound, expression)
     }
@@ -579,14 +746,25 @@ impl<'a, 's> Finder<'a, 's> {
 
     fn may_start_early(&self) -> bool {
         *self.may_start_early.get_or_init(|| {
-            self.is_es_module && self.exports_function_declaration() && (self.file.is_held_early)()
+            self.file.module_format == ModuleFormat::Esm
+                && exports_function_declaration(self.file.hir, self.file.bound)
+                && (self.file.is_held_early)()
         })
     }
 
     fn ask_quiet_of_head<R>(&self, ask: impl FnOnce(&Quiet<'_, '_>) -> R) -> R {
         ask(&Quiet {
             allows_reads_of_open_globals: !self.may_start_early(),
-            runs_nothing: &|call| self.is_call_of_require_factory(call),
+            runs_nothing: &|call| {
+                let FindInput {
+                    hir,
+                    bound,
+                    builtins,
+                    ..
+                } = *self.file;
+                self.is_call_of_require_factory(call)
+                    || is_host_call_with_plain_arguments(hir, bound, builtins, call)
+            },
             ..self.quiet()
         })
     }
@@ -602,8 +780,13 @@ impl<'a, 's> Finder<'a, 's> {
         let Some(statement) = definition.statement else {
             return false;
         };
-        if self.file.bound.parent_of_stmt(statement) != Parent::File {
-            return false;
+        match self.file.bound.parent_of_stmt(statement) {
+            Parent::File => {}
+            Parent::FnBody(body) => {
+                return matches!(hir[statement].kind, StmtKind::Var(_))
+                    && self.is_in_head_of_wrapped_body(body, definition.value);
+            }
+            _ => return false,
         }
         match hir[statement].kind {
             StmtKind::Var(_) => hir[definition.value].pos < self.end_of_head(),
@@ -614,31 +797,123 @@ impl<'a, 's> Finder<'a, 's> {
         }
     }
 
+    /// The variable that holds the new exports of a module when a wrapper enters `body`, which is all of the module.
+    fn find_exports_of_wrapped_body(&self, body: FnId) -> Option<SymbolId> {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let outermost = |mut expression: ExprId| {
+            while let Parent::Expr(user) = bound.parent_of_expr(expression)
+                && hir.type_assertion_operand(user) == Some(expression)
+            {
+                expression = user;
+            }
+            expression
+        };
+        let FnOwner::Expr(written) = bound.fns[body.idx()].owner else {
+            return None;
+        };
+        let mut argument = outermost(written);
+        let mut lies_in_literal = false;
+        if let Parent::Prop(property) = bound.parent_of_expr(argument) {
+            let literal = bound.prop_owner[property.idx()];
+            let ExprKind::Object(properties) = hir[literal].kind else {
+                return None;
+            };
+            if properties.len() != 1 {
+                return None;
+            }
+            argument = outermost(literal);
+            lies_in_literal = true;
+        }
+        let Parent::Expr(user) = bound.parent_of_expr(argument) else {
+            return None;
+        };
+        let ExprKind::Call(call) = hir[user.some()?].kind else {
+            return None;
+        };
+        let call = hir[call];
+        if call.args.len() != 1 || hir.id_at::<ExprId>(call.args, 0) != argument {
+            return None;
+        }
+        let Binding::Symbol(wrapper) = bound.binding(hir.skip_type_assertions(call.callee)) else {
+            return None;
+        };
+        let function = match bound.binding_initializer(hir, wrapper) {
+            BindingInitializer::Function(function) => function,
+            BindingInitializer::Expression(value) => {
+                match hir[hir.skip_type_assertions(value)].kind {
+                    ExprKind::Fn(function) => function,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let Shape::Wrapper(shape) = self.matched.get(&function)?.entry.shape else {
+            return None;
+        };
+        let mut arguments = shape.arguments.iter();
+        let place = arguments.position(|&argument| argument == WrapperArgument::Exports)?;
+        let parameter = hir[hir[body].params.iter().nth(place)?];
+        let exports = bound.declared_symbol(Decl::Param(parameter.pat)).some()?;
+        (shape.kind == WrapperKind::CommonJs
+            && shape.takes_literal == lies_in_literal
+            && bound.is_stable_binding(wrapper)
+            && matches!(hir[parameter.pat].kind, PatKind::Ident(_))
+            && parameter.default.is_none()
+            && !parameter.flags.contains(Flags::REST)
+            && bound.is_stable_binding(exports)
+            && !bound.is_visible_to_eval(exports))
+        .then_some(exports)
+    }
+
+    fn is_in_head_of_wrapped_body(&self, body: FnId, expression: ExprId) -> bool {
+        let Some(exports) = self.find_exports_of_wrapped_body(body) else {
+            return false;
+        };
+        let FnBody::Block(statements) = self.file.hir[body].body else {
+            return false;
+        };
+        let quiet = Quiet {
+            exports_parameter: Some(exports),
+            ..self.quiet()
+        };
+        self.file.hir[expression].pos < quiet.find_end_of_head_in(statements)
+    }
+
+    /// The `exports && exports.__exportStar` at the head of a module in a wrapper.
+    fn reads_untouched_exports_of_wrapped_body(&self, tested: ExprId, member: ExprId) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let tested = hir.skip_type_assertions(tested);
+        let member = hir.skip_type_assertions(member);
+        let Some((object, name)) = plain_member(hir, member) else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        let is_name = |it: ExprId| matches!(hir[it].kind, ExprKind::Ident(_));
+        let Some(statement) = bound.statement_of_expr(member) else {
+            return false;
+        };
+        let Parent::FnBody(body) = bound.parent_of_stmt(statement) else {
+            return false;
+        };
+        is_name(tested)
+            && is_name(object)
+            && bound.binding(tested) == bound.binding(object)
+            && is_absent_from_object_prototype(
+                self.file.atoms,
+                self.file.names_added_to_builtins,
+                name,
+            )
+            && self.is_in_head_of_wrapped_body(body, member)
+            && self
+                .find_exports_of_wrapped_body(body)
+                .is_some_and(|exports| bound.binding(object) == Binding::Symbol(exports))
+    }
+
     fn is_in_silent_head(&self, expression: ExprId) -> bool {
         let end = *self
             .end_of_silent_head
             .get_or_init(|| self.quiet().find_end_of_head());
         is_in_statement_of_file(self.file.bound, expression) && self.file.hir[expression].pos < end
-    }
-
-    fn exports_function_declaration(&self) -> bool {
-        let (hir, bound) = (self.file.hir, self.file.bound);
-        hir.ids(hir.body)
-            .any(|statement| match hir[statement].kind {
-                StmtKind::Fn(function) => hir[function]
-                    .flags
-                    .intersects(Flags::EXPORT | Flags::DEFAULT),
-                StmtKind::ExportNamed(export) if !hir[export].has_module_specifier => hir[export]
-                    .items
-                    .iter()
-                    .any(|item| match bound.exported_binding(item) {
-                        Binding::Symbol(symbol) => {
-                            bound.binding_kind(symbol) == BindingKind::Function
-                        }
-                        Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
-                    }),
-                _ => false,
-            })
     }
 
     fn is_defined_in_head(&self, symbol: SymbolId) -> bool {
@@ -647,7 +922,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn reads_untouched_exports(&self, this: ExprId, member: ExprId) -> bool {
-        if self.is_es_module {
+        if self.file.module_format == ModuleFormat::Esm {
             return false;
         }
         let (hir, quiet) = (self.file.hir, self.quiet());
@@ -700,7 +975,8 @@ impl<'a, 's> Finder<'a, 's> {
                 left,
                 right,
             } if self.is_undefined_this(hir.skip_type_assertions(left))
-                || self.reads_untouched_exports(left, right) =>
+                || self.reads_untouched_exports(left, right)
+                || self.reads_untouched_exports_of_wrapped_body(left, right) =>
             {
                 if !drops_undefined {
                     alternatives.push(Alternative::Undefined);
@@ -809,7 +1085,7 @@ impl<'a, 's> Finder<'a, 's> {
                 defined_by: None,
             };
         }
-        let Some(definition) = self.find_definition(symbol) else {
+        let Some(definition) = self.find_definition(symbol).filter(|it| !it.is_taken_apart) else {
             return BindingValues::default();
         };
         let mut alternatives = SmallVec::new();
@@ -937,7 +1213,7 @@ impl<'a, 's> Finder<'a, 's> {
         let analysis = self.file.analysis;
         let mut read_without_expression = analysis.bindings_read_without_expression(hir, bound);
         if bound.is_visible_to_eval(owner)
-            || self.exports_function_declaration()
+            || exports_function_declaration(self.file.hir, self.file.bound)
             || read_without_expression.any(|binding| binding == Binding::Symbol(owner))
         {
             return false;
@@ -992,6 +1268,8 @@ impl<'a, 's> Finder<'a, 's> {
         FileHelpers {
             functions: functions.into_boxed_slice(),
             bindings: bindings.into_boxed_slice(),
+            imports: Box::default(),
+            functions_may_run_early: false,
             head_allows_reads_of_open_globals,
         }
     }

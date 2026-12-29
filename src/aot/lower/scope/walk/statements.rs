@@ -1,8 +1,20 @@
-use bun_sema::bind::{CommonJsVariable, Decl, ScopeId, SymbolId};
+use bun_sema::bind::{Binding, CommonJsVariable, Decl, ScopeId, SymbolId};
+use bun_sema::check::aot::FunctionRef;
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{ExprKind, Flags, Span, StmtId, StmtKind, VarDeclId, VarKind};
 
-use super::{Context, PatternRole, Task, WalkedLoop, WalkedTry, Walker};
+use super::{Access, Context, PatternRole, Runs, Task, WalkedLoop, WalkedTry, Walker};
+use crate::ir::FunctionKey;
 use crate::lower::scope::ScopeSlot;
+use crate::modules::ModuleRef;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredIn {
+    /// Also the first clause of `for (;;)`.
+    Statement,
+    /// Of `for-in` or `for-of`, whose initializers the caller has pushed.
+    LoopHead,
+}
 
 impl Walker<'_, '_> {
     pub(super) fn visit_statement(&mut self, statement: StmtId, context: Context) {
@@ -13,6 +25,7 @@ impl Walker<'_, '_> {
             .creator
             .is_none();
         if is_module_body && self.input.modules.erased(self.input.file, statement) {
+            self.note_functions_exported_early(statement, context);
             return;
         }
         let (hir, bound) = (self.hir, self.bound);
@@ -20,7 +33,7 @@ impl Walker<'_, '_> {
         let outer_scope = bound.scope_of_stmt(statement);
         self.enter_scope(own_scope, context);
         if let StmtKind::Expr(expression) = hir[statement].kind
-            && !context.is_conditional
+            && context.runs == Runs::Always
             && let ExprKind::Call(call) = hir[expression].kind
             && matches!(hir[hir[call].callee].kind, ExprKind::Super)
         {
@@ -37,13 +50,15 @@ impl Walker<'_, '_> {
                 self.push_initialization(symbol, context);
             }
             StmtKind::ExportAssign(value) => {
-                if self.walk.wrapper_slots.contains(CommonJsVariable::Module) {
+                if self.walk.wrapper.slots().contains(CommonJsVariable::Module) {
                     let slot = ScopeSlot::CommonJs(CommonJsVariable::Module);
                     self.record_slot_use(context.function, self.file_scope, slot);
                 }
                 self.push_expressions([value], context);
             }
-            StmtKind::Var(declarations) => self.visit_variables(declarations, false, context),
+            StmtKind::Var(declarations) => {
+                self.visit_variables(declarations, DeclaredIn::Statement, context)
+            }
             StmtKind::Fn(function) => self.visit_function_statement(statement, function, context),
             StmtKind::Class(class) if hir[class].flags.contains(Flags::AMBIENT) => {}
             StmtKind::Class(class) => {
@@ -68,7 +83,7 @@ impl Walker<'_, '_> {
             }
             StmtKind::ImportEquals(import) => {
                 self.note_binding_is_looked_at(bound.entity_root_binding(import));
-                self.record_binding_use(context, bound.entity_root_binding(import), false);
+                self.record_binding_use(context, bound.entity_root_binding(import), Access::Read);
                 let symbol = bound.declared_symbol(Decl::ImportEquals(import));
                 self.push_initialization(symbol, context);
             }
@@ -119,7 +134,9 @@ impl Walker<'_, '_> {
                 self.push_expressions([expr], context);
                 let inner = self.enter_loop(statement, outer_scope, context);
                 match hir[left].kind {
-                    StmtKind::Var(declarations) => self.visit_variables(declarations, true, inner),
+                    StmtKind::Var(declarations) => {
+                        self.visit_variables(declarations, DeclaredIn::LoopHead, inner)
+                    }
                     _ => self.push_statements([left], inner),
                 }
                 self.push_loop_body(body, inner);
@@ -188,14 +205,14 @@ impl Walker<'_, '_> {
 
     fn push_loop_body(&mut self, body: StmtId, inner: Context) {
         self.push_statements([body], inner);
-        if let Some(index) = inner.enclosing_loop {
+        if let Runs::InLoop(index) = inner.runs {
             self.push_task(Task::EndLoop(index), inner);
         }
     }
 
     fn enter_loop(&mut self, statement: StmtId, boundary: ScopeId, outer: Context) -> Context {
         let index = self.walk.loops.len() as u32;
-        let around = outer.enclosing_loop;
+        let around = outer.runs.enclosing_loop();
         let entered_at = self.tick();
         self.walk.loops.push(WalkedLoop {
             statement,
@@ -208,23 +225,51 @@ impl Walker<'_, '_> {
             symbols_stored_within: Vec::new(),
         });
         let inner = Context {
-            enclosing_loop: Some(index),
-            is_repeated: true,
-            is_conditional: true,
+            runs: Runs::InLoop(index),
             ..outer
         };
         self.enter_scope(self.bound.own_scope(statement), inner);
         inner
     }
 
-    fn visit_variables(&mut self, list: Span<VarDeclId>, is_loop_head: bool, context: Context) {
+    fn note_functions_exported_early(&mut self, statement: StmtId, context: Context) {
+        let FunctionKey::Source(FunctionRef { file, function }) =
+            self.walk.functions[context.function.index()].key
+        else {
+            return;
+        };
+        let modules = self.input.modules;
+        let module = ModuleRef::Inner {
+            file,
+            callback: function,
+        };
+        if !modules.half(module) {
+            return;
+        }
+        let (hir, bound) = (self.hir, self.bound);
+        let time = self.tick();
+        let mut stack = vec![TreeNode::Stmt(statement)];
+        while let Some(node) = stack.pop() {
+            if let TreeNode::Expr(name) = node
+                && matches!(hir[name].kind, ExprKind::Ident(_))
+                && let Binding::Symbol(symbol) = bound.binding(name)
+                && let Some(Decl::Fn(exported)) = bound.initializing_declaration(symbol)
+            {
+                let site = (exported, context.function, time);
+                self.walk.sites_that_start.push(site);
+            }
+            push_children(hir, node, &mut stack);
+        }
+    }
+
+    fn visit_variables(&mut self, list: Span<VarDeclId>, place: DeclaredIn, context: Context) {
         for id in list.iter() {
             let declaration = self.hir[id];
             if declaration.flags.contains(Flags::AMBIENT) {
                 continue;
             }
             let role = match self.bound.variable_kind(self.hir, id) {
-                VarKind::Var if is_loop_head || declaration.init.is_some() => {
+                VarKind::Var if place == DeclaredIn::LoopHead || declaration.init.is_some() => {
                     PatternRole::StoredVar
                 }
                 VarKind::Var => PatternRole::UnstoredVar,
@@ -232,7 +277,7 @@ impl Walker<'_, '_> {
                     PatternRole::LexicalDeclaration
                 }
             };
-            if !is_loop_head {
+            if place == DeclaredIn::Statement {
                 self.push_expressions([declaration.init], context);
             }
             self.visit_pattern(declaration.pat, role, context);

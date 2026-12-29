@@ -175,7 +175,7 @@ impl Condition {
     }
 
     /// Alias for [`broadcast`](Self::broadcast) — `parking_lot::Condvar` spelling.
-    #[inline]
+    #[inline(never)]
     pub fn notify_all(&self) {
         self.broadcast()
     }

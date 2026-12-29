@@ -30,6 +30,7 @@ const {
   kNeedDrain,
   kProxyConfig,
   checkShouldUseProxy,
+  kError,
   kPerRequestCheckServerIdentity,
 } = require("internal/http");
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
@@ -40,6 +41,7 @@ const finished = require("internal/streams/end-of-stream");
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectKeys = Object.keys;
+const ObjectPrototypePropertyIsEnumerable = Object.prototype.propertyIsEnumerable;
 const NumberIsFinite = Number.isFinite;
 const ArrayIsArray = Array.isArray;
 
@@ -69,9 +71,9 @@ function onCreateConnection(this: any, err, socket) {
   }
 }
 
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 // Chunks queued while parser.execute() is already running on this socket
 // (undefined when no execute() is in progress).
@@ -245,6 +247,16 @@ function ClientRequest(input?, options?, cb?): void {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }
 
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  // The Agent spreads its options over the request's, so only a callback that a spread copies replaces this one.
+  if (
+    options.pskCallback &&
+    protocol === "https:" &&
+    !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
+  ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
 
   const optsWithoutSignal = { __proto__: null, ...options };
@@ -408,13 +420,13 @@ function ClientRequest(input?, options?, cb?): void {
       }
 
       rewriteForProxiedHttp(this, optsWithoutSignal);
-      this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+      this._storeHeader(requestLine(this), this[kOutHeaders]);
     } else {
       rewriteForProxiedHttp(this, optsWithoutSignal);
     }
   } else {
     rewriteForProxiedHttp(this, optsWithoutSignal);
-    this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", optionsHeaders);
+    this._storeHeader(requestLine(this), optionsHeaders);
   }
 
   this[kUniqueHeaders] = parseUniqueHeadersOption(options.uniqueHeaders);
@@ -505,11 +517,20 @@ ClientRequest.prototype._finish = function _finish() {
   }
 };
 
+// The method and the path can have changed since the constructor checked them.
+function requestLine(req) {
+  const method = "" + req.method;
+  if (!checkIsHttpToken(method)) throw $ERR_INVALID_HTTP_TOKEN("Method", method);
+  const path = "" + req.path;
+  if (RegExpPrototypeExec.$call(INVALID_PATH_REGEX, path) !== null) throw $ERR_UNESCAPED_CHARACTERS("Request path");
+  return method + " " + path + " HTTP/1.1\r\n";
+}
+
 ClientRequest.prototype._implicitHeader = function _implicitHeader() {
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
-  this._storeHeader(this.method + " " + this.path + " HTTP/1.1\r\n", this[kOutHeaders]);
+  this._storeHeader(requestLine(this), this[kOutHeaders]);
 };
 
 ClientRequest.prototype.abort = function abort() {
@@ -894,6 +915,8 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
 // client
 function responseKeepAlive(req) {
   const socket = req.socket;
+  // Its listeners still have to report the error and close the request.
+  if (socket.errored) return;
 
   $debug("AGENT socket keep-alive");
   if (req.timeoutCb) {

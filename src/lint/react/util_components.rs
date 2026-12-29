@@ -22,7 +22,7 @@ use crate::util_component_util::{
     Pragmas, get_parent_es5_component, get_parent_es6_component, is_es5_component,
     is_es6_component, is_explicit_component_function, may_have_explicit_components,
 };
-use crate::util_components_list::{At, Component, ComponentId, ComponentList, Queue};
+use crate::util_components_list::{At, Component, ComponentId, ComponentList, Confidence, Queue};
 use crate::util_components_related::Related;
 use crate::util_is_create_element::is_member_called;
 use crate::util_is_destructured_from_pragma_import::is_destructured_from_pragma_import;
@@ -237,6 +237,13 @@ struct Returning {
     answers: u8,
 }
 
+#[derive(PartialEq, Eq)]
+enum Walk {
+    NotStarted,
+    Started,
+    Finished,
+}
+
 /// The two things `Components.detect` passes to a rule: `components` and `utils`.
 pub(crate) struct Components<'a> {
     file: &'a File<'a>,
@@ -250,8 +257,7 @@ pub(crate) struct Components<'a> {
     queue: Queue<'a>,
     /// `None` while it's being called.
     stages: Vec<Option<Box<dyn Instructions<'a> + 'a>>>,
-    is_started: bool,
-    is_finished: bool,
+    walk: Walk,
     /// See [`Components::closest_candidate`].
     candidates: IdMap<Scope<'a>, Option<Scope<'a>>>,
     /// Cache of [`Components::get_pragma_component_wrapper`] for a function, where the result
@@ -303,8 +309,7 @@ impl<'a> Components<'a> {
             returning: RefCell::new(IdMap::new()),
             queue: Queue::default(),
             stages: Vec::new(),
-            is_started: false,
-            is_finished: false,
+            walk: Walk::NotStarted,
             candidates: IdMap::new(),
             wrappers: IdMap::new(),
             wrapped: IdMap::new(),
@@ -360,9 +365,10 @@ impl<'a> Components<'a> {
 
     /// Collects the nodes where upstream's visitors do something.
     fn start(&mut self) {
-        if std::mem::replace(&mut self.is_started, true) {
+        if self.walk != Walk::NotStarted {
             return;
         }
+        self.walk = Walk::Started;
         let file = self.file;
         let pragmas = *self.pragmas();
         let mentions = |name: &[u8]| std::str::from_utf8(name).is_ok_and(|it| file.mentions(it));
@@ -450,11 +456,11 @@ impl<'a> Components<'a> {
                     if self.is_pragma_component_wrapper(node)
                         && call.args().first().is_some_and(|it| it.as_fn().is_some())
                     {
-                        self.add(node, 2);
+                        self.add(node, Confidence::Certain);
                     }
                 }
                 ExprKind::Object(_) => {
-                    self.add(node, 2);
+                    self.add(node, Confidence::Certain);
                 }
                 // The `this` that upstream bans here is never looked up, so only the search runs.
                 // It can call `list()`, which has side effects.
@@ -466,15 +472,15 @@ impl<'a> Components<'a> {
                 }
             },
             Node::Func(func) if func.is_async() && func.is_generator() => {
-                self.add(node, 0);
+                self.add(node, Confidence::Banned);
             }
             Node::Func(_) => {
                 if let Some(component) = self.get_stateless_component(node) {
-                    self.add(component, 2);
+                    self.add(component, Confidence::Certain);
                 }
             }
             _ => {
-                self.add(node, 2);
+                self.add(node, Confidence::Certain);
             }
         }
     }
@@ -511,7 +517,7 @@ impl<'a> Components<'a> {
     /// Runs the rest of the walk, then the stages' `Program:exit`.
     pub(crate) fn finish(&mut self) {
         self.advance(At::END);
-        if std::mem::replace(&mut self.is_finished, true) {
+        if std::mem::replace(&mut self.walk, Walk::Finished) == Walk::Finished {
             return;
         }
         for stage in 0..self.stages.len() {
@@ -521,9 +527,9 @@ impl<'a> Components<'a> {
 
     // ───────────────────────────── components ─────────────────────────────
 
-    pub(crate) fn add(&mut self, node: Node<'a>, confidence: u8) -> ComponentId {
+    pub(crate) fn add(&mut self, node: Node<'a>, confidence: Confidence) -> ComponentId {
         let id = self.list.add(node, confidence);
-        if confidence >= 2
+        if confidence == Confidence::Certain
             && let Some(name) = name_of_detected_component(normalize(node))
         {
             let detected = self.detected.entry(name).or_default();
@@ -646,7 +652,7 @@ impl<'a> Components<'a> {
             .and_then(|it| self.detected.get(&it))
             .is_some_and(|detected| {
                 let mut detected = detected.iter().map(|&id| self.list.component(id));
-                detected.any(|it| it.confidence >= 2)
+                detected.any(|it| it.confidence == Confidence::Certain)
             })
     }
 
@@ -887,7 +893,7 @@ impl<'a> Components<'a> {
     /// `getRelatedComponent`, for a `MemberExpression`. Adds what it finds to the list.
     pub(crate) fn get_related_component(&mut self, member: Expr<'a>) -> Option<ComponentId> {
         let component_node = self.related.component_node(member)?;
-        Some(self.add(component_node, 1))
+        Some(self.add(component_node, Confidence::Maybe))
     }
 
     /// `isParentComponentNotStatelessComponent`. `parent` is `node`'s parent.

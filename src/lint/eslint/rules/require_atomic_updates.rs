@@ -1,7 +1,9 @@
+use bun_collections::DynamicBitSet;
 use bun_lint::code_path::{Event, Step};
 use bun_lint::prelude::*;
 use bun_lint::types::IdMap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 /// Disallow assignments that can lead to race conditions due to usage of `await` or `yield`.
@@ -18,14 +20,17 @@ const NON_ATOMIC_OBJECT_UPDATE: &Message = &Message::new(
     "Possible race condition: `{{value}}` might be assigned based on an outdated state of `{{object}}`.",
 );
 
-/// A reference and the variable it resolves to.
-type Resolved<'a> = (Reference<'a>, Variable<'a>);
+/// A reference, the variable it resolves to, and the variable's number in [`Frame::numbers`].
+type Resolved<'a> = (Reference<'a>, Variable<'a>, usize);
 
 /// Keyed by the identifier's start offset.
 type ReferenceMap<'a> = FxHashMap<u32, Resolved<'a>>;
 
 /// Collects the references in the function scope `scope`, excluding nested functions.
-fn create_reference_map<'a>(scope: Scope<'a>) -> ReferenceMap<'a> {
+fn create_reference_map<'a>(
+    scope: Scope<'a>,
+    numbers: &mut FxHashMap<Variable<'a>, usize>,
+) -> ReferenceMap<'a> {
     let mut map = ReferenceMap::default();
     let mut scopes: SmallVec<[Scope<'a>; 8]> = SmallVec::new();
     scopes.push(scope);
@@ -34,7 +39,9 @@ fn create_reference_map<'a>(scope: Scope<'a>) -> ReferenceMap<'a> {
             let Some(variable) = reference.variable() else {
                 continue;
             };
-            map.insert(reference.ident().start(), (reference, variable));
+            let next = numbers.len();
+            let number = *numbers.entry(variable).or_insert(next);
+            map.insert(reference.ident().start(), (reference, variable, number));
         }
         scopes.extend(
             scope
@@ -144,27 +151,31 @@ fn is_local_variable_without_escape(variable: Variable, is_member_access: bool) 
         .all(|reference| reference.scope().variable_scope() == function_scope)
 }
 
-#[derive(Default)]
-struct SegmentInfo<'a> {
-    outdated_read_variables: FxHashSet<Variable<'a>>,
-    fresh_read_variables: FxHashSet<Variable<'a>>,
+/// One bit per variable, because every segment has a copy of the sets of the segments before it.
+type Variables = DynamicBitSet<SmallVec<[usize; 2]>>;
+
+struct SegmentInfo {
+    outdated_read_variables: Variables,
+    fresh_read_variables: Variables,
 }
 
 struct Frame<'a> {
     code_path: CodePath<'a>,
     /// Only set for an async function or a generator.
     reference_map: Option<ReferenceMap<'a>>,
+    /// The variables of `reference_map`, numbered from 0.
+    numbers: FxHashMap<Variable<'a>, usize>,
 }
 
 #[derive(Default)]
 pub struct State<'a> {
     stack: Vec<Frame<'a>>,
     /// For the reachable segments of async functions and generators.
-    segment_info: IdMap<Segment<'a>, SegmentInfo<'a>>,
+    segment_info: IdMap<Segment<'a>, SegmentInfo>,
     /// The current segments at the point where ESLint exits the `ChainExpression` being handled.
     segments_after_chain: Option<SmallVec<[Segment<'a>; 2]>>,
     /// Keyed by the assigned expression: the references to verify once it has been evaluated.
-    assignment_references: IdMap<Expr<'a>, SmallVec<[Resolved<'a>; 1]>>,
+    assignment_references: IdMap<Expr<'a>, SmallVec<[(Reference<'a>, Variable<'a>); 1]>>,
     /// The start offsets of the file's `await` and `yield` expressions, in ascending order.
     pauses: Option<Vec<u32>>,
 }
@@ -176,7 +187,7 @@ impl<'a> State<'a> {
                 .exprs_of_kind(ExprTag::Await)
                 .chain(file.exprs_of_kind(ExprTag::Yield));
             let mut starts: Vec<u32> = pauses.map(|it| it.span().start).collect();
-            starts.sort_unstable();
+            starts.sort_numbers();
             starts
         });
         let first = pauses.get(pauses.partition_point(|&start| start < span.start));
@@ -293,10 +304,12 @@ impl RequireAtomicUpdates {
             Node::Func(func) if func.is_async() || func.is_generator() => func.scope(),
             _ => None,
         };
-        let reference_map = scope.map(create_reference_map);
+        let mut numbers = FxHashMap::default();
+        let reference_map = scope.map(|it| create_reference_map(it, &mut numbers));
         cx.state.stack.push(Frame {
             code_path,
             reference_map,
+            numbers,
         });
     }
 
@@ -310,19 +323,18 @@ impl RequireAtomicUpdates {
 
     fn on_segment_start<'a>(&self, segment: Segment<'a>, _: Node<'a>, cx: &mut Cx<'a, Self>) {
         let state = &mut cx.state;
-        if !state
-            .stack
-            .last()
-            .is_some_and(|it| it.reference_map.is_some())
-        {
+        let Some(frame) = (state.stack.last()).filter(|it| it.reference_map.is_some()) else {
             return;
-        }
-        let mut info = SegmentInfo::default();
+        };
+        let mut info = SegmentInfo {
+            outdated_read_variables: Variables::collect_empty(frame.numbers.len()),
+            fresh_read_variables: Variables::collect_empty(frame.numbers.len()),
+        };
         for prev_segment in segment.prev_segments() {
             if let Some(prev) = state.segment_info.get(prev_segment) {
                 info.outdated_read_variables
-                    .extend(&prev.outdated_read_variables);
-                info.fresh_read_variables.extend(&prev.fresh_read_variables);
+                    .set_union(&prev.outdated_read_variables);
+                info.fresh_read_variables.set_union(&prev.fresh_read_variables);
             }
         }
         state.segment_info.insert(segment, info);
@@ -333,6 +345,7 @@ impl RequireAtomicUpdates {
         let Some(Frame {
             code_path,
             reference_map: Some(reference_map),
+            ..
         }) = state.stack.last()
         else {
             return;
@@ -342,7 +355,7 @@ impl RequireAtomicUpdates {
             Node::Pat(pat) if pat.tag() == PatTag::Ident => pat.span().start,
             _ => return,
         };
-        let Some(&(reference, variable)) = reference_map.get(&start) else {
+        let Some(&(reference, variable, number)) = reference_map.get(&start) else {
             return;
         };
         let code_path = *code_path;
@@ -359,9 +372,9 @@ impl RequireAtomicUpdates {
         if reference.is_read() && !write_expr.is_some_and(is_right_of_plain_assignment) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.fresh_read_variables.insert(variable);
+                    info.fresh_read_variables.set(number);
                     // A variable that's freshly read again is no longer outdated.
-                    info.outdated_read_variables.remove(&variable);
+                    info.outdated_read_variables.unset(number);
                 }
             }
         }
@@ -382,6 +395,7 @@ impl RequireAtomicUpdates {
         let Some(Frame {
             code_path,
             reference_map: Some(_),
+            ..
         }) = state.stack.last()
         else {
             return;
@@ -393,8 +407,8 @@ impl RequireAtomicUpdates {
         if matches!(e.tag(), ExprTag::Await | ExprTag::Yield) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.outdated_read_variables
-                        .extend(info.fresh_read_variables.drain());
+                    info.outdated_read_variables.set_union(&info.fresh_read_variables);
+                    info.fresh_read_variables.set_all(false);
                 }
             }
         }
@@ -415,9 +429,14 @@ impl RequireAtomicUpdates {
             .take()
             .unwrap_or_else(|| code_path.current_segments());
         for (reference, variable) in references {
+            // An assigned function is exited in its own frame.
+            let frame = cx.state.stack.last();
+            let Some(&number) = frame.and_then(|it| it.numbers.get(&variable)) else {
+                continue;
+            };
             let is_outdated = segments.iter().any(|segment| {
                 let info = cx.state.segment_info.get(*segment);
-                info.is_some_and(|it| it.outdated_read_variables.contains(&variable))
+                info.is_some_and(|it| it.outdated_read_variables.is_set(number))
             });
             if !is_outdated {
                 continue;

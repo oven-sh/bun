@@ -1,3 +1,4 @@
+use super::resolve::{LanguageMembers, SourceDialect};
 use super::table::{
     self, BuiltinFlags, BuiltinId, BuiltinKind, BuiltinName, Origin, Platforms, Prototype,
     RuntimeFunction, RuntimeFunctionRole, RuntimeModule,
@@ -6,6 +7,7 @@ use crate::ir::WellKnownSymbol;
 use bun_collections::DynamicBitSet;
 use bun_core::UnwrapOrOom as _;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -17,6 +19,7 @@ pub struct RuntimeUses {
     pub modules_read_whole: Box<[RuntimeModule]>,
     pub exports_read: Box<[(RuntimeModule, &'static str)]>,
     pub functions: Box<[RuntimeFunction]>,
+    pub receivers: Box<[BuiltinId]>,
     pub lets_in_what_nobody_names: bool,
     pub asks: AsksOfText,
 }
@@ -56,7 +59,7 @@ impl AsksOfText {
 
     fn names_read_off_escaped_objects(&self) -> Vec<BuiltinName> {
         let mut escaped = self.escaped_objects.clone();
-        escaped.sort_unstable();
+        escaped.sort_numbers();
         escaped.dedup();
         let is_escaped =
             |object: BuiltinId| escaped.binary_search(&table::canonical_id(object)).is_ok();
@@ -219,12 +222,14 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersOpenIterator,
     BuiltinId::CompilerHelpersOpenWrappedIterator,
     BuiltinId::CompilerHelpersStepIterator,
+    BuiltinId::CompilerHelpersStepIteratorForPattern,
     BuiltinId::CompilerHelpersWayToStepIterator,
     BuiltinId::CompilerHelpersStepIteratorInWay,
     BuiltinId::CompilerHelpersCloseIterator,
     BuiltinId::CompilerHelpersCloseIteratorAfterThrow,
     BuiltinId::CompilerHelpersAppendGenerator,
     BuiltinId::CompilerHelpersAppendIterable,
+    BuiltinId::CompilerHelpersSplitIterable,
     BuiltinId::CompilerHelpersTakeFromIterable,
     BuiltinId::CompilerHelpersNextOfStepsOverText,
 ];
@@ -252,11 +257,19 @@ const HELPERS_OF_SYNTAX: &[(SyntaxWithHelpers, &[BuiltinId])] = &[
         SyntaxWithHelpers::IMPORT_CALL,
         &[BuiltinId::CompilerHelpersImportRejectedByLoader],
     ),
+    (
+        SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportSourceByName],
+    ),
+    (
+        SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportDeferredByName],
+    ),
 ];
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub struct SyntaxWithHelpers: u8 {
+    pub struct SyntaxWithHelpers: u16 {
         const DECORATOR = 1 << 0;
         const DISPOSAL = 1 << 1;
         const ITERATION = 1 << 2;
@@ -264,6 +277,8 @@ bitflags::bitflags! {
         const PROMISE = 1 << 4;
         const IMPORT_CALL = 1 << 5;
         const ASYNC_DISPOSAL = 1 << 6;
+        const SOURCE_IMPORT_CALL = 1 << 7;
+        const DEFERRED_IMPORT_CALL = 1 << 8;
     }
 
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -293,9 +308,19 @@ fn is_called_without_a_name(role: RuntimeFunctionRole) -> bool {
     )
 }
 
+/// These bring the module loader along, so they do not come with the rest of the language.
+const HELPERS_THAT_CALL_LOADER: &[BuiltinId] = &[
+    BuiltinId::CompilerHelpersImportDeferredByName,
+    BuiltinId::CompilerHelpersImportSourceByName,
+    BuiltinId::CompilerHelpersLoadModuleSource,
+    BuiltinId::CompilerHelpersThrowWithoutModuleSource,
+];
+
 fn is_of_language(id: BuiltinId) -> bool {
     let entry = table::entry(id);
-    entry.origin == Origin::Engine || entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+    entry.origin == Origin::Engine
+        || (entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+            && !HELPERS_THAT_CALL_LOADER.contains(&id))
 }
 
 fn objects_of_class_of(id: BuiltinId) -> impl Iterator<Item = BuiltinId> {
@@ -394,7 +419,7 @@ fn holders_that_come_with_first_promise() -> &'static [BuiltinId] {
                     .copied(),
             )
             .collect();
-        holders.sort_unstable();
+        holders.sort_numbers();
         holders.dedup();
         holders.into_boxed_slice()
     })
@@ -424,7 +449,7 @@ fn language_members_with_code() -> &'static [(BuiltinName, BuiltinId)] {
         let members = entries.filter(|&&id| is_found_by_name_alone(id));
         let mut members: Vec<(BuiltinName, BuiltinId)> =
             members.map(|&id| (table::entry(id).name, id)).collect();
-        members.sort_unstable();
+        members.sort_numbers();
         members.into_boxed_slice()
     })
 }
@@ -548,6 +573,7 @@ impl Collected {
             modules_read_whole: list_modules(&self.modules_read_whole),
             exports_read: self.exports_read.clone().into(),
             functions: functions.collect(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -870,21 +896,35 @@ pub struct Mentions<'a> {
     pub roads_to_namespaces: RoadsToNamespaces,
     pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
-    pub is_of_program: bool,
-    pub holds_language: bool,
+    pub receivers: &'a [BuiltinId],
+    pub dialect: SourceDialect,
+    pub language_members: LanguageMembers,
 }
 
 impl RuntimeUses {
     pub fn of_mentions(mentions: &Mentions<'_>, platform: Platforms) -> RuntimeUses {
-        Collector::of_mentions(mentions, platform)
-            .map_or_else(RuntimeUses::default, Collector::finish)
+        let uses = Collector::of_mentions(mentions, platform)
+            .map_or_else(RuntimeUses::default, Collector::finish);
+        RuntimeUses {
+            receivers: mentions.receivers.into(),
+            ..uses
+        }
+    }
+
+    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
+        let mentions = Mentions {
+            mentioned: exposed,
+            exposed,
+            ..Mentions::default()
+        };
+        RuntimeUses::of_mentions(&mentions, platform)
     }
 
     pub fn of_asks(asks: &AsksOfText, platform: Platforms) -> RuntimeUses {
         let mut members_read = asks.names_read_off_escaped_objects();
         let asks_operands = asks.asks_operands() || !members_read.is_empty();
         members_read.extend_from_slice(&asks.members_read);
-        members_read.sort_unstable();
+        members_read.sort_numbers();
         members_read.dedup();
         let mentions = Mentions {
             members_read: &members_read,
@@ -915,14 +955,9 @@ impl RuntimeUses {
         if exposed.is_empty() {
             return RuntimeUses::default();
         }
-        exposed.sort_unstable();
+        exposed.sort_numbers();
         exposed.dedup();
-        let mentions = Mentions {
-            mentioned: &exposed,
-            exposed: &exposed,
-            ..Mentions::default()
-        };
-        RuntimeUses::of_mentions(&mentions, platform)
+        RuntimeUses::of_exposed(&exposed, platform)
     }
 }
 
@@ -945,9 +980,11 @@ impl Collector {
             mut roads_to_namespaces,
             namespace_names_read,
             called,
-            is_of_program,
-            holds_language,
+            receivers: _,
+            dialect,
+            language_members,
         } = *mentions;
+        let holds_language = language_members == LanguageMembers::Held;
         let is_held = |id: &BuiltinId| holds_language && is_of_language(table::canonical_id(*id));
         let names_nothing = mentioned.iter().all(is_held)
             && exposed.is_empty()
@@ -979,7 +1016,7 @@ impl Collector {
             }
             collector.add_what_is_written_in_place_of(id);
         }
-        if !is_of_program {
+        if dialect == SourceDialect::Runtime {
             for &name in members_read {
                 collector.add_language_members_named(name);
             }
@@ -1011,14 +1048,14 @@ impl Collector {
             });
         let finds_code_without_names = (collector.marks_met)
             .intersects(Marks::LEADS_TO_PRINTER | Marks::HANDS_OUT_MEMBER_BY_KEY);
-        collector.lets_in_what_nobody_names =
-            is_of_program && (lets_in_what_nobody_names || finds_code_without_names);
+        collector.lets_in_what_nobody_names = dialect == SourceDialect::Program
+            && (lets_in_what_nobody_names || finds_code_without_names);
         let reads_by_unknown_key =
             reads_by_unknown_key || collector.marks_met.contains(Marks::READS_MEMBER_BY_KEY);
         if collector.lets_in_what_nobody_names {
             return Some(collector);
         }
-        if is_of_program {
+        if dialect == SourceDialect::Program {
             let has_code =
                 |id: &BuiltinId| is_name_of_language_member_with_code(table::entry(*id).name);
             let members = mentioned.iter().map(|&id| table::canonical_id(id));

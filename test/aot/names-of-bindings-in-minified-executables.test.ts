@@ -51,12 +51,12 @@ function message(run: () => unknown): string {
   }
 }
 const arrowB10 = () => variableB11;
-const expressionB12 = function ownNameB13() {};
+const functionExpressionB12 = function ownNameB13() {};
 const classExpressionB14 = class {};
 console.log("function", importedFunctionB8.name);
 console.log("class", DeclaredClassB1.name);
 console.log("arrow", arrowB10.name);
-console.log("expression", expressionB12.name);
+console.log("expression", functionExpressionB12.name);
 console.log("class expression", classExpressionB14.name);
 console.log("method", new DeclaredClassB1().keptMethodB2.name);
 console.log("frame", new DeclaredClassB1().keptMethodB2());
@@ -84,7 +84,7 @@ const shortened = [
   "importedFunctionB8",
   "arrowB10",
   "variableB11",
-  "expressionB12",
+  "functionExpressionB12",
   "ownNameB13",
   "classExpressionB14",
   "TwinB18",
@@ -95,7 +95,7 @@ const shortened = [
   "assignedB23",
 ];
 // The name under which a class is imported is shown where the import is read in front of the class: "Cannot access 'FirstB19' before initialization".
-const neverShown = ["importedFunctionB8", "expressionB12"];
+const neverShown = ["importedFunctionB8", "functionExpressionB12"];
 const kept = [
   "keptMethodB2",
   "keptTextB3",

@@ -59,41 +59,48 @@ test("there are many classes, and the table leaves the prototype objects of some
   }).toEqual({ classes: true, taken: expect.arrayContaining(["WebSocket", "Worker"]) });
 });
 
+// The features that the table lists for a class or for what hangs on it. The report has a line for each feature that the program uses.
+const isOfClass = (path: string) => classes.some(each => isOf(each.path, path));
+const featuresOfClasses = new Set(
+  builtinEntries.filter(({ path }) => isOfClass(path)).flatMap(({ uses }) => uses.map(({ feature }) => feature)),
+);
+
 // `gap` says what the report holds today, on Linux, where the goal is not met yet: how many of its lines say what blocks --trim, and how many
-// name a class. Once the goal is met that test fails: take the gap away. A mark does not see a number grow worse: a case beside it holds the
+// features of a class have a line that names a class: all of them but `unused`. Once the goal is met that test fails: take the gap away. A mark does not see a number grow worse: a case beside it holds the
 // report to these numbers.
-type Gap = { block?: number; name: number };
-const inWords = ({ block, name }: Gap) =>
-  `${block ? `${block} lines say what blocks --trim and ${name}` : `${name} lines`} name a class, the goal is none`;
+type Gap = { block?: number; unused: number };
+const linesOf = ({ unused }: Gap) => featuresOfClasses.size - unused;
+const inWords = (gap: Gap) =>
+  `${gap.block ? `${gap.block} lines say what blocks --trim and ${linesOf(gap)}` : `${linesOf(gap)} lines`} name a class, the goal is none`;
 const questions: { title: string; gap?: Gap; ask(path: string, token: string): string[] }[] = [
   { title: "its type", ask: path => [`typeof ${path}`] },
   { title: "its name", ask: path => [`${path}.name`] },
   { title: "its length", ask: path => [`${path}.length`] },
   {
     title: "whether its prototype object has a name",
-    gap: { name: 94 },
+    gap: { unused: 7 },
     ask: path => [`"nothing" in ${path}.prototype`],
   },
   {
     title: "how many names its prototype object has",
-    gap: { name: 94 },
+    gap: { unused: 7 },
     ask: path => [`Object.getOwnPropertyNames(${path}.prototype).length`],
   },
   {
     title: "whether an object is an instance of it",
-    gap: { block: 1, name: 99 },
+    gap: { block: 1, unused: 2 },
     ask: path => [`{} instanceof ${path}`],
   },
   {
     title: "whether an object made over its prototype object is an instance of it",
-    gap: { block: 3, name: 97 },
+    gap: { block: 1, unused: 2 },
     ask: path => [`Object.create(${path}.prototype) instanceof ${path}`],
   },
   { title: "the numbers on it", ask: (_, token) => constantsOf(token).map(constant => constant.path) },
 ];
 const allQuestions: (typeof questions)[number] = {
   title: "all of that in one program",
-  gap: { block: 3, name: 97 },
+  gap: { block: 1, unused: 2 },
   ask: (path, token) => questions.flatMap(each => each.ask(path, token)),
 };
 
@@ -109,7 +116,7 @@ const askedTogether: typeof questions = [
 
 const linesThatNameAClass = (report: string) =>
   Array.from(report.matchAll(/^aot: trim: kept .+: used \((.+?)\)/gm), ([line, user]) => ({ line, user }))
-    .filter(({ user }) => classes.some(({ path }) => isOf(path, user)))
+    .filter(({ user }) => isOfClass(user))
     .map(({ line }) => line);
 
 for (const { title, gap, ask } of askedTogether) {
@@ -133,10 +140,10 @@ for (const { title, gap, ask } of askedTogether) {
   );
   if (!gap) continue;
   test.skipIf(!isLinux)(
-    `${head}: ${gap.block ? `no more than ${gap.block} lines say` : "no line says"} what blocks --trim and no more than ${gap.name} name a class`,
+    `${head}: ${gap.block ? `no more than ${gap.block} lines say` : "no line says"} what blocks --trim and no more than ${linesOf(gap)} name a class`,
     async () => {
       expect((await report()).match(/^aot: trim: blocked by /gm)?.length ?? 0).toBeLessThanOrEqual(gap.block ?? 0);
-      expect(linesThatNameAClass(await report()).length).toBeLessThanOrEqual(gap.name);
+      expect(linesThatNameAClass(await report()).length).toBeLessThanOrEqual(linesOf(gap));
     },
     600_000,
   );

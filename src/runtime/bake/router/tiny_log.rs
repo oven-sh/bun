@@ -69,7 +69,7 @@ impl TinyLog {
         let cursor_len = self.cursor_len as usize;
         let after = &rel_path[cursor_at..];
         Output::err_generic(
-            "\"{}<blue>{}<r>{}\" is not a valid route",
+            bun_core::pretty_str!(stderr, "\"{}<blue>{}<r>{}\" is not a valid route"),
             (
                 bstr::BStr::new(&rel_path[0..cursor_at]),
                 bstr::BStr::new(&after[0..cursor_len.min(after.len())]),
@@ -86,40 +86,29 @@ impl TinyLog {
             let symbols = bun_core::fmt::TableSymbols::UNICODE;
             bun_core::pretty_error!("<blue>{}", symbols.top_column_sep());
             if cursor_len > 1 {
-                if writer_splat_bytes_all(w, symbols.horizontal_edge(), cursor_len - 1).is_err() {
-                    return;
-                }
+                writer_splat_bytes_all(w, symbols.horizontal_edge(), cursor_len - 1);
             }
         } else {
-            if cursor_len <= 1 {
-                if w.write_all(b"|").is_err() {
-                    return;
-                }
-            } else {
-                if w.splat_byte_all(b'-', cursor_len - 1).is_err() {
-                    return;
-                }
+            let dashes = cursor_len.saturating_sub(1);
+            w.write_all(b"|");
+            if w.splat_byte_all(b'-', dashes).is_err() {
+                return;
             }
         }
-        if w.write_all(b"\n").is_err() {
-            return;
-        }
+        w.write_all(b"\n");
         if w.splat_byte_all(b' ', "error: \"".len() + cursor_at)
             .is_err()
         {
             return;
         }
-        if w.write_all(self.msg.const_slice()).is_err() {
-            return;
-        }
+        w.write_all(self.msg.const_slice());
         bun_core::pretty_error!("<r>\n");
         Output::flush();
     }
 }
 
-fn writer_splat_bytes_all(w: &bun_core::io::Writer, bytes: &str, n: usize) -> crate::Result<()> {
+fn writer_splat_bytes_all(w: &bun_core::io::Writer, bytes: &str, n: usize) {
     for _ in 0..n {
-        w.write_all(bytes.as_bytes())?;
+        w.write_all(bytes.as_bytes());
     }
-    Ok(())
 }

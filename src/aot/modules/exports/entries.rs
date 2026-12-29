@@ -99,7 +99,7 @@ pub(in crate::modules) fn collect_export_entries(
             own: Vec::new(),
             stars: Vec::new(),
             commonjs_imports: Vec::new(),
-            drops_absent_exports: input.typescript_drops_absent_exports && !files.hir(file).is_js,
+            drops_absent_exports: input.typescript_drops_absent_exports && !files.hir(file).is_js(),
         })
     };
     let record_files = modules.record_files.iter();
@@ -171,7 +171,7 @@ impl EntryCollector<'_, '_> {
         for (declaration, item) in imported_items(self.files, self.hir, id) {
             let (name, part, range) = match item {
                 ImportedItem::Name { name, part, range } => (name, part, range),
-                ImportedItem::Namespace(_) => continue,
+                ImportedItem::Namespace => continue,
             };
             let symbol = self.bound.declared_symbol(declaration);
             let is_value = symbol.is_some()

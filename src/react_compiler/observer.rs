@@ -7,7 +7,10 @@ use crate::diagnostics::CompilerError;
 use crate::program::{Host, JsxImportKind};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
-use bun_ast::{E, Expr, G, ImportKind, ImportRecord, Loc, Ref, Scope, Stmt, Symbol, flags};
+use bun_ast::{
+    E, Expr, G, ImportKind, ImportRecord, Loc, Ref, Stmt, Symbol, flags, scope::Members,
+};
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -117,7 +120,7 @@ impl Observation<'_> {
         mut referenced: Vec<Ref>,
         function: &CompiledFunction<'_>,
     ) {
-        referenced.sort_unstable_by_key(|reference| reference.inner_index());
+        referenced.sort_by_number(|reference| reference.inner_index());
         referenced.dedup();
         let origins: Vec<SymbolOrigin> = (referenced.iter())
             .map(|&reference| self.origin_of(host, reference))
@@ -215,11 +218,14 @@ impl RecordingHost<'_> {
 }
 
 impl Host for RecordingHost<'_> {
-    fn symbols(&self) -> &[Symbol] {
+    fn symbols(&self) -> &[Symbol<'_>] {
         self.host.symbols()
     }
-    fn module_scope(&self) -> &Scope {
-        self.host.module_scope()
+    fn module_members(&self) -> &Members<'_> {
+        self.host.module_members()
+    }
+    fn module_generated(&self) -> &[Ref] {
+        self.host.module_generated()
     }
     fn import_records(&self) -> &[ImportRecord<'_>] {
         self.host.import_records()
@@ -236,8 +242,17 @@ impl Host for RecordingHost<'_> {
     fn namespace_of_import_item(&self, item: Ref) -> Option<Ref> {
         self.host.namespace_of_import_item(item)
     }
+    fn is_import_item(&self, ref_: Ref) -> bool {
+        self.host.is_import_item(ref_)
+    }
     fn is_raw_template(&self, ref_: Ref) -> bool {
         self.host.is_raw_template(ref_)
+    }
+    fn uses_own_name(&self) -> bool {
+        self.host.uses_own_name()
+    }
+    fn cannot_be_props(&self, parameter: Loc) -> bool {
+        self.host.cannot_be_props(parameter)
     }
     fn is_module_level(&self, ref_: Ref) -> bool {
         self.host.is_module_level(ref_)
@@ -248,8 +263,8 @@ impl Host for RecordingHost<'_> {
     fn ref_name(&self, ref_: Ref) -> &[u8] {
         self.host.ref_name(ref_)
     }
-    fn scope_for_loc(&self, loc: Loc) -> Option<&Scope> {
-        self.host.scope_for_loc(loc)
+    fn members_for_loc(&self, loc: Loc) -> Option<&Members<'_>> {
+        self.host.members_for_loc(loc)
     }
     fn jsx_import(&mut self, kind: JsxImportKind) -> Ref {
         let reference = self.host.jsx_import(kind);

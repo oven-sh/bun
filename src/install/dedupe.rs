@@ -3,25 +3,26 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_collections::bit_set::Range;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, IdSet, IdSlice, IdVec, index_sort};
 use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 
+use crate::Position;
 use crate::lockfile::override_map::OverrideRule;
-use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::package::{PackageColumns as _, PackageKind};
 use crate::lockfile::{LoadResult, Lockfile, Package, PackageIndexEntry, print_log_errors};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::{
-    Dependency, DependencyID, Features, GetJsonResult, PackageID, PackageManager, ResolutionTag,
-    dependency, invalid_package_id,
+    Dependency, DependencyID, Features, GetJsonResult, OptionalPackageID, PackageID,
+    PackageManager, ResolutionTag, dependency,
 };
 
 struct Pass<'a> {
     lockfile: &'a Lockfile,
     groups: &'a [Vec<PackageID>],
-    group_of: &'a [u32],
-    pinned: &'a DynamicBitSet,
+    group_of: &'a IdSlice<PackageID, Option<Position>>,
+    pinned: &'a IdSet<PackageID>,
     /// Versions that no dependency may move onto. See `dedupe_lockfile`.
-    closed: &'a DynamicBitSet,
+    closed: &'a IdSet<PackageID>,
     /// For `collapse_appended`: dependencies on loaded packages (ids below this) and the
     /// dependencies of the root and workspaces don't move.
     frozen_below: Option<PackageID>,
@@ -36,8 +37,8 @@ struct Pass<'a> {
     chosen: DynamicBitSet,
     survivors: DynamicBitSet,
     covered: DynamicBitSet,
-    voters: DynamicBitSet,
-    voted: DynamicBitSet,
+    voters: IdSet<PackageID>,
+    voted: IdSet<PackageID>,
     count: Vec<u32>,
     protected: Vec<usize>,
 }
@@ -46,9 +47,9 @@ impl<'a> Pass<'a> {
     fn new(
         lockfile: &'a Lockfile,
         groups: &'a [Vec<PackageID>],
-        group_of: &'a [u32],
-        pinned: &'a DynamicBitSet,
-        closed: &'a DynamicBitSet,
+        group_of: &'a IdSlice<PackageID, Option<Position>>,
+        pinned: &'a IdSet<PackageID>,
+        closed: &'a IdSet<PackageID>,
         frozen_below: Option<PackageID>,
         max_edges: usize,
     ) -> Pass<'a> {
@@ -71,8 +72,8 @@ impl<'a> Pass<'a> {
             chosen: DynamicBitSet::init_empty(max_candidates).unwrap_or_oom(),
             survivors: DynamicBitSet::init_empty(max_candidates).unwrap_or_oom(),
             covered: DynamicBitSet::init_empty(max_edges).unwrap_or_oom(),
-            voters: DynamicBitSet::init_empty(package_count).unwrap_or_oom(),
-            voted: DynamicBitSet::init_empty(package_count).unwrap_or_oom(),
+            voters: IdSet::init_empty(package_count).unwrap_or_oom(),
+            voted: IdSet::init_empty(package_count).unwrap_or_oom(),
             count: Vec::with_capacity(max_candidates),
             protected: Vec::new(),
         }
@@ -159,7 +160,11 @@ impl<'a> Pass<'a> {
     }
 
     // Keeps the fewest versions that satisfy every group edge owned by `voters` and re-points only edges whose version is dropped; `voted` records who voted.
-    fn vote(&mut self, cur: &[PackageID], live: &DynamicBitSet) -> Vec<PackageID> {
+    fn vote(
+        &mut self,
+        cur: &IdSlice<DependencyID, OptionalPackageID>,
+        live: &IdSet<PackageID>,
+    ) -> IdVec<DependencyID, OptionalPackageID> {
         let lockfile = self.lockfile;
         let groups = self.groups;
         let group_of = self.group_of;
@@ -171,7 +176,7 @@ impl<'a> Pass<'a> {
         let deps = lockfile.buffers.dependencies.as_slice();
         let is_direct = |owner: PackageID| {
             matches!(
-                pkg_res[owner as usize].tag,
+                pkg_res[owner].tag,
                 ResolutionTag::Root | ResolutionTag::Workspace
             )
         };
@@ -180,34 +185,31 @@ impl<'a> Pass<'a> {
             edges.clear();
         }
         self.voted.set_all(false);
-        for (pkg_id, slice) in dep_slices.iter().enumerate() {
+        for (pkg_id, slice) in dep_slices.iter_enumerated() {
             if !self.voters.is_set(pkg_id) {
                 continue;
             }
-            for dep_id in slice.begin() as usize..slice.end() as usize {
+            for dep_id in slice.ids() {
                 let target = cur[dep_id];
-                if target == invalid_package_id || !self.counts(&deps[dep_id]) {
+                if target.is_none() || !self.counts(&deps[dep_id]) {
                     continue;
                 }
-                let Some(&g) = group_of.get(target as usize) else {
+                let Some(&Some(g)) = group_of.get(target) else {
                     continue;
                 };
-                if g == u32::MAX {
-                    continue;
-                }
-                self.edges[g as usize].push((dep_id as DependencyID, pkg_id as PackageID));
+                self.edges[g.index()].push((dep_id, pkg_id));
                 self.voted.set(pkg_id);
             }
         }
 
-        let mut next: Vec<PackageID> = cur.to_vec();
+        let mut next: IdVec<DependencyID, OptionalPackageID> = cur.to_vec().into();
         for (g, group) in groups.iter().enumerate() {
             if self.edges[g].is_empty() {
                 continue;
             }
             self.candidates.clear();
             self.candidates
-                .extend(group.iter().copied().filter(|&id| live.is_set(id as usize)));
+                .extend(group.iter().copied().filter(|&id| live.is_set(id)));
             let n = self.candidates.len();
             if n < 2 {
                 continue;
@@ -229,12 +231,10 @@ impl<'a> Pass<'a> {
             let mut can_move = false;
 
             for (e, &(dep_id, owner)) in edges.iter().enumerate() {
-                let dep = &deps[dep_id as usize];
-                let target = cur[dep_id as usize];
-                let cur_c = self
-                    .candidates
-                    .iter()
-                    .position(|&c| c == target)
+                let dep = &deps[dep_id];
+                let target = cur[dep_id];
+                let (cur_c, &target) = (self.candidates.iter().enumerate())
+                    .find(|&(_, &c)| target == c)
                     .expect("edge target is a live candidate of its group");
                 self.cur_c[e] = cur_c;
                 let row = e * n;
@@ -242,8 +242,7 @@ impl<'a> Pass<'a> {
                 let frozen = self
                     .frozen_below
                     .is_some_and(|below| is_direct(owner) || target < below);
-                let range = if pinned.is_set(target as usize) || frozen || dep.behavior.is_bundled()
-                {
+                let range = if pinned.is_set(target) || frozen || dep.behavior.is_bundled() {
                     None
                 } else {
                     effective_npm_range(lockfile, dep_id, dep)
@@ -261,7 +260,7 @@ impl<'a> Pass<'a> {
                             Some(exact) => {
                                 let exact = (exact.major, exact.minor, exact.patch);
                                 let number = |&c: &PackageID| {
-                                    let version = pkg_res[c as usize].npm().version;
+                                    let version = pkg_res[c].npm().version;
                                     (version.major, version.minor, version.patch)
                                 };
                                 let start = self.candidates.partition_point(|c| number(c) > exact);
@@ -272,7 +271,7 @@ impl<'a> Pass<'a> {
                             None => 0..n,
                         };
                         for c in in_question {
-                            let id = self.candidates[c] as usize;
+                            let id = self.candidates[c];
                             if (c == cur_c || !closed.is_set(id))
                                 && query.satisfies(pkg_res[id].npm().version, buf, buf)
                             {
@@ -287,7 +286,7 @@ impl<'a> Pass<'a> {
                             self.movable.set(e);
                             can_move = true;
                             for c in 0..n {
-                                if c == cur_c || !closed.is_set(self.candidates[c] as usize) {
+                                if c == cur_c || !closed.is_set(self.candidates[c]) {
                                     self.sat.set(row + c);
                                 }
                             }
@@ -344,7 +343,7 @@ impl<'a> Pass<'a> {
                 // Only in `collapse_appended`. When this dependency of a new package was resolved, it
                 // could only share the versions that the dependencies resolved before it had added.
                 let placed_early = self.frozen_below.is_some_and(|below| owner >= below)
-                    && !deps[dep_id as usize].behavior.is_peer();
+                    && !deps[dep_id].behavior.is_peer();
                 let placement = if placed_early {
                     self.anchored_placement(e)
                 } else if self.survivors.is_set(self.cur_c[e]) {
@@ -353,7 +352,7 @@ impl<'a> Pass<'a> {
                     self.placement(e)
                 };
                 if let Some(p) = placement {
-                    next[dep_id as usize] = self.candidates[p];
+                    next[dep_id] = self.candidates[p].into();
                 }
             }
             self.edges[g] = edges;
@@ -362,9 +361,13 @@ impl<'a> Pass<'a> {
     }
 
     // Packages the pass itself removes must not vote (pnpm/pnpm#9213): shrink voters until the outcome agrees.
-    fn settle(&mut self, cur: &[PackageID], live: &DynamicBitSet) -> Vec<PackageID> {
+    fn settle(
+        &mut self,
+        cur: &IdSlice<DependencyID, OptionalPackageID>,
+        live: &IdSet<PackageID>,
+    ) -> IdVec<DependencyID, OptionalPackageID> {
         self.voters.copy_from(live);
-        let mut best: Option<Vec<PackageID>> = None;
+        let mut best: Option<IdVec<DependencyID, OptionalPackageID>> = None;
         loop {
             let next = self.vote(cur, live);
             let after = reachable(self.lockfile, &next, self.frozen_below);
@@ -387,8 +390,8 @@ pub(crate) fn label(lockfile: &Lockfile, id: PackageID) -> Vec<u8> {
     let _ = write!(
         label,
         "{}@{}",
-        BStr::new(lockfile.packages.items_name()[id as usize].slice(buf)),
-        lockfile.packages.items_resolution()[id as usize]
+        BStr::new(lockfile.packages.items_name()[id].slice(buf)),
+        lockfile.packages.items_resolution()[id]
             .npm()
             .version
             .fmt(buf)
@@ -400,7 +403,6 @@ fn order_by_name_then_version(lockfile: &Lockfile, a: PackageID, b: PackageID) -
     let buf = lockfile.buffers.string_bytes.as_slice();
     let names = lockfile.packages.items_name();
     let pkg_res = lockfile.packages.items_resolution();
-    let (a, b) = (a as usize, b as usize);
     strings::order(names[a].slice(buf), names[b].slice(buf)).then_with(|| {
         pkg_res[a]
             .npm()
@@ -410,7 +412,7 @@ fn order_by_name_then_version(lockfile: &Lockfile, a: PackageID, b: PackageID) -
 }
 
 fn sort_by_name_then_version(lockfile: &Lockfile, ids: &mut [PackageID]) {
-    index_sort::sort_indices(ids, &mut |a, b| order_by_name_then_version(lockfile, a, b));
+    index_sort::sort_ids(ids, |a, b| order_by_name_then_version(lockfile, a, b));
 }
 
 struct Row {
@@ -441,14 +443,14 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     let has_patches = lockfile.patched_dependencies.count() > 0;
 
     let mut groups: Vec<Vec<PackageID>> = Vec::new();
-    let mut group_of: Vec<u32> = vec![u32::MAX; pkg_res.len()];
-    let mut pinned = DynamicBitSet::init_empty(pkg_res.len()).unwrap_or_oom();
+    let mut group_of: IdVec<PackageID, Option<Position>> = IdVec::from_elem(None, pkg_res.len());
+    let mut pinned = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
 
     if has_patches {
-        for id in 0..pkg_res.len() {
+        for id in pkg_res.ids() {
             if pkg_res[id].tag == ResolutionTag::Npm
                 && lockfile.patched_dependencies.contains(
-                    &bun_semver::string::Builder::string_hash(&label(lockfile, id as PackageID)),
+                    &bun_semver::string::Builder::string_hash(&label(lockfile, id)),
                 )
             {
                 pinned.set(id);
@@ -463,22 +465,22 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         let mut candidates: Vec<PackageID> = ids
             .iter()
             .copied()
-            .filter(|&id| pkg_res[id as usize].tag == ResolutionTag::Npm)
+            .filter(|&id| pkg_res[id].tag == ResolutionTag::Npm)
             .collect();
         if candidates.len() < 2
             || frozen_below.is_some_and(|below| candidates.iter().all(|&id| id < below))
         {
             continue;
         }
-        index_sort::sort_indices(&mut candidates, &mut |a, b| {
-            pkg_res[b as usize]
+        index_sort::sort_ids(&mut candidates, |a, b| {
+            pkg_res[b]
                 .npm()
                 .version
-                .order(pkg_res[a as usize].npm().version, buf, buf)
+                .order(pkg_res[a].npm().version, buf, buf)
                 .then(a.cmp(&b))
         });
         for &id in &candidates {
-            group_of[id as usize] = groups.len() as u32;
+            group_of[id] = Some(Position::new(groups.len()));
         }
         groups.push(candidates);
     }
@@ -493,26 +495,24 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     // Re-pointing keeps an edge inside its group, so the initial per-group edge counts bound every pass.
     let mut edge_counts: Vec<u32> = vec![0; groups.len()];
     for &target in lockfile.buffers.resolutions.iter() {
-        if let Some(&g) = group_of.get(target as usize)
-            && g != u32::MAX
-        {
-            edge_counts[g as usize] += 1;
+        if let Some(&Some(g)) = group_of.get(target) {
+            edge_counts[g.index()] += 1;
         }
     }
     let max_edges = edge_counts.iter().copied().max().unwrap_or(0) as usize;
 
     let initial = reachable(lockfile, &lockfile.buffers.resolutions, frozen_below);
-    let patched: Vec<PackageID> = (0..pkg_res.len())
+    let patched: Vec<PackageID> = pkg_res
+        .ids()
         .filter(|&p| pinned.is_set(p) && initial.is_set(p))
-        .map(|p| p as PackageID)
         .collect();
     let mut kept: Vec<(PackageID, Vec<PackageID>)> = Vec::new();
-    let mut closed = DynamicBitSet::init_empty(pkg_res.len()).unwrap_or_oom();
+    let mut closed = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
 
     // Walked over the original resolutions: pinning every removed version that led to the orphan keeps those paths intact on the re-run.
     let (cur, live) = loop {
         let mut live = initial.clone().unwrap_or_oom();
-        let mut cur: Vec<PackageID> = lockfile.buffers.resolutions.clone();
+        let mut cur: IdVec<DependencyID, OptionalPackageID> = lockfile.buffers.resolutions.clone();
         {
             let mut pass = Pass::new(
                 lockfile,
@@ -534,23 +534,25 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         }
 
         // One held only by edges that moved onto it won on the vote of a package the move removed.
-        let mut held = DynamicBitSet::init_empty(pkg_res.len()).unwrap_or_oom();
-        for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+        let mut held = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
+        for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             if !live.is_set(owner) {
                 continue;
             }
-            for dep_id in slice.begin() as usize..slice.end() as usize {
-                let target = lockfile.buffers.resolutions[dep_id] as usize;
+            for dep_id in slice.ids() {
+                let target = lockfile.buffers.resolutions[dep_id];
                 let bundled = lockfile.buffers.dependencies[dep_id].behavior.is_bundled();
-                if target < pkg_res.len() && !(bundled && frozen_below.is_some()) {
+                if let Some(target) = target.within(pkg_res)
+                    && !(bundled && frozen_below.is_some())
+                {
                     held.set(target);
                 }
             }
         }
         let closed_before = closed.count();
         for &v in groups.iter().flatten() {
-            if live.is_set(v as usize) && !held.is_set(v as usize) {
-                closed.set(v as usize);
+            if live.is_set(v) && !held.is_set(v) {
+                closed.set(v);
             }
         }
         if closed.count() != closed_before {
@@ -560,31 +562,30 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         let orphaned: Vec<PackageID> = patched
             .iter()
             .copied()
-            .filter(|&p| !live.is_set(p as usize))
+            .filter(|&p| !live.is_set(p))
             .collect();
         if orphaned.is_empty() {
             break (cur, live);
         }
         let before = kept.len();
         for &v in groups.iter().flatten() {
-            let i = v as usize;
-            if !initial.is_set(i) || live.is_set(i) || pinned.is_set(i) {
+            if !initial.is_set(v) || live.is_set(v) || pinned.is_set(v) {
                 continue;
             }
             let leads = crate::lockfile::reachable::packages_from(
                 lockfile,
                 &lockfile.buffers.resolutions,
                 core::slice::from_ref(&v),
-                true,
-                crate::lockfile::reachable::Options::all(0),
+                crate::lockfile::reachable::Skip::Nothing,
+                crate::lockfile::reachable::Options::all(PackageID::ROOT),
             );
             let needed: Vec<PackageID> = orphaned
                 .iter()
                 .copied()
-                .filter(|&p| leads.is_set(p as usize))
+                .filter(|&p| leads.is_set(p))
                 .collect();
             if !needed.is_empty() {
-                pinned.set(i);
+                pinned.set(v);
                 kept.push((v, needed));
             }
         }
@@ -597,7 +598,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         }
     };
 
-    index_sort::sort_vec_by(&mut kept, |(a, _), (b, _)| {
+    index_sort::sort_slice_by(&mut kept, |(a, _), (b, _)| {
         order_by_name_then_version(lockfile, *a, *b)
     });
     let kept: Vec<Box<[u8]>> = kept
@@ -621,7 +622,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         .iter()
         .flatten()
         .copied()
-        .filter(|&id| initial.is_set(id as usize) && !live.is_set(id as usize))
+        .filter(|&id| initial.is_set(id) && !live.is_set(id))
         .collect();
     if removed.is_empty() {
         lockfile.buffers.resolutions = cur;
@@ -633,26 +634,25 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     }
 
     sort_by_name_then_version(lockfile, &mut removed);
-    let mut slot: Vec<u32> = vec![u32::MAX; pkg_res.len()];
+    let mut slot: IdVec<PackageID, Option<Position>> = IdVec::from_elem(None, pkg_res.len());
     for (i, &id) in removed.iter().enumerate() {
-        slot[id as usize] = i as u32;
+        slot[id] = Some(Position::new(i));
     }
     let mut targets: Vec<Vec<PackageID>> = vec![Vec::new(); removed.len()];
     let original = lockfile.buffers.resolutions.as_slice();
-    for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+    for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
         if !live.is_set(owner) {
             continue;
         }
-        for dep_id in slice.begin() as usize..slice.end() as usize {
-            let Some(&s) = slot.get(original[dep_id] as usize) else {
+        for dep_id in slice.ids() {
+            let Some(&Some(s)) = slot.get(original[dep_id]) else {
                 continue;
             };
-            if s == u32::MAX {
+            let Some(to) = cur[dep_id].get() else {
                 continue;
-            }
-            let to = cur[dep_id];
-            if !targets[s as usize].contains(&to) {
-                targets[s as usize].push(to);
+            };
+            if !to.is_in(&targets[s.index()]) {
+                targets[s.index()].push(to);
             }
         }
     }
@@ -662,28 +662,28 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
         .iter()
         .zip(&targets)
         .map(|(&id, moved_to)| {
-            let from_version = pkg_res[id as usize].npm().version;
+            let from_version = pkg_res[id].npm().version;
             let mut from: Vec<u8> = Vec::new();
             let _ = write!(from, "{}", from_version.fmt(buf));
             let mut survivors: Vec<PackageID> = moved_to.clone();
-            index_sort::sort_vec_by(&mut survivors, |&a, &b| {
-                pkg_res[a as usize]
+            index_sort::sort_slice_by(&mut survivors, |&a, &b| {
+                pkg_res[a]
                     .npm()
                     .version
-                    .order(pkg_res[b as usize].npm().version, buf, buf)
+                    .order(pkg_res[b].npm().version, buf, buf)
             });
             let mut to: Vec<u8> = Vec::new();
             for &c in &survivors {
                 if !to.is_empty() {
                     to.extend_from_slice(b", ");
                 }
-                let _ = write!(to, "{}", pkg_res[c as usize].npm().version.fmt(buf));
+                let _ = write!(to, "{}", pkg_res[c].npm().version.fmt(buf));
             }
             let downgrade = survivors
                 .last()
-                .is_some_and(|&c| pkg_res[c as usize].npm().version.major < from_version.major);
+                .is_some_and(|&c| pkg_res[c].npm().version.major < from_version.major);
             Row {
-                name: Box::from(names[id as usize].slice(buf)),
+                name: Box::from(names[id].slice(buf)),
                 from: from.into_boxed_slice(),
                 to: to.into_boxed_slice(),
                 downgrade,
@@ -760,15 +760,15 @@ fn version_under(
 // would cost a download.
 fn reachable(
     lockfile: &Lockfile,
-    resolutions: &[PackageID],
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     frozen_below: Option<PackageID>,
-) -> DynamicBitSet {
+) -> IdSet<PackageID> {
     crate::lockfile::reachable::packages(
         lockfile,
         resolutions,
         crate::lockfile::reachable::Options {
             bundled: frozen_below.is_none(),
-            ..crate::lockfile::reachable::Options::all(0)
+            ..crate::lockfile::reachable::Options::all(PackageID::ROOT)
         },
     )
 }
@@ -789,7 +789,7 @@ pub fn dedupe_before_install(
         }
         LoadResult::Err(cause) => {
             if !quiet {
-                cause.report(manager.log_mut());
+                cause.report(manager.log);
             }
             Global::exit(1);
         }
@@ -817,7 +817,7 @@ pub fn dedupe_before_install(
 
 fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Result<bool> {
     let quiet = manager.options.log_level == LogLevel::Silent;
-    let log = manager.log_mut();
+    let log = manager.log;
     let path: &[u8] = manager.root_package_json_path.as_bytes();
     let (source, json) =
         match manager
@@ -837,13 +837,15 @@ fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Re
     let mut lockfile = Lockfile::default();
     let mut root = Package::default();
     let mut resolver: () = ();
+    let (root_ctx, ctx) = manager.root_parse_context();
     if let Err(err) = root.parse_with_json(
         &mut lockfile,
-        manager,
+        ctx,
         log,
         &source,
         json,
         &mut resolver,
+        PackageKind::Main(root_ctx),
         Features::main(),
     ) {
         if !quiet {
@@ -1041,7 +1043,7 @@ pub fn dedupe_after_differ(manager: &mut PackageManager) {
 pub fn collapse_appended(manager: &mut PackageManager) {
     let lockfile = &mut *manager.lockfile;
     let frozen_below = lockfile.loaded_package_count;
-    if lockfile.packages.len() as PackageID <= frozen_below {
+    if lockfile.packages.items_resolution().next_id() <= frozen_below {
         return;
     }
     let report = dedupe_lockfile(lockfile, Some(frozen_below));

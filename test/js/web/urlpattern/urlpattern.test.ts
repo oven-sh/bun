@@ -370,6 +370,41 @@ describe("URLPattern", () => {
     expect([hostname, port, pathname, search, hash]).toEqual(expected);
   });
 
+  // https://urlpattern.spec.whatwg.org/#canonicalize-a-search and #canonicalize-a-hash:
+  // only the init loses its first "?" or "#", and a "#" does not end a search.
+  test.each([
+    ["search", "*\\?b", "*\\?b", "a?b", { "0": "a" }],
+    ["search", "?:q\\?b", ":q\\?b", "a?b", { q: "a" }],
+    ["search", "?\\?b", "\\?b", "?b", {}],
+    ["search", "a#b", "a%23b", "a%23b", {}],
+    ["search", "é#\u{1f600}#", "%C3%A9%23%F0%9F%98%80%23", "é%23\u{1f600}%23", {}],
+    ["search", "#", "%23", "%23", {}],
+    ["hash", ":a#:b", ":a#:b", "x#y", { a: "x", b: "y" }],
+    ["hash", "##b", "#b", "#b", {}],
+    ["hash", ":a#", ":a#", "x#", { a: "x" }],
+  ])("%s: the delimiter in %s", (component, text, pattern, input, groups) => {
+    const compiled = new URLPattern({ [component]: text });
+    const url = `https://example.com/${component === "search" ? "?" : "#"}${input}`;
+    expect({
+      pattern: compiled[component],
+      groups: compiled.exec(url)?.[component].groups,
+      withoutFirst: compiled.test(
+        `https://example.com/${component === "search" ? "?" : "#"}${input.replace(/%23|[?#]/, "")}`,
+      ),
+    }).toEqual({ pattern, groups, withoutFirst: false });
+  });
+
+  test.each([
+    [{ search: "?a\\?b" }, { search: "??a?b" }, false],
+    [{ search: "?a\\?b" }, { search: "?a?b" }, true],
+    [{ search: "a%23b" }, { search: "a#b" }, true],
+    [{ hash: "#a#b" }, { hash: "a#b" }, true],
+    [{ hash: "#a#b" }, { hash: "ab" }, false],
+    [{ protocol: "foo:" }, { protocol: "foo:" }, true],
+  ])("%j matches %j: %p", (pattern, input, expected) => {
+    expect(new URLPattern(pattern).test(input)).toBe(expected);
+  });
+
   test("a timeout ends the search for the protocol of a constructor string", async () => {
     // What is before each `:` is compiled, and is no protocol. To try them all takes minutes.
     const script = String.raw`

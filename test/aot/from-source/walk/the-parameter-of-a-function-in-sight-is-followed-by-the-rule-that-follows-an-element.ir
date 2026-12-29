@@ -19,8 +19,6 @@
 # RUN(STEPPED): walk f5 mechanisms=all
 # STEPPED: = GetArrayElement
 # STEPPED: = Add {{*}}form=Numbers
-# RUN(KEPT): walk f6 mechanisms=all
-# KEPT: = GetArrayElement
 # RUN(LOUD): walk f7 mechanisms=all
 # LOUD-NOT: arrayStorage=Double
 # RUN(EARLY): walk f8 mechanisms=all

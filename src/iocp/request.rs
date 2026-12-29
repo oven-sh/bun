@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr;
 use core::time::Duration;
-use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle as _, BorrowedHandle, OwnedHandle};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,6 +38,13 @@ impl Handle {
 
     pub fn raw(&self) -> HANDLE {
         ptr::with_exposed_provenance_mut(self.raw)
+    }
+}
+
+impl AsHandle for Handle {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        // SAFETY: the handle stays open until `self` is dropped.
+        unsafe { BorrowedHandle::borrow_raw(self.raw()) }
     }
 }
 
@@ -453,6 +460,8 @@ enum NotificationMethod {
     /// A packet is queued only for a request that returned `STATUS_PENDING`.
     Port,
     Event,
+    /// The file itself is signaled, as it is for any request without an event.
+    File,
 }
 
 const MAX_REQUEST_LEN: usize = i32::MAX as usize;
@@ -488,6 +497,7 @@ enum Operation {
     Read,
     Write,
     Listen,
+    FlushPipe,
     WaitForInstance,
     ReadChanges { filter: u32, is_recursive: bool },
 }
@@ -509,6 +519,11 @@ impl OverlappedFile {
     /// For a file that others may have a handle to.
     pub fn new_shared(port: &Rc<Port>, handle: Arc<Handle>) -> OverlappedFile {
         OverlappedFile::new(port, handle, NotificationMethod::Event)
+    }
+
+    /// For an unshared file with `SYNCHRONIZE` access and one request at a time, which passes the arguments of a synchronous call.
+    pub fn new_serial(port: &Rc<Port>, handle: Arc<Handle>) -> OverlappedFile {
+        OverlappedFile::new(port, handle, NotificationMethod::File)
     }
 
     fn new(
@@ -642,6 +657,23 @@ impl OverlappedFile {
         )
     }
 
+    /// `FlushFileBuffers` on a pipe: completes once the peer has read what was written.
+    pub fn flush_pipe(
+        &self,
+        done: impl FnOnce(Completion) + 'static,
+    ) -> Result<Request, Completion> {
+        let buffer = IoBuffer::Destination {
+            buffer: Vec::new(),
+            max_len: 0,
+        };
+        self.submit(
+            Operation::FlushPipe,
+            buffer,
+            SyncCompletion::Post,
+            Box::new(done),
+        )
+    }
+
     /// `WaitNamedPipeW`, on the root of the named pipe file system. `buffer` is a `FILE_PIPE_WAIT_FOR_BUFFER`.
     pub fn wait_for_instance(
         &self,
@@ -740,11 +772,17 @@ impl OverlappedFile {
         if port.is_shutdown() {
             return fail(NTSTATUS::CANCELLED);
         }
-        let event = if self.try_bind() {
+        let is_file_signaled = self.notification_method.get() == NotificationMethod::File;
+        let wait_target = if self.try_bind() {
             None
         } else {
-            match slot.notifier.prepare().and_then(|_| slot.event()) {
-                Ok(event) => Some(event),
+            match slot.notifier.prepare().and_then(|packet| match packet {
+                _ if !is_file_signaled => slot.event().map(AsHandle::as_handle),
+                Some(_) => Ok(self.handle.as_handle()),
+                // The versions of Wine without wait completion packets do not signal every kind of file.
+                None => Err(NTSTATUS::NOT_IMPLEMENTED),
+            }) {
+                Ok(target) => Some(target),
                 Err(status) => return fail(status),
             }
         };
@@ -753,7 +791,8 @@ impl OverlappedFile {
         let file = self.handle.raw();
         let status_block = slot.status.as_ptr();
         let null = ptr::null_mut();
-        let (event_handle, apc_context) = match event {
+        let (event_handle, apc_context) = match wait_target {
+            Some(_) if is_file_signaled => (null, null),
             Some(event) => (event.as_raw_handle(), null),
             None => (null, ptr::without_provenance_mut(token.to_raw())),
         };
@@ -784,15 +823,19 @@ impl OverlappedFile {
                     &0,
                     ptr::null(),
                 ),
-                Operation::Listen => {
+                Operation::Listen | Operation::FlushPipe => {
                     const FSCTL_PIPE_LISTEN: ULONG = 0x0011_0008;
+                    const FSCTL_PIPE_FLUSH: ULONG = 0x0011_8040;
                     ntdll::NtFsControlFile(
                         file,
                         event_handle,
                         null,
                         apc_context,
                         status_block,
-                        FSCTL_PIPE_LISTEN,
+                        match operation {
+                            Operation::Listen => FSCTL_PIPE_LISTEN,
+                            _ => FSCTL_PIPE_FLUSH,
+                        },
                         null,
                         0,
                         null,
@@ -834,20 +877,17 @@ impl OverlappedFile {
             return fail(status);
         }
 
-        let state = match event {
+        let state = match wait_target {
             _ if status != NTSTATUS::PENDING => State::Ready,
             None => State::PendingIo,
-            Some(event) => {
-                let target = event.as_handle();
-                match slot.notifier.associate(&port.shared, target, token) {
-                    Ok(()) => State::PendingIo,
-                    Err(_) => {
-                        sys::cancel_io(self.handle.raw(), &slot.status);
-                        sys::wait_for_object(event);
-                        State::Ready
-                    }
+            Some(target) => match slot.notifier.associate(&port.shared, target, token) {
+                Ok(()) => State::PendingIo,
+                Err(_) => {
+                    sys::cancel_io(self.handle.raw(), &slot.status);
+                    sys::wait_for_object(target);
+                    State::Ready
                 }
-            }
+            },
         };
         if state == State::Ready {
             let key = match operation {

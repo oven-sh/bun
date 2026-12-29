@@ -78,7 +78,7 @@ impl MemoryAccessor {
                 -2 => break,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
-                    let pid = crate::output::getpid();
+                    let pid = crate::ffi::getpid();
                     let local = libc::iovec {
                         iov_base: buf.as_mut_ptr().cast(),
                         iov_len: buf.len(),
@@ -217,17 +217,22 @@ fn is_valid_memory(address: usize) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FrameShape {
+    Record,
+    /// Nothing but the return address is on the stack.
+    Empty,
+    Sized(usize),
+}
+
 /// How the frame of ahead-of-time compiled code that a return address runs in is found.
 #[derive(Clone, Copy)]
 pub struct CompiledFrame {
-    has_frame_record: bool,
-    /// Nothing but the return address is on the stack.
-    is_empty: bool,
+    shape: FrameShape,
     /// Between the return address and what the caller had on the stack.
     bytes_above_return_address: usize,
     /// In code that the compiled functions share. The rest holds at the return addresses in it and nowhere else.
     is_in_stub: bool,
-    size: usize,
 }
 
 impl CompiledFrame {
@@ -238,11 +243,15 @@ impl CompiledFrame {
         }
         let bits = bits as usize;
         Some(CompiledFrame {
-            has_frame_record: bits & 1 != 0,
-            is_empty: bits & 2 != 0,
+            shape: if bits & 1 != 0 {
+                FrameShape::Record
+            } else if bits & 2 != 0 {
+                FrameShape::Empty
+            } else {
+                FrameShape::Sized(bits >> 16)
+            },
             bytes_above_return_address: if bits & 4 != 0 { 32 } else { 0 },
             is_in_stub: bits & 8 != 0,
-            size: bits >> 16,
         })
     }
 }
@@ -268,20 +277,17 @@ fn caller_of_compiled_frame(
     mut load: impl FnMut(usize) -> Option<usize>,
 ) -> Option<(usize, usize, usize)> {
     const WORD: usize = core::mem::size_of::<usize>();
-    let place_of_record = if frame.has_frame_record {
-        fp
-    } else if frame.is_empty {
-        sp.checked_sub(WORD)?
-    } else {
-        sp.checked_add(frame.size)?
+    let place_of_record = match frame.shape {
+        FrameShape::Record => fp,
+        FrameShape::Empty => sp.checked_sub(WORD)?,
+        FrameShape::Sized(size) => sp.checked_add(size)?,
     };
     if place_of_record % WORD != 0 || place_of_record.checked_add(WORD)? < sp {
         return None;
     }
-    let caller_fp = if frame.has_frame_record {
-        load(place_of_record)?
-    } else {
-        fp
+    let caller_fp = match frame.shape {
+        FrameShape::Record => load(place_of_record)?,
+        FrameShape::Empty | FrameShape::Sized(_) => fp,
     };
     let caller_pc = strip_return_address_signature(load(place_of_record.checked_add(WORD)?)?);
     let caller_sp = place_of_record.checked_add(2 * WORD + frame.bytes_above_return_address)?;
@@ -452,13 +458,29 @@ pub fn strip_return_address_signature(#[allow(unused_mut)] mut address: usize) -
     address
 }
 
+/// The return address that `next()` gave last and the stack pointer in the frame it runs in.
+#[derive(Clone, Copy)]
+struct Resumed {
+    pc: usize,
+    sp: usize,
+    /// It stands for the instruction that faulted.
+    is_at_fault: bool,
+}
+
+impl Resumed {
+    fn after_return(pc: usize, sp: usize) -> Resumed {
+        Resumed {
+            pc,
+            sp,
+            is_at_fault: false,
+        }
+    }
+}
+
 /// Walks the frame-pointer chain, and frames of compiled code by their tables.
 pub struct StackIterator {
     pub fp: usize,
-    /// The return address that `next()` gave last and the stack pointer in the frame it runs in.
-    returned_to: Option<(usize, usize)>,
-    /// `returned_to` stands for the instruction that faulted.
-    is_at_fault: bool,
+    returned_to: Option<Resumed>,
     ma: MemoryAccessor,
 }
 
@@ -485,7 +507,6 @@ impl StackIterator {
         StackIterator {
             fp,
             returned_to: None,
-            is_at_fault: false,
             ma: MemoryAccessor::INIT,
         }
     }
@@ -493,13 +514,17 @@ impl StackIterator {
     pub fn next(&mut self) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
         if HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
-            && let (true, Some((_, sp))) = (self.is_at_fault, self.returned_to)
+            && let Some(Resumed {
+                sp,
+                is_at_fault: true,
+                ..
+            }) = self.returned_to
         {
             return self.caller().or_else(|| {
                 let ma = &mut self.ma;
                 let (pc, sp, fp) = lowest_compiled_frame(sp, |address| ma.load_usize(address))?;
                 self.fp = fp;
-                self.returned_to = Some((pc, sp));
+                self.returned_to = Some(Resumed::after_return(pc, sp));
                 Some(pc)
             });
         }
@@ -507,8 +532,9 @@ impl StackIterator {
     }
 
     fn caller(&mut self) -> Option<usize> {
-        if let Some((pc, sp)) = self.returned_to {
-            let is_at_fault = core::mem::take(&mut self.is_at_fault);
+        if let Some(resumed) = &mut self.returned_to {
+            let is_at_fault = core::mem::take(&mut resumed.is_at_fault);
+            let Resumed { pc, sp, .. } = *resumed;
             if let Some(frame) = compiled_frame_at_return_address(pc) {
                 let ma = &mut self.ma;
                 #[cfg(target_arch = "x86_64")]
@@ -529,7 +555,7 @@ impl StackIterator {
                     })?,
                 };
                 self.fp = caller_fp;
-                self.returned_to = Some((caller_pc, caller_sp));
+                self.returned_to = Some(Resumed::after_return(caller_pc, caller_sp));
                 return Some(caller_pc);
             }
         }
@@ -544,7 +570,7 @@ impl StackIterator {
         // raise() has the id of the thread there, which every eighth time is aligned, and is an address in the image of a
         // compiled executable, which is loaded low.
         if HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
-            && self.returned_to.is_some_and(|(_, sp)| fp < sp)
+            && self.returned_to.is_some_and(|resumed| fp < resumed.sp)
         {
             return None;
         }
@@ -559,7 +585,7 @@ impl StackIterator {
         let new_pc =
             strip_return_address_signature(self.ma.load_usize(fp.checked_add(Self::PC_OFFSET)?)?);
 
-        self.returned_to = Some((
+        self.returned_to = Some(Resumed::after_return(
             new_pc,
             fp.checked_add(Self::PC_OFFSET + core::mem::size_of::<usize>())?,
         ));
@@ -640,14 +666,10 @@ pub(crate) fn capture_current(first_address: Option<usize>, out: &mut [usize]) -
 #[cfg(windows)]
 pub fn with_current_context<R>(run: impl FnOnce(usize, &bun_windows_sys::CONTEXT) -> R) -> R {
     unsafe extern "system" {
-        fn RtlCaptureContext(context: *mut bun_windows_sys::CONTEXT);
+        safe fn RtlCaptureContext(context: &mut bun_windows_sys::CONTEXT);
     }
-    let mut context = core::mem::MaybeUninit::<bun_windows_sys::CONTEXT>::zeroed();
-    // SAFETY: the pointer is valid for a write of a whole CONTEXT, which all-zero bytes are a value of
-    let context = unsafe {
-        RtlCaptureContext(context.as_mut_ptr());
-        context.assume_init()
-    };
+    let mut context = crate::ffi::zeroed();
+    RtlCaptureContext(&mut context);
     #[cfg(target_arch = "x86_64")]
     let pc = context.Rip;
     #[cfg(target_arch = "aarch64")]
@@ -669,10 +691,10 @@ pub fn capture_from_context(
     context: Option<&bun_windows_sys::CONTEXT>,
     out: &mut [usize],
 ) -> usize {
-    if out.is_empty() {
+    let Some(first) = out.first_mut() else {
         return 0;
-    }
-    out[0] = pc;
+    };
+    *first = pc;
     let mut n = 1usize;
     if let Some(context) = context {
         use bun_windows_sys::{UNW_FLAG_NHANDLER, ntdll};
@@ -703,7 +725,10 @@ pub fn capture_from_context(
             let rf = unsafe {
                 ntdll::RtlLookupFunctionEntry(control_pc, &mut image_base, core::ptr::null_mut())
             };
-            let compiled_frame = if rf.is_null() {
+            // The rows that compiled code has pass over its frames without a frame record.
+            let compiled_frame = if rf.is_null()
+                || HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
+            {
                 compiled_frame_at_return_address(control_pc as usize)
             } else {
                 None
@@ -820,8 +845,11 @@ pub fn capture_from_fault(
     out[0] = strip_return_address_signature(pc);
     let mut it = StackIterator::init(fp);
     if cfg!(target_arch = "x86_64") {
-        it.returned_to = Some((behind_pc, sp));
-        it.is_at_fault = true;
+        it.returned_to = Some(Resumed {
+            pc: behind_pc,
+            sp,
+            is_at_fault: true,
+        });
     }
     1 + walk(it, &mut out[1..])
 }

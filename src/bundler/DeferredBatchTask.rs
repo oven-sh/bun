@@ -49,7 +49,7 @@ impl DeferredBatch {
         let bv2 = unsafe { &*self.0 };
         // A cancelled pass rejects the promises. Not `graph.cancelled`: that flag is the bundle thread's.
         let rejected = bv2.completion.as_ref().is_some_and(|c| c.is_cancelled());
-        bv2.plugins_ref().expect("plugins").drain_deferred(rejected);
+        bv2.plugins().expect("plugins").drain_deferred(rejected);
         self.come_back();
     }
 

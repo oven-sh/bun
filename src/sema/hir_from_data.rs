@@ -24,6 +24,9 @@ pub enum DataModule<'a> {
         exports_keys: bool,
     },
     MarkedDefault(&'a DataValue<'a>),
+    Bytes {
+        base64: Atom,
+    },
     RuntimeRequire {
         specifier: Atom,
         loader_type: Option<Atom>,

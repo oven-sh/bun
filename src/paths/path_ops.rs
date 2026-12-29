@@ -769,7 +769,7 @@ impl<U: PathUnit, S: PathStyle> EditBuf<'_, U, S> {
         match root.kind {
             VolumeKind::Drive if root.is_absolute() => self.splice(0..0, &prefix),
             VolumeKind::Unc => {
-                self.splice(0..1, U::lit(b"UNC"));
+                self.splice(0..1, U::UNC);
                 self.splice(0..0, &prefix);
             }
             VolumeKind::Device => {
@@ -795,7 +795,7 @@ impl<U: PathUnit, S: PathStyle> EditBuf<'_, U, S> {
         let inner = S::without_leading_sep(&path[3..]);
         if S::is_absolute(inner) {
             self.splice(0..path.len() - inner.len(), &[]);
-        } else if let Some(share) = S::strip_prefix(inner, U::lit(b"UNC"))
+        } else if let Some(share) = S::strip_prefix(inner, U::UNC)
             && let Some(server) = Components::<S, U>::new(share).next()
             && !matches!(server, [c] if c.eq_ascii(b'.') || c.eq_ascii(b'?'))
         {

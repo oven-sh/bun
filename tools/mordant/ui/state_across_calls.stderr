@@ -1,0 +1,112 @@
+warning: item 1 of what `parse` returns is always `is_none()` of item 0
+  --> $DIR/state_across_calls.rs:94:8
+   |
+LL | pub fn parse(text: &str) -> (Option<u32>, bool) {
+   |        ^^^^^
+   |
+note: item 1 can be `true` from here
+  --> $DIR/state_across_calls.rs:97:19
+   |
+LL |         Err(_) => (None, true),
+   |                   ^^^^^^^^^^^^
+   = help: delete item 1 and call `is_none()` where it was read
+   = note: `#[warn(bool_beside_option)]` on by default
+
+warning: `is_dir` and `is_link` of `Entry` hold one state: `is_dir` and `is_link` are never both `true`
+  --> $DIR/state_across_calls.rs:9:5
+   |
+LL |     is_dir: bool,
+   |     ^^^^^^
+   |
+note: `is_dir` can be `true` from here
+  --> $DIR/state_across_calls.rs:25:17
+   |
+LL |       let entry = Entry {
+   |  _________________^
+LL | |         is_dir: kind == Kind::Dir,
+LL | |         is_link: matches!(kind, Kind::Link),
+LL | |     };
+   | |_____^
+note: `is_link` can be `true` from here
+  --> $DIR/state_across_calls.rs:25:17
+   |
+LL |       let entry = Entry {
+   |  _________________^
+LL | |         is_dir: kind == Kind::Dir,
+LL | |         is_link: matches!(kind, Kind::Link),
+LL | |     };
+   | |_____^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `is_dir`, `is_link`
+   = note: `#[warn(bool_cluster)]` on by default
+
+warning: `ended` and `failed` of `Stream` hold one state: `failed` is only `true` while `ended` is
+  --> $DIR/state_across_calls.rs:34:5
+   |
+LL |     ended: Cell<bool>,
+   |     ^^^^^
+   |
+note: `ended` can be `true` from here
+  --> $DIR/state_across_calls.rs:44:9
+   |
+LL |         self.ended.set(true);
+   |         ^^^^^^^^^^^^^^^^^^^^
+note: `failed` can be `true` from here
+  --> $DIR/state_across_calls.rs:49:9
+   |
+LL |         self.failed.set(true);
+   |         ^^^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `ended`, `ended` + `failed`
+
+warning: `last` of `Cursor` is a placeholder unless `is_ascii` is `false`, and only read then
+  --> $DIR/state_across_calls.rs:104:5
+   |
+LL |     last: usize,
+   |     ^^^^
+   |
+note: one of the reads of `last`
+  --> $DIR/state_across_calls.rs:118:49
+   |
+LL |         for (at, _) in text.char_indices().skip(self.last) {
+   |                                                 ^^^^^^^^^
+   = help: make `is_ascii` an enum that carries `last` in that case
+   = note: `#[warn(field_valid_only_when)]` on by default
+
+warning: `path` and `fd` in every call of `open` hold one state: exactly one of `path` and `fd` is `Some`
+  --> $DIR/state_across_calls.rs:76:9
+   |
+LL | fn open(path: Option<&str>, fd: Option<i32>) -> usize {
+   |         ^^^^
+   |
+note: `path` can be `Some` from here
+  --> $DIR/state_across_calls.rs:81:5
+   |
+LL |     open(Some(path), None) + open(None, Some(fd))
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+note: `fd` can be `Some` from here
+  --> $DIR/state_across_calls.rs:81:30
+   |
+LL |     open(Some(path), None) + open(None, Some(fd))
+   |                              ^^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `path`, `fd`
+   = note: `#[warn(options_as_enum)]` on by default
+
+warning: `_` and `_` in every call of `paint` hold one state: exactly one of `_` and `_` is `Some`
+  --> $DIR/state_across_calls.rs:152:10
+   |
+LL | fn paint(_: Option<u8>, _: Option<u16>) {}
+   |          ^
+   |
+note: `_` can be `Some` from here
+  --> $DIR/state_across_calls.rs:155:5
+   |
+LL |     paint(Some(1), None);
+   |     ^^^^^^^^^^^^^^^^^^^^
+note: `_` can be `Some` from here
+  --> $DIR/state_across_calls.rs:156:5
+   |
+LL |     paint(None, Some(1));
+   |     ^^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `_`, `_`
+
+warning: 6 warnings emitted
+

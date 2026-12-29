@@ -13,4 +13,4 @@
 # CHECK-NOT: deferred g1 made-by
 # CHECK-NOT: deferred g2 made-by
 # RUN(LATER): plan deferred mechanisms=all
-# LATER: deferred g3 made-by f0 {{*}} Data mark=null
+# LATER: deferred g3 made-by f0 {{*}} Data mark=absent

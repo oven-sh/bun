@@ -17,8 +17,8 @@ use crate::lower::member::{Holder, PropertyName, Reference};
 use crate::lower::scope::{BindingForm, BindingRef, Storage};
 use crate::lower::{FileLowering, FunctionLowering, member, module};
 use crate::modules::{
-    DescribedPart, ImportBinding, Member, ModuleRef, Shape, Site, SyntheticExportId, View,
-    WrittenDescriptor, find_arguments_of_assign, find_literal_exported_under_name,
+    DescribedPart, ImportBinding, KnownMarker, Member, ModuleRef, Shape, Site, SyntheticExportId,
+    View, WrittenDescriptor, find_arguments_of_assign, find_literal_exported_under_name,
     find_parts_of_object,
 };
 
@@ -120,6 +120,21 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    pub(in crate::lower) fn passes_namespace_to(&self, access: ExprId) -> bool {
+        match self.inputs.modules.member_binding(self.file, access) {
+            Some(ImportBinding::Variable(called)) => self.inputs.modules.is_given_namespace(called),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub(in crate::lower) fn is_awaited_import(&self, expression: ExprId) -> bool {
+        matches!(
+            self.hir[self.skip_type_syntax(expression)].kind,
+            ExprKind::Await(_)
+        )
+    }
+
     pub(in crate::lower) fn find_destructured_module(&self, source: ExprId) -> Option<ModuleRef> {
         let source = self.skip_type_syntax(source);
         let modules = self.inputs.modules;
@@ -199,7 +214,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         name: Atom,
     ) -> Option<ValueId> {
         let modules = self.file.inputs.modules;
-        if name == known::default && modules.marker_for_imports(module) != Some(true) {
+        if name == known::default
+            && modules.marker_for_imports(module) != Some(KnownMarker::Present)
+        {
             return emit_module_value(self, module);
         }
         self.read_named_export(module, name)
@@ -211,12 +228,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         name: Atom,
     ) -> Option<ValueId> {
         let modules = self.file.inputs.modules;
-        let is_module_value = name == known::default && modules.marker(module) != Some(true);
+        let is_module_value =
+            name == known::default && modules.marker(module) != Some(KnownMarker::Present);
         let returned = modules.commonjs().member_behind_getter(module, name);
         let Some(Member::Binding(symbol)) = returned.filter(|_| !is_module_value) else {
             let value = self.read_imported_name(module, name)?;
             let may_be_missing = name == known::default
-                && modules.marker_for_imports(module) == Some(true)
+                && modules.marker_for_imports(module) == Some(KnownMarker::Present)
                 && !modules.commonjs().has_names(module);
             return Some(match may_be_missing {
                 true => self.put_module_in_place_of_missing_default(module, value),
@@ -340,7 +358,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             root = self.file.skip_type_syntax(object);
             first_key = Some(key);
         }
-        if let ExprKind::Call(_) = hir[root].kind {
+        if let ExprKind::Call(_) | ExprKind::Await(_) = hir[root].kind {
             self.lower_expression_for_effect(root);
             return None;
         }
@@ -934,12 +952,12 @@ fn emit_member_read(
             if symbol.file == lowering.file.file {
                 lowering.get_binding(Binding::Symbol(symbol.id), name)
             } else {
-                let name = lowering.file.intern_atom(name);
+                let name = lowering.file.intern_name_of_variable(symbol, name);
                 lowering.emit_exported_variable_read(symbol, name, None)
             }
         }
-        Member::Undefined | Member::Marker(false) => lowering.builder.undefined(),
-        Member::Marker(true) => lowering.builder.boolean(true),
+        Member::Undefined | Member::Marker(KnownMarker::Absent) => lowering.builder.undefined(),
+        Member::Marker(KnownMarker::Present) => lowering.builder.boolean(true),
         Member::OnObject => return None,
     })
 }
@@ -955,25 +973,27 @@ pub(in crate::lower) fn lower_export_reference(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     access: ExprId,
 ) -> Option<Reference> {
-    let Some(member) = find_bound_member(lowering.file, access) else {
-        return lowering.lower_module_exports_reference(access);
-    };
-    let holder = lowering.lower_root(access);
-    Some(match member {
-        Member::Variable(export) => {
-            let key = VariableKey::SyntheticExport(export);
-            let variable = lowering.file.ensure_variable(key);
-            Reference::ModuleVariable { variable, holder }
-        }
-        Member::Undefined | Member::Marker(_) => Reference::Discarded { holder },
-        Member::Copy(_) | Member::Binding(_) => {
+    let file = &*lowering.file;
+    let export = match file.inputs.modules.member(file.file, access) {
+        None | Some(Member::OnObject) => return lowering.lower_module_exports_reference(access),
+        Some(Member::Variable(export)) => Some(export),
+        Some(Member::Undefined | Member::Marker(_)) => None,
+        Some(Member::Copy(_) | Member::Binding(_)) => {
             debug_assert!(
                 false,
                 "no store is bound to a copy or to a binding of the module"
             );
-            Reference::Discarded { holder }
+            None
         }
-        Member::OnObject => unreachable!("find_bound_member leaves it to the object"),
+    };
+    let holder = lowering.lower_root(access);
+    Some(match export {
+        Some(export) => {
+            let key = VariableKey::SyntheticExport(export);
+            let variable = lowering.file.ensure_variable(key);
+            Reference::ModuleVariable { variable, holder }
+        }
+        None => Reference::Discarded { holder },
     })
 }
 

@@ -780,7 +780,7 @@ impl FontProperty {
 }
 
 #[derive(Default)]
-pub struct FontHandler<'bump> {
+struct FontLonghands<'bump> {
     family: Option<Vec<FontFamily<'bump>>>,
     size: Option<FontSize>,
     style: Option<FontStyle>,
@@ -788,10 +788,18 @@ pub struct FontHandler<'bump> {
     stretch: Option<FontStretch>,
     line_height: Option<LineHeight>,
     variant_caps: Option<FontVariantCaps>,
-    flushed_properties: FontProperty,
+}
+
+enum HeldFont<'bump> {
+    Longhands(FontLonghands<'bump>),
     /// `flush` writes `font` only if the rule did: it also resets longhands with no field here.
-    has_shorthand: bool,
-    has_any: bool,
+    Shorthand(Font<'bump>),
+}
+
+#[derive(Default)]
+pub struct FontHandler<'bump> {
+    held: Option<HeldFont<'bump>>,
+    flushed_properties: FontProperty,
 }
 
 impl<'bump> FontHandler<'bump> {
@@ -810,8 +818,12 @@ impl<'bump> FontHandler<'bump> {
         // for property_helper / flush_helper / push.
         macro_rules! flush_helper {
             ($this:expr, $field:ident, $val:expr) => {{
-                if $this.$field.is_some()
-                    && !crate::generic::eql($this.$field.as_ref().unwrap(), $val)
+                let held = match &$this.held {
+                    Some(HeldFont::Longhands(longhands)) => longhands.$field.as_ref(),
+                    Some(HeldFont::Shorthand(font)) => Some(&font.$field),
+                    None => None,
+                };
+                if held.is_some_and(|held| !crate::generic::eql(held, $val))
                     && context.targets.browsers.is_some()
                     && !crate::generic::is_compatible(
                         $val,
@@ -826,8 +838,14 @@ impl<'bump> FontHandler<'bump> {
         macro_rules! property_helper {
             ($this:expr, $field:ident, $val:expr) => {{
                 flush_helper!($this, $field, $val);
-                $this.$field = Some(crate::generic::deep_clone($val, arena));
-                $this.has_any = true;
+                let val = crate::generic::deep_clone($val, arena);
+                match $this
+                    .held
+                    .get_or_insert_with(|| HeldFont::Longhands(FontLonghands::default()))
+                {
+                    HeldFont::Longhands(longhands) => longhands.$field = Some(val),
+                    HeldFont::Shorthand(font) => font.$field = val,
+                }
             }};
         }
 
@@ -848,15 +866,15 @@ impl<'bump> FontHandler<'bump> {
                 flush_helper!(self, line_height, &val.line_height);
                 flush_helper!(self, variant_caps, &val.variant_caps);
 
-                self.family = Some(crate::generic::deep_clone(&val.family, arena));
-                self.size = Some(val.size.clone());
-                self.style = Some(val.style);
-                self.weight = Some(val.weight.clone());
-                self.stretch = Some(val.stretch);
-                self.line_height = Some(val.line_height.clone());
-                self.variant_caps = Some(val.variant_caps);
-                self.has_shorthand = true;
-                self.has_any = true;
+                self.held = Some(HeldFont::Shorthand(Font {
+                    family: crate::generic::deep_clone(&val.family, arena),
+                    size: val.size.clone(),
+                    style: val.style,
+                    weight: val.weight.clone(),
+                    stretch: val.stretch,
+                    line_height: val.line_height.clone(),
+                    variant_caps: val.variant_caps,
+                }));
                 // TODO: reset other properties
             }
             Property::Unparsed(val) => {
@@ -871,7 +889,7 @@ impl<'bump> FontHandler<'bump> {
             }
             Property::Custom(val) => {
                 // `font` resets `font-kerning` and the like, so they stay behind a buffered `font`.
-                if self.has_shorthand
+                if matches!(self.held, Some(HeldFont::Shorthand(_)))
                     && bun_core::strings::starts_with_case_insensitive_ascii(
                         crate::VendorPrefix::strip_from(val.name.as_str()).1,
                         b"font-",
@@ -914,101 +932,84 @@ impl<'bump> FontHandler<'bump> {
             }};
         }
 
-        if !self.has_any {
+        let Some(mut held) = self.held.take() else {
             return;
-        }
+        };
 
-        self.has_any = false;
-        let has_shorthand = core::mem::take(&mut self.has_shorthand);
-
-        let mut family: Option<Vec<FontFamily>> = self.family.take();
-        if !self.flushed_properties.contains(FontProperty::FONT_FAMILY) {
-            family = compatible_font_family(
-                family,
-                !context
-                    .targets
-                    .should_compile_same(Feature::FontFamilySystemUi),
-            );
-        }
-
-        let size: Option<FontSize> = self.size.take();
-        let style: Option<FontStyle> = self.style.take();
-        let weight: Option<FontWeight> = self.weight.take();
-        let stretch: Option<FontStretch> = self.stretch.take();
-        let line_height: Option<LineHeight> = self.line_height.take();
-        let variant_caps: Option<FontVariantCaps> = self.variant_caps.take();
-
-        if let (Some(_), Some(_), Some(_), Some(_), Some(_), Some(_), Some(variant_caps_v)) = (
-            family.as_ref(),
-            size.as_ref(),
-            style.as_ref(),
-            weight.as_ref(),
-            stretch.as_ref(),
-            line_height.as_ref(),
-            variant_caps.as_ref(),
-        ) && has_shorthand
+        let family = match &mut held {
+            HeldFont::Longhands(longhands) => longhands.family.as_mut(),
+            HeldFont::Shorthand(font) => Some(&mut font.family),
+        };
+        if let Some(family) = family
+            && !self.flushed_properties.contains(FontProperty::FONT_FAMILY)
+            && context
+                .targets
+                .should_compile_same(Feature::FontFamilySystemUi)
         {
-            let caps = *variant_caps_v;
-            let stretch = stretch.unwrap();
-            let is_keyword = matches!(stretch, FontStretch::Keyword(_));
-            push_prop!(
-                Font,
-                Font {
-                    family: family.unwrap(),
-                    size: size.unwrap(),
-                    style: style.unwrap(),
-                    weight: weight.unwrap(),
-                    stretch: if is_keyword {
-                        stretch
-                    } else {
-                        FontStretch::default()
-                    },
-                    line_height: line_height.unwrap(),
-                    variant_caps: if caps.is_css2() {
-                        caps
-                    } else {
-                        FontVariantCaps::default()
-                    },
+            add_system_fonts(family);
+        }
+
+        match held {
+            HeldFont::Shorthand(font) => {
+                let caps = font.variant_caps;
+                let stretch = font.stretch;
+                let is_keyword = matches!(stretch, FontStretch::Keyword(_));
+                push_prop!(
+                    Font,
+                    Font {
+                        stretch: if is_keyword {
+                            stretch
+                        } else {
+                            FontStretch::default()
+                        },
+                        variant_caps: if caps.is_css2() {
+                            caps
+                        } else {
+                            FontVariantCaps::default()
+                        },
+                        ..font
+                    }
+                );
+
+                // The `font` property only accepts CSS 2.1 values for font-variant caps.
+                // If we have a CSS 3+ value, we need to add a separate property.
+                if !caps.is_css2() {
+                    push_prop!(FontVariantCaps, FONT_VARIANT_CAPS, caps);
                 }
-            );
 
-            // The `font` property only accepts CSS 2.1 values for font-variant caps.
-            // If we have a CSS 3+ value, we need to add a separate property.
-            if !caps.is_css2() {
-                push_prop!(FontVariantCaps, FONT_VARIANT_CAPS, caps);
+                // Nor does it accept a percentage for font-stretch.
+                if !is_keyword {
+                    push_prop!(FontStretch, FONT_STRETCH, stretch);
+                }
             }
+            HeldFont::Longhands(longhands) => {
+                if let Some(val) = longhands.family {
+                    push_prop!(FontFamily, FONT_FAMILY, val);
+                }
 
-            // Nor does it accept a percentage for font-stretch.
-            if !is_keyword {
-                push_prop!(FontStretch, FONT_STRETCH, stretch);
-            }
-        } else {
-            if let Some(val) = family {
-                push_prop!(FontFamily, FONT_FAMILY, val);
-            }
+                if let Some(val) = longhands.size {
+                    push_prop!(FontSize, FONT_SIZE, val);
+                }
 
-            if let Some(val) = size {
-                push_prop!(FontSize, FONT_SIZE, val);
-            }
+                if let Some(val) = longhands.style {
+                    push_prop!(FontStyle, FONT_STYLE, val);
+                }
 
-            if let Some(val) = style {
-                push_prop!(FontStyle, FONT_STYLE, val);
-            }
+                if let Some(val) = longhands.variant_caps {
+                    push_prop!(FontVariantCaps, FONT_VARIANT_CAPS, val);
+                }
 
-            if let Some(val) = variant_caps {
-                push_prop!(FontVariantCaps, FONT_VARIANT_CAPS, val);
-            }
+                if let Some(val) = longhands.weight {
+                    push_prop!(FontWeight, FONT_WEIGHT, val);
+                }
 
-            if let Some(val) = weight {
-                push_prop!(FontWeight, FONT_WEIGHT, val);
-            }
+                if let Some(val) = longhands.stretch {
+                    push_prop!(FontStretch, FONT_STRETCH, val);
+                }
 
-            if let Some(val) = stretch {
-                push_prop!(FontStretch, FONT_STRETCH, val);
-            }
-
-            if let Some(val) = line_height {
-                push_prop!(LineHeight, LINE_HEIGHT, val);
+                if let Some(val) = longhands.line_height {
+                    push_prop!(LineHeight, LINE_HEIGHT, val);
+                }
             }
         }
     }
@@ -1032,40 +1033,28 @@ const DEFAULT_SYSTEM_FONTS: &[&[u8]] = &[
 ];
 
 #[inline]
-fn compatible_font_family(
-    _family: Option<Vec<FontFamily<'_>>>,
-    is_supported: bool,
-) -> Option<Vec<FontFamily<'_>>> {
-    let mut family = _family;
-    if is_supported {
-        return family;
-    }
-
-    if let Some(families) = family.as_mut() {
-        // Iterating the slice while inserting into `families` mid-loop would
-        // alias the &mut needed for `insert` (and `insert` may reallocate,
-        // invalidating the iterator).
-        // Capture the system-ui index first, drop the borrow, then
-        // perform the inserts using the captured index.
-        if let Some(i) = families.slice_const().iter().position(is_system_ui) {
-            let mut at = i + 1;
-            for name in DEFAULT_SYSTEM_FONTS {
-                let fallback = FontFamily::FamilyName(*name);
-                // A fallback the list already names is not added a second time.
-                match families.slice_const().iter().position(|f| *f == fallback) {
-                    Some(j) if j < i => continue,
-                    Some(j) => {
-                        let _ = families.ordered_remove(j);
-                    }
-                    None => {}
+fn add_system_fonts(families: &mut Vec<FontFamily<'_>>) {
+    // Iterating the slice while inserting into `families` mid-loop would
+    // alias the &mut needed for `insert` (and `insert` may reallocate,
+    // invalidating the iterator).
+    // Capture the system-ui index first, drop the borrow, then
+    // perform the inserts using the captured index.
+    if let Some(i) = families.slice_const().iter().position(is_system_ui) {
+        let mut at = i + 1;
+        for name in DEFAULT_SYSTEM_FONTS {
+            let fallback = FontFamily::FamilyName(*name);
+            // A fallback the list already names is not added a second time.
+            match families.slice_const().iter().position(|f| *f == fallback) {
+                Some(j) if j < i => continue,
+                Some(j) => {
+                    let _ = families.ordered_remove(j);
                 }
-                families.insert(at, fallback);
-                at += 1;
+                None => {}
             }
+            families.insert(at, fallback);
+            at += 1;
         }
     }
-
-    family
 }
 
 #[inline]

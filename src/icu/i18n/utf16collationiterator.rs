@@ -7,7 +7,7 @@ use crate::common::slice_ext::SliceExt;
 use crate::common::utf16;
 use crate::common::utypes::*;
 use crate::i18n::collationdata::CollationData;
-use crate::i18n::collationfcd::{self, CacheLookup, SegmentCache};
+use crate::i18n::collationfcd::{self, CacheLookup, Direction, SegmentCache};
 use crate::i18n::collationiterator::{BufferId, INPUT_BUFFER, Text};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,9 @@ impl<'a> FcdUtf16Text<'a> {
     /// Enters the segment that starts at `pos`.
     fn next_segment(&mut self) -> Result<(), UErrorCode> {
         let from = self.pos;
-        let cached = self.cache.lookup(&mut self.normalized, from, false);
+        let cached = self
+            .cache
+            .lookup(&mut self.normalized, from, Direction::Forward);
         match cached.map_or_else(|| self.check_forward(), Ok)? {
             CacheLookup::Passed(limit) => (self.segment_limit, self.limit) = (limit, limit),
             CacheLookup::Decomposed(start, limit) => {
@@ -138,21 +140,23 @@ impl<'a> FcdUtf16Text<'a> {
                 while p != raw.len() && get_fcd16(utf16::next(raw, &mut p)) > 0xff {
                     q = p;
                 }
-                return self.normalize(from, q, false);
+                return self.normalize(from, q, Direction::Forward);
             }
             prev_cc = fcd16 as u8;
             if p == raw.len() || prev_cc == 0 {
                 break p;
             }
         };
-        self.cache.insert_passed(from, limit, false);
+        self.cache.insert_passed(from, limit, Direction::Forward);
         Ok(CacheLookup::Passed(limit))
     }
 
     /// Enters the segment that ends at `pos`.
     fn previous_segment(&mut self) -> Result<(), UErrorCode> {
         let from = self.pos;
-        let cached = self.cache.lookup(&mut self.normalized, from, true);
+        let cached = self
+            .cache
+            .lookup(&mut self.normalized, from, Direction::Backward);
         match cached.map_or_else(|| self.check_backward(), Ok)? {
             CacheLookup::Passed(start) => (self.segment_start, self.start) = (start, start),
             CacheLookup::Decomposed(start, limit) => {
@@ -184,14 +188,14 @@ impl<'a> FcdUtf16Text<'a> {
                         q = p;
                     }
                 }
-                return self.normalize(q, from, true);
+                return self.normalize(q, from, Direction::Backward);
             }
             next_cc = (fcd16 >> 8) as u8;
             if p == 0 || next_cc == 0 {
                 break p;
             }
         };
-        self.cache.insert_passed(from, start, true);
+        self.cache.insert_passed(from, start, Direction::Backward);
         Ok(CacheLookup::Passed(start))
     }
 
@@ -199,7 +203,7 @@ impl<'a> FcdUtf16Text<'a> {
         &mut self,
         start: usize,
         limit: usize,
-        is_backward: bool,
+        direction: Direction,
     ) -> Result<CacheLookup, UErrorCode> {
         self.cache.save_current(&mut self.normalized, limit - start);
         let segment = self.raw.slice(start..limit);
@@ -211,7 +215,7 @@ impl<'a> FcdUtf16Text<'a> {
         } else {
             get_nfd_instance().normalize(segment, &mut self.normalized)?;
         }
-        self.cache.insert_decomposed(start, limit, is_backward);
+        self.cache.insert_decomposed(start, limit, direction);
         Ok(CacheLookup::Decomposed(start, limit))
     }
 

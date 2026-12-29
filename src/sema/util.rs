@@ -3,13 +3,15 @@
 mod helpers;
 pub mod memory;
 
-pub use helpers::{InParallel, has_helpers, lend_helpers, prefault, with_helpers};
+pub use bun_alloc::prefault;
+pub use helpers::{InParallel, has_helpers, lend_helpers, with_helpers};
+pub(crate) use memory::out_of_bounds;
 pub use memory::{AppendVec, LocalVec, SmallLocalVec};
 
 use crate::table::Alloc;
-use bun_collections::index_sort;
-use bun_threading::Guarded;
-use memory::{Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all};
+use memory::{
+    AppendVecInRuns, Count, Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all,
+};
 use smallvec::{SmallVec, smallvec};
 use std::alloc::{Allocator, Global};
 use std::hash::Hasher;
@@ -22,65 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// small integers and short tuples of them. Nothing may depend on a map's or a set's iteration order.
 pub use rustc_hash::{FxBuildHasher as FxBuild, FxHashMap, FxHashSet, FxHasher};
 
-/// Slice sorts that are compiled once for the whole program. The standard library's sorts are compiled once per type
-/// and closure, at several KB each. These cost an index list and a call per comparison, so don't use them on hot paths.
-pub trait SharedSort<T> {
-    fn shared_sort(&mut self)
-    where
-        T: Ord;
-    fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering);
-    fn shared_sort_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-    fn shared_sort_by_cached_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-    fn shared_sort_unstable(&mut self)
-    where
-        T: Ord;
-    fn shared_sort_unstable_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering);
-    fn shared_sort_unstable_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-}
-
-impl<T> SharedSort<T> for [T] {
-    fn shared_sort(&mut self)
-    where
-        T: Ord,
-    {
-        index_sort::sort_slice_by(self, T::cmp);
-    }
-
-    /// Some of TypeScript's comparisons aren't total orders, and the standard library's sorts may panic on those. The
-    /// checker follows the Go version of TypeScript, and with a comparison like that only Go's own stable sort
-    /// algorithm produces the same order.
-    fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering) {
-        index_sort::go_stable_sort_slice_by(self, compare);
-    }
-
-    fn shared_sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K) {
-        index_sort::sort_slice_by(self, |a, b| key(a).cmp(&key(b)));
-    }
-
-    fn shared_sort_by_cached_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K) {
-        let keys: Vec<K> = self.iter().map(key).collect();
-        let mut order = index_sort::identity(self.len());
-        index_sort::sort_indices(&mut order, &mut |a, b| {
-            keys[a as usize].cmp(&keys[b as usize])
-        });
-        index_sort::apply_permutation_in_place(self, &mut order);
-    }
-
-    fn shared_sort_unstable(&mut self)
-    where
-        T: Ord,
-    {
-        index_sort::sort_slice_unstable_by(self, T::cmp);
-    }
-
-    fn shared_sort_unstable_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering) {
-        index_sort::sort_slice_unstable_by(self, compare);
-    }
-
-    fn shared_sort_unstable_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K) {
-        index_sort::sort_slice_unstable_by(self, |a, b| key(a).cmp(&key(b)));
-    }
-}
+pub use bun_sort::SharedSort;
 
 #[inline(always)]
 pub fn fx_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
@@ -89,27 +33,8 @@ pub fn fx_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
     h.finish()
 }
 
-/// Returns the numbers below `count` in the order of their decimal text: 0, 1, 10, 100, 11, .., 2, 20, ..
-/// It compares no strings, so it's linear.
-pub fn in_order_of_decimal_text(count: usize) -> impl Iterator<Item = usize> {
-    let mut next = (count > 0).then_some(0);
-    std::iter::from_fn(move || {
-        let current = next?;
-        next = if current == 0 {
-            (count > 1).then_some(1)
-        } else if current * 10 < count {
-            Some(current * 10)
-        } else {
-            // The next number with the same digits in front, or with fewer of them.
-            let mut prefix = current;
-            while prefix % 10 == 9 || prefix + 1 >= count {
-                prefix /= 10;
-            }
-            (prefix > 0).then_some(prefix + 1)
-        };
-        Some(current)
-    })
-}
+/// The length from which `is_listed` keeps its set up to date.
+pub(crate) const LONG_LIST: usize = 16;
 
 /// True if `list` has `entry`. Whoever gets `false` adds `entry` to `list`. `listed` starts empty, belongs to `list`, and
 /// answers once the list has more than a few entries.
@@ -118,13 +43,20 @@ pub fn is_listed<T: Copy + Eq + std::hash::Hash>(
     listed: &mut FxHashSet<T>,
     entry: T,
 ) -> bool {
-    if list.len() < 16 {
+    if list.len() < LONG_LIST {
         return list.contains(&entry);
     }
     if listed.is_empty() {
         listed.extend(list.iter().copied());
     }
     !listed.insert(entry)
+}
+
+/// The value of `key` in `list`, which is sorted by key.
+#[inline]
+pub fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
+    let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
+    Some(list[index].1)
 }
 
 /// Numbers each key that occurs more than once: 0, 1, .. in order of first occurrence.
@@ -145,6 +77,76 @@ pub fn number_repeated<K: Copy + Eq + std::hash::Hash>(keys: &[K]) -> FxHashMap<
         }
     }
     numbers
+}
+
+/// `orderedSet`: a set that keeps its keys in the order they were added. Up to `FEW` keys are searched one by one. Beyond
+/// that a hash map finds them, so adding `n` keys is never `n * n` steps. tsgo builds an intersection in one. Here it also
+/// replaces the symbol table that makes type parameters with the same name one symbol.
+pub(crate) struct OrderedSet<K> {
+    /// `values`
+    keys: SmallVec<[K; OrderedSet::<()>::FEW]>,
+    /// `valuesByKey`, with the index of each key in `keys`. Empty while there are at most `FEW` keys.
+    indexes: FxHashMap<K, u32>,
+}
+
+impl<K> OrderedSet<K> {
+    /// `orderedSetMapThreshold`
+    const FEW: usize = 16;
+
+    pub(crate) fn into_keys(self) -> SmallVec<[K; OrderedSet::<()>::FEW]> {
+        self.keys
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl<K> Default for OrderedSet<K> {
+    fn default() -> Self {
+        OrderedSet {
+            keys: SmallVec::new(),
+            indexes: FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> OrderedSet<K> {
+    /// Returns how many keys were added before `key`, or `None` if it isn't in the set.
+    #[inline]
+    pub(crate) fn index_of(&self, key: K) -> Option<usize> {
+        match self.indexes.is_empty() {
+            true => self.keys.iter().position(|&known| known == key),
+            false => {
+                cold_path();
+                self.indexes.get(&key).map(|&index| index as usize)
+            }
+        }
+    }
+
+    /// Returns `index_of(key)`, and true if this call added the key.
+    #[inline]
+    pub(crate) fn insert_full(&mut self, key: K) -> (usize, bool) {
+        if let Some(index) = self.index_of(key) {
+            return (index, false);
+        }
+        let index = self.keys.len();
+        self.keys.push(key);
+        if index == Self::FEW {
+            cold_path();
+            self.indexes.extend(self.keys.iter().copied().zip(0..));
+        } else if index > Self::FEW {
+            cold_path();
+            self.indexes.insert(key, index as u32);
+        }
+        (index, true)
+    }
+
+    /// Returns true if this call added the key.
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K) -> bool {
+        self.insert_full(key).1
+    }
 }
 
 /// A bit set of positions in a list. Methods that combine two sets expect both to be for lists of the same length. Sets
@@ -204,7 +206,8 @@ impl PositionSet {
 #[derive(Clone, Debug)]
 pub enum List<'p, T> {
     Permanent(&'p [T]),
-    Own(Vec<T>),
+    /// Its items are behind one pointer, as those of `Shared` are. A `Vec` would take more code to drop.
+    Own(Arc<Vec<T>>),
     Shared(Arc<Vec<T>>),
     One(T),
 }
@@ -215,15 +218,19 @@ impl<T> std::ops::Deref for List<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             List::Permanent(borrowed) => borrowed,
-            List::Own(own) => {
-                cold_path();
-                own
-            }
-            List::Shared(shared) => {
-                cold_path();
-                shared
-            }
             List::One(one) => std::slice::from_ref(one),
+            List::Own(_) | List::Shared(_) => self.heap_items(),
+        }
+    }
+}
+
+impl<T> List<'_, T> {
+    #[cold]
+    #[inline(never)]
+    fn heap_items(&self) -> &[T] {
+        match self {
+            List::Own(items) | List::Shared(items) => items,
+            List::Permanent(_) | List::One(_) => &[],
         }
     }
 }
@@ -233,8 +240,7 @@ impl<T: Clone> List<'_, T> {
     pub fn into_vec(self) -> Vec<T> {
         match self {
             List::Permanent(borrowed) => borrowed.to_vec(),
-            List::Own(own) => own,
-            List::Shared(shared) => Arc::unwrap_or_clone(shared),
+            List::Own(items) | List::Shared(items) => Arc::unwrap_or_clone(items),
             List::One(one) => vec![one],
         }
     }
@@ -250,7 +256,7 @@ impl<T> Default for List<'_, T> {
 impl<T> From<Vec<T>> for List<'_, T> {
     #[inline]
     fn from(own: Vec<T>) -> Self {
-        List::Own(own)
+        List::Own(Arc::new(own))
     }
 }
 
@@ -259,8 +265,7 @@ impl<T: Clone> From<List<'_, T>> for Box<[T]> {
     fn from(list: List<'_, T>) -> Self {
         match list {
             List::Permanent(borrowed) => borrowed.into(),
-            List::Own(own) => own.into(),
-            List::Shared(shared) => shared.as_slice().into(),
+            List::Own(items) | List::Shared(items) => items.as_slice().into(),
             List::One(one) => Box::new([one]),
         }
     }
@@ -358,7 +363,7 @@ pub(crate) fn slot_value(spread: u64, index: u32) -> u64 {
 /// with the index of the entry that `is_match` accepts among those with hash `spread`. If there isn't
 /// one, returns `Err` with the free slot that ended the search, which is where that entry would be
 /// inserted.
-#[inline]
+#[inline(always)]
 pub(crate) fn search<P: Placement>(
     len: usize,
     spread: u64,
@@ -431,7 +436,7 @@ impl<P: Placement, A: Allocator + Clone, S: Series<AtomicU64, A>> Slots<P, A, S>
 
     /// Returns the index of the entry that `is_match` accepts among those in `shard` with hash `spread`. `order` must
     /// be `Acquire` if another thread may be inserting.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn find(
         &self,
         shard: usize,
@@ -502,7 +507,7 @@ impl Placement for Shared {
 pub(crate) struct GrowingSlots<A: Allocator + Clone = Global, const N: usize = 1> {
     slot_table: Slots<Shared, A, Fixed<AtomicU64, N>>,
     /// Entry count of each shard. Inserting into a shard requires its lock.
-    lens: [Guarded<usize>; N],
+    lens: [Count; N],
 }
 
 impl<A: Allocator + Clone + Default, const N: usize> Default for GrowingSlots<A, N> {
@@ -515,7 +520,7 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
     pub(crate) fn new_in(alloc: A) -> Self {
         GrowingSlots {
             slot_table: Slots::new_in(alloc),
-            lens: std::array::from_fn(|_| Guarded::new(0)),
+            lens: std::array::from_fn(|_| Count::default()),
         }
     }
 
@@ -527,7 +532,7 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
     /// Calls `read` with every shard locked, so no thread can insert while it runs. This can't deadlock, because the
     /// locks are acquired in shard order, and no other code waits for a second shard lock while holding one.
     pub(crate) fn with_all_locked<R>(&self, read: impl FnOnce() -> R) -> R {
-        let _held: Vec<_> = self.lens.iter().map(Guarded::lock).collect();
+        let _held: Vec<_> = self.lens.iter().map(Count::lock).collect();
         read()
     }
 
@@ -549,8 +554,9 @@ impl<A: Allocator + Clone, const N: usize> GrowingSlots<A, N> {
             return found;
         }
         let index = make();
-        self.slot_table.add(shard, *len, spread, index);
-        *len += 1;
+        self.slot_table
+            .add(shard, len.value as usize, spread, index);
+        len.value += 1;
         index
     }
 }
@@ -567,7 +573,7 @@ pub struct Window(u32);
 type Windows<A> = Growing<AtomicU64, A>;
 
 impl Window {
-    const IDS: u32 = 6;
+    pub(crate) const IDS: u32 = 6;
     /// Number of windows that `of_hash` spreads keys over.
     const HASHED: u32 = 64;
 
@@ -616,13 +622,78 @@ impl Window {
 
 /// A key for a table backed by a `WindowedSlots`.
 pub trait Windowed: std::hash::Hash {
+    /// True if `in_slot` can return `Some`. The values of a `WindowedMap` with such keys must be `u8`.
+    const FITS_IN_SLOT: bool = false;
+
     fn window(&self) -> Window;
+
+    #[inline(always)]
+    fn in_slot(&self) -> Option<KeyInSlot> {
+        None
+    }
 }
+
+/// A key stored in the slot itself. It must be unique in its window, where either all keys have one or none has.
+#[derive(Copy, Clone)]
+pub struct KeyInSlot {
+    pub word: u32,
+    pub rest: u16,
+}
+
+impl KeyInSlot {
+    /// Every step can be undone, so in one window and with one `rest`, equal tags mean equal words.
+    #[inline]
+    fn spread(self, window: Window) -> u64 {
+        let salt =
+            (window.0 << 16 ^ window.0 >> 16 ^ u32::from(self.rest)).wrapping_mul(0x85EB_CA6B);
+        let mixed = (self.word ^ salt ^ salt >> 16).wrapping_mul(0x9E37_79B1);
+        u64::from(window.0) << 32 | u64::from(mixed ^ mixed >> 16)
+    }
+
+    /// What the slot has in place of an index.
+    #[inline]
+    fn with_value(self, value: u8) -> u32 {
+        u32::from(self.rest) << 8 | u32::from(value)
+    }
+
+    #[inline]
+    fn is_in(self, with_value: u32) -> bool {
+        with_value >> 8 == u32::from(self.rest)
+    }
+}
+
+/// Converts a `u8` that's only known as a `V`.
+pub struct Byte<V> {
+    of_value: fn(V) -> u8,
+    to_value: fn(u8) -> V,
+}
+
+/// A value of a `WindowedMap`.
+pub trait MapValue: Copy {
+    const BYTE: Option<Byte<Self>> = None;
+}
+
+impl MapValue for u8 {
+    const BYTE: Option<Byte<u8>> = Some(Byte {
+        of_value: std::convert::identity,
+        to_value: std::convert::identity,
+    });
+}
+
+impl MapValue for () {}
+impl MapValue for u32 {}
+impl MapValue for crate::types::TypeId {}
+impl MapValue for crate::types::MapperId {}
+impl<T: Copy> MapValue for Option<T> {}
+impl<T: Copy, U: Copy> MapValue for (T, U) {}
 
 /// Returns the hash that a `WindowedSlots` finds `value` by: the window in the upper half, the tag in the lower half.
 #[inline]
 pub(crate) fn spread_in_window<T: Windowed + ?Sized>(value: &T) -> u64 {
-    spread_of(value.window(), fx_hash(value))
+    match value.in_slot() {
+        Some(key) => key.spread(value.window()),
+        None => spread_of(value.window(), fx_hash(value)),
+    }
 }
 
 /// Returns `spread_in_window` for a key whose window is `window` and whose `fx_hash` is `hash`.
@@ -643,41 +714,24 @@ impl Placement for InWindow {
     }
 }
 
-/// Number of locks in a `WindowedSlots`.
-const WINDOW_LOCKS: usize = 64;
-
 /// A `GrowingSlots` with a shard for each `Window`.
 pub(crate) struct WindowedSlots<A: Allocator + Clone = Global> {
     /// A series' counter is the window's entry count. Inserting into a window requires its lock.
     slot_table: Slots<InWindow, A, Windows<A>>,
-    /// Neighboring windows have different locks.
-    locks: [Guarded<()>; WINDOW_LOCKS],
 }
 
 impl<A: Alloc> WindowedSlots<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
         WindowedSlots {
             slot_table: Slots::freeing_in(alloc, A::free_when_unread),
-            locks: std::array::from_fn(|_| Guarded::new(())),
         }
     }
 }
 
 impl<A: Allocator + Clone> WindowedSlots<A> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn find(&self, spread: u64, is_match: impl FnMut(u32) -> bool) -> Option<u32> {
         (self.slot_table).find((spread >> 32) as usize, spread, Ordering::Acquire, is_match)
-    }
-
-    /// `find` for when no thread is inserting. It uses relaxed loads, so something must have ordered
-    /// the earlier inserts before this call.
-    #[inline]
-    pub(crate) fn find_frozen(
-        &self,
-        spread: u64,
-        is_match: impl FnMut(u32) -> bool,
-    ) -> Option<u32> {
-        (self.slot_table).find((spread >> 32) as usize, spread, Ordering::Relaxed, is_match)
     }
 
     /// Returns the entry that `is_match` accepts. If there isn't one, adds the entry that `make` creates and returns
@@ -689,7 +743,7 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
         make: impl FnOnce() -> u32,
     ) -> u32 {
         let window = (spread >> 32) as usize;
-        let _held = self.locks[window % WINDOW_LOCKS].lock();
+        let mut len = self.slot_table.slots.series().count(window).lock();
         let slots = self.slot_table.slots.get(window, Ordering::Relaxed);
         // Another thread may have inserted it first.
         let free = match slots.is_empty() {
@@ -703,16 +757,17 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
             }
         };
         let index = make();
-        let len = self.slot_table.slots.series().count(window);
-        let before = len.load(Ordering::Relaxed);
+        let before = len.value;
         match free {
             Some(free) if !is_too_full(before as usize + 1, slots.len()) => {
                 slots[free].store(slot_value(spread, index), Ordering::Release);
             }
-            _ => self.slot_table.add(window, before as usize, spread, index),
+            _ => {
+                cold_path();
+                self.slot_table.add(window, before as usize, spread, index);
+            }
         }
-        // Only the lock holder writes it.
-        len.store(before + 1, Ordering::Relaxed);
+        len.value += 1;
         index
     }
 }
@@ -806,14 +861,14 @@ impl<K: std::hash::Hash + Eq, V, A: Allocator + Clone, const N: usize> ShardedMa
 
 /// A `ShardedMap` backed by a `WindowedSlots`. Every `spread` argument is `spread_in_window(key)`.
 pub(crate) struct WindowedMap<K, V, A: Allocator + Clone = Global> {
-    /// Maps a hash to an entry's index in its list.
+    /// Maps a hash to an entry's index in `entries`.
     slot_table: Box<WindowedSlots<A>, A>,
-    entries: Box<[AppendVec<(K, V), A>; LISTS], A>,
+    entries: Box<AppendVecInRuns<(K, V), A>, A>,
 }
 
 impl<K, V, A: Alloc> WindowedMap<K, V, A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        let entries = std::array::from_fn(|_| AppendVec::new_in(alloc.clone()));
+        let entries = AppendVecInRuns::new_in(alloc.clone());
         WindowedMap {
             slot_table: Box::new_in(WindowedSlots::new_in(alloc.clone()), alloc.clone()),
             entries: Box::new_in(entries, alloc),
@@ -821,34 +876,33 @@ impl<K, V, A: Alloc> WindowedMap<K, V, A> {
     }
 }
 
-impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
-    /// Selects the list by the tag, because keys inserted around the same time have the same window.
-    #[inline]
-    fn list(&self, spread: u64) -> &AppendVec<(K, V), A> {
-        &self.entries[shard_among(spread << 32, LISTS)]
-    }
-
+impl<K: Windowed + Eq, V: MapValue, A: Allocator + Clone> WindowedMap<K, V, A> {
     #[cfg(test)]
     pub(crate) fn entries(&self) -> usize {
-        self.entries.iter().map(|list| list.len() as usize).sum()
+        self.entries.count()
     }
 
-    /// `get_acquire` for when no thread is inserting. See `WindowedSlots::find_frozen`.
-    #[inline]
-    pub(crate) fn get_frozen(&self, spread: u64, key: &K) -> Option<&V> {
-        let list = self.list(spread);
-        (self.slot_table)
-            .find_frozen(spread, |i| list.get(i).0 == *key)
-            .map(|i| &list.get(i).1)
+    #[inline(always)]
+    fn in_slot(key: &K) -> Option<(KeyInSlot, Byte<V>)> {
+        const {
+            assert!(
+                !K::FITS_IN_SLOT || V::BYTE.is_some(),
+                "a slot only has room for a `u8`"
+            )
+        };
+        key.in_slot().zip(V::BYTE)
     }
 
-    /// Returns the value of `key`. Stored values never move.
-    #[inline]
-    pub(crate) fn get_acquire(&self, spread: u64, key: &K) -> Option<&V> {
-        let list = self.list(spread);
+    #[inline(always)]
+    pub(crate) fn get(&self, spread: u64, key: &K) -> Option<V> {
+        if let Some((key, byte)) = Self::in_slot(key) {
+            let found = self.slot_table.find(spread, |it| key.is_in(it))?;
+            return Some((byte.to_value)(found as u8));
+        }
+        let list = &*self.entries;
         (self.slot_table)
             .find(spread, |i| list.get(i).0 == *key)
-            .map(|i| &list.get(i).1)
+            .map(|i| list.get(i).1)
     }
 
     /// Inserts `value` unless `key` already has a value. Returns true if `value` was inserted.
@@ -856,29 +910,57 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
     where
         K: Clone,
     {
-        let list = self.list(spread);
-        let mut value = Some(value);
+        if let Some((key, byte)) = Self::in_slot(key) {
+            return self.add_in_slot_if_absent(spread, key.with_value((byte.of_value)(value)));
+        }
+        let list = &*self.entries;
+        let mut is_added = false;
         self.slot_table.find_or_add(
             spread,
             |i| list.get(i).0 == *key,
-            || list.push((key.clone(), value.take().unwrap())),
+            || {
+                is_added = true;
+                list.push((key.clone(), value))
+            },
         );
-        value.is_none()
+        is_added
     }
+
+    fn add_in_slot_if_absent(&self, spread: u64, with_value: u32) -> bool {
+        let mut is_added = false;
+        self.slot_table.find_or_add(
+            spread,
+            |other| other >> 8 == with_value >> 8,
+            || {
+                is_added = true;
+                with_value
+            },
+        );
+        is_added
+    }
+
+    /// Set in a result of `push` that isn't an index, but `KeyInSlot::with_value`.
+    const IN_SLOT: u32 = 1 << 31;
 
     /// The first half of `add_if_absent`, which takes no lock. Puts the pair where `add_pushed_if_absent` finds it, and
     /// returns its index. No lookup finds it yet. A pair that's never added stays allocated, and nothing refers to it.
-    pub(crate) fn push(&self, spread: u64, key: &K, value: V) -> u32
+    pub(crate) fn push(&self, key: &K, value: V) -> u32
     where
         K: Clone,
     {
-        self.list(spread).push((key.clone(), value))
+        match Self::in_slot(key) {
+            Some((key, byte)) => key.with_value((byte.of_value)(value)) | Self::IN_SLOT,
+            None => self.entries.push((key.clone(), value)),
+        }
     }
 
-    /// Inserts the pair at `index`, which `push` returned for `spread`, unless its key already has a value. Returns true
+    /// Inserts the pair at `index`, which `push` returned, unless its key already has a value. Returns true
     /// if it was inserted.
     pub(crate) fn add_pushed_if_absent(&self, spread: u64, index: u32) -> bool {
-        let list = self.list(spread);
+        if index & Self::IN_SLOT != 0 {
+            return self.add_in_slot_if_absent(spread, index & !Self::IN_SLOT);
+        }
+        let list = &*self.entries;
         let key = &list.get(index).0;
         let mut is_added = false;
         self.slot_table.find_or_add(
@@ -895,15 +977,23 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::in_order_of_decimal_text;
+    use super::OrderedSet;
 
     #[test]
-    #[cfg_attr(miri, ignore = "no unsafe code, a string for every comparison")]
-    fn decimal_text_order_matches_a_sort_of_the_strings() {
-        for count in (0..=130).chain([999, 1000, 1001, 1234]) {
-            let mut sorted: Vec<usize> = (0..count).collect();
-            sorted.sort_by_key(usize::to_string);
-            assert_eq!(in_order_of_decimal_text(count).collect::<Vec<_>>(), sorted);
+    fn an_ordered_set_keeps_insertion_order_at_any_length() {
+        let mut keys = OrderedSet::default();
+        assert_eq!(keys.index_of(0u32), None);
+        for round in 0..2 {
+            for key in 0..40u32 {
+                assert_eq!(keys.insert_full(key * 7), (key as usize, round == 0));
+            }
         }
+        assert_eq!(keys.index_of(39 * 7), Some(39));
+        assert!(keys.index_of(1).is_none() && keys.insert(1) && !keys.insert(1));
+        assert!(
+            keys.into_keys()
+                .into_iter()
+                .eq((0..40).map(|key| key * 7).chain([1]))
+        );
     }
 }

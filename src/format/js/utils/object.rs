@@ -2,8 +2,8 @@
 
 use super::number::format_trimmed_number;
 use super::string::{
-    FormatLiteralStringToken, StringLiteralParentKind, is_canonical_simple_number,
-    is_name_without_quotes, is_simple_number,
+    FormatLiteralStringToken, StringLiteralParentKind, has_substitution_of_html_template,
+    is_canonical_simple_number, is_name_without_quotes, is_simple_number,
 };
 use super::tailwindcss::{
     context_of_string, has_white_space, sorted_string_literal, sorted_template_text,
@@ -13,6 +13,7 @@ use crate::js::format::format_name;
 use crate::prelude::*;
 use crate::write;
 use bun_lint::linter::is_flow_file;
+use bun_lint::utils::LINEAR_SEARCH_MAX;
 use std::borrow::Cow;
 
 /// Prettier's `printKey`, without a computed key's brackets, with the comments around it. Quotes are added and removed
@@ -127,14 +128,20 @@ fn printed_key<'a>(
 ) -> Cow<'a, [u8]> {
     let source = f.source_text().text_for(&span);
     let string_literal = || {
-        FormatLiteralStringToken::new(source, false, StringLiteralParentKind::Expression)
+        FormatLiteralStringToken::new(source, StringLiteralParentKind::Expression)
             .clean_text(f)
             .into_text()
     };
     if matches!(key.kind(), KeyKind::String(_) | KeyKind::ComputedString(_))
         && !source.starts_with(b"`")
         && let Some(context) = context_of_string(source, f)
-        && let Some(sorted) = sorted_string_literal(source, false, (span, parent), context, f)
+        && let Some(sorted) = sorted_string_literal(
+            source,
+            StringLiteralParentKind::Expression,
+            (span, parent),
+            context,
+            f,
+        )
     {
         return Cow::Owned(sorted);
     }
@@ -144,7 +151,7 @@ fn printed_key<'a>(
             f.context().tailwind_context(),
             f.options().tailwind.as_deref(),
         )
-        && let context = match context.follows_plugin {
+        && let context = match context.follows_plugin() {
             true => context.in_template_at(span, parent, f),
             false => context,
         }
@@ -153,7 +160,12 @@ fn printed_key<'a>(
         return with_normalized_newlines(Cow::Owned([&b"`"[..], &sorted, b"`"].concat()));
     }
     match key.kind() {
-        KeyKind::Ident(name) if should_quote_keys(parent, f) => quoted(name.bytes(), f),
+        KeyKind::Ident(name)
+            if should_quote_keys(parent, f)
+                && !has_substitution_of_html_template(source, f.options()) =>
+        {
+            quoted(name.bytes(), f)
+        }
         KeyKind::Ident(_) | KeyKind::Private(_) | KeyKind::Computed(_) => Cow::Borrowed(source),
         KeyKind::String(_) => match unquoted(source, Some(parent), f) {
             Some(content) if should_unquote_keys(parent, f) => Cow::Borrowed(content),
@@ -189,7 +201,7 @@ fn printed_key<'a>(
 /// MDX. Prettier doesn't list those where it unquotes a number.
 fn is_parser_for_programs(f: &Formatter<'_>) -> bool {
     matches!(f.options().in_html.root, HtmlRoot::None | HtmlRoot::Program)
-        && !f.options().is_mdx_jsx
+        && f.options().mdx != Some(MdxBlock::Jsx)
 }
 
 /// Prettier's `isKeySafeToUnquote`. `string` is a string literal that names `parent`. Returns it without its quotes.
@@ -199,8 +211,13 @@ fn unquoted<'a>(
     f: &Formatter<'a>,
 ) -> Option<&'a [u8]> {
     let content = string.get(1..string.len().saturating_sub(1))?;
+    if has_substitution_of_html_template(content, f.options()) {
+        return None;
+    }
     let is_javascript = f.file().is_javascript();
     let is_safe = match parent {
+        // Angular's lexer only has ASCII names. Prettier prints `{ größe: a }`, which Angular rejects.
+        _ if f.options().in_html.root.is_angular() && !content.is_ascii() => false,
         Some(AstNodes::TSMethodSignature(_)) if content == b"new" => false,
         // With `strictPropertyInitialization`, TypeScript treats a property with a quoted name
         // differently.
@@ -264,9 +281,15 @@ fn number_in_quotes_requires_them(f: &Formatter<'_>) -> bool {
 
 /// Prettier's `hasSiblingsRequireQuoted`. `parent` is the node with the name.
 ///
-/// Objects, classes, interfaces and enums, which can be large, have already cached the answer in the context. For
-/// patterns, this looks at all the names.
+/// Objects, classes, interfaces and enums have already cached the answer in the context.
 fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
+    let cached =
+        |pattern: Span, len: usize, answer: &dyn Fn() -> bool| match len > LINEAR_SEARCH_MAX {
+            true => *(f.context().quote_needed_in_patterns.borrow_mut())
+                .entry(pattern)
+                .or_insert_with(answer),
+            false => answer(),
+        };
     match parent {
         AstNodes::ObjectProperty(_)
         | AstNodes::TSPropertySignature(_)
@@ -277,16 +300,16 @@ fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool 
         | AstNodes::TSEnumMember(_) => f.context().is_quote_needed(),
         AstNodes::BindingProperty(property) => match property.parent() {
             Node::Pat(pattern) => {
-                matches!(pattern.kind(), PatKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, AstNodes::BindingProperty(it), f))
+                matches!(pattern.kind(), PatKind::Object(properties) if cached(pattern.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,
         },
         AstNodes::AssignmentTargetPropertyProperty(property) => match property.parent() {
             Node::Expr(object) => {
-                matches!(object.kind(), ExprKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, parent, f))
+                matches!(object.kind(), ExprKind::Object(properties) if cached(object.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,

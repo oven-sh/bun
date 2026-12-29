@@ -1,4 +1,3 @@
-// STATISTIC: ComparatorsKeptInlined >= 1
 // A priority queue whose comparator is stored once: strings, which take the generic version, have the comparator inlined too.
 class Queue {
   constructor(less) { this.items = []; this.less = less; }

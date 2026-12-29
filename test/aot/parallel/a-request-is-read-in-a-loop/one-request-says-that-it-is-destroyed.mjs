@@ -13,7 +13,9 @@ const note = words => {
   say("    " + words);
 };
 let amid = () => {};
+let begins;
 async function handle(req, res) {
+  begins();
   told = new Set();
   let chunks = 0, bytes = 0;
   try {
@@ -28,18 +30,22 @@ async function handle(req, res) {
   }
   res.end("ok");
 }
-function send(port, body) {
+function send(port, body, expectsNoAnswer) {
   return new Promise(resolve => {
+    let patience;
     const request = http.request({ port, host: "127.0.0.1", method: "POST", agent: false }, response => {
       clearTimeout(patience);
       response.resume();
       response.on("close", resolve);
     });
     request.on("error", resolve);
-    const patience = setTimeout(() => {
-      say("  no answer");
-      request.destroy();
-    }, 1500);
+    begins = () => {
+      if (!expectsNoAnswer) return;
+      patience = setTimeout(() => {
+        say("  no answer");
+        request.destroy();
+      }, 1500);
+    };
     request.end(body);
   });
 }
@@ -53,7 +59,7 @@ let lies = true;
 server.prependListener("request", req => {
   if (lies) Object.defineProperty(req, "destroyed", { configurable: true, value: true });
 });
-await send(port, body);
+await send(port, body, true);
 say("== the next says nothing of its own");
 lies = false;
 await send(port, body);

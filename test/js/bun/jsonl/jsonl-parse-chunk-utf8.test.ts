@@ -64,29 +64,32 @@ describe("Bun.JSONL.parseChunk on UTF-8 bytes", () => {
   test.skipIf(!isLinux || process.arch !== "x64" || isDebug || isASAN)(
     "one character outside ASCII does not make a long text several times as slow",
     async () => {
+      // It fits in the cache of a core. In the memory that all share, the time goes by what the other processes do.
       const program = `
-        const text = "the quick brown fox jumps over the lazy dog. ".repeat(60000) + "\\u2014";
+        const text = "the quick brown fox jumps over the lazy dog. ".repeat(2000) + "\\u2014";
         const bytes = new TextEncoder().encode(JSON.stringify(text) + "\\n");
         const decoder = new TextDecoder();
         const inChunk = () => Bun.JSONL.parseChunk(bytes).values;
         const inTwoSteps = () => [JSON.parse(decoder.decode(bytes))];
         const timeOf = parse => {
+          // Otherwise a collection can start in every run of the same side.
+          require("bun:jsc").edenGC();
           const began = performance.now();
           parse();
           return performance.now() - began;
         };
         let chunk = Infinity;
         let twoSteps = Infinity;
-        for (let run = 0; run < 25; run++) {
+        for (let run = 0; run < 200; run++) {
           chunk = Math.min(chunk, timeOf(inChunk));
           twoSteps = Math.min(twoSteps, timeOf(inTwoSteps));
         }
         console.log(JSON.stringify({ chunk, twoSteps, same: inChunk()[0] === text }));
       `;
-      // Both sides decode the bytes to 16 bits a character and parse that text. Bun 1.3.14 takes at least 2.8 times as long.
+      // Both sides decode the bytes to 16 bits a character and parse that text. Bun 1.4.4 takes at least 6 times as long.
       await using proc = Bun.spawn({
         cmd: [bunExe(), "-e", program],
-        env: { ...bunEnv, MIMALLOC_PURGE_DELAY: "100000" },
+        env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
       });

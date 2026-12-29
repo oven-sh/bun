@@ -54,7 +54,7 @@ for (const holder of ["the response", "the prototype"]) {
         row = [holder, where, call, act];
         let seen = "no body";
         try {
-          seen = await (await fetch(url, { signal: AbortSignal.timeout(3000) })).text();
+          seen = await (await fetch(url)).text();
         } catch {}
         await new Promise(resolve => setImmediate(resolve));
         log.push(`${row.join(" . ")}: ${line} . ${JSON.stringify(seen)}`);

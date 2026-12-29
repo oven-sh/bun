@@ -1,0 +1,2 @@
+[bun_js_parser]
+"enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1

@@ -945,6 +945,11 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 
 } // namespace Bun
 
+extern "C" bool Bun__isCPUProfilerRunning()
+{
+    return Bun::isCPUProfilerRunning();
+}
+
 extern "C" void Bun__startCPUProfiler(JSC::VM* vm)
 {
     Bun::startCPUProfiler(*vm);

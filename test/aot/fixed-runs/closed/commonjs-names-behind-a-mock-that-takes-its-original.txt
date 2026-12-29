@@ -1,0 +1,57 @@
+A file mocked with importOriginal stands above a cycle of an ES module and a CommonJS file, and its importer imports names of a CommonJS package that nothing has loaded yet.
+#### in-cycle.mjs
+import cycle from "./cycle.cjs";
+export const inCycle = () => cycle.kind;
+#### cycle.cjs
+exports.kind = "commonjs";
+exports.back = () => require("./in-cycle.mjs").inCycle();
+#### node_modules/late/package.json
+{ "name": "late", "main": "index.js" }
+#### node_modules/late/one.js
+exports.one = () => 1;
+#### node_modules/late/index.js
+const one = require("./one.js");
+module.exports = { one: one.one, two: () => 2 };
+#### before-reads.ts
+import { one, two } from "late";
+export const read = () => [one(), two()].join();
+#### before-mocked.ts
+import { read } from "./before-reads";
+import { inCycle } from "./in-cycle.mjs";
+export const name = () => "itself " + read() + " " + inCycle();
+#### before-user.ts
+import { name } from "./before-mocked";
+import { read } from "./before-reads";
+export const use = () => read() + " " + name();
+#### before.test.ts
+
+import { test, vi } from "bun:test";
+vi.mock("./before-mocked", async importOriginal => ({ ...(await importOriginal()) }));
+test("reads", async () => {
+  console.log("| CASE before:", await import("./before-user").then(it => it.use(), error => error.message));
+});
+#### node_modules/later/package.json
+{ "name": "later", "main": "index.js" }
+#### node_modules/later/one.js
+exports.one = () => 1;
+#### node_modules/later/index.js
+const one = require("./one.js");
+module.exports = { one: one.one, two: () => 2 };
+#### after-reads.ts
+import { one, two } from "later";
+export const read = () => [one(), two()].join();
+#### after-mocked.ts
+import { read } from "./after-reads";
+import { inCycle } from "./in-cycle.mjs";
+export const name = () => "itself " + read() + " " + inCycle();
+#### after-user.ts
+import { read } from "./after-reads";
+import { name } from "./after-mocked";
+export const use = () => read() + " " + name();
+#### after.test.ts
+
+import { test, vi } from "bun:test";
+vi.mock("./after-mocked", async importOriginal => ({ ...(await importOriginal()) }));
+test("reads", async () => {
+  console.log("| CASE after:", await import("./after-user").then(it => it.use(), error => error.message));
+});

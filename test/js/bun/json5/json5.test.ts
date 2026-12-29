@@ -2,7 +2,7 @@
 // Expected values verified against json5@2.2.3 reference implementation.
 import { JSON5 } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, integersThatNeedRounding, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("escape sequences", () => {
@@ -302,6 +302,37 @@ describe("numbers - additional", () => {
     expect(JSON5.parse("0x8000000000000000")).toEqual(9223372036854775808);
     // 0xFFFFFFFFFFFFFFFF = u64 max
     expect(JSON5.parse("0xFFFFFFFFFFFFFFFF")).toEqual(18446744073709551615);
+  });
+
+  // A JSON5 hex number is an ECMAScript HexIntegerLiteral: a Number of any magnitude, rounded to the
+  // nearest double. json5 returns `Number("0x...")` for it.
+  test("hex number of 2^64 or more", () => {
+    const zeros = (count: number) => Buffer.alloc(count, "0").toString();
+    expect(JSON5.parse("0x10000000000000000")).toBe(2 ** 64);
+    expect(JSON5.parse("0x1ffffffffffffffff")).toBe(2 ** 65);
+    expect(JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toBe(4.722366482869645e21);
+    expect(JSON5.parse("+0x1" + zeros(30))).toBe(2 ** 120);
+    expect(JSON5.parse("-0X1" + zeros(30))).toBe(-(2 ** 120));
+    // 2^1020 is finite and 2^1024 is not
+    expect(JSON5.parse(`{a: [0x1${zeros(255)}, 0x1${zeros(256)}], b: -0x1${zeros(256)}}`)).toEqual({
+      a: [2 ** 1020, Infinity],
+      b: -Infinity,
+    });
+  });
+
+  test("hex numbers round to the nearest double", () => {
+    // JSON5 has no `0o`, no `0b` and no digit separator.
+    const cases = integersThatNeedRounding().filter(([text]) => /^0x[0-9a-f]+$/i.test(text));
+    expect(cases.some(([, exact]) => exact >= 2n ** 64n)).toBe(true);
+    for (const [text, exact] of cases.slice()) {
+      if (exact !== 0n) cases.push(["-" + text, -exact], ["+" + text, exact]);
+    }
+    const wrong: object[] = [];
+    for (const [text, exact] of cases) {
+      const value = JSON5.parse(text);
+      if (!Object.is(value, Number(exact))) wrong.push({ text, value, nearest: Number(exact) });
+    }
+    expect(wrong).toEqual([]);
   });
 });
 
@@ -719,11 +750,6 @@ describe("error messages", () => {
     expect(() => JSON5.parse("0X")).toThrow("Invalid hex number");
     expect(() => JSON5.parse("0xGG")).toThrow("Invalid hex number");
   });
-
-  // -- Hex number too large --
-  test("hex number too large", () => {
-    expect(() => JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toThrow("Invalid hex number");
-  });
 });
 
 describe("stringify", () => {
@@ -779,6 +805,72 @@ describe("stringify", () => {
     expect(JSON5.stringify({ "0key": 1 })).toEqual("{'0key':1}");
     expect(JSON5.stringify({ "key-name": 1 })).toEqual("{'key-name':1}");
     expect(JSON5.stringify({ "": 1 })).toEqual("{'':1}");
+  });
+
+  // Since https://github.com/oven-sh/bun/pull/50747 the JavaScript lexer accepts characters in an identifier that
+  // JSON5.parse does not accept in a key without quotes.
+  test("quotes keys that only the JavaScript lexer reads as identifiers, and no others", () => {
+    expect(JSON5.stringify({ "ジョン・スミス": 1 })).toEqual("{'ジョン・スミス':1}");
+    expect(JSON5.parse(JSON5.stringify({ "ジョン・スミス": 1 })!)).toEqual({ "ジョン・スミス": 1 });
+    expect(JSON5.stringify([{ "ジョン・スミス": { "a･": 1 } }], null, 2)).toEqual(
+      "[\n  {\n    'ジョン・スミス': {\n      'a･': 1,\n    },\n  },\n]",
+    );
+
+    expect(JSON5.stringify({ café: 3, 日本語: 4, ジョン: 5 })).toEqual("{café:3,日本語:4,ジョン:5}");
+    // After the first character: a digit, `$`, `_`, a combining mark, ZWNJ, ZWJ and an Arabic-Indic digit. As the
+    // first character: a letter number.
+    expect(
+      JSON5.stringify({ a1: 1, $a: 2, _a: 3, a$_: 4, "a\u0301": 5, "a\u200c\u200d": 6, "a\u0661": 7, "\u2160a": 8 }),
+    ).toEqual("{a1:1,$a:2,_a:3,a$_:4,a\u0301:5,a\u200c\u200d:6,a\u0661:7,\u2160a:8}");
+  });
+
+  // The BMP characters that only the JavaScript lexer accepts in an identifier.
+  const lexerOnly =
+    "0558 058B-058C 05C8-05C9 088F 0897 0B53-0B54 0C5C 0CDC 1ACF-1AF0 1C89-1C8A 208F 209D-209F 30FB A7CB-A7CF A7D2 A7D4 A7DA-A7DD A7E2 A7F1 AB6C-AB6D FF65"
+      .split(" ")
+      .flatMap(range => {
+        const [first, last = first] = range.split("-").map(hex => parseInt(hex, 16));
+        return Array.from({ length: last - first + 1 }, (_, i) => String.fromCharCode(first + i));
+      });
+
+  test("quotes every BMP character that only the JavaScript lexer accepts in an identifier", () => {
+    expect(lexerOnly).toHaveLength(68);
+
+    // Each one as the first and as a later character of a key.
+    const keys = lexerOnly.flatMap(character => [character + "a", "a" + character]);
+    const object = Object.fromEntries(keys.map(key => [key, 1]));
+    const text = JSON5.stringify(object)!;
+    expect(text).toEqual("{" + keys.map(key => `'${key}':1`).join(",") + "}");
+    expect(JSON5.stringify(object, null, 2)).toEqual("{\n" + keys.map(key => `  '${key}': 1,\n`).join("") + "}");
+    expect(Object.keys(JSON5.parse(text) as object)).toEqual(keys);
+  });
+
+  test("a key reads back, and has quotes only if JSON5.parse needs them", () => {
+    // Every code unit to U+00FF, and each `lexerOnly` character with the code unit before it and the one after it.
+    const units = new Set(Array.from({ length: 0x100 }, (_, unit) => unit));
+    for (const character of lexerOnly) {
+      for (const offset of [-1, 0, 1]) units.add(character.charCodeAt(0) + offset);
+    }
+
+    const reads = (text: string, key: string) => {
+      try {
+        return Bun.deepEquals(JSON5.parse(text), { [key]: 1 }, true);
+      } catch {
+        return false;
+      }
+    };
+    const notReadBack: string[] = [];
+    const needlessQuotes: string[] = [];
+    for (const unit of units) {
+      const character = String.fromCharCode(unit);
+      for (const key of [character + "a", "a" + character]) {
+        const text = JSON5.stringify({ [key]: 1 })!;
+        const unquoted = `{${key}:1}`;
+        if (!reads(text, key)) notReadBack.push(text);
+        else if (text !== unquoted && reads(unquoted, key)) needlessQuotes.push(text);
+      }
+    }
+    expect({ notReadBack, needlessQuotes }).toEqual({ notReadBack: [], needlessQuotes: [] });
   });
 
   test("stringifies arrays", () => {

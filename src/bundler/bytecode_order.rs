@@ -15,13 +15,20 @@ use bun_js_parser::function_identities::{
 /// What an order file calls the code of one text JavaScriptCore compiles, by where each function starts.
 pub type CodeNames = FunctionIdentities;
 
+/// What a chunk is parsed as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    Script,
+    Module,
+}
+
 /// A text an executable has bytecode for.
 #[derive(Clone, Copy)]
 pub enum Named<'a> {
     /// As it is embedded in the executable. `chunk_paths`: every chunk's path as the texts import it, sorted.
     Chunk {
         text: &'a [u8],
-        is_esm: bool,
+        goal: Goal,
         chunk_paths: &'a [&'a [u8]],
     },
     /// Its source as the builtins section has it.
@@ -34,11 +41,14 @@ impl Named<'_> {
         match self {
             Named::Chunk {
                 text,
-                is_esm,
+                goal,
                 chunk_paths,
             } => FunctionIdentities::of_text(
                 text,
-                if is_esm { Text::Module } else { Text::Script },
+                match goal {
+                    Goal::Module => Text::Module,
+                    Goal::Script => Text::Script,
+                },
                 chunk_paths,
             ),
             Named::InternalModule(source) => {

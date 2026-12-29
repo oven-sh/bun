@@ -1,0 +1,2 @@
+[bun_bundler]
+"tested_then_indexed:src/bundler/bundle_v2.rs" = 1

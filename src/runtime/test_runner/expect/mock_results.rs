@@ -12,7 +12,7 @@ const NTH_EXPECTED: Params = params!("<green>n<r>, <green>expected<r>");
 
 /// `None` if script put something else than a `{ type: string }` in the array.
 fn type_of(global: &JSGlobalObject, entry: JSValue) -> JsResult<Option<bun_core::String>> {
-    if entry.is_object()
+    if let Some(entry) = entry.get_object()
         && let Some(name) = entry.fast_get(global, BuiltinName::Type)?
         && name.is_string()
     {

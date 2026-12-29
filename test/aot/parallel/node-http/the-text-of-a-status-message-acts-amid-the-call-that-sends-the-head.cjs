@@ -70,13 +70,8 @@ function next() {
   );
   client.on("data", bytes => (text += bytes));
   client.on("error", () => {});
-  const timer = setTimeout(() => {
-    said.push("no end");
-    client.destroy();
-  }, 600);
   client.on("close", () =>
     setTimeout(() => {
-      clearTimeout(timer);
       const [head, ...body] = text.split("\r\n\r\n");
       const lines = head.split("\r\n").filter(line => !/^date:/i.test(line));
       console.log(row.join(" . ") + ": " + said.join(" | ") + " | " + JSON.stringify(lines.join(";")) + " " + JSON.stringify(body.join("\r\n\r\n")));

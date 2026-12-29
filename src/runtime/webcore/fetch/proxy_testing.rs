@@ -24,11 +24,16 @@ pub(crate) fn proxy_for<'a>(
         let Some(value) = entries.next() else {
             return Err(heap.invalid_arguments(format_args!("a name without a value")));
         };
-        bun_core::handle_oom(env.map.put(&name, &value));
+        env.map.put(&name, &value);
     }
     env.get_http_proxy_for(&URL::parse(url))
         .map(|proxy| heap.create_utf8_string(proxy.href))
         .transpose()
+}
+
+/// `tunnelLiveCount()`
+pub(crate) fn tunnel_live_count() -> u32 {
+    bun_http::proxy_tunnel::LIVE_TUNNELS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// `parseURL(href)`: what the HTTP client's URL parser makes of `href`.

@@ -328,7 +328,7 @@ impl<'a, 's> MetadataCollector<'a, 's> {
             MemberKind::Property if !is_decorated => DesignEntries::new(),
             MemberKind::Property => {
                 let metadata = self.collect_annotation(NodeData::Member(member), data.ty);
-                if data.flags.intersects(Flags::AMBIENT | Flags::ACCESSOR) {
+                if data.flags.contains(Flags::AMBIENT) {
                     return DesignEntries::new();
                 }
                 smallvec![(DesignKey::Type, DesignValue::Type(metadata))]

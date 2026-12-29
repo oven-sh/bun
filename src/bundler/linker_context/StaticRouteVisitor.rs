@@ -80,15 +80,15 @@ impl StaticRouteVisitor<'_, '_> {
         let mut result = false;
         while let Some(frame) = self.stack.last_mut() {
             if result {
-                let finished = self.stack.pop().expect("stack is non-empty");
-                self.cache.insert(finished.source_index.get(), true);
+                self.cache.insert(frame.source_index.get(), true);
+                self.stack.pop();
                 continue;
             }
 
             let import_records = &all_import_records[frame.source_index.get() as usize];
             let Some(import_record) = import_records.as_slice().get(frame.next_record) else {
-                let finished = self.stack.pop().expect("stack is non-empty");
-                self.cache.insert(finished.source_index.get(), false);
+                self.cache.insert(frame.source_index.get(), false);
+                self.stack.pop();
                 continue;
             };
             frame.next_record += 1;

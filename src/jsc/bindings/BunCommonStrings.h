@@ -6,7 +6,6 @@
     macro(require, require) \
     macro(resolve, resolve) \
     macro(mockedFunction, mockedFunction) \
-    macro(binaryTypeBlob, blob) \
     macro(close, close) \
     macro(end, end) \
     macro(flush, flush) \
@@ -93,9 +92,9 @@
     macro(base64, "base64") \
     macro(base64url, "base64url") \
     macro(binaryTypeArrayBuffer, "arraybuffer") \
-    macro(binaryTypeNodeBuffer, "nodebuffer") \
     macro(binaryTypeUint8Array, "uint8array") \
     macro(buffer, "buffer") \
+    macro(fetchBasic, "basic") \
     macro(fetchCors, "cors") \
     macro(fetchFollow, "follow") \
     macro(fetchForceCache, "force-cache") \
@@ -113,16 +112,13 @@
     macro(ipv6Lower, "ipv6") \
     macro(keyTypeSecret, "secret") \
     macro(latin1, "latin1") \
-    macro(lax, "lax") \
     macro(mockResultIncomplete, "incomplete") \
-    macro(none, "none") \
     macro(quicDatagramAbandoned, "abandoned") \
     macro(quicDatagramAcknowledged, "acknowledged") \
     macro(quicDatagramLost, "lost") \
     macro(s3Error, "S3Error") \
     macro(mySQLError, "MySQLError") \
     macro(postgresError, "PostgresError") \
-    macro(strict, "strict") \
     macro(jwkCrv, "crv") \
     macro(jwkD, "d") \
     macro(jwkDp, "dp") \

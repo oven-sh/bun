@@ -43,10 +43,10 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// With the value, in `Parts::text`.
 enum PartType {
-    FixedText,
-    Regexp,
+    FixedText(Range<usize>),
+    Regexp(Range<usize>),
     SegmentWildcard,
     FullWildcard,
 }
@@ -75,8 +75,7 @@ struct Part {
     modifier: Modifier,
     /// In the input. Empty for fixed text and for a group that is numbered.
     name: Range<usize>,
-    /// In `Parts::text`, as are `prefix` and `suffix`.
-    value: Range<usize>,
+    /// In `Parts::text`, as is `suffix`.
     prefix: Range<usize>,
     suffix: Range<usize>,
 }
@@ -239,10 +238,9 @@ impl<'i> Parser<'_, 'i> {
         }
         let value = self.add_canonical_text(fixed_text)?;
         self.parts.list.push(Part {
-            kind: PartType::FixedText,
+            kind: PartType::FixedText(value),
             modifier,
             name: 0..0,
-            value,
             prefix: 0..0,
             suffix: 0..0,
         });
@@ -329,17 +327,17 @@ impl<'i> Parser<'_, 'i> {
             return self.add_fixed_text(prefix, modifier);
         }
 
-        let (kind, value) = match regexp_or_wildcard {
-            None => (PartType::SegmentWildcard, 0..0),
-            Some(token) if token.kind == TokenType::Asterisk => (PartType::FullWildcard, 0..0),
+        let kind = match regexp_or_wildcard {
+            None => PartType::SegmentWildcard,
+            Some(token) if token.kind == TokenType::Asterisk => PartType::FullWildcard,
             Some(token) => {
                 let regexp = self.value(token);
                 if regexp.eq_ascii(self.parts.options.segment_wildcard_regexp) {
-                    (PartType::SegmentWildcard, 0..0)
+                    PartType::SegmentWildcard
                 } else if regexp.eq_ascii(FULL_WILDCARD_REGEXP) {
-                    (PartType::FullWildcard, 0..0)
+                    PartType::FullWildcard
                 } else {
-                    (PartType::Regexp, self.parts.add_text(regexp))
+                    PartType::Regexp(self.parts.add_text(regexp))
                 }
             }
         };
@@ -359,7 +357,6 @@ impl<'i> Parser<'_, 'i> {
             kind,
             modifier,
             name: name.map_or(0..0, Token::value),
-            value,
             prefix,
             suffix,
         });
@@ -453,12 +450,14 @@ impl<'i> Parts<'i> {
     pub(super) fn group_names(&self) -> impl Iterator<Item = EncodedSlice<'i>> {
         self.list
             .iter()
-            .filter(|part| part.kind != PartType::FixedText)
+            .filter(|part| !matches!(part.kind, PartType::FixedText(_)))
             .map(|part| self.input_at(&part.name))
     }
 
     pub(super) fn has_regexp_groups(&self) -> bool {
-        self.list.iter().any(|part| part.kind == PartType::Regexp)
+        self.list
+            .iter()
+            .any(|part| matches!(part.kind, PartType::Regexp(_)))
     }
 
     /// <https://urlpattern.spec.whatwg.org/#generate-a-regular-expression-and-name-list>
@@ -467,18 +466,18 @@ impl<'i> Parts<'i> {
         result.append(&[b"^"]);
         for part in &self.list {
             let modifier = part.modifier.as_bytes();
-            let regexp = match part.kind {
-                PartType::FixedText if part.modifier == Modifier::None => {
-                    result.append_escaped_regexp(self.text(&part.value));
+            let regexp = match &part.kind {
+                PartType::FixedText(value) if part.modifier == Modifier::None => {
+                    result.append_escaped_regexp(self.text(value));
                     continue;
                 }
-                PartType::FixedText => {
+                PartType::FixedText(value) => {
                     result.append(&[b"(?:"]);
-                    result.append_escaped_regexp(self.text(&part.value));
+                    result.append_escaped_regexp(self.text(value));
                     result.append(&[b")", modifier]);
                     continue;
                 }
-                PartType::Regexp => self.text(&part.value),
+                PartType::Regexp(value) => self.text(value),
                 PartType::SegmentWildcard => self.options.segment_wildcard_regexp,
                 PartType::FullWildcard => FULL_WILDCARD_REGEXP,
             };
@@ -522,14 +521,14 @@ impl<'i> Parts<'i> {
             return true;
         }
         if !part.name.is_empty()
-            && part.kind == PartType::SegmentWildcard
+            && matches!(part.kind, PartType::SegmentWildcard)
             && part.modifier == Modifier::None
             && let Some(next) = next
             && next.prefix.is_empty()
             && next.suffix.is_empty()
         {
-            let continues_name = if next.kind == PartType::FixedText {
-                let first = self.text(&next.value).first();
+            let continues_name = if let PartType::FixedText(value) = &next.kind {
+                let first = self.text(value).first();
                 first.is_some_and(|&first| is_valid_name_code_point(first.into(), false))
             } else {
                 next.name.is_empty()
@@ -541,8 +540,8 @@ impl<'i> Parts<'i> {
         prefix.is_empty()
             && self.options.prefix.is_some()
             && previous.is_some_and(|previous| {
-                previous.kind == PartType::FixedText
-                    && self.text(&previous.value).last().copied() == self.options.prefix
+                matches!(&previous.kind, PartType::FixedText(value)
+                    if self.text(value).last().copied() == self.options.prefix)
             })
     }
 
@@ -553,12 +552,12 @@ impl<'i> Parts<'i> {
         for (index, part) in self.list.iter().enumerate() {
             let previous = previous.replace(part);
             let modifier = part.modifier.as_bytes();
-            if part.kind == PartType::FixedText {
+            if let PartType::FixedText(value) = &part.kind {
                 if part.modifier == Modifier::None {
-                    result.append_escaped_pattern(self.text(&part.value));
+                    result.append_escaped_pattern(self.text(value));
                 } else {
                     result.append(&[b"{"]);
-                    result.append_escaped_pattern(self.text(&part.value));
+                    result.append_escaped_pattern(self.text(value));
                     result.append(&[b"}", modifier]);
                 }
                 continue;
@@ -575,9 +574,9 @@ impl<'i> Parts<'i> {
                 result.append(&[b":"]);
                 result.append_name(self.input_at(&part.name));
             }
-            match part.kind {
-                PartType::FixedText => {}
-                PartType::Regexp => result.append(&[b"(", self.text(&part.value), b")"]),
+            match &part.kind {
+                PartType::FixedText(_) => {}
+                PartType::Regexp(value) => result.append(&[b"(", self.text(value), b")"]),
                 PartType::SegmentWildcard if !has_name => {
                     result.append(&[b"(", self.options.segment_wildcard_regexp, b")"]);
                 }
@@ -593,7 +592,7 @@ impl<'i> Parts<'i> {
                         && (needs_grouping
                             || !part.prefix.is_empty()
                             || previous.is_none_or(|previous| {
-                                previous.kind == PartType::FixedText
+                                matches!(previous.kind, PartType::FixedText(_))
                                     || previous.modifier != Modifier::None
                             }));
                     result.append(&[if is_unambiguous { b"*" } else { b"(.*)" }]);

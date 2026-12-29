@@ -17,6 +17,7 @@ test("spawn AbortSignal works after spawning", async () => {
   controller.abort();
   expect(await subprocess.exited).not.toBe(0);
   const end = performance.now();
+  expect(subprocess.signalCode).toBe("SIGTERM");
   expect(end - start).toBeLessThan(100);
 });
 
@@ -133,6 +134,7 @@ test("spawnSync AbortSignal works as timeout", async () => {
 
   expect(subprocess.success).toBeFalse();
   const end = performance.now();
+  expect(subprocess.signalCode).toBe("SIGTERM");
   expect(end - start).toBeLessThan(100);
 });
 

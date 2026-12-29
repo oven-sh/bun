@@ -11,6 +11,7 @@ const PROGRAM_FILE: ModuleName<'static> = ModuleName {
 
 fn load(read_file: &dyn Fn() -> Option<Cow<'static, [u8]>>) -> Loaded {
     let request = LoadRequest {
+        attributes: &[],
         module: PROGRAM_FILE,
         default_loader: Loader::Ts,
         read_file,
@@ -22,8 +23,9 @@ fn load(read_file: &dyn Fn() -> Option<Cow<'static, [u8]>>) -> Loaded {
 }
 
 fn assert_unsupported(log: &Log, feature: &[u8]) {
-    assert_eq!((log.msgs.len(), log.errors), (1, 1));
-    let message = &log.msgs[0];
+    assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let message = &msgs[0];
     assert_eq!(message.kind, Kind::Err);
     assert!(message.data.text.starts_with(b"TS100050: "));
     assert!(strings::contains(&message.data.text, feature));
@@ -34,14 +36,15 @@ fn load_returns_file_contents() {
     let Loaded::Source {
         contents,
         loader,
-        is_from_plugin,
+        origin,
+        ..
     } = load(&|| Some(Cow::Borrowed(b"let a".as_slice())))
     else {
         panic!("expected Loaded::Source");
     };
     assert_eq!(&*contents, b"let a");
     assert_eq!(loader, Loader::Ts);
-    assert!(!is_from_plugin);
+    assert_eq!(origin, SourceOrigin::File);
 }
 
 #[test]
@@ -61,8 +64,11 @@ fn has_no_plugins_or_defines() {
     assert!(!options.preserves_unused_imports);
 
     let request = ResolveRequest {
+        attributes: &[],
         specifier: b"./b",
         importer: PROGRAM_FILE,
+        is_importer_from_plugin: false,
+        resolve_dir: None,
         kind: ImportKind::Stmt,
     };
     let resolution = WithoutServices.resolve(&request, &mut log).unwrap();
@@ -78,6 +84,7 @@ fn json_loaders_parse_values() {
     let atoms = Interner::new_in(&session);
     for loader in [Loader::Json, Loader::Jsonc] {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: br#"{"a":[1,-2,null]}"#,
             loader,
@@ -112,6 +119,7 @@ fn text_loader_returns_string_and_replaces_ill_formed_bytes() {
     ];
     for (contents, text) in texts {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.txt",
             contents,
             loader: Loader::Text,
@@ -134,6 +142,7 @@ fn invalid_json_fails() {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let file = SourceFile {
+        namespace: FILE_NAMESPACE,
         path: b"/project/broken.json",
         contents: br#"{"a":"#,
         loader: Loader::Json,
@@ -141,9 +150,10 @@ fn invalid_json_fails() {
     let mut log = Log::init();
     let result = WithoutServices.parse_data(&file, session.arena(), &atoms, &mut log);
     assert!(matches!(result, Err(DataFailure::InvalidText)));
-    assert_eq!((log.msgs.len(), log.errors), (1, 1));
+    assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
+    let msgs = log.msgs.take();
     assert_eq!(
-        &*log.msgs[0].data.text,
+        &*msgs[0].data.text,
         b"\"/project/broken.json\" is not valid JSON"
     );
 }
@@ -160,6 +170,7 @@ fn other_loaders_are_unsupported() {
     ];
     for (loader, feature) in loaders {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a",
             contents: b"a = 1",
             loader,

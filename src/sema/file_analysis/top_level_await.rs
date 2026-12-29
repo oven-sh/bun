@@ -1,15 +1,21 @@
-use crate::fold::{Decisions, TreeNode, push_children};
-use crate::hir::{ExprKind, File, FnBody, FnId, IdList, StmtId, StmtKind, VarKind};
+use crate::fold::{Decisions, TreeNode, push_children, push_parameter_decorators};
+use crate::hir::{ExprKind, File, FnBody, FnId, IdList, StmtId, StmtKind, VarKind, rare};
 use crate::util::FxHashSet;
+
+/// The parser does not count an `await` in the decorator of a parameter.
+fn may_await_at_top_level(hir: &File<'_>) -> bool {
+    hir.has_top_level_await() || hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
+}
 
 pub(crate) fn has_live_top_level_await(hir: &File<'_>, decisions: &Decisions<'_>) -> bool {
     let roots = hir.ids(hir.body).map(TreeNode::Stmt).collect();
-    hir.has_top_level_await() && has_await_below(hir, decisions, roots, Sought::Live)
+    may_await_at_top_level(hir) && has_await_below(hir, decisions, roots, Sought::Live)
 }
 
 pub(crate) fn has_written_top_level_await(hir: &File<'_>) -> bool {
     let roots = hir.ids(hir.body).map(TreeNode::Stmt).collect();
-    hir.has_top_level_await() && has_await_below(hir, &Decisions::default(), roots, Sought::Written)
+    may_await_at_top_level(hir)
+        && has_await_below(hir, &Decisions::default(), roots, Sought::Written)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -50,7 +56,10 @@ fn has_await_below(
     let mut stack = roots;
     while let Some(node) = stack.pop() {
         let is_await = match node {
-            TreeNode::Function(_) => continue,
+            TreeNode::Function(function) => {
+                push_parameter_decorators(hir, function, &mut stack);
+                continue;
+            }
             TreeNode::Expr(expr) if decisions.is_dead_expr(expr) => continue,
             TreeNode::Expr(expr) if !visited_exprs.insert(expr) => continue,
             TreeNode::Stmt(stmt) if decisions.is_dead_stmt(stmt) => continue,

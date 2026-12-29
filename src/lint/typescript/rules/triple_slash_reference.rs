@@ -68,7 +68,7 @@ impl TripleSlashReference {
             _ => return,
         };
         // oxlint ignores an import in a `declare module`.
-        let is_ignored = cx.language().is_oxlint && !matches!(stmt.parent(), Node::File(_));
+        let is_ignored = cx.language().is_oxlint() && !matches!(stmt.parent(), Node::File(_));
         if is_ignored {
             return;
         }

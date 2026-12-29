@@ -45,7 +45,7 @@ impl Rule for ConstComparisons {
             return;
         }
         if op == BinOp::Or {
-            return check_redundant_logical_expression(left, right, true, cx);
+            return check_redundant_logical_expression(left, right, LogicalOp::Or, cx);
         }
         // All the `&&` in `a && b && c` are checked together, starting from the outermost.
         let is_and = |it: Node| matches!(it, Node::Expr(parent) if parent.binary_op() == Some(BinOp::And));
@@ -132,7 +132,7 @@ fn check_logical_expressions<'a>(root: Expr<'a>, cx: &Cx<'a, ConstComparisons>) 
         {
             check_right_operand(left_comparisons, comparison, and.right, cx);
         }
-        check_redundant_logical_expression(and.left, and.right, false, cx);
+        check_redundant_logical_expression(and.left, and.right, LogicalOp::And, cx);
     }
 }
 
@@ -190,15 +190,28 @@ fn check_right_operand<'a>(
     }
 }
 
-fn check_redundant_logical_expression<'a>(left: Expr<'a>, right: Expr<'a>, is_or: bool, cx: &Cx<'a, ConstComparisons>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogicalOp {
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+}
+
+fn check_redundant_logical_expression<'a>(
+    left: Expr<'a>,
+    right: Expr<'a>,
+    op: LogicalOp,
+    cx: &Cx<'a, ConstComparisons>,
+) {
     let complementary = || {
-        let (help, left_label, right_label) = match is_or {
-            true => (
+        let (help, left_label, right_label) = match op {
+            LogicalOp::Or => (
                 "This logical expression will always evaluate to true",
                 "If this expression evaluates to false",
                 "This expression must evaluate to true",
             ),
-            false => (
+            LogicalOp::And => (
                 "This logical expression will always evaluate to false",
                 "If this expression evaluates to true",
                 "This expression cannot also evaluate to true",

@@ -17,7 +17,9 @@ pub mod font_face;
 pub mod font_palette_values;
 pub mod import;
 pub mod keyframes;
+pub mod known;
 pub mod layer;
+pub mod mangle;
 pub mod media;
 pub mod namespace;
 pub mod nesting;
@@ -31,7 +33,7 @@ pub mod unknown;
 pub mod viewport;
 
 // ─── CssRule variant table ────────────────────────────────────────────────
-// Single source of truth for the 21 typed rule payloads. Adding a new
+// Single source of truth for the typed rule payloads. Adding a new
 // at-rule = one line here; the enum variant + `to_css` arm + `deep_clone`
 // arm are generated. `Unknown`/`Custom`/`Ignored` stay a fixed tail because
 // their `to_css` arms are special-cased (see the note on `Custom`).
@@ -50,6 +52,14 @@ macro_rules! css_rule_variants {
         }
 
         impl<'bump, R> CssRule<'bump, R> {
+            fn loc(&self) -> Option<Location> {
+                match self {
+                    $( CssRule::$Variant(x) => Some(x.loc), )+
+                    CssRule::Unknown(x) => Some(x.loc),
+                    CssRule::Custom(_) | CssRule::Ignored => None,
+                }
+            }
+
             pub fn to_css(
                 &self,
                 dest: &mut Printer,
@@ -145,6 +155,8 @@ css_rule_variants! {
     Scope(scope::ScopeRule<'bump, R>, ctx),
     /// A `@starting-style` rule.
     StartingStyle(starting_style::StartingStyleRule<'bump, R>, ctx),
+    /// An at-rule that is known to hold declarations.
+    Known(known::KnownAtRule<'bump>),
 }
 
 // The bundler's worker threads share parsed style sheets.
@@ -270,21 +282,6 @@ fn decl_block_to_css(
     dest.write_char(b'}')
 }
 
-/// `VendorPrefix` serialization. Lives here because the
-/// canonical `impl VendorPrefix` block in lib.rs hasn't grown a `to_css`
-/// yet and `rules/` is the only caller.
-#[inline]
-fn vendor_prefix_to_css(prefix: css::VendorPrefix, dest: &mut Printer) -> Result<(), PrintErr> {
-    use css::VendorPrefix as VP;
-    match prefix.bits() {
-        b if b == VP::WEBKIT.bits() => dest.write_str("-webkit-"),
-        b if b == VP::MOZ.bits() => dest.write_str("-moz-"),
-        b if b == VP::MS.bits() => dest.write_str("-ms-"),
-        b if b == VP::O.bits() => dest.write_str("-o-"),
-        _ => Ok(()),
-    }
-}
-
 /// Port of `DashedIdentFns.toCss` → `Printer.writeDashedIdent`. The
 /// non-css-module path (the only one any current rule reaches) is
 /// `--` + `serialize_name(rest)`.
@@ -385,6 +382,10 @@ impl<'bump, R> CssRuleList<'bump, R> {
             if core::mem::take(&mut dest.pending_semicolon) {
                 dest.write_char(b';')?;
             }
+            if let Some(loc) = rule.loc() {
+                dest.print_legal_comments_before(loc)?;
+                dest.add_mapping(loc);
+            }
             rule.to_css(dest, ctx)?;
             previous = if is_statement {
                 PreviousRule::Statement
@@ -421,7 +422,7 @@ impl<'bump, R> CssRuleList<'bump, R> {
         // The `:dir()` rules of later nested declarations go before the nested rules.
         let mut dir_rules: Vec<CssRule<R>> = Vec::new();
         let mut dir_slot = 0;
-        let mut rules: Vec<CssRule<R>> = Vec::new();
+        let mut rules: Vec<CssRule<R>> = Vec::with_capacity(self.v.len());
 
         let mut source = self.v.iter_mut().peekable();
         while let Some(rule) = source.next() {
@@ -1220,7 +1221,7 @@ pub struct MinifyContext<'a, 'bump> {
     /// Pre-scanned `@custom-media` definitions, if the feature is enabled.
     pub(crate) custom_media:
         Option<bun_collections::ArrayHashMap<Box<[u8]>, custom_media::CustomMediaRule<'bump>>>,
-    pub(crate) extra: &'a css::StylesheetExtra,
+    pub(crate) extra: &'a css::StylesheetExtra<'a>,
     pub(crate) css_modules: bool,
     /// First minification error encountered (surfaced out-of-band).
     pub(crate) err: Option<css::error::MinifyError>,

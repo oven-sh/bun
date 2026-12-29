@@ -25,7 +25,7 @@
 //   ──────────── ─────────────────────────────────────────────────────────────────
 //   lazy         (&JSGlobalObject) -> JsResult<JSValue>|JSValue
 //                  → host_fn::to_js_host_call(g, || path::name(g))
-//   generic      (T0, T1, …) -> R   where Tn ∈ {&X, &mut X, *T, scalar}
+//   generic      (T0, T1, …) -> R   where Tn ∈ {&X, &mut X, &[X], &mut [X], *T, scalar}
 //                  → unsafe extern "C" fn(<ptr-ified Tn>) -> R { path::name(<deref>) }
 //
 // Anything that doesn't fit `generic` (lifetimes, generics, `impl Trait`)
@@ -34,19 +34,13 @@
 // The generator also walks every `unsafe extern "C" {` block under the scan
 // roots and emits a per-file tally as a trailing comment block
 // in the output (audit aid for spotting duplicate declarations).
-//
-// Usage: `bun run src/codegen/generate-host-exports.ts <codegenDir>`
 
-import { existsSync, readFileSync } from "fs";
-import path from "path";
-import { readdirRecursive, writeIfNotChanged } from "./helpers.ts";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { readOptions, writeOutputs } from "./generator.ts";
+import { readdirRecursive } from "./helpers.ts";
 
-const argv = process.argv.slice(2);
-const outBase = argv.pop();
-if (!outBase) {
-  console.error("usage: generate-host-exports.ts <codegenDir>");
-  process.exit(1);
-}
+const { output } = readOptions({ output: "path" });
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const scanRoots = [
@@ -104,7 +98,7 @@ interface Param {
   cTy: string;
   /** expression to pass into the impl from the thunk param `name` */
   callExpr: string;
-  /** `&[T]` param: the C signature carries a trailing `name_len: usize` */
+  /** slice param: the C signature carries a trailing `name_len: usize` */
   extraLen?: boolean;
 }
 
@@ -128,21 +122,21 @@ const fnHeadRe = /^\s*pub(?:\([^)]*\))?\s+(unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_
 
 function ptrify(ty: string): { cTy: string; deref: (n: string) => string; extraLen?: boolean } {
   ty = ty.trim();
-  // `&[T]` — C passes `(const T* name, size_t name_len)`; the thunk rebuilds
+  // `&[T]`, `&mut [T]` — C passes `(T* name, size_t name_len)`; the thunk rebuilds
   // the slice (null/0 → empty).
-  const slice = /^&\s*\[\s*([^;]+?)\s*\]$/.exec(ty);
+  const slice = /^&\s*(mut\s+)?\[\s*([^;]+?)\s*\]$/.exec(ty);
   if (slice) {
-    const elem = slice[1].trim();
+    const [, mut, elem] = slice;
     return {
-      cTy: `*const ${elem}`,
+      cTy: `*${mut ? "mut" : "const"} ${elem}`,
       extraLen: true,
       deref: n =>
-        `{\n        // SAFETY: C++ caller passes \`${n}_len\` live elements at \`${n}\` (or 0).\n        unsafe { ::bun_core::ffi::slice(${n}, ${n}_len) }\n    }`,
+        `{\n        // SAFETY: C++ caller passes \`${n}_len\` live elements at \`${n}\` (or 0)${mut ? ", which no other argument overlaps" : ""}.\n        unsafe { ::bun_core::ffi::slice${mut ? "_mut" : ""}(${n}, ${n}_len) }\n    }`,
     };
   }
-  // Other slice shapes (`&mut [T]`, `&'a [T]`) and `&str` are NOT FFI-safe; reject.
+  // Other slice shapes (`&'a [T]`) and `&str` are NOT FFI-safe; reject.
   if (/^&[^\[]*\[/.test(ty) || /^&\s*str\b/.test(ty)) {
-    throw new Error(`slice/str param \`${ty}\` is not FFI-safe; use \`&[T]\` (const) or (ptr, len)`);
+    throw new Error(`slice/str param \`${ty}\` is not FFI-safe; use \`&[T]\`, \`&mut [T]\` or (ptr, len)`);
   }
   const refPtr = /^(?:(?:::)?bun_ptr::)?RefPtr\s*<\s*(.+)\s*>$/.exec(ty);
   if (!refPtr && /\bRefPtr\b/.test(ty)) throw new Error(`\`${ty}\`: take a plain \`RefPtr<T>\` by value`);
@@ -459,7 +453,7 @@ pub extern "Rust" fn ${e.symbol}(${sig}) -> ${e.ret} {
       const body = retIsJsResult && globalParam ? `host_fn::to_js_host_call(${globalParam.name}, || ${inner})` : inner;
       return `
 // ${loc}
-${emitNoMangle(e, sig, cRet, `${binds}    ${body}`)}`;
+${emitNoMangle({ ...e, isUnsafe: e.isUnsafe || binds !== "" }, sig, cRet, `${binds}    ${body}`)}`;
     }
   }
 }
@@ -518,12 +512,4 @@ const externAudit =
     .join("\n") +
   "\n";
 
-writeIfNotChanged(path.join(outBase, "generated_host_exports.rs"), header + imports + body + "\n" + externAudit);
-
-console.log(
-  `generated_host_exports.rs: ${exportsFound.length} exports ` +
-    `(lazy=${exportsFound.filter(e => e.shape === "lazy").length}, ` +
-    `generic=${exportsFound.filter(e => e.shape === "generic").length}, ` +
-    `rust=${exportsFound.filter(e => e.shape === "rust").length}); ` +
-    `${externTotal} extern-C blocks audited`,
-);
+writeOutputs(new Map([[output, header + imports + body + "\n" + externAudit]]));

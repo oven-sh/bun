@@ -35,7 +35,7 @@ impl Rule for JsxNoDuplicateProps {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        (!file.language().is_oxlint || is_jsx(file)).then_some(())
+        (!file.language().is_oxlint() || is_jsx(file)).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -47,7 +47,7 @@ impl Rule for JsxNoDuplicateProps {
         if count < 2 {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint doesn't have this option.
         if self.ignore_case && !is_oxlint {
             let mut props: FxHashSet<Cow<'a, [u8]>> = FxHashSet::default();

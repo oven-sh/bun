@@ -5,8 +5,8 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use bun_jsc::bindgen::JsWrapper;
-use bun_jsc::{JSValue, JsCell, Strong, WrapperGuard};
-use bun_ptr::RefPtr;
+use bun_jsc::{JSValue, Strong, WrapperGuard};
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_valkey::client::Attempt;
 
 use super::JSValkeyClient;
@@ -67,7 +67,7 @@ pub(crate) struct Dial {
 
 /// The [`Dial`] of the open socket. It lends nothing: script can close the socket under an event.
 #[derive(Default)]
-pub(crate) struct SocketDial(JsCell<Option<Dial>>);
+pub(crate) struct SocketDial(Cell<Option<Dial>>);
 
 impl SocketDial {
     pub(crate) fn set(&self, dial: Dial) {
@@ -75,11 +75,11 @@ impl SocketDial {
     }
 
     pub(crate) fn hold(&self) -> Option<NonNull<Hold>> {
-        Some(self.0.get().as_ref()?.hold)
+        self.0.read(|dial| Some(dial.as_ref()?.hold))
     }
 
     pub(crate) fn fail(&self, error: Strong) {
-        self.0.with_mut(|dial| {
+        self.0.with_taken(|dial| {
             if let Some(dial) = dial {
                 dial.failure = Some(error);
             }

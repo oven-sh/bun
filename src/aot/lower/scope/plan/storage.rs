@@ -1,12 +1,13 @@
 use bun_sema::bind::{BindingKind, ScopeId, SymbolId};
 use bun_sema::hir::FnId;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
+use bun_sort::SortByNumber;
 
 use super::sharing::is_immutable;
 use super::{BindingSharing, Context, Placements};
 use crate::ir::VariableKey;
 use crate::lower::captures::CapturePlan;
-use crate::lower::scope::analysis::{SlotKey, find_by_key, sort_unique};
+use crate::lower::scope::analysis::{SlotKey, sort_unique};
 use crate::lower::scope::{BindingForm, BindingRef, Placement, Storage};
 
 pub(super) fn place_bindings(
@@ -29,10 +30,10 @@ pub(super) fn place_bindings(
     let hoisted = context.walk.hoisted_functions.iter();
     let hoisted = hoisted.filter(|hoisted| makes_scope_ahead && hoisted.0 == context.file_scope);
     let mut made_ahead: Vec<SymbolId> = hoisted.map(|hoisted| hoisted.1).collect();
-    made_ahead.sort_unstable();
+    made_ahead.sort_numbers();
     let place = |binding: BindingRef| {
         let scope = context.storage_scope(binding);
-        let storage = if context.has_instances
+        let storage = if context.instances.is_some()
             && let Some(field) = find_by_key(&sharing.instance_fields, binding)
         {
             Storage::Instance { field }
@@ -108,6 +109,6 @@ pub(super) fn find_initial_functions(
             functions.push((symbol, function));
         }
     }
-    functions.sort_unstable();
+    functions.sort_numbers();
     functions
 }

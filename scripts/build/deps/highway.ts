@@ -13,6 +13,7 @@
 import type { Dependency, DirectBuild } from "../source.ts";
 
 const HIGHWAY_COMMIT = "2607d3b5b0113992fe84d3848859eae13b3b52c1";
+const HIGHWAY_SHA256 = "20f5268e25103e24271b2eb023a4f7025ab4d9a7648ddce3cb0124f534d664a6";
 
 // The scalable SVE/SVE2 targets and SVE_256, which Highway starts building at clang >= 22, stay
 // off: bun's movemask-style kernels (highway_json/xml/sourcemap.cpp) use BitsFromMask, which only
@@ -27,6 +28,7 @@ export const highway: Dependency = {
     kind: "github-archive",
     repo: "google/highway",
     commit: HIGHWAY_COMMIT,
+    sha256: HIGHWAY_SHA256,
   }),
 
   patches: ["patches/highway/silence-warnings.patch", "patches/highway/sve2-requires-sve.patch"],

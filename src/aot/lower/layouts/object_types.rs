@@ -1,4 +1,4 @@
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use std::rc::Rc;
@@ -258,7 +258,10 @@ impl DescribedNames {
                 _ => first_bytes,
             };
         }
-        names.sort_unstable_by(|first, second| first.compare(second, text));
+        names.sort_by_number_then_by(
+            |name| name.first_bytes,
+            |first, second| first.compare(second, text),
+        );
     }
 
     fn drop_repeated_names(&mut self) {
@@ -1452,7 +1455,7 @@ impl FileLowering<'_, '_, '_, '_> {
         if sorted.len() as u64 > limit {
             let mut source_indexes: Vec<usize> =
                 sorted.iter().map(|member| member.source_index).collect();
-            source_indexes.sort_unstable();
+            source_indexes.sort_numbers();
             let first_dropped = source_indexes[limit as usize];
             sorted.retain(|member| member.source_index < first_dropped);
         }
@@ -1531,7 +1534,23 @@ impl FileLowering<'_, '_, '_, '_> {
         is_listed || added.contains(&(BuiltinId::ObjectPrototype, name))
     }
 
+    pub(in crate::lower) fn find_names_of_namespace_spread(
+        &self,
+        source: ExprId,
+    ) -> Option<Vec<(Atom, SymbolId)>> {
+        let spread = self.hir.skip_type_assertions(source);
+        let modules = self.inputs.modules;
+        let names = modules.names_of_namespace_spread(self.file, spread)?;
+        Some(names.to_vec())
+    }
+
     fn collect_names_copied_from_literal(&mut self, source: ExprId, members: &mut Members) {
+        if let Some(names) = self.find_names_of_namespace_spread(source) {
+            for (name, _) in names {
+                members.push((self.name_key(name), ObjectMemberKind::Field));
+            }
+            return;
+        }
         if let Ok(ty) = self.queries.expression_type(source)
             && matches!(
                 self.queries.object_origin(ty),
@@ -1688,7 +1707,7 @@ impl FileLowering<'_, '_, '_, '_> {
                         continue;
                     };
                     let mut listed: SmallVec<[ListedMember; 8]> = listed.iter().copied().collect();
-                    listed.sort_by_key(|member| member.property_index);
+                    listed.sort_by_number(|member| member.property_index);
                     for member in listed {
                         if let MemberName::String(name) = member.name {
                             members.push((self.name_key(name), ObjectMemberKind::Field));

@@ -7,7 +7,7 @@
 
 use super::Error;
 use super::ast::{Kind, NOTHING, NodeId, Range, Text, Tree};
-use super::parser::{Statement, StatementKind};
+use super::parser::{BlockLayout, Statement, StatementKind};
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejection};
 use bun_core::strings;
@@ -128,12 +128,19 @@ fn starts_with_keyword(text: &[u8], keyword: [u8; 6]) -> bool {
     units <= 6 && upper.as_bytes() == keyword
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum TagKind {
+    #[default]
+    Start,
+    SelfClosing,
+    End,
+}
+
 #[derive(Copy, Clone, Default)]
 struct Tag {
-    is_end: bool,
+    kind: TagKind,
     name: Text,
     start: usize,
-    is_self_closing: bool,
     /// Something in it gets dropped.
     is_verbatim: bool,
 }
@@ -247,12 +254,11 @@ impl Builder<'_> {
         self.children.push(text);
     }
 
-    fn begin_tag(&mut self, is_end: bool) {
+    fn begin_tag(&mut self, kind: TagKind) {
         self.tag = Tag {
-            is_end,
+            kind,
             name: Text::EMPTY,
             start: self.tag_open,
-            is_self_closing: false,
             is_verbatim: false,
         };
         self.is_tag_name_buffer_empty = false;
@@ -298,7 +304,7 @@ impl Builder<'_> {
     }
 
     fn finish_tag(&mut self) -> Result<(), Error> {
-        if self.tag.is_end {
+        if self.tag.kind == TagKind::End {
             return self.finish_end_tag(false);
         }
         // Prettier sorts them by start offset. Each list is already sorted, so this merges them.
@@ -317,7 +323,7 @@ impl Builder<'_> {
             attributes: self.tree.add_list(&self.sorted_tag_parts),
             block_params: self.tree.add_names(&self.tag_params),
             children: Range::default(),
-            is_self_closing: self.tag.is_self_closing,
+            is_self_closing: self.tag.kind == TagKind::SelfClosing,
         };
         let element = self.tree.add(kind, self.tag.start, self.index);
         if self.tag.is_verbatim {
@@ -331,7 +337,7 @@ impl Builder<'_> {
         if name == b":" {
             return Err(self.error_at(Message::InvalidTagName, self.tag.start));
         }
-        if is_void_tag(name) || self.tag.is_self_closing {
+        if is_void_tag(name) || self.tag.kind == TagKind::SelfClosing {
             return self.finish_end_tag(true);
         }
         Ok(())
@@ -427,7 +433,7 @@ impl Builder<'_> {
             is_dynamic,
             ..
         } = self.attribute;
-        if self.tag.is_end {
+        if self.tag.kind == TagKind::End {
             return Err(self.error_at(Message::AttributeInEndTag, start));
         }
         if self.text(name).starts_with(b"|")
@@ -478,7 +484,7 @@ impl Builder<'_> {
         }
         self.state = State::BeforeAttributeName;
         self.index += 1;
-        if self.tag.is_end {
+        if self.tag.kind == TagKind::End {
             return Err(self.error(Message::InvalidBlockParameters));
         }
         loop {
@@ -645,7 +651,7 @@ impl Builder<'_> {
                     self.state = State::EndTagOpen;
                 } else if starts_tag_name(character) {
                     self.state = State::TagName;
-                    self.begin_tag(false);
+                    self.begin_tag(TagKind::Start);
                     self.append_to_tag_name();
                 } else {
                     self.tree.has_lost_text = true;
@@ -977,10 +983,10 @@ impl Builder<'_> {
             State::SelfClosingStartTag => {
                 if character == b'>' {
                     self.index += 1;
-                    if self.tag.is_end {
+                    if self.tag.kind == TagKind::End {
                         return Err(self.error_at(Message::SelfClosingEndTag, self.tag.start));
                     }
-                    self.tag.is_self_closing = true;
+                    self.tag.kind = TagKind::SelfClosing;
                     self.finish_tag()?;
                     self.state = State::BeforeData;
                 } else {
@@ -991,7 +997,7 @@ impl Builder<'_> {
                 self.index += 1;
                 if starts_tag_name(character) {
                     self.state = State::EndTagName;
-                    self.begin_tag(true);
+                    self.begin_tag(TagKind::End);
                     self.append_to_tag_name();
                 } else {
                     self.tree.has_lost_text = true;
@@ -1069,7 +1075,7 @@ impl Builder<'_> {
         if is_trusting || strip != 0 {
             self.tree.keep_verbatim(mustache);
         }
-        if self.tag.is_end
+        if self.tag.kind == TagKind::End
             || !matches!(
                 self.tree.kind(call.path),
                 Kind::Path { .. } | Kind::SubExpression { .. }
@@ -1142,7 +1148,9 @@ impl Builder<'_> {
             StatementKind::Comment { value } => {
                 let comment = self.tree.add(Kind::MustacheComment { value }, start, end);
                 match self.state {
-                    State::BeforeAttributeName | State::AfterAttributeName if !self.tag.is_end => {
+                    State::BeforeAttributeName | State::AfterAttributeName
+                        if self.tag.kind != TagKind::End =>
+                    {
                         self.tag_parts[2].push(comment)
                     }
                     State::BeforeData | State::Data => self.children.push(comment),
@@ -1153,16 +1161,8 @@ impl Builder<'_> {
                     }
                 }
             }
-            StatementKind::Mustache {
-                node,
-                is_valid,
-                is_verbatim,
-            } => {
-                if !is_valid {
-                    return Err(
-                        self.error_at(Message::UnsupportedMustache, statement.start as usize)
-                    );
-                }
+            StatementKind::Rejected(message) => return Err(self.error_at(message, start)),
+            StatementKind::Mustache { node, is_verbatim } => {
                 if is_verbatim {
                     self.tree.keep_verbatim(node);
                 }
@@ -1171,27 +1171,25 @@ impl Builder<'_> {
             StatementKind::Block {
                 node,
                 first_end,
-                has_second,
-                is_inverted,
-                is_valid,
+                layout,
                 is_verbatim,
                 block_params,
             } => {
-                if !matches!(self.state, State::Data | State::BeforeData) || !is_valid {
+                if !matches!(self.state, State::Data | State::BeforeData) {
                     return Err(self.error_at(Message::MisplacedBlock, statement.start as usize));
                 }
                 let first = (index + 1, first_end as usize);
                 let second = (first_end as usize, statement.next as usize);
-                let (default_block, else_block) = match is_inverted {
-                    true => (
+                let (default_block, else_block) = match layout {
+                    BlockLayout::InverseThenProgram => (
                         self.block(second, Range::default())?,
                         self.block(first, Range::default())?,
                     ),
-                    false if has_second => (
+                    BlockLayout::ProgramThenInverse => (
                         self.block(first, block_params)?,
                         self.block(second, Range::default())?,
                     ),
-                    false => (self.block(first, block_params)?, NOTHING),
+                    BlockLayout::Program => (self.block(first, block_params)?, NOTHING),
                 };
                 if let Some(block) = self.tree.nodes.get_mut(node as usize) {
                     (block.start, block.end) = (start as u32, end as u32);

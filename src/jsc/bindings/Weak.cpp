@@ -2,6 +2,7 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include "BunClientData.h"
 #include <JavaScriptCore/Weak.h>
+#include <JavaScriptCore/WeakInlines.h>
 #include <JavaScriptCore/Strong.h>
 
 namespace Bun {
@@ -118,3 +119,12 @@ extern "C" JSC::EncodedJSValue Bun__WeakRef__get(Bun::WeakRef* weakRef)
     }
     return JSC::encodedJSValue();
 }
+
+extern "C" JSC::WeakImpl* JSC__WeakImpl__allocate(JSC::JSCell* cell) { return JSC::WeakSet::allocate(cell); }
+
+extern "C" JSC::EncodedJSValue JSC__WeakImpl__get(JSC::WeakImpl* weak)
+{
+    return weak->state() == JSC::WeakImpl::Live ? JSC::JSValue::encode(weak->jsValue()) : JSC::encodedJSValue();
+}
+
+extern "C" void JSC__WeakImpl__deallocate(JSC::WeakImpl* weak) { JSC::WeakSet::deallocate(weak); }

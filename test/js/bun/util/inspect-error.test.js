@@ -104,7 +104,7 @@ test("Error inside minified file (no color) ", () => {
 
       error: error inside long minified file!
             at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2850)
-            at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2890)
+            at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2893)
             at <anonymous> ([dir]/inspect-error.test.js:87:5)"
     `);
   }
@@ -133,7 +133,7 @@ test("Error inside minified file (color) ", () => {
 
       error: error inside long minified file!
             at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2850)
-            at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2890)
+            at <anonymous> ([dir]/inspect-error-fixture.min.js:26:2893)
             at <anonymous> ([dir]/inspect-error.test.js:115:5)"
     `);
   }
@@ -685,6 +685,29 @@ test.concurrent("prints the source preview for an error positioned at the end of
     excerpt: ["1 | xyz", "       ^", "ReferenceError: xyz is not defined"],
   });
   expect(exitCode).toBe(1);
+});
+
+test.concurrent.each([
+  {
+    frames: "only built-in modules",
+    source: `require("dns").resolve4("a..b", err => console.log(err));`,
+    first: "error: queryA EBADNAME a..b",
+  },
+  {
+    frames: "an internal module above the script",
+    source: `require("dns").setServers(["x"]);`,
+    first: `1 | require("dns").setServers(["x"]);`,
+  },
+])("the source preview leaves out built-in code if the stack has $frames", async ({ source, first }) => {
+  using dir = tempDir("inspect-error-built-in", { "index.js": source });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect((stdout + stderr).split(/\r?\n/)[0]).toBe(first);
 });
 
 test.concurrent("reports the right position for a multi-line `new` expression in a 16-bit source", async () => {

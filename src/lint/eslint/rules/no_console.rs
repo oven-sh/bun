@@ -43,29 +43,39 @@ fn removable_statement(member: Expr<'_>) -> Option<Stmt<'_>> {
     .then_some(statement)
 }
 
+/// What oxlint's suggestion leaves in place of the call.
+enum Replacement {
+    Nothing,
+    /// Where a statement or body is required.
+    EmptyBlock,
+    /// Where a value is required.
+    Undefined,
+}
+
 /// oxlint's `remove_console`, for a `member` that's directly in a call. Returns the span to replace and the
-/// replacement: nothing for a statement, a block where a statement or body is required, and `undefined` where a value
-/// is required.
-fn oxlint_replacement(member: Expr) -> Option<(Span, &'static str)> {
+/// replacement.
+fn oxlint_replacement(member: Expr) -> Option<(Span, Replacement)> {
     let call = parent_node(member)?.as_expr().filter(|it| it.tag() == ExprTag::Call)?;
     if call.is_chain_root() {
-        return Some((call.span(), ""));
+        return Some((call.span(), Replacement::Nothing));
     }
     let needs_statement = |it: Stmt| {
         matches!(it.tag(), StmtTag::If | StmtTag::While | StmtTag::For | StmtTag::ForIn | StmtTag::ForOf)
     };
-    let text = match call.parent() {
+    let replacement = match call.parent() {
         Node::Stmt(statement) if statement.tag() == StmtTag::Expr => {
             let is_body = matches!(statement.parent(), Node::Stmt(parent) if needs_statement(parent));
-            return Some((statement.span(), if is_body { "{}" } else { "" }));
+            return Some((statement.span(), if is_body { Replacement::EmptyBlock } else { Replacement::Nothing }));
         }
-        Node::Stmt(parent) if needs_statement(parent) => "{}",
-        Node::Func(func) if func.is_arrow() => "{}",
-        Node::Expr(parent) if parent.tag() == ExprTag::Cond || parent.binary_op() == Some(BinOp::Comma) => "undefined",
-        Node::Prop(prop) if prop.kind() == PropKind::Init && !prop.is_jsx_attribute() => "undefined",
-        _ => "",
+        Node::Stmt(parent) if needs_statement(parent) => Replacement::EmptyBlock,
+        Node::Func(func) if func.is_arrow() => Replacement::EmptyBlock,
+        Node::Expr(parent) if parent.tag() == ExprTag::Cond || parent.binary_op() == Some(BinOp::Comma) => {
+            Replacement::Undefined
+        }
+        Node::Prop(prop) if prop.kind() == PropKind::Init && !prop.is_jsx_attribute() => Replacement::Undefined,
+        _ => Replacement::Nothing,
     };
-    Some((call.outer_span(), text))
+    Some((call.outer_span(), replacement))
 }
 
 impl NoConsole {
@@ -101,7 +111,7 @@ impl Rule for NoConsole {
             return;
         }
         // oxlint doesn't report `console[a]` or `console[0]`.
-        if cx.language().is_oxlint && member.tag() == ExprTag::Index && static_property_name(member).is_none() {
+        if cx.language().is_oxlint() && member.tag() == ExprTag::Index && static_property_name(member).is_none() {
             return;
         }
         let Some(reference) = obj.reference() else {
@@ -112,18 +122,20 @@ impl Rule for NoConsole {
         }
         // For oxlint the span ends with the name, before the `]`.
         let report_span = match member.kind() {
-            ExprKind::Index { index, .. } if cx.language().is_oxlint => member.span().to(index.span()),
+            ExprKind::Index { index, .. } if cx.language().is_oxlint() => member.span().to(index.span()),
             _ => member.span(),
         };
         let report = match self.allowed.is_empty() {
             true => cx.report(report_span, UNEXPECTED),
             false => cx.report(report_span, LIMITED).data("allowed", self.allowed.join(&b", "[..])),
         };
-        if cx.language().is_oxlint {
-            if let Some((at, text)) = oxlint_replacement(member) {
-                match text {
-                    "undefined" => report.suggest_dangerously(REMOVE_METHOD_CALL, |fixer| fixer.replace(at, text)),
-                    _ => report.suggest(REMOVE_METHOD_CALL, |fixer| fixer.replace(at, text)),
+        if cx.language().is_oxlint() {
+            if let Some((at, replacement)) = oxlint_replacement(member) {
+                let replace_with = |text: &'static str| move |fixer: Fixer<'a>| fixer.replace(at, text);
+                match replacement {
+                    Replacement::Nothing => report.suggest(REMOVE_METHOD_CALL, replace_with("")),
+                    Replacement::EmptyBlock => report.suggest(REMOVE_METHOD_CALL, replace_with("{}")),
+                    Replacement::Undefined => report.suggest_dangerously(REMOVE_METHOD_CALL, replace_with("undefined")),
                 };
             }
             return;

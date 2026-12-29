@@ -4,7 +4,7 @@ use super::answers::{
     QueryLimit, UnknownParent,
 };
 use super::prototype_links::{
-    EndsOfArguments, FunctionCall, LinkEnd, PrototypeLink, PrototypeLinks, list_in,
+    EndsOfArguments, FunctionCall, LinkEnd, LinkParent, PrototypeLink, PrototypeLinks, list_in,
 };
 use super::queries::Queries;
 use super::type_identity::ObjectOrigin;
@@ -12,14 +12,15 @@ use super::type_shape::ShapeKind;
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, SymFlags};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, FileKind, Flags, FnId, FnKind, ModuleName, PropKey, PropKind,
-    StmtKind,
+    self, ClassId, ClassSide, ExprId, ExprKind, FileKind, Flags, FnId, FnKind, ModuleName, PropKey,
+    PropKind, StmtKind,
 };
 use crate::node::NodeData;
 use crate::program::{FileId, Sym};
 use crate::session::Arena;
 use crate::types::{TypeData, TypeId};
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -45,16 +46,16 @@ impl<'s> LinkedFunctions<'s> {
         let mut of_functions = Vec::new();
         let mut ends = Vec::new();
         for link in links {
-            ends.extend(link.parent.and_then(find_function_in_file));
+            ends.extend(link.parent.named().and_then(find_function_in_file));
             let Some(child) = find_function_in_file(link.child) else {
                 continue;
             };
             ends.push(child);
-            if link.is_plain_literal {
+            if link.parent == LinkParent::PlainLiteral {
                 continue;
             }
-            let parent = link.parent.and_then(LinkEnd::as_parent);
-            let unknown_parent = match link.parent {
+            let parent = link.parent.named().and_then(LinkEnd::as_parent);
+            let unknown_parent = match link.parent.named() {
                 Some(LinkEnd::Parameter { .. }) => Some(UnknownParent::Parameter),
                 Some(LinkEnd::Value) => Some(UnknownParent::Value),
                 _ => None,
@@ -66,7 +67,7 @@ impl<'s> LinkedFunctions<'s> {
             });
         }
         of_functions.shared_sort_by_key(|link| link.child);
-        ends.sort_unstable();
+        ends.sort_numbers();
         ends.dedup();
         LinkedFunctions {
             links: list_in(arena, &of_functions),
@@ -94,11 +95,12 @@ impl<'s> LinkedFunctions<'s> {
     }
 }
 
-#[derive(Default)]
-struct ParentsOfParameter {
-    declared: Option<LinkEnd>,
-    parameter: Option<LinkEnd>,
-    is_unknown: bool,
+enum ParentsOfParameter {
+    Known {
+        declared: Option<LinkEnd>,
+        parameter: Option<LinkEnd>,
+    },
+    Unknown,
 }
 
 #[derive(Default)]
@@ -109,39 +111,55 @@ struct LinksOfParameters {
 
 impl LinksOfParameters {
     fn add(&mut self, link: PrototypeLink) -> bool {
-        if link.is_plain_literal {
+        if link.parent == LinkParent::PlainLiteral {
             let is_new = !self.links.contains(&link);
             if is_new {
                 self.links.push(link);
             }
             return is_new;
         }
-        let parents = self.parents.entry(link.child).or_default();
-        if parents.is_unknown {
+        let parents = (self.parents.entry(link.child)).or_insert(ParentsOfParameter::Known {
+            declared: None,
+            parameter: None,
+        });
+        let ParentsOfParameter::Known {
+            declared,
+            parameter,
+        } = parents
+        else {
             return false;
-        }
-        let kept = match link.parent {
-            Some(LinkEnd::Parameter { .. }) => &mut parents.parameter,
-            _ => &mut parents.declared,
         };
-        if link.parent.is_some() && *kept == link.parent {
+        let named = link.parent.named();
+        let kept = match named {
+            Some(LinkEnd::Parameter { .. }) => parameter,
+            _ => declared,
+        };
+        if named.is_some() && *kept == named {
             return false;
         }
-        let is_first_of_its_kind = link.parent.is_some() && kept.is_none();
-        *kept = link.parent;
-        parents.is_unknown = !is_first_of_its_kind;
+        let parent = match named {
+            Some(first_of_its_kind) if kept.is_none() => {
+                *kept = named;
+                LinkParent::Named(first_of_its_kind)
+            }
+            Some(_) | None => {
+                *parents = ParentsOfParameter::Unknown;
+                LinkParent::Unknown
+            }
+        };
         self.links.push(PrototypeLink {
             child: link.child,
-            parent: link.parent.filter(|_| is_first_of_its_kind),
-            is_plain_literal: false,
+            parent,
         });
         true
     }
 
     fn list(&self) -> Vec<PrototypeLink> {
-        let is_parent_known = |link: &&PrototypeLink| !self.parents[&link.child].is_unknown;
+        let is_parent_known = |link: &&PrototypeLink| {
+            matches!(self.parents[&link.child], ParentsOfParameter::Known { .. })
+        };
         let links = self.links.iter();
-        let links = links.filter(|link| link.parent.is_none() || is_parent_known(link));
+        let links = links.filter(|link| link.parent.named().is_none() || is_parent_known(link));
         links.copied().collect()
     }
 }
@@ -192,7 +210,7 @@ fn find_position(hir: &hir::File<'_>, source: ClassMemberSource) -> u32 {
     match source {
         ClassMemberSource::Member(member) => hir[member].name_pos,
         ClassMemberSource::ParameterProperty(parameter) => hir[parameter].pos,
-        ClassMemberSource::ThisStore(store)
+        ClassMemberSource::ThisStore { store, .. }
         | ClassMemberSource::PrototypeStore(store)
         | ClassMemberSource::StaticStore(store) => hir[store].pos,
     }
@@ -200,7 +218,9 @@ fn find_position(hir: &hir::File<'_>, source: ClassMemberSource) -> u32 {
 
 fn find_store_into_this(member: &ClassMember) -> Option<ExprId> {
     match member.source {
-        ClassMemberSource::ThisStore(store) if !member.is_static => Some(store),
+        ClassMemberSource::ThisStore { store, .. } if member.side == ClassSide::Instance => {
+            Some(store)
+        }
         _ => None,
     }
 }
@@ -267,8 +287,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let ends = self.end_finder(class.file);
         match ends.find_end(heritage) {
             Some(parameter @ LinkEnd::Parameter { .. }) => {
-                let calls = self.prototype_links(class.file).calls();
-                let passed = ends.find_only_end_passed(calls, parameter);
+                let passed = self.find_end_passed(class.file, parameter);
                 passed.is_none().then_some(UnknownParent::Parameter)
             }
             Some(_) => None,
@@ -277,14 +296,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         }
     }
 
+    fn find_end_passed(&mut self, file: FileId, parameter: LinkEnd) -> Option<LinkEnd> {
+        let ends = self.end_finder(file);
+        let calls = self.prototype_links(file).calls();
+        ends.find_only_end_passed(calls, parameter).or_else(|| {
+            let LinkEnd::Parameter { function, index } = parameter else {
+                return None;
+            };
+            let mixin = FunctionRef { file, function };
+            let class = (self.inputs.named_values).find_class_passed_to_mixin(mixin, index)?;
+            Some(LinkEnd::Declaration(class))
+        })
+    }
+
     pub fn class_parent(&mut self, class: ClassRef) -> Option<ClassParent> {
         let heritage = self.c.hir(class.file)[class.class].extends.some()?;
         let ends = self.end_finder(class.file);
         let parent = match ends.find_end(heritage)? {
-            parameter @ LinkEnd::Parameter { .. } => {
-                let calls = self.prototype_links(class.file).calls();
-                ends.find_only_end_passed(calls, parameter)?
-            }
+            parameter @ LinkEnd::Parameter { .. } => self.find_end_passed(class.file, parameter)?,
             end => end,
         };
         let parent = parent.as_parent()?;
@@ -400,10 +429,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             links.extend(of_arguments.filter(|link| matches!(link.child, LinkEnd::Declaration(_))));
         }
         for link in &mut links {
-            if let Some(parent @ LinkEnd::Parameter { .. }) = link.parent
+            if let LinkParent::Named(parent @ LinkEnd::Parameter { .. }) = link.parent
                 && let Some(passed) = ends.find_only_end_passed(of_file.calls(), parent)
             {
-                link.parent = Some(passed);
+                link.parent = LinkParent::Named(passed);
             }
         }
         LinkedFunctions::new(self.c.arena, file, &links)
@@ -627,7 +656,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             Some(own) => own.members,
             None => &[],
         };
-        let instance_members = own_members.iter().filter(|member| !member.is_static);
+        let instance_members = own_members
+            .iter()
+            .filter(|member| member.side == ClassSide::Instance);
         let mut members = MembersByPosition {
             instance_names: instance_members.map(|member| member.name).collect(),
             by_position: Vec::from_iter(
@@ -645,7 +676,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             self.add_fields_stored_by(call.callee, is_unconditional, &mut given_this, &mut fields);
             for field in fields {
                 let field = ClassMember {
-                    source: ClassMemberSource::ThisStore(call.call),
+                    source: ClassMemberSource::ThisStore {
+                        store: call.call,
+                        may_be_defined_above: field.source.may_be_defined_above(),
+                    },
                     ..field
                 };
                 members.add(hir[call.call].pos, field);
@@ -776,9 +810,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 source: ClassMemberSource::PrototypeStore(property.value),
                 is_made_at_birth: false,
                 types: PositionTypes::unwritten(checked),
-                is_static: false,
+                side: ClassSide::Instance,
                 is_optional: true,
-                may_be_defined_above: false,
                 form: MemberForm::default(),
             };
             members.add(hir[property.value].pos, member);
@@ -807,8 +840,7 @@ mod tests {
     fn link(child: LinkEnd, parent: Option<LinkEnd>) -> PrototypeLink {
         PrototypeLink {
             child,
-            parent,
-            is_plain_literal: false,
+            parent: parent.into(),
         }
     }
 

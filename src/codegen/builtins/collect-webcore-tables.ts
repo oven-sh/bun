@@ -1,8 +1,9 @@
 // The classes that src/jsc/bindings keeps in the form of WebKit's CodeGeneratorJS: `static const HashTableValue JS<X>PrototypeTableValues[]` lists the members,
 // and the body of each member states the IDL type of what it makes: `toJS<IDLBoolean>(..)`. The C++ says which members there are and proves what they answer.
-// A global leads to its C++ class by ZigGlobalObject.lut.txt (`FormData DOMFormDataConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData): JSDOMFormData.
+// A global leads to its C++ class by ZigGlobalObject.lut.txt (`ReadableStream ReadableStreamConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream): JSReadableStream.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { isHidden } from "../helpers.ts";
 import type { Declaration, MemberDeclaration, Problems, Source, SourcedDeclaration } from "./declarations.ts";
 import * as b from "./lib.ts";
 import { compareBytes } from "./paths.ts";
@@ -23,6 +24,7 @@ export interface WebCoreClass {
 
 function listSourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    if (isHidden(entry.name)) return [];
     const path = join(directory, entry.name);
     if (entry.isDirectory()) return listSourceFiles(path);
     return entry.name.endsWith(".cpp") ? [path] : [];
@@ -60,11 +62,10 @@ export function findWebCoreClasses(bunRoot: string): WebCoreClass[] {
 }
 
 const putsTag = "Bun::putToStringTagWithoutTransition(vm, this, info());";
-const putsEntriesUnderIterator =
-  "putDirect(vm, vm.propertyNames->iteratorSymbol, getDirect(vm, vm.propertyNames->builtinNames().entriesPublicName()), static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));";
 
-/** For a declaration file that declares the class of a global: its prototype object has the rows of the C++ table, the tag and the iterator, which collectWebCoreTables() lists, and finishCreation() puts nothing else on it. */
+/** For a declaration file that declares the class of a global: its prototype object has the rows of the C++ table and the tag, which collectWebCoreTables() lists, and finishCreation() puts nothing else on it. */
 export function prototypeBehindGlobalListsAllMembers(global: string): true | undefined {
+  if (generatedClassBehindGlobal(global) !== undefined) return true;
   const found = findWebCoreClasses(ownBunRoot).find(candidate => candidate.global === global);
   if (found === undefined) return undefined;
   const { cppClass, text } = found;
@@ -75,7 +76,6 @@ export function prototypeBehindGlobalListsAllMembers(global: string): true | und
     "Base::finishCreation(vm);",
     `Bun::reifyStaticPropertyTable(vm, ${cppClass}::info(), ${cppClass}PrototypeTableValues, *this);`,
     putsTag,
-    putsEntriesUnderIterator,
     `Bun::WebStreams::installInspectCustom(vm, this, js${cppClass.slice(2)}Prototype_inspectCustom);`,
   ]);
   const linesOf = (part: string): string[] =>
@@ -95,7 +95,14 @@ export function prototypeBehindGlobalListsAllMembers(global: string): true | und
 /** For a declaration file that declares the class of a global: the C++ class of its instances, whose ClassInfo tests them. */
 export function cppClassBehindGlobal(global: string): CppClassRef | undefined {
   const found = findWebCoreClasses(ownBunRoot).find(candidate => candidate.global === global);
-  return found === undefined ? undefined : b.cppClass(found.cppClass, found.header);
+  return found === undefined ? generatedClassBehindGlobal(global) : b.cppClass(found.cppClass, found.header);
+}
+
+/** Of a global whose class is in a `.bind.ts` file. collectBindgen() lists its members. */
+function generatedClassBehindGlobal(global: string): CppClassRef | undefined {
+  const row = new RegExp(`^\\s+${global}\\s+(Bun::Bindgen::Generated)::(\\w+)::get(\\w+)Constructor\\s`, "m");
+  const [, generated, namespace, name] = row.exec(readFileSync(join(ownBunRoot, globalTableFile), "utf8")) ?? [];
+  return name === undefined ? undefined : b.cppClass(`${generated}::JS${name}`, `Generated${namespace}.h`);
 }
 
 // ---- The text of a function
@@ -118,18 +125,18 @@ function bodyOf(text: string, name: string): string | null {
 
 interface Answers {
   idlTypes: string[];
-  /** IDLOperation<JSX>::call and IDLAttribute<JSX>::get throw on a receiver that is no JSX. */
+  /** IDLOperation<JSX>::call throws on a receiver that is no JSX. */
   testsReceiver: boolean;
   /** Every body takes its operands through conversions that hand native code nothing of the operand to write to. */
   changesNoOperand: boolean;
 }
 
-// convert<> of these reads the operand and runs its code. What native code gets is a copy, a wrapped object of its own kind, or a function to keep and call.
-// Not among them: IDLAny and IDLObject (the value itself), buffers and views (their memory), a dictionary (its members may be any of those).
+// convert<> of these reads the operand and runs its code. What native code gets is a copy, or a function to keep and call.
+// Not among them: a dictionary (a member may be the value itself, or the memory of a buffer).
 const conversionsThatOnlyRead = new Set(
   `IDLDOMString IDLUSVString IDLByteString IDLBoolean IDLEnumeration IDLByte IDLOctet IDLShort IDLUnsignedShort IDLLong IDLUnsignedLong IDLLongLong
    IDLUnsignedLongLong IDLFloat IDLUnrestrictedFloat IDLDouble IDLUnrestrictedDouble IDLAtomStringAdaptor IDLRequiresExistingAtomStringAdaptor
-   IDLLegacyNullToEmptyStringAdaptor IDLEnforceRangeAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLUnion IDLSequence IDLRecord IDLInterface
+   IDLLegacyNullToEmptyStringAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLSequence
    IDLCallbackFunction IDLCallbackInterface IDLEventListener`.split(/\s+/),
 );
 
@@ -141,16 +148,11 @@ const waysToLookAtOperand = [
   /\b(?:JSC::)?JSValue distinguishingArg = callFrame->uncheckedArgument\(\d+\);/g,
   /\b(?:argument\d+\.value\(\)|distinguishingArg)\.(?:is\w+|inherits<\w+>)\(\)/g,
   /\basObject\(distinguishingArg\)->inherits<\w+>\(\)/g,
-  // JSDOMFormData.cpp: the native part of a Blob is shared, a File is told by a flag of that part, and the wrapper is kept.
-  /\bBlob::create\(argument\d+\.value\(\)\)/g,
-  /\bJSDOMFile__hasInstance\(JSValue::encode\(jsUndefined\(\)\), lexicalGlobalObject, JSValue::encode\(argument\d+\.value\(\)\)\)/g,
-  /\bblobValue->setWrapper\(asObject\(argument\d+\.value\(\)\)\)/g,
   /\bcallFrame->argumentCount\(\)/g,
   /\bUNUSED_PARAM\(callFrame\);/g,
-  // The bodies behind these are read in their turn, and iteratorForEach() calls its operand.
+  // The bodies behind these are read in their turn.
   /\b\w+(?:Body|Dispatcher|Caller)\(lexicalGlobalObject, callFrame\b/g,
-  /::call\w*<\w+(?:, [\w:]+)?>\(\*lexicalGlobalObject, \*callFrame\b/g,
-  /\biteratorForEach<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
+  /::call\w*<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
 ];
 
 function changesNoOperand(body: string): boolean {
@@ -186,7 +188,7 @@ const emptyValue = /^return (?:\{\s*\}|encodedJSValue\(\)|(?:JSC::)?JSValue::enc
 const valueMadeDirectly = /^return (?:(?:JSC::)?JSValue::encode\()?(?:JSC::)?js(\w+)\(/;
 const throwsOnly = /\bthrow\w*\(|\bBun::ERR::\w+\(|\brejectPromiseWith\w*\(/;
 const entersBody =
-  /\b(?:IDLOperation|IDLAttribute)<(\w+)>::(?:call|get)<(\w+)[,>]|\b(?:IDLOperation|IDLAttribute)<\w+>::(?:callStatic|getStatic)<(\w+)[,>]|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
+  /\bIDLOperation<(\w+)>::call<(\w+)>|\bIDLOperation<\w+>::callStatic<(\w+)>|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
 
 // Null unless every `return` of the body, and of the bodies that it hands the call to, is one that this reads.
 function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<string>): Answers | null {
@@ -200,9 +202,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
     if (!line.endsWith(";")) return null;
     // One of two values: only where both throw is it plain what the line answers.
     if (line.includes(" ? ") && /\btoJS|\bencode\(|\bjs[A-Z]\w*\(/.test(line)) return null;
-    // A receiver of another class is answered with something else than a throw.
-    if (line.includes("CastedThisErrorBehavior::") && !/CastedThisErrorBehavior::(?:Assert|Throw)\b/.test(line))
-      return null;
     const conversions = Array.from(line.matchAll(/\btoJS(?:NewlyCreated)?</g));
     if (conversions.length > 0) {
       for (const conversion of conversions) {
@@ -210,20 +209,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
         if (type === null) return null;
         answers.idlTypes.push(type);
       }
-      continue;
-    }
-    const iterator = /\biteratorCreate<(\w+)>\(\*thisObject, IterationKind::\w+\)/.exec(line);
-    if (iterator !== null) {
-      answers.idlTypes.push(`Iterator<${iterator[1]}>`);
-      continue;
-    }
-    if (/\biteratorForEach<\w+>\(/.test(line)) {
-      answers.idlTypes.push("IDLUndefined");
-      continue;
-    }
-    // JSDOMOperationReturningPromise.h: the promise is made ahead of the body and answered whatever the body does. A receiver of another class rejects it.
-    if (/\bIDLOperationReturningPromise<\w+>::call\w*</.test(line)) {
-      answers.idlTypes.push("IDLPromise<IDLAny>");
       continue;
     }
     const entered = Array.from(line.matchAll(entersBody));
@@ -271,10 +256,9 @@ const stringTypes = new Set(["IDLDOMString", "IDLUSVString", "IDLByteString"]);
 interface TypeContext {
   /** By the name that IDLInterface<> takes. A wrapper is kept and handed out again, so an instance is never new. */
   classOfInterface: ReadonlyMap<string, string>;
-  classOfIterator: ReadonlyMap<string, string>;
 }
 
-// Null for what is left undescribed: IDLAny, IDLObject, a dictionary (an object whose keys depend on the values), a callback, a frozen array, a buffer, an interface that no class of the table stands for.
+// Null for what is left undescribed: a type that is not named here, an interface that no class of the table stands for.
 function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null {
   const open = idlType.indexOf("<");
   const name = open === -1 ? idlType : idlType.slice(0, open);
@@ -284,26 +268,12 @@ function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null
   if (name === "IDLNull") return b.strictNull;
   if (name === "IDLBoolean") return b.bool;
   if (numberTypes.has(name)) return b.f64;
-  // JSDOMConvertEnumeration.h: the text of the enumerator.
-  if (stringTypes.has(name) || name === "IDLEnumeration") return b.string;
+  if (stringTypes.has(name)) return b.string;
   if (name === "IDLAtomStringAdaptor" || name === "IDLRequiresExistingAtomStringAdaptor") return proven[0];
   if (name === "IDLNullable") return proven[0] === null ? null : b.union(proven[0], b.strictNull);
-  if (name === "IDLUnion") {
-    const [first, ...others] = proven;
-    return first === null || others.includes(null) ? null : b.union(first, ...(others as b.TableType[]));
-  }
   if (name === "IDLInterface") {
     const builtinClass = context.classOfInterface.get(typeArguments[0]);
     return builtinClass === undefined ? null : b.instance(builtinClass);
-  }
-  // JSDOMConvertSequences.h: constructArray() over the converted values, at each call.
-  if (name === "IDLSequence")
-    return proven[0] === null ? null : b.instance("Array").holding({ element: proven[0] }).fresh;
-  // The promise is there. What it is settled with is made later, elsewhere.
-  if (name === "IDLPromise") return b.instance("Promise").holding({ value: b.any, reason: b.any });
-  if (name === "Iterator") {
-    const builtinClass = context.classOfIterator.get(typeArguments[0]);
-    return builtinClass === undefined ? null : b.instance(builtinClass).fresh;
   }
   return null;
 }
@@ -353,110 +323,6 @@ const readBy = (getter: b.TableType, receiver: b.TableType, hasSetter: boolean) 
       : {}),
   }) satisfies b.GetterField;
 
-interface IteratorOfClass {
-  cppClass: string;
-  key: string;
-  value: string;
-  /** Compiled code that names a member of the prototype object asks the realm for that object. */
-  prototypeCppExpression: string;
-}
-
-// `struct XIteratorTraits { type = JSDOMIteratorType::Map; using KeyType = ..; using ValueType = ..; }`, `using XIteratorBase = JSDOMIteratorBase<JSX, XIteratorTraits>`, `class XIterator final : public XIteratorBase`.
-function findIterator({ text, cppClass }: WebCoreClass): IteratorOfClass | null {
-  const base = new RegExp(`using (\\w+) = JSDOMIteratorBase<${cppClass}, (\\w+)>;`).exec(text);
-  if (base === null) return null;
-  const traits = new RegExp(`struct ${base[2]} \\{([^}]*)\\}`).exec(text)?.[1];
-  const iterator = new RegExp(`class (\\w+) final : public ${base[1]}\\b`).exec(text)?.[1];
-  const key = /using KeyType = ([^;]+);/.exec(traits ?? "")?.[1];
-  const value = /using ValueType = ([^;]+);/.exec(traits ?? "")?.[1];
-  if (iterator === undefined || key === undefined || value === undefined) return null;
-  // `JSC::JSObject* xIteratorPrototype(JSDOMGlobalObject& globalObject) { return getDOMPrototype<XIterator>(globalObject.vm(), globalObject); }`, which the header of the class declares.
-  const handsOutPrototype = new RegExp(
-    `JSC::JSObject\\* (\\w+)\\(JSDOMGlobalObject& globalObject\\)\\s*\\{\\s*return getDOMPrototype<${iterator}>\\(globalObject\\.vm\\(\\), globalObject\\);\\s*\\}`,
-  ).exec(text)?.[1];
-  if (handsOutPrototype === undefined || !traits?.includes("JSDOMIteratorType::Map")) return null;
-  return { cppClass: iterator, key, value, prototypeCppExpression: `${handsOutPrototype}(*globalObject)` };
-}
-
-// JSDOMIterator.h. next(): createIteratorResultObject() over the key, the value, or jsPair(), which is constructArray() over the two, by the kind that the iterator was made with; undefined behind the end.
-// JSDOMIteratorPrototype::finishCreation() puts `next` and Symbol.toStringTag on the prototype object, which stands below Iterator.prototype.
-function declareIterator(
-  global: string,
-  key: b.TableType,
-  value: b.TableType,
-  prototypeCppExpression: string,
-): Declaration[] {
-  const pair = `${global}Pair`;
-  // A type has one freshness, and the pair is new where a value may be an object that is kept: each is a record of its own.
-  const stepped = b.resultFieldHoldingOnlyWhatIsStored("value");
-  return [
-    ...b.tuple(pair, [key, value]),
-    ...b.class(`%${global}Iterator%`, {
-      extends: "Iterator",
-      hasConstructor: false,
-      prototypeCppExpression,
-      stateHeap: "ExternalState",
-      prototypeListsAllMembers: true,
-      proto: {
-        next: {
-          returns: b.ordinaryObjectOf("IteratorResult").fresh,
-          capability: "heap",
-          throws: true,
-          uses: {
-            this: [
-              b.createdIn(key, stepped),
-              b.createdIn(value, stepped),
-              b.createdIn(b.layoutOf(pair).fresh, stepped),
-              b.createdIn(b.undefined, stepped),
-            ],
-          },
-          reads: ["ExternalState"],
-          writes: ["ExternalState"],
-          implementation: b.generic,
-        },
-        "@@toStringTag": b.property(b.enumeration([`${global} Iterator`])),
-      },
-    }),
-    // JSDOMIteratorBase stands on JSDOMObject, and neither puts a property on the cell.
-    ...b.instancesWithoutOwnNames(`${global}Iterator`),
-  ];
-}
-
-// `auto jsValue = toJSNewlyCreated<IDLInterface<X>>(..); .. return JSValue::encode(jsValue);`, and every other `return` throws: a construction that answers makes an instance.
-function constructsInstance({ text, cppClass }: WebCoreClass): boolean {
-  const body = bodyOf(text, `${cppClass}DOMConstructor::construct`);
-  if (body === null) return false;
-  const made = `auto jsValue = toJSNewlyCreated<IDLInterface<${cppClass.slice("JS".length)}>>(`;
-  if (body.split(made).length !== 2 || /\bjsValue\s*=[^=]/.test(body.replace(made, ""))) return false;
-  return body
-    .split("\n")
-    .map(line => line.trim())
-    .filter(line => /^(?:return\b|RELEASE_AND_RETURN\()/.test(line))
-    .every(
-      line =>
-        line === "return JSValue::encode(jsValue);" ||
-        (line.endsWith(";") && (throwsOnly.test(line) || emptyValue.test(line))),
-    );
-}
-
-// These read the callee and new.target off the frame.
-const constructionChangesNoOperand = ({ text, cppClass }: WebCoreClass): boolean =>
-  changesNoOperand(
-    (bodyOf(text, `${cppClass}DOMConstructor::construct`) ?? "callFrame")
-      .replace(/\bcallFrame->jsCallee\(\)/g, "")
-      .replace(/\b(?:setSubclassStructureIfNeeded|structureForNewTarget)<\w+>\(lexicalGlobalObject, callFrame\b/g, ""),
-  );
-
-const madeBy = (returns: b.TableType, changesNoOperand: boolean) =>
-  ({
-    args: { operands: b.any.rest },
-    returns,
-    capability: "js",
-    throws: true,
-    uses: { operands: usesOfOperands(changesNoOperand) },
-    implementation: b.generic,
-  }) satisfies b.FunctionField;
-
 const listedMember = (
   path: BuiltinPath,
   kind: MemberDeclaration["kind"],
@@ -482,14 +348,17 @@ function tableOf({ text, cppClass }: WebCoreClass, side: "Prototype" | "Construc
   return start === -1 ? null : textBetween(text, start + head.length - 1, "{", "}");
 }
 
+interface SymbolsOfMember {
+  file: string;
+  path: BuiltinPath;
+  symbols: string[];
+}
+
 export interface WebCoreTables {
   declarations: SourcedDeclaration[];
   /** Members that the C++ lists, of which no row says what they answer and the bodies are not all read. */
   leftUndescribed: BuiltinPath[];
 }
-
-// blob.cpp: toJS(.., Blob&) answers the wrapper that was kept, which append() and set() take from an operand only where it inherits JSBlob, or a new JSBlob.
-const interfacesOfOtherBindings: ReadonlyMap<string, string> = new Map([["Blob", "Blob"]]);
 
 export function collectWebCoreTables(
   bunRoot: string,
@@ -508,11 +377,9 @@ export function collectWebCoreTables(
   }
 
   const declaredClasses = classes.filter(({ global }) => writtenClasses.has(global));
-  const classOfInterface = new Map([
-    ...interfacesOfOtherBindings,
-    ...declaredClasses.map(({ global, cppClass }): [string, string] => [cppClass.slice("JS".length), global]),
-  ]);
-  const classOfIterator = new Map<string, string>();
+  const classOfInterface = new Map(
+    declaredClasses.map(({ global, cppClass }) => [cppClass.slice("JS".length), global]),
+  );
   const tables: WebCoreTables = { declarations: [], leftUndescribed: [] };
   const declare = (file: string, declarations: readonly Declaration[]): void => {
     for (const declaration of declarations) {
@@ -527,25 +394,10 @@ export function collectWebCoreTables(
     }
   };
 
-  for (const webCoreClass of declaredClasses) {
-    const iterator = findIterator(webCoreClass);
-    const iteratorPath = `%${webCoreClass.global}Iterator%`;
-    if (iterator === null || writtenClasses.has(iteratorPath)) continue;
-    const context: TypeContext = { classOfInterface, classOfIterator };
-    const [key, value] = [typeProvenBy(iterator.key, context), typeProvenBy(iterator.value, context)];
-    if (key === null || value === null) continue;
-    classOfIterator.set(iterator.cppClass, `${webCoreClass.global}Iterator`);
-    declare(webCoreClass.file, declareIterator(webCoreClass.global, key, value, iterator.prototypeCppExpression));
-  }
-
-  const context: TypeContext = { classOfInterface, classOfIterator };
+  const declareSymbols: SymbolsOfMember[] = [];
+  const context: TypeContext = { classOfInterface };
   for (const webCoreClass of declaredClasses) {
     const { global, file, text } = webCoreClass;
-    if (!writtenMembers.has(global) && constructsInstance(webCoreClass))
-      declare(
-        file,
-        b.construction(global, madeBy(b.instance(global).fresh, constructionChangesNoOperand(webCoreClass))),
-      );
     for (const [side, holder] of [
       ["Prototype", `${global}.prototype`],
       ["Constructor", global],
@@ -558,6 +410,7 @@ export function collectWebCoreTables(
       }
       for (const [, name, kind, operands] of table.matchAll(rowPattern)) {
         const path = `${holder}.${name}`;
+        if (kind === "NativeFunction") declareSymbols.push({ file, path, symbols: [operands.split(",")[0].trim()] });
         // A row written by hand wins, and `constructor` is the class's own.
         if (writtenMembers.has(path) || name === "constructor") continue;
         const [symbol, second] = operands.split(",").map(operand => operand.trim());
@@ -596,21 +449,53 @@ export function collectWebCoreTables(
       const tagPath = `${holder}.@@toStringTag`;
       if (side === "Prototype" && tag !== undefined && text.includes(putsTag) && !writtenMembers.has(tagPath))
         declare(file, b.method(tagPath, b.property(b.enumeration([tag]))));
-      // `putDirect(vm, vm.propertyNames->iteratorSymbol, getDirect(vm, ..entriesPublicName()), ..)`
-      const iteratorPath = `${holder}.@@iterator`;
-      const isSameAsEntries = text.includes(putsEntriesUnderIterator);
-      if (
-        side === "Prototype" &&
-        isSameAsEntries &&
-        !writtenMembers.has(iteratorPath) &&
-        !writtenMembers.has(`${holder}.entries`)
-      )
-        declare(file, b.same(iteratorPath, `${holder}.entries`));
     }
+  }
+
+  declareSymbols.push(...findSymbolsOfOtherTables(bunRoot, written));
+  const members = new Set(writtenMembers);
+  for (const { declaration } of tables.declarations)
+    if (declaration.declares === "Member") members.add(declaration.path);
+  for (const { file, path, symbols } of declareSymbols) {
+    if (members.has(path))
+      declare(file, [{ declares: "Extension", path, columns: { symbolsInPropertyTables: symbols } }]);
   }
 
   checkEveryTableIsRead(bunRoot, classes, written, problems);
   return tables;
+}
+
+/** The tables of the classes that no global constructor leads to: a class of the table names its C++ class, or has its name. */
+function findSymbolsOfOtherTables(bunRoot: string, written: readonly SourcedDeclaration[]): SymbolsOfMember[] {
+  const read = new Set(findWebCoreClasses(bunRoot).map(({ cppClass }) => cppClass));
+  const pathOfOwner = new Map<string, BuiltinPath>();
+  for (const { declaration } of written) {
+    if (declaration.declares !== "Class") continue;
+    pathOfOwner.set(`JS${declaration.path.replaceAll("%", "")}`, declaration.path);
+    const cppClass = declaration.columns.instanceCppClass?.name.split("::").at(-1);
+    if (cppClass !== undefined) pathOfOwner.set(cppClass, declaration.path);
+  }
+  return listSourceFiles(join(bunRoot, bindingsDirectory)).flatMap(path => {
+    const text = readFileSync(path, "utf8");
+    const file = relative(bunRoot, path).split(sep).join("/");
+    const aliases = Array.from(text.matchAll(/^\s*ALIAS\("(\w+)", "(\w+)"\);/gm), ([, alias, name]) => ({
+      alias,
+      name,
+    }));
+    return Array.from(text.matchAll(/static const HashTableValue (\w+)\[\]\s*= \{/g)).flatMap(head => {
+      const [, owner, side] = /^(\w+?)(Prototype|Constructor)(?:TableValues|HashTable)$/.exec(head[1]) ?? [];
+      const classPath = owner === undefined || read.has(owner) ? undefined : pathOfOwner.get(owner);
+      if (classPath === undefined) return [];
+      const holder = side === "Prototype" ? `${classPath}.prototype` : classPath;
+      const table = textBetween(text, head.index + head[0].length - 1, "{", "}") ?? "";
+      return Array.from(table.matchAll(rowPattern)).flatMap(([, name, kind, operands]): SymbolsOfMember[] => {
+        const symbol = operands.split(",")[0].trim();
+        if (kind !== "NativeFunction") return [];
+        const names = [name, ...aliases.flatMap(other => (other.name === name ? [other.alias] : []))];
+        return names.map(member => ({ file, path: `${holder}.${member}`, symbols: [symbol] }));
+      });
+    });
+  });
 }
 
 // ---- No table that nobody reads
@@ -620,17 +505,12 @@ export const tablesReadByNobody: readonly string[] = [
   "ImportMetaObjectBakePrototypeValues", // ImportMetaObject.cpp
   "ImportMetaObjectPrototypeValues", // ImportMetaObject.cpp
   "JSBigIntStatsPrototypeTableValues", // NodeFSStatBinding.cpp
-  "JSBunRequestPrototypeValues", // JSBunRequest.cpp
   "JSBundlerPluginHashTable", // JSBundlerPlugin.cpp
   "JSConnectionsListPrototypeTableValues", // node/http/JSConnectionsListPrototype.cpp
-  "JSCookieMapPrototypeTableValues", // webcore/JSCookieMap.cpp
-  "JSCookiePrototypeTableValues", // webcore/JSCookie.cpp
   "JSDatabaseSyncPrototypeTableValues", // sqlite/NodeSqlite.cpp
   "JSDirentPrototypeTableValues", // NodeDirent.cpp
   "JSHashPrototypeTableValues", // node/crypto/JSHash.cpp
   "JSHmacPrototypeTableValues", // node/crypto/JSHmac.cpp
-  "JSMIMEParamsPrototypeTableValues", // webcore/JSMIMEParams.cpp
-  "JSMIMETypePrototypeValues", // webcore/JSMIMEType.cpp
   "JSMockFunctionPrototypeTableValues", // JSMockFunction.cpp
   "JSModuleGraphPrototypeTableValues", // ModuleGraph.cpp
   "JSNodeSqliteSessionPrototypeTableValues", // sqlite/NodeSqlite.cpp

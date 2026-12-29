@@ -1604,7 +1604,8 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("linker=%s", linker =
       },
       linker,
     );
-    const { err, exitCode } = await install(dir, "--linker", linker, "--verbose");
+    // With --verbose the other backends print from other threads, on Windows into the middle of a warning.
+    const { err, exitCode } = await install(dir, "--linker", linker, "--backend", "copyfile", "--verbose");
     expect(err.split(/\r?\n/).filter(line => line.startsWith("warn: incorrect peer dependency"))).toEqual([
       'warn: incorrect peer dependency "no-deps@1.1.0": "peer-deps@1.0.0" requires "no-deps@1.0.0"',
     ]);

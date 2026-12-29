@@ -24,7 +24,7 @@ fn is_in_declaration(declarations: &[Span], at: u32) -> bool {
 /// and if it's exported also the one of `C`, because typescript-estree maps the `TSModuleDeclaration` to the former and
 /// the `ExportNamedDeclaration` to the latter. tsgolint only has the one of `C`, exported or not: the `ModuleBlock`'s
 /// parent.
-fn namespaces_in_scope<'a>(node: Node<'a>, is_oxlint: bool) -> Namespaces<'a> {
+fn namespaces_in_scope<'a>(node: Node<'a>, tool: Tool) -> Namespaces<'a> {
     let mut namespaces = Namespaces::new();
     for ancestor in node.ancestors() {
         let Node::Stmt(statement) = ancestor else {
@@ -32,7 +32,7 @@ fn namespaces_in_scope<'a>(node: Node<'a>, is_oxlint: bool) -> Namespaces<'a> {
         };
         match statement.kind() {
             StmtKind::Enum(declaration) => namespaces.push(declaration.ts_node()),
-            StmtKind::Module(declaration) if is_oxlint => namespaces.push(declaration.innermost().ts_node()),
+            StmtKind::Module(declaration) if tool == Tool::Oxlint => namespaces.push(declaration.innermost().ts_node()),
             StmtKind::Module(declaration) => {
                 namespaces.push(declaration.ts_node());
                 if statement.is_exported() {
@@ -127,10 +127,10 @@ impl NoUnnecessaryQualifier {
         {
             return;
         }
-        if !is_entity_name_expression(obj) || node.is_jsx_tag_name() && !cx.language().is_oxlint {
+        if !is_entity_name_expression(obj) || node.is_jsx_tag_name() && !cx.language().is_oxlint() {
             return;
         }
-        let namespaces = namespaces_in_scope(Node::Expr(node), cx.language().is_oxlint);
+        let namespaces = namespaces_in_scope(Node::Expr(node), cx.language().tool());
         if namespaces.is_empty() {
             return;
         }
@@ -153,7 +153,7 @@ impl NoUnnecessaryQualifier {
         if !is_in_declaration(&cx.state, first.start()) {
             return;
         }
-        let namespaces = namespaces_in_scope(owner, cx.language().is_oxlint);
+        let namespaces = namespaces_in_scope(owner, cx.language().tool());
         if namespaces.is_empty() {
             return;
         }

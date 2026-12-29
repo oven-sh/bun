@@ -2,17 +2,33 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, FnOwner, Parent, SymbolId};
 use bun_sema::check::aot::{FunctionRef, ObjectMemberKind};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PropKey, PropKind, StmtId,
-    StmtKind,
+    self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PatKind, PropKey, PropKind,
+    StmtId, StmtKind,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
-use super::function::{EntryArguments, create_header_of_copy};
+use super::function::{EntryArguments, create_header, create_header_of_copy};
 use super::member::PropertyName;
 use super::{FileLowering, FunctionLowering};
 use crate::builtins::id::BuiltinId;
+use crate::ir::generated::{FunctionKind, FunctionSyntax};
 use crate::ir::{FunctionId, FunctionKey, PropertyKeyId, ValueId};
 use crate::known_helpers::{Helper, KnownReference, Shape};
+
+struct DefinitionOfGetters {
+    object: ExprId,
+    getters: Vec<(Atom, ExprId)>,
+    descriptor: Descriptor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Descriptor {
+    Fixed,
+    Configurable,
+    ConfigurableWithSetter,
+}
 
 impl FileLowering<'_, '_, '_, '_> {
     fn find_shape_of_helper_called(&self, callee: ExprId) -> Option<Shape> {
@@ -149,14 +165,42 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(object) = self.named_symbol(object) else {
             return false;
         };
+        let is_function = |it: hir::Prop| {
+            matches!(it.key, PropKey::Name(_))
+                && matches!(it.kind, PropKind::Init | PropKind::Method)
+                && matches!(hir[it.value].kind, ExprKind::Fn(_))
+        };
+        let runs_no_code = hir
+            .ids(call.args)
+            .skip(1)
+            .all(|table: ExprId| match hir[table].kind {
+                ExprKind::Object(entries) => entries.iter().all(|it| is_function(hir[it])),
+                _ => false,
+            });
         match self
             .find_shape_of_helper_called(call.callee)
             .map(Shape::helper)
         {
-            Some(Helper::MarkAsModule) => true,
-            Some(Helper::Export) => object != target,
+            Some(Helper::MarkAsModule) => {
+                runs_no_code && (object == target || self.begins_as_empty_object(object))
+            }
+            Some(Helper::Export) => {
+                runs_no_code && object != target && self.begins_as_empty_object(object)
+            }
             _ => false,
         }
+    }
+
+    /// Not a `Proxy`, which runs code when a helper defines a property.
+    fn begins_as_empty_object(&self, object: SymbolId) -> bool {
+        let BindingInitializer::Expression(value) =
+            self.bound.binding_initializer(self.hir, object)
+        else {
+            return false;
+        };
+        matches!(self.hir[value].kind, ExprKind::Object(properties) if properties.is_empty())
+            && self.bound.is_stable_binding(object)
+            && !self.bound.is_visible_to_eval(object)
     }
 
     fn leaves_names_alone(&self, statement: StmtId, target: SymbolId) -> bool {
@@ -164,8 +208,10 @@ impl FileLowering<'_, '_, '_, '_> {
         match hir[statement].kind {
             StmtKind::Directive { .. } | StmtKind::Empty | StmtKind::Fn(_) => true,
             StmtKind::Var(declarations) => {
+                let is_name =
+                    |it: hir::VarDeclId| matches!(hir[hir[it].pat].kind, PatKind::Ident(_));
                 let mut values = declarations.iter().map(|declaration| hir[declaration].init);
-                values.all(|value| {
+                declarations.iter().all(is_name) && values.all(|value| {
                     value.is_none()
                         || matches!(hir[value].kind, ExprKind::Object(properties) if properties.is_empty())
                         || matches!(hir[value].kind, ExprKind::Fn(_))
@@ -265,7 +311,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
-    fn find_getters_to_define(&mut self, call: ExprId) -> Option<(ExprId, Vec<(Atom, ExprId)>)> {
+    fn find_getters_to_define(&mut self, call: ExprId) -> Option<DefinitionOfGetters> {
         let hir = self.hir;
         let site = self.find_plain_call(call).filter(|it| it.args.len() == 2)?;
         let (object, literal) = (hir.id_at(site.args, 0), hir.id_at(site.args, 1));
@@ -275,10 +321,19 @@ impl FileLowering<'_, '_, '_, '_> {
         ) {
             return None;
         }
-        let shape = self.find_shape_of_helper_called(site.callee)?;
-        let lists_lacking = match shape {
-            Shape::ExportDefinesGetters => false,
-            Shape::ExportGettersIfMissing => true,
+        let shape = self.find_shape_of_helper_called(site.callee).or_else(|| {
+            let helpers = self.inputs.known_helpers;
+            let files = self.queries.files();
+            let known = helpers.known_callee_in_any_file(files, self.file, site.callee)?;
+            Some(known.shape)
+        })?;
+        let (lists_lacking, descriptor) = match shape {
+            Shape::ExportDefinesGetters => (false, Descriptor::Fixed),
+            Shape::ExportDefinesConfigurableGetters => (false, Descriptor::Configurable),
+            Shape::ExportDefinesGettersAndBoundSetters => {
+                (false, Descriptor::ConfigurableWithSetter)
+            }
+            Shape::ExportGettersIfMissing => (true, Descriptor::Fixed),
             _ => return None,
         };
         let target = self.named_symbol(object);
@@ -297,7 +352,11 @@ impl FileLowering<'_, '_, '_, '_> {
         let getters = self.list_getters_of_literal(literal)?;
         let mut names = getters.iter();
         let names_mark = names.any(|getter| getter.0 == known::__esModule);
-        (!names_mark).then_some((object, getters))
+        (!names_mark).then_some(DefinitionOfGetters {
+            object,
+            getters,
+            descriptor,
+        })
     }
 
     fn find_getter_of_copies(&self, callee: ExprId) -> Option<FnId> {
@@ -340,6 +399,42 @@ impl FileLowering<'_, '_, '_, '_> {
                 .intersects(Flags::ASYNC | Flags::GENERATOR)
             && self.scopes.captures(FunctionKey::Source(source)).is_empty();
         is_plain.then_some(function)
+    }
+
+    fn runs_first_in(&self, call: ExprId, statement: StmtId) -> bool {
+        let hir = self.hir;
+        let mut value = match hir[statement].kind {
+            StmtKind::Expr(value) => value,
+            StmtKind::Var(declarations) => hir[declarations.at(0)].init,
+            _ => return false,
+        };
+        while value.is_some() && value != call {
+            value = match hir[value].kind {
+                ExprKind::Assign {
+                    op: None,
+                    target,
+                    value,
+                } => match hir[target].kind {
+                    ExprKind::Ident(_) => value,
+                    // A global may be a getter.
+                    ExprKind::Dot { obj, .. }
+                        if matches!(hir[obj].kind, ExprKind::Ident(_))
+                            && (self.bound.static_binding(obj))
+                                .is_some_and(|it| it != Binding::Free) =>
+                    {
+                        value
+                    }
+                    _ => return false,
+                },
+                ExprKind::Binary {
+                    op: BinOp::Comma,
+                    left,
+                    ..
+                } => left,
+                _ => hir.type_assertion_operand(value).unwrap_or(ExprId::NONE),
+            };
+        }
+        value == call
     }
 
     fn runs_helpers_alone(&self, target: SymbolId, declared: StmtId, copied_by: StmtId) -> bool {
@@ -399,7 +494,8 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         }
         let declared = bound.var_stmt[declaration.idx()];
-        let runs_helpers_alone = self.runs_helpers_alone(target, declared, copied_by);
+        let runs_helpers_alone = self.runs_first_in(call, copied_by)
+            && self.runs_helpers_alone(target, declared, copied_by);
         let mut literals: Vec<(u32, ExprId)> = Vec::new();
         for mention in (0..hir.exprs.len() as u32).map(ExprId) {
             if !bound.is_evaluated_ident(mention)
@@ -438,7 +534,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 _ => return None,
             }
         }
-        literals.sort_unstable();
+        literals.sort_numbers();
         let mut getters = Vec::new();
         let mut names = FxHashSet::default();
         names.insert(known::__esModule);
@@ -451,6 +547,20 @@ impl FileLowering<'_, '_, '_, '_> {
             }
         }
         Some((helper, getters))
+    }
+
+    /// The setters that Bun's helper binds store into the table of getters, which nothing reads again: they have no effect.
+    fn declare_export_setter(&mut self, call: ExprId) -> FunctionId {
+        let file = self.file;
+        let key = FunctionKey::ExportSetter { file, call };
+        self.declare_function(key, |file| {
+            let position = file.hir[call].pos;
+            let mut header = create_header(file, key, FunctionKind::Arrow, position);
+            header.name = Some(file.intern_bytes(b"bound __exportSetter"));
+            header.length = 1;
+            header.syntax |= FunctionSyntax::IS_SHOWN_AS_NATIVE_CODE;
+            header
+        })
     }
 
     pub(in crate::lower) fn lower_copied_getter(
@@ -478,32 +588,34 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         call: ExprId,
     ) -> Option<ValueId> {
-        let (object, getters) = self.file.find_getters_to_define(call)?;
+        let DefinitionOfGetters {
+            object,
+            getters,
+            descriptor,
+        } = self.file.find_getters_to_define(call)?;
         let target = self.lower_expression(object);
-        let [enumerable, get] = [&b"enumerable"[..], b"get"].map(|name| {
-            let text = self.file.intern_bytes(name);
-            self.file.text_key(text)
-        });
-        let members = [enumerable, get].map(|key| (key, ObjectMemberKind::Field));
-        let layout = self.file.untyped_layout(&members);
-        let define = self.emit_builtin_itself(BuiltinId::ObjectDefineProperty);
-        let holder = self.emit_builtin_itself(BuiltinId::Object);
+        let [enumerable, get, configurable, set] =
+            [&b"enumerable"[..], b"get", b"configurable", b"set"].map(|name| {
+                let text = self.file.intern_bytes(name);
+                self.file.text_key(text)
+            });
+        let setter = (descriptor == Descriptor::ConfigurableWithSetter)
+            .then(|| self.file.declare_export_setter(call));
         for (name, getter) in getters {
             let key = PropertyName::Constant(self.file.name_key(name));
             let function = self.lower_named_evaluation(getter, key);
             self.set_position(self.file.hir[call].pos);
-            let mut descriptor = self.begin_object(layout);
             let yes = self.builder.boolean(true);
-            self.add_property(
-                &mut descriptor,
-                PropertyName::Constant(enumerable),
-                yes,
-                None,
-            );
-            self.add_property(&mut descriptor, PropertyName::Constant(get), function, None);
-            let descriptor = super::object::finish_object(self, descriptor);
-            let written = self.builder.string(self.file.intern_atom(name));
-            super::call::emit_call(self, define, Some(holder), &[target, written, descriptor]);
+            let mut members: SmallVec<[(PropertyKeyId, ValueId); 4]> =
+                SmallVec::from_slice(&[(enumerable, yes), (get, function)]);
+            if descriptor != Descriptor::Fixed {
+                members.push((configurable, yes));
+            }
+            if let Some(setter) = setter {
+                let setter = self.builder.new_closure(setter, &[]);
+                members.push((set, setter));
+            }
+            self.emit_definition(target, name, &members);
         }
         self.file.known_helpers_lowered.calls += 1;
         Some(self.builder.undefined())

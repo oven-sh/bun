@@ -28,7 +28,7 @@ impl Rule for NoAbsolutePath {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint);
+        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint());
         for visited in self.visitor.visit(file) {
             if !paths::is_absolute(visited.specifier) || is_oxlint && !is_seen_by_oxlint(visited.importer) {
                 continue;

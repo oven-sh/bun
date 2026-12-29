@@ -193,24 +193,21 @@ impl JSSourceMap {
 
     fn mapping_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
         let name_index = mapping.name_index;
-        if name_index >= 0 {
+        if let Ok(index) = usize::try_from(name_index) {
             if let Some(name) = self.sourcemap.mappings.get_name(name_index) {
                 return bun_string_jsc::create_utf8_for_js(global, name);
-            } else {
-                let index = usize::try_from(name_index).expect("int cast");
-                if index < self.names.len() {
-                    return self.names[index].to_js(global);
-                }
+            } else if let Some(name) = self.names.get(index) {
+                return name.to_js(global);
             }
         }
         Ok(JSValue::UNDEFINED)
     }
 
     fn source_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
-        let source_index = mapping.source_index;
-        if source_index >= 0 && source_index < i32::try_from(self.sources.len()).expect("int cast")
+        if let Ok(index) = usize::try_from(mapping.source_index)
+            && let Some(source) = self.sources.get(index)
         {
-            return self.sources[usize::try_from(source_index).expect("int cast")].to_js(global);
+            return source.to_js(global);
         }
         Ok(JSValue::UNDEFINED)
     }
@@ -222,15 +219,13 @@ impl JSSourceMap {
         column_number: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_number, column_number] = get_line_column(global, line_number, column_number)?;
-        if line_number < 0 || column_number < 0 {
+        let [Some(line), Some(column)] =
+            get_line_column(global, line_number, column_number)?.map(Ordinal::try_from_zero_based)
+        else {
             return Ok(JSValue::create_empty_object(global, 0));
-        }
+        };
 
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_number),
-            Ordinal::from_zero_based(column_number),
-        ) else {
+        let Some(mapping) = self.sourcemap.find_mapping(line, column) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
         let name = self.mapping_name_to_js(global, &mapping)?;
@@ -251,15 +246,13 @@ impl JSSourceMap {
         column_offset: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_offset, column_offset] = get_line_column(global, line_offset, column_offset)?;
-        if line_offset < 0 || column_offset < 0 {
+        let [Some(line), Some(column)] =
+            get_line_column(global, line_offset, column_offset)?.map(Ordinal::try_from_zero_based)
+        else {
             return Ok(JSValue::create_empty_object(global, 0));
-        }
+        };
 
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_offset),
-            Ordinal::from_zero_based(column_offset),
-        ) else {
+        let Some(mapping) = self.sourcemap.find_mapping(line, column) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
 

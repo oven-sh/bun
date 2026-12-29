@@ -6,8 +6,14 @@ import { isMacOS, isWindows, tempDir } from "harness";
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
 
-import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
-import { webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
+import {
+  resolveConfig,
+  webkitVersionName,
+  type Config,
+  type PartialConfig,
+  type Toolchain,
+} from "../../../scripts/build/config.ts";
+import { previewCommit, webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
 import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
@@ -70,13 +76,34 @@ function prebuiltUrlOf(cfg: Config): string {
   return src.url;
 }
 
+describe("process.versions.webkit", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const preview = "autobuild-preview-pr-999-01234567";
+
+  test("is the sha of a commit, also if a preview is pinned", () => {
+    expect(webkitVersionName(WEBKIT_VERSION)).toMatch(/^[0-9a-f]{40}$/);
+    expect(webkitVersionName(commit)).toBe(commit);
+    expect(webkitVersionName(`autobuild-${commit}`)).toBe(commit);
+    expect(webkitVersionName(preview)).toBe("preview-pr-999-01234567");
+  });
+
+  test("a pinned preview needs its own commit, and nothing else has one", () => {
+    expect(previewCommit(preview, commit)).toBe(commit);
+    expect(previewCommit(commit, undefined)).toBeUndefined();
+    expect(() => previewCommit(preview, undefined)).toThrow("doesn't belong to autobuild-preview-pr-999-01234567");
+    expect(() => previewCommit(preview, "01234567")).toThrow("doesn't belong to");
+    expect(() => previewCommit(preview, commit.replace("0", "f"))).toThrow("doesn't belong to");
+    expect(() => previewCommit(commit, commit)).toThrow("doesn't belong to");
+  });
+});
+
 describe("WebKit prebuilt URL", () => {
   // Mirrors prebuiltUrl(): 40-hex shas get the autobuild- prefix, tags pass
   // through, so these assertions hold for both WEBKIT_VERSION forms.
   const defaultTag = WEBKIT_VERSION.startsWith("autobuild-") ? WEBKIT_VERSION : `autobuild-${WEBKIT_VERSION}`;
 
   test("default webkitVersion is used as the release tag", () => {
-    const cfg = resolveLinuxRelease({ aot: false });
+    const cfg = resolveLinuxRelease();
     expect(cfg.webkitVersion).toBe(WEBKIT_VERSION);
     expect(prebuiltUrlOf(cfg)).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64.tar.gz`,
@@ -84,23 +111,23 @@ describe("WebKit prebuilt URL", () => {
   });
 
   test("lto picks the -lto artifact from the same release tag", () => {
-    const cfg = resolveLinuxRelease({ lto: true, aot: false });
+    const cfg = resolveLinuxRelease({ lto: true });
     expect(prebuiltUrlOf(cfg)).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-lto.tar.gz`,
     );
   });
 
-  test("debug picks the -debug-aot artifact from the same release tag", () => {
+  test("debug picks the -debug artifact from the same release tag", () => {
     const cfg = resolveConfig(
       { os: "linux", arch: "x64", abi: "gnu", buildType: "Debug", asan: false, baseline: false, linuxSysroot: "/fake" },
       mockToolchain(),
     );
     expect(prebuiltUrlOf(cfg)).toBe(
-      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-debug-aot.tar.gz`,
+      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-debug.tar.gz`,
     );
   });
 
-  test("every variant is built with JavaScriptCore's ahead-of-time compiler", () => {
+  test("every variant has the suffix of its lane", () => {
     const suffixOf = (partial: PartialConfig) =>
       prebuiltUrlOf(resolveLinuxRelease(partial)).match(/bun-webkit-linux-amd64(.*)\.tar\.gz$/)?.[1];
     expect({
@@ -112,30 +139,30 @@ describe("WebKit prebuilt URL", () => {
       assertions: suffixOf({ assertions: true }),
       fuzzilli: suffixOf({ assertions: true, fuzzilli: true }),
     }).toEqual({
-      release: "-aot",
-      lto: "-lto-aot",
-      ltoHardened: "-lto-hardened-aot",
-      hardened: "-hardened-aot",
-      asan: "-asan-aot",
-      assertions: "-assertions-aot",
-      fuzzilli: "-assertions-coverage-aot",
+      release: "",
+      lto: "-lto",
+      ltoHardened: "-lto-hardened",
+      hardened: "-hardened",
+      asan: "-asan",
+      assertions: "-assertions",
+      fuzzilli: "-assertions-coverage",
     });
   });
 
   test("baseline does not affect the suffix (every x64 WebKit is built at the nehalem floor)", () => {
-    expect(prebuiltUrlOf(resolveLinuxRelease({ lto: true, baseline: true, aot: false }))).toBe(
+    expect(prebuiltUrlOf(resolveLinuxRelease({ lto: true, baseline: true }))).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-lto.tar.gz`,
     );
     expect(prebuiltUrlOf(resolveLinuxRelease({ asan: true, baseline: true }))).toBe(
-      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-asan-aot.tar.gz`,
+      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-asan.tar.gz`,
     );
   });
 
   test("--hardened=on takes the hardened prebuilt where one is published", () => {
     expect(prebuiltUrlOf(resolveLinuxRelease({ hardened: true }))).toBe(
-      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-hardened-aot.tar.gz`,
+      `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-hardened.tar.gz`,
     );
-    expect(prebuiltUrlOf(resolveLinuxRelease({ hardened: true, lto: true, aot: false }))).toBe(
+    expect(prebuiltUrlOf(resolveLinuxRelease({ hardened: true, lto: true }))).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${defaultTag}/bun-webkit-linux-amd64-lto-hardened.tar.gz`,
     );
     const others = [
@@ -152,25 +179,28 @@ describe("WebKit prebuilt URL", () => {
     expect(() => resolveLinuxRelease({ hardened: true, abi: "musl" })).toThrow("or webkit=local");
   });
 
-  test("a build with the ahead-of-time compiler is called -aot, and only what ships comes without it", () => {
-    const name = (partial: PartialConfig) => prebuiltUrlOf(resolveLinuxRelease(partial)).split("/").pop();
-    expect(name({})).toBe("bun-webkit-linux-amd64-aot.tar.gz");
-    expect(name({ lto: true })).toBe("bun-webkit-linux-amd64-lto-aot.tar.gz");
-    expect(name({ lto: true, hardened: true })).toBe("bun-webkit-linux-amd64-lto-hardened-aot.tar.gz");
-    for (const other of [
-      { asan: true },
-      { assertions: true },
-      { fuzzilli: true },
-      { hardened: true },
-    ] as PartialConfig[]) {
-      expect(name(other)).toEndWith("-aot.tar.gz");
-      expect(() => name({ ...other, aot: false })).toThrow("without the ahead-of-time compiler");
+  test("--hardened-malloc=on takes a prebuilt compiled with it where one is published", () => {
+    const hardened: PartialConfig = { hardened: true, lto: true, hardenedMalloc: true };
+    const name = (partial: PartialConfig) =>
+      prebuiltUrlOf(resolveLinuxRelease({ ...hardened, ...partial }))
+        .split("/")
+        .pop();
+    expect(name({ webAssembly: false })).toBe(
+      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
+    );
+    expect(name({})).toBe("bun-webkit-linux-amd64-lto-hardened-hardened-malloc.tar.gz");
+    expect(name({ arch: "aarch64", baseline: false })).toBe(
+      "bun-webkit-linux-arm64-lto-hardened-hardened-malloc.tar.gz",
+    );
+    for (const other of [{ lto: false }, { hardened: false }] as PartialConfig[]) {
+      expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
+      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
     }
   });
 
   test("--webkit-version=<sha> uses the plain autobuild-<sha> tag", () => {
     const sha = "0123456789abcdef0123456789abcdef01234567";
-    const cfg = resolveLinuxRelease({ webkitVersion: sha, aot: false });
+    const cfg = resolveLinuxRelease({ webkitVersion: sha });
     expect(prebuiltUrlOf(cfg)).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/autobuild-${sha}/bun-webkit-linux-amd64.tar.gz`,
     );
@@ -178,7 +208,7 @@ describe("WebKit prebuilt URL", () => {
 
   test("--webkit-version=autobuild-* is passed through verbatim", () => {
     const tag = "autobuild-preview-pr-999-deadbeef";
-    const cfg = resolveLinuxRelease({ webkitVersion: tag, aot: false });
+    const cfg = resolveLinuxRelease({ webkitVersion: tag });
     expect(prebuiltUrlOf(cfg)).toBe(
       `https://github.com/oven-sh/WebKit/releases/download/${tag}/bun-webkit-linux-amd64.tar.gz`,
     );
@@ -189,7 +219,7 @@ describe("WebKit prebuilt URL", () => {
     const isPin = (line: string) => /^[0-9a-f]{64}  (\S+)\/bun-webkit-[\w-]+\.tar\.gz$/.exec(line)?.[1] === defaultTag;
     expect(lines.filter(line => !isPin(line))).toEqual([]);
 
-    for (const partial of [{}, { lto: true }, { lto: true, aot: false }, { asan: true }, { hardened: true }]) {
+    for (const partial of [{}, { lto: true }, { lto: true, hardened: true }, { asan: true }, { hardened: true }]) {
       const url = prebuiltUrlOf(resolveLinuxRelease(partial));
       expect([url, pinnedSha256(webkitSha256Sums, url)]).toEqual([url, expect.stringMatching(/^[0-9a-f]{64}$/)]);
     }
@@ -208,10 +238,10 @@ describe("WebKit prebuilt URL", () => {
       releasePrebuilt({ os: "windows", arch: "x64", winsysroot: "/fake" }),
       releasePrebuilt({ os: "windows", arch: "aarch64", winsysroot: "/fake" }),
     ]).toEqual([
-      ["bun-webkit-freebsd-amd64-lto-aot.tar.gz", true],
-      ["bun-webkit-freebsd-arm64-lto-aot.tar.gz", true],
-      ["bun-webkit-windows-amd64-lto-aot.tar.gz", true],
-      ["bun-webkit-windows-arm64-lto-aot.tar.gz", true],
+      ["bun-webkit-freebsd-amd64-lto.tar.gz", true],
+      ["bun-webkit-freebsd-arm64-lto.tar.gz", true],
+      ["bun-webkit-windows-amd64-lto.tar.gz", true],
+      ["bun-webkit-windows-arm64-lto.tar.gz", true],
     ]);
   });
 
@@ -231,8 +261,8 @@ describe("WebKit prebuilt URL", () => {
         { ...mockToolchain(), cc },
       );
     expect([android("x64"), android("aarch64")]).toEqual([
-      ["bun-webkit-linux-amd64-android-lto-aot.tar.gz", true],
-      ["bun-webkit-linux-arm64-android-lto-aot.tar.gz", true],
+      ["bun-webkit-linux-amd64-android-lto.tar.gz", true],
+      ["bun-webkit-linux-arm64-android-lto.tar.gz", true],
     ]);
   });
 

@@ -10,6 +10,15 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>. The default is <code>production</code>
+</ParamField>
+
+<ParamField path="--tsconfig-raw" type="string">
+  Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
+  <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -64,12 +73,34 @@ bun build <entry points>
   functions and classes keep their <code>name</code>
 </ParamField>
 
+<ParamField path="--input-sourcemaps" type="boolean">
+  Follow the sourcemaps of input files back to their original sources
+</ParamField>
+
 <ParamField path="--banner" type="string">
   Add a banner to the output (e.g. <code>"use client"</code> for React Server Components)
 </ParamField>
 
 <ParamField path="--footer" type="string">
   Add a footer to the output (e.g. <code>// built with bun!</code>)
+</ParamField>
+
+<ParamField path="--allow-overwrite" type="boolean">
+  Allow output files to overwrite input files
+</ParamField>
+
+<ParamField path="--legal-comments" type="string">
+  Where to put license comments. One of <code>none</code>, <code>inline</code>, <code>eof</code>, <code>linked</code>,
+  or <code>external</code>. <code>--compile</code> does not support the last two
+</ParamField>
+
+<ParamField path="--line-limit" type="number">
+  Break lines soon after they reach this many bytes
+</ParamField>
+
+<ParamField path="--abs-paths" type="string">
+  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>.{" "}
+  <code>--aot</code> does not support <code>metafile</code>
 </ParamField>
 
 <ParamField path="--format" type="string" default="esm">
@@ -132,6 +163,10 @@ bun build <entry points>
   How to treat dependencies: <code>external</code> or <code>bundle</code>
 </ParamField>
 
+<ParamField path="--preserve-symlinks" type="boolean">
+  Resolve the imports of a symlinked file from where the link is
+</ParamField>
+
 <ParamField path="--no-bundle" type="boolean">
   Transpile only — do not bundle
 </ParamField>
@@ -140,19 +175,33 @@ bun build <entry points>
   Chunk CSS files together to reduce duplication (only when multiple entry points import CSS)
 </ParamField>
 
+<ParamField path="--css-target" type="string">
+  The oldest browsers to compile CSS for, such as <code>chrome120,safari17</code>. <code>esnext</code> compiles nothing
+  away
+</ParamField>
+
 ### Minification & Optimization
+
+<ParamField path="--tree-shaking" type="string">
+  Remove unused top-level code: <code>true</code> or <code>false</code>. Defaults to <code>true</code> unless{" "}
+  <code>--no-bundle</code> is used
+</ParamField>
+
+<ParamField path="--drop-labels" type="string">
+  Remove statements with these labels, e.g. <code>--drop-labels=DEV,TEST</code>
+</ParamField>
 
 <ParamField path="--emit-dce-annotations" type="boolean" default="true">
   Re-emit Dead Code Elimination annotations. Disabled when <code>--minify-whitespace</code> is used
 </ParamField>
 
-<ParamField path="--no-deprecated-namespace-object-setters" type="boolean">
-  Emit getter-only module namespace objects (assigning to a property throws, like a real namespace). This becomes the
-  default in a future release
+<ParamField path="--deprecated-namespace-object-setters" type="boolean">
+  Give module namespace objects a setter per export, so assigning to a property doesn't throw. This was the default
+  before Bun 1.5 and is removed in a future release
 </ParamField>
 
 <ParamField path="--minify" type="boolean">
-  Enable all minification options
+  Minify syntax, whitespace and identifiers
 </ParamField>
 
 <ParamField path="--minify-syntax" type="boolean">
@@ -167,14 +216,50 @@ bun build <entry points>
   Minify variable and function identifiers
 </ParamField>
 
+<ParamField path="--minify-restructure" type="boolean">
+  Also rewrite branches, loops and calls. Changes what <code>fn.toString()</code> returns. Not part of{" "}
+  <code>--minify</code>
+</ParamField>
+
 <ParamField path="--keep-names" type="boolean">
   Preserve original function and class names when minifying
+</ParamField>
+
+### Libraries
+
+```bash
+bun build --library [flags] [entry points]
+```
+
+Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-types). Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled. To pass the flag to a `"build"` script instead, use `bun run build --library`.
+
+<ParamField path="--library" type="boolean">
+  Build a package to publish: JavaScript, <code>.d.ts</code> files and a <code>package.json</code>. Implies{" "}
+  <code>--dts</code>. Cannot be used with <code>--compile</code>, <code>--bytecode</code> or <code>--no-bundle</code>
+</ParamField>
+
+<ParamField path="--outdir" type="string" default="dist">
+  With <code>--library</code>: the folder to write the package to. It cannot be the project's own folder
+</ParamField>
+
+<ParamField path="--target" type="string" default="node">
+  With <code>--library</code>: <code>node</code>, <code>browser</code> or <code>bun</code>
+</ParamField>
+
+<ParamField path="--format" type="string" default="esm">
+  With <code>--library</code>: <code>esm</code> or <code>cjs</code>. A <code>cjs</code> package has no{" "}
+  <code>.aot.ts</code> files
 </ParamField>
 
 ### Development Features
 
 <ParamField path="--check" type="boolean">
   Type check the entry points and everything they import. Nothing is bundled if there are type errors
+</ParamField>
+
+<ParamField path="--runExternalCode" type="boolean">
+  With <code>--check</code>: run the programs from <code>node_modules</code> that <code>contentMappers</code> in
+  tsconfig.json lists. See <a href="/runtime/check#vue-svelte-astro-and-other-file-types">content mappers</a>
 </ParamField>
 
 <ParamField path="--dts" type="boolean">
@@ -191,7 +276,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--react-fast-refresh" type="boolean">
-  Enable React Fast Refresh transform (for development testing)
+  Enable React Fast Refresh transform. Requires <code>--development</code>
 </ParamField>
 
 <ParamField path="--react-compiler" type="boolean">
@@ -217,13 +302,13 @@ bun build <entry points>
 
 <ParamField path="--aot" type="boolean">
   Compile JavaScript and TypeScript to machine code at build time. Requires <code>--compile</code>.{" "}
-  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>
+  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>. Experimental
 </ParamField>
 
 <ParamField path="--explain" type="string">
   With <code>--aot</code>: list the code that compiled to a slow path, worst first, with a fix for each.{" "}
   <code>--explain=json</code> prints one object per line. Other reports: <code>guards</code>, <code>guards-json</code>,{" "}
-  <code>trim</code>, <code>allocations</code>
+  <code>trim</code>
 </ParamField>
 
 <ParamField path="--aot-huge-heap" type="boolean">
@@ -233,6 +318,11 @@ bun build <entry points>
 <ParamField path="--no-compile-function-source" type="boolean">
   With <code>--aot</code>: don't embed function source code. <code>fn.toString()</code> returns{" "}
   <code>[native code]</code>
+</ParamField>
+
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
 </ParamField>
 
 <ParamField path="--compile-inspector" type="boolean">
@@ -257,12 +347,12 @@ bun build <entry points>
 
 <ParamField path="--aot-harden" type="string">
   With <code>--aot</code>: make a bug in the compiler harder to turn into a memory bug. Takes a list of{" "}
-  <code>proof-checks</code> and <code>ignore-told-ranges</code>. The executable runs slower
+  <code>proof-checks</code> and <code>bounds-checks</code>. The executable runs slower
 </ParamField>
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
@@ -272,7 +362,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--trim" type="boolean">
-  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>
+  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>.
+  Experimental
 </ParamField>
 
 <ParamField path="--trim-locales" type="string">
@@ -285,7 +376,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--compile-autoload-dotenv" type="boolean" default="true">
-  Enable autoloading of <code>.env</code> files in the standalone executable
+  Enable autoloading of <code>.env</code> files in the standalone executable. Off by default with <code>--aot</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-dotenv" type="boolean">
@@ -293,7 +384,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--compile-autoload-bunfig" type="boolean" default="true">
-  Enable autoloading of <code>bunfig.toml</code> in the standalone executable
+  Enable autoloading of <code>bunfig.toml</code> in the standalone executable. Off by default with <code>--aot</code> or{" "}
+  <code>--trim</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-bunfig" type="boolean">
@@ -359,12 +451,4 @@ bun build <entry points>
 
 <ParamField path="--app" type="boolean">
   <b>(EXPERIMENTAL)</b> Build a web app for production using Bun Bake
-</ParamField>
-
-<ParamField path="--debug-dump-server-files" type="boolean">
-  When <code>--app</code> is set, dump all server files to disk even for static builds
-</ParamField>
-
-<ParamField path="--debug-no-minify" type="boolean">
-  When <code>--app</code> is set, disable all minification
 </ParamField>

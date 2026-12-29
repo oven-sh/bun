@@ -4,7 +4,7 @@
 //! Working code has none of these errors, so the common case of finding nothing has to be cheap. Each check scans the
 //! nodes of one kind, and most files have few or none of that kind.
 
-use super::{Checks, Tops};
+use super::{Checks, Emulated, OxcPasses, Tops};
 use crate::ast::{
     BinOp, Chain, Class, Expr, ExprKind, ExprTag, FnKind, Func, Handle, KeyKind, Member,
     MemberKind, Node, Param, PatElem, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag,
@@ -20,9 +20,25 @@ use crate::utils::ancestor_memo::AncestorMemo;
 use bun_core::strings;
 use bun_sema::bind::Parent;
 use bun_sema::hir::{self, DiagnosticKind, Flags, ModifierKind, rare};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
+}
+
+impl Jump {
+    fn tag(self) -> StmtTag {
+        match self {
+            Jump::Break => StmtTag::Break,
+            Jump::Continue => StmtTag::Continue,
+        }
+    }
+}
 
 /// True if the string literal `source` contains a lone surrogate. In source text that can only be an escape.
 fn has_lone_surrogate(source: &[u8]) -> bool {
@@ -83,11 +99,11 @@ impl<'a> Checks<'a, '_> {
         self.object_literals();
         self.string_module_names();
         self.async_before_of();
-        if self.is_babel {
+        if self.is_babel() {
             self.sequences_in_jsx();
             self.decorators_before_default();
         }
-        if self.is_whole {
+        if let Emulated::Acorn { is_whole: true } | Emulated::Babel = self.parser {
             self.exports();
         }
     }
@@ -95,14 +111,14 @@ impl<'a> Checks<'a, '_> {
     /// The subset of [`Checks::early_errors`] that oxc is known to have, and to report for the same code. oxc supports
     /// decorators, `accessor` and `import defer`, and it accepts a lot that acorn rejects.
     pub(super) fn oxc_early_errors(&mut self) {
-        // With `only_parser`, skip the checks that only the semantic pass reports.
-        let all = !self.only_parser;
+        // Some checks are only reported by the semantic pass.
+        let all = self.parser == Emulated::Oxc(OxcPasses::ParserAndSemantic);
         let file = self.file;
         let (kinds, counts) = (file.bound.expr_kinds, file.bound.expr_kind_counts);
         let are_counted = kinds.len() == file.hir.exprs.len();
         let has_none = |tag: ExprTag| are_counted && counts.get(2 * tag as usize) == Some(&0);
         self.oxc_parser_early_errors();
-        if !self.is_oxfmt && !has_none(ExprTag::Regex) {
+        if self.parser != Emulated::Oxc(OxcPasses::ParserOfOxfmt) && !has_none(ExprTag::Regex) {
             self.regular_expressions();
         }
         if all {
@@ -195,7 +211,7 @@ impl<'a> Checks<'a, '_> {
                 && self.token_at(target.span().start) == b"async"
             {
                 let message = "The left-hand side of a for-of loop may not be 'async'.";
-                match self.is_babel {
+                match self.is_babel() {
                     true => self.fail(target.span().start, message),
                     // acorn expects the `=>`.
                     false => self.unexpected(expr.outer_span().start),
@@ -295,7 +311,7 @@ impl<'a> Checks<'a, '_> {
             }
             self.when_read_to(target.outer_span().end, |checks| match op {
                 // `a?.b = c` is a proposal that Prettier has Babel accept.
-                _ if checks.is_babel && target.is_in_optional_chain() => {}
+                _ if checks.is_babel() && target.is_in_optional_chain() => {}
                 None => checks.to_assignable(target, 0),
                 Some(_) => checks.check_simple_target(target),
             });
@@ -384,7 +400,7 @@ impl<'a> Checks<'a, '_> {
                             if matches!(value.kind(), ExprKind::Object(_) | ExprKind::Array(_)) {
                                 self.fail(value.span().start, "Unexpected token");
                             }
-                            if !self.is_babel {
+                            if !self.is_babel() {
                                 self.comma_after_rest(value.outer_span().end);
                             }
                         }
@@ -408,7 +424,7 @@ impl<'a> Checks<'a, '_> {
                     );
                 }
                 // Babel recovers from this comma in a pattern that it first parsed as an expression.
-                if !self.is_babel {
+                if !self.is_babel() {
                     self.comma_after_rest(target.outer_span().end);
                 }
             }
@@ -431,7 +447,7 @@ impl<'a> Checks<'a, '_> {
         if let Some(comma) = self.next_is(end, b',') {
             // Babel recovers from a trailing comma.
             let next = self.file.text().get(self.after_token(comma) as usize);
-            if !self.is_babel || !matches!(next, Some(b']' | b'}' | b')')) {
+            if !self.is_babel() || !matches!(next, Some(b']' | b'}' | b')')) {
                 self.fail(comma, "Comma is not permitted after the rest element");
             }
         }
@@ -443,7 +459,7 @@ impl<'a> Checks<'a, '_> {
         let rest = |checks: &mut Self, default: Option<Expr<'a>>, end: u32| {
             if let Some(default) = default {
                 let equals = checks.before_token(default.outer_span().start);
-                match checks.is_babel {
+                match checks.is_babel() {
                     true => checks.fail(equals, "Rest elements cannot have a default value"),
                     false => checks.unexpected(equals),
                 }
@@ -486,7 +502,7 @@ impl<'a> Checks<'a, '_> {
                     });
                 }
                 // Babel recovers from `...` errors in an arrow function's parameters.
-                None if self.is_babel && is_parameter && arrow.is_some() => {}
+                None if self.is_babel() && is_parameter && arrow.is_some() => {}
                 None => rest(self, it.default(), raw.end),
             }
         }
@@ -537,7 +553,7 @@ impl<'a> Checks<'a, '_> {
                 )
             };
             // For oxc see `declarations_without_initializer`.
-            if self.is_oxc
+            if self.is_oxc()
                 || raw.init.is_some()
                 || raw.kind == VarKind::Let && !is_pattern()
                 || raw.kind == VarKind::Var && !is_pattern()
@@ -581,7 +597,7 @@ impl<'a> Checks<'a, '_> {
                 continue;
             };
             // For oxc see `declaration_list`, here and below.
-            if list.is_empty() && !self.is_oxc {
+            if list.is_empty() && !self.is_oxc() {
                 self.unexpected(self.after_token(it.span().start));
             }
             if matches!(
@@ -602,7 +618,7 @@ impl<'a> Checks<'a, '_> {
                 };
                 let (Some(first), 1) = (list.first(), list.len()) else {
                     // acorn parses it as the head of a plain `for` and expects a `;`.
-                    if !self.is_oxc {
+                    if !self.is_oxc() {
                         self.unexpected(left.span().end);
                     }
                     continue;
@@ -628,7 +644,7 @@ impl<'a> Checks<'a, '_> {
                         true => Stage::Parser,
                         false => Stage::Semantic,
                     };
-                    match self.is_oxc {
+                    match self.is_oxc() {
                         true => {
                             self.report(SyntaxError::oxc_error(left.span(), message).stage(stage))
                         }
@@ -666,7 +682,7 @@ impl<'a> Checks<'a, '_> {
             .map(|it| it.pat())
             .filter(|it| !matches!(it.kind(), PatKind::Ident(_)))
         {
-            match self.is_babel {
+            match self.is_babel() {
                 true => self.fail(
                     pattern.span().start,
                     "Using declaration cannot have destructuring patterns",
@@ -717,11 +733,11 @@ impl<'a> Checks<'a, '_> {
             StmtKind::Class(_) => true,
             _ => false,
         };
-        if self.is_babel && is_lexical {
+        if self.is_babel() && is_lexical {
             let message = "Lexical declaration cannot appear in a single-statement context";
             return self.fail(start, message);
         }
-        if self.is_babel {
+        if self.is_babel() {
             // Babel's other errors for misplaced functions apply only in strict mode or only in sloppy mode.
             if matches!(it.kind(), StmtKind::Fn(func) if func.is_async()) {
                 let message =
@@ -741,7 +757,7 @@ impl<'a> Checks<'a, '_> {
                         b"[" => self.lexical_as_body(it),
                         // A semicolon is inserted after `let`. TypeScript's parser parses a declaration instead.
                         _ if strings::contains_js_line_break(between) => {}
-                        _ if self.is_oxc => {
+                        _ if self.is_oxc() => {
                             let after = start + "let".len() as u32;
                             self.report(SyntaxError::semicolon_after(after));
                         }
@@ -749,13 +765,13 @@ impl<'a> Checks<'a, '_> {
                     }
                 }
                 Some(VarKind::Const) => self.lexical_as_body(it),
-                Some(_) if self.is_oxc => self.lexical_as_body(it),
+                Some(_) if self.is_oxc() => self.lexical_as_body(it),
                 Some(_) => self.fail(
                     start,
                     "Using declaration is not allowed in single-statement positions",
                 ),
             },
-            StmtKind::Class(class) if self.is_oxc => {
+            StmtKind::Class(class) if self.is_oxc() => {
                 let head = crate::span::Span::new(start, class.body_span().start);
                 self.report(
                     SyntaxError::oxc_error(head, "Invalid class declaration")
@@ -764,7 +780,7 @@ impl<'a> Checks<'a, '_> {
                 );
             }
             StmtKind::Class(_) => self.unexpected(start),
-            StmtKind::Fn(func) if self.is_oxc && (func.is_async() || func.is_generator()) => {
+            StmtKind::Fn(func) if self.is_oxc() && (func.is_async() || func.is_generator()) => {
                 let end = func.close_paren().map_or(start, |it| it + 1);
                 let message = match func.is_async() {
                     true => {
@@ -802,7 +818,7 @@ impl<'a> Checks<'a, '_> {
                         }
                         _ => false,
                     };
-                if !is_allowed && self.is_oxc {
+                if !is_allowed && self.is_oxc() {
                     let help = match self.is_strict(Node::Stmt(parent)) {
                         true => {
                             "In strict mode code, functions can only be declared at top level or inside a block"
@@ -827,7 +843,7 @@ impl<'a> Checks<'a, '_> {
 
     /// `let [a] = b`, `const a = 1` or `using a = b` as a body.
     fn lexical_as_body(&mut self, it: Stmt<'a>) {
-        if !self.is_oxc {
+        if !self.is_oxc() {
             return self.unexpected(it.span().start);
         }
         let message = match it.flags().contains(Flags::AMBIENT) {
@@ -887,9 +903,9 @@ impl<'a> Checks<'a, '_> {
             };
             // Babel doesn't look inside parentheses, because Prettier has it keep them as nodes.
             if matches!(operand.kind(), ExprKind::Dot { name, .. } if name.bytes().starts_with(b"#"))
-                && !(self.is_babel && operand.is_parenthesized())
+                && !(self.is_babel() && operand.is_parenthesized())
             {
-                if let (true, ExprKind::Dot { name, .. }) = (self.is_oxc, operand.kind()) {
+                if let (true, ExprKind::Dot { name, .. }) = (self.is_oxc(), operand.kind()) {
                     let is_chained = matches!(
                         operand.try_raw().map(|it| it.kind),
                         Some(hir::ExprKind::Dot { chain, .. }) if chain != hir::Chain::No
@@ -918,10 +934,12 @@ impl<'a> Checks<'a, '_> {
         for it in self.exprs_of(ExprTag::ImportCall) {
             let name = self.after_token(self.after_token(it.span().start));
             // Prettier enables these proposals in Babel, which accepts them only as the proposals spell them.
-            let is_rejected = match self.is_babel {
+            let is_rejected = match self.is_babel() {
                 true => {
-                    it.import_call_phase().is_some()
-                        && !matches!(self.token_at(name), b"defer" | b"source")
+                    matches!(
+                        it.import_call_phase(),
+                        Some(hir::ImportPhase::Defer | hir::ImportPhase::Source)
+                    ) && !matches!(self.token_at(name), b"defer" | b"source")
                 }
                 false => it.is_deferred_import_call(),
             };
@@ -930,15 +948,16 @@ impl<'a> Checks<'a, '_> {
             }
         }
         // In `import defer * as a from "a"`, acorn reads `defer` as the default import's name.
-        for raw in file.hir.imports.iter().filter(|it| it.is_deferred) {
-            if !self.is_babel {
+        let has_phase = |it: &&hir::Import| it.phase != hir::ImportPhase::Evaluation;
+        for raw in file.hir.imports.iter().filter(has_phase) {
+            if !self.is_babel() {
                 self.unexpected(self.after_token(raw.clause_start));
                 continue;
             }
             // `import defer * as a from "a"`, `import source a from "a"`
             let (has_default, has_namespace) = (!raw.default.is_none(), !raw.namespace.is_none());
-            let is_valid = match self.token_at(raw.clause_start) {
-                b"source" => has_default && !has_namespace,
+            let is_valid = match raw.phase {
+                hir::ImportPhase::Source => has_default && !has_namespace,
                 _ => has_namespace && !has_default,
             };
             if !is_valid || raw.has_named_imports {
@@ -964,7 +983,7 @@ impl<'a> Checks<'a, '_> {
             // name.
             let is_meta = it.code == 17012 && it.args.first().is_some_and(|it| **it == *b"meta");
             match self.token_at(keyword) {
-                b"import" if is_meta && !self.is_babel => {
+                b"import" if is_meta && !self.is_babel() => {
                     self.fail(keyword, "'import.meta' must not contain escaped characters");
                 }
                 b"import" => self.fail(name, import_message),
@@ -988,16 +1007,16 @@ impl<'a> Checks<'a, '_> {
                 it.try_raw().map(|it| it.kind),
                 Some(hir::ExprKind::NewTarget(name)) if file.name(name).bytes() == b"target"
             );
-            if !is_target && self.is_oxc {
+            if !is_target && self.is_oxc() {
                 let message = "The only valid meta property for new is new.target";
                 self.report(SyntaxError::oxc_error(it.span(), message).stage(Stage::Fatal));
                 continue;
             }
-            if !is_target || self.is_babel && self.token_at(name) != b"target" {
+            if !is_target || self.is_babel() && self.token_at(name) != b"target" {
                 self.fail(name, new_message);
                 continue;
             }
-            if self.token_at(name) != b"target" && self.is_oxc {
+            if self.token_at(name) != b"target" && self.is_oxc() {
                 let message = "Keywords cannot contain escape characters";
                 let name = self.token_span(name);
                 self.report(SyntaxError::oxc_error(name, message).stage(Stage::Parser));
@@ -1013,7 +1032,7 @@ impl<'a> Checks<'a, '_> {
             // `allowNewDotTarget`: in a non-arrow function, a field initializer or a static block.
             let is_allowed = Self::this_scope(&mut self.tops, Node::Expr(it)).is_some();
             // The top level of a CommonJS file is a function.
-            if !is_allowed && self.source_type() != SourceType::CommonJs && self.is_oxc {
+            if !is_allowed && self.source_type() != SourceType::CommonJs && self.is_oxc() {
                 let help = "new.target is only allowed in constructors, functions, and class field initializers";
                 self.report(
                     SyntaxError::oxc_error(it.span(), "Unexpected new.target expression")
@@ -1036,7 +1055,7 @@ impl<'a> Checks<'a, '_> {
                 continue;
             };
             let (pattern, flags, at) = (literal.pattern(), literal.flags(), it.span().start + 1);
-            if self.is_oxc {
+            if self.is_oxc() {
                 self.oxc_regular_expression_errors(it.span(), pattern, flags);
                 continue;
             }
@@ -1227,10 +1246,10 @@ impl<'a> Checks<'a, '_> {
                 continue;
             };
             // `import()` can't follow `new`. acorn-jsx doesn't check this.
-            if (self.is_babel || !self.file.language().jsx) && !it.is_parenthesized() {
+            if (self.is_babel() || !self.file.language().jsx) && !it.is_parenthesized() {
                 let mut callee = it;
                 // Babel only checks the expression directly after `new`.
-                while !self.is_babel
+                while !self.is_babel()
                     && let Node::Expr(outer) = callee.parent()
                     && matches!(
                         outer.kind(),
@@ -1243,13 +1262,13 @@ impl<'a> Checks<'a, '_> {
                 if let Node::Expr(outer) = callee.parent()
                     && matches!(outer.kind(), ExprKind::New(call) if call.callee() == callee)
                 {
-                    match self.is_babel {
+                    match self.is_babel() {
                         true => self.fail(it.span().start, "Cannot use new with import"),
                         false => self.unexpected(self.after_token(it.span().start)),
                     }
                 }
             }
-            if it.is_deferred_import_call() && !self.is_babel {
+            if it.is_deferred_import_call() && !self.is_babel() {
                 continue;
             }
             let provided: SmallVec<[Expr<'a>; 4]> =
@@ -1258,7 +1277,7 @@ impl<'a> Checks<'a, '_> {
                 // Reported at the `)`.
                 self.unexpected(self.after_token(self.after_token(it.span().start)));
             }
-            if self.is_babel && !matches!(provided.len(), 1 | 2) {
+            if self.is_babel() && !matches!(provided.len(), 1 | 2) {
                 self.fail(
                     it.span().start,
                     "`import()` requires exactly one or two arguments",
@@ -1269,7 +1288,7 @@ impl<'a> Checks<'a, '_> {
                 .take(2)
                 .find(|it| matches!(it.kind(), ExprKind::Spread(_)))
             {
-                match self.is_babel {
+                match self.is_babel() {
                     true => self.fail(spread.span().start, "`...` is not allowed in `import()`"),
                     false => self.unexpected(spread.span().start),
                 }
@@ -1326,7 +1345,7 @@ impl<'a> Checks<'a, '_> {
                     .map(|it| (it.span().start, "Setter cannot use rest params")),
                 _ => None,
             };
-            if self.is_oxc
+            if self.is_oxc()
                 && wrong.is_some()
                 && let Some(list) = it.params_span()
             {
@@ -1376,7 +1395,7 @@ impl<'a> Checks<'a, '_> {
             let has_directive = directive.is_some();
             let message =
                 "Illegal 'use strict' directive in function with non-simple parameter list";
-            if let (true, Some(directive)) = (self.is_oxc, directive) {
+            if let (true, Some(directive)) = (self.is_oxc(), directive) {
                 let help = "Wrap this function with an IIFE with a 'use strict' directive that returns this function";
                 self.report(SyntaxError::oxc_error(directive.span(), message).help(help));
             } else if has_directive {
@@ -1525,7 +1544,7 @@ impl<'a> Checks<'a, '_> {
                 _ => None,
             };
             let outside_constructor = "Super calls are not permitted outside constructors or in nested functions inside constructors.";
-            if !allows_super && self.is_oxc {
+            if !allows_super && self.is_oxc() {
                 self.report(match call {
                     Some(call) => SyntaxError::oxc_error(call.span(), outside_constructor).code(2337),
                     None => SyntaxError::oxc_error(
@@ -1536,7 +1555,7 @@ impl<'a> Checks<'a, '_> {
                 continue;
             }
             if !allows_super {
-                match self.is_babel && scope.is_some() {
+                match self.is_babel() && scope.is_some() {
                     // Prettier has Babel allow `super` at the top level, so only report it inside a function or field.
                     true => self.fail(start, "super() call outside constructor of a subclass"),
                     false => self.fail(start, "'super' keyword outside a method"),
@@ -1565,7 +1584,8 @@ impl<'a> Checks<'a, '_> {
                 }
                 _ => None,
             };
-            if let (true, Some(call), false) = (self.is_oxc, call, is_in_constructor_of_subclass) {
+            if let (true, Some(call), false) = (self.is_oxc(), call, is_in_constructor_of_subclass)
+            {
                 self.report(match class_of_constructor {
                     Some(class) => {
                         let message = "'super' can only be referenced in a derived class.";
@@ -1587,7 +1607,7 @@ impl<'a> Checks<'a, '_> {
     /// Every `#a` must be declared by an enclosing class.
     fn private_names(&mut self) {
         let file = self.file;
-        let is_oxc = self.is_oxc;
+        let is_oxc = self.is_oxc();
         if self.lacks(rare::ODD_PRIVATE_NAME) || !strings::contains_char(file.text(), b'#') {
             return;
         }
@@ -1636,17 +1656,17 @@ impl<'a> Checks<'a, '_> {
             }
             if matches!(it.kind(), ExprKind::Dot { obj, .. } if matches!(obj.kind(), ExprKind::Super))
             {
-                match (self.is_babel, self.is_oxc) {
-                    (true, _) => {
+                match self.parser {
+                    Emulated::Babel => {
                         self.fail(name.start(), "Private fields can't be accessed on super")
                     }
-                    (_, true) => {
+                    Emulated::Oxc(_) => {
                         let message = "Private fields cannot be accessed on super";
                         self.report(
                             SyntaxError::oxc_error(it.span(), message).stage(Stage::Parser),
                         );
                     }
-                    _ => self.unexpected(name.start()),
+                    Emulated::Acorn { .. } => self.unexpected(name.start()),
                 }
             } else if !is_declared(&mut self.tops, Node::Expr(it), name.bytes()) {
                 // acorn notices it at the end of the outermost class.
@@ -1659,7 +1679,7 @@ impl<'a> Checks<'a, '_> {
                             && (!is_oxc || matches!(from, Node::Member(_)))
                     })
                     .last();
-                if self.is_oxc && outermost.is_none() {
+                if self.is_oxc() && outermost.is_none() {
                     let message = [
                         b"Private identifier '",
                         name.bytes(),
@@ -1668,7 +1688,7 @@ impl<'a> Checks<'a, '_> {
                     self.report(SyntaxError::oxc_error(name.span(), message.concat()));
                     continue;
                 }
-                if self.is_oxc {
+                if self.is_oxc() {
                     let error = SyntaxError::oxc_error(name.span(), undeclared(name.bytes()));
                     let help = self.similar_private_name_help(Node::Expr(it), name.bytes());
                     self.report(error.help(help));
@@ -1759,7 +1779,7 @@ impl<'a> Checks<'a, '_> {
             FxHashMap::default();
         // oxc lets an ambient member be named `prototype` or be declared twice: `declare class A { static prototype: A
         // }`.
-        let is_oxc = self.is_oxc;
+        let is_oxc = self.is_oxc();
         let is_ambient = |flags: Flags| is_oxc && flags.contains(Flags::AMBIENT);
         for class in file.classes() {
             let is_class_declared = is_ambient(class.flags());
@@ -1857,7 +1877,7 @@ impl<'a> Checks<'a, '_> {
             if is_declared {
                 return;
             }
-            if member.is_constructor() && self.is_oxc {
+            if member.is_constructor() && self.is_oxc() {
                 if func.is_async() {
                     self.fail(keyword.start(), "Constructor can't be an async method");
                 }
@@ -1876,14 +1896,14 @@ impl<'a> Checks<'a, '_> {
         let is_named = |name: &str| matches!(key.kind(), KeyKind::Ident(it) | KeyKind::String(it) if it.is(name));
         let is_field = member.kind() == MemberKind::Property;
         // oxc checks an `accessor`'s name only if it's private.
-        let skips_name_check = self.is_oxc && member.flags().contains(Flags::ACCESSOR);
+        let skips_name_check = self.is_oxc() && member.flags().contains(Flags::ACCESSOR);
         if matches!(key.kind(), KeyKind::Private(name) if name.is("#constructor")) {
             self.fail(start, "Classes can't have an element named '#constructor'");
         } else if skips_name_check || is_declared && !(is_field && is_named("constructor")) {
             // Its name isn't checked.
         } else if is_field && is_named("constructor") {
             self.fail(start, "Classes can't have a field named 'constructor'");
-        } else if self.is_oxc && member.is_static() && is_named("prototype") {
+        } else if self.is_oxc() && member.is_static() && is_named("prototype") {
             self.fail(
                 start,
                 "Classes may not have a static property named 'prototype'",
@@ -1899,7 +1919,7 @@ impl<'a> Checks<'a, '_> {
             // Not a constructor.
         } else if matches!(member.kind(), MemberKind::Getter | MemberKind::Setter) {
             self.fail(start, "Constructor can't have get/set modifier");
-        } else if self.is_oxc {
+        } else if self.is_oxc() {
             // oxc reports both errors for `async *constructor() {}`.
             if member.func().is_some_and(Func::is_async) {
                 self.fail(start, "Constructor can't be an async method");
@@ -1973,7 +1993,7 @@ impl<'a> Checks<'a, '_> {
             {
                 continue;
             }
-            if self.is_babel {
+            if self.is_babel() {
                 self.fail(arrow.start, "No line break is allowed before '=>'");
                 continue;
             }
@@ -1995,7 +2015,7 @@ impl<'a> Checks<'a, '_> {
             return;
         }
         // Outside a class, the parser doesn't record that a key is a private name.
-        let is_oxc = self.is_oxc;
+        let is_oxc = self.is_oxc();
         let is_private_name = |at: u32| is_oxc && file.text().get(at as usize) == Some(&b'#');
         let private_key = |at: u32, name: &[u8]| {
             let message = [
@@ -2025,7 +2045,7 @@ impl<'a> Checks<'a, '_> {
             if !prop.is_in_tree() || prop.is_jsx_attribute() {
                 continue;
             }
-            if is_private && self.is_oxc {
+            if is_private && self.is_oxc() {
                 let error = private_key(raw.pos, self.token_at(raw.pos));
                 self.report(error);
                 continue;
@@ -2038,7 +2058,7 @@ impl<'a> Checks<'a, '_> {
                 && let Some(ExprKind::Assign { target, .. }) = prop.value().map(|it| it.kind())
                 && !object.is_assignment_target()
             {
-                if let (true, Some(value)) = (self.is_oxc, prop.value()) {
+                if let (true, Some(value)) = (self.is_oxc(), prop.value()) {
                     let help = "Did you mean to use a ':'? An '=' can only follow a property name when the containing object literal is part of a destructuring pattern.";
                     self.report(
                         SyntaxError::oxc_error(
@@ -2069,13 +2089,13 @@ impl<'a> Checks<'a, '_> {
                 let before = props.iter().take_while(|it| *it != prop);
                 let mut before = before.filter(|it| is_proto(*it));
                 // oxc compares each `__proto__` with the previous one, acorn with the first.
-                let first = match self.is_oxc {
+                let first = match self.is_oxc() {
                     true => before.last(),
                     false => before.next(),
                 };
                 let keys =
                     first.and_then(|it| Some((it.key()?.span(file), prop.key()?.span(file))));
-                if let (true, Some((first, again))) = (self.is_oxc, keys) {
+                if let (true, Some((first, again))) = (self.is_oxc(), keys) {
                     let error = self.redeclared("Identifier", b"__proto__", first, again);
                     self.report(error);
                 } else if first.is_some() {
@@ -2091,7 +2111,7 @@ impl<'a> Checks<'a, '_> {
                     .pat_in_tree(PatProp::from_raw(file, i as u32).value().id().idx())
                     .is_some()
             {
-                match self.is_oxc {
+                match self.is_oxc() {
                     true => {
                         let error = private_key(raw.key_pos, self.token_at(raw.key_pos));
                         self.report(error);
@@ -2101,7 +2121,7 @@ impl<'a> Checks<'a, '_> {
             }
         }
         // acorn doesn't support `accessor` and reads it as a field name.
-        let has_accessors = self.is_oxc;
+        let has_accessors = self.is_oxc();
         for raw in file
             .hir
             .members
@@ -2116,7 +2136,7 @@ impl<'a> Checks<'a, '_> {
     fn exports(&mut self) {
         let file = self.file;
         // Prettier treats every file as a module, even one that `bun fmt` could only parse as a script.
-        if !self.is_babel && file.language().source_type != SourceType::Module {
+        if !self.is_babel() && file.language().source_type != SourceType::Module {
             return;
         }
         let mut exported: Vec<(&'a [u8], u32)> = Vec::new();
@@ -2140,7 +2160,7 @@ impl<'a> Checks<'a, '_> {
                             self.when_read_to(it.span().end, |checks| {
                                 checks.fail(local.start(), message)
                             });
-                        } else if !self.is_babel
+                        } else if !self.is_babel()
                             && file.top_level_scope().get_name(local.name()).is_none()
                         {
                             let message =
@@ -2190,8 +2210,8 @@ impl<'a> Checks<'a, '_> {
         if self.lacks(rare::ODD_JUMP) {
             return;
         }
-        for (tag, is_break) in [(StmtTag::Break, true), (StmtTag::Continue, false)] {
-            for it in file.stmts_of_kind(tag) {
+        for jump in [Jump::Break, Jump::Continue] {
+            for it in file.stmts_of_kind(jump.tag()) {
                 let label = it.label().map(|it| it.name());
                 let mut has_target = false;
                 for outer in Node::Stmt(it).ancestors() {
@@ -2207,9 +2227,9 @@ impl<'a> Checks<'a, '_> {
                             while let StmtKind::Labeled { body: inner, .. } = body.kind() {
                                 body = inner;
                             }
-                            is_break || body.is_loop()
+                            jump == Jump::Break || body.is_loop()
                         }
-                        (StmtKind::Switch { .. }, None) => is_break,
+                        (StmtKind::Switch { .. }, None) => jump == Jump::Break,
                         (_, None) => statement.is_loop(),
                         _ => false,
                     };
@@ -2217,15 +2237,14 @@ impl<'a> Checks<'a, '_> {
                         break;
                     }
                 }
-                if !has_target && self.is_oxc {
-                    self.oxc_jump_error(it, is_break);
+                if !has_target && self.is_oxc() {
+                    self.oxc_jump_error(it, jump);
                 } else if !has_target {
                     self.fail(
                         it.span().start,
-                        if is_break {
-                            "Unsyntactic break"
-                        } else {
-                            "Unsyntactic continue"
+                        match jump {
+                            Jump::Break => "Unsyntactic break",
+                            Jump::Continue => "Unsyntactic continue",
                         },
                     );
                 }
@@ -2234,14 +2253,14 @@ impl<'a> Checks<'a, '_> {
     }
 
     /// oxc's error for a `break` or `continue` without a target.
-    fn oxc_jump_error(&mut self, it: Stmt<'a>, is_break: bool) {
+    fn oxc_jump_error(&mut self, it: Stmt<'a>, jump: Jump) {
         let Some(label) = it.label() else {
-            let (message, help) = match is_break {
-                true => (
+            let (message, help) = match jump {
+                Jump::Break => (
                     "Illegal break statement",
                     "A `break` statement can only be used within an enclosing iteration or switch statement.",
                 ),
-                false => (
+                Jump::Continue => (
                     "Illegal continue statement: no surrounding iteration statement",
                     "A `continue` statement can only be used within an enclosing `for`, `while` or `do while` ",
                 ),
@@ -2287,7 +2306,7 @@ impl<'a> Checks<'a, '_> {
         // labels from the outermost in and track the open ones by name. Nested labels in the same function share an
         // outermost label, which is part of the key.
         let mut outermost_first: Vec<usize> = (0..labeled.len()).collect();
-        outermost_first.sort_unstable_by_key(|&index| labeled[index].0.span().start);
+        outermost_first.sort_by_number(|&index| labeled[index].0.span().start);
         let mut enclosing_label: AncestorMemo<'a, Option<Stmt<'a>>> = AncestorMemo::default();
         let mut outermost_of: FxHashMap<u32, u32> = FxHashMap::default();
         let mut open: FxHashMap<_, SmallVec<[usize; 1]>> = FxHashMap::default();
@@ -2315,7 +2334,7 @@ impl<'a> Checks<'a, '_> {
             let Some(first) = first else {
                 continue;
             };
-            if self.is_oxc {
+            if self.is_oxc() {
                 let (first, again) = (
                     self.token_span(first.span().start),
                     self.token_span(it.span().start),

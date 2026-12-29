@@ -484,6 +484,17 @@ describe("TOML layout", () => {
     expect(result.stderr).toBe("");
     expect(readFileSync(join(String(dir), "a.toml"), "utf8")).toBe(`a = ["x", {\r\n\tb = 1, # c\r\n\td = 2\r\n}]\r\n`);
   });
+
+  test.each([
+    ["auto", "\r\n", "\r\n"],
+    ["auto", "\n", "\n"],
+    ["cr", "\r\n", "\n"],
+  ])("--end-of-line %s turns %j into %j", async (option, before, after) => {
+    using dir = tempDir("bun-format-toml", { "a.toml": `a=1${before}[b]${before}` });
+    const result = await run(String(dir), ["--end-of-line", option, "a.toml"]);
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "a.toml"), "utf8")).toBe(`a = 1${after}[b]${after}`);
+  });
 });
 
 describe.concurrent("a table with a comment", () => {

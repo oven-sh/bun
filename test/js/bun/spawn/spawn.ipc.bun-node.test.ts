@@ -7,15 +7,17 @@ test("ipc with json serialization still works when bun is parent and not the chi
     stdio: ["ignore", "pipe", "pipe"],
   });
   await child.exited;
-  expect(await new Response(child.stdout).text()).toEqual(
-    `p start
-p end
-c start
-c end
-c I am your father
-p I am your father
-`,
-  );
+  // The child can start before the parent has said "p end".
+  const lines = (await new Response(child.stdout).text()).split("\n");
+  expect(lines.filter(line => line.startsWith("p "))).toEqual(["p start", "p end", "p I am your father"]);
+  expect(lines.filter(line => line !== "p end")).toEqual([
+    "p start",
+    "c start",
+    "c end",
+    "c I am your father",
+    "p I am your father",
+    "",
+  ]);
   expect(await new Response(child.stderr).text()).toEqual("");
 });
 

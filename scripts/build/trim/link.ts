@@ -12,9 +12,11 @@ import {
   type DeclaredUseInput,
 } from "./declared-uses.ts";
 import {
+  findBuiltinFunctions,
   findCFunctionEntryPoints,
   findCxxFunctionEntryPoints,
   findStaticTableEntryPoints,
+  indexOfBuiltinFunctions,
   mergeEntryPoints,
   readEntryPoints,
   type EntryPointReading,
@@ -27,7 +29,7 @@ import { groupOfNode } from "./linker-common.ts";
 import { elf } from "./linker-elf.ts";
 import { machO } from "./linker-macho.ts";
 import type { Link, Linker, LinkerFormat, LinkName, LinkRequest, SectionOrder } from "./linker.ts";
-import { partition } from "./partition.ts";
+import { cutFunctions, partition, type PartitionInput } from "./partition.ts";
 import {
   checkRanges,
   entryPointNeedsOf,
@@ -55,6 +57,7 @@ import { assembleTable, encodeTable, recordBytes, removedRangeListBytes, roomFor
 import type {
   BuiltinUses,
   EdgeStrength,
+  EntryPoint,
   FeatureEdge,
   FeatureModel,
   IcuLanguage,
@@ -278,13 +281,16 @@ function analyze(link: Link, session: LinkSession): Analysis {
   const recorded = readEntryPoints(reading, model, uses.namedByEngine);
   ensureNoFailures(recorded.failures, unpartitioned);
   const symbolNames = new Demangler(demangler);
-  const listedInTables = findStaticTableEntryPoints({
+  const tables = {
     reading,
     model,
     uses,
-    isCode: output => format.isCode(output),
-    demangle: names => symbolNames.demangle(names),
-  });
+    isCode: (output: string) => format.isCode(output),
+    demangle: (names: string[]) => symbolNames.demangle(names),
+  };
+  const listedInTables = findStaticTableEntryPoints(tables);
+  const featureOfFunctions = indexOfBuiltinFunctions(model);
+  const isOfFunction = ({ feature }: EntryPoint) => feature === featureOfFunctions;
   const cFunctions = findCFunctionEntryPoints(reading, model);
   if (cFunctions.missing.length > 0)
     console.log(`trim: these c-function names are not in the ${link.name} link: ${cFunctions.missing.join(" ")}`);
@@ -301,31 +307,39 @@ function analyze(link: Link, session: LinkSession): Analysis {
   const entries = {
     ...recorded,
     entryPoints: mergeEntryPoints(
-      recorded.entryPoints,
+      recorded.entryPoints.filter(record => !isOfFunction(record)),
       listedInTables,
       cFunctions.entryPoints,
       cxxFunctions.entryPoints,
     ),
   };
   stopwatch.lap("entry points");
-  const result = partition({
+  const input: PartitionInput = {
     graph: reading.graph,
     entryPoints: entries.entryPoints,
     model,
     isMovable: output => format.isMovable(output),
     isCode: output => format.isCode(output),
-  });
-  stopwatch.lap("partition");
-  const partitioned: ReportContext = { ...unpartitioned, partition: result, entryPoints: entries.entryPoints };
-  ensureNoFailures(result.failures, partitioned);
+  };
+  const byFeatures = partition(input);
+  const partitionedByFeatures: ReportContext = {
+    ...unpartitioned,
+    partition: byFeatures,
+    entryPoints: entries.entryPoints,
+  };
+  ensureNoFailures(byFeatures.failures, partitionedByFeatures);
   const declared: DeclaredUseInput = {
     graph: reading.graph,
     model,
     uses,
     entryPoints: entries.entryPoints,
-    partition: result,
+    partition: byFeatures,
   };
-  ensureNoFailures(checkDeclaredUses(declared), partitioned);
+  ensureNoFailures(checkDeclaredUses(declared), partitionedByFeatures);
+  const functions = findBuiltinFunctions(tables, recorded.entryPoints.filter(isOfFunction), entries.entryPoints);
+  const result = cutFunctions(byFeatures, input, functions);
+  stopwatch.lap("partition");
+  const partitioned = { ...partitionedByFeatures, partition: result };
   const context: ReportContext = { ...partitioned, neededFeatures: findFeaturesThatEntryPointsNeed(declared) };
   stopwatch.lap("declared uses");
   return { reading, entries, partition: result, context };
@@ -652,6 +666,11 @@ export function printSummary(layout: Layout, { model, uses, format, stopwatch }:
     console.log(describeIcuPackage(icuPackage, layout.icuLanguages, featureName));
   }
   if (layout.moduleTexts.length > 0) console.log(describeModuleTexts(layout.moduleTexts, featureName));
+  const withMinimum = model.features.filter(feature => Object.keys(feature.minimumBytes).length > 0);
+  if (withMinimum.length > 0) {
+    const sizes = withMinimum.map(({ index, name }) => `${name} ${partition.removableBytes.get(index) ?? 0}`);
+    console.log(`bytes that can be removed with each feature that has a minimum: ${sizes.join(", ")}`);
+  }
   for (const index of partition.featuresNearMinimum) {
     const minimum = featureByIndex.get(index)?.minimumBytes[reading.graph.format] ?? 0;
     console.log(

@@ -43,17 +43,30 @@ struct Checks<'a, 'c> {
     all: Vec<SyntaxError>,
     /// acorn notices the error currently being checked only once it has read this far.
     noticed: u32,
-    /// True if the tree is complete because the parser reported nothing.
-    is_whole: bool,
-    /// Report only what Prettier rejects. See [`babel_rejection`].
-    is_babel: bool,
+    parser: Emulated,
+}
+
+/// The parser whose errors are reported.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Emulated {
+    Acorn {
+        /// True if the tree is complete because the parser reported nothing.
+        is_whole: bool,
+    },
+    /// Report only what Prettier rejects. See [`babel_rejection`]. The tree is complete.
+    Babel,
     /// Report only what oxc rejects. See [`Checks::oxc_early_errors`].
-    is_oxc: bool,
-    /// For oxc: report only what its parser reports, and don't use the scopes. Set if TypeScript's parser has an error,
-    /// so the tree has holes, or if the file is being formatted.
-    only_parser: bool,
-    /// Set for oxfmt, which tells oxc's parser not to parse regular expressions.
-    is_oxfmt: bool,
+    Oxc(OxcPasses),
+}
+
+/// The parts of oxc that run. Without the semantic pass the scopes aren't used.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum OxcPasses {
+    ParserAndSemantic,
+    /// TypeScript's parser has an error, so the tree has holes.
+    Parser,
+    /// oxfmt tells oxc's parser not to parse regular expressions.
+    ParserOfOxfmt,
 }
 
 /// Prefixes of the acorn messages for errors that Babel also has, that Babel either doesn't recover from or Prettier
@@ -123,11 +136,7 @@ pub(super) fn typescript_in_javascript<'a>(file: &'a File<'a>) -> Option<SyntaxE
         first: None,
         all: Vec::new(),
         noticed: 0,
-        is_whole: true,
-        is_babel: false,
-        is_oxc: false,
-        only_parser: false,
-        is_oxfmt: false,
+        parser: Emulated::Acorn { is_whole: true },
     };
     checks.typescript_syntax(true);
     checks.first.map(|it| SyntaxError {
@@ -154,12 +163,18 @@ fn is_module_syntax(statement: &Stmt) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommonJsExtension {
+    Cjs,
+    /// `import` and `export` are allowed, and compile to `require` and `exports`.
+    Cts,
+}
+
 /// oxlint's parser errors for module-only syntax in a file whose extension makes it CommonJS. The parser continues
-/// after each one. `is_typescript` means `.cts`, where `import` and `export` are allowed and compile to `require` and
-/// `exports`.
+/// after each one.
 pub(super) fn module_syntax_in_commonjs<'a>(
     file: &'a File<'a>,
-    is_typescript: bool,
+    extension: CommonJsExtension,
 ) -> Vec<SyntaxError> {
     let tops = std::cell::RefCell::new(Tops::default());
     // oxc parses the parameters of a non-async arrow function in the enclosing context.
@@ -188,7 +203,7 @@ pub(super) fn module_syntax_in_commonjs<'a>(
     };
     let mut all = Vec::new();
     let statements = file.body().iter().filter(is_module_syntax);
-    for it in statements.filter(|_| !is_typescript) {
+    for it in statements.filter(|_| extension == CommonJsExtension::Cjs) {
         let start = it.span().start;
         let rest = file.text().get(start as usize..).unwrap_or_default();
         all.push(match rest.starts_with(b"import") {
@@ -257,11 +272,7 @@ pub(super) fn babel_rejection<'a>(
         first: None,
         all: Vec::new(),
         noticed: 0,
-        is_whole: true,
-        is_babel: true,
-        is_oxc: false,
-        only_parser: false,
-        is_oxfmt: false,
+        parser: Emulated::Babel,
     };
     checks.keywords_as_identifiers();
     checks.early_errors();
@@ -459,11 +470,9 @@ pub(super) fn first_error<'a>(
         first: None,
         all: Vec::new(),
         noticed: 0,
-        is_whole: parser_error.is_none(),
-        is_babel: false,
-        is_oxc: false,
-        only_parser: false,
-        is_oxfmt: false,
+        parser: Emulated::Acorn {
+            is_whole: parser_error.is_none(),
+        },
     };
     if let Some((diagnostic, at)) = parser_error {
         checks.translate_parser_error(diagnostic, at);
@@ -479,7 +488,7 @@ pub(super) fn first_error<'a>(
     checks.keywords_as_identifiers();
     checks.parameters();
     checks.early_errors();
-    if checks.is_whole {
+    if parser_error.is_none() {
         checks.redeclarations();
     }
     checks.first.map(|it| it.1)
@@ -605,11 +614,7 @@ pub(super) fn with_in_strict_code<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
 
 /// Runs the checks of [`first_error`] that oxc also has. See [`super::oxc`]. oxc treats a file as a module if it has
 /// `import` or `export`.
-pub(super) fn oxc_errors<'a>(
-    file: &'a File<'a>,
-    only_parser: bool,
-    is_oxfmt: bool,
-) -> Vec<SyntaxError> {
+pub(super) fn oxc_errors<'a>(file: &'a File<'a>, passes: OxcPasses) -> Vec<SyntaxError> {
     // In TypeScript, `oxc_early_errors` only looks at these kinds. In JavaScript it looks at one expression in ten,
     // and the rules are about to need the index by kind anyway.
     let suspends = hir::rare::SUSPENDS_IN_PARAMETERS | hir::rare::SUSPENDS_IN_STATIC_BLOCK;
@@ -635,27 +640,17 @@ pub(super) fn oxc_errors<'a>(
         true => Candidates::scan(file),
         false => Candidates::from_binder_kinds(file, kinds),
     });
-    let mut checks = oxc_checks(file, candidates.as_ref());
-    (checks.only_parser, checks.is_oxfmt) = (only_parser, is_oxfmt);
-    checks.oxc_early_errors();
-    checks.all
-}
-
-fn oxc_checks<'a, 'c>(file: &'a File<'a>, candidates: Option<&'c Candidates>) -> Checks<'a, 'c> {
-    Checks {
+    let mut checks = Checks {
         file,
-        candidates,
+        candidates: candidates.as_ref(),
         tops: Tops::default(),
         first: None,
         all: Vec::new(),
         noticed: 0,
-        // Don't use the scopes, which treat every file as a module.
-        is_whole: false,
-        is_babel: false,
-        is_oxc: true,
-        only_parser: false,
-        is_oxfmt: false,
-    }
+        parser: Emulated::Oxc(passes),
+    };
+    checks.oxc_early_errors();
+    checks.all
 }
 
 fn is_identifier_byte(byte: u8) -> bool {
@@ -663,6 +658,16 @@ fn is_identifier_byte(byte: u8) -> bool {
 }
 
 impl<'a, 'c> Checks<'a, 'c> {
+    #[inline]
+    fn is_babel(&self) -> bool {
+        self.parser == Emulated::Babel
+    }
+
+    #[inline]
+    fn is_oxc(&self) -> bool {
+        matches!(self.parser, Emulated::Oxc(_))
+    }
+
     /// Like [`File::exprs_of_kind`], but limited to the [`Candidates`] if there are any.
     fn exprs_of(&self, tag: ExprTag) -> impl Iterator<Item = Expr<'a>> + use<'a, 'c> {
         let file = self.file;
@@ -681,11 +686,12 @@ impl<'a, 'c> Checks<'a, 'c> {
     /// Like [`Checks::fail`], for an error that oxc labels up to `label.end`. See [`SyntaxError::end`].
     fn fail_for(&mut self, label: Span, message: Vec<u8>) {
         let Span { start: at, end } = label;
-        if self.is_babel && !(REJECTED_BY_BABEL.iter()).any(|it| message.starts_with(it.as_bytes()))
+        if self.is_babel()
+            && !(REJECTED_BY_BABEL.iter()).any(|it| message.starts_with(it.as_bytes()))
         {
             return;
         }
-        if self.is_oxc {
+        if self.is_oxc() {
             return self.all.push(SyntaxError {
                 at,
                 end,
@@ -793,37 +799,42 @@ impl<'a, 'c> Checks<'a, 'c> {
     /// True if a check for oxc can be skipped because the parser didn't see the `hir::rare` syntax `bit`. The checks
     /// for acorn and Babel never skip.
     fn lacks(&self, bit: u32) -> bool {
-        self.is_oxc && !self.file.has_rare_syntax(bit)
+        self.is_oxc() && !self.file.has_rare_syntax(bit)
     }
 
     /// The source type the emulated parser uses for the file.
     fn source_type(&self) -> SourceType {
-        match self.is_oxc {
-            true => source_type(self.file),
-            false => self.file.language().source_type,
+        match self.parser {
+            Emulated::Oxc(_) => source_type(self.file),
+            Emulated::Acorn { .. } | Emulated::Babel => self.file.language().source_type,
         }
     }
 
     /// True if the whole file is strict. oxc also goes by the extension: `.mjs` and `.mts` are always modules.
     fn is_all_strict(&self) -> bool {
         let language = self.file.language();
-        match (self.is_oxc, self.is_babel) {
-            (true, _) => source_type(self.file) == SourceType::Module,
+        match self.parser {
+            Emulated::Oxc(_) => source_type(self.file) == SourceType::Module,
             // See `is_strict`.
-            (_, true) => false,
-            _ => language.source_type == SourceType::Module || language.implied_strict,
+            Emulated::Babel => false,
+            Emulated::Acorn { .. } => {
+                language.source_type == SourceType::Module || language.implied_strict
+            }
         }
     }
 
     /// True if the code at `node` is strict.
     fn is_strict(&self, node: Node<'a>) -> bool {
-        // Prettier still formats code with errors that only apply in strict mode.
-        !self.is_babel
-            && (self.is_all_strict()
-                || match self.is_oxc {
-                    true => !self.only_parser && is_strict_mode(node.scope(), self.file),
-                    false => self.is_whole && node.scope().is_strict(),
-                })
+        self.is_all_strict()
+            || match self.parser {
+                Emulated::Acorn { is_whole } => is_whole && node.scope().is_strict(),
+                // Prettier still formats code with errors that only apply in strict mode.
+                Emulated::Babel => false,
+                Emulated::Oxc(passes) => {
+                    passes == OxcPasses::ParserAndSemantic
+                        && is_strict_mode(node.scope(), self.file)
+                }
+            }
     }
 
     // ───────────────────────────── rewording parser errors ─────────────────────────────
@@ -1028,7 +1039,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 digits > 0 && rest.get(digits) == Some(&b'}')
             }
             [b'\\', b'u', rest @ ..] => {
-                rest.len() >= 4 && rest[..4].iter().all(u8::is_ascii_hexdigit)
+                (rest.get(..4)).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             }
             _ => false,
         }
@@ -1243,7 +1254,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         }
         // Code is strict in a module, after a directive, and in a class.
         if !self.is_all_strict()
-            && (!(self.is_whole || self.is_oxc)
+            && (self.parser == Emulated::Acorn { is_whole: false }
                 || !file.has_classes() && !file.mentions("use strict"))
         {
             return;
@@ -1258,7 +1269,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             };
             // oxc looks through TypeScript-only wrappers: `delete (a as T)`, `delete a!`.
             let mut operand = Expr::new(file, operand);
-            while self.is_oxc
+            while self.is_oxc()
                 && matches!(
                     operand.tag(),
                     ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies | ExprTag::NonNull
@@ -1276,14 +1287,14 @@ impl<'a, 'c> Checks<'a, 'c> {
                 continue;
             };
             match self.is_strict(Node::Expr(it)) {
-                true if self.is_oxc => {
+                true if self.is_oxc() => {
                     self.fail(pos, "Delete of an unqualified identifier in strict mode.")
                 }
                 true => self.fail(it.span().start, "Deleting local variable in strict mode"),
                 false => {}
             }
         }
-        if !file.hir.with_bodies.is_empty() && !self.is_oxc {
+        if !file.hir.with_bodies.is_empty() && !self.is_oxc() {
             for it in file.stmts_of_kind(StmtTag::Block) {
                 if matches!(it.kind(), StmtKind::With { .. }) && self.is_strict(Node::Stmt(it)) {
                     self.fail(it.span().start, "'with' in strict mode");
@@ -1302,15 +1313,15 @@ impl<'a, 'c> Checks<'a, 'c> {
         };
         for it in file.hir.diagnostics.iter().filter(is_octal) {
             let is_strict = self.is_all_strict()
-                || (self.is_whole || self.is_oxc)
+                || self.parser != Emulated::Acorn { is_whole: false }
                     && (file.scopes())
                         .filter(|scope| scope.span().contains_offset(it.start))
                         .max_by_key(|scope| scope.span().start)
-                        .is_some_and(|scope| match self.is_oxc {
+                        .is_some_and(|scope| match self.is_oxc() {
                             true => is_strict_mode(scope, file),
                             false => scope.is_strict(),
                         });
-            if is_strict && self.is_oxc {
+            if is_strict && self.is_oxc() {
                 self.oxc_octal_error(it);
             } else if is_strict {
                 self.translate_parser_error(Some(it), it.start);
@@ -1443,7 +1454,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         } else if name == known::r#await && is_in_static_block {
             "Cannot use await in class static initialization block"
         } else if name == known::r#await && self.source_type() == SourceType::Module {
-            if self.is_oxc {
+            if self.is_oxc() {
                 self.reserved(at);
                 return true;
             }
@@ -1482,7 +1493,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 _ => it.is_assignment_target(),
             },
             // oxc accepts `for (eval in a)` and `for (eval of a)`.
-            Node::Stmt(_) if self.is_oxc => false,
+            Node::Stmt(_) if self.is_oxc() => false,
             _ => it.is_assignment_target(),
         };
         if is_written && self.is_strict(Node::Expr(it)) {
@@ -1507,7 +1518,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         } else if name == known::let_ {
             let is_lexical = match node {
                 // oxc accepts `catch (let)`.
-                Node::Pat(pat) if self.is_oxc && Declaration::Var(pat).is_catch_parameter() => {
+                Node::Pat(pat) if self.is_oxc() && Declaration::Var(pat).is_catch_parameter() => {
                     false
                 }
                 Node::Pat(pat) => (Node::Pat(pat).ancestors())
@@ -1518,7 +1529,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                     })
                     .unwrap_or(false),
                 // For a class name, Babel only reports `let` as a reserved word.
-                Node::Class(_) => !self.is_babel,
+                Node::Class(_) => !self.is_babel(),
                 _ => false,
             };
             if is_lexical {

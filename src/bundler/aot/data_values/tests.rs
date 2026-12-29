@@ -166,9 +166,9 @@ fn big_int_expr(digits: &'static [u8]) -> Expr {
 fn reported_text(error: NotData) -> Vec<u8> {
     let mut log = Log::default();
     report_not_data(&mut log, b"/project/value.toml", "the value", error);
-    assert_eq!(log.errors, 1);
+    assert_eq!(log.errors.get(), 1);
     assert_eq!(log.msgs.len(), 1);
-    log.msgs[0].data.text.to_vec()
+    log.msgs.get_mut()[0].data.text.to_vec()
 }
 
 fn nesting_depth(mut value: &DataValue<'_>) -> usize {
@@ -282,14 +282,9 @@ fn number_key_repeats_string_key() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn collection_key_is_not_data() {
+fn undefined_or_big_int_key_is_not_data() {
     with_scope(|_, _, scratch| {
-        let keys = [
-            array_from(&[]),
-            Expr::init(E::Object::default(), Loc::EMPTY),
-            Expr::init(E::Undefined, Loc::EMPTY),
-            big_int_expr(b"1"),
-        ];
+        let keys = [Expr::init(E::Undefined, Loc::EMPTY), big_int_expr(b"1")];
         for key in keys {
             let root = object_with_keys(&[key]);
             assert!(matches!(write_error(&root, scratch), NotData::Expression));

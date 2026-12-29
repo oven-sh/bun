@@ -8,6 +8,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { run as runTestaot } from "./engine/testaot";
 import { without } from "./harness/capabilities";
+import { slot } from "./harness/commands";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -109,12 +110,15 @@ test.skipIf(!!without("testaot"))(
       ...Object.fromEntries(entries),
     });
     const cwd = String(dir);
-    const alone = await walkChecks(cwd, "alone.ts");
+    const walks = ["alone.ts", ...entries.map(([entry]) => entry)].map(entry => slot(() => walkChecks(cwd, entry)));
+    // The folder stays until the last build has ended.
+    await Promise.allSettled(walks);
+    const [alone, ...beside] = await Promise.all(walks);
     expect(
       alone.filter(line => /GetSlot .* key="value" receivers=\[L<faults,value>\]/.test(line)).length,
     ).toBeGreaterThan(0);
-    for (const [entry] of entries)
-      expect({ entry, walked: await walkChecks(cwd, entry) }).toEqual({ entry, walked: alone });
+    for (const [index, [entry]] of entries.entries())
+      expect({ entry, walked: beside[index] }).toEqual({ entry, walked: alone });
   },
   600_000,
 );

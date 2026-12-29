@@ -39,6 +39,11 @@ const parts: Record<string, { source: string; printed: string; runsUnseenCode?: 
     printed: "true entry-point ts\ntrue\n",
     runsUnseenCode: "Bun.build",
   },
+  "Bun.build with a plugin in a namespace": {
+    source: `const inNamespace = async namespace => Bun.build({ entrypoints: [directory + "entry.ts"], target: "bun", plugins: [{ name: "named", setup(builder) { builder.onLoad({ filter: /^$/, namespace }, () => undefined); } }] });\nprintResult(await inNamespace("@scope/name"));\nconsole.log(await inNamespace("$name").catch(error => error.name + ": " + error.message));\n`,
+    printed: `true entry-point ts\nTypeError: namespace can only contain letters, digits, "/", "@", "_" and "-"\n`,
+    runsUnseenCode: "Bun.build",
+  },
   "Bun.build of a file that calls a macro whose file is not in the executable: the build fails and the program continues":
     {
       source: `printResult(await Bun.build({ entrypoints: [directory + "calls-macro.ts"], target: "bun", throw: false }));\nconsole.log("continues");\n`,

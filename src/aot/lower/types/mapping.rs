@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::exploration::Explored;
@@ -109,7 +110,7 @@ impl FileLowering<'_, '_, '_, '_> {
             }
         }
         if targets.len() > 1 {
-            targets.sort_unstable_by_key(|target| target.0);
+            targets.sort_by_number(|target| target.0);
             targets.dedup();
         }
         let mut weight = Some(u32::try_from(component.len()).unwrap_or(u32::MAX));

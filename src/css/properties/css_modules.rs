@@ -36,7 +36,7 @@ impl<'bump> Composes<'bump> {
         {
             Some(Specifier::parse(input)?)
         } else {
-            None
+            (input.flags.css_modules() && !input.flags.local_scope()).then_some(Specifier::Global)
         };
 
         Ok(Composes {

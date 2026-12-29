@@ -1,7 +1,7 @@
 # jest.mock("./dep.cjs", () => ({ value: "mocked" })); require("./dep.cjs"); jest.requireActual("./dep.cjs")
-# Which module answers a request of a test run is decided while it runs: a mock, a reset, jest.requireActual(), a hook of a preload. The host asks its own loader then, and no operation of the program names that.
-# If the loader came in only with a load by a computed name, a test run that is closed would stop in silence: its files exit 1 and print nothing.
-# `createElement` shows that the program is closed. The control: loader-of-the-host-stays-out-of-an-executable-that-is-closed.ir.
+# Which module answers a request of a test run may be decided while it runs: by a mock, a reset, a data file that the run has written over. The host asks its own loader then, and no operation of the program names that.
+# The front end knows which runs may ask and lists the loader for them (`usedatstart`). Without it such a run stops: "The module loader was used, but it was not compiled into this executable".
+# `createElement` shows that the program is closed. The control: loader-of-the-host-stays-out-of-a-test-run-that-does-not-ask-for-it.ir.
 # LIBRARY: own
 # OPTIONS: admit=ReplacedBuiltins
 # RUN: link functions mechanisms=all
@@ -12,6 +12,7 @@
 module m0 path="main.js" displayPath="main.js" body=f0
 module m1 path="/$bun/js/builtins/CommonJS.ts" displayPath="/$bun/js/builtins/CommonJS.ts" flags=[IsLibrary]
 entry module=m0
+usedatstart builtin=ModuleLoaderOfTestRuns
 runtimefunction id=CommonJSOverridableRequire function=f2
 runtimefunction id=CommonJSRequire function=f1
 runtimefunction id=DecoratorsCreateElement function=f3

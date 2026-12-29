@@ -110,7 +110,7 @@ test("resets nothing", () => void vi.fn());`,
   const env = { ...bunEnv, BUN_DEBUG_TEST_AOT_WORDS: "TestRunLayers:0" };
   const { stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir), env);
   expect(stderr.match(/^warn: TS100078: .*$/gm)).toEqual([
-    "warn: TS100078: What loads again after resetModules() runs from source, not compiled. The tests still work, but from there on they don't test compiled code",
+    "warn: TS100078: Modules that load again after resetModules() run from source, not as compiled code. The tests still pass, but from then on they don't test the compiled code",
   ]);
   expect(stderr).toMatch(/named\.test\.ts:3:\d+/);
   expect(exitCode).toBe(0);

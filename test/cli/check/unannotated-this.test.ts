@@ -79,6 +79,19 @@ test("`this` is what the object literal is expected to be", async () => {
   });
 });
 
+test("a contextual signature without `this` makes it `any` without an error, unless the function is generic", async () => {
+  const source = `declare function add(command: (...args: any[]) => any): void;
+add(function (this) { return this.anything; });
+const assigned: (a: number) => void = function (this, a) {};
+add(function <T>(this) {});
+export {};
+`;
+  expect(await check(source)).toEqual({
+    errors: ["a.ts(4,18): error TS7006: Parameter 'this' implicitly has an 'any' type."],
+    exitCode: 1,
+  });
+});
+
 test("nothing says what `this` is", async () => {
   expect(await check(withoutContext)).toEqual({
     errors: [

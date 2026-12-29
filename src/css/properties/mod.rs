@@ -115,6 +115,7 @@ pub mod box_shadow;
 pub mod display;
 pub mod flex;
 pub mod font;
+pub(crate) mod longhands;
 pub mod margin_padding;
 pub mod masking;
 pub mod outline;

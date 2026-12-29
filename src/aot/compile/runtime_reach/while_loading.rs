@@ -5,10 +5,13 @@ use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{
     CodeFile, CodeResolution, ComputedCandidate, ComputedResolution, ParsedFile, SiteResolution,
 };
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Application, KnownRegions, Library, LibraryTree, ReachInput, SiteTarget, Walk};
+use super::{
+    Application, KnownRegions, Library, LibraryTree, ReachInput, SiteTarget, UsesReached, Walk,
+};
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses};
 use crate::ir::InParallel;
 use crate::load::runtime_modules::{RuntimeFileKind, RuntimeModules};
@@ -211,8 +214,7 @@ impl<'a> ReachWhileLoading<'a> {
             names: input.names,
             platform: input.platform,
             used_at_start: &[],
-            holds_what_unseen_code_finds: false,
-            uses_of_kept_code: None,
+            uses: UsesReached::OfFiles,
             can_load_code_at_run_time: false,
         };
         let mut state = self.state.lock();
@@ -225,7 +227,7 @@ impl<'a> ReachWhileLoading<'a> {
         imports.retain(|&(importer, imported)| {
             told.insert((importer, library.version(importer), imported))
         });
-        imports.sort_unstable();
+        imports.sort_numbers();
         imports
             .into_iter()
             .filter_map(|(importer, imported)| {

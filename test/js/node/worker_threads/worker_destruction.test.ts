@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isASAN, isCI, isWindows, tempDir } from "harness";
+import { once } from "node:events";
+import { closeSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import { join } from "path";
 
 describe("Worker destruction", () => {
@@ -8,6 +11,17 @@ describe("Worker destruction", () => {
     test.concurrent("exits cleanly", async () => {
       expect(await bunRun([join(import.meta.dir, "worker_thread_check.ts"), method])).toSpawn();
     });
+  });
+
+  test.failing("trackUnmanagedFds: what fs.open() returned is closed when the Worker exits", async () => {
+    const worker = new Worker(
+      `require("worker_threads").parentPort.postMessage(require("fs").openSync(process.execPath))`,
+      {
+        eval: true,
+      },
+    );
+    const [[fd]] = await Promise.all([once(worker, "message"), once(worker, "exit")]);
+    expect(() => closeSync(fd)).toThrow(expect.objectContaining({ code: "EBADF" }));
   });
 
   // The worker owns a child process whose stdin pipe has a large write in flight that can never
@@ -126,12 +140,21 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     const { parentPort, workerData } = require("worker_threads");
     const pipeName = suffix => "\\\\\\\\.\\\\pipe\\\\" + workerData + suffix;
     const idleCmd = [process.execPath, "-e", "setTimeout(() => {}, 30_000)"];
-    const childPids = [];
+    // Handles for main.js to end the children with. Windows gives the pid of one that has ended to another process.
+    const childHandles = [];
+    const hold = child => {
+      const { OpenProcess } = require("bun:ffi").dlopen("kernel32.dll", {
+        OpenProcess: { args: ["u32", "i32", "u32"], returns: "i64" },
+      }).symbols;
+      childHandles.push(OpenProcess(1 /* PROCESS_TERMINATE */, 0, child.pid));
+    };
+    // Workers ignore trackUnmanagedFds, so what fs.open() returned is closed by main.js.
+    const unmanagedFds = [];
     const strongRefs = [];
     const payload = Buffer.alloc(4 << 20);
     const spawn = (cmd, options) => {
       const child = Bun.spawn(cmd, options);
-      childPids.push(child.pid);
+      hold(child);
       strongRefs.push(child);
       return child;
     };
@@ -189,7 +212,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ],
     [
       "subprocess with an extra stdio pipe",
-      `const child = require("child_process").spawn(idleCmd[0], idleCmd.slice(1), { stdio: ["ignore", "ignore", "ignore", "pipe"] }); childPids.push(child.pid); child.stdio[3].resume().write(payload)`,
+      `const child = require("child_process").spawn(idleCmd[0], idleCmd.slice(1), { stdio: ["ignore", "ignore", "ignore", "pipe"] }); hold(child); child.stdio[3].resume().write(payload)`,
     ],
     ["subprocess in a terminal", `spawn(idleCmd, { terminal: { data() {} } })`],
     ["killed subprocess", `spawn(idleCmd, { stdio: ["pipe", "pipe", "pipe"] }).kill()`],
@@ -205,7 +228,7 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ],
     [
       "file streams",
-      `fs.writeFileSync("payload", payload); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("payload").resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
+      `fs.writeFileSync("payload", payload); const fd = fs.openSync("payload"); unmanagedFds.push(fd); strongRefs.push(Bun.file("payload").stream().getReader().read(), fs.createReadStream("", { fd, autoClose: false }).resume()); const sink = Bun.file("sink").writer(); sink.write(payload); sink.flush()`,
     ],
     ["pending stdin read", `Bun.stdin.stream().getReader().read()`],
     [
@@ -219,67 +242,106 @@ describe.concurrent.skipIf(!isWindows)("Worker exit closes the handles of open r
     ["process.exit()", "process.exit(7)", 7],
     ["an uncaught exception", "throw new Error('expected')", 1],
   ])("after %s", (_, exitScript, expectedExitCode) => {
-    test.each(resources)("%s", async (_, openScript) => {
-      const rounds = 4;
-      using dir = tempDir("worker-handles", {
-        "worker.js": `
+    test.each(resources)(
+      "%s",
+      async (name, openScript) => {
+        using dir = tempDir("worker-handles", {
+          "worker.js": `
           ${prelude}
           (async () => {
             ${openScript};
-            parentPort.postMessage(childPids);
+            parentPort.postMessage({ childHandles, unmanagedFds });
             setImmediate(() => { ${exitScript} });
             parentPort.on("message", () => {});
           })();
         `,
-        "main.js": `
+          "main.js": `
           const { Worker } = require("worker_threads");
           const { once } = require("events");
-          const k32 = require("bun:ffi").dlopen("kernel32.dll", {
-            GetCurrentProcess: { args: [], returns: "ptr" },
-            GetProcessHandleCount: { args: ["ptr", "ptr"], returns: "i32" },
+          const net = require("net");
+          const ntdll = require("bun:ffi").dlopen("ntdll.dll", {
+            NtQueryInformationProcess: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+            NtQueryObject: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
           }).symbols;
-          const getHandleCount = () => {
-            const count = new Uint32Array(1);
-            k32.GetProcessHandleCount(k32.GetCurrentProcess(), count);
-            return count[0];
+          const kernel32 = require("bun:ffi").dlopen("kernel32.dll", {
+            TerminateProcess: { args: ["i64", "u32"], returns: "i32" },
+            CloseHandle: { args: ["i64"], returns: "i32" },
+          }).symbols;
+          const snapshot = Buffer.alloc(1 << 20);
+          const info = Buffer.alloc(1024);
+          // Up to Windows Server 2022, ClosePseudoConsole() leaves this handle open. A console that is not closed has files too.
+          const isConsoleHost = handle =>
+            // ProcessImageFileName
+            ntdll.NtQueryInformationProcess(handle, 27, info, info.length, null) >= 0 &&
+            /\\\\conhost\\.exe$/i.test(info.toString("utf16le", 16, 16 + info.readUInt16LE(0)));
+          const countHandles = () => {
+            // PROCESS_HANDLE_SNAPSHOT_INFORMATION
+            const status = ntdll.NtQueryInformationProcess(-1n, 51, snapshot, snapshot.length, null);
+            if (status < 0) throw new Error("NtQueryInformationProcess: " + status);
+            const counts = {};
+            for (let i = 0, length = Number(snapshot.readBigUInt64LE(0)); i < length; i++) {
+              const handle = snapshot.readBigInt64LE(16 + i * 40);
+              // OBJECT_TYPE_INFORMATION. Fails for a handle that is closed by now.
+              if (ntdll.NtQueryObject(handle, 2, info, info.length, null) < 0) continue;
+              const name = info.toString("utf16le", 104, 104 + info.readUInt16LE(0));
+              if (name === "Process" && isConsoleHost(handle)) continue;
+              counts[name] = (counts[name] ?? 0) + 1;
+            }
+            return counts;
           };
           (async () => {
-            // Start the pool threads first, because they hold handles too.
-            const { readFile } = require("fs/promises");
-            await Promise.all(Array.from({ length: 64 }, () => [readFile("main.js"), Bun.file("main.js").bytes()]).flat());
+            // The first connect() of a process starts a helper in Winsock that stays.
+            const server = net.createServer(socket => socket.destroy());
+            await once(server.listen(0, "127.0.0.1"), "listening");
+            await once(net.connect(server.address()).on("error", () => {}).resume(), "close");
             const exitCodes = [];
-            const handleCounts = [];
-            for (let i = 0; i < ${rounds}; i++) {
+            const round = async () => {
               // Every round reuses the pipe names, so the previous round must have released them.
-              const worker = new Worker("./worker.js", { workerData: "bun-test-" + process.pid });
+              const worker = new Worker(__dirname + "/worker.js", { workerData: "bun-test-" + process.pid });
               worker.on("error", error => error.message === "expected" || console.error(error));
               const exited = new Promise(resolve => worker.once("exit", resolve));
-              const [childPids] = await once(worker, "message");
+              const [{ childHandles, unmanagedFds }] = await once(worker, "message");
               if (${!exitScript}) worker.terminate();
               exitCodes.push(await exited);
-              for (const pid of childPids) try { process.kill(pid, "SIGKILL"); } catch {}
-              handleCounts.push(getHandleCount());
-            }
-            // Handles in use by a pool thread are closed when its task finishes.
-            for (const deadline = Date.now() + 2000; getHandleCount() - handleCounts[1] >= 6 && Date.now() < deadline; ) await Bun.sleep(5);
-            console.log(JSON.stringify({ exitCodes, handleGrowth: getHandleCount() - handleCounts[1] }));
+              for (const handle of childHandles) {
+                kernel32.TerminateProcess(handle, 1);
+                kernel32.CloseHandle(handle);
+              }
+              for (const fd of unmanagedFds) require("fs").closeSync(fd);
+            };
+            await round();
+            await round();
+            const before = countHandles();
+            for (let i = 0; i < 6; i++) await round();
+            // Each of the two pool threads keeps a Thread and an Event from its first call to Winsock, and an Event
+            // from its first read. The threads of the engine start when they are needed, and end after 10 s without work.
+            const allowed = { Thread: 3, Event: 4 };
+            const leaks = () =>
+              Object.entries(countHandles())
+                .map(([name, count]) => [name, count - (before[name] ?? 0)])
+                .filter(([name, growth]) => growth > (allowed[name] ?? 0));
+            // Handles in use by another thread are closed when its task finishes.
+            for (const deadline = Date.now() + 20_000; leaks().length && Date.now() < deadline; ) await Bun.sleep(5);
+            console.log(JSON.stringify({ exitCodes: [...new Set(exitCodes)], counted: before.File > 0, leaks: leaks() }));
+            server.close();
           })();
         `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "main.js"],
-        cwd: String(dir),
-        env: bunEnv,
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      const { exitCodes, handleGrowth } = JSON.parse(stdout);
-      expect(exitCodes).toEqual(Array(rounds).fill(expectedExitCode));
-      // System thread pool threads start and exit on their own, which shifts the count by a few handles.
-      expect(handleGrowth).toBeLessThan(6);
-    });
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), join(String(dir), "main.js")],
+          // The console host inherits it, and on Windows Server 2019 can stay after its terminal is closed.
+          cwd: name === "subprocess in a terminal" ? import.meta.dir : String(dir),
+          // Fewer pool threads than rounds: they hold handles too.
+          env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect(JSON.parse(stdout)).toEqual({ exitCodes: [expectedExitCode], counted: true, leaks: [] });
+      },
+      isCI ? undefined : 30_000,
+    );
   });
 });

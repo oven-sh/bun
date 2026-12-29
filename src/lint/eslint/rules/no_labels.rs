@@ -15,10 +15,16 @@ const UNEXPECTED_LABEL_IN_CONTINUE: &Message =
 
 /// Where to report a labeled statement, `break` or `continue`. oxlint reports at the label.
 fn report_span(stmt: Stmt) -> Span {
-    match stmt.label().filter(|_| stmt.file().language().is_oxlint) {
+    match stmt.label().filter(|_| stmt.file().language().is_oxlint()) {
         Some(label) => label.span(),
         None => stmt.span(),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Exit,
+    Enter,
 }
 
 impl NoLabels {
@@ -51,14 +57,15 @@ impl NoLabels {
         }
     }
 
-    /// Called in source order: before (`is_entered`) and after the contents of a labeled statement, and at a `break` or
-    /// `continue`.
-    fn visit<'a>(&self, node: Node<'a>, is_entered: bool, cx: &mut Cx<'a, Self>) {
+    /// Called in source order: before and after the contents of a labeled statement, and at a `break` or `continue`.
+    fn visit<'a>(&self, node: Node<'a>, phase: Phase, cx: &mut Cx<'a, Self>) {
         let Node::Stmt(stmt) = node else {
             return;
         };
         match stmt.kind() {
-            StmtKind::Labeled { label, body } if is_entered => cx.state.entry(label).or_default().push(self.allows(body)),
+            StmtKind::Labeled { label, body } if phase == Phase::Enter => {
+                cx.state.entry(label).or_default().push(self.allows(body))
+            }
             StmtKind::Labeled { label, .. } => {
                 cx.state.get_mut(&label).and_then(Vec::pop);
             }
@@ -109,10 +116,10 @@ impl Rule for NoLabels {
     }
 
     fn enter<'a>(&self, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        self.visit(node, true, cx);
+        self.visit(node, Phase::Enter, cx);
     }
 
     fn exit<'a>(&self, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        self.visit(node, false, cx);
+        self.visit(node, Phase::Exit, cx);
     }
 }

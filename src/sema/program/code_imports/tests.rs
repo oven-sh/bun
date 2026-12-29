@@ -33,19 +33,21 @@ const REQUIRING_KINDS: [ImportSiteKind; 3] = [
     ImportSiteKind::ImportMetaRequire(ExprId(0)),
 ];
 
-const IMPORTER: LoadKey<'static> = LoadKey {
+const IMPORTER: SiteKey<'static> = SiteKey {
     path: b"/p/a.ts",
-    loader: HostLoader(0),
+    resolve_dir: None,
 };
 
 const FILE: CodeFile<'static> = CodeFile {
     path: b"/p/m.ts",
     host_module: None,
+    required: None,
 };
 
 const HOST_MODULE_SOURCE: CodeFile<'static> = CodeFile {
     path: b"/bun/os.ts",
     host_module: Some(HostModuleId(7)),
+    required: None,
 };
 
 const OTHER_RESOLUTIONS: [CodeResolution<'static>; 4] = [
@@ -297,6 +299,7 @@ fn target_has_loader_of_file() {
         let library = CodeFile {
             path: b"/p/lib.js",
             host_module: None,
+            required: None,
         };
         let as_text = TargetOrigin {
             type_attribute: Some(b"text"),
@@ -461,6 +464,7 @@ fn folded_path_into_external_package() {
             let linked = SiteResolution::Constant(CodeResolution::File(CodeFile {
                 path: b"/p/node_modules/outside/m.js",
                 host_module: None,
+                required: None,
             }));
             let written = written.expect("one property");
             for kind in [
@@ -485,7 +489,7 @@ fn specifier_is_resolved_from_directory_of_importer() {
     ]);
     with_context(&host, |context| {
         let import = (CodeImportKind::Import, CodeImportForm::Static);
-        let nested = LoadKey {
+        let nested = SiteKey {
             path: b"/p/sub/a.ts",
             ..IMPORTER
         };
@@ -493,6 +497,7 @@ fn specifier_is_resolved_from_directory_of_importer() {
         let expected = CodeFile {
             path: b"/p/sub/m.ts",
             host_module: None,
+            required: None,
         };
         assert_eq!(found, CodeResolution::File(expected));
         let found = resolve_specifier(context, IMPORTER, b"./m", import);
@@ -501,6 +506,7 @@ fn specifier_is_resolved_from_directory_of_importer() {
         let plugin = ComputedCandidate::File(CodeFile {
             path: b"/p/sub/plugins/x.ts",
             host_module: None,
+            required: None,
         });
         let spellings: [&[u8]; 4] = [
             b"./plugins/x",

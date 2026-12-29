@@ -64,16 +64,23 @@ pub fn fold_transfer_encoding(value: &[u8], coding: &mut Encoding) -> crate::Res
     Ok(())
 }
 
-/// `Some(false)` if any token is `close` (wins), `Some(true)` if `keep-alive`, else `None`.
-pub fn connection_header_keep_alive(value: &[u8]) -> Option<bool> {
-    let mut keep_alive = None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPersistence {
+    Close,
+    KeepAlive,
+    Unspecified,
+}
+
+/// What the value of a `Connection` header asks for. `close` wins over `keep-alive`.
+pub fn connection_persistence(value: &[u8]) -> ConnectionPersistence {
+    let mut persistence = ConnectionPersistence::Unspecified;
     for token in HeaderValueIterator::init(value) {
         if strings::eql_case_insensitive_ascii_check_length(token, b"close") {
-            return Some(false);
+            return ConnectionPersistence::Close;
         }
         if strings::eql_case_insensitive_ascii_check_length(token, b"keep-alive") {
-            keep_alive = Some(true);
+            persistence = ConnectionPersistence::KeepAlive;
         }
     }
-    keep_alive
+    persistence
 }

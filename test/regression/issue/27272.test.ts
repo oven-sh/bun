@@ -1,16 +1,11 @@
 import { S3Client } from "bun";
-import { describe, expect, it } from "bun:test";
-import { getSecret } from "harness";
+import { afterAll, describe, expect, it } from "bun:test";
+import { serve } from "s3-server";
 
-const s3Options = {
-  accessKeyId: getSecret("S3_R2_ACCESS_KEY"),
-  secretAccessKey: getSecret("S3_R2_SECRET_KEY"),
-  endpoint: getSecret("S3_R2_ENDPOINT"),
-  bucket: getSecret("S3_R2_BUCKET"),
-};
-
-describe.skipIf(!s3Options.accessKeyId)("issue#27272 - S3 .slice().stream() ignores slice range", () => {
-  const client = new S3Client(s3Options);
+describe("issue#27272 - S3 .slice().stream() ignores slice range", () => {
+  const server = serve({ buckets: ["buntest"] });
+  afterAll(() => server.stop());
+  const client = new S3Client(server.clientOptions("buntest"));
 
   it("slice(0, N).stream() should only return N bytes", async () => {
     const filename = `test-issue-27272-${crypto.randomUUID()}`;

@@ -1,10 +1,15 @@
 //! Text lockfile (bun.lock) stringifier and parser.
 
+use core::cell::OnceCell;
 use core::fmt::Write as _;
+use std::alloc::Global;
 
 use crate::bun_json as JSON;
 use bun_ast::{Expr, expr::Data as ExprData};
-use bun_collections::{DynamicBitSet, HashContext, HashMap, StringHashMap, index_sort};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::{
+    HashContext, HashMap, IdSet, IdSlice, IdVec, MapEntry, StringHashMap, index_sort,
+};
 use bun_core::strings;
 use bun_core::{self};
 use bun_semver::semver_string::{
@@ -12,36 +17,36 @@ use bun_semver::semver_string::{
 };
 use bun_semver::{self as Semver, ExternalString, String};
 
-use crate::bin_real::ToJsonStyle;
 use crate::config_version::ConfigVersion;
 use crate::extract_tarball as ExtractTarball;
 use crate::integrity::Integrity;
 use crate::npm::Negatable;
+use crate::package_manager_real::Options as PackageManagerOptions;
 use crate::repository::RepositoryExt as _;
 use crate::{
-    DependencyID, Npm, Origin, PackageID, PackageManager, PackageNameHash, Repository, Resolution,
+    DependencyID, Npm, OptionalPackageID, Origin, PackageID, PackageNameHash, Resolution,
     TruncatedPackageNameHash,
     bin::{Bin, Tag as BinTag},
     dependency,
     dependency::{
         Behavior, Dependency, Value as DependencyVersionValue, Version as DependencyVersion,
     },
-    invalid_package_id,
-    resolution::Tag as ResolutionTag,
+    resolution::{Kind as ResolutionKind, Tag as ResolutionTag},
 };
 use bun_install_types::DependencyVersionTag;
 // this file is `crate::lockfile_real::bun_lock`; `super` is the
 // real `Lockfile` module, distinct from the `crate::lockfile` stub.
-use super::PackageIDSlice;
+use super::ResolutionSlice;
 use super::override_map::ScopedOverride;
 use super::override_selector::{PackageSelector, parse_package_segment};
 use super::package::{Meta, PackageColumns as _, value_loc_of};
+use super::reachable::{PeerProvided, PeerProviders};
 use super::{
     CatalogMap, DependencySlice, LoadResult, Lockfile as BinaryLockfile, OverrideMap, Package,
     PackageIndexMap, PatchedDep, TrustedDependenciesSet, VersionHashMap, tree,
 };
 
-use bun_io::AsFmt;
+use bun_io::{AsFmt, Write as _};
 
 /// `Bin::to_json` indent callback typed against `AsFmt`.
 fn write_indent_fmt(w: &mut AsFmt<'_>, indent: &mut u32) -> core::fmt::Result {
@@ -76,8 +81,7 @@ macro_rules! sbuf {
     };
 }
 
-// Dyn dispatch for now — the trait shape is unsettled.
-type Writer = dyn bun_io::Write;
+type Writer = Vec<u8>;
 // `bun_io::Write` returns `core::result::Result<_, crate::Error>` (see
 // `bun_io::write::Result`), so the writer error is just the global `crate::Error`.
 type WriteError = crate::Error;
@@ -133,13 +137,38 @@ impl Version {
 
 /// For sorting dependencies belonging to a node_modules folder. No duplicate names, so
 /// only string compare
-fn sort_by_name(dep_ids: &mut [DependencyID], deps_buf: &[Dependency], string_buf: &[u8]) {
-    index_sort::sort_indices(dep_ids, &mut |l, r| {
+fn sort_by_name(
+    dep_ids: &mut [DependencyID],
+    deps_buf: &IdSlice<DependencyID, Dependency>,
+    string_buf: &[u8],
+) {
+    index_sort::sort_ids(dep_ids, |l, r| {
         strings::order(
-            deps_buf[l as usize].name.slice(string_buf),
-            deps_buf[r as usize].name.slice(string_buf),
+            deps_buf[l].name.slice(string_buf),
+            deps_buf[r].name.slice(string_buf),
         )
     });
+}
+
+/// `text` as the inside of a JSON string.
+fn write_escaped(writer: &mut Writer, text: &[u8]) -> Result<(), WriteError> {
+    if strings::index_of_needs_escape_for_java_script_string(text, b'"').is_none() {
+        writer.extend_from_slice(text);
+        return Ok(());
+    }
+    let options = bun_core::fmt::JSONFormatterUTF8Options { quote: false };
+    let escaped = bun_core::fmt::format_json_string_utf8(text, options);
+    Ok(write!(writer, "{escaped}")?)
+}
+
+/// `"name": "value"`
+fn write_property(writer: &mut Writer, name: &[u8], value: &[u8]) -> Result<(), WriteError> {
+    writer.push(b'"');
+    write_escaped(writer, name)?;
+    writer.extend_from_slice(b"\": \"");
+    write_escaped(writer, value)?;
+    writer.push(b'"');
+    Ok(())
 }
 
 /// The slot order every existing bun.lock has its `trustedDependencies` and
@@ -207,8 +236,8 @@ impl Stringifier {
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
         let pkgs = &lockfile.packages;
-        let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
-        let pkg_metas: &[Meta] = pkgs.items_meta();
+        let pkg_resolutions: &IdSlice<PackageID, Resolution> = pkgs.items_resolution();
+        let pkg_metas: &IdSlice<PackageID, Meta> = pkgs.items_meta();
 
         let mut iter = tree::Iterator::<'_, { tree::IteratorPathStyle::PkgPath }>::from_slices(
             lockfile.buffers.trees.as_slice(),
@@ -217,17 +246,15 @@ impl Stringifier {
             buf,
         );
 
-        while let Some(node) = iter.next(None) {
+        while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
-                let pkg_id = resolution_buf[dep_id as usize];
-                if pkg_id == invalid_package_id {
+                let Some(pkg_id) = resolution_buf[dep_id].get() else {
                     continue;
-                }
-                let i = pkg_id as usize;
-                let res = &pkg_resolutions[i];
-                match res.tag {
-                    ResolutionTag::Npm => {
-                        if pkg_metas[i].integrity.tag.is_supported() {
+                };
+                let res = &pkg_resolutions[pkg_id];
+                match res.kind() {
+                    ResolutionKind::Npm(npm) => {
+                        if pkg_metas[pkg_id].integrity.tag.is_supported() {
                             continue;
                         }
                         // No supported integrity: only v2-clean if the tarball
@@ -243,19 +270,17 @@ impl Stringifier {
                         // registry could stamp v2 on a lockfile a teammate
                         // without that scope then fails to parse. Stay at v1 for
                         // those so the file keeps loading everywhere.
-                        let url = res.npm().url.slice(buf);
+                        let url = npm.url.slice(buf);
                         if !url_is_under_registry(url, Npm::Registry::DEFAULT_URL.as_bytes()) {
                             return Version::V1;
                         }
                     }
-                    ResolutionTag::Git => {
+                    ResolutionKind::Git(git) => {
                         // An unsafe git `.bun-tag` is only rejected at v2, so
                         // staying at v1 keeps it loading. (A `github` tag is
                         // rejected at every version, so no lockfile version can
                         // round-trip an unsafe one — nothing to gate here.)
-                        if !crate::repository::is_safe_resolved_tag(
-                            res.repository().resolved.slice(buf),
-                        ) {
+                        if !crate::repository::is_safe_resolved_tag(git.resolved.slice(buf)) {
                             return Version::V1;
                         }
                     }
@@ -277,11 +302,11 @@ impl Stringifier {
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
         let pkgs = &lockfile.packages;
-        let pkg_dep_lists: &[DependencySlice] = pkgs.items_dependencies();
-        let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
-        let pkg_names: &[String] = pkgs.items_name();
-        let pkg_name_hashes: &[PackageNameHash] = pkgs.items_name_hash();
-        let pkg_metas: &[Meta] = pkgs.items_meta();
+        let pkg_dep_lists: &IdSlice<PackageID, DependencySlice> = pkgs.items_dependencies();
+        let pkg_resolutions: &IdSlice<PackageID, Resolution> = pkgs.items_resolution();
+        let pkg_names: &IdSlice<PackageID, String> = pkgs.items_name();
+        let pkg_name_hashes: &IdSlice<PackageID, PackageNameHash> = pkgs.items_name_hash();
+        let pkg_metas: &IdSlice<PackageID, Meta> = pkgs.items_meta();
         let pkg_bins = pkgs.items_bin();
 
         let mut temp_buf: Vec<u8> = Vec::new();
@@ -303,18 +328,17 @@ impl Stringifier {
         // name. They are written as "unresolved" so that loading does not resolve them to it.
         let placed_rows = lockfile.buffers.hoisted_dependencies.as_slice();
         let any_unresolved = (resolution_buf.iter().zip(deps_buf))
-            .any(|(&id, dep)| id == invalid_package_id && dep.behavior.is_optional());
+            .any(|(&id, dep)| id.is_none() && dep.behavior.is_optional());
         let unresolved_names = |dep_ids: &[DependencyID]| -> Vec<String> {
             if !any_unresolved {
                 return Vec::new();
             }
-            (dep_ids.iter().map(|&id| id as usize))
-                .filter(|&id| resolution_buf[id] == invalid_package_id)
+            (dep_ids.iter().copied())
+                .filter(|&id| resolution_buf[id].is_none())
                 .map(|id| &deps_buf[id])
                 .filter(|dep| dep.behavior.is_optional())
                 .filter(|dep| {
-                    (placed_rows.iter())
-                        .any(|&row| deps_buf[row as usize].name_hash == dep.name_hash)
+                    (placed_rows.iter()).any(|&row| deps_buf[row].name_hash == dep.name_hash)
                 })
                 .map(|dep| dep.name)
                 .collect()
@@ -338,22 +362,19 @@ impl Stringifier {
         // peer dependencies have resolutions, and mark them optional if they don't. This leaves the
         // "workspaces" section alone, because the next install compares it with package.json.
         if load_result.loaded_from_binary_lockfile() || load_result.migrated_from_pnpm() {
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 for &dep_id in node.dependencies {
-                    let dep = &deps_buf[dep_id as usize];
+                    let dep = &deps_buf[dep_id];
 
                     // clobber, there isn't data
                     let mut key: Vec<u8> = Vec::new();
-                    {
-                        use std::io::Write;
-                        let _ = write!(
-                            &mut key,
-                            "{}{}{}",
-                            bstr::BStr::new(node.relative_path),
-                            if node.depth == 0 { "" } else { "/" },
-                            bstr::BStr::new(dep.name.slice(buf)),
-                        );
-                    }
+                    let _ = write!(
+                        &mut key,
+                        "{}{}{}",
+                        bstr::BStr::new(node.relative_path),
+                        if node.depth == 0 { "" } else { "/" },
+                        bstr::BStr::new(dep.name.slice(buf)),
+                    );
                     pkg_map.put(&key, ());
                 }
             }
@@ -379,7 +400,7 @@ impl Stringifier {
                 Self::write_workspace_deps(
                     writer,
                     indent,
-                    0,
+                    PackageID::ROOT,
                     String::default(),
                     pkg_names,
                     pkg_name_hashes,
@@ -393,18 +414,18 @@ impl Stringifier {
                     &mut optional_peers_buf,
                 )?;
 
-                let mut workspace_sort_buf: Vec<PackageID> = (0..pkgs.len() as PackageID)
-                    .filter(|&id| pkg_resolutions[id as usize].tag == ResolutionTag::Workspace)
+                let mut workspace_sort_buf: Vec<PackageID> = (pkg_resolutions.ids())
+                    .filter(|&id| pkg_resolutions[id].tag == ResolutionTag::Workspace)
                     .collect();
 
-                index_sort::sort_indices(&mut workspace_sort_buf, &mut |l, r| {
-                    let l_res = &pkg_resolutions[l as usize];
-                    let r_res = &pkg_resolutions[r as usize];
+                index_sort::sort_ids(&mut workspace_sort_buf, |l, r| {
+                    let l_res = &pkg_resolutions[l];
+                    let r_res = &pkg_resolutions[r];
                     l_res.workspace().order(*r_res.workspace(), buf, buf)
                 });
 
                 for &workspace_pkg_id in &workspace_sort_buf {
-                    let res = &pkg_resolutions[workspace_pkg_id as usize];
+                    let res = &pkg_resolutions[workspace_pkg_id];
                     writer.write_all(b"\n")?;
                     Self::write_indent(writer, *indent)?;
                     Self::write_workspace_deps(
@@ -433,7 +454,7 @@ impl Stringifier {
             let mut tree_sort_buf: Vec<(Box<[DependencyID]>, Box<[u8]>, usize)> = Vec::new();
 
             // find trusted and patched dependencies. also overrides
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 tree_sort_buf.push((
                     Box::<[DependencyID]>::from(node.dependencies),
                     Box::<[u8]>::from(node.relative_path.as_bytes()),
@@ -441,18 +462,16 @@ impl Stringifier {
                 ));
 
                 for &dep_id in node.dependencies {
-                    let pkg_id = resolution_buf[dep_id as usize];
-                    if pkg_id == invalid_package_id {
+                    let Some(pkg_id) = resolution_buf[dep_id].get() else {
                         continue;
-                    }
+                    };
 
-                    let pkg_name = pkg_names[pkg_id as usize];
-                    let pkg_name_hash = pkg_name_hashes[pkg_id as usize];
-                    let res = &pkg_resolutions[pkg_id as usize];
-                    let dep = &deps_buf[dep_id as usize];
+                    let pkg_name = pkg_names[pkg_id];
+                    let pkg_name_hash = pkg_name_hashes[pkg_id];
+                    let res = &pkg_resolutions[pkg_id];
+                    let dep = &deps_buf[dep_id];
 
                     if lockfile.patched_dependencies.count() > 0 {
-                        use std::io::Write;
                         let _ = write!(&mut temp_buf, "{}@", bstr::BStr::new(pkg_name.slice(buf)));
                         match res.tag {
                             ResolutionTag::Workspace => {
@@ -646,12 +665,11 @@ impl Stringifier {
                 sort_by_name(&mut tree_deps_sort_buf, deps_buf, buf);
 
                 for &dep_id in &tree_deps_sort_buf {
-                    let pkg_id = resolution_buf[dep_id as usize];
-                    if pkg_id == invalid_package_id {
+                    let Some(pkg_id) = resolution_buf[dep_id].get() else {
                         continue;
-                    }
+                    };
 
-                    let res = &pkg_resolutions[pkg_id as usize];
+                    let res = &pkg_resolutions[pkg_id];
                     if !res.tag.belongs_in_lockfile() {
                         continue;
                     }
@@ -667,20 +685,13 @@ impl Stringifier {
 
                     writer.write_byte(b'"')?;
                     // relative_path is empty string for root resolutions
-                    write!(
-                        writer,
-                        "{}",
-                        bun_core::fmt::format_json_string_utf8(
-                            relative_path,
-                            bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                        ),
-                    )?;
+                    write_escaped(writer, relative_path)?;
 
                     if *depth != 0 {
                         writer.write_byte(b'/')?;
                     }
 
-                    let dep = &deps_buf[dep_id as usize];
+                    let dep = &deps_buf[dep_id];
                     let dep_name = dep.name.slice(buf);
 
                     pkg_key_buf.clear();
@@ -693,22 +704,16 @@ impl Stringifier {
                     }
                     let pkg_key: &[u8] = &pkg_key_buf;
 
-                    write!(
-                        writer,
-                        "{}\": ",
-                        bun_core::fmt::format_json_string_utf8(
-                            dep_name,
-                            bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                        ),
-                    )?;
+                    write_escaped(writer, dep_name)?;
+                    writer.write_all(b"\": ")?;
 
-                    let pkg_name = pkg_names[pkg_id as usize];
-                    let pkg_meta = &pkg_metas[pkg_id as usize];
-                    let pkg_bin = &pkg_bins[pkg_id as usize];
-                    let pkg_deps_list = pkg_dep_lists[pkg_id as usize];
+                    let pkg_name = pkg_names[pkg_id];
+                    let pkg_meta = &pkg_metas[pkg_id];
+                    let pkg_bin = &pkg_bins[pkg_id];
+                    let pkg_deps_list = pkg_dep_lists[pkg_id];
 
                     pkg_deps_sort_buf.clear();
-                    pkg_deps_sort_buf.extend(pkg_deps_list.begin()..pkg_deps_list.end());
+                    pkg_deps_sort_buf.extend(pkg_deps_list.ids());
 
                     // there might be duplicate names due to dependency behaviors,
                     // but we print behaviors in different groups so it won't affect
@@ -747,8 +752,8 @@ impl Stringifier {
                         };
                     }
 
-                    match res.tag {
-                        ResolutionTag::Root => {
+                    match res.kind() {
+                        ResolutionKind::Root => {
                             write!(
                                 writer,
                                 "[\"{}@root:\", ",
@@ -765,7 +770,7 @@ impl Stringifier {
                                 })?;
 
                                 // TODO(dylan-conway) move this to "workspaces" object
-                                pkg_bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+                                pkg_bin.to_json(
                                     None,
                                     buf,
                                     extern_strings,
@@ -778,11 +783,11 @@ impl Stringifier {
                                 writer.write_all(b"}]")?;
                             }
                         }
-                        tag @ (ResolutionTag::Folder | ResolutionTag::Symlink) => {
-                            let (prefix, path) = if tag == ResolutionTag::Folder {
-                                ("file:", res.folder())
+                        ResolutionKind::Folder(path) | ResolutionKind::Symlink(path) => {
+                            let prefix = if res.tag == ResolutionTag::Folder {
+                                "file:"
                             } else {
-                                ("link:", res.symlink())
+                                "link:"
                             };
                             write!(
                                 writer,
@@ -796,12 +801,8 @@ impl Stringifier {
 
                             writer.write_byte(b']')?;
                         }
-                        tag @ (ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball) => {
-                            let tarball = if tag == ResolutionTag::LocalTarball {
-                                res.local_tarball()
-                            } else {
-                                res.remote_tarball()
-                            };
+                        ResolutionKind::LocalTarball(tarball)
+                        | ResolutionKind::RemoteTarball(tarball) => {
                             write!(
                                 writer,
                                 "[\"{}@{}\", ",
@@ -817,57 +818,37 @@ impl Stringifier {
                                 writer.write_byte(b']')?;
                             }
                         }
-                        ResolutionTag::Npm => {
-                            write!(
-                                writer,
-                                "[\"{}@{}\", ",
-                                pkg_name.fmt_json(buf, JsonOpts { quote: false }),
-                                res.npm().version.fmt(buf),
-                            )?;
+                        ResolutionKind::Npm(npm) => {
+                            writer.write_all(b"[\"")?;
+                            write_escaped(writer, pkg_name.slice(buf))?;
+                            write!(writer, "@{}\", \"", npm.version.fmt(buf))?;
 
                             // only write the registry if it's not the default. empty string means default registry
-                            let url = res.npm().url;
-                            let url_slice = url.slice(buf);
-                            write!(
-                                writer,
-                                "\"{}\", ",
-                                bun_core::fmt::format_json_string_utf8(
-                                    if url_is_under_registry(
-                                        url_slice,
-                                        Npm::Registry::DEFAULT_URL.as_bytes(),
-                                    ) {
-                                        b"" as &[u8]
-                                    } else {
-                                        url_slice
-                                    },
-                                    bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                                ),
-                            )?;
+                            let url = npm.url.slice(buf);
+                            if !url_is_under_registry(url, Npm::Registry::DEFAULT_URL.as_bytes()) {
+                                write_escaped(writer, url)?;
+                            }
+                            writer.write_all(b"\", ")?;
 
                             write_info!();
 
                             write!(writer, ", \"{}\"]", pkg_meta.integrity)?;
                         }
-                        ResolutionTag::Workspace => {
+                        ResolutionKind::Workspace(workspace) => {
                             write!(
                                 writer,
                                 "[\"{}@workspace:{}\"]",
                                 pkg_name.fmt_json(buf, JsonOpts { quote: false }),
-                                res.workspace().fmt_json(buf, JsonOpts { quote: false }),
+                                workspace.fmt_json(buf, JsonOpts { quote: false }),
                             )?;
                         }
-                        tag @ (ResolutionTag::Git | ResolutionTag::Github) => {
-                            // inline .git, .github
-                            let repo: &Repository = res.repository();
-                            let prefix: &str = if tag == ResolutionTag::Git {
+                        ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
+                            let prefix: &str = if res.tag == ResolutionTag::Git {
                                 "git+"
                             } else {
                                 "github:"
                             };
-                            {
-                                use std::io::Write;
-                                let _ = write!(&mut temp_buf, "{}", repo.fmt(prefix, buf));
-                            }
+                            let _ = write!(&mut temp_buf, "{}", repo.fmt(prefix, buf));
                             write!(
                                 writer,
                                 "[\"{}@{}\", ",
@@ -932,7 +913,7 @@ impl Stringifier {
     fn write_package_info_object(
         writer: &mut Writer,
         dep_behavior: Behavior,
-        deps_buf: &[Dependency],
+        deps_buf: &IdSlice<DependencyID, Dependency>,
         unresolved_names: &dyn Fn(&[DependencyID]) -> Vec<String>,
         pkg_dep_ids: &[DependencyID],
         meta: &Meta,
@@ -950,7 +931,7 @@ impl Stringifier {
         for &(group_name, group_behavior) in WORKSPACE_DEPENDENCY_GROUPS.iter() {
             let mut first = true;
             for &dep_id in pkg_dep_ids {
-                let dep = &deps_buf[dep_id as usize];
+                let dep = &deps_buf[dep_id];
                 if !dep.behavior.intersects(group_behavior) {
                     continue;
                 }
@@ -977,15 +958,7 @@ impl Stringifier {
                     writer.write_all(b", ")?;
                 }
 
-                write!(
-                    writer,
-                    "{}: {}",
-                    bun_core::fmt::format_json_string_utf8(dep.name.slice(buf), Default::default()),
-                    bun_core::fmt::format_json_string_utf8(
-                        dep.version.literal.slice(buf),
-                        Default::default()
-                    ),
-                )?;
+                write_property(writer, dep.name.slice(buf), dep.version.literal.slice(buf))?;
 
                 if dep.behavior.contains(Behavior::PEER)
                     && !dep.behavior.contains(Behavior::OPTIONAL)
@@ -1072,7 +1045,7 @@ impl Stringifier {
                     b" \"bin\": "
                 },
             )?;
-            bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+            bin.to_json(
                 None,
                 buf,
                 extern_strings,
@@ -1096,13 +1069,13 @@ impl Stringifier {
         indent: &mut u32,
         pkg_id: PackageID,
         res: String,
-        pkg_names: &[String],
-        pkg_name_hashes: &[PackageNameHash],
-        pkg_bins: &[Bin],
-        pkg_deps: &[DependencySlice],
+        pkg_names: &IdSlice<PackageID, String>,
+        pkg_name_hashes: &IdSlice<PackageID, PackageNameHash>,
+        pkg_bins: &IdSlice<PackageID, Bin>,
+        pkg_deps: &IdSlice<PackageID, DependencySlice>,
         buf: &[u8],
         extern_strings: &[ExternalString],
-        deps_buf: &[Dependency],
+        deps_buf: &IdSlice<DependencyID, Dependency>,
         unresolved_names: &dyn Fn(&[DependencyID]) -> Vec<String>,
         workspace_versions: &VersionHashMap,
         optional_peers_buf: &mut Vec<String>,
@@ -1116,9 +1089,9 @@ impl Stringifier {
 
         // always print the workspace key even if it doesn't have dependencies because we
         // need a way to detect new/deleted workspaces
-        if pkg_id == 0 {
+        if pkg_id == PackageID::ROOT {
             writer.write_all(b"\"\": {")?;
-            let root_name = pkg_names[0].slice(buf);
+            let root_name = pkg_names[PackageID::ROOT].slice(buf);
             if !root_name.is_empty() {
                 writer.write_byte(b'\n')?;
                 Self::inc_indent(writer, indent)?;
@@ -1143,19 +1116,19 @@ impl Stringifier {
                 writer,
                 "\"name\": {}",
                 bun_core::fmt::format_json_string_utf8(
-                    pkg_names[pkg_id as usize].slice(buf),
+                    pkg_names[pkg_id].slice(buf),
                     Default::default()
                 ),
             )?;
 
-            if let Some(version) = workspace_versions.get(&pkg_name_hashes[pkg_id as usize]) {
+            if let Some(version) = workspace_versions.get(&pkg_name_hashes[pkg_id]) {
                 writer.write_all(b",\n")?;
                 Self::write_indent(writer, *indent)?;
                 write!(writer, "\"version\": \"{}\"", version.fmt(buf))?;
             }
 
-            if pkg_bins[pkg_id as usize].tag != BinTag::None {
-                let bin = &pkg_bins[pkg_id as usize];
+            if pkg_bins[pkg_id].tag != BinTag::None {
+                let bin = &pkg_bins[pkg_id];
                 writer.write_all(b",\n")?;
                 Self::write_indent(writer, *indent)?;
                 if bin.tag == BinTag::Dir {
@@ -1163,7 +1136,7 @@ impl Stringifier {
                 } else {
                     writer.write_all(b"\"bin\": ")?;
                 }
-                bin.to_json::<_, { ToJsonStyle::MultiLine }>(
+                bin.to_json(
                     Some(indent),
                     buf,
                     extern_strings,
@@ -1177,14 +1150,14 @@ impl Stringifier {
 
         // Re-sort by current name: a no-alias git/tarball dep sorts under its version
         // literal at parse time, and `assign_resolution` renames it without a re-sort.
-        let deps_list = pkg_deps[pkg_id as usize];
-        let mut deps_sort_buf: Vec<DependencyID> = (deps_list.begin()..deps_list.end()).collect();
+        let deps_list = pkg_deps[pkg_id];
+        let mut deps_sort_buf: Vec<DependencyID> = deps_list.ids().collect();
         sort_by_name(&mut deps_sort_buf, deps_buf, buf);
 
         for &(group_name, group_behavior) in WORKSPACE_DEPENDENCY_GROUPS.iter() {
             let mut first = true;
             for &dep_id in &deps_sort_buf {
-                let dep = &deps_buf[dep_id as usize];
+                let dep = &deps_buf[dep_id];
                 if !dep.behavior.intersects(group_behavior) {
                     continue;
                 }
@@ -1218,15 +1191,7 @@ impl Stringifier {
                     Self::write_indent(writer, *indent)?;
                 }
 
-                let name = dep.name.slice(buf);
-                let version = dep.version.literal.slice(buf);
-
-                write!(
-                    writer,
-                    "{}: {}",
-                    bun_core::fmt::format_json_string_utf8(name, Default::default()),
-                    bun_core::fmt::format_json_string_utf8(version, Default::default()),
-                )?;
+                write_property(writer, dep.name.slice(buf), dep.version.literal.slice(buf))?;
             }
 
             if !first {
@@ -1548,14 +1513,8 @@ impl<T> PkgMap<T> {
         }
     }
 
-    fn get_or_put(
-        &mut self,
-        name: &[u8],
-    ) -> Result<bun_collections::string_hash_map::GetOrPutResult<'_, T>, bun_alloc::AllocError>
-    where
-        T: Default,
-    {
-        self.map.get_or_put(name)
+    fn entry<'k>(&mut self, name: &'k [u8]) -> EntryRef<'_, 'k, T, Global> {
+        self.map.entry_ref(name)
     }
 
     fn put(&mut self, name: impl AsRef<[u8]>, value: T) {
@@ -1679,6 +1638,17 @@ fn array_items(expr: &Expr) -> &[JSON::E::JsonValue] {
     }
 }
 
+fn count_dependencies(info: &JSON::E::JsonValue) -> usize {
+    let rows = info.as_object().map_or(&[][..], |info| info.properties());
+    (rows.iter())
+        .filter(|row| {
+            (WORKSPACE_DEPENDENCY_GROUPS.iter()).any(|(name, _)| name.as_bytes() == row.key.slice())
+        })
+        .filter_map(|group| group.value.as_object())
+        .map(|group| group.properties().len())
+        .sum()
+}
+
 fn item_loc(source: &bun_ast::Source, key_loc: bun_ast::Loc, index: usize) -> bun_ast::Loc {
     let array_loc = value_loc_of(source, key_loc);
     JSON::array_item_loc(&source.contents, array_loc, index).unwrap_or(array_loc)
@@ -1688,7 +1658,7 @@ fn item_loc(source: &bun_ast::Source, key_loc: bun_ast::Loc, index: usize) -> bu
 fn parse_integrity(
     integrity_str: &[u8],
     lockfile_version: Version,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     index: usize,
@@ -1718,7 +1688,7 @@ fn parse_bin(info: &Expr, lockfile: &mut BinaryLockfile) -> Result<Bin, ParseErr
             &mut lockfile.buffers.extern_strings,
         )?
     } else if let Some(bin_dir) = info.get(b"binDir") {
-        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))?
+        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))
     } else {
         Bin::default()
     })
@@ -1728,7 +1698,7 @@ fn parse_catalog(
     catalog: &mut super::catalog_map::Map,
     rows: &[JSON::E::PropertyJSON],
     string_buf: &mut StringBuf<'_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     invalid: ParseError,
 ) -> Result<(), ParseError> {
@@ -1740,7 +1710,7 @@ fn parse_catalog(
         }
 
         let dep_name_hash = StringBuilder::string_hash(dep_name_str);
-        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash)?;
+        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash);
 
         let Some(version_str) = row.value.as_str() else {
             log.add_error(
@@ -1751,7 +1721,7 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let version = string_buf.append(version_str)?;
+        let version = string_buf.append(version_str);
         let version_sliced = version.sliced(string_buf.bytes.as_slice());
 
         let Some(version) = dependency::parse(
@@ -1759,7 +1729,7 @@ fn parse_catalog(
             dep_name_hash,
             version_sliced.slice,
             &version_sliced,
-            &mut *log,
+            log,
             None,
         ) else {
             log.add_error(
@@ -1770,26 +1740,24 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let entry = catalog.get_or_put_adapted(
+        let MapEntry::Vacant(entry) = catalog.entry_adapted(
             &dep_name,
             &bun_semver::string::ArrayHashContext {
                 arg_buf: string_buf.bytes.as_slice(),
                 existing_buf: string_buf.bytes.as_slice(),
             },
-        )?;
-
-        if entry.found_existing {
+            dep_name,
+        ) else {
             log.add_error(Some(source), row.key_loc, b"Duplicate catalog entry");
             return Err(invalid);
-        }
+        };
 
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = Dependency {
+        entry.insert(Dependency {
             name: dep_name,
             name_hash: dep_name_hash,
             version,
             ..Default::default()
-        };
+        });
     }
     Ok(())
 }
@@ -1798,8 +1766,8 @@ pub(crate) fn parse_into_binary_lockfile(
     lockfile: &mut BinaryLockfile,
     root: JSON::Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
-    manager: Option<&PackageManager>,
+    log: &bun_ast::Log,
+    options: Option<&PackageManagerOptions>,
 ) -> Result<(), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
     let at_item = |key_loc, index| item_loc(source, key_loc, index);
@@ -1918,7 +1886,7 @@ pub(crate) fn parse_into_binary_lockfile(
             lockfile.patched_dependencies.insert(
                 key_hash,
                 PatchedDep {
-                    path: sbuf!(lockfile).append(path_str)?,
+                    path: sbuf!(lockfile).append(path_str),
                     ..Default::default()
                 },
             );
@@ -1951,19 +1919,16 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             if let Some(version_str) = row.value.as_str() {
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        None,
-                        PackageSelector {
-                            name: name_str,
-                            range: b"",
-                        },
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        &mut *log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    None,
+                    PackageSelector {
+                        name: name_str,
+                        range: b"",
+                    },
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -2013,16 +1978,13 @@ pub(crate) fn parse_into_binary_lockfile(
                     (Some(group_selector), target)
                 };
 
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        rule_parent,
-                        rule_target,
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        &mut *log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    rule_parent,
+                    rule_target,
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -2080,11 +2042,11 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             };
 
-            let catalog_name = sbuf!(lockfile).append(catalog_name_str)?;
+            let catalog_name = sbuf!(lockfile).append(catalog_name_str);
 
             let group = lockfile
                 .catalogs
-                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name)?;
+                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name);
 
             parse_catalog(
                 group,
@@ -2142,7 +2104,7 @@ pub(crate) fn parse_into_binary_lockfile(
             );
         };
 
-        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash)? else {
+        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash) else {
             fail!(
                 InvalidWorkspaceObject,
                 at_value(name_expr.loc),
@@ -2152,7 +2114,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
         let listed_before = lockfile
             .workspace_paths
-            .insert(name_hash, sbuf!(lockfile).append(path)?);
+            .insert(name_hash, sbuf!(lockfile).append(path));
         match listed_before.and_then(|_| lockfile.workspace_paths.get_index(&name_hash)) {
             Some(index) => member_rows[index] = row,
             None => member_rows.push(row),
@@ -2160,24 +2122,20 @@ pub(crate) fn parse_into_binary_lockfile(
 
         // versions are optional
         if let Some(version_expr) = value.get(b"version") {
-            if !version_expr.is_string() {
+            let Some(version) = version_expr.as_utf8_string_literal() else {
                 fail!(
                     InvalidWorkspaceObject,
                     at_value(version_expr.loc),
                     b"Expected a string version property"
                 );
-            }
+            };
 
-            let version_str = sbuf!(lockfile).append(
-                version_expr
-                    .as_utf8_string_literal()
-                    .expect("infallible: is_string checked"),
-            )?;
+            let version_str = sbuf!(lockfile).append(version);
 
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
             );
-            if !parsed.valid {
+            if !parsed.is_valid() {
                 fail!(
                     InvalidSemver,
                     at_value(version_expr.loc),
@@ -2190,6 +2148,20 @@ pub(crate) fn parse_into_binary_lockfile(
                 .insert(name_hash, parsed.version.min());
         }
     }
+
+    // A missing "packages" object is parsed like an empty one.
+    let pkgs_expr = root.get(b"packages");
+    let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
+
+    let workspace_infos = object_rows(&workspaces_obj).iter().map(|row| &row.value);
+    let pkg_infos = (pkg_rows.iter())
+        .filter_map(|row| row.value.as_array())
+        .flat_map(|info| info.items());
+    let listed: usize = (workspace_infos.chain(pkg_infos))
+        .map(count_dependencies)
+        .sum();
+    (lockfile.buffers.dependencies).reserve_exact(listed + member_rows.len());
+    (lockfile.packages).ensure_total_capacity(1 + member_rows.len() + pkg_rows.len())?;
 
     let mut optional_peers_buf: HashMap<u64, ()> = HashMap::default();
     let mut unresolved_rows: Vec<DependencyID> = Vec::new();
@@ -2225,7 +2197,7 @@ pub(crate) fn parse_into_binary_lockfile(
         let (off, len) = parse_append_dependencies(
             lockfile,
             &root_pkg_exr,
-            &mut *log,
+            log,
             source,
             &mut optional_peers_buf,
             &mut unresolved_rows,
@@ -2238,21 +2210,21 @@ pub(crate) fn parse_into_binary_lockfile(
 
         if let Some(name) = maybe_name {
             let name_hash = StringBuilder::string_hash(name);
-            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             root_pkg.name_hash = name_hash;
         }
 
         root_pkg.dependencies = DependencySlice::new(off, len);
-        root_pkg.resolutions = PackageIDSlice::new(off, len);
+        root_pkg.resolutions = ResolutionSlice::new(off, len);
 
-        root_pkg.meta.id = 0;
+        root_pkg.meta.id = PackageID::ROOT;
         root_pkg.meta.origin = Origin::Local;
         // Set before the packages are read, so that a `<name>@root:` entry is recognized as this
         // package and not as a second one.
         root_pkg.resolution = Resolution::init(crate::resolution::TaggedValue::Root);
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
-        lockfile.get_or_put_id(0, root_name_hash)?;
+        lockfile.get_or_put_id(PackageID::ROOT, root_name_hash);
     }
 
     let mut pkg_map: PkgMap<PackageID> = PkgMap::init();
@@ -2267,7 +2239,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
             let mut pkg = Package {
                 resolution: Resolution::init(crate::resolution::TaggedValue::Workspace(
-                    sbuf!(lockfile).append(row.key.slice())?,
+                    sbuf!(lockfile).append(row.key.slice()),
                 )),
                 ..Default::default()
             };
@@ -2278,13 +2250,13 @@ pub(crate) fn parse_into_binary_lockfile(
                 .expect("infallible: is_string checked");
             let name_hash = StringBuilder::string_hash(name);
 
-            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             pkg.name_hash = name_hash;
 
             let (off, len) = parse_append_dependencies(
                 lockfile,
                 &value,
-                &mut *log,
+                log,
                 source,
                 &mut optional_peers_buf,
                 &mut unresolved_rows,
@@ -2294,7 +2266,7 @@ pub(crate) fn parse_into_binary_lockfile(
             )?;
 
             pkg.dependencies = DependencySlice::new(off, len);
-            pkg.resolutions = PackageIDSlice::new(off, len);
+            pkg.resolutions = ResolutionSlice::new(off, len);
             pkg.bin = parse_bin(&value, lockfile)?;
 
             // there should be no duplicates
@@ -2303,9 +2275,9 @@ pub(crate) fn parse_into_binary_lockfile(
             workspace_pkgs_len += 1;
         }
     }
-
-    // A missing "packages" object is parsed like an empty one.
-    let pkgs_expr = root.get(b"packages");
+    let members =
+        PackageID::new(workspace_pkgs_off)..PackageID::new(workspace_pkgs_off + workspace_pkgs_len);
+    let member_ids = || (members.start.get()..members.end.get()).map(PackageID::new);
 
     {
         if let Some(pkgs_expr) = &pkgs_expr {
@@ -2317,7 +2289,6 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             }
         }
-        let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
         pkg_map.map.reserve(pkg_rows.len());
 
         // find the bundle roots.
@@ -2408,7 +2379,7 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             let name_hash = StringBuilder::string_hash(name_str);
-            let name = sbuf!(lockfile).append(name_str)?;
+            let name = sbuf!(lockfile).append(name_str);
 
             let mut res = match Resolution::from_text_lockfile(res_str, &mut sbuf!(lockfile)) {
                 Ok(r) => r,
@@ -2429,7 +2400,7 @@ pub(crate) fn parse_into_binary_lockfile(
             };
 
             let mut npm_url_needs_integrity = false;
-            if res.tag == ResolutionTag::Npm {
+            if let Some(npm) = res.try_npm_mut() {
                 if i >= pkg_info.len() {
                     fail!(
                         InvalidPackageInfo,
@@ -2450,19 +2421,19 @@ pub(crate) fn parse_into_binary_lockfile(
                 };
 
                 // Use scope-specific registry if available, otherwise fall back to default
-                let configured_registry = manager
-                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |mgr| {
-                        mgr.scope_for_package_name(name_str).url.href()
+                let configured_registry = options
+                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |options| {
+                        options.scope_for_package_name(name_str).url.href()
                     });
                 if registry_str.is_empty() {
                     let url = ExtractTarball::build_url(
                         configured_registry,
                         name.slice(lockfile.buffers.string_bytes.as_slice()),
-                        res.npm().version,
+                        npm.version,
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
 
-                    res.npm_mut().url = sbuf!(lockfile).append(url)?;
+                    npm.url = sbuf!(lockfile).append(url);
                 } else {
                     npm_url_needs_integrity =
                         !url_is_under_registry(registry_str, configured_registry)
@@ -2470,36 +2441,27 @@ pub(crate) fn parse_into_binary_lockfile(
                                 registry_str,
                                 Npm::Registry::DEFAULT_URL.as_bytes(),
                             );
-                    res.npm_mut().url = sbuf!(lockfile).append(registry_str)?;
+                    npm.url = sbuf!(lockfile).append(registry_str);
                 }
             }
 
             if lockfile_version != Version::V0 {
-                if res.tag == ResolutionTag::Workspace {
-                    let entry = pkg_map.get_or_put(pkg_path)?;
-                    if entry.found_existing {
+                if let ResolutionKind::Workspace(workspace) = res.kind() {
+                    let EntryRef::Vacant(entry) = pkg_map.entry(pkg_path) else {
                         // this workspace package is already in the package map, because
                         // it was added as a workspaceOnly package earlier
                         continue;
-                    }
+                    };
 
                     let pkgs = &lockfile.packages;
                     let pkg_resolutions = pkgs.items_resolution();
                     let string_buf = lockfile.buffers.string_bytes.as_slice();
 
                     // new entry, a matching workspace MUST exist
-                    for workspace_pkg_id in
-                        workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len
-                    {
-                        if res.eql(
-                            &pkg_resolutions[workspace_pkg_id as usize],
-                            string_buf,
-                            string_buf,
-                        ) {
+                    for workspace_pkg_id in member_ids() {
+                        if res.eql(&pkg_resolutions[workspace_pkg_id], string_buf, string_buf) {
                             debug_assert!(
-                                pkg_path
-                                    != pkgs.items_name()[workspace_pkg_id as usize]
-                                        .slice(string_buf)
+                                pkg_path != pkgs.items_name()[workspace_pkg_id].slice(string_buf)
                             );
 
                             // found the workspace this key belongs to. for example both `pkg1` and `another-pkg1` should map
@@ -2518,7 +2480,7 @@ pub(crate) fn parse_into_binary_lockfile(
                             //   "pkg1": "workspace:packages/pkg1",
                             //   "another-pkg1": "workspaces:packages/pkg1",
                             // },
-                            *entry.value_ptr = workspace_pkg_id;
+                            entry.insert(workspace_pkg_id);
                             continue 'next_pkg_key;
                         }
                     }
@@ -2528,7 +2490,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         at_item(key_loc, res_info_idx),
                         format_args!(
                             "Unknown workspace: '{}'",
-                            bun_core::fmt::escape_control_chars(res.workspace().slice(string_buf))
+                            bun_core::fmt::escape_control_chars(workspace.slice(string_buf))
                         ),
                     );
                     return Err(ParseError::InvalidPackageInfo);
@@ -2575,7 +2537,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         let (off, len) = parse_append_dependencies(
                             lockfile,
                             &deps_expr,
-                            &mut *log,
+                            log,
                             source,
                             &mut optional_peers_buf,
                             &mut unresolved_rows,
@@ -2585,7 +2547,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         )?;
 
                         pkg.dependencies = DependencySlice::new(off, len);
-                        pkg.resolutions = PackageIDSlice::new(off, len);
+                        pkg.resolutions = ResolutionSlice::new(off, len);
                         pkg.bin = parse_bin(&deps_expr, lockfile)?;
 
                         if res.tag != ResolutionTag::Workspace {
@@ -2709,7 +2671,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         );
                     }
 
-                    let resolved = sbuf!(lockfile).append(bun_tag_str)?;
+                    let resolved = sbuf!(lockfile).append(bun_tag_str);
                     if tag == ResolutionTag::Git {
                         res.git_mut().resolved = resolved;
                     } else {
@@ -2739,36 +2701,34 @@ pub(crate) fn parse_into_binary_lockfile(
             let pkg_id = lockfile.append_package_dedupe(&mut pkg)?;
 
             // The root's `bin` is recorded nowhere else.
-            if pkg_id == 0 && res.tag == ResolutionTag::Root {
-                lockfile.packages.items_bin_mut()[0] = pkg.bin;
+            if pkg_id == PackageID::ROOT && res.tag == ResolutionTag::Root {
+                lockfile.packages.items_bin_mut()[PackageID::ROOT] = pkg.bin;
             }
 
-            let entry = pkg_map.get_or_put(pkg_path)?;
+            let entry = pkg_map.entry(pkg_path);
             // Each workspace was registered under its name above. A root dependency of the same
             // name replaces it at that key, unless that dependency is a folder.
-            if entry.found_existing
+            if let EntryRef::Occupied(&mut existing) = entry
                 && !(res.tag != ResolutionTag::Folder
-                    && (workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len)
-                        .contains(&*entry.value_ptr)
-                    && lockfile.packages.items_name()[*entry.value_ptr as usize]
+                    && members.contains(&existing)
+                    && lockfile.packages.items_name()[existing]
                         .slice(lockfile.buffers.string_bytes.as_slice())
                         == pkg_path)
             {
                 fail!(InvalidPackageKey, key_loc, b"Duplicate package path");
             }
 
-            *entry.value_ptr = pkg_id;
+            entry.insert(pkg_id);
         }
 
         lockfile.buffers.resolutions =
-            vec![invalid_package_id; lockfile.buffers.dependencies.len()];
+            IdVec::from_elem(OptionalPackageID::NONE, lockfile.buffers.dependencies.len());
 
         let pkgs = &lockfile.packages;
         let pkg_deps = pkgs.items_dependencies();
         let pkg_names = pkgs.items_name();
         let pkg_name_hashes = pkgs.items_name_hash();
-        let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
-        let members = workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len;
+        let pkg_resolutions: &IdSlice<PackageID, Resolution> = pkgs.items_resolution();
 
         // Populated by `append_package_dedupe` while the packages object was
         // parsed above; used to bind peer edges by version rather than by
@@ -2782,10 +2742,10 @@ pub(crate) fn parse_into_binary_lockfile(
         // `string_bytes` view.
         let buffers = &mut lockfile.buffers;
         let string_buf: &[u8] = buffers.string_bytes.as_slice();
-        let dependencies: &[Dependency] = buffers.dependencies.as_slice();
-        let resolutions: &mut [PackageID] = buffers.resolutions.as_mut_slice();
-        let link_workspace_packages =
-            manager.is_none_or(|manager| manager.options.link_workspace_packages);
+        let dependencies: &IdSlice<DependencyID, Dependency> = buffers.dependencies.as_slice();
+        let resolutions: &mut IdSlice<DependencyID, OptionalPackageID> =
+            buffers.resolutions.as_mut_slice();
+        let link_workspace_packages = options.is_none_or(|options| options.link_workspace_packages);
         let workspace_paths = &lockfile.workspace_paths;
         let workspace_versions = &lockfile.workspace_versions;
         // Returns the workspace that a peer's range matches. `Package::parse` turns such a peer of
@@ -2801,7 +2761,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 &range.try_npm()?.version,
                 string_buf,
             )?;
-            (members.clone()).find(|&id| pkg_name_hashes[id as usize] == name_hash)
+            member_ids().find(|&id| pkg_name_hashes[id] == name_hash)
         };
         // Hoisting binds the peers again once every other dependency is resolved.
         let peer_by_version = |dep: &Dependency| {
@@ -2819,8 +2779,8 @@ pub(crate) fn parse_into_binary_lockfile(
 
         {
             // first the root dependencies are resolved
-            for dep_id in pkg_deps[0].begin()..pkg_deps[0].end() {
-                let dep = &dependencies[dep_id as usize];
+            for dep_id in pkg_deps[PackageID::ROOT].ids() {
+                let dep = &dependencies[dep_id];
 
                 let named = pkg_map.get(dep.name.slice(string_buf)).copied();
                 // The key with a workspace's name can belong to a root dependency of the same name.
@@ -2828,8 +2788,8 @@ pub(crate) fn parse_into_binary_lockfile(
                 let bound = if dep.behavior.is_workspace()
                     && !named.is_some_and(|id| members.contains(&id))
                 {
-                    (members.clone())
-                        .find(|&id| pkg_name_hashes[id as usize] == dep.name_hash)
+                    member_ids()
+                        .find(|&id| pkg_name_hashes[id] == dep.name_hash)
                         .or(named)
                 } else {
                     own_peer(dep).or(named)
@@ -2848,7 +2808,7 @@ pub(crate) fn parse_into_binary_lockfile(
                     ));
                 };
 
-                resolutions[dep_id as usize] = res_id;
+                resolutions[dep_id] = res_id.into();
             }
         }
 
@@ -2856,8 +2816,8 @@ pub(crate) fn parse_into_binary_lockfile(
 
         if lockfile_version != Version::V0 {
             // then workspace dependencies are resolved
-            for pkg_id in workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len {
-                let workspace_name = pkg_names[pkg_id as usize].slice(string_buf);
+            for pkg_id in member_ids() {
+                let workspace_name = pkg_names[pkg_id].slice(string_buf);
 
                 // If a root dependency of the same name has this workspace's key, the workspace's
                 // dependencies are printed under `./<name>`. See `Tree::is_unlinked_member`.
@@ -2865,9 +2825,9 @@ pub(crate) fn parse_into_binary_lockfile(
                 let prefix: &[u8] = if unlinked { b"./" } else { b"" };
                 let name_end = prefix.len() + workspace_name.len();
 
-                let deps = pkg_deps[pkg_id as usize];
-                for dep_id in deps.begin()..deps.end() {
-                    let dep = &dependencies[dep_id as usize];
+                let deps = pkg_deps[pkg_id];
+                for dep_id in deps.ids() {
+                    let dep = &dependencies[dep_id];
                     let dep_name = dep.name.slice(string_buf);
 
                     let workspace_node_modules = {
@@ -2913,15 +2873,16 @@ pub(crate) fn parse_into_binary_lockfile(
                         ));
                     };
 
-                    resolutions[dep_id as usize] = res_id;
+                    resolutions[dep_id] = res_id.into();
                 }
             }
         }
 
         // then each package dependency
-        let mut bound_by: Vec<RowEvidence> = vec![RowEvidence::Unbound; dependencies.len()];
+        let mut bound_by: IdVec<DependencyID, RowEvidence> =
+            IdVec::from_elem(RowEvidence::Unbound, dependencies.len());
         let mut root_dep_names: HashMap<u64, ()> = HashMap::default();
-        for root_dep in pkg_deps[0].get(dependencies) {
+        for root_dep in pkg_deps[PackageID::ROOT].get(dependencies) {
             root_dep_names.insert(root_dep.name_hash, ());
         }
         for row in pkg_rows {
@@ -2931,20 +2892,20 @@ pub(crate) fn parse_into_binary_lockfile(
                 return Err(ParseError::InvalidPackagesObject);
             };
 
-            let res = &pkg_resolutions[pkg_id as usize];
+            let res = &pkg_resolutions[pkg_id];
 
-            if pkg_id == 0
+            if pkg_id == PackageID::ROOT
                 || (res.tag == ResolutionTag::Workspace
-                    && pkg_map.get(pkg_names[pkg_id as usize].slice(string_buf)) == Some(&pkg_id))
+                    && pkg_map.get(pkg_names[pkg_id].slice(string_buf)) == Some(&pkg_id))
             {
                 // The dependencies of the root and of this workspace were already resolved above.
                 continue;
             }
 
             // find resolutions. iterate up to root through the pkg path.
-            let deps = pkg_deps[pkg_id as usize];
-            'deps: for dep_id in deps.begin()..deps.end() {
-                let dep = &dependencies[dep_id as usize];
+            let deps = pkg_deps[pkg_id];
+            'deps: for dep_id in deps.ids() {
+                let dep = &dependencies[dep_id];
 
                 // A stripped `catalog:` edge (`CatalogMap::strip_reference`) stays unresolved, as in a fresh install.
                 if dep.version.tag() == DependencyVersionTag::Uninitialized {
@@ -2980,7 +2941,7 @@ pub(crate) fn parse_into_binary_lockfile(
                                     evidence = RowEvidence::RootDependency;
                                 } else if dep.behavior.is_optional_peer()
                                     && !own_entry
-                                    && !pkg_resolutions[id as usize].satisfies_dependency_version(
+                                    && !pkg_resolutions[id].satisfies_dependency_version(
                                         catalogs.resolve_range(string_buf, dep),
                                         string_buf,
                                         string_buf,
@@ -2988,10 +2949,10 @@ pub(crate) fn parse_into_binary_lockfile(
                                 {
                                     evidence = RowEvidence::Refused;
                                 }
-                                if bound_by[dep_id as usize] > evidence {
+                                if bound_by[dep_id] > evidence {
                                     continue 'deps;
                                 }
-                                bound_by[dep_id as usize] = evidence;
+                                bound_by[dep_id] = evidence;
                                 id
                             }
                             Err(ResolveError::InvalidPackageKey) => {
@@ -2999,8 +2960,8 @@ pub(crate) fn parse_into_binary_lockfile(
                             }
                             Err(ResolveError::Unresolvable) => {
                                 if dep.behavior.is_optional_peer() {
-                                    bound_by[dep_id as usize] = RowEvidence::Unprovided;
-                                    resolutions[dep_id as usize] = invalid_package_id;
+                                    bound_by[dep_id] = RowEvidence::Unprovided;
+                                    resolutions[dep_id] = OptionalPackageID::NONE;
                                 }
                                 if may_stay_unresolved(dep) {
                                     continue 'deps;
@@ -3018,21 +2979,21 @@ pub(crate) fn parse_into_binary_lockfile(
                     }
                 };
 
-                resolutions[dep_id as usize] = res_id;
+                resolutions[dep_id] = res_id.into();
             }
         }
 
         // The install that wrote bun.lock did not resolve these, so they stay unresolved even if
         // the loops above found a package of the same name.
         for &dep_id in &unresolved_rows {
-            resolutions[dep_id as usize] = invalid_package_id;
+            resolutions[dep_id] = OptionalPackageID::NONE;
         }
 
         lockfile.tag_workspace_links(link_workspace_packages);
 
         // The install reports a refused name itself, after it applies package.json.
-        let mut refused_names = bun_ast::Log::init();
-        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&mut refused_names) {
+        let refused_names = bun_ast::Log::init();
+        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&refused_names) {
             return Err(ParseError::OutOfMemory);
         }
     }
@@ -3067,7 +3028,7 @@ pub(crate) fn resolve_peer_dep_version_based(
     catalogs: &CatalogMap,
     package_index: &PackageIndexMap,
     overrides: &OverrideMap,
-    pkg_resolutions: &[Resolution],
+    pkg_resolutions: &IdSlice<PackageID, Resolution>,
     string_buf: &[u8],
     is_candidate: impl Fn(PackageID) -> bool,
 ) -> Option<PackageID> {
@@ -3082,26 +3043,31 @@ pub(crate) fn resolve_peer_dep_version_based(
     )
 }
 
-/// For each package name: the packages that have no provider for a peer dependency on that name, and
-/// the required peer dependencies on it that have no provider in at least one place, one per
-/// distinct range. Filled on demand.
-#[derive(Default)]
-pub(crate) struct PeerRangeCache(
-    core::cell::RefCell<HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>>,
-);
-
 /// Finds the version that packages with a peer dependency on the same name can share.
-#[derive(Clone, Copy)]
 pub(crate) struct PeerRanges<'a> {
-    pub(crate) cache: &'a PeerRangeCache,
-    pub(crate) lockfile: &'a BinaryLockfile,
+    lockfile: &'a BinaryLockfile,
+    peers: OnceCell<Peers>,
+    /// `Peers::on`
+    by_name: HashMap<PackageNameHash, (IdSet<PackageID>, Box<[DependencyID]>)>,
 }
 
-impl PeerRanges<'_> {
+impl<'a> PeerRanges<'a> {
+    pub(crate) fn new(lockfile: &'a BinaryLockfile) -> Self {
+        Self {
+            lockfile,
+            peers: OnceCell::new(),
+            by_name: HashMap::default(),
+        }
+    }
+
     /// `peer` is a peer dependency of `owner`. If no package provides it, returns the highest
     /// installed version that satisfies it and every other required peer range on that name that no
     /// package provides. As in pnpm, those packages share one copy.
-    pub(crate) fn shared_version(self, owner: PackageID, peer: &Dependency) -> Option<PackageID> {
+    pub(crate) fn shared_version(
+        &mut self,
+        owner: PackageID,
+        peer: &Dependency,
+    ) -> Option<PackageID> {
         let lockfile = self.lockfile;
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_resolutions = lockfile.packages.items_resolution();
@@ -3112,58 +3078,84 @@ impl PeerRanges<'_> {
             return None;
         }
         let dependencies = lockfile.buffers.dependencies.as_slice();
-        let mut cache = self.cache.0.borrow_mut();
-        let (missing, rows) = cache
-            .entry(name_hash)
-            .or_insert_with(|| self.collect(name_hash));
-        if !missing.is_set(owner as usize) {
+        let (missing, rows) = (self.by_name.entry(name_hash)).or_insert_with(|| {
+            let peers = self.peers.get_or_init(|| Peers::new(lockfile));
+            peers.on(name_hash)
+        });
+        if !missing.is_set(owner) {
             return None;
         }
         candidates.iter().copied().find(|&id| {
-            let resolution = &pkg_resolutions[id as usize];
+            let resolution = &pkg_resolutions[id];
             resolution.satisfies_dependency_version(range, string_buf, string_buf)
                 && rows.iter().all(|&row| {
-                    let range =
-                        (lockfile.catalogs).resolve_range(string_buf, &dependencies[row as usize]);
+                    let range = (lockfile.catalogs).resolve_range(string_buf, &dependencies[row]);
                     resolution.satisfies_dependency_version(range, string_buf, string_buf)
                 })
         })
     }
+}
 
-    fn collect(self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
-        let lockfile = self.lockfile;
+/// A required peer dependency of a registry package on a range of versions.
+struct RangedPeer {
+    asks_for: PackageNameHash,
+    range_hash: u64,
+    owner: PackageID,
+    id: DependencyID,
+}
+
+struct Peers {
+    providers: PeerProviders,
+    ranged: Vec<RangedPeer>,
+}
+
+impl Peers {
+    fn new(lockfile: &BinaryLockfile) -> Peers {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
-        let resolutions = lockfile.buffers.resolutions.as_slice();
-        let missing =
-            super::reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
-        let somewhere = super::reachable::packages_reached_without_peer_provider(
-            lockfile,
-            resolutions,
-            name_hash,
-        );
-        let mut rows: Vec<(u64, DependencyID)> = Vec::new();
-        for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
-            if !somewhere.is_set(owner) || packages[owner].tag != ResolutionTag::Npm {
+        let mut ranged = Vec::new();
+        for (owner, list) in lockfile.packages.items_dependencies().iter_enumerated() {
+            if packages[owner].tag != ResolutionTag::Npm {
                 continue;
             }
-            for id in list.begin()..list.end() {
+            for id in list.ids() {
                 if let Some((range, asks_for)) = version_based_peer_range(
-                    &dependencies[id as usize],
+                    &dependencies[id],
                     &lockfile.catalogs,
                     &lockfile.overrides,
                     string_buf,
-                ) && asks_for == name_hash
-                    && range.tag() == DependencyVersionTag::Npm
+                ) && range.tag() == DependencyVersionTag::Npm
                 {
-                    rows.push((bun_wyhash::hash(range.literal.slice(string_buf)), id));
+                    ranged.push(RangedPeer {
+                        asks_for,
+                        range_hash: bun_wyhash::hash(range.literal.slice(string_buf)),
+                        owner,
+                        id,
+                    });
                 }
             }
         }
+        Peers {
+            providers: PeerProviders::new(lockfile, lockfile.buffers.resolutions.as_slice()),
+            ranged,
+        }
+    }
+
+    /// The packages that have no provider for a peer dependency on `name_hash`, and the required
+    /// peer dependencies on it that have no provider in at least one place, one per distinct range.
+    fn on(&self, name_hash: PackageNameHash) -> (IdSet<PackageID>, Box<[DependencyID]>) {
+        let PeerProvided {
+            nowhere,
+            not_everywhere,
+        } = self.providers.of(name_hash);
+        let mut rows: Vec<(u64, DependencyID)> = (self.ranged.iter())
+            .filter(|peer| peer.asks_for == name_hash && not_everywhere.is_set(peer.owner))
+            .map(|peer| (peer.range_hash, peer.id))
+            .collect();
         index_sort::sort_slice_unstable_by(&mut rows, |a, b| a.cmp(b));
         rows.dedup_by_key(|row| row.0);
-        (missing, rows.into_iter().map(|row| row.1).collect())
+        (nowhere, rows.into_iter().map(|row| row.1).collect())
     }
 }
 
@@ -3225,14 +3217,14 @@ pub(crate) fn resolve_peer_dep_by_range(
     range: &DependencyVersion,
     name_hash: PackageNameHash,
     package_index: &PackageIndexMap,
-    pkg_resolutions: &[Resolution],
+    pkg_resolutions: &IdSlice<PackageID, Resolution>,
     string_buf: &[u8],
     is_candidate: impl Fn(PackageID) -> bool,
 ) -> Option<PackageID> {
     let candidates = package_index.get(&name_hash)?.as_slice();
     candidates.iter().copied().find(|&id| {
         pkg_resolutions
-            .get(id as usize)
+            .get(id)
             .is_some_and(|res| res.satisfies_dependency_version(range, string_buf, string_buf))
             && is_candidate(id)
     })
@@ -3242,7 +3234,7 @@ pub(crate) fn resolve_peer_dep_by_range(
 pub(crate) fn rebind_peers_to_printed_packages(
     lockfile: &mut BinaryLockfile,
 ) -> Result<(), bun_alloc::AllocError> {
-    let pkg_resolutions: &[Resolution] = lockfile.packages.items_resolution();
+    let pkg_resolutions: &IdSlice<PackageID, Resolution> = lockfile.packages.items_resolution();
     let package_index = &lockfile.package_index;
     let catalogs = &lockfile.catalogs;
     let overrides = &lockfile.overrides;
@@ -3256,24 +3248,23 @@ pub(crate) fn rebind_peers_to_printed_packages(
     let string_buf: &[u8] = string_bytes.as_slice();
 
     // Root and workspaces are printed from the `workspaces` section, everything else from the tree.
-    let mut printed = DynamicBitSet::init_empty(pkg_resolutions.len())?;
-    for (pkg_id, res) in pkg_resolutions.iter().enumerate() {
+    let mut printed = IdSet::init_empty(pkg_resolutions.len())?;
+    for (pkg_id, res) in pkg_resolutions.iter_enumerated() {
         if matches!(res.tag, ResolutionTag::Root | ResolutionTag::Workspace) {
             printed.set(pkg_id);
         }
     }
     for &dep_id in hoisted_dependencies.iter() {
-        let pkg_id = resolutions[dep_id as usize];
-        if (pkg_id as usize) < pkg_resolutions.len() {
-            printed.set(pkg_id as usize);
+        if let Some(pkg_id) = resolutions[dep_id].within(pkg_resolutions) {
+            printed.set(pkg_id);
         }
     }
 
     for (dep, target) in dependencies.iter().zip(resolutions.iter_mut()) {
-        if (*target as usize) >= pkg_resolutions.len()
-            || printed.is_set(*target as usize)
-            || !dep.behavior.is_peer()
-        {
+        let Some(pkg_id) = target.within(pkg_resolutions) else {
+            continue;
+        };
+        if printed.is_set(pkg_id) || !dep.behavior.is_peer() {
             continue;
         }
         if let Some(printed_target) = resolve_peer_dep_version_based(
@@ -3283,9 +3274,9 @@ pub(crate) fn rebind_peers_to_printed_packages(
             overrides,
             pkg_resolutions,
             string_buf,
-            |id| printed.is_set(id as usize),
+            |id| printed.is_set(id),
         ) {
-            *target = printed_target;
+            *target = printed_target.into();
         }
     }
 
@@ -3302,7 +3293,7 @@ fn dependency_resolution_failure(
     pkg_path: Option<&[u8]>,
     buf: &[u8],
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     loc: bun_ast::Loc,
 ) -> ParseError {
     let behavior_str = if dep.behavior.contains(Behavior::DEV) {
@@ -3345,7 +3336,7 @@ fn dependency_resolution_failure(
 fn parse_append_dependencies(
     lockfile: &mut BinaryLockfile,
     obj: &Expr,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     optional_peers_buf: &mut HashMap<u64, ()>,
     // Receives the optional dependencies that `obj` lists as "unresolved".
@@ -3414,7 +3405,7 @@ fn parse_append_dependencies(
                 let name_str = row.key.slice();
 
                 let name_hash = StringBuilder::string_hash(name_str);
-                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash)?;
+                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash);
 
                 let Some(version_str) = row.value.as_str() else {
                     fail!(
@@ -3424,7 +3415,7 @@ fn parse_append_dependencies(
                     );
                 };
 
-                let version = sbuf!(lockfile).append(version_str)?;
+                let version = sbuf!(lockfile).append(version_str);
                 let version_sliced = version.sliced(lockfile.buffers.string_bytes.as_slice());
 
                 let mut dep = Dependency {
@@ -3442,7 +3433,7 @@ fn parse_append_dependencies(
                         name.hash,
                         version_sliced.slice,
                         &version_sliced,
-                        &mut *log,
+                        log,
                         None,
                     ) {
                         Some(v) => v,
@@ -3498,18 +3489,18 @@ fn parse_append_dependencies(
             let name_hash = StringBuilder::string_hash(name);
 
             let dep = Dependency {
-                name: sbuf!(lockfile).append_with_hash(name, name_hash)?,
+                name: sbuf!(lockfile).append_with_hash(name, name_hash),
                 name_hash,
                 behavior: Behavior::WORKSPACE,
                 version: DependencyVersion {
                     value: DependencyVersionValue::Workspace(
-                        sbuf!(lockfile).append(row.key.slice())?,
+                        sbuf!(lockfile).append(row.key.slice()),
                     ),
                     literal: String::default(),
                 },
             };
 
-            // `resolutions` is sized and filled with invalid_package_id once every package is in.
+            // `resolutions` is sized and filled with `NONE` once every package is in.
             lockfile.buffers.dependencies.push(dep);
         }
     }
@@ -3519,17 +3510,17 @@ fn parse_append_dependencies(
     {
         let bytes = lockfile.buffers.string_bytes.as_slice();
         // `Dependency::cmp` is the total-order form of `isLessThan` (behavior group, then name ASC).
-        index_sort::sort_slice_by(&mut lockfile.buffers.dependencies[off..], |a, b| {
-            Dependency::cmp(bytes, a, b)
-        });
+        index_sort::sort_slice_by(
+            &mut lockfile.buffers.dependencies.raw_mut()[off..],
+            |a, b| Dependency::cmp(bytes, a, b),
+        );
     }
 
     // This has to come after the sort, because the sort decides each dependency's id.
     if !unresolved_names.is_empty() {
-        unresolved_rows.extend((off..end).filter_map(|id| {
+        unresolved_rows.extend(DependencyID::range(off..end).filter(|&id| {
             let dep = &lockfile.buffers.dependencies[id];
-            (dep.behavior.is_optional() && unresolved_names.contains(&dep.name_hash))
-                .then_some(id as DependencyID)
+            dep.behavior.is_optional() && unresolved_names.contains(&dep.name_hash)
         }));
     }
 

@@ -1,9 +1,12 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingKind, Decl, ScopeId, ScopeKind};
+use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    CallId, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation,
+    CallId, EvaluatingKind, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData,
+    ReplacedEvaluation, Strictness,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::{Arguments, Callee, emit_call_by_eval, emit_call_of};
@@ -34,9 +37,8 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let own_scope = bound.fns[function.idx()].scope;
         // `Function` doesn't take over that the code around the call is strict.
-        let is_strict = hir[function].is_strict;
-        is_strict == hir[function].is_strict_by_syntax
-            && is_strict == bound.is_strict_scope(own_scope)
+        hir[function].strictness != Strictness::ByModuleFormat
+            && hir[function].is_strict() == bound.is_strict_scope(own_scope)
             && !self.declares_builtin(evaluation, own_scope)
             && self.names_only_globals(evaluation, root, own_scope)
     }
@@ -68,7 +70,7 @@ impl FileLowering<'_, '_, '_, '_> {
         expressions.all(|e| match hir[e].kind {
             ExprKind::Ident(_) => {
                 let lookup = bound.dynamic_lookup_scope(NodeData::Expr(e));
-                (evaluation.is_script || lookup.is_none())
+                (evaluation.kind == EvaluatingKind::IndirectEval || lookup.is_none())
                     && match bound.binding(e) {
                         Binding::Free | Binding::Arguments(_) => true,
                         Binding::CommonJs(_) => false,
@@ -83,7 +85,7 @@ impl FileLowering<'_, '_, '_, '_> {
 impl FileLowering<'_, '_, '_, '_> {
     /// The built-ins are not declared anew.
     fn declares_builtin(&self, evaluation: &KnownEvaluation, scope: ScopeId) -> bool {
-        evaluation.is_script
+        evaluation.kind == EvaluatingKind::IndirectEval
             && self.list_globals_of_script(scope).iter().any(|&(name, _)| {
                 let name = table::find_name(self.queries.atom_bytes(name));
                 name.and_then(table::global).is_some()
@@ -120,7 +122,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 Some((position, name, of_function.is_some()))
             })
             .collect();
-        globals.sort_unstable_by_key(|it| it.0);
+        globals.sort_by_number(|it| it.0);
         globals.into_iter().map(|it| (it.1, it.2)).collect()
     }
 }
@@ -139,17 +141,24 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             unreachable!("evaluated text is an argument of a Call or a New expression");
         };
         let site = hir[site];
-        let is_construct = matches!(hir[call].kind, ExprKind::New(_));
-        let callee = if is_construct {
-            let function = self.lower_expression(site.callee);
-            Callee::without_key(function, None, self.file.find_callee_name(site.callee))
+        let invocation = if matches!(hir[call].kind, ExprKind::New(_)) {
+            SignatureKind::Construct
         } else {
-            let mut callee = self.lower_callee(site.callee, exit, None);
-            callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
-            callee
+            SignatureKind::Call
+        };
+        let callee = match invocation {
+            SignatureKind::Construct => {
+                let function = self.lower_expression(site.callee);
+                Callee::without_key(function, None, self.file.find_callee_name(site.callee))
+            }
+            SignatureKind::Call => {
+                let mut callee = self.lower_callee(site.callee, exit, None);
+                callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
+                callee
+            }
         };
         let arguments = self.lower_arguments(site.args);
-        self.emit_ordinary(call, is_construct, callee, arguments, tail)
+        self.emit_ordinary(call, invocation, callee, arguments, tail)
     }
 
     pub(in crate::lower) fn lower_in_place_of_evaluation(
@@ -185,9 +194,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let texts = texts.map(|text| self.emit_constant(Constant::String(text)));
         let arguments = Arguments::Values(texts.collect());
         let name = Some(self.file.intern_atom(name));
-        let returned = match replaced.is_new {
-            true => self.emit_construct(callee, arguments, name),
-            false => emit_call_of(self, Callee::without_key(callee, None, name), arguments),
+        let returned = match replaced.invocation {
+            SignatureKind::Construct => self.emit_construct(callee, arguments, name),
+            SignatureKind::Call => {
+                emit_call_of(self, Callee::without_key(callee, None, name), arguments)
+            }
         };
         self.jump_with(join, &[returned]);
 
@@ -223,28 +234,33 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         tail: Tail<'_>,
     ) -> ValueId {
         let hir = self.file.hir;
-        let is_construct = matches!(hir[call].kind, ExprKind::New(_));
-        let written = hir[id].callee;
-        let callee = if is_construct {
-            let function = self.lower_expression(written);
-            Callee::without_key(function, None, self.file.find_callee_name(written))
+        let invocation = if matches!(hir[call].kind, ExprKind::New(_)) {
+            SignatureKind::Construct
         } else {
-            self.lower_callee(written, None, None)
+            SignatureKind::Call
+        };
+        let written = hir[id].callee;
+        let callee = match invocation {
+            SignatureKind::Construct => {
+                let function = self.lower_expression(written);
+                Callee::without_key(function, None, self.file.find_callee_name(written))
+            }
+            SignatureKind::Call => self.lower_callee(written, None, None),
         };
         let arguments = self.lower_arguments(hir.written_args(id));
         let known = self.file.list_known_functions(id);
-        let values = match &arguments {
-            Arguments::Values(values) if !known.is_empty() => values.clone(),
-            _ => return self.emit_ordinary(call, is_construct, callee, arguments, tail),
+        let (values, first) = match (&arguments, known.first()) {
+            (Arguments::Values(values), Some(first)) => (values.clone(), first),
+            _ => return self.emit_ordinary(call, invocation, callee, arguments, tail),
         };
         // An eval takes its first argument, and `Function` the body behind the parameters.
-        let is_script = known[0].is_script;
+        let is_script = first.kind == EvaluatingKind::IndirectEval;
         let split = match is_script {
             true => values.first().map(|text| (text, &[][..])),
             false => values.split_last(),
         };
         let Some((&body, parameters)) = split else {
-            return self.emit_ordinary(call, is_construct, callee, arguments, tail);
+            return self.emit_ordinary(call, invocation, callee, arguments, tail);
         };
         let function = self.emit_builtin_itself(match is_script {
             true => BuiltinId::Eval,
@@ -289,9 +305,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         .branch(is_known, Edge::to(same), Edge::to(other));
                     self.continue_in(same);
                 }
-                self.set_position(match is_construct {
-                    true => self.file.construct_position(call),
-                    false => self.file.call_position(hir[id]),
+                self.set_position(match invocation {
+                    SignatureKind::Construct => self.file.construct_position(call),
+                    SignatureKind::Call => self.file.call_position(hir[id]),
                 });
                 self.builder.check_evaluation(!is_script);
                 let mut value = self.lower_expression(evaluation.function);
@@ -307,7 +323,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
 
         self.continue_in(ordinary);
-        let made = self.emit_ordinary(call, is_construct, callee, arguments, Tail::No);
+        let made = self.emit_ordinary(call, invocation, callee, arguments, Tail::No);
         self.jump_with(join, &[made]);
         self.continue_in(join);
         result
@@ -316,15 +332,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn emit_ordinary(
         &mut self,
         call: ExprId,
-        is_construct: bool,
+        invocation: SignatureKind,
         callee: Callee,
         arguments: Arguments,
         tail: Tail<'_>,
     ) -> ValueId {
-        if is_construct {
-            self.emit_new_expression(call, callee, arguments)
-        } else {
-            self.emit_call_expression(call, callee, arguments, tail)
+        match invocation {
+            SignatureKind::Construct => self.emit_new_expression(call, callee, arguments),
+            SignatureKind::Call => self.emit_call_expression(call, callee, arguments, tail),
         }
     }
 }

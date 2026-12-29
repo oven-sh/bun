@@ -1,0 +1,2 @@
+[bun_lint]
+"tested_then_indexed:src/lint/js_plugin/host.rs" = 1

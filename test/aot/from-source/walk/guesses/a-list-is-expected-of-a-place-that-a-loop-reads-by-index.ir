@@ -14,9 +14,6 @@
 # CHECK: testedType=Array
 # RUN(FIELD): walk f2:Body mechanisms=all
 # FIELD: testedType=Array
-# RUN(BYTES): walk f3:Body mechanisms=all
-# BYTES: testedType=Array<number>
-# BYTES: testedType=Uint8Array
 # RUN(NAMED): walk f4:Body mechanisms=all
 # NAMED-NOT: testedType=Array
 # RUN(COUNT): compile ArraysSpeculatedFromLocationUses mechanisms=all

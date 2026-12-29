@@ -273,13 +273,20 @@ fn last_used_arg(func: Func) -> u32 {
 }
 
 /// ESLint's `isAfterLastUsedArg`, for a parameter `symbol` of `func`.
-fn is_after_last_used_arg<'a>(func: Func<'a>, symbol: Symbol<'a>) -> bool {
+fn is_after_last_used_arg<'a>(func: Func<'a>, symbol: Symbol<'a>, known: &mut LastUsedArg<'a>) -> bool {
     let first = symbol.declarations().filter_map(|def| match def {
         Declaration::Param(pat) => Some(pat.span().start),
         _ => None,
     });
-    first.min().is_none_or(|first| last_used_arg(func) <= first)
+    let last = match *known {
+        Some((of, last)) if of == func => last,
+        _ => known.insert((func, last_used_arg(func))).1,
+    };
+    first.min().is_none_or(|first| last <= first)
 }
+
+/// The latest result of [`last_used_arg`]: the parameters of a function are checked one after the other.
+type LastUsedArg<'a> = Option<(Func<'a>, u32)>;
 
 // ───────────────────────────── suggestions ─────────────────────────────
 
@@ -1005,7 +1012,7 @@ impl NoUnusedVars {
     pub fn unused_message_data(&self, kind: VariableType, file: &File) -> String {
         match self.description(kind) {
             (_, Some(pattern))
-                if file.language().has_no_foreign_config && pattern.source() == "^_" =>
+                if file.language().has_no_foreign_config() && pattern.source() == "^_" =>
             {
                 String::new()
             }
@@ -1058,7 +1065,7 @@ impl NoUnusedVars {
         is_defined_next_to_rest || variable.references().any(|it| has_rest_sibling(it.node()))
     }
 
-    fn check<'a>(&self, symbol: Symbol<'a>, cx: &Cx<'a, Self>) {
+    fn check<'a>(&self, symbol: Symbol<'a>, last_used_arg: &mut LastUsedArg<'a>, cx: &Cx<'a, Self>) {
         // Without `reportUsedIgnorePattern`, a used variable is never reported.
         if !self.report_used_ignore_pattern && is_obviously_used(symbol) {
             return;
@@ -1145,7 +1152,7 @@ impl NoUnusedVars {
         if self.args == Args::AfterUsed
             && let Declaration::Param(pat) = def
             && let Estree::Function(func) = Estree::Identifier(pat).parent()
-            && !is_after_last_used_arg(func, symbol)
+            && !is_after_last_used_arg(func, symbol, last_used_arg)
         {
             return;
         }
@@ -1178,7 +1185,7 @@ impl NoUnusedVars {
             .data("additional", self.unused_message_data(kind, cx.file()))
             .hint(self.hint(def, kind))
             .suggest_with(REMOVE_VAR, &[("varName", name.bytes())], |fixer| {
-                if !cx.language().has_no_foreign_config {
+                if !cx.language().has_no_foreign_config() {
                     return handle_fixes(fixer, variable, def, at);
                 }
                 let fix = handle_fixes(fixer, variable, def, at)
@@ -1297,8 +1304,9 @@ impl Rule for NoUnusedVars {
 
     // Runs at the end, like upstream, because other rules mark variables as used while they run.
     fn finish(&self, cx: &mut Cx<'_, Self>) {
+        let mut last_used_arg = None;
         for symbol in cx.file().symbols() {
-            self.check(symbol, cx);
+            self.check(symbol, &mut last_used_arg, cx);
         }
         if self.vars == Vars::All {
             self.check_global_comments(cx);

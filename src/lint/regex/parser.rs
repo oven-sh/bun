@@ -1,6 +1,9 @@
 //! `@eslint-community/regexpp`'s `RegExpParser`: builds the [`Ast`] from the validator's callbacks.
 
-use super::ast::{Ast, Data, EscapeSet, Flags, ModifierFlags, NodeData, NodeId, Reference, Run};
+use super::ast::{
+    Ast, Data, EdgeKind, EscapeSet, Flags, LookaroundKind, ModifierFlags, NodeData, NodeId,
+    Reference, Run, UnicodeProperty,
+};
 use super::validator::{self, Handler, Mode, Options, SyntaxError};
 use std::cell::OnceCell;
 
@@ -482,9 +485,9 @@ impl Handler for Builder<'_> {
         self.set_parent(element, id);
     }
 
-    fn on_lookaround_assertion_enter(&mut self, start: u32, behind: bool, negate: bool) {
+    fn on_lookaround_assertion_enter(&mut self, start: u32, kind: LookaroundKind, negate: bool) {
         self.open(start, |alternatives| Data::Lookaround {
-            behind,
+            kind,
             negate,
             alternatives,
         });
@@ -494,14 +497,14 @@ impl Handler for Builder<'_> {
         &mut self,
         _start: u32,
         end: u32,
-        _behind: bool,
+        _kind: LookaroundKind,
         _negate: bool,
     ) {
         self.close(end);
     }
 
-    fn on_edge_assertion(&mut self, start: u32, end: u32, at_end: bool) {
-        self.leaf(Data::Edge { end: at_end }, start, end);
+    fn on_edge_assertion(&mut self, start: u32, end: u32, kind: EdgeKind) {
+        self.leaf(Data::Edge(kind), start, end);
     }
 
     fn on_word_boundary_assertion(&mut self, start: u32, end: u32, negate: bool) {
@@ -520,23 +523,19 @@ impl Handler for Builder<'_> {
         &mut self,
         start: u32,
         end: u32,
-        key: &[u8],
-        value: Option<&[u8]>,
-        negate: bool,
-        strings: bool,
+        property: UnicodeProperty<'_>,
     ) {
-        let key = self.text(key);
-        let value = value.map_or(Run::NONE, |value| self.text(value));
-        self.leaf(
-            Data::Property {
-                key,
-                value,
+        let data = match property {
+            UnicodeProperty::OfCharacters { key, value, negate } => Data::Property {
+                key: self.text(key),
+                value: value.map_or(Run::NONE, |value| self.text(value)),
                 negate,
-                strings,
             },
-            start,
-            end,
-        );
+            UnicodeProperty::OfStrings { key } => Data::PropertyOfStrings {
+                key: self.text(key),
+            },
+        };
+        self.leaf(data, start, end);
     }
 
     fn on_character(&mut self, start: u32, end: u32, value: u32) {

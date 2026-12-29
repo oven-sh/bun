@@ -40,7 +40,7 @@ impl Rule for DefaultCase {
         }
         let is_excused = cx.file().comments_after(last_case).next_back().is_some_and(|comment| {
             let value = strings::trim_js_whitespace(comment.comment_value());
-            let is_oxlint = cx.language().is_oxlint;
+            let is_oxlint = cx.language().is_oxlint();
             match if is_oxlint { &self.oxlint_comment_pattern } else { &self.comment_pattern } {
                 Some(pattern) => pattern.test(value),
                 None => value.eq_ignore_ascii_case(b"no default"),

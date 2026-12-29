@@ -4,7 +4,7 @@ use crate::fold::{Constant, Decision};
 use crate::hir_from_data::DataValue;
 use crate::module_format::ModuleFormat;
 use crate::program::code_test_host::TEXT_LOADER;
-use crate::resolve::{EnclosingPackage, ExternalKind};
+use crate::resolve::{CaseSensitivity, EnclosingPackage, ExternalKind};
 
 const LARGE_STACK_BYTES: usize = 64 << 20;
 const NESTING_DEPTH: usize = 200_000;
@@ -75,7 +75,7 @@ fn file_without_module_syntax_is_module_by_decree() {
 #[test]
 fn declaration_tree_is_not_marked_as_module() {
     let session = Session::new();
-    let mut hir = hir::File::empty_in(session.arena(), &session);
+    let mut hir = hir::File::empty_in(session.arena());
     hir.kind = FileKind::Declaration;
     mark_as_module(&mut hir);
     assert!(!hir.has_module_syntax);
@@ -342,10 +342,18 @@ fn entry_point_loaded_with_other_loader_is_not_main_module() {
 }
 
 #[test]
+fn entry_point_imported_with_a_type_attribute_is_asked_at_run_time() {
+    let host = host_of(&[]);
+    let main_of = |path| main_answer(&host, &["/a.ts"], path, TEXT_LOADER);
+    assert_eq!(main_of("/a.ts"), None);
+    assert_eq!(main_of("/b.ts"), Some(false));
+}
+
+#[test]
 fn entry_point_spelling_follows_case_rule_of_host() {
     let sensitive = host_of(&[]);
     let insensitive = StatementsHost {
-        is_case_sensitive: false,
+        case_sensitivity: CaseSensitivity::Insensitive,
         ..host_of(&[])
     };
     let loader = HostLoader::default();

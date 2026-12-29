@@ -1,8 +1,9 @@
 use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use bun_core::env_var;
+pub use bun_core::TriState;
+use bun_core::{AtomicTriState, env_var};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
 use bun_semver as semver;
 
@@ -16,32 +17,13 @@ use bun_core::slice_to_nul;
 ///
 /// Since this field can be `Unknown`, it makes more sense to call `is_enabled`
 /// instead of processing this field directly.
-#[repr(u8)]
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum TriState {
-    Yes = 0,
-    No = 1,
-    Unknown = 2,
-}
-
-impl TriState {
-    #[inline]
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            0 => TriState::Yes,
-            1 => TriState::No,
-            _ => TriState::Unknown,
-        }
-    }
-}
-
-static ENABLED: AtomicU8 = AtomicU8::new(TriState::Unknown as u8);
+static ENABLED: AtomicTriState = AtomicTriState::unknown();
 
 fn enabled() -> TriState {
-    TriState::from_u8(ENABLED.load(Ordering::Relaxed))
+    ENABLED.load(Ordering::Relaxed)
 }
 pub fn set_enabled(v: TriState) {
-    ENABLED.store(v as u8, Ordering::Relaxed);
+    ENABLED.store(v, Ordering::Relaxed);
 }
 
 pub fn is_enabled() -> bool {
@@ -452,7 +434,7 @@ pub mod generate_header {
         fn detect_use_msgx_on_macos_15_6_or_later() -> bool {
             let parsed = semver::Version::parse_utf8(for_os().version);
             let version = parsed.version.min();
-            parsed.valid && (version.major, version.minor) >= (15, 6)
+            parsed.is_valid() && (version.major, version.minor) >= (15, 6)
         }
 
         #[unsafe(no_mangle)]

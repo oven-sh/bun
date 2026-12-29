@@ -403,8 +403,8 @@ impl<'a, 's> KnownSets<'a, 's> {
             return Source::Unknown;
         }
         match self.source_of(variable) {
-            source @ Source::Initializer(value) if value < read => source,
-            source @ Source::Element { walked, .. } if walked < read => source,
+            source @ Source::Initializer(value) if self.hir.ends_before(value, read) => source,
+            source @ Source::Element { walked, .. } if self.hir.ends_before(walked, read) => source,
             _ => Source::Unknown,
         }
     }

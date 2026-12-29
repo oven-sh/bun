@@ -46,7 +46,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { chmod, copyFile, cp, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -168,18 +168,13 @@ export const downloadRetry: RetryPolicy = {
  * Checks `prefetchDir/by-url/` first — on a CI image with a warm prefetch
  * cache the network is never touched for matching URLs.
  *
- * @param logPrefix Unused: under ninja, stream.ts already prefixes every line
- *   with the dep name.
  * @param retry Tests pass a schedule with no backoff to drive the full
  *   attempt count without sleeping through it.
  */
 export async function downloadWithRetry(
   url: string,
   dest: string,
-  logPrefix: string,
   retry: RetryPolicy = downloadRetry,
-  /** Gives the whole download up when it fires (an `AbortSignal.timeout`): for a caller that has a fallback. */
-  signal?: AbortSignal,
   /** What the file must hash to (lowercase hex). Other bytes never land at `dest`. */
   sha256?: string,
 ): Promise<void> {
@@ -213,7 +208,7 @@ export async function downloadWithRetry(
 
     const tmpPath = `${dest}.${process.pid}.partial`;
     try {
-      const res = await fetch(url, { headers: { "User-Agent": "bun-build-system" }, ...(signal ? { signal } : {}) });
+      const res = await fetch(url, { headers: { "User-Agent": "bun-build-system" } });
       if (!res.ok || res.body === null) {
         lastError = new BuildError(`HTTP ${res.status} ${res.statusText} for ${url}`);
         // 4xx is deterministic (bad URL, missing artifact) and won't succeed
@@ -279,6 +274,49 @@ export function checkSha256(file: string, expected: string): void {
 }
 
 /**
+ * The sha256 of what `sha256sum` prints for the files under `root`, sorted by path. Modes are left out: Windows has
+ * none. The `update-<name>.yml` workflows compute the same with `find`, `sort` and `sha256sum`.
+ */
+export function sha256OfTree(root: string): string {
+  const files = (directory: string): string[] =>
+    readdirSync(resolve(root, directory), { withFileTypes: true }).flatMap(entry => {
+      const path = directory + entry.name;
+      // A line break could spell out the lines of other files, and the rest is not unpacked the same everywhere.
+      assert(/^[ -[\]-~]+$/.test(path), `${JSON.stringify(path)} has a backslash or what is not printable ASCII in it`);
+      if (entry.isDirectory()) return files(`${path}/`);
+      assert(entry.isFile(), `${path} is neither a file nor a directory`);
+      return path;
+    });
+  const hash = createHash("sha256");
+  for (const path of files("").sort()) hash.update(`${sha256OfFile(resolve(root, path))}  ${path}\n`);
+  return hash.digest("hex");
+}
+
+export function githubArchiveUrl(repo: string, commit: string): string {
+  return `https://github.com/${repo}/archive/${commit}.tar.gz`;
+}
+
+/**
+ * Replaces `dest` by what the archive of a commit holds. If that is not the pinned files, the archive is deleted: its
+ * cache is shared with checkouts that do not check. GitHub makes the archive when it is asked for one and does not
+ * promise the same bytes each time, so the pin is of the files (`sha256OfTree`).
+ */
+export async function unpackGithubArchive(tarball: string, dest: string, sha256: string): Promise<void> {
+  await rm(dest, { recursive: true, force: true });
+  await mkdir(dest, { recursive: true });
+  await extractTarGz(tarball, dest);
+  try {
+    const actual = sha256OfTree(dest);
+    assert(actual === sha256, `${basename(tarball)}: the sha256 of its files is ${actual}, expected ${sha256}`, {
+      hint: "If you changed the commit, that is its pin. If not, find out why before changing the pin",
+    });
+  } catch (error) {
+    await rm(tarball, { force: true });
+    throw error;
+  }
+}
+
+/**
  * The sha256 that `sums` has for `url`. `sums` is a file in the format of `sha256sum`, whose names are the ends of
  * URLs (`<release tag>/<asset>`).
  */
@@ -314,11 +352,8 @@ export function prebuiltIsCurrent(tree: string, identity: string, sha256: string
  * have one: `<repo>-<commit>/`).
  *
  * `-m` sets extracted mtimes to NOW instead of the archive's stored mtimes.
- * This is CRITICAL for correct incremental builds: tarballs store commit-time
- * mtimes (e.g. 2023), so re-fetching at a new commit gives headers 2024-ish
- * mtimes — older than any .o we built yesterday. Downstream ninja staleness
- * checks miss the change entirely. With -m, everything extracted is "now",
- * so any .o built BEFORE this extraction is correctly stale.
+ * The build tells a changed file by its mtime and size, and two archives can
+ * store the same ones for different bytes.
  *
  * @param stripComponents How many top-level dirs to strip. 1 for github
  *   archives. 0 for tarballs that are already flat (e.g. prebuilt WebKit
@@ -415,7 +450,7 @@ function prebuiltDownloadError(name: string, url: string, cause: unknown): Error
  *
  * Generic mechanism for the `{ kind: "prebuilt" }` Source variant. Download a
  * tarball with pre-compiled libraries, extract to `dest/`, write `.identity`
- * stamp. On next fetch, if stamp matches, skip download (restat prunes).
+ * stamp. On next fetch, if stamp matches, skip download.
  *
  * Tarball layout assumption: single top-level directory. We extract to a
  * staging dir, hoist the single child into `dest/`. Matches GitHub release
@@ -442,8 +477,7 @@ export async function fetchPrebuilt(
 
   // ─── Short-circuit: already at this identity? ───
   if (prebuiltIsCurrent(dest, identity, sha256)) {
-    console.log(`up to date`);
-    return; // restat no-op
+    return;
   }
   if (existsSync(stampPath)) {
     const existing = readFileSync(stampPath, "utf8").trim();
@@ -469,7 +503,7 @@ export async function fetchPrebuilt(
   await mkdir(destParent, { recursive: true });
   const tarballPath = `${dest}${suffix}.tar.gz`;
   try {
-    await downloadWithRetry(url, tarballPath, name, downloadRetry, undefined, sha256);
+    await downloadWithRetry(url, tarballPath, downloadRetry, sha256);
   } catch (err) {
     throw prebuiltDownloadError(name, url, err);
   }

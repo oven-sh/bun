@@ -39,7 +39,7 @@ public:
         m_view = { reinterpret_cast<const char*>(output), span.size() };
     }
 
-    std::string_view view() const { return m_view; }
+    std::string_view view() const LIFETIME_BOUND { return m_view; }
 
 private:
     WTF::Vector<uint8_t, 64> m_buffer;

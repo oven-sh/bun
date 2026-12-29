@@ -53,10 +53,7 @@ extern "C" fn Bun__Process__getParentId() -> i32 {
     windows::parent_process_id().map_or(-1, |id| id as i32)
 }
 
-/// SAFETY: `bytes` is valid for reads of `len` bytes and is not mutated during the call.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: *const u8, len: usize) -> bool {
-    // SAFETY: fn contract.
-    let bytes = unsafe { bun_core::ffi::slice(bytes, len) };
-    bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes).is_ok()
+extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: bun_core::ffi::FfiSlice<'_>) -> bool {
+    bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes.as_slice()).is_ok()
 }

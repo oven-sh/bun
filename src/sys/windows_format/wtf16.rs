@@ -2,8 +2,7 @@
 
 use bun_core::WStr;
 use bun_core::strings::{
-    UNICODE_REPLACEMENT, encode_surrogate_pair, encode_wtf8_rune, u16_is_lead, u16_is_trail,
-    wtf8_codepoint_at,
+    UNICODE_REPLACEMENT, encode_surrogate_pair, encode_wtf8_rune, wtf8_codepoint_at,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,7 +15,6 @@ pub enum EncodeError {
 pub fn encode<'a>(text: &[u8], buf: &'a mut [u16]) -> Result<&'a WStr, EncodeError> {
     let mut offset = 0;
     let mut len = 0;
-    let mut previous_unit = 0;
     while let Some(&byte) = text.get(offset) {
         let (code_point, sequence_len) = match byte {
             1..0x80 => (u32::from(byte), 1),
@@ -27,10 +25,6 @@ pub fn encode<'a>(text: &[u8], buf: &'a mut [u16]) -> Result<&'a WStr, EncodeErr
             return Err(EncodeError::Malformed);
         }
         let unit = match u16::try_from(code_point) {
-            // WTF-8 encodes a surrogate pair as one four-byte sequence.
-            Ok(unit) if u16_is_trail(unit) && u16_is_lead(previous_unit) => {
-                return Err(EncodeError::Malformed);
-            }
             Ok(unit) => unit,
             Err(_) => {
                 let [lead, trail] = encode_surrogate_pair(code_point);
@@ -41,7 +35,6 @@ pub fn encode<'a>(text: &[u8], buf: &'a mut [u16]) -> Result<&'a WStr, EncodeErr
         };
         *buf.get_mut(len).ok_or(EncodeError::TooLong)? = unit;
         len += 1;
-        previous_unit = unit;
     }
     *buf.get_mut(len).ok_or(EncodeError::TooLong)? = 0;
     Ok(WStr::from_buf(buf, len))
@@ -110,6 +103,13 @@ mod tests {
                 assert_eq!(decode(units, short_buf), None);
             }
         }
+    }
+
+    #[test]
+    fn encode_accepts_a_pair_as_two_sequences() {
+        let mut encoded = [1; 4];
+        let result = encode(b"a\xED\xA0\xBD\xED\xB8\x80", &mut encoded);
+        assert_eq!(result.unwrap().as_slice(), [0x61, 0xD83D, 0xDE00]);
     }
 
     #[test]

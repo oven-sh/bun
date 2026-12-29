@@ -2,7 +2,7 @@ mod leaf_test;
 mod tested_field;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::SymbolId;
+use bun_sema::bind::{Binding, SymbolId};
 use bun_sema::hir::{BinOp, ExprId, ExprKind, UnOp};
 use smallvec::SmallVec;
 
@@ -215,7 +215,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if_true: BlockId,
         if_false: BlockId,
     ) {
-        self.lower_taken_value_for_effect(callee);
+        let file = &*self.file;
+        let is_array_of_global = match file.hir[file.skip_type_syntax(callee)].kind {
+            ExprKind::Dot { obj, .. } => {
+                let object = file.skip_type_syntax(obj);
+                matches!(file.hir[object].kind, ExprKind::Ident(_))
+                    && file.bound.binding(object) == Binding::Free
+            }
+            _ => false,
+        };
+        if !is_array_of_global {
+            self.lower_taken_value_for_effect(callee);
+        }
         let value = self.read_local(local);
         self.set_position(self.file.hir[call].pos);
         let is_list = self.split_on_type(value, TypeTable::ARRAY);
@@ -266,13 +277,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     Some(late) if !lowering.reads_only_variables(operand) => late.block,
                     _ => if_true,
                 };
-                for &operand in leading {
+                let tested_later = self.find_locals_tested_as_objects_later(op, &operands);
+                for (&operand, tested) in leading.iter().zip(tested_later) {
                     let next = self.create_block();
                     let (on_true, on_false) = if op == BinOp::And {
                         (next, if_false)
                     } else {
                         (target_of_true(self, operand), next)
                     };
+                    if let Some(local) = tested {
+                        let if_not_object = if op == BinOp::And { on_false } else { on_true };
+                        self.set_position(hir[operand].pos);
+                        self.leave_unless_object(local, if_not_object);
+                    }
                     self.lower_condition(operand, on_true, on_false);
                     self.continue_in(next);
                 }
@@ -329,6 +346,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn leave_unless_object(&mut self, local: SymbolId, if_not_object: BlockId) {
+        let value = self.read_local(local);
+        let split = self.split_on_type(value, TypeTable::OBJECT);
+        let on_object = self.create_block();
+        self.finish_split_of_local(split, local, value, on_object, if_not_object);
+        self.continue_in(on_object);
+    }
+
     fn lower_truthiness(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {
         let value = self.lower_expression(expression);
         let field = self.find_field_of_union(expression);
@@ -361,7 +386,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_leaf_test(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {
-        match self.classify_test(expression) {
+        if let Some(answer) = self.find_answer_of_case(expression) {
+            self.jump(if answer { if_true } else { if_false });
+            return;
+        }
+        match self.classify_test_here(expression) {
             LeafTest::Truthiness => self.lower_truthiness(expression, if_true, if_false),
             LeafTest::Type {
                 operand,

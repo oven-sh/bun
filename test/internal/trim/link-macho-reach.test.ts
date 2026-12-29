@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import {
   addOne,
   asCStrings,
@@ -25,7 +25,8 @@ import {
   start,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 if (!canLink) skipNotice("link-macho-reach.test.ts", linkSkipReason);
 

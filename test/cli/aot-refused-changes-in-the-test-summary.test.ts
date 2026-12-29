@@ -91,7 +91,7 @@ test.skipIf(!!unsupported).each([
     const lines = output.split("\n");
     const heading = lines.findIndex(line => line.includes("read-only built-ins"));
     expect(lines[heading]).toBe(
-      "9 writes to read-only built-ins failed during this run, caught or not. Code that continued after one may have left its work half done:",
+      "9 writes to read-only built-ins failed during this run, even where the error was caught. Code that continued after one may have left its work half done:",
     );
     // Workers end their files in any order.
     expect(

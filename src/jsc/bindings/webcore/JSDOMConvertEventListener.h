@@ -43,8 +43,7 @@ template<typename T> struct Converter<IDLEventListener<T>> : DefaultConverter<ID
             return nullptr;
         }
 
-        bool isAttribute = false;
-        return T::create(*asObject(value), thisObject, isAttribute, currentWorld(lexicalGlobalObject));
+        return T::create(*asObject(value), thisObject, currentWorld(lexicalGlobalObject));
     }
 };
 

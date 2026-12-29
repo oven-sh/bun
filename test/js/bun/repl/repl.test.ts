@@ -661,6 +661,40 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test("import source binds the WebAssembly.Module of a file and does not evaluate a module that has none", async () => {
+      using dir = tempDir("repl-import-source", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.__depRan = (globalThis.__depRan ?? 0) + 1; export default "dep";`,
+      });
+      const url = (name: string) => JSON.stringify(Bun.pathToFileURL(path.join(String(dir), name)).href);
+      const { outputs, stderr, exitCode } = await runRepl([
+        `import source w from ${url("add.wasm")}`,
+        "[w instanceof WebAssembly.Module, new WebAssembly.Instance(w).exports.add(2, 3)]",
+        `w === await import.source(${url("add.wasm")})`,
+        `import source s from ${url("dep.mjs")}`,
+        "globalThis.__depRan",
+        // An evaluation phase import of the same module runs it, once.
+        `import d from ${url("dep.mjs")}`,
+        `import again from ${url("dep.mjs")}`,
+        "[d, again, globalThis.__depRan]",
+        ".exit",
+      ]);
+      expect(outputs).toEqual([
+        // The binding, which the next line looks at.
+        expect.any(String),
+        "[ true, 5 ]",
+        "true",
+        expect.stringMatching(/^SyntaxError: .*\n code: "ERR_SOURCE_PHASE_NOT_DEFINED"/),
+        "undefined",
+        '"dep"',
+        '"dep"',
+        '[ "dep", "dep", 1 ]',
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("require", () => {
@@ -1123,6 +1157,21 @@ describe.todoIf(isWindows).concurrent("Bun REPL (Terminal)", () => {
       send("\x04"); // Ctrl+D
       expect(await proc.exited).toBe(0);
     });
+  });
+
+  test.skipIf(isWindows)("SIGINT interrupts an await when nothing else wakes the event loop", async () => {
+    await withTerminalRepl(
+      async ({ send, waitFor, proc }) => {
+        // Printed from inside the wait, and not part of the echo.
+        send("setTimeout(() => console.log('wait' + 'ing'), 1); await Bun.sleep(600_000)\n");
+        await waitFor("waiting");
+        proc.kill("SIGINT");
+        await waitFor(/\u276f|> /);
+        send("'still ' + 'usable'\n");
+        await waitFor("still usable");
+      },
+      { env: { BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" } },
+    );
   });
 
   test("require works in terminal", async () => {
@@ -2028,6 +2077,40 @@ describe.concurrent("--interactive", () => {
       expect(stdout).toContain("Welcome to Bun");
       expect(stdout + stderr).toMatch(/SyntaxError/);
       expect(exitCode).toBe(1);
+    },
+    interactiveTimeout,
+  );
+
+  // The REPL's import callback loads at the phase of the call, and a package name resolves from the working directory. A WebAssembly.Module is no vm.Module, which is what node:vm wants from a callback.
+  test(
+    "import.defer() gives a deferred namespace, and import.source() runs the loader",
+    async () => {
+      using dir = tempDir("interactive-import-phases", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.depRan = (globalThis.depRan ?? 0) + 1; export const value = 1;`,
+        "node_modules/pkg/package.json": `{ "name": "pkg", "type": "module", "main": "index.js" }`,
+        "node_modules/pkg/index.js": `export const value = "from pkg";`,
+      });
+      // The REPL's own parser for top-level await does not know the calls yet, as in Node.js, so they are in a line without await.
+      const { stdout, stderr, exitCode } = await runInteractive(
+        [],
+        [
+          `globalThis.results = Promise.all([` +
+            `import.defer("./dep.mjs").then(ns => [Object.prototype.toString.call(ns), globalThis.depRan, ns.value, globalThis.depRan]), ` +
+            `import.source("./missing.wasm").catch(error => error.code), ` +
+            `import.source("./add.wasm").catch(error => error.code), ` +
+            `import.defer("pkg").then(ns => ns.value, error => error.code)]); 0`,
+          `JSON.stringify(await globalThis.results)`,
+          "",
+        ].join("\n"),
+        { cwd: String(dir) },
+      );
+      expect(stdout).toContain(
+        `> '[["[object Deferred Module]",null,1,1],"ERR_MODULE_NOT_FOUND","ERR_VM_MODULE_NOT_MODULE","from pkg"]'\n`,
+      );
+      expect(stderr).not.toContain("error");
+      expect(exitCode).toBe(0);
     },
     interactiveTimeout,
   );

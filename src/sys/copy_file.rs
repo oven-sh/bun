@@ -331,7 +331,7 @@ pub(crate) fn copy_file_range(
         && !copy_file_state.contains(LinuxCopyFileState::HAS_COPY_FILE_RANGE_FAILED)
     {
         loop {
-            let rc = crate::linux::copy_file_range(in_, None, out, None, len, flags);
+            let rc = crate::linux::copy_file_range(in_, out, None, len, flags);
             crate::syslog!("copy_file_range({}, {}, {}) = {}", in_, out, len, rc);
             match crate::get_errno(rc) {
                 E::SUCCESS => return Ok(rc as usize),

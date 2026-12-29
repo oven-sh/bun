@@ -12,11 +12,11 @@ await using server = http.createServer((req, res) => {
   res.end();
 });
 
-await once(server.listen(0, "localhost"), "listening");
+await once(server.listen(0, "127.0.0.1"), "listening");
 const { promise, resolve } = Promise.withResolvers();
 
 {
-  const response = http.request(`http://localhost:${(server.address() as AddressInfo).port}`, resolve);
+  const response = http.request(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, resolve);
   response.setHeader("x-number", 30);
   response.appendHeader("x-number-2", 40 as any);
   response.end();

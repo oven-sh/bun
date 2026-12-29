@@ -1,13 +1,6 @@
 // When `stdin: "pipe"` is passed to Bun.spawn and the `.stdin` getter is
 // never read, the stdin pipe fd should still be closed when the child
 // exits — not deferred to GC.
-//
-// Root cause: `Writable.init()` wrote `subprocess.weak_file_sink_stdin_ptr`,
-// `subprocess.ref()`, and `subprocess.flags.*` while being called as a field
-// initializer inside the `subprocess.* = Subprocess{ ... }` aggregate, so
-// those writes were immediately clobbered by the rest of the literal
-// (including `weak_file_sink_stdin_ptr`'s default of `null`). `onProcessExit`
-// then found no pipe to close and the fd lived until Subprocess finalization.
 
 import { fileSinkInternals } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
@@ -46,7 +39,7 @@ test.skipIf(!isPosix)("stdin: 'pipe' fd is closed on child exit without reading 
   // fd closes go through bun.Async.Closer on POSIX; give the close thread
   // a moment — but do NOT invoke GC, since the bug was that cleanup only
   // happened via Subprocess finalization.
-  for (let i = 0; i < 20 && countOpenFds() - baseline > N / 4; i++) await Bun.sleep(20);
+  for (let i = 0; i < 100 && countOpenFds() - baseline >= N / 4; i++) await Bun.sleep(20);
 
   const afterExit = countOpenFds() - baseline;
 

@@ -104,9 +104,9 @@ struct AnsiRenderer<'a> {
     block_stack: Vec<BlockContext>,
     /// Number of Quote entries currently in block_stack. Kept in sync with
     /// push/pop so per-line indentation doesn't rescan the whole stack.
-    quote_depth: u32,
+    quote_depth: usize,
     /// Sum of `indent` over the non-Quote entries currently in block_stack.
-    list_indent_cols: u32,
+    list_indent_cols: usize,
     /// Currently open span styles (bit flags).
     span_flags: u32,
     /// The outermost open link span, if we're inside one.
@@ -123,7 +123,7 @@ struct AnsiRenderer<'a> {
     /// Active paragraph-level wrapping column usage. Tracks visible chars
     /// written on the current line so word wrapping works inside headings
     /// and paragraphs.
-    col: u32,
+    col: usize,
     /// The last space that paragraph flow wrote, if the line can still be
     /// broken there.
     soft_break: Option<SoftBreak>,
@@ -163,7 +163,7 @@ struct SoftBreak {
     /// Index of the space in `out`.
     at: usize,
     /// `col` after the space.
-    col: u32,
+    col: usize,
     /// The styles that were open at the space.
     span_flags: u32,
     in_link: bool,
@@ -183,7 +183,7 @@ struct BlockContext {
     /// 0-based index of the current child (for numbered lists)
     index: u32,
     /// Indent (in characters) added by this block.
-    indent: u32,
+    indent: usize,
 }
 
 impl Default for BlockContext {
@@ -227,7 +227,7 @@ const SPAN_CODE: u32 = 1 << 4;
 /// with the nesting depth — a document of pathologically nested lists or
 /// quotes (e.g. `- - - - …` repeated thousands of times) would otherwise
 /// produce output quadratic in the input size.
-const MAX_INDENT_COLS: u32 = 128;
+const MAX_INDENT_COLS: usize = 128;
 
 struct InlineStyle {
     flag: u32,
@@ -236,31 +236,26 @@ struct InlineStyle {
 }
 
 impl InlineStyle {
-    fn of(span_type: SpanType) -> Option<InlineStyle> {
-        match span_type {
-            SpanType::Em => Some(InlineStyle {
-                flag: SPAN_EM,
-                on: ansi_b::ITALIC,
-                off: b"\x1b[23m",
-            }),
-            SpanType::Strong => Some(InlineStyle {
-                flag: SPAN_STRONG,
-                on: ansi_b::BOLD,
-                off: b"\x1b[22m",
-            }),
-            SpanType::U => Some(InlineStyle {
-                flag: SPAN_U,
-                on: ansi_b::UNDERLINE,
-                off: b"\x1b[24m",
-            }),
-            SpanType::Del => Some(InlineStyle {
-                flag: SPAN_DEL,
-                on: ansi_b::STRIKETHROUGH,
-                off: b"\x1b[29m",
-            }),
-            _ => None,
-        }
-    }
+    const EM: InlineStyle = InlineStyle {
+        flag: SPAN_EM,
+        on: ansi_b::ITALIC,
+        off: b"\x1b[23m",
+    };
+    const STRONG: InlineStyle = InlineStyle {
+        flag: SPAN_STRONG,
+        on: ansi_b::BOLD,
+        off: b"\x1b[22m",
+    };
+    const U: InlineStyle = InlineStyle {
+        flag: SPAN_U,
+        on: ansi_b::UNDERLINE,
+        off: b"\x1b[24m",
+    };
+    const DEL: InlineStyle = InlineStyle {
+        flag: SPAN_DEL,
+        on: ansi_b::STRIKETHROUGH,
+        off: b"\x1b[29m",
+    };
 }
 
 impl<'a> AnsiRenderer<'a> {
@@ -395,7 +390,7 @@ impl<'a> AnsiRenderer<'a> {
                 self.write_styled(ansi_b::RESET, b"");
                 // Wrapped continuation lines need to land under the item's
                 // content (past the marker), so record the marker width.
-                entry.indent = u32::try_from(visible_width(glyph)).expect("int cast");
+                entry.indent = visible_width(glyph);
                 self.push_block(entry);
             }
             BlockType::Hr => {
@@ -406,14 +401,14 @@ impl<'a> AnsiRenderer<'a> {
                 // Subtract the indent that writeIndent() just emitted so
                 // a rule inside a blockquote / list item doesn't overflow.
                 let indent_cols = self.current_indent();
-                let width: u32 = if self.theme.columns == 0 {
-                    60u32.saturating_sub(indent_cols)
+                let width: usize = if self.theme.columns == 0 {
+                    60usize.saturating_sub(indent_cols)
                 } else {
-                    u32::from(self.theme.columns)
+                    usize::from(self.theme.columns)
                         .min(60)
                         .saturating_sub(indent_cols)
                 };
-                let mut i: u32 = 0;
+                let mut i: usize = 0;
                 let dash: &[u8] = if self.theme.colors {
                     "─".as_bytes()
                 } else {
@@ -442,7 +437,7 @@ impl<'a> AnsiRenderer<'a> {
                 self.code_fenced = (flags & types::BLOCK_FENCED_CODE) != 0;
                 self.code_buf.clear();
                 if self.code_fenced {
-                    self.code_lang = extract_language(self.src_text, data);
+                    self.code_lang = helpers::extract_language(self.src_text, data);
                 } else {
                     self.code_lang = b"";
                 }
@@ -554,13 +549,26 @@ impl<'a> AnsiRenderer<'a> {
     // Span rendering
     // ========================================
 
+    fn enter_style(&mut self, style: &InlineStyle) {
+        self.span_flags |= style.flag;
+        self.write_styled(style.on, b"");
+    }
+
+    fn leave_style(&mut self, style: &InlineStyle) {
+        self.span_flags &= !style.flag;
+        self.write_styled(style.off, b"");
+        // An off-code can turn off a heading's own bold/italic.
+        if self.heading_level > 0 {
+            self.reapply_styles();
+        }
+    }
+
     pub(crate) fn enter_span(&mut self, span_type: SpanType, detail: SpanDetail) {
         match span_type {
-            SpanType::Em | SpanType::Strong | SpanType::U | SpanType::Del => {
-                let s = InlineStyle::of(span_type).unwrap();
-                self.span_flags |= s.flag;
-                self.write_styled(s.on, b"");
-            }
+            SpanType::Em => self.enter_style(&InlineStyle::EM),
+            SpanType::Strong => self.enter_style(&InlineStyle::STRONG),
+            SpanType::U => self.enter_style(&InlineStyle::U),
+            SpanType::Del => self.enter_style(&InlineStyle::DEL),
             SpanType::Code => {
                 self.span_flags |= SPAN_CODE;
                 // Inline code: faint background + surround padding.
@@ -613,16 +621,10 @@ impl<'a> AnsiRenderer<'a> {
 
     pub(crate) fn leave_span(&mut self, span_type: SpanType) {
         match span_type {
-            SpanType::Em | SpanType::Strong | SpanType::U | SpanType::Del => {
-                let s = InlineStyle::of(span_type).unwrap();
-                self.span_flags &= !s.flag;
-                self.write_styled(s.off, b"");
-                // An off-code can turn off a heading's own bold/italic —
-                // reapply if we're inside a heading buffer.
-                if self.heading_level > 0 {
-                    self.reapply_styles();
-                }
-            }
+            SpanType::Em => self.leave_style(&InlineStyle::EM),
+            SpanType::Strong => self.leave_style(&InlineStyle::STRONG),
+            SpanType::U => self.leave_style(&InlineStyle::U),
+            SpanType::Del => self.leave_style(&InlineStyle::DEL),
             SpanType::Code => {
                 self.span_flags &= !SPAN_CODE;
                 // Restore default fg+bg without touching bold/italic/etc.
@@ -668,17 +670,16 @@ impl<'a> AnsiRenderer<'a> {
                     self.image_depth -= 1;
                 }
             }
-            SpanType::Wikilink | SpanType::Latexmath | SpanType::LatexmathDisplay => {
-                self.write_no_wrap(match span_type {
-                    SpanType::Wikilink => b"]]",
-                    SpanType::Latexmath => b"$",
-                    SpanType::LatexmathDisplay => b"$$",
-                    _ => unreachable!(),
-                });
-                self.write_styled(b"\x1b[39m", b"");
-                self.reapply_styles();
-            }
+            SpanType::Wikilink => self.leave_delimited_span(b"]]"),
+            SpanType::Latexmath => self.leave_delimited_span(b"$"),
+            SpanType::LatexmathDisplay => self.leave_delimited_span(b"$$"),
         }
+    }
+
+    fn leave_delimited_span(&mut self, closer: &[u8]) {
+        self.write_no_wrap(closer);
+        self.write_styled(b"\x1b[39m", b"");
+        self.reapply_styles();
     }
 
     // ========================================
@@ -773,7 +774,7 @@ impl<'a> AnsiRenderer<'a> {
             return;
         }
         let indent = self.current_indent();
-        let max = u32::from(self.theme.columns);
+        let max = usize::from(self.theme.columns);
         let mut i: usize = 0;
         while i < data.len() {
             let c = data[i];
@@ -807,7 +808,7 @@ impl<'a> AnsiRenderer<'a> {
             let word = &data[i..j];
             let word_width = visible_width(word);
             let avail = max.saturating_sub(indent);
-            if avail > 0 && word_width > avail as usize {
+            if avail > 0 && word_width > avail {
                 // Word can never fit on a fresh line — hard-break from
                 // wherever the cursor is so we don't waste the tail of
                 // the current line.
@@ -818,14 +819,14 @@ impl<'a> AnsiRenderer<'a> {
                         self.wrap_break();
                         continue;
                     }
-                    let mut cut = visible_index_at(rest, r as usize);
+                    let mut cut = visible_index_at(rest, r);
                     if cut == 0 {
                         cut = rest.len().min(usize::from(
                             strings::wtf8_byte_sequence_length_with_invalid(rest[0]),
                         ));
                     }
                     self.write_raw(&rest[0..cut]);
-                    self.col += u32::try_from(visible_width(&rest[0..cut])).expect("int cast");
+                    self.col += visible_width(&rest[0..cut]);
                     self.last_was_newline = false;
                     rest = &rest[cut..];
                     if !rest.is_empty() {
@@ -833,14 +834,11 @@ impl<'a> AnsiRenderer<'a> {
                     }
                 }
             } else {
-                if self.col != 0
-                    && self.col as usize + word_width > max as usize
-                    && self.col > indent
-                {
+                if self.col != 0 && self.col + word_width > max && self.col > indent {
                     self.break_before(word_width);
                 }
                 self.write_raw(word);
-                self.col += u32::try_from(word_width).expect("int cast");
+                self.col += word_width;
                 self.last_was_newline = word.is_empty();
             }
             i = j;
@@ -862,9 +860,9 @@ impl<'a> AnsiRenderer<'a> {
                 // line; if it's wider than that it will hard-break, so
                 // emit the space and let the break start mid-line.
                 if self.col != 0
-                    && self.col as usize + 1 + next_word_width > max as usize
+                    && self.col + 1 + next_word_width > max
                     && self.col > indent
-                    && next_word_width <= next_avail as usize
+                    && next_word_width <= next_avail
                 {
                     self.write_raw(b"\n");
                     self.last_was_newline = true;
@@ -959,9 +957,9 @@ impl<'a> AnsiRenderer<'a> {
         if in_main_flow && self.theme.columns > 0 && !text_.is_empty() {
             let tw = visible_width(text_);
             if tw > 0 {
-                let max = u32::from(self.theme.columns);
+                let max = usize::from(self.theme.columns);
                 let indent = self.current_indent();
-                if self.col > indent && self.col as usize + tw > max as usize {
+                if self.col > indent && self.col + tw > max {
                     self.break_before(tw);
                 }
             }
@@ -979,10 +977,10 @@ impl<'a> AnsiRenderer<'a> {
             return;
         }
 
-        let max = u32::from(self.theme.columns);
+        let max = usize::from(self.theme.columns);
         if max == 0 {
             self.emit_inline(text_);
-            self.col += u32::try_from(visible_width(text_)).expect("int cast");
+            self.col += visible_width(text_);
             self.last_was_newline = false;
             return;
         }
@@ -995,17 +993,17 @@ impl<'a> AnsiRenderer<'a> {
                     // Pathological: indent >= columns. Emit as-is to
                     // avoid an infinite loop.
                     self.emit_inline(rest);
-                    self.col += u32::try_from(visible_width(rest)).expect("int cast");
+                    self.col += visible_width(rest);
                     self.last_was_newline = false;
                     return;
                 }
                 self.wrap_break();
                 continue;
             }
-            let cut = visible_index_at(rest, room as usize);
+            let cut = visible_index_at(rest, room);
             if cut == rest.len() {
                 self.emit_inline(rest);
-                self.col += u32::try_from(visible_width(rest)).expect("int cast");
+                self.col += visible_width(rest);
                 self.last_was_newline = false;
                 return;
             }
@@ -1025,7 +1023,7 @@ impl<'a> AnsiRenderer<'a> {
                         adv
                     };
                     self.emit_inline(&rest[0..one]);
-                    self.col += u32::try_from(visible_width(&rest[0..one])).expect("int cast");
+                    self.col += visible_width(&rest[0..one]);
                     self.last_was_newline = false;
                     rest = &rest[one..];
                     if !rest.is_empty() {
@@ -1037,7 +1035,7 @@ impl<'a> AnsiRenderer<'a> {
                 continue;
             }
             self.emit_inline(&rest[0..cut]);
-            self.col += u32::try_from(visible_width(&rest[0..cut])).expect("int cast");
+            self.col += visible_width(&rest[0..cut]);
             self.last_was_newline = false;
             rest = &rest[cut..];
             self.wrap_break();
@@ -1049,11 +1047,11 @@ impl<'a> AnsiRenderer<'a> {
     /// followed by a link), so the break goes to the last space of the
     /// line, and what was written after it moves down with the word.
     fn break_before(&mut self, width: usize) {
-        let room = u32::from(self.theme.columns).saturating_sub(self.current_indent());
+        let room = usize::from(self.theme.columns).saturating_sub(self.current_indent());
         let found = self.soft_break.take().and_then(|it| {
             let since = self.out.list.get(it.at..)?;
             let moved_cols = self.col.checked_sub(it.col)?;
-            let fits = moved_cols == 0 || moved_cols as usize + width <= room as usize;
+            let fits = moved_cols == 0 || moved_cols + width <= room;
             (since.first() == Some(&b' ') && !strings::contains_char(since, b'\n') && fits)
                 .then_some((it, since.len() - 1, moved_cols))
         });
@@ -1118,7 +1116,7 @@ impl<'a> AnsiRenderer<'a> {
         self.emit_inline(text_);
         if !self.in_cell && self.heading_level == 0 && !self.in_code_block && self.image_depth == 0
         {
-            self.col += u32::try_from(visible_width(text_)).expect("int cast");
+            self.col += visible_width(text_);
             self.last_was_newline = false;
         }
     }
@@ -1209,7 +1207,7 @@ impl<'a> AnsiRenderer<'a> {
     /// capped at MAX_INDENT_COLS visible columns total. writeIndent and
     /// currentIndent must agree on these numbers so the wrap math matches
     /// what was actually emitted.
-    fn indent_counts(&self) -> (u32, u32) {
+    fn indent_counts(&self) -> (usize, usize) {
         let quote_bars = self.quote_depth.min(MAX_INDENT_COLS / 2);
         let other_indent = self.list_indent_cols.min(MAX_INDENT_COLS - quote_bars * 2);
         (quote_bars, other_indent)
@@ -1229,7 +1227,7 @@ impl<'a> AnsiRenderer<'a> {
         if self.theme.colors && quote_bars > 0 {
             self.out.write(b"\x1b[38;5;242m");
         }
-        let mut i: u32 = 0;
+        let mut i: usize = 0;
         while i < quote_bars {
             self.out.write(bar);
             self.col += 2;
@@ -1241,7 +1239,7 @@ impl<'a> AnsiRenderer<'a> {
             self.out.write(b"\x1b[39m");
             self.reapply_styles();
         }
-        let mut j: u32 = 0;
+        let mut j: usize = 0;
         while j < other_indent {
             self.out.write(b" ");
             self.col += 1;
@@ -1249,7 +1247,7 @@ impl<'a> AnsiRenderer<'a> {
         }
     }
 
-    fn current_indent(&self) -> u32 {
+    fn current_indent(&self) -> usize {
         let (quote_bars, other_indent) = self.indent_counts();
         quote_bars * 2 + other_indent
     }
@@ -1269,7 +1267,7 @@ impl<'a> AnsiRenderer<'a> {
             i += 1;
         }
         if start < data.len() {
-            self.col += u32::try_from(visible_width(&data[start..])).expect("int cast");
+            self.col += visible_width(&data[start..]);
             self.last_was_newline = false;
         }
     }
@@ -1290,7 +1288,7 @@ impl<'a> AnsiRenderer<'a> {
         if self.theme.colors {
             self.out.write(b"\x1b[38;5;242m");
         }
-        let mut i: u32 = 0;
+        let mut i: usize = 0;
         while i < quote_bars {
             self.out.write(bar);
             self.col += 1;
@@ -1329,7 +1327,7 @@ impl<'a> AnsiRenderer<'a> {
                 self.blank_emitted = true;
             } else if items.len() == 1 && items[0] == b'\n' {
                 // single newline — don't add another
-            } else if items.len() >= 1 && items[items.len() - 1] != b'\n' {
+            } else if items.last().is_some_and(|&it| it != b'\n') {
                 self.write_quote_bars();
                 self.out.write_byte(b'\n');
                 self.col = 0;
@@ -1396,7 +1394,7 @@ impl<'a> AnsiRenderer<'a> {
             let width = if self.theme.columns == 0 {
                 text_w
             } else {
-                text_w.min((self.theme.columns as usize).saturating_sub(indent_cols as usize))
+                text_w.min((self.theme.columns as usize).saturating_sub(indent_cols))
             };
             if self.theme.colors {
                 self.out.write(ansi_b::DIM);
@@ -1436,10 +1434,9 @@ impl<'a> AnsiRenderer<'a> {
         // don't alias it.
         let src = core::mem::take(&mut self.code_buf);
         // Strip exactly one trailing newline (parser adds one).
-        let body: &[u8] = if !src.is_empty() && src[src.len() - 1] == b'\n' {
-            &src[0..src.len() - 1]
-        } else {
-            &src
+        let body = match &src[..] {
+            [rest @ .., b'\n'] => rest,
+            all => all,
         };
 
         let top_border: &[u8] = if self.theme.colors {
@@ -1591,7 +1588,7 @@ impl<'a> AnsiRenderer<'a> {
         // leading `│` and the current indent.
         if self.theme.columns > 0 {
             let indent = self.current_indent();
-            let mut total: usize = indent as usize + 1;
+            let mut total: usize = indent + 1;
             for w in &widths {
                 total += w + 3;
             }
@@ -1902,7 +1899,7 @@ impl<'a> AnsiRenderer<'a> {
         let saved_depth = self.image_depth;
         self.image_depth = 0;
 
-        let has_src = src.as_deref().is_some_and(|s| !s.is_empty());
+        let nonempty_src = src.as_deref().filter(|s| !s.is_empty());
 
         // Kitty Graphics Protocol path: for local files, emit an APC
         // sequence that tells the terminal to read the file directly
@@ -1917,8 +1914,11 @@ impl<'a> AnsiRenderer<'a> {
         // blowing up the column / underline size. Images in cells
         // always fall back to alt-text rendering.
         let kitty_allowed = !self.in_cell && self.heading_level == 0;
-        if kitty_allowed && self.theme.colors && self.theme.kitty_graphics && has_src {
-            let s = src.as_deref().unwrap();
+        if kitty_allowed
+            && self.theme.colors
+            && self.theme.kitty_graphics
+            && let Some(s) = nonempty_src
+        {
             // data:image/png;base64,... → transmit payload directly via
             // t=d so no temp file needs to live on disk. Other data:
             // formats (jpeg/gif/webp) don't map to a Kitty format code
@@ -1969,14 +1969,15 @@ impl<'a> AnsiRenderer<'a> {
         // Also skip when we're inside an enclosing link span
         // (`[![alt](img)](url)`) — emitting our own OSC 8 would overwrite
         // the outer link destination for subsequent text on that line.
-        let link_ok = self.theme.colors
-            && self.theme.hyperlinks
-            && has_src
-            && self.link.is_none()
-            && !src.as_deref().unwrap().starts_with(b"data:");
-        if link_ok {
+        let href = nonempty_src.filter(|s| {
+            self.theme.colors
+                && self.theme.hyperlinks
+                && self.link.is_none()
+                && !s.starts_with(b"data:")
+        });
+        if let Some(href) = href {
             self.write_raw_no_color(b"\x1b]8;;");
-            self.write_raw_no_color(src.as_deref().unwrap());
+            self.write_raw_no_color(href);
             self.write_raw_no_color(b"\x1b\\");
         }
         let img_marker: &[u8] = if self.theme.colors {
@@ -2002,7 +2003,7 @@ impl<'a> AnsiRenderer<'a> {
         }
         self.write_styled(ansi_b::RESET, b"");
         self.reapply_styles();
-        if link_ok {
+        if href.is_some() {
             self.write_raw_no_color(b"\x1b]8;;\x1b\\");
         }
 
@@ -2169,19 +2170,10 @@ impl<'s> CellAnsiState<'s> {
                     // empty URL component.
                     let body = &seq[4..]; // after "\x1b]8;"
                     // Strip terminator off the end for URL extraction.
-                    let body_end: usize = 'blk: {
-                        if body.len() >= 2
-                            && body[body.len() - 2] == 0x1b
-                            && body[body.len() - 1] == b'\\'
-                        {
-                            break 'blk body.len() - 2;
-                        }
-                        if body.len() >= 1 && body[body.len() - 1] == 0x07 {
-                            break 'blk body.len() - 1;
-                        }
-                        break 'blk body.len();
+                    let body_stripped = match body {
+                        [rest @ .., 0x1b, b'\\'] | [rest @ .., 0x07] => rest,
+                        _ => body,
                     };
-                    let body_stripped = &body[0..body_end];
                     if let Some(semi) = strings::index_of_char(body_stripped, b';') {
                         let url = &body_stripped[semi as usize + 1..];
                         if url.is_empty() {
@@ -2441,30 +2433,12 @@ fn is_js_lang(lang: &[u8]) -> bool {
     false
 }
 
-fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
-    let mut lang_end: u32 = info_beg;
-    while (lang_end as usize) < src_text.len() {
-        let c = src_text[lang_end as usize];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break;
-        }
-        lang_end += 1;
-    }
-    if lang_end > info_beg {
-        return &src_text[info_beg as usize..lang_end as usize];
-    }
-    b""
-}
-
 /// Build the final href string with autolink prefixes (mailto:, http://).
 /// Caller owns the returned memory.
 fn resolve_href(detail: &SpanDetail) -> Box<[u8]> {
     let mut buf: Vec<u8> = Vec::new();
-    if detail.autolink_email {
-        buf.extend_from_slice(b"mailto:");
-    }
-    if detail.autolink_www {
-        buf.extend_from_slice(b"http://");
+    if let Some(kind) = detail.autolink {
+        buf.extend_from_slice(kind.href_prefix());
     }
     let mut scratch: Vec<u8> = Vec::new();
     buf.extend_from_slice(sanitize_source_text(detail.href, &mut scratch));
@@ -2736,8 +2710,8 @@ fn resolve_local_image_path(src: &[u8], base_dir: Option<&[u8]>) -> Option<Box<[
     // (equivalent to `file:///path`) and real-world file URLs
     // contain %XX escapes for spaces and other reserved chars.
     let mut path: &[u8] = src;
-    if src.starts_with(b"file://") {
-        path = &src[b"file://".len()..];
+    if let Some(rest) = src.strip_prefix(b"file://") {
+        path = rest;
         // Drop `localhost` authority — RFC 8089 treats it as identity.
         if path.starts_with(b"localhost/") {
             path = &path[b"localhost".len()..];

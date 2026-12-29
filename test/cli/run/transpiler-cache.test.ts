@@ -577,7 +577,7 @@ test("rejects cached module records containing out-of-range string indices", () 
   // Serialized module record layout (ModuleInfoStringTable + body, see
   // `ModuleInfoDeserialized::serialize` in src/js_printer/lib.rs):
   //   table: [offset_width u8][0;3][count u32][(count+1) offsets][pad to even][bytes]
-  //   body:  [flags u8][id_width u8][0;2][n_requested u32][n_records u32]
+  //   body:  [flags u8][id_width u8][version u8][0][n_requested u32][n_records u32]
   //          [n_records tag bytes][n_requested tag bytes][string ids @ id_width ...]
   const ESM_RECORD_BYTE_OFFSET_AT = 78;
   const ESM_RECORD_BYTE_LENGTH_AT = 86;

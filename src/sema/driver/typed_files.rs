@@ -6,15 +6,18 @@ use bun_sema::check::services::{
     Child, NodeRef, Services, SymbolFlags, SymbolOp, SymbolRef, SymbolTable, TypeFlags,
     TypeFormatFlags,
 };
-use bun_sema::check::spans::{compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{
+    LanguageVariant, compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end,
+};
 use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 
 struct Source<'a> {
     path: &'a [u8],
@@ -129,7 +132,7 @@ fn is_covered(sorted_ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
 }
 
 fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
+    ranges.sort_numbers();
     let mut merged: Vec<(u32, u32)> = Vec::new();
     for range in ranges {
         match merged.last_mut() {
@@ -167,16 +170,12 @@ fn parse_as<'s>(
     path: &[u8],
     text: &[u8],
 ) -> Result<File<'s>, TypedFilesError> {
-    let file = bun_sema_parser::summarize_as(
-        Dialect::default(),
-        session.arena(),
-        path,
-        Some(kind),
-        text,
-        atoms,
-        false,
-        true,
-    );
+    let options = SummaryOptions {
+        script_kind: Some(kind),
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    };
+    let file = bun_sema_parser::summarize_as(options, session.arena(), path, text, atoms);
     match file.has_errors || file.has_parse_diagnostics || file.ran_out_of_stack {
         true => Err(TypedFilesError::NotTypeScript {
             path: path.to_vec(),
@@ -203,7 +202,7 @@ impl<'a, 's> Syntax<'a, 's> {
     }
 
     fn token_end(&self, at: u32) -> u32 {
-        token_end(self.text, at as usize, false) as u32
+        token_end(self.text, at as usize, LanguageVariant::Standard) as u32
     }
 
     fn parentheses(&self, expr: ExprId) -> &'a [(ExprId, u32, u32)] {
@@ -715,7 +714,7 @@ impl<'a, 's> Syntax<'a, 's> {
         let mut starts: Vec<u32> = lists
             .filter_map(|list| Some(self.type_arguments_span(file.list_at(list))?.0))
             .collect();
-        starts.sort_unstable();
+        starts.sort_numbers();
         starts
     }
 
@@ -757,7 +756,7 @@ impl<'a, 's> Syntax<'a, 's> {
                 on_one_line.map(|(_, after)| after.0).collect::<Vec<u32>>()
             })
             .collect();
-        starts.sort_unstable();
+        starts.sort_numbers();
         starts.dedup();
         starts
     }
@@ -800,7 +799,7 @@ impl<'a, 's> Syntax<'a, 's> {
             }
             ExprKind::Template { exprs }
             | ExprKind::Array(exprs)
-            | ExprKind::ImportCall { args: exprs } => file.ids(exprs).collect(),
+            | ExprKind::ImportCall { args: exprs, .. } => file.ids(exprs).collect(),
             ExprKind::Object(properties) => properties
                 .iter()
                 .map(|property| file[property].value)
@@ -1021,6 +1020,15 @@ impl<'a, 's> Syntax<'a, 's> {
             return true;
         }
         let kind = self.file[operand].kind;
+        if matches!(kind, ExprKind::Call(_) | ExprKind::New(_))
+            && context.required[slot.idx()].gte(Level::Postfix)
+            && (self.text.get(..self.file[operand].pos as usize)).is_some_and(|before| {
+                before.ends_with(b"/* @__PURE__ */ ") || before.ends_with(b"/*@__PURE__*/")
+            })
+            && !self.parentheses(operand).is_empty()
+        {
+            return true;
+        }
         let is_logical = |kind: ExprKind| {
             matches!(
                 kind,
@@ -1667,7 +1675,7 @@ impl<'a, 's> Syntax<'a, 's> {
             };
             let Some(&variable) = variables
                 .get(self.word(object.pos))
-                .filter(|_| self.word(callee.pos) == b"__export")
+                .filter(|_| matches!(self.word(callee.pos), b"__export" | b"__exportSetters"))
             else {
                 continue;
             };
@@ -2919,7 +2927,7 @@ fn with_comparisons_in_parentheses<'s>(
         }
         let ends = comparisons.iter().flat_map(|&(start, end)| [start, end]);
         let mut offsets: Vec<u32> = ends.collect();
-        offsets.sort_unstable();
+        offsets.sort_numbers();
         mappings.move_behind(&offsets);
         text = insertions.apply(&text);
     }
@@ -3184,12 +3192,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                     (Order::Slot, [&b"!"[..], &text].concat())
                 }
                 Place::MemberType
-                    if self
-                        .optional_parameter_properties
-                        .contains_key(&(source, key)) =>
+                    if let Some(&(annotation, is_parenthesized)) =
+                        self.optional_parameter_properties.get(&(source, key)) =>
                 {
-                    let (annotation, is_parenthesized) =
-                        self.optional_parameter_properties[&(source, key)];
                     let (open, close): (&[u8], &[u8]) = if is_parenthesized {
                         (b" (", b") | undefined")
                     } else {
@@ -3631,7 +3636,9 @@ impl<'a> Transfer<'_, 'a, '_> {
             .filter(|name| !nested.contains(name))
             .collect();
         let imports = file.imports.iter();
-        for import in imports.filter(|import| !import.type_only && !import.is_deferred) {
+        let is_loaded =
+            |import: &&Import| !import.type_only && import.phase == ImportPhase::Evaluation;
+        for import in imports.filter(is_loaded) {
             let named = import.named.iter().map(|specifier| file[specifier].pos);
             let default = import.default.is_some().then_some(import.default_pos);
             let namespace = import.namespace.is_some().then_some(import.namespace_pos);
@@ -3791,11 +3798,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                         _ if linked.replaced_statements.contains(&(index, id.0)) => continue,
                         StmtKind::Module(_)
                             if depth == 0
-                                && module.merged_augmentation_text(statement).is_some() =>
+                                && let Some(text) = module.merged_augmentation_text(statement) =>
                         {
-                            module
-                                .merged_augmentation_text(statement)
-                                .unwrap_or_default()
+                            text
                         }
                         StmtKind::Module(_) if depth > 0 => continue,
                         StmtKind::Module(_) if !syntax.is_type_only_statement(id) => {
@@ -3859,7 +3864,7 @@ impl<'a> Transfer<'_, 'a, '_> {
             .iter()
             .map(|&(generated, source, original)| (source, original, generated))
             .collect();
-        by_original.sort_unstable();
+        by_original.sort_numbers();
         let mut ignored: Vec<usize> = Vec::new();
         let templates: Vec<(usize, usize)> = (self.output.file.exprs.iter())
             .filter(|expr| javascript.get(expr.pos as usize) == Some(&b'`'))
@@ -3951,7 +3956,7 @@ impl<'a> Transfer<'_, 'a, '_> {
                     .map_or(javascript.len(), |length| line + length + 1);
             }
         }
-        ignored.sort_unstable();
+        ignored.sort_numbers();
         ignored.dedup();
         for line in ignored {
             let indent = javascript[line..]
@@ -4132,23 +4137,7 @@ impl<'a> Transfer<'_, 'a, '_> {
     }
 }
 
-const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
-    (b".js", b".aot.ts"),
-    (b".mjs", b".aot.mts"),
-    (b".cjs", b".aot.cts"),
-];
-
-pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
-}
-
-pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
-}
+pub use bun_sema::resolve::{javascript_path_beside, typed_path_beside};
 
 fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(path), |path| {
@@ -4263,9 +4252,9 @@ impl ModuleTypes {
 
 fn is_project_source(checker: &Checker<'_, '_>, file: FileId) -> bool {
     let module = checker.p.files.module(file);
-    (matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx)
-        || module.facts.kind == FileKind::Declaration && !module.is_lib && module.is_module())
-        && !module.facts.is_js
+    (matches!(module.facts.kind, FileKind::Code(_))
+        || module.facts.kind == FileKind::Declaration && !module.is_lib() && module.is_module())
+        && !module.facts.kind.is_js()
         && !module.is_from_external_library
 }
 
@@ -4367,8 +4356,14 @@ pub fn module_types(checker: &mut Checker<'_, '_>, file: FileId) -> Option<Modul
     let count = checker.p.files.modules.len();
     let paths: Vec<Option<Box<[u8]>>> = (0..count as u32)
         .map(|other| {
-            is_project_source(checker, FileId(other))
-                .then(|| checker.p.files.module(FileId(other)).file_name().into())
+            is_project_source(checker, FileId(other)).then(|| {
+                checker
+                    .p
+                    .files
+                    .module(FileId(other))
+                    .language_file_name()
+                    .into()
+            })
         })
         .collect();
     let is_source = |file: FileId| paths.get(file.idx()).cloned().flatten();
@@ -4856,7 +4851,7 @@ pub fn build_typed_files(
                 bun_sema::resolve::get_relative_path_from_directory(
                     &folder_of(source),
                     &typed_path,
-                    true,
+                    CaseSensitivity::Sensitive,
                 )
             });
             if let (Some(source), Some(from_source)) = (

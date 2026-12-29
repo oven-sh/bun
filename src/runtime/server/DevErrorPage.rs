@@ -2,10 +2,9 @@
 //! request handler throws. The page embeds the captured errors as JSON and is
 //! rendered in the browser by `packages/bun-error`.
 
-use std::io::Write as _;
-
-use bun_ast::{Kind, Location, Log, Metadata, Msg};
-use bun_core::fmt::{JSONFormatterUTF8Options, format_json_string_utf8, substitute_named};
+use bun_ast::{Kind, Location, Metadata, Msg};
+use bun_core::fmt::PushFmt as _;
+use bun_core::fmt::{push_json_string, substitute_named};
 use bun_core::strings;
 use bun_jsc::exception_list::{JsException, StackTrace};
 
@@ -17,7 +16,7 @@ pub(crate) struct DevErrorPage<'a> {
     pub cwd: &'a [u8],
     pub exceptions: &'a [JsException],
     /// Build/resolve errors logged while handling the request.
-    pub log: Option<&'a Log>,
+    pub msgs: &'a [Msg],
 }
 
 impl DevErrorPage<'_> {
@@ -43,9 +42,9 @@ impl DevErrorPage<'_> {
     /// Field names and enum values follow `packages/bun-error/schema.ts`.
     fn write_json(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(b"{\"message\":");
-        write_string(w, self.message);
+        push_json_string(w, self.message);
         w.extend_from_slice(b",\"cwd\":");
-        write_string(w, self.cwd);
+        push_json_string(w, self.cwd);
 
         w.extend_from_slice(b",\"problems\":{\"exceptions\":[");
         for (i, exception) in self.exceptions.iter().enumerate() {
@@ -53,15 +52,13 @@ impl DevErrorPage<'_> {
                 w.push(b',');
             }
             w.extend_from_slice(b"{\"name\":");
-            write_string(w, &exception.name);
+            push_json_string(w, &exception.name);
             w.extend_from_slice(b",\"message\":");
-            write_string(w, &exception.message);
-            write!(
-                w,
+            push_json_string(w, &exception.message);
+            w.push_fmt(format_args!(
                 ",\"runtime_type\":{},\"code\":{}",
                 exception.runtime_type.0, exception.code.0
-            )
-            .unwrap();
+            ));
             if !exception.stack.frames.is_empty() {
                 w.extend_from_slice(b",\"stack\":");
                 write_stack_trace(w, &exception.stack);
@@ -71,21 +68,15 @@ impl DevErrorPage<'_> {
 
         // `Log.errors` / `Log.warnings` don't count messages added via
         // `add_msg`, which is how build/resolve errors reach this log.
-        let msgs: &[Msg] = match self.log {
-            Some(log) => &log.msgs,
-            None => &[],
-        };
         let (mut errors, mut warnings) = (0u32, 0u32);
-        for msg in msgs {
+        for msg in self.msgs {
             errors += (msg.kind == Kind::Err) as u32;
             warnings += (msg.kind == Kind::Warn) as u32;
         }
-        write!(
-            w,
+        w.push_fmt(format_args!(
             "],\"build\":{{\"errors\":{errors},\"warnings\":{warnings},\"msgs\":["
-        )
-        .unwrap();
-        for (i, msg) in msgs.iter().enumerate() {
+        ));
+        for (i, msg) in self.msgs.iter().enumerate() {
             if i > 0 {
                 w.push(b',');
             }
@@ -102,25 +93,26 @@ fn write_stack_trace(w: &mut Vec<u8>, stack: &StackTrace) {
             w.push(b',');
         }
         w.extend_from_slice(b"{\"function_name\":");
-        write_string(w, &frame.function_name);
+        push_json_string(w, &frame.function_name);
         w.extend_from_slice(b",\"file\":");
-        write_string(w, &frame.file);
-        write!(
-            w,
+        push_json_string(w, &frame.file);
+        w.push_fmt(format_args!(
             ",\"scope\":{},\"position\":{{\"line\":{},\"column\":{}}}}}",
             frame.code_type.0,
             one_based_or_missing(frame.position.line),
             one_based_or_missing(frame.position.column),
-        )
-        .unwrap();
+        ));
     }
     w.extend_from_slice(b"],\"source_lines\":[");
     for (i, source_line) in stack.source_lines.iter().enumerate() {
         if i > 0 {
             w.push(b',');
         }
-        write!(w, "{{\"line\":{},\"text\":", source_line.line + 1).unwrap();
-        write_string(w, &source_line.text);
+        w.push_fmt(format_args!(
+            "{{\"line\":{},\"text\":",
+            source_line.line + 1
+        ));
+        write_source_line(w, &source_line.text);
         w.push(b'}');
     }
     w.extend_from_slice(b"]}");
@@ -142,7 +134,7 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
         Kind::Note => 3,
         Kind::Debug | Kind::Verbose => 5,
     };
-    write!(w, "{{\"level\":{level},\"data\":").unwrap();
+    w.push_fmt(format_args!("{{\"level\":{level},\"data\":"));
     write_message_data(w, &msg.data.text, msg.data.location.as_ref());
     w.extend_from_slice(b",\"notes\":[");
     for (i, note) in msg.notes.iter().enumerate() {
@@ -158,37 +150,40 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
         Metadata::Resolve(resolve) => resolve.specifier.slice(&msg.data.text),
         Metadata::Build | Metadata::TypeScript { .. } => b"",
     };
-    write_string(w, specifier);
-    write!(w, ",\"build\":{}}}}}", specifier.is_empty()).unwrap();
+    push_json_string(w, specifier);
+    w.push_fmt(format_args!(",\"build\":{}}}}}", specifier.is_empty()));
 }
 
 fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>) {
     w.extend_from_slice(b"{\"text\":");
-    write_string(w, text);
+    push_json_string(w, text);
     if let Some(location) = location {
         w.extend_from_slice(b",\"location\":{\"file\":");
-        write_string(w, &location.file);
+        push_json_string(w, &location.file);
         w.extend_from_slice(b",\"namespace\":");
-        write_string(w, &location.namespace);
+        push_json_string(w, &location.namespace);
         w.extend_from_slice(b",\"line_text\":");
-        write_string(w, location.line_text.as_deref().unwrap_or(b""));
-        write!(
-            w,
+        write_source_line(w, location.line_text.as_deref().unwrap_or(b""));
+        w.push_fmt(format_args!(
             ",\"line\":{},\"column\":{},\"offset\":{}}}",
             location.line, location.column, location.offset
-        )
-        .unwrap();
+        ));
     }
     w.push(b'}');
 }
 
-fn write_string(w: &mut Vec<u8>, bytes: &[u8]) {
-    write!(
-        w,
-        "{}",
-        format_json_string_utf8(bytes, JSONFormatterUTF8Options::default())
-    )
-    .unwrap();
+/// Same cap as `MAX_LINE_LENGTH` in the terminal error printer, so the page doesn't carry a whole minified bundle.
+const MAX_SOURCE_LINE_LENGTH: usize = 1024;
+
+fn write_source_line(w: &mut Vec<u8>, text: &[u8]) {
+    if text.len() <= MAX_SOURCE_LINE_LENGTH {
+        return push_json_string(w, text);
+    }
+    let mut end = MAX_SOURCE_LINE_LENGTH;
+    while end > 0 && !strings::is_utf8_char_boundary(text[end]) {
+        end -= 1;
+    }
+    push_json_string(w, &[&text[..end], "…".as_bytes()].concat());
 }
 
 /// The JSON is embedded in a `<script>` element, so `</script` and `<!--`

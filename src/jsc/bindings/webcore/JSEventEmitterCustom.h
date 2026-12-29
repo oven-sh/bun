@@ -13,7 +13,7 @@ public:
     using ClassParameter = JSEventEmitter*;
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
 
-    template<Operation operation, CastedThisErrorBehavior = CastedThisErrorBehavior::Throw>
+    template<Operation operation>
     static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
     {
         auto& vm = JSC::getVM(&lexicalGlobalObject);
@@ -26,6 +26,8 @@ public:
             return throwThisTypeError(lexicalGlobalObject, throwScope, "EventEmitter", operationName);
         }
 
+        // `this._events` can be the only reference to the emitter, and user code in `operation` can drop it.
+        JSC::EnsureStillAliveScope keepEmitterAlive(thisObject);
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
     }
 };

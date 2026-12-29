@@ -1,19 +1,26 @@
 //! Where the rules write to: a document, or straight onto the source, which is compared with what would be printed.
 
-use super::follow::Pending;
+use super::follow::{After, Pending};
 use super::*;
 
 const NO_BREAK: u32 = u32::MAX;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Comparison {
+    /// The rules write a document.
+    Off,
+    OneLine,
+    /// The source can have line breaks. See `follow.rs`.
+    Following,
+}
+
 /// The state of a comparison.
 #[derive(Copy, Clone)]
 pub(super) struct Flat {
-    pub(super) is_on: bool,
+    pub(super) comparison: Comparison,
     pub(super) matches: bool,
     pub(super) pending: Pending,
     pub(super) has_group: bool,
-    /// The source can have line breaks. See `follow.rs`.
-    pub(super) is_following: bool,
     /// A line break that only depends on the mode has been written.
     pub(super) has_line: bool,
     /// Nothing depends on what's in the nodes that are certain to be printed as they are.
@@ -31,6 +38,16 @@ pub(super) struct Flat {
 }
 
 impl Flat {
+    #[inline(always)]
+    pub(super) fn is_on(&self) -> bool {
+        self.comparison != Comparison::Off
+    }
+
+    #[inline(always)]
+    pub(super) fn is_following(&self) -> bool {
+        self.comparison == Comparison::Following
+    }
+
     fn leave_unbreakable(&mut self, before: &Flat) {
         (self.depth, self.flat_from) = (before.depth, before.flat_from);
         (self.first_break, self.has_line) = (before.first_break, before.has_line);
@@ -45,11 +62,10 @@ impl Flat {
     }
 
     pub(super) const OFF: Flat = Flat {
-        is_on: false,
+        comparison: Comparison::Off,
         matches: true,
         pending: Pending::Nothing,
         has_group: false,
-        is_following: false,
         has_line: false,
         skips: false,
         cursor: 0,
@@ -76,7 +92,7 @@ impl<'a> Emitter<'a, '_> {
     #[inline]
     pub(super) fn compare(&mut self, start: u32, end: u32, write: impl FnOnce(&mut Self)) -> Flat {
         self.flat = Flat {
-            is_on: true,
+            comparison: Comparison::OneLine,
             cursor: start,
             flat_from: 1,
             first_group: self.f.group_id("").index(),
@@ -146,7 +162,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline(always)]
     pub(super) fn token(&mut self, token: &'static str) {
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.compare_bytes(token.as_bytes()),
             false => self.write_token(token),
         }
@@ -154,7 +170,7 @@ impl<'a> Emitter<'a, '_> {
 
     /// Makes the printer print the pending indentation.
     pub(super) fn empty_token(&mut self) {
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.flat.matches &= self.flat.pending != Pending::Indentation,
             false => self.write_token(""),
         }
@@ -184,7 +200,7 @@ impl<'a> Emitter<'a, '_> {
     /// A token without a line break or tab.
     #[inline]
     pub(super) fn source(&mut self, start: u32, end: u32) {
-        if self.flat.is_on {
+        if self.flat.is_on() {
             self.take_pending();
             self.flat.matches &= self.flat.cursor == start;
             self.flat.cursor = end;
@@ -203,25 +219,25 @@ impl<'a> Emitter<'a, '_> {
     #[inline]
     pub(super) fn wide_source(&mut self, start: u32, end: u32) {
         self.source(start, end);
-        if self.flat.is_following && !self.is_ascii {
+        if self.flat.is_following() && !self.is_ascii {
             self.note_width(self.slice(start, end));
         }
     }
 
     /// Any text.
     pub(super) fn text(&mut self, text: &[u8]) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             return self.f.write_text(text, None);
         }
         self.compare_bytes(text);
-        if self.flat.is_following {
+        if self.flat.is_following() {
             self.followed_text(text);
         }
     }
 
     #[inline]
     pub(super) fn space(&mut self) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.f.write_element(FormatElement::Space);
         } else if self.flat.pending == Pending::Nothing {
             self.flat.pending = Pending::Space;
@@ -232,7 +248,7 @@ impl<'a> Emitter<'a, '_> {
     #[inline]
     pub(super) fn may_break(&mut self) {
         self.flat.first_break = self.flat.first_break.min(self.flat.cursor);
-        self.flat.matches &= self.flat.depth > 0 || self.flat.is_following;
+        self.flat.matches &= self.flat.depth > 0 || self.flat.is_following();
         if self.follow.is_waiting {
             self.stop_measuring(false);
         }
@@ -240,7 +256,7 @@ impl<'a> Emitter<'a, '_> {
 
     /// At the start of a group, before what's only printed if it's flat. A measurement takes it to be expanded.
     pub(super) fn may_break_unless_flat(&mut self) {
-        if self.flat.is_on && self.follow.is_waiting {
+        if self.flat.is_on() && self.follow.is_waiting {
             self.stop_measuring(false);
         }
     }
@@ -272,7 +288,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn line_of(&mut self, mode: LineMode) {
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.flat_line(mode),
             false => self.f.write_element(FormatElement::Line(mode)),
         }
@@ -294,7 +310,7 @@ impl<'a> Emitter<'a, '_> {
     }
 
     pub(super) fn expand_parent(&mut self) {
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.force_break(),
             false => self.f.write_element(FormatElement::ExpandParent),
         }
@@ -302,7 +318,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn boundary(&mut self) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.f.write_element(FormatElement::LineSuffixBoundary);
         }
     }
@@ -313,7 +329,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn start_group_of(&mut self, mode: GroupMode, id: Option<GroupId>) {
-        if self.flat.is_on {
+        if self.flat.is_on() {
             self.flat.depth += 1;
             self.flat.has_group = true;
             match self.is_in_flat_group() {
@@ -333,7 +349,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn end_group(&mut self) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             return self.tag(Tag::EndGroup);
         }
         if self.flat.depth as usize == self.follow.open.len() {
@@ -379,7 +395,7 @@ impl<'a> Emitter<'a, '_> {
 
     /// `group(indent(line), { id })`
     pub(super) fn indented_line_group(&mut self, id: GroupId) {
-        if self.flat.is_on {
+        if self.flat.is_on() {
             self.group_with(false, Some(id), |e| e.indent(Self::line));
         } else {
             self.f.write_element(FormatElement::IndentedLineGroup(id));
@@ -388,11 +404,11 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     fn tagged(&mut self, start: Tag, end: Tag, write: impl FnOnce(&mut Self)) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.tag(start);
         }
         write(self);
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.tag(end);
         }
     }
@@ -414,7 +430,7 @@ impl<'a> Emitter<'a, '_> {
 
     pub(super) fn dedent(&mut self, mode: DedentMode, write: impl FnOnce(&mut Self)) {
         let before = self.follow.dedent();
-        self.flat.matches &= !self.flat.is_following || mode == DedentMode::Level;
+        self.flat.matches &= !self.flat.is_following() || mode == DedentMode::Level;
         self.tagged(Tag::StartDedent(mode), Tag::EndDedent(mode), write);
         self.follow.indentation = before;
     }
@@ -436,7 +452,7 @@ impl<'a> Emitter<'a, '_> {
     }
 
     pub(super) fn indent_if_group_breaks(&mut self, id: GroupId, write: impl FnOnce(&mut Self)) {
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.indent_if(self.follow.is_expanded(id), write);
         }
         let (start, end) = (
@@ -448,7 +464,7 @@ impl<'a> Emitter<'a, '_> {
 
     /// During a comparison, the caller has to call `write` itself, at the end of the line.
     pub(super) fn line_suffix(&mut self, write: impl FnOnce(&mut Self)) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.tagged(Tag::StartLineSuffix, Tag::EndLineSuffix, write);
         }
     }
@@ -461,7 +477,7 @@ impl<'a> Emitter<'a, '_> {
         write: impl FnOnce(&mut Self),
     ) {
         let indentation = self.follow.indent();
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.flat_line(before),
             false => self.tag(Tag::StartIndentWithLine(before)),
         }
@@ -472,7 +488,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     fn end_indent(&mut self, after: Option<LineMode>) {
-        match (self.flat.is_on, after) {
+        match (self.flat.is_on(), after) {
             (true, Some(after)) => self.flat_line(after),
             (true, None) => {}
             (false, Some(after)) => self.tag(Tag::EndIndentWithLine(after)),
@@ -482,7 +498,7 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn block_indent(&mut self, write: impl FnOnce(&mut Self)) {
-        match self.flat.is_on && (self.is_in_flat_group() || !self.flat.is_following) {
+        match self.flat.is_on() && (self.is_in_flat_group() || !self.flat.is_following()) {
             true => self.not_flat(),
             false => self.indent_between(LineMode::Hard, Some(LineMode::Hard), write),
         }
@@ -514,9 +530,14 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn token_if_breaks(&mut self, token: &'static str) {
-        if !self.flat.is_on {
+        self.token_if_breaks_before(token, After::LineBreak);
+    }
+
+    #[inline]
+    pub(super) fn token_if_breaks_before(&mut self, token: &'static str, after: After) {
+        if !self.flat.is_on() {
             if_group_breaks(&token).fmt(self.f);
-        } else if !self.is_in_flat_group() && self.is_expanded(token) {
+        } else if !self.is_in_flat_group() && self.is_expanded_at(token, after) {
             self.only_if_expanded(|e| e.token(token));
         } else if self.follow.is_waiting {
             self.flat.matches &= !self.follow.is_measuring_as_expanded();
@@ -524,11 +545,11 @@ impl<'a> Emitter<'a, '_> {
     }
 
     pub(super) fn token_if_fits(&mut self, token: &'static str) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             return if_group_fits_on_line(&token).fmt(self.f);
         }
         self.flat.first_break = self.flat.first_break.min(self.flat.cursor);
-        match !self.is_in_flat_group() && self.is_expanded("") {
+        match !self.is_in_flat_group() && self.is_expanded() {
             true => self.only_if_flat(token.len() as u32),
             false => {
                 if self.follow.is_waiting {
@@ -540,7 +561,7 @@ impl<'a> Emitter<'a, '_> {
     }
 
     fn conditional(&mut self, mode: PrintMode, id: Option<GroupId>, write: impl FnOnce(&mut Self)) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             let condition = Condition::new(mode).with_group_id(id);
             let start = Tag::StartConditionalContent(condition);
             return self.tagged(start, Tag::EndConditionalContent, write);
@@ -556,10 +577,10 @@ impl<'a> Emitter<'a, '_> {
         self.flat.first_break = self.flat.first_break.min(self.flat.cursor);
         let is_expanded = match id {
             Some(id) => {
-                self.flat.matches &= self.flat.is_following || id.index() > self.flat.first_group;
+                self.flat.matches &= self.flat.is_following() || id.index() > self.flat.first_group;
                 self.follow.is_expanded(id)
             }
-            None => !self.is_in_flat_group() && self.is_expanded("("),
+            None => !self.is_in_flat_group() && self.is_expanded_at("(", After::LineBreak),
         };
         // To a measurement that started before it, a group is expanded.
         self.flat.matches &= is_expanded || id.is_some() || !self.follow.is_waiting;
@@ -575,13 +596,13 @@ impl<'a> Emitter<'a, '_> {
     }
 
     pub(super) fn start_fill(&mut self) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.tag(Tag::StartFill);
         }
     }
 
     pub(super) fn end_fill(&mut self) {
-        if !self.flat.is_on {
+        if !self.flat.is_on() {
             self.tag(Tag::EndFill);
         }
     }
@@ -593,14 +614,14 @@ impl<'a> Emitter<'a, '_> {
     // The rest is only for writing a document.
 
     pub(super) fn capture(&mut self, write: impl FnOnce(&mut Self)) -> Interned {
-        debug_assert!(!self.flat.is_on);
+        debug_assert!(!self.flat.is_on());
         let slot = self.f.start_capture();
         write(self);
         self.f.end_capture(slot)
     }
 
     pub(super) fn intern(&mut self, write: impl FnOnce(&mut Self)) -> Option<FormatElement> {
-        debug_assert!(!self.flat.is_on);
+        debug_assert!(!self.flat.is_on());
         let slot = self.f.start_capture();
         write(self);
         self.f.end_intern(slot)

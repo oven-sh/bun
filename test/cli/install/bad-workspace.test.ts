@@ -2,8 +2,11 @@ import { spawn, spawnSync } from "bun";
 import { install_test_helpers } from "bun:internal-for-testing";
 import { beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { open } from "fs/promises";
 import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
+import { mkfifo } from "mkfifo";
 import { dirname, join } from "path";
+import { TestRegistry } from "registry";
 
 let cwd: string;
 
@@ -39,6 +42,26 @@ test("bad workspace path", () => {
   expect(exitCode).toBe(1);
 });
 
+test.skipIf(isWindows)("an unreadable workspace is reported after the cwd was removed", async () => {
+  using dir = tempDir("workspace-cwd-removed", {
+    "app/package.json": JSON.stringify({ name: "app", workspaces: ["../a", "../b"] }),
+    "a": {},
+    "b": {},
+  });
+  const [app, a, b] = ["app", "a/package.json", "b/package.json"].map(path => join(String(dir), path));
+  mkfifo(a);
+  mkfifo(b);
+  await using proc = spawn({ cmd: [bunExe(), "install"], cwd: app, env: bunEnv, stdout: "ignore", stderr: "pipe" });
+  // Each open returns once the install has opened the other end.
+  await (await open(a, "w")).close();
+  rmSync(app, { recursive: true });
+  await (await open(b, "w")).close();
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(stderr).toContain(`reading package.json for workspace package "../b" from "${app}`);
+  expect(exitCode).toBe(1);
+});
+
 // The glob walker opens the literal prefix of an absolute pattern before it walks it. When
 // that directory is missing, the error names the errno by its node spelling on every
 // platform (Windows used to print the bare variant name, "NOENT") and the directory. No
@@ -51,7 +74,7 @@ test.concurrent("glob entry under a missing directory reports the errno name and
   const { stderr, exitCode } = await runInstall(String(dir));
 
   expect(errorLines(stderr)).toEqual([
-    `error: Failed to run workspace pattern ${entry} due to error ENOENT (open "${join(String(dir), "missing")}")`,
+    `error: Failed to run workspace pattern ${entry}: ENOENT (open "${join(String(dir), "missing")}")`,
   ]);
   expect(exitCode).toBe(1);
 });
@@ -73,7 +96,7 @@ test.concurrent.skipIf(isWindows || isRoot).each([
     const { stderr, exitCode } = await runInstall(String(dir));
 
     expect(errorLines(stderr)).toEqual([
-      `error: Failed to run workspace pattern pkgs/* due to error EACCES (${syscall} "${join(String(dir), "pkgs", failedOn)}")`,
+      `error: Failed to run workspace pattern pkgs/*: EACCES (${syscall} "${join(String(dir), "pkgs", failedOn)}")`,
     ]);
     expect(exitCode).toBe(1);
   } finally {
@@ -117,9 +140,7 @@ test.concurrent("glob entry that fails when bun add writes package.json back is 
 
   // bun asked for the tarball, so the first walk passed.
   expect(tarballRequested).toBe(true);
-  expect(errorLines(stderr)).toEqual([
-    `error: Failed to run workspace pattern ${entry} due to error ENOENT (open "${extra}")`,
-  ]);
+  expect(errorLines(stderr)).toEqual([`error: Failed to run workspace pattern ${entry}: ENOENT (open "${extra}")`]);
   expect(exitCode).toBe(1);
 });
 
@@ -184,7 +205,8 @@ test.concurrent.each([
   expect(exitCode).toBe(1);
 });
 
-test("workspace with ./ should not crash", () => {
+test("workspace with ./ should not crash", async () => {
+  using registry = new TestRegistry().start();
   writeFileSync(
     `${cwd}/package.json`,
     JSON.stringify(
@@ -193,7 +215,7 @@ test("workspace with ./ should not crash", () => {
         version: "1.0.0",
         workspaces: ["./", "some-workspace"],
         devDependencies: {
-          "@eslint/js": "^9.28.0",
+          "no-deps": "^1.0.0",
         },
       },
       null,
@@ -212,14 +234,14 @@ test("workspace with ./ should not crash", () => {
       2,
     ),
   );
-  const { stderr, exitCode } = spawnSync({
+  await using proc = spawn({
     cmd: [bunExe(), "install"],
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url },
     stderr: "pipe",
-    stdout: "pipe",
+    stdout: "ignore",
   });
-  const text = stderr!.toString();
+  const [text, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
   // Should not crash, should succeed
   expect(exitCode).toBe(0);
@@ -227,7 +249,8 @@ test("workspace with ./ should not crash", () => {
   expect(text).not.toContain("Internal assertion failure");
 });
 
-test("workspace with .\\ should not crash", () => {
+test("workspace with .\\ should not crash", async () => {
+  using registry = new TestRegistry().start();
   writeFileSync(
     `${cwd}/package.json`,
     JSON.stringify(
@@ -236,7 +259,7 @@ test("workspace with .\\ should not crash", () => {
         version: "1.0.0",
         workspaces: [".\\", "some-workspace"],
         devDependencies: {
-          "@eslint/js": "^9.28.0",
+          "no-deps": "^1.0.0",
         },
       },
       null,
@@ -255,14 +278,14 @@ test("workspace with .\\ should not crash", () => {
       2,
     ),
   );
-  const { stderr, exitCode } = spawnSync({
+  await using proc = spawn({
     cmd: [bunExe(), "install"],
     cwd,
-    env: bunEnv,
+    env: { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url },
     stderr: "pipe",
-    stdout: "pipe",
+    stdout: "ignore",
   });
-  const text = stderr!.toString();
+  const [text, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
   // Should not crash, should succeed
   expect(exitCode).toBe(0);

@@ -1,7 +1,6 @@
 use core::ops::Range;
 
 use crate::{self as sys, Dir, Fd, FdExt, dir_iterator};
-use bun_alloc::AllocError;
 use bun_core::slice_as_bytes;
 use bun_paths::{OSPath, OSPathSlice, OSPathSliceZ};
 use bun_wyhash::Wyhash11;
@@ -15,7 +14,7 @@ type WrappedIterator = dir_iterator::WrappedIterator;
 
 pub struct Walker {
     stack: Vec<StackItem>,
-    root: Root,
+    _root: Root,
     name_buffer: OSPath,
     // `skip_filenames`/`skip_dirnames` are index ranges into `skip_all` rather
     // than sub-slices: self-referential slices are not expressible without raw
@@ -69,11 +68,6 @@ impl Drop for StackItem {
 }
 
 impl Walker {
-    /// The directory the walk started from; open for as long as the walker is.
-    pub fn root(&self) -> Fd {
-        self.root.fd()
-    }
-
     /// After each call to this function, and on drop, the memory returned
     /// from this function becomes invalid. A copy must be made in order to keep
     /// a reference to the path.
@@ -95,7 +89,7 @@ impl Walker {
                         #[cfg(not(windows))]
                         let kind: sys::EntryKind = if self.resolve_unknown_entry_types
                             && matches!(
-                                base.kind,
+                                base.kind(),
                                 sys::EntryKind::Unknown | sys::EntryKind::SymLink
                             ) {
                             match sys::lstatat(dir_fd, base.name.as_zstr()) {
@@ -103,10 +97,10 @@ impl Walker {
                                 Err(_) => continue, // skip entries we can't stat
                             }
                         } else {
-                            base.kind
+                            base.kind()
                         };
                         #[cfg(windows)]
-                        let kind: sys::EntryKind = base.kind;
+                        let kind: sys::EntryKind = base.kind();
 
                         match kind {
                             sys::EntryKind::Directory => {
@@ -186,11 +180,7 @@ impl Walker {
 /// `self` must have been opened with `OpenDirOptions{.iterate = true}`.
 /// The order of returned file system entries is undefined.
 /// Walk `self_`, which the caller keeps open for the walker's lifetime.
-pub fn walk(
-    self_: Fd,
-    skip_filenames: &[&OSPathSlice],
-    skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+pub fn walk(self_: Fd, skip_filenames: &[&OSPathSlice], skip_dirnames: &[&OSPathSlice]) -> Walker {
     walk_root(Root::Borrowed(self_), skip_filenames, skip_dirnames)
 }
 
@@ -199,7 +189,7 @@ pub fn walk_owned(
     dir: Dir,
     skip_filenames: &[&OSPathSlice],
     skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+) -> Walker {
     walk_root(Root::Owned(dir), skip_filenames, skip_dirnames)
 }
 
@@ -207,10 +197,11 @@ fn walk_root(
     root: Root,
     skip_filenames: &[&OSPathSlice],
     skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+) -> Walker {
     let name_buffer = OSPath::new();
 
-    let mut stack: Vec<StackItem> = Vec::new();
+    // An item holds the buffer of its iterator, so moving one is slow.
+    let mut stack: Vec<StackItem> = Vec::with_capacity(4);
 
     let mut skip_names = vec![0u64; skip_filenames.len() + skip_dirnames.len()].into_boxed_slice();
     let seed = (skip_filenames.len() + skip_dirnames.len()) as u64;
@@ -232,8 +223,8 @@ fn walk_root(
         dirname_len: 0,
     });
 
-    Ok(Walker {
-        root,
+    Walker {
+        _root: root,
         stack,
         name_buffer,
         skip_all: skip_names,
@@ -241,5 +232,5 @@ fn walk_root(
         skip_filenames: skip_filenames_,
         skip_dirnames: skip_dirnames_,
         resolve_unknown_entry_types: false,
-    })
+    }
 }

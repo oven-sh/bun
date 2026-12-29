@@ -16,7 +16,7 @@ function lay(name, way) {
 const server = http.createServer((req, res) => { res.end("k"); if (row !== null) lay(row[0], row[1]); });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = "http://127.0.0.1:" + server.address().port;
-const ask = async () => { try { return await (await fetch(url, { signal: AbortSignal.timeout(3000) })).text(); } catch { return "no body"; } };
+const ask = async () => { try { return await (await fetch(url)).text(); } catch { return "no body"; } };
 const rest = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
 for (const name of names) for (const way of ways) {
   row = null; undo = null; await ask(); await rest();

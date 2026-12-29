@@ -126,7 +126,7 @@ pub(crate) fn without_files(format: Format, meta: &Meta, is_error: bool) -> Vec<
 /// name or text.
 pub(crate) fn suppression_errors(has_unused: bool, has_new: bool) -> Option<FileResult> {
     let error = |text: &[u8], help: &'static str| LintMessage {
-        message: text.to_vec(),
+        message: text.to_vec().into(),
         details: Some(Box::new(Details {
             help: help.into(),
             ..Details::default()
@@ -155,7 +155,6 @@ pub(crate) fn suppression_errors(has_unused: bool, has_new: bool) -> Option<File
         had_types: false,
         text: Some(Vec::new()),
         line_starts: None,
-        run_keys: Vec::new(),
         is_fixed: false,
         fixes: 0,
         fixed_text: None,

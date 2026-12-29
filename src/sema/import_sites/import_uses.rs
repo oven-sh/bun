@@ -6,6 +6,7 @@ use crate::hir::{
     Expr, ExprId, ExprKind, File, Flags, ImportEqualsId, ImportId, NodeData, PatKind, TypeNodeKind,
 };
 use crate::util::{FxHashMap, PositionSet};
+use bun_sort::SortByNumber;
 
 pub(super) struct ImportUses {
     pub is_import: PositionSet,
@@ -189,7 +190,7 @@ fn add_uses_in_replaced_bodies(hir: &File<'_>, bound: &Bound<'_>, uses: &mut Imp
             operands_of_types.push(operand);
         }
     }
-    operands_of_types.sort_unstable();
+    operands_of_types.sort_numbers();
     for (e, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
         if let ExprKind::Ident(name) = node.kind
             && let Some(&symbol) = imports.get(&name)

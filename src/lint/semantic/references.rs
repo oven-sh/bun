@@ -4,13 +4,14 @@
 //! groups all of them by variable and by scope.
 
 use super::order;
-use super::scopes::{self, Cursor, NONE, ScopeTree, Step};
+use super::scopes::{self, Cursor, NONE, ScopeManager, ScopeTree, Step};
 use super::variables::{DeepPatterns, TYPE, VALUE, Variables};
 use super::{ReferenceFlags, ScopeKind};
 use crate::ast::File;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Parent, PatParent};
 use bun_sema::hir::{self, ExprId, ExprKind, PatKind, PropKind, StmtKind, TypeNodeKind, UnOp};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -119,7 +120,7 @@ fn sort_by_pos(found: &mut [RawReference]) {
     }
     let keys = found.iter().zip(0u64..);
     let mut keys: Vec<u64> = keys.map(|(it, at)| u64::from(it.pos) << 32 | at).collect();
-    keys.sort();
+    keys.sort_numbers();
     let sorted: Vec<RawReference> = (keys.iter())
         .filter_map(|&key| found.get(key as u32 as usize).copied())
         .collect();
@@ -139,7 +140,7 @@ pub(super) fn sort_nearly_sorted(numbers: &mut [u64]) {
         numbers[to] = number;
         moves += at - to;
         if moves > 8 * numbers.len() {
-            return numbers.sort();
+            return numbers.sort_numbers();
         }
     }
     debug_assert!(numbers.is_sorted());
@@ -147,7 +148,7 @@ pub(super) fn sort_nearly_sorted(numbers: &mut [u64]) {
 
 struct Collector<'f, 'a> {
     file: &'f File<'a>,
-    is_javascript: bool,
+    manager: ScopeManager,
     /// Everything except identifier expressions and `type_names`.
     found: Vec<RawReference>,
     /// The type references: the position of the first name, then the `TypeNodeId`.
@@ -188,7 +189,7 @@ impl Visible<'_> {
                     .tree
                     .scopes
                     .get(scope as usize)
-                    .is_none_or(|it| it.kind == ScopeKind::With) => {}
+                    .is_none_or(|it| it.origin.kind() == ScopeKind::With) => {}
             Step::Enter(scope) => {
                 let range = self.variables.range_of_scope(scope);
                 let here = self.variables.list.get(range.clone()).unwrap_or_default();
@@ -251,8 +252,6 @@ struct Resolver<'t> {
     /// The last entry counts the unresolved ones. The highest bits are `HAS_READ`, `HAS_WRITE`,
     /// `HAS_MODIFYING_WRITE`.
     counts: Vec<u32>,
-    /// True if `unvisited` is empty.
-    is_plain: bool,
     /// The references in `all` that aren't visited at their source position: the index, and the
     /// position it's visited at.
     moved: Vec<(u32, u32)>,
@@ -281,10 +280,9 @@ impl<'t> Resolver<'t> {
                 is_suspended: vec![false; tree.scopes.len()],
                 suspended: 0,
             },
-            unvisited: if scopes::is_javascript_mode(file) {
-                &[]
-            } else {
-                &tree.unvisited
+            unvisited: match ScopeManager::of(file) {
+                ScopeManager::EslintScope => &[],
+                ScopeManager::TypescriptEslint => &tree.unvisited,
             },
             cursor: tree.cursor(),
             all: Vec::with_capacity(capacity),
@@ -294,7 +292,6 @@ impl<'t> Resolver<'t> {
             last_moved_to: 0,
             is_visiting_order: true,
             moved_on_demand: Vec::new(),
-            is_plain: scopes::is_javascript_mode(file) || tree.unvisited.is_empty(),
         }
     }
 
@@ -316,7 +313,7 @@ impl<'t> Resolver<'t> {
     /// `add` for an identifier expression that's read.
     #[inline]
     fn add_read(&mut self, id: ExprId, pos: u32, name: Atom) {
-        if self.is_plain {
+        if self.unvisited.is_empty() {
             return self.add_simple_read(id, pos, name);
         }
         self.add(RawReference {
@@ -561,7 +558,8 @@ impl<'f> Collector<'f, '_> {
                             value,
                         }) if target == at => {
                             // typescript-estree doesn't turn a parenthesized literal into a pattern.
-                            let is_literal_in_parentheses = !self.is_javascript
+                            let is_literal_in_parentheses = self.manager
+                                == ScopeManager::TypescriptEslint
                                 && matches!(
                                     hir.exprs.get(at.idx()).map(|it| it.kind),
                                     Some(ExprKind::Array(_) | ExprKind::Object(_))
@@ -684,7 +682,7 @@ impl<'f> Collector<'f, '_> {
     fn unvisited_tags(&self) -> Vec<ExprId> {
         let hir = &self.file.hir;
         let mut skipped: Vec<ExprId> = Vec::new();
-        if self.is_javascript && !self.file.has_oxc_scopes() {
+        if self.manager == ScopeManager::EslintScope && !self.file.has_oxc_scopes() {
             let skips_opening_tags = self.file.language().eslint_major < 10;
             for jsx in hir.jsx {
                 let tags = [Some(jsx.close_tag), skips_opening_tags.then_some(jsx.tag)];
@@ -697,7 +695,7 @@ impl<'f> Collector<'f, '_> {
                     skipped.push(at);
                 }
             }
-            skipped.sort_unstable();
+            skipped.sort_numbers();
         }
         skipped
     }
@@ -858,7 +856,7 @@ impl<'f> Collector<'f, '_> {
             Parent::Stmt(s) => match hir.stmts.get(s.idx()).map(|it| it.kind) {
                 // "this could be a type or a variable"
                 Some(StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_))
-                    if !self.is_javascript =>
+                    if self.manager == ScopeManager::TypescriptEslint =>
                 {
                     flags |= ReferenceFlags::TYPE;
                     Access::Read
@@ -957,7 +955,7 @@ impl<'f> Collector<'f, '_> {
             values: SmallVec::new(),
         };
         let mut merge = start();
-        let is_simple = merge.into.is_plain && skipped.is_empty();
+        let is_simple = merge.into.unvisited.is_empty() && skipped.is_empty();
         // Which expressions are identifiers, if the binder recorded the kinds.
         const IDENT: u8 = 2 * hir::ExprTag::Ident as u8;
         let (kinds, bound) = (self.file.bound.expr_kinds, &self.file.bound);
@@ -1026,7 +1024,7 @@ impl<'f> Collector<'f, '_> {
             let mut in_order: Vec<u64> = identifiers
                 .map(|(i, e)| u64::from(e.pos) << 32 | i as u64)
                 .collect();
-            in_order.sort();
+            in_order.sort_numbers();
             for key in in_order {
                 if let Some(e) = exprs.get(key as u32 as usize)
                     && let ExprKind::Ident(name) = e.kind
@@ -1108,7 +1106,7 @@ impl<'f> Collector<'f, '_> {
                         .scope_of_fn
                         .get(function.idx())
                         .and_then(|&it| tree.scopes.get(it as usize));
-                    if scope.is_none_or(|it| it.kind != ScopeKind::Function) {
+                    if scope.is_none_or(|it| it.origin.kind() != ScopeKind::Function) {
                         continue;
                     }
                     // typescript-estree drops the initializer of a rest parameter, which is an error.
@@ -1215,7 +1213,7 @@ impl<'f> Collector<'f, '_> {
     fn jsx_names(&mut self) {
         let file = self.file;
         // `eslint-scope` supports them since ESLint 10.
-        if self.is_javascript && file.language().eslint_major < 10 {
+        if self.manager == ScopeManager::EslintScope && file.language().eslint_major < 10 {
             return;
         }
         let start = self.found.len();
@@ -1223,7 +1221,7 @@ impl<'f> Collector<'f, '_> {
             // `eslint-scope` doesn't visit closing elements.
             let tags = [
                 Some(jsx.tag),
-                (!self.is_javascript).then_some(jsx.close_tag),
+                (self.manager == ScopeManager::TypescriptEslint).then_some(jsx.close_tag),
             ];
             for tag in tags.into_iter().flatten() {
                 let (name, pos) = match file.hir.exprs.get(tag.idx()) {
@@ -1237,7 +1235,7 @@ impl<'f> Collector<'f, '_> {
                         kind: ExprKind::This,
                         pos,
                         ..
-                    }) if !self.is_javascript => {
+                    }) if self.manager == ScopeManager::TypescriptEslint => {
                         self.push(
                             ReferenceSite::JsxName(tag),
                             *pos,
@@ -1252,7 +1250,7 @@ impl<'f> Collector<'f, '_> {
                 let text = file.atoms.bytes(*name);
                 match bun_core::strings::index_of_char_usize(text, b':') {
                     // `eslint-scope` doesn't treat a namespaced name as a component.
-                    Some(_) if self.is_javascript => {}
+                    Some(_) if self.manager == ScopeManager::EslintScope => {}
                     Some(colon) => {
                         let parts = [(0, &text[..colon]), (colon + 1, &text[colon + 1..])];
                         for (offset, part) in parts {
@@ -1288,10 +1286,12 @@ impl<'f> Collector<'f, '_> {
             if export.has_module_specifier || !is_bound || spec.local.is_none() {
                 continue;
             }
-            let flags = match (self.is_javascript, export.type_only || spec.type_only) {
-                (true, _) => READ,
-                (false, true) => ReferenceFlags::READ | ReferenceFlags::TYPE,
-                (false, false) => READ | ReferenceFlags::TYPE,
+            let flags = match (self.manager, export.type_only || spec.type_only) {
+                (ScopeManager::EslintScope, _) => READ,
+                (ScopeManager::TypescriptEslint, true) => {
+                    ReferenceFlags::READ | ReferenceFlags::TYPE
+                }
+                (ScopeManager::TypescriptEslint, false) => READ | ReferenceFlags::TYPE,
             };
             let site = ReferenceSite::ExportSpec(hir::ExportSpecId(i as u32));
             self.push(site, spec.local_pos, spec.local, flags, ExprId::NONE);
@@ -1320,13 +1320,13 @@ impl<'f> Collector<'f, '_> {
                 })
                 .map(|(_, e)| e.pos)
                 .collect();
-            elements.sort_unstable();
+            elements.sort_numbers();
             // A class's name is declared before its decorators are visited, even though they come
             // before it in the source.
             let classes = file.hir.classes.iter().filter(|it| it.name == name);
             let mut decorators: Vec<(u32, u32)> =
                 classes.map(|it| (it.start, it.name_pos)).collect();
-            decorators.sort_unstable();
+            decorators.sort_numbers();
             let is_in_decorators = |pos: u32| {
                 let after = decorators.partition_point(|it| it.0 <= pos);
                 let class = after.checked_sub(1).and_then(|at| decorators.get(at));
@@ -1345,7 +1345,7 @@ impl<'f> Collector<'f, '_> {
                         return Some(Some((index, pos)));
                     }
                     if variable.is_none()
-                        && let scopes::Block::Class(class) = data.block
+                        && let scopes::Origin::Class(class) = data.origin
                         && let Some(class) = file.hir.classes.get(class.idx())
                         && class.name == name
                     {
@@ -1374,7 +1374,7 @@ impl<'f> Collector<'f, '_> {
 pub(super) fn is_in_pattern(file: &File, e: ExprId) -> bool {
     let collector = Collector {
         file,
-        is_javascript: scopes::is_javascript_mode(file),
+        manager: ScopeManager::of(file),
         found: Vec::new(),
         type_names: Vec::new(),
     };
@@ -1465,10 +1465,10 @@ impl References {
         variables: &Variables,
     ) -> References {
         let hir = &file.hir;
-        let is_javascript = scopes::is_javascript_mode(file);
+        let manager = ScopeManager::of(file);
         let mut collector = Collector {
             file,
-            is_javascript,
+            manager,
             found: Vec::with_capacity(hir.pats.len() / 2),
             type_names: Vec::with_capacity(hir.types.len() / 2),
         };
@@ -1478,7 +1478,7 @@ impl References {
         if !hir.jsx.is_empty() {
             collector.jsx_names();
         }
-        if !is_javascript {
+        if manager == ScopeManager::TypescriptEslint {
             collector.types(tree);
             if !hir.jsx.is_empty() {
                 collector.jsx_pragmas(tree, variables);
@@ -1603,7 +1603,7 @@ impl References {
             let keys =
                 keys.map(|(at, &it)| (u64::from(self.all[it as usize].name.0) << 32) | at as u64);
             let mut keys: Vec<u64> = keys.collect();
-            keys.sort();
+            keys.sort_numbers();
             keys.iter()
                 .map(|&key| unresolved[key as u32 as usize])
                 .collect()

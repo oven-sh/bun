@@ -31,7 +31,7 @@ fn variables_in(file: &File, comments: &[ConfigComment]) -> CommentVariables {
                 let language = file.language();
                 let tables = match &language.eslint_8 {
                     Some(_) => Tables::Eslint8,
-                    None if language.has_no_foreign_config => Tables::Today,
+                    None if language.has_no_foreign_config() => Tables::Today,
                     None => continue,
                 };
                 for name in parse_list_config(value) {

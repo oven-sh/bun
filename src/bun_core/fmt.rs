@@ -1,5 +1,6 @@
 //! Formatter newtypes and Display impls.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::fmt::{self, Display, Formatter, Write as _};
 
@@ -36,30 +37,22 @@ pub mod js_lexer {
 
 pub mod js_printer {
     use super::strings::Encoding;
+    use crate::string::printer::{StringSyntax, write_pre_quoted_string};
     use core::fmt;
     /// Always valid JSON and valid UTF-8: lone surrogates become `\u` escapes, malformed bytes U+FFFD.
     pub fn write_json_string(input: &[u8], f: &mut impl fmt::Write, enc: Encoding) -> fmt::Result {
         f.write_char('"')?;
-        write_pre_quoted_string(input, f, b'"', false, enc)?;
+        write_pre_quoted_json_string(input, f, enc)?;
         f.write_char('"')
     }
-    /// The escaped body without the quotes, in JSON mode (`json = true`).
-    pub(crate) fn write_pre_quoted_string(
+    /// The escaped body without the quotes.
+    pub(crate) fn write_pre_quoted_json_string(
         input: &[u8],
         f: &mut impl fmt::Write,
-        quote: u8,
-        ascii_only: bool,
         enc: Encoding,
     ) -> fmt::Result {
-        crate::string::printer::write_pre_quoted_string(
-            input,
-            &mut FmtSink(f),
-            quote,
-            ascii_only,
-            true,
-            enc,
-        )
-        .map_err(|_| fmt::Error)
+        write_pre_quoted_string(input, &mut FmtSink(f), StringSyntax::Json, false, enc)
+            .map_err(|_| fmt::Error)
     }
 
     /// `string::printer` writes escapes, ASCII runs and whole code points, so each chunk is UTF-8 on its own.
@@ -148,7 +141,6 @@ pub struct Table<
 > {
     pub(crate) column_names: &'a [&'a [u8]],
     pub(crate) column_inside_lengths: &'a [usize],
-    pub(crate) column_color: &'static str,
 }
 
 impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
@@ -156,15 +148,10 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
         enable_ansi_colors: C,
     };
 
-    pub fn init(
-        column_names: &'a [&'a [u8]],
-        column_inside_lengths: &'a [usize],
-        column_color: &'static str,
-    ) -> Self {
+    pub fn init(column_names: &'a [&'a [u8]], column_inside_lengths: &'a [usize]) -> Self {
         Self {
             column_names,
             column_inside_lengths,
-            column_color,
         }
     }
 
@@ -221,11 +208,7 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
             for _ in 0..L {
                 crate::pretty!(" ");
             }
-            Output::pretty(format_args!(
-                "<b><{}>{}<r>",
-                self.column_color,
-                bstr::BStr::new(self.column_names[i]),
-            ));
+            crate::pretty!("<b><blue>{}<r>", bstr::BStr::new(self.column_names[i]));
             for _ in self.column_names[i].len()..(column_inside_length + R) {
                 crate::pretty!(" ");
             }
@@ -456,7 +439,7 @@ impl Display for JSONFormatterUTF8<'_> {
         if self.opts.quote {
             js_printer::write_json_string(self.input, f, strings::Encoding::Utf8)
         } else {
-            js_printer::write_pre_quoted_string(self.input, f, b'"', false, strings::Encoding::Utf8)
+            js_printer::write_pre_quoted_json_string(self.input, f, strings::Encoding::Utf8)
         }
     }
 }
@@ -471,6 +454,14 @@ pub fn format_json_string_utf8(
     opts: JSONFormatterUTF8Options,
 ) -> JSONFormatterUTF8<'_> {
     JSONFormatterUTF8 { input: text, opts }
+}
+
+/// Appends `text` as a JSON string, with the quotes.
+pub fn push_json_string(out: &mut Vec<u8>, text: &[u8]) {
+    out.push_fmt(format_args!(
+        "{}",
+        format_json_string_utf8(text, Default::default())
+    ));
 }
 
 /// Replaces each `{[name]s}` placeholder in `template` with the value paired
@@ -720,7 +711,7 @@ impl fmt::Display for Raw<'_> {
 }
 
 // Canonical `SliceCursor` / `buf_print` / `buf_print_len` live in T0
-// `bun_alloc` so that crate can use them too; re-exported here for the
+// `bun_alloc`; re-exported here for the
 // `bun_core::fmt::` callers and extended with an `io::Write` face so the same
 // struct also serves as a fixed-buffer write sink for write-only sites.
 pub use bun_alloc::{SliceCursor, buf_print, buf_print_len};
@@ -795,6 +786,18 @@ impl core::fmt::Write for VecWriter<'_> {
     }
 }
 
+pub trait PushFmt {
+    /// Appends `args`. Like `format!`, panics if a `Display` impl fails.
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>);
+}
+
+impl PushFmt for Vec<u8> {
+    #[inline]
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>) {
+        core::fmt::write(&mut VecWriter(self), args).expect("a Display impl returned an error");
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // parse_int / parse_unsigned — canonical &[u8] integer parsers.
 //
@@ -829,7 +832,7 @@ impl ParseIntError {
 #[inline]
 fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     debug_assert!((2..=36).contains(&radix));
-    if digits.is_empty() || digits[0] == b'_' || *digits.last().unwrap() == b'_' {
+    if matches!(digits, [] | [b'_', ..] | [.., b'_']) {
         return Err(ParseIntError::InvalidCharacter);
     }
     let radix_u = radix as u128;
@@ -1147,7 +1150,7 @@ pub fn js_decimal_literal_len(text: &[u8]) -> usize {
 pub fn js_array_index(name: &[u8]) -> Option<u32> {
     if name.is_empty()
         || name.len() > 10
-        || (name.len() > 1 && name[0] == b'0')
+        || matches!(name, [b'0', _, ..])
         || !name.iter().all(u8::is_ascii_digit)
     {
         return None;
@@ -1206,44 +1209,40 @@ pub fn format_latin1(slice_: &[u8], writer: &mut impl fmt::Write) -> fmt::Result
 // URLFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-pub struct URLFormatter<'a> {
-    pub proto: URLProto,
-    pub hostname: Option<&'a [u8]>,
-    pub port: Option<u16>,
-}
-
-impl Default for URLFormatter<'_> {
-    fn default() -> Self {
-        Self {
-            proto: URLProto::Http,
-            hostname: None,
-            port: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum URLProto {
-    Http,
-    Https,
-    Unix,
-    Abstract,
+pub enum URLFormatter<'a> {
+    Http {
+        hostname: Option<&'a [u8]>,
+        port: u16,
+    },
+    Https {
+        hostname: Option<&'a [u8]>,
+        port: u16,
+    },
+    Unix(&'a [u8]),
+    Abstract(&'a [u8]),
 }
 
 impl Display for URLFormatter<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}://",
-            match self.proto {
-                URLProto::Http => "http",
-                URLProto::Https => "https",
-                URLProto::Unix => "unix",
-                URLProto::Abstract => "abstract",
+        let (scheme, default_port, hostname, port) = match *self {
+            Self::Http { hostname, port } => ("http://", 80, hostname, port),
+            Self::Https { hostname, port } => ("https://", 443, hostname, port),
+            Self::Unix(path) => {
+                // Without a leading `/`, the URL parser reads the first segment as the host.
+                let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
+                f.write_str("unix://")?;
+                write_socket_path(f, &path[..host_len], UrlPart::Host)?;
+                return write_socket_path(f, &path[host_len..], UrlPart::Path);
             }
-        )?;
+            Self::Abstract(name) => {
+                f.write_str("abstract://")?;
+                write_socket_path(f, name, UrlPart::Host)?;
+                return f.write_str("/");
+            }
+        };
+        f.write_str(scheme)?;
 
-        if let Some(hostname) = self.hostname {
+        if let Some(hostname) = hostname {
             let needs_brackets =
                 hostname[0] != b'[' && crate::ip_address::is_ipv6_address(hostname);
             if needs_brackets {
@@ -1255,31 +1254,50 @@ impl Display for URLFormatter<'_> {
             f.write_str("localhost")?;
         }
 
-        if self.proto == URLProto::Unix {
-            return Ok(());
-        }
-
-        let is_port_optional = self.port.is_none()
-            || (self.proto == URLProto::Https && self.port == Some(443))
-            || (self.proto == URLProto::Http && self.port == Some(80));
-        if is_port_optional {
+        if port == default_port {
             f.write_str("/")
         } else {
-            write!(f, ":{}/", self.port.unwrap())
+            write!(f, ":{port}/")
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    Path,
+    Host,
+}
+
+/// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt::Result {
+    for &b in bytes {
+        let encode = match b {
+            0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
+            // Forbidden host code points.
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => part == UrlPart::Host,
+            // The rest of the path percent-encode set.
+            b'"' | b'`' | b'{' | b'}' => part == UrlPart::Path,
+            _ => false,
+        };
+        if encode {
+            write!(f, "%{b:02X}")?;
+        } else {
+            f.write_char(b as char)?;
+        }
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────────────────────────
 // HostFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Writes `host`, then `:port` unless `host` already carries one or `port` is the scheme default.
+/// Writes `host`, then `:port` unless `host` already carries one or `port` is `default_port`.
 pub struct HostFormatter<'a> {
     /// `example.com`, `example.com:8080`, `[::1]` or `[::1]:8080`.
     pub host: &'a [u8],
     pub port: Option<u16>,
-    pub is_https: bool,
+    pub default_port: u16,
 }
 
 impl HostFormatter<'_> {
@@ -1301,13 +1319,10 @@ impl Display for HostFormatter<'_> {
             return Ok(());
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.is_https && self.port == Some(443))
-            || (!self.is_https && self.port == Some(80));
-        if !is_port_optional {
-            write!(f, ":{}", self.port.unwrap())?;
+        match self.port {
+            Some(port) if port != self.default_port => write!(f, ":{port}"),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -2398,7 +2413,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
 
                         // JSX
                         'jsx: {
-                            if text.len() > 1 && text[0] == b'/' {
+                            if matches!(text, [b'/', _, ..]) {
                                 i = 2;
                             }
                             prev_keyword = None;
@@ -2854,10 +2869,11 @@ pub const fn hex_digit_value_u32(c: u32) -> Option<u8> {
 /// `Result`, `.unwrap()` when pre-validated, `?` in `Option` context.
 #[inline]
 pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
-    match (hex_digit_value(hi), hex_digit_value(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
+    let (h, l) = (HEX_DECODE_TABLE[hi as usize], HEX_DECODE_TABLE[lo as usize]);
+    if (h | l) == HEX_INVALID {
+        return None;
     }
+    Some((h << 4) | l)
 }
 
 /// Parse exactly 4 ASCII hex digits from `input[..4]` into a `u16`.
@@ -2873,13 +2889,10 @@ pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
 /// the `strings` module note on caller-specific surrogate policy.
 #[inline]
 pub const fn parse_hex4(input: &[u8]) -> Option<u16> {
-    if input.len() < 4 {
+    let &[first, second, third, fourth, ..] = input else {
         return None;
-    }
-    match (
-        hex_pair_value(input[0], input[1]),
-        hex_pair_value(input[2], input[3]),
-    ) {
+    };
+    match (hex_pair_value(first, second), hex_pair_value(third, fourth)) {
         (Some(hi), Some(lo)) => Some(((hi as u16) << 8) | lo as u16),
         _ => None,
     }
@@ -3843,7 +3856,7 @@ impl ContentHash {
     pub fn widen_to_distinguish(names: &mut [ContentHash]) -> bool {
         let mut order: Vec<usize> = (0..names.len()).collect();
         // Only equal-width names can print the same; sorting by width first keeps them adjacent.
-        order.sort_unstable_by_key(|&i| (names[i].len(), names[i].bytes()));
+        order.shared_sort_by_key(|&i| (names[i].len(), names[i].bytes()));
         let mut widened = false;
         for pair in order.windows(2) {
             let (a, b) = (names[pair[0]], names[pair[1]]);

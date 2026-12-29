@@ -38,11 +38,4 @@ JSDOMObject::JSDOMObject(JSC::Structure* structure, JSC::JSGlobalObject& globalO
     // ASSERT(scriptExecutionContext() || globalObject.classInfo(globalObject.vm()) == JSRemoteDOMWindow::info());
 }
 
-JSC::JSValue cloneAcrossWorlds(JSC::JSGlobalObject& lexicalGlobalObject, const JSDOMObject& owner, JSC::JSValue value)
-{
-    if (isWorldCompatible(lexicalGlobalObject, value))
-        return value;
-    return JSC::jsNull();
-}
-
 } // namespace WebCore

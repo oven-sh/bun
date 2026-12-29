@@ -33,6 +33,12 @@ pub(crate) struct DateTimeRule {
     pub(crate) time_type: TimeRuleType,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TimeType {
+    Standard,
+    Daylight,
+}
+
 /// In milliseconds.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TimeZoneRule {
@@ -50,6 +56,13 @@ impl TimeZoneRule {
 
     pub(crate) fn total_offset(self) -> i32 {
         self.raw_offset.wrapping_add(self.dst_savings)
+    }
+
+    pub(crate) fn time_type(self) -> TimeType {
+        match self.dst_savings {
+            0 => TimeType::Standard,
+            _ => TimeType::Daylight,
+        }
     }
 }
 

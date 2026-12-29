@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
+import { untilRefused } from "../../_util/until-refused";
 
 declare module "bun" {
   namespace SQL {
@@ -1668,12 +1669,28 @@ describe("SQL adapter environment variable precedence", () => {
   });
 
   describe("the error of a refused connection", () => {
-    // Without a host, the port is free on both address families.
+    const heldPorts: net.Socket[] = [];
+    afterAll(() => heldPorts.forEach(socket => socket.destroy()));
+
+    // Without a host, the port is free on both address families. The accepted end of a connection that stays open has
+    // it on each of them, so no other server is given it.
     async function closedPort() {
       const reserved = net.createServer().listen(0);
       await once(reserved, "listening");
       const { port } = reserved.address() as net.AddressInfo;
-      await new Promise(closed => reserved.close(closed));
+      const hosts: string[] = [];
+      for (const host of ["127.0.0.1", "::1"]) {
+        const accepted = once(reserved, "connection");
+        const holder = net.connect(port, host);
+        const connected = await once(holder, "connect").catch(() => null);
+        if (!connected) continue; // This machine has no IPv6.
+        const [peer] = await accepted;
+        for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+        hosts.push(host);
+      }
+      reserved.unref();
+      reserved.close();
+      for (const host of hosts) await untilRefused(port, host);
       return port;
     }
 

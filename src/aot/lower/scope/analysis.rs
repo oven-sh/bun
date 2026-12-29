@@ -1,3 +1,4 @@
+use bun_sort::{NumberKey, SortByNumber};
 use core::cmp::Ordering;
 use core::ops::Range;
 
@@ -5,9 +6,10 @@ use bun_sema::bind::{CodeUnit, ScopeId, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, FnId, MemberId, StmtId};
 use bun_sema::program::FileId;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 
 use super::ScopeSlot;
+use super::walk::Wrapper;
 use crate::ir::generated::FunctionFlags;
 use crate::ir::{FunctionKey, VariableKey};
 use crate::lower::captures::Capture;
@@ -27,6 +29,13 @@ impl Ord for BindingRef {
             _ => self.compare_with_slot(other),
         }
     }
+}
+
+bun_sort::number_key! {
+    BindingRef: (bool, u32, (u8, u32)), |it| match it {
+        BindingRef::Symbol(symbol) => (false, symbol.0, (0, 0)),
+        BindingRef::Slot(scope, slot) => (true, scope.0, slot.order()),
+    };
 }
 
 impl PartialOrd for BindingRef {
@@ -210,29 +219,35 @@ pub(crate) struct ScopeAnalysis {
     pub(super) summaries_of_source_functions: Vec<u32>,
     pub(super) captures: Vec<Capture>,
     pub(super) arguments_objects: ArgumentsObjects,
+    pub(super) functions_that_name_arguments_once: Vec<FnId>,
     pub(super) loops: LoopStores,
     pub(super) tries: StoresUnderHandlers,
     pub(super) field_initializers: Vec<(MemberId, FunctionKey)>,
     pub(super) initialized_holders: Vec<(FunctionKey, SymbolId)>,
     pub(super) registries: Vec<(ScopeId, BindingRef)>,
-    pub(super) has_wrapper_parameters: bool,
-    pub(super) wrapper_slots: WrapperSlots,
-}
-
-pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
-    let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
-    Some(list[index].1)
+    pub(super) wrapper: Wrapper,
 }
 
 #[inline]
-pub(super) fn sort_unique<T: Ord>(list: &mut Vec<T>) {
+pub(super) fn sort_unique<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
     if list.len() > 1 {
         sort_unique_of_several(list);
     }
 }
 
-fn sort_unique_of_several<T: Ord>(list: &mut Vec<T>) {
-    list.sort_unstable();
+pub(super) fn sort_unique_and_list_unrepeated<T: NumberKey + Copy + PartialEq>(
+    list: &mut Vec<T>,
+) -> Vec<T> {
+    list.sort_numbers();
+    let runs = list.chunk_by(|first, second| first == second);
+    let unrepeated = runs.filter(|run| run.len() == 1).map(|run| run[0]);
+    let unrepeated = unrepeated.collect();
+    list.dedup();
+    unrepeated
+}
+
+fn sort_unique_of_several<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
+    list.sort_numbers();
     list.dedup();
 }
 
@@ -294,7 +309,7 @@ impl ScopeAnalysis {
         Some(calls[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(in crate::lower) fn placement(&self, binding: BindingRef) -> Option<Placement> {
         match binding {
             BindingRef::Symbol(symbol) => match self.forms.get(symbol.idx()) {
@@ -386,16 +401,22 @@ impl ScopeAnalysis {
 
     #[inline]
     pub(in crate::lower) fn has_wrapper_parameters(&self) -> bool {
-        self.has_wrapper_parameters
+        self.wrapper.has_parameters()
     }
 
     #[inline]
     pub(in crate::lower) fn wrapper_slots(&self) -> WrapperSlots {
-        self.wrapper_slots
+        self.wrapper.slots()
     }
 
     pub(in crate::lower) fn arguments_object(&self, unit: CodeUnit) -> ArgumentsObject {
         self.arguments_objects.get(unit)
+    }
+
+    pub(in crate::lower) fn names_arguments_once(&self, function: FnId) -> bool {
+        self.functions_that_name_arguments_once
+            .binary_search(&function)
+            .is_ok()
     }
 
     pub(in crate::lower) fn stored_in_loop(&self, statement: StmtId) -> &[BindingRef] {
@@ -447,5 +468,50 @@ impl ScopeAnalysis {
         let functions = &self.functions;
         let index = functions.binary_search_by_key(&key, |function| function.key);
         index.ok().map(|index| &functions[index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ClassSlot;
+    use bun_sema::bind::CommonJsVariable;
+
+    #[test]
+    fn bindings_are_ordered_as_their_numbers() {
+        let slots = [
+            ScopeSlot::This,
+            ScopeSlot::NewTarget,
+            ScopeSlot::Callee,
+            ScopeSlot::HomeObject,
+            ScopeSlot::Arguments,
+            ScopeSlot::ArgumentsBinding,
+            ScopeSlot::CommonJs(CommonJsVariable::Module),
+            ScopeSlot::CommonJs(CommonJsVariable::Dirname),
+            ScopeSlot::WithObject,
+            ScopeSlot::EvalVariables,
+            ScopeSlot::ParameterEvalVariables,
+            ScopeSlot::ModuleInstance,
+            ScopeSlot::Class(ClassSlot::ClassObject),
+            ScopeSlot::Class(ClassSlot::ClassToken),
+            ScopeSlot::Class(ClassSlot::ComputedKey(MemberId(0))),
+            ScopeSlot::Class(ClassSlot::ComputedKey(MemberId(7))),
+            ScopeSlot::Class(ClassSlot::StaticField(MemberId(3))),
+            ScopeSlot::Class(ClassSlot::PrivateMethod(MemberId(1))),
+            ScopeSlot::Class(ClassSlot::DecoratorState),
+            ScopeSlot::Class(ClassSlot::TokenOfMorePrivateNames(MemberId(1))),
+        ];
+        let mut bindings = vec![
+            BindingRef::Symbol(SymbolId(0)),
+            BindingRef::Symbol(SymbolId(u32::MAX)),
+        ];
+        for scope in [ScopeId(0), ScopeId(u32::MAX)] {
+            bindings.extend(slots.iter().map(|&slot| BindingRef::Slot(scope, slot)));
+        }
+        for a in &bindings {
+            for b in &bindings {
+                assert_eq!(a.cmp(b), a.number().cmp(&b.number()), "{a:?} {b:?}");
+            }
+        }
     }
 }

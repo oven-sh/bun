@@ -7,17 +7,7 @@ type Members = {
 };
 
 export const membersChangingNothing: Readonly<Record<string, Members>> = {
-  "%DNSResolver%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPSServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPServer%": {
+  "%ChannelWrap%": {
     methods: {},
     getters: {},
     accessors: {},
@@ -106,31 +96,10 @@ export const membersChangingNothing: Readonly<Record<string, Members>> = {
 type Binding = Calls & { functions: number; taken: readonly number[]; refused: readonly number[] };
 
 export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
-  "native:Cpp:NodeURL.cpp:Bun::createNodeICUBinding": {
-    functions: 2,
-    sets: 520,
-    returned: 518,
-    taken: [0],
-    refused: [],
-  },
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": {
-    functions: 3,
-    sets: 780,
-    returned: 777,
-    taken: [0],
-    refused: [],
-  },
   "native:Cpp:NodeV8.cpp:Bun::createNodeV8Binding": {
     functions: 4,
     sets: 1040,
     returned: 786,
-    taken: [0, 1],
-    refused: [],
-  },
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": {
-    functions: 1,
-    sets: 252,
-    returned: 4,
     taken: [0, 1],
     refused: [],
   },
@@ -166,13 +135,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     functions: 1,
     sets: 316,
     returned: 5,
-    taken: [0],
-    refused: [],
-  },
-  "native:NewCppFunction:decodeURIComponentSIMD.cpp:jsFunctionDecodeURIComponentSIMD": {
-    functions: 1,
-    sets: 192,
-    returned: 192,
     taken: [0],
     refused: [],
   },

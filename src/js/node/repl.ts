@@ -624,7 +624,11 @@ function loadImpl(): Loaded {
             specifier,
             parentURL,
             importAttributes,
-            phase === "evaluation" ? cascadedLoader.kEvaluationPhase : cascadedLoader.kSourcePhase,
+            phase === "evaluation"
+              ? cascadedLoader.kEvaluationPhase
+              : phase === "defer"
+                ? cascadedLoader.kDeferPhase
+                : cascadedLoader.kSourcePhase,
           );
         }
         // `experimentalREPLAwait` is set to true by default.

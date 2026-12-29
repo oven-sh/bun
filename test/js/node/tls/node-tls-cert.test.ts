@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { once } from "events";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, tls as harnessCert, invalidTls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, tls as harnessCert, invalidTls, tempDir, tmpdirSync } from "harness";
+import { X509Certificate } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server, TLSSocket } from "node:tls";
 import { join } from "path";
@@ -493,6 +494,32 @@ it("Fail to find CA for server, which also sent a certificate with a blocked pub
   }
 });
 
+// Appendix of https://bugzilla.mozilla.org/show_bug.cgi?id=2083449#c82
+it.each([
+  ["EM DV TLS CA - G2B", "829EC444B8BE3DFD2D030A0D9E7A1D0DD2A3C2C325D39589C27AC9A065BAE793"],
+  ["EM DV TLS CA - G2C", "0427EA3CB4A7B4CB205E77A7B166D332BEDB8E8EF469BC5E883169C8D0AC876D"],
+  ["EM OV TLS CA - G2B", "6A7A93861982B664001710A0EFD04C8A72F6A23E252B280911797E0BF1BD9012"],
+  ["EM OV TLS CA - G2C", "DE767792E870BD32F331029FC89DC24C53F9DF970DC70F1EA30CF29DB3F94BA9"],
+  ["EM EV TLS CA - G2B", "E072B30D7F5B8BCF0080E51D6CC7765767072DB2319E9BB1CD3D02A086898750"],
+  ["EM EV TLS CA - G2C", "C3BC2B480FB1A1AB4D0BA1ED6C7B53E096447045733620991A32D6798D77AA20"],
+  ["EM OV CS CA - G2B", "913F1A04B02814B604AC5275ACB201B1C802B2C0F1B4986FB1A1EB595958E072"],
+  ["EM OV CS CA - G2C", "EBAC91B8EC9853323779EDB393C595FADB29DD4DDB20C47E336F2A021684F27B"],
+])("The public key of %s is blocked.", async (_name, fingerprint) => {
+  const revoked = readFileSync(join(import.meta.dir, "fixtures", "revoked-emudhra-rsa-cas.pem"), "utf8")
+    .split(/(?=-----BEGIN)/)
+    .find(pem => new X509Certificate(pem).fingerprint256.replaceAll(":", "") === fingerprint);
+  expect(revoked).toBeString();
+
+  const result = await connect({
+    client: { checkServerIdentity },
+    server: { key: serverTls.key, cert: serverTls.cert + "\n" + revoked },
+  }).then(
+    () => "connected",
+    err => err.code,
+  );
+  expect(result).toBe("CERT_REVOKED");
+});
+
 it("Server sent their CA, but CA cannot be trusted if it is not locally known.", async () => {
   try {
     await connect({
@@ -752,6 +779,48 @@ it("tls.connect should use NODE_EXTRA_CA_CERTS even if the used CA is not first 
   expect(await proc.exited).toBe(0);
 });
 
+it.each([
+  ["first", `\uFEFF${serverTls.ca}\n${clientTls.cert}`],
+  ["second", `\uFEFF${clientTls.cert.trim()}\n\uFEFF${serverTls.ca}`],
+])("a UTF-8 byte order mark before the %s PEM block is skipped", async (_, bundle) => {
+  using dir = tempDir("pem-bom", { "bom.pem": bundle });
+  const bundlePath = join(String(dir), "bom.pem");
+
+  await using server = await createTLSServer({
+    key: `\uFEFF${serverTls.key}`,
+    cert: `\uFEFF${serverTls.cert}`,
+    passphrase: "123123123",
+  });
+
+  for (const name of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]) {
+    await using proc = Bun.spawn({
+      env: { ...bunEnv, SERVER_PORT: server.address.port.toString(), [name]: bundlePath },
+      stderr: "pipe",
+      stdout: "ignore",
+      cmd: [bunExe(), join(import.meta.dir, "node-tls-cert-extra-ca.fixture.js")],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ name, stderr, exitCode }).toEqual({ name, stderr: "", exitCode: 0 });
+  }
+
+  await using defaults = Bun.spawn({
+    env: bunEnv,
+    stderr: "inherit",
+    cmd: [
+      bunExe(),
+      "-p",
+      "tls.setDefaultCACertificates([fs.readFileSync(process.argv.at(-1))]), tls.getCACertificates().length",
+      bundlePath,
+    ],
+  });
+  expect(await defaults.stdout.text()).toBe("3\n");
+
+  const socket = tls.connect({ host: "127.0.0.1", port: server.address.port, ca: bundle, checkServerIdentity });
+  await once(socket, "secureConnect");
+  expect(socket.authorized).toBe(true);
+  socket.destroy();
+});
+
 it("tls.connect should ignore invalid NODE_EXTRA_CA_CERTS", async () => {
   await using server = await createTLSServer({
     key: serverTls.key,
@@ -998,6 +1067,49 @@ describe("expired or not-yet-valid CA in the trust set", () => {
     });
   }
 
+  describe.each(["server", "client"])("a %s with a lone leaf completes its chain from its own CAs", sender => {
+    // `ca` is stored in DER order, where int-expired comes before int-valid. addCACert() keeps the order of the calls.
+    it.each([
+      [["int-valid", "int-expired"], [], "int-valid"],
+      [[], ["int-expired", "int-valid"], "int-valid"],
+      [[], ["int-future", "int-valid"], "int-valid"],
+      [["int-expired"], [], "int-expired"],
+      [["int-future"], [], "int-future"],
+    ])("ca %j and addCACert %j send %s", async (ca, added, expected) => {
+      const secureContext = tls.createSecureContext({ key: leafKey, cert: F.leaf, ca: ["root", ...ca].map(n => F[n]) });
+      for (const name of added) secureContext.context.addCACert(F[name]);
+      const receiver = { key: leafKey, cert: F.leaf + F["int-valid"], ca: F.root };
+
+      await using server = tls.createServer({
+        ...(sender === "server" ? { SNICallback: (_, done) => done(null, secureContext) } : receiver),
+        requestCert: true,
+        rejectUnauthorized: false,
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = tls.connect({
+        ...(sender === "client" ? { secureContext } : receiver),
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+        servername: "localhost",
+        rejectUnauthorized: false,
+      });
+      const [[accepted]] = await Promise.all([once(server, "secureConnection"), once(client, "secureConnect")]);
+      try {
+        const peer = sender === "server" ? client : accepted;
+        expect({
+          issuer: peer.getPeerCertificate(true).issuerCertificate.fingerprint256,
+          authorized: peer.authorized,
+        }).toEqual({
+          issuer: new X509Certificate(F[expected]).fingerprint256,
+          authorized: expected === "int-valid",
+        });
+      } finally {
+        client.destroy();
+        accepted.destroy();
+      }
+    });
+  });
+
   it("a CA with a malformed validity field is rejected when the context is created, not ignored", () => {
     const der = Buffer.from(F["int-valid"].replace(/-----[^\n]+-----|\s/g, ""), "base64");
     // notBefore is a 13-byte UTCTime (tag 0x17, length 0x0d); corrupt one of its digits.
@@ -1007,6 +1119,60 @@ describe("expired or not-yet-valid CA in the trust set", () => {
     bad[notBefore + 2] = 0x58; // 'X'
     const pem = `-----BEGIN CERTIFICATE-----\n${bad.toString("base64")}\n-----END CERTIFICATE-----\n`;
     expect(() => tls.createSecureContext({ ca: [F.root, pem] })).toThrow();
+  });
+});
+
+describe("CA with an iPAddress name constraint", () => {
+  // Every *-ca.pem is the same CA name and key with a different nameConstraints extension, so each one anchors both leaves.
+  const read = (name: string) => readFileSync(join(import.meta.dir, "fixtures", "ip-name-constraints", name), "utf8");
+  const permitted = ["permitted subtree violation", "PERMITTED_VIOLATION"] as const;
+  const excluded = ["excluded subtree violation", "EXCLUDED_VIOLATION"] as const;
+
+  it.each([
+    ["ipv4-any", "ipv4", undefined],
+    ["ipv4-subnet", "ipv4", undefined],
+    ["ipv4-outside", "ipv4", permitted],
+    ["ipv4-excluded", "ipv4", excluded],
+    ["ipv4-excluded-other", "ipv4", undefined],
+    ["ipv6-any", "ipv6", undefined],
+    ["ipv6-subnet", "ipv6", undefined],
+    ["ipv6-outside", "ipv6", permitted],
+    ["ipv6-excluded", "ipv6", excluded],
+    ["ipv6-excluded-other", "ipv6", undefined],
+    ["dual-stack", "ipv4", undefined],
+    ["dual-stack", "ipv6", undefined],
+    ["ipv4-any", "ipv6", permitted],
+    ["ipv6-any", "ipv4", permitted],
+  ] as const)("%s CA, leaf with an %s address", async (authority, family, violation) => {
+    const ca = read(`${authority}-ca.pem`);
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { key: read("leaf-key.pem"), cert: read(`${family}-cert.pem`) },
+      fetch: () => new Response("verified"),
+    });
+
+    // Both leaves also name DNS:localhost, so only the chain check can fail.
+    const socket = tls.connect({ host: "127.0.0.1", port: server.port, servername: "localhost", ca });
+    try {
+      const connected = once(socket, "secureConnect");
+      if (violation) {
+        await expect(connected).rejects.toMatchObject({ code: "UNSPECIFIED", message: violation[0] });
+      } else {
+        await connected;
+        expect(socket.authorized).toBe(true);
+      }
+    } finally {
+      socket.destroy();
+    }
+
+    if (family !== "ipv4") return;
+    const response = fetch(`https://127.0.0.1:${server.port}/`, { keepalive: false, tls: { ca } });
+    if (violation) {
+      await expect(response).rejects.toMatchObject({ code: violation[1] });
+    } else {
+      expect(await (await response).text()).toBe("verified");
+    }
   });
 });
 

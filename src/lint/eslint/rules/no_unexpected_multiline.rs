@@ -55,7 +55,7 @@ fn break_after_type_args<'a>(call: Call<'a>, file: &'a File<'a>) -> Option<Span>
 /// With `--fix-dangerously` oxlint puts a `;` before it.
 fn report<'a>(at: Span, message: &'static Message, cx: &Cx<'a, NoUnexpectedMultiline>) {
     let report = cx.report(at, message).hint("Parsed as part of the previous line. Add a semicolon there.");
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         report.fix_dangerously(|fixer| fixer.insert_before(at, ";"));
     }
 }
@@ -72,14 +72,14 @@ impl NoUnexpectedMultiline {
 
     fn check_call<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint also checks a call without arguments, and skips the last call of an optional chain.
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         if let Some(call) = e.as_call()
             && !call.is_optional()
-            && match is_oxlint {
-                true => !e.is_chain_root(),
-                false => !call.args().is_empty(),
+            && match tool {
+                Tool::Oxlint => !e.is_chain_root(),
+                Tool::Eslint => !call.args().is_empty(),
             }
-            && let Some(open) = match is_oxlint && !call.type_args().is_empty() {
+            && let Some(open) = match tool == Tool::Oxlint && !call.type_args().is_empty() {
                 true => break_after_type_args(call, cx.file()),
                 false => break_after(call.callee()),
             }
@@ -135,7 +135,7 @@ impl NoUnexpectedMultiline {
         };
         // oxlint compares the offset of the line break relative to the end of `a` with the absolute offset of `a`'s
         // start.
-        if cx.language().is_oxlint
+        if cx.language().is_oxlint()
             && strings::index_of_char_usize(cx.slice(Span::new(left.span().end, e.span().end)), b'\n')
                 .is_none_or(|newline| newline >= inner.span().start as usize)
         {
@@ -147,7 +147,7 @@ impl NoUnexpectedMultiline {
             && after.value().iter().all(|c| match c {
                 b'g' | b'i' | b'm' | b's' | b'u' | b'y' => true,
                 // oxlint doesn't know these flags.
-                b'd' | b'v' => !cx.language().is_oxlint,
+                b'd' | b'v' => !cx.language().is_oxlint(),
                 _ => false,
             })
         {

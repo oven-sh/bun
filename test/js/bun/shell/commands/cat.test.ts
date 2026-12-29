@@ -124,6 +124,14 @@ test.skipIf(isWindows)("cat (builtin) stops reading while nothing takes its outp
   expect(await proc.exited).toBe(0);
 });
 
+test("cat (builtin) does not take an empty operand for the working directory", async () => {
+  expect(await runScript(`cat "" 2>&1`, "", true)).toEqual({
+    stdout: "cat: No such file or directory\nexit=1\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.skipIf(!isWindows)("cat (builtin) leaves the rest of stdin to the next command after a write error", async () => {
   using dir = tempDir("shell-cat-write-error", {
     input: Buffer.alloc(1 << 20),

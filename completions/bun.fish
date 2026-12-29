@@ -93,6 +93,12 @@ complete -c bun \
 	-n $flag_applies --no-files -l 'use' -r -d 'Use a framework (ex: next)'
 complete -c bun \
 	-n $flag_applies --no-files -l 'hot' -r -d 'Enable hot reloading in Bun\'s JavaScript runtime'
+complete -c bun \
+	-n $flag_applies --no-files -l 'check' -d 'Type check before running. Nothing runs if there are type errors'
+complete -c bun \
+	-n $flag_applies --no-files -l 'runExternalCode' -d 'With --check: run the programs from node_modules that contentMappers in tsconfig.json lists'
+complete -c bun \
+	-n "__fish_use_subcommand" -l "aot-program-file" -r -F -d 'Run a file that bun compile --no-compile-runtime wrote'
 
 # Complete dev and create as first subcommand.
 complete -c bun \
@@ -206,6 +212,8 @@ complete -c bun \
 # Add built-in subcommands with descriptions.
 complete -c bun -n "__fish_use_subcommand" -a "create" -f -d "Create a new project from a template"
 complete -c bun -n "__fish_use_subcommand" -a "build bun" --require-parameter -F -d "Transpile and bundle one or more files"
+complete -c bun -n "__fish_seen_subcommand_from build" -l "library" -d "Build a package to publish: JavaScript, .d.ts files and a package.json"
+complete -c bun -n "__fish_seen_subcommand_from build" -l "outdir" -r -F -d "Write the output to this folder"
 complete -c bun -n "__fish_use_subcommand" -a "upgrade" -d "Upgrade Bun"
 complete -c bun -n "__fish_use_subcommand" -a "run" -d "Run a script or package binary"
 complete -c bun -n "__fish_use_subcommand" -a "install" -d "Install dependencies from package.json" -f
@@ -225,7 +233,8 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "define" -r -d "Subs
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "env" -r -d "Inline environment variables: inline, disable or a prefix*"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "asset" -r -F -d "Embed a file or directory into the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "external" -r -d "Exclude a module from the executable"
-complete -c bun -n "__fish_seen_subcommand_from compile" -l "minify" -d "Enable all minification flags"
+complete -c bun -n "__fish_seen_subcommand_from build compile" -l "development" -d "Set NODE_ENV=development. The default is production"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "minify" -d "Minify syntax, whitespace and identifiers"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "sourcemap" -r -d "Build with sourcemaps"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "tsconfig-override" -r -F -d "Use this tsconfig.json"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-exec-argv" -r -d "Prepend arguments to the executable's execArgv"
@@ -240,11 +249,11 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "obfuscate" -d "Stri
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-inspector" -d "Let a debugger attach to the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-in-place" -d "Keep modules at their paths on disk. The executable only runs on the machine that built it"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-function-source" -d "Don't embed function source code. fn.toString() returns [native code]"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-runtime" -d "Write the compiled program without the Bun runtime"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-aot" -d "Bundle the JavaScript into the executable instead of compiling it to machine code"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim" -d "Remove the Bun and Node.js APIs your code never calls from the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim-locales" -r -d "Keep only these locales, such as en,de-AT. Implies --trim"
-complete -c bun -n "__fish_seen_subcommand_from compile" -l "library" -d "Build a package to publish instead of an executable"
-complete -c bun -n "__fish_seen_subcommand_from compile" -l "outdir" -r -F -d "With --library: the folder the package is written to"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "outdir" -r -F -d "With --target=browser: the folder the HTML files are written to"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-script" -d "Run this command even if the project has a compile script"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "cwd" -r -F -d "Set the working directory"
 complete -c bun -n "__fish_seen_subcommand_from compile" -s "h" -l "help" -d "Print this help menu"
@@ -255,13 +264,17 @@ complete -c bun -n "__fish_seen_subcommand_from check" -s "b" -l "build" -d "Che
 complete -c bun -n "__fish_seen_subcommand_from check" -l "no-pretty" -d "One line per error"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "all" -d "Show every error"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "threads" -r -d "Number of threads"
+complete -c bun -n "__fish_seen_subcommand_from check" -s "i" -l "incremental" -d "Check only what a change affects"
+complete -c bun -n "__fish_seen_subcommand_from check" -s "f" -l "force" -d "Check every file, whatever was saved"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "no-follow-imports" -d "Report only the errors of the files you name"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "timing" -d "Print load and check times, and the slowest files"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "cwd" -r -d "Set the working directory"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "no-script" -d "Run the type checker even if the project has a check script"
+complete -c bun -n "__fish_seen_subcommand_from check" -l "runExternalCode" -d "Run the programs from node_modules that contentMappers in tsconfig.json lists"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "aot" -d "Also report the errors bun compile would report for these entry points"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "explain" -r -d "With --aot: print a report. guards lists every type guard that can fail at run time"
 complete -c bun -n "__fish_seen_subcommand_from check" -l "define" -r -d "With --aot: substitute k with v while parsing, like bun compile --define"
+complete -c bun -n "__fish_seen_subcommand_from check" -l "development" -d "With --aot: check a development build, like bun compile --development"
 complete -c bun -n "__fish_use_subcommand" -a "lint" -d "Lint JavaScript and TypeScript" -f
 complete -c bun -n "__fish_seen_subcommand_from lint" -s "c" -l "config" -r -F -d "Use this config file instead of looking for one"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "no-config-lookup" -d "Do not look for a config file"
@@ -290,6 +303,7 @@ complete -c bun -n "__fish_seen_subcommand_from lint" -s "f" -l "format" -r -d "
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "all" -d "Show every problem (pretty and agent group identical problems above 50)"
 complete -c bun -n "__fish_seen_subcommand_from lint" -s "o" -l "output-file" -r -F -d "Write the report to a file"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "quiet" -d "Report errors only"
+complete -c bun -n "__fish_seen_subcommand_from lint" -l "verbose" -d "Print every note"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "max-warnings" -r -d "Exit with 1 if there are more warnings than this"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "color" -d "Always use colors"
 complete -c bun -n "__fish_seen_subcommand_from lint" -l "no-color" -d "Never use colors"

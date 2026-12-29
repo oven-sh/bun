@@ -165,26 +165,25 @@ console.log("bytes made in plain sight", Buffer.from("he").length);
 // CHECK-LABEL: function {{*}}name="asList"
 // CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|Array flags=[IsExpected]}] results=[{type=anything}] {
 // CHECK-NEXT: b0(v0: undefined|null|Array):
-// CHECK-NEXT: v1 = Builtin builtin=ArrayIsArray
-// CHECK-NEXT: v2 = TypeTest v0 testedType=Array
-// CHECK-NEXT: Branch v2 -> taken b1(| 0), notTaken b2(| 0)
-// CHECK-NEXT: b1(v3):
-// CHECK-NEXT: Jump -> next b3(v3)
-// CHECK-NEXT: b2(v4):
-// CHECK-NEXT: v5 = NarrowByTest v0, v4
-// CHECK-NEXT: v6 = Builtin builtin=Array
-// CHECK-NEXT: v7 = Builtin builtin=ArrayIsArray
-// CHECK-NEXT: v8 = Call v7, v6, v5 calleeName="Array.isArray"
-// CHECK-NEXT: v9 = ToBoolean v8
-// CHECK-NEXT: Branch v9 -> taken b3(v4), notTaken b4(| 0)
-// CHECK-NEXT: b3(v10):
-// CHECK-NEXT: v11 = NarrowByTest v0, v10
-// CHECK-NEXT: Jump -> next b5(v11)
-// CHECK-NEXT: b4(v12):
-// CHECK-NEXT: v13 = NewArray v5 contents=anything
-// CHECK-NEXT: Jump -> next b5(v13)
-// CHECK-NEXT: b5(v14):
-// CHECK-NEXT: Return v14
+// CHECK-NEXT: v1 = TypeTest v0 testedType=Array
+// CHECK-NEXT: Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+// CHECK-NEXT: b1(v2):
+// CHECK-NEXT: Jump -> next b3(v2)
+// CHECK-NEXT: b2(v3):
+// CHECK-NEXT: v4 = NarrowByTest v0, v3
+// CHECK-NEXT: v5 = Builtin builtin=Array
+// CHECK-NEXT: v6 = Builtin builtin=ArrayIsArray
+// CHECK-NEXT: v7 = Call v6, v5, v4 calleeName="Array.isArray"
+// CHECK-NEXT: v8 = ToBoolean v7
+// CHECK-NEXT: Branch v8 -> taken b3(v3), notTaken b4(| 0)
+// CHECK-NEXT: b3(v9):
+// CHECK-NEXT: v10 = NarrowByTest v0, v9
+// CHECK-NEXT: Jump -> next b5(v10)
+// CHECK-NEXT: b4(v11):
+// CHECK-NEXT: v12 = NewArray v4 contents=anything
+// CHECK-NEXT: Jump -> next b5(v12)
+// CHECK-NEXT: b5(v13):
+// CHECK-NEXT: Return v13
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="asListByConcat"
 // CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {

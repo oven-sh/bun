@@ -81,6 +81,12 @@ impl<'bump> DeclarationBlock<'bump> {
                 let handled = hndlr.handle_property(prop, ctx);
 
                 if !handled {
+                    if prop.is_all() {
+                        hndlr.finalize(ctx);
+                        if prop.resets_all() {
+                            ctx.remove_logical_rules();
+                        }
+                    }
                     // Move the value out and overwrite the slot with a
                     // non-allocating placeholder so the source list's drop is a
                     // no-op.
@@ -108,6 +114,11 @@ impl<'bump> DeclarationBlock<'bump> {
         self.important_declarations =
             core::mem::replace(&mut important_handler.decls, DeclarationList::new_in(bump));
         self.declarations = core::mem::replace(&mut handler.decls, DeclarationList::new_in(bump));
+        context.stage_supports_rules(self);
+        handler.fallback.remove_overridden(&mut self.declarations);
+        important_handler
+            .fallback
+            .remove_overridden(&mut self.important_declarations);
     }
 }
 
@@ -164,7 +175,7 @@ impl<'bump> DeclarationBlock<'bump> {
 
         while let Some(res) = parser.next() {
             if let Err(e) = res {
-                if options.error_recovery {
+                if options.error_recovery == css::ErrorRecovery::All {
                     options.warn(&e);
                     continue;
                 }
@@ -267,37 +278,36 @@ pub(crate) fn parse_declaration<'bump>(
     )
 }
 
-/// The class a `composes` declaration composes into. Warns and returns `None` where it is not allowed.
-fn composing_class_or_warn(
-    state: css::ComposesState,
+/// The classes a `composes` declaration composes into. Empty where it is not allowed.
+fn composing_classes_or_reject<'bump>(
+    state: css::ComposesState<'bump>,
     source_location: css::SourceLocation,
     options: &css::ParserOptions,
-) -> Option<bun_ast::Ref> {
+) -> &'bump [bun_ast::Ref] {
     match state {
-        css::ComposesState::Allow { class, .. } => return Some(class),
-        css::ComposesState::DisallowEntirely => options.warn_fmt(
-            format_args!("\"composes\" is not valid here"),
-            source_location.line,
-            source_location.column,
+        css::ComposesState::Allow { classes, .. } => return classes,
+        css::ComposesState::DisallowEntirely => options.reject(
+            "\"composes\" is not valid here",
+            source_location,
+            Box::default(),
         ),
-        css::ComposesState::DisallowNested(info) => options.warn_fmt(
-            format_args!("\"composes\" is not allowed inside nested selectors"),
-            info.line,
-            info.column,
+        css::ComposesState::DisallowNested(info) => options.reject(
+            "\"composes\" is not allowed inside nested selectors",
+            info,
+            Box::default(),
         ),
-        css::ComposesState::DisallowNotSingleClass(info) => options.warn_fmt_with_notes(
-            format_args!("\"composes\" only works inside single class selectors"),
-            source_location.line,
-            source_location.column,
+        css::ComposesState::DisallowNotSingleClass(info) => options.reject(
+            "\"composes\" only works inside single class selectors",
+            source_location,
             Box::new([bun_ast::Data {
                 text: b"The parent selector is not a single class selector because of the syntax here:"
                     .as_slice()
                     .into(),
-                location: Some(info.to_logger_location(options.filename)),
+                location: Some(options.source.locate(info)),
             }]),
         ),
     }
-    None
+    &[]
 }
 
 pub(crate) fn parse_declaration_impl<'bump, C>(
@@ -320,14 +330,14 @@ where
     ) {
         delimiters |= css::Delimiters::CURLY_BRACKET;
     }
-    let mut composing_class = None;
+    let mut composing_classes: &[bun_ast::Ref] = &[];
     if input.flags.css_modules() && matches!(property_id, css::PropertyId::Composes) {
-        composing_class = composing_class_or_warn(
+        composing_classes = composing_classes_or_reject(
             composes_ctx.composes_state(),
             input.current_source_location(),
             options,
         );
-        if composing_class.is_none() {
+        if composing_classes.is_empty() {
             // Dropped unread: its `from "<file>"` must not import the file.
             while input.next().is_ok() {}
             return Ok(());
@@ -336,16 +346,19 @@ where
     let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
         css::Property::parse(property_id, input2, options)
     })?;
-    let important = input
-        .try_parse(|i: &mut css::Parser| -> Result<()> {
-            i.expect_delim(b'!')?;
-            i.expect_ident_matching(b"important")
-        })
-        .is_ok();
+    let important = input.next_byte().is_some()
+        && input
+            .try_parse(|i: &mut css::Parser| -> Result<()> {
+                i.expect_delim(b'!')?;
+                i.expect_ident_matching(b"important")
+            })
+            .is_ok();
     input.expect_exhausted()?;
 
-    if let (Some(class), css::Property::Composes(composes)) = (composing_class, &property) {
-        composes_ctx.record_composes(class, composes);
+    if let css::Property::Composes(composes) = &property {
+        for &class in composing_classes {
+            composes_ctx.record_composes(class, composes);
+        }
     }
     if important {
         important_declarations.push(property);

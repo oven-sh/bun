@@ -144,7 +144,7 @@ fn check<'a>(variable: Symbol<'a>, cx: &mut Cx<'a, NoImportAssign>) {
     }
     // `[a = 0] = b` writes to `a` twice.
     let mut previous = None;
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     for reference in variable.references() {
         let start = reference.ident().start();
         if previous.replace(start) == Some(start) {

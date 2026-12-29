@@ -4,7 +4,7 @@ use crate::modules::imports::{ImportedItem, MockedModules, imported_items};
 use crate::modules::interop::ImportPhase;
 use crate::modules::module_set::ModuleSet;
 use crate::modules::namespace_members::find_outermost_type_assertion;
-use crate::modules::requests::{ScannedSite, Scans};
+use crate::modules::requests::{ScannedSite, Scans, import_phase};
 use crate::modules::{BindInput, ModuleRef};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Bound, Parent, SymbolId};
@@ -167,7 +167,7 @@ impl AskedNames {
                                     }
                                     continue;
                                 }
-                                ImportedItem::Namespace(phase) => phase,
+                                ImportedItem::Namespace => import_phase(hir, id),
                             };
                             let Some(component) = component_of(target) else {
                                 continue;

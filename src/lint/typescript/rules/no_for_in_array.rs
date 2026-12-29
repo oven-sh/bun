@@ -45,9 +45,9 @@ impl Rule for NoForInArray {
         let file = node.file();
         // tsgolint ends the head at the `)` before the body. That has to work even if the `)`'s line has a `//` in a
         // template or a regular expression, which `skip_trivia_back` mistakes for a comment.
-        let close_paren = match file.language().is_oxlint {
-            true => file.token_before(body),
-            false => None,
+        let close_paren = match file.language().tool() {
+            Tool::Oxlint => file.token_before(body),
+            Tool::Eslint => None,
         };
         let head = match close_paren {
             Some(close_paren) => Span::new(head.start, close_paren.span().end),

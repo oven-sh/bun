@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { constants, zstdCompressSync, type ZstdOptions } from "node:zlib";
+import { promisify } from "node:util";
+import { constants, zstdCompress, type ZstdOptions } from "node:zlib";
 import base from "../../tsconfig.base.json";
 import own from "../js/tsconfig.json";
-import "./builtin-parser";
 import {
   type EngineFunctions,
   findModuleHeldInPart,
@@ -16,34 +16,26 @@ import {
   nativeStartIndex,
   sourceFiles,
   specifierOf,
-} from "./builtins-manifest-model";
-import { writeIfNotChanged, writeIfNotChangedBinary } from "./helpers";
-import { rangesSeenByEveryFile } from "./part-seen-by-every-file";
-import { define, globalsToPrefix, nativeFunctions, nativeGlobals } from "./replacements";
+} from "./builtins-manifest-model.ts";
+import { readOptions, writeOutputs } from "./generator.ts";
+import { rangesSeenByEveryFile } from "./part-seen-by-every-file.ts";
+import { definesFor, globalsToPrefix, nativeFunctions, nativeGlobals } from "./replacements.ts";
 
-const output = process.argv[3];
-const archive = process.argv[4]?.startsWith("--") ? undefined : process.argv[4];
-const flagValue = (flag: string) =>
-  process.argv
-    .slice(4)
-    .find(argument => argument.startsWith(flag))
-    ?.slice(flag.length);
-const engineFunctions = flagValue("--engine-functions=");
-const bundledHelpers = flagValue("--bundled-helpers=");
-const evaluatedModules = flagValue("--evaluated-modules=");
-if (
-  !/^--debug=(OFF|ON)$/.test(process.argv[2] ?? "") ||
-  !output ||
-  output.startsWith("--") ||
-  !engineFunctions ||
-  !bundledHelpers ||
-  (archive && !evaluatedModules)
-) {
-  console.error(
-    "Usage: bun src/codegen/builtins-manifest.ts --debug=[OFF|ON] <manifest> [<archive>] --engine-functions=<aot_engine_functions.json> --evaluated-modules=<InternalModuleRegistryConstants.bin> --bundled-helpers=<runtime.out.js> [--engine-directory=<Source/JavaScriptCore/aot>]",
-  );
-  process.exit(1);
-}
+const options = readOptions({
+  manifest: "path",
+  archive: "path",
+  platform: "text",
+  arch: "text",
+  /** aot_engine_functions.json */
+  engineFunctions: "path",
+  /** InternalModuleRegistryConstants.bin */
+  evaluatedModules: "path",
+  /** runtime.out.js */
+  bundledHelpers: "path",
+  /** engine-directory.ts reads it. */
+  engineDirectory: "path?",
+});
+const { engineFunctions } = options;
 
 const lines = ["bun-builtins-manifest\t6"];
 
@@ -55,11 +47,7 @@ function canonicalJSON(name: string, text: string): string {
   }
 }
 
-const fixed: Record<string, string> = {
-  IS_BUN_DEVELOPMENT: "false",
-  "process.env.NODE_ENV": '"production"',
-};
-for (const [key, value] of Object.entries({ ...define, ...fixed })) {
+for (const [key, value] of Object.entries(definesFor({ ...options, debug: false }))) {
   if (globalsToPrefix.includes(key) || value.startsWith("__intrinsic__natives.")) continue;
   const name = key.startsWith("__intrinsic__") ? "$" + key.slice("__intrinsic__".length) : key;
   lines.push(`define\t${name}\t${canonicalJSON(name, value)}`);
@@ -176,11 +164,9 @@ for (const file of sourceFiles) {
 }
 
 const manifest = lines.join("\n") + "\n";
-fs.mkdirSync(path.dirname(output), { recursive: true });
-writeIfNotChanged(output, manifest);
 
 // A build reads nothing of the comments of a declaration file but the directives behind three slashes. Copyright notices stay.
-export function withoutComments(text: string): string {
+function withoutComments(text: string): string {
   let out = "";
   let braces = 0;
   const substitutions: number[] = [];
@@ -236,9 +222,10 @@ function declarationsOfRuntime(): [string, Buffer][] {
     ["types/@types/bun/index.d.ts", Buffer.from(`/// <reference types="bun-types" />\n`)],
   ];
   for (const [name, directory] of Object.entries(packages)) {
-    const declarations = [...new Bun.Glob("**/*.d.ts").scanSync({ cwd: directory })].map(file =>
-      file.replaceAll("\\", "/"),
-    );
+    const declarations = fs
+      .readdirSync(directory, { recursive: true, encoding: "utf8" })
+      .map(file => file.replaceAll("\\", "/"))
+      .filter(file => file.endsWith(".d.ts") && !/(^|\/)\./.test(file));
     for (const file of name === "bun-types" ? ["package.json"] : ["package.json", "LICENSE"]) {
       files.push([`types/${name}/${file}`, fs.readFileSync(path.join(directory, file))]);
     }
@@ -262,11 +249,11 @@ function readEvaluatedModules(file: string): Buffer[] {
   });
 }
 
-if (archive) {
+async function makeArchive(): Promise<Buffer> {
   const nameLength = 63;
   const recordLength = 1 + nameLength + 4 + 4 + 4;
   // Every Bun holds the text of a module that `bun run` evaluates, and most of the module is found in it.
-  const evaluated = readEvaluatedModules(evaluatedModules!);
+  const evaluated = readEvaluatedModules(options.evaluatedModules);
   const files = [...sourceFiles, ...functionFiles, "builtins.d.ts"].map((file): [string, Buffer] => [
     file,
     fs.readFileSync(locate(file)),
@@ -279,7 +266,8 @@ if (archive) {
   }
   const moduleOf = (name: string) =>
     sourceFiles.indexOf(name.startsWith(firstTexts) ? name.slice(firstTexts.length) : name);
-  for (const helper of helperModules) files.push([helper.path, fs.readFileSync(helper.source ?? bundledHelpers)]);
+  for (const helper of helperModules)
+    files.push([helper.path, fs.readFileSync(helper.source ?? options.bundledHelpers)]);
   files.push(["private.d.ts", Buffer.from(listOfModules.rest)]);
   for (const [file, text] of listOfModules.listings) files.push([file, Buffer.from(text)]);
   for (const [file, text] of engineTexts) files.push([file, Buffer.from(text)]);
@@ -289,14 +277,14 @@ if (archive) {
   files.sort(([a], [b]) => (a < b ? -1 : 1));
   // The installed types of node:zlib do not list `pledgedSrcSize`, with which the frame says how long its text is.
   const compress = (text: Buffer, dictionary?: Buffer) => {
-    const options: ZstdOptions & { pledgedSrcSize: number } = {
+    const how: ZstdOptions & { pledgedSrcSize: number } = {
       pledgedSrcSize: text.length,
       params: { [constants.ZSTD_c_compressionLevel]: 19, [constants.ZSTD_c_contentSizeFlag]: 1 },
       dictionary,
     };
-    return zstdCompressSync(text, options);
+    return promisify<Buffer, ZstdOptions, Buffer>(zstdCompress)(text, how);
   };
-  const frames = files.map(([name, text]) => compress(text, evaluated[moduleOf(name)]));
+  const frames = await Promise.all(files.map(([name, text]) => compress(text, evaluated[moduleOf(name)])));
   // The list of the files, compressed, stands behind its length. Its offsets count from where it ends.
   const records = Buffer.alloc(files.length * recordLength);
   let offset = 0;
@@ -311,8 +299,15 @@ if (archive) {
     records.writeUInt32LE(moduleOf(name) + 1, record + 1 + nameLength + 8);
     offset += frames[i].length;
   }
-  const list = compress(records);
+  const list = await compress(records);
   const header = Buffer.alloc(4);
   header.writeUInt32LE(list.length, 0);
-  writeIfNotChangedBinary(archive, Buffer.concat([header, list, ...frames]));
+  return Buffer.concat([header, list, ...frames]);
 }
+
+writeOutputs(
+  new Map<string, string | Buffer>([
+    [options.manifest, manifest],
+    [options.archive, await makeArchive()],
+  ]),
+);

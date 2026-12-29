@@ -16,6 +16,7 @@ use crate::hir::{
 };
 use crate::program::FileId;
 use crate::util::{FxHashMap, FxHashSet};
+use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
 fn is_member_of_receiver_or_prototype_object(
@@ -49,7 +50,7 @@ impl From<bool> for Standing {
 fn is_laid_as_prototype_object(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     literal: ExprId,
 ) -> bool {
     if written.is_named_prototype_literal(literal) {
@@ -70,7 +71,7 @@ fn is_laid_as_prototype_object(
 fn find_standing(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     mut value: ExprId,
     declares_this: bool,
 ) -> Standing {
@@ -571,7 +572,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 });
             }
         }
-        functions.sort_unstable_by(|one, other| {
+        functions.shared_sort_by(|one, other| {
             let order = one.cmp_path(other.root, other.names);
             order.then_with(|| one.function.cmp(&other.function))
         });
@@ -594,7 +595,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 seen.push((function, index));
             }
         }
-        seen.sort_unstable();
+        seen.sort_numbers();
         seen.dedup();
         list_in(self.c.arena, &seen)
     }
@@ -620,7 +621,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        handed_on.sort_unstable_by_key(|entry| (entry.0, entry.2));
+        handed_on.sort_by_number(|entry| (entry.0, entry.2));
         handed_on.dedup();
         let mut is_used: FxHashSet<(FnId, u32)> = used.iter().copied().collect();
         let mut handed_to: FxHashMap<(FnId, u32), Vec<(FnId, u32)>> = FxHashMap::default();
@@ -644,7 +645,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        used.sort_unstable();
+        used.sort_numbers();
         list_in(self.c.arena, &used)
     }
 
@@ -736,7 +737,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        used.sort_unstable();
+        used.sort_numbers();
         used.dedup();
         list_in(self.c.arena, &used)
     }
@@ -828,7 +829,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 functions.push(function);
             }
         }
-        functions.sort_unstable();
+        functions.sort_numbers();
         functions.dedup();
         list_in(self.c.arena, &functions)
     }
@@ -856,7 +857,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 named.push(symbol);
             }
         }
-        named.sort_unstable();
+        named.sort_numbers();
         named.dedup();
         list_in(self.c.arena, &named)
     }
@@ -938,7 +939,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 named.push(function.function);
             }
         }
-        named.sort_unstable();
+        named.sort_numbers();
         named.dedup();
         list_in(self.c.arena, &named)
     }
@@ -1013,7 +1014,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .filter(|functions| functions.len() == 1)
             .map(|functions| functions[0])
             .collect();
-        constructed.sort_unstable();
+        constructed.sort_numbers();
         constructed.dedup();
         list_in(self.c.arena, &constructed)
     }
@@ -1056,7 +1057,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut constructed = self.functions_named_by_new(file);
         constructed.extend_from_slice(at_paths);
         constructed.extend_from_slice(self.functions_named_through_variables(file));
-        constructed.sort_unstable();
+        constructed.sort_numbers();
         constructed.dedup();
         if constructed.is_empty() {
             return &[];
@@ -1215,7 +1216,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             }
             initializers.extend(found.into_iter().map(|method| (constructor, method)));
         }
-        initializers.sort_unstable();
+        initializers.sort_numbers();
         initializers.dedup();
         list_in(self.c.arena, &initializers)
     }
@@ -1298,7 +1299,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 symbols.push(symbol);
             }
         }
-        symbols.sort_unstable();
+        symbols.sort_numbers();
         symbols.dedup();
         list_in(self.c.arena, &symbols)
     }
@@ -1441,23 +1442,14 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         }
         let FunctionRef { file, function } = function;
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        let named = match bound.fns[function.idx()].owner {
-            FnOwner::Expr(_) => {
-                find_constant_holding(hir, bound, function).map(|(symbol, _)| symbol)
+        let symbol = match bound.fns[function.idx()].owner {
+            FnOwner::Expr(_)
+                if let Some((symbol, _)) = find_constant_holding(hir, bound, function) =>
+            {
+                symbol
             }
-            FnOwner::Stmt(_) => Some(bound.declared_symbol(Decl::Fn(function))),
-            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => None,
-        };
-        if let Some(symbol) = named {
-            let of_file = self.prototype_links(file);
-            let used = *of_file
-                .declarations_used_like_constructors
-                .get_or_init(|| self.compute_declarations_used_like_constructors(file));
-            return used.binary_search(&symbol).is_ok();
-        }
-        match bound.fns[function.idx()].owner {
             FnOwner::Expr(expression) => {
-                self.stands_where_a_constructor_stands(
+                return self.stands_where_a_constructor_stands(
                     file,
                     expression,
                     declares_this(hir, function),
@@ -1465,10 +1457,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     && !(is_stored_into_member(hir, bound, expression)
                         && (self.is_initializer_at_path(FunctionRef { file, function })
                             || self.is_static_method(file, expression)
-                            || self.reads_member_nobody_has_stored(FunctionRef { file, function })))
+                            || self
+                                .reads_member_nobody_has_stored(FunctionRef { file, function })));
             }
-            FnOwner::Stmt(_) => unreachable!("a declared function has a name"),
-            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => true,
-        }
+            FnOwner::Stmt(_) => bound.declared_symbol(Decl::Fn(function)),
+            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => return true,
+        };
+        let of_file = self.prototype_links(file);
+        let used = *of_file
+            .declarations_used_like_constructors
+            .get_or_init(|| self.compute_declarations_used_like_constructors(file));
+        used.binary_search(&symbol).is_ok()
     }
 }

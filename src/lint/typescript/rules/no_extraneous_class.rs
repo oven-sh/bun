@@ -70,7 +70,7 @@ impl NoExtraneousClass {
         if class.extends().is_some() || self.allow_with_decorator && class.decorators().next().is_some() {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_as_oxlint(class, cx);
         }
 

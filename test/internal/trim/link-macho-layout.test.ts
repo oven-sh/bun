@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
@@ -37,7 +37,8 @@ import {
   Third,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 if (!canLink) skipNotice("link-macho-layout.test.ts", linkSkipReason);
 

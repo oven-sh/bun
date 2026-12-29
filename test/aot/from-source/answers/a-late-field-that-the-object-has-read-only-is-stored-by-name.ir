@@ -1,0 +1,35 @@
+# -- source: main.mjs
+# const names = Array.from({ length: 16 }, (_, i) => 'n' + i), protos = Array.from({ length: 3 }, (_, i) => i % 2 ? { n1: i, p: i } : { n0: i });
+# const objs = Array.from({ length: 25 }, (_, i) => { const o = { __proto__: protos[i % protos.length] }; for (let k = 0; k < i % 6 + 1; k++) o['n' + ((k * (i + 1)) % 16)] = k + i; if (i % 5 === 1) for (let k = 0; k < 80; k++) o['d' + k] = k; return o; });
+# function run(t) {
+#   let h = 0;
+#   for (let i = 0; i < 600; i++) {
+#     let o = objs[(i * 1) % objs.length];
+#     try { delete o[names[i % names.length]]; } catch (e) { h += e.name.length; }
+#     try { h += (o.m1 ?? 2) | 0; } catch (e) { h += e.name.length; }
+#     try { o = objs[i % objs.length] = { __proto__: protos[t % protos.length], [names[0]]: i, n4: t }; } catch (e) { h += e.name.length; }
+#     try { for (const k in o) h += k.length; } catch (e) { h += e.name.length; }
+#     try { Object.defineProperty(o, names[(i * 7) % names.length], { value: i, writable: false, enumerable: true, configurable: true }); } catch (e) { h += e.name.length; }
+#     try { o.n3 = i; } catch (e) { h += e.name.length; }
+#     try { o['m' + (i % 3)] = i; } catch (e) { h += e.name.length; }
+#     try { if (i % 31 === 4) Object.freeze(o); } catch (e) { h += e.name.length; }
+#   }
+#   return h;
+# }
+# for (let t = 0; t < 5; t++) print(run(t), objs.slice(0, 6).map(o => Object.keys(o).length + ':' + o.n0 + ':' + o.n1).join());
+# -- end of source
+# A strict store to a field that comes late (`o.n3`) goes by name where the object has the name outside its fields, read-only here: the check of the stores asks behind that question.
+# RUN(ANSWER): run-in-shell
+# ANSWER: 58785 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# ANSWER-NEXT: 65269 5:575:1,4:576:1,5:577:1,5:578:1,5:579:1,5:580:1
+# ANSWER-NEXT: 63469 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# ANSWER-NEXT: 63469 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# ANSWER-NEXT: 65269 5:575:1,4:576:1,5:577:1,5:578:1,5:579:1,5:580:1
+# ANSWER-NEXT: exited with 0
+# RUN(CHECKED): run-in-shell testing=CheckProofsAtRunTime,CheckWalkAtRunTime
+# CHECKED: 58785 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# CHECKED-NEXT: 65269 5:575:1,4:576:1,5:577:1,5:578:1,5:579:1,5:580:1
+# CHECKED-NEXT: 63469 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# CHECKED-NEXT: 63469 5:575:undefined,4:576:undefined,5:577:undefined,5:578:undefined,5:579:undefined,5:580:undefined
+# CHECKED-NEXT: 65269 5:575:1,4:576:1,5:577:1,5:578:1,5:579:1,5:580:1
+# CHECKED-NEXT: exited with 0

@@ -332,7 +332,7 @@ const refused: Record<
 > = {
   "a syntax error": {
     files: { "job.js": "const = ;\n" },
-    says: `"job.js" is only compiled because a Worker may start from it, and it can't be: `,
+    says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: `,
   },
   "an import that leads nowhere": {
     files: { "job.js": `import "./absent.js";\n` },
@@ -347,14 +347,14 @@ const refused: Record<
   },
   "a file with a syntax error that it imports": {
     files: { "job.js": `import "./other.js";\n`, "other.js": "const = ;\n" },
-    says: `"other.js" is only compiled because a Worker may start from it, and it can't be: `,
+    says: `"other.js" is compiled only because a Worker may start from it, and it can't be compiled: `,
   },
   "a macro": {
     files: {
       "job.js": `import { made } from "./macro.js" with { type: "macro" };\npostMessage(made());\n`,
       "macro.js": `export const made = () => "made";\n`,
     },
-    says: `"job.js" is only compiled because a Worker may start from it, and it can't be: Macros are disabled`,
+    says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: Macros are disabled`,
   },
   "a query in a require()": {
     files: {
@@ -368,14 +368,14 @@ const refused: Record<
       "job.js": `import page from "./page.html";\npostMessage(typeof page);\n`,
       "page.html": `<script src="./absent.js"></script>\n`,
     },
-    says: `"page.html" is only compiled because a Worker may start from it, and it can't be: Could not resolve: "./absent.js"`,
+    says: `"page.html" is compiled only because a Worker may start from it, and it can't be compiled: Could not resolve: "./absent.js"`,
   },
   "a plugin that fails to load it": {
     files: { "job.js": job },
     options: `entrypoints: ["./main.js"], plugins: [{ name: "fails", setup(build) {
       build.onLoad({ filter: /job/ }, () => { throw new Error("fails to load"); });
     } }]`,
-    says: `"job.js" is only compiled because a Worker may start from it, and it can't be: fails to load`,
+    says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: fails to load`,
   },
   "a type error": {
     files: {
@@ -447,7 +447,7 @@ test.concurrent("--explain shows each place", async () => {
   const { stdout, stderr, exitCode } = await run(command, String(dir), env);
   const said = stdout + stderr;
   expect(said).toContain(
-    `TS100167: The executable holds "job.js", which this names, because a Worker may start from it`,
+    `TS100167: The executable includes "job.js", which is named here, because a Worker may start from it`,
   );
   expect(said).toContain("main.js:10:14");
   expect(exitCode).toBe(0);

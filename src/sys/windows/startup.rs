@@ -38,28 +38,28 @@ pub fn configure_error_handling() {
 
 #[cfg(bun_debug)]
 mod debug_crt {
-    use core::ffi::{c_char, c_int};
+    use bun_core::CStrRef;
+    use core::ffi::c_int;
+    use core::mem::MaybeUninit;
 
-    type ReportHook = unsafe extern "C" fn(c_int, *const c_char, *mut c_int) -> c_int;
+    type ReportHook = extern "C" fn(c_int, CStrRef<'_>, &mut MaybeUninit<c_int>) -> c_int;
 
     unsafe extern "C" {
         safe fn _CrtSetReportHook2(mode: c_int, hook: ReportHook) -> c_int;
     }
 
-    /// SAFETY: `message` is NUL-terminated and `return_value` is writable.
-    unsafe extern "C" fn on_report(
+    extern "C" fn on_report(
         report_type: c_int,
-        message: *const c_char,
-        return_value: *mut c_int,
+        message: CStrRef<'_>,
+        return_value: &mut MaybeUninit<c_int>,
     ) -> c_int {
         const CRT_ASSERT: c_int = 2;
-        // SAFETY: fn contract.
-        let message = unsafe { bun_core::ffi::cstr(message) }.to_bytes();
+        let message = message.to_cstr().to_bytes();
         let is_handled =
             report_type == CRT_ASSERT && bun_core::strings::contains(message, b"\\lowio\\");
         if is_handled {
-            // SAFETY: fn contract. 0 continues execution after the assertion.
-            unsafe { return_value.write(0) };
+            // 0 continues execution after the assertion.
+            return_value.write(0);
         }
         is_handled.into()
     }

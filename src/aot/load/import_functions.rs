@@ -2,11 +2,12 @@
 mod tests;
 
 use bun_sema::atom::{Atom, Interner, known};
+use bun_sema::check::services::SignatureKind;
 use bun_sema::hir::{
     BinOp, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func,
-    FunctionWrittenByLoader, Keyword, ModuleName, Param, ParamId, PatKind, ReplacedEvaluation,
-    ResolutionMode, Span, SpecifierKind, SpecifierUse, StmtKind, TextRange, TextWrittenByLoader,
-    TypeNodeId, TypeNodeKind,
+    FunctionWrittenByLoader, ImportPhase, Keyword, ModuleName, Param, ParamId, PatKind,
+    ReplacedEvaluation, ResolutionMode, Span, SpecifierKind, SpecifierUse, StmtKind, TextRange,
+    TextWrittenByLoader, TypeNodeId, TypeNodeKind,
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
@@ -15,14 +16,14 @@ use crate::load::react_compiler::module_items::finish_file;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Argument {
-    Parameter,
+    Parameter(Atom),
     Specifier(Atom),
 }
 
 #[derive(Copy, Clone)]
 struct EvaluatedImport {
     expression: ExprId,
-    is_new: bool,
+    invocation: SignatureKind,
     function: Option<FunctionParts>,
     text: Atom,
     argument: Argument,
@@ -105,10 +106,10 @@ fn is_identifier(name: &[u8]) -> bool {
 fn read_import(text: &[u8]) -> Option<&[u8]> {
     let skip = |text| skip_spaces(text).map(|it| it.0);
     let argument = skip(skip(skip(text)?.strip_prefix(b"import")?)?.strip_prefix(b"(")?)?;
-    let length = match *argument.first()? {
-        quote @ (b'"' | b'\'') => {
+    let length = match argument.split_first()? {
+        (&quote @ (b'"' | b'\''), quoted) => {
             let is_end = |&byte: &u8| byte == quote || matches!(byte, b'\\' | b'\n' | b'\r');
-            let end = 1 + argument[1..].iter().position(is_end)?;
+            let end = 1 + quoted.iter().position(is_end)?;
             if argument[end] != quote {
                 return None;
             }
@@ -147,7 +148,7 @@ fn read_function_body(
     if let Some(parameter) = parameter
         && atoms.bytes(parameter) == argument
     {
-        return Some(Argument::Parameter);
+        return Some(Argument::Parameter(parameter));
     }
     Some(Argument::Specifier(
         atoms.intern(read_plain_string(argument)?),
@@ -159,9 +160,9 @@ fn find_evaluated_import(
     atoms: &Interner<'_>,
     expression: ExprId,
 ) -> Option<EvaluatedImport> {
-    let (call, is_new) = match hir[expression].kind {
-        ExprKind::New(call) => (hir[call], true),
-        ExprKind::Call(call) => (hir[call], false),
+    let (call, invocation) = match hir[expression].kind {
+        ExprKind::New(call) => (hir[call], SignatureKind::Construct),
+        ExprKind::Call(call) => (hir[call], SignatureKind::Call),
         _ => return None,
     };
     let callee = match hir[hir.skip_type_assertions(call.callee)].kind {
@@ -199,17 +200,17 @@ fn find_evaluated_import(
             }
             Some(EvaluatedImport {
                 expression,
-                is_new,
+                invocation,
                 function: Some(FunctionParts { parameter, body }),
                 text: body,
                 argument: read_function_body(atoms, parameter, body)?,
             })
         }
-        b"eval" if !is_new && texts.next().is_none() => {
+        b"eval" if invocation == SignatureKind::Call && texts.next().is_none() => {
             let specifier = read_plain_string(read_import(atoms.bytes(first))?)?;
             Some(EvaluatedImport {
                 expression,
-                is_new,
+                invocation,
                 function: None,
                 text: first,
                 argument: Argument::Specifier(atoms.intern(specifier)),
@@ -254,11 +255,10 @@ impl Writer<'_, '_> {
         self.file.ty(kind, self.pos, self.end)
     }
 
-    fn import(&mut self, parameter: Option<Atom>, argument: Argument) -> ExprKind {
-        let argument = match (argument, parameter) {
-            (Argument::Parameter, Some(parameter)) => self.expression(ExprKind::Ident(parameter)),
-            (Argument::Parameter, None) => unreachable!("only a function has a parameter"),
-            (Argument::Specifier(specifier), _) => {
+    fn import(&mut self, argument: Argument) -> ExprKind {
+        let argument = match argument {
+            Argument::Parameter(parameter) => self.expression(ExprKind::Ident(parameter)),
+            Argument::Specifier(specifier) => {
                 self.file.specifier_uses.push(SpecifierUse {
                     spec: specifier,
                     pos: self.pos,
@@ -269,11 +269,12 @@ impl Writer<'_, '_> {
             }
         };
         let args = self.file.list(&[argument]);
-        ExprKind::ImportCall { args }
+        let phase = ImportPhase::Evaluation;
+        ExprKind::ImportCall { args, phase }
     }
 
     fn parameter(&mut self, name: Atom) -> Span<ParamId> {
-        let ty = match self.file.is_js {
+        let ty = match self.file.is_js() {
             true => TypeNodeId::NONE,
             false => self.any(),
         };
@@ -293,7 +294,7 @@ impl Writer<'_, '_> {
             Some(name) => self.parameter(name),
             None => Span::EMPTY,
         };
-        let import = self.import(parts.parameter, argument);
+        let import = self.import(argument);
         let import = self.expression(import);
         let statement = self.file.stmt(StmtKind::Return(import), self.pos);
         let body = self.file.list(&[statement]);
@@ -310,8 +311,7 @@ impl Writer<'_, '_> {
             anchor: self.pos,
             start: self.pos,
             text_start: self.pos,
-            is_strict: self.file.is_strict,
-            is_strict_by_syntax: self.file.is_strict_by_syntax,
+            strictness: self.file.strictness,
         });
         let start_in_text = self.written.len() as u32;
         self.written.extend_from_slice(b"function anonymous(");
@@ -337,9 +337,9 @@ impl Writer<'_, '_> {
         (self.pos, self.end) = (written.pos, written.end);
         let kind = match found.function {
             Some(parts) => self.function(parts, found.argument),
-            None => self.import(None, found.argument),
+            None => self.import(found.argument),
         };
-        let expression = match self.file.is_js {
+        let expression = match self.file.is_js() {
             true => {
                 self.file[found.expression].kind = kind;
                 found.expression
@@ -356,7 +356,7 @@ impl Writer<'_, '_> {
         let arguments = self.file.list(&arguments);
         self.file.replaced_evaluations.push(ReplacedEvaluation {
             expression,
-            is_new: found.is_new,
+            invocation: found.invocation,
             arguments,
         });
     }

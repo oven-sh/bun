@@ -8,8 +8,9 @@
 use super::estree::is_expression_statement;
 use super::{Variable, is_variable_declarator_definition};
 use crate::ast::{
-    Class, Expr, ExprKind, ExprTag, File, Flags, FnKind, Func, Key, KeyKind, Member, MemberKind,
-    Name, Node, Param, Pat, PatElem, PatKind, PatProp, PropKind, TypeKind, TypeNode, UnOp, VarDecl,
+    Class, ClassSide, Expr, ExprKind, ExprTag, File, Flags, FnKind, Func, Key, KeyKind, Member,
+    MemberKind, Name, Node, Param, Pat, PatElem, PatKind, PatProp, PropKind, TypeKind, TypeNode,
+    UnOp, VarDecl,
 };
 use crate::semantic::Declaration;
 use crate::span::Span;
@@ -199,7 +200,7 @@ pub struct ClassMemberUsage<'a> {
 struct MemberKey {
     name: Atom,
     is_private: bool,
-    is_static: bool,
+    side: ClassSide,
 }
 
 /// The name of a member that's written as an identifier, a string, a number or a private name
@@ -260,7 +261,7 @@ impl<'a> ClassMemberUsage<'a> {
                 key: MemberKey {
                     name,
                     is_private,
-                    is_static: flags.contains(Flags::STATIC),
+                    side: ClassSide::of(flags),
                 },
                 node,
                 name: extracted,
@@ -375,7 +376,7 @@ struct ThisScope {
     class: u32,
     /// `thisContext`: the class whose instance or constructor `this` is.
     this_context: u32,
-    is_static_this_context: bool,
+    this_side: ClassSide,
 }
 
 /// The tracked members' names.
@@ -428,6 +429,13 @@ struct Analyzer<'a> {
     scopes: Vec<ThisScope>,
 }
 
+/// What a reference to a member counts as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
 impl<'a> Analyzer<'a> {
     fn scope(&self, scope: u32) -> Option<&ThisScope> {
         self.scopes.get(scope as usize)
@@ -467,12 +475,12 @@ impl<'a> Analyzer<'a> {
             while self.scope(upper).is_some_and(|it| it.end <= span.start) {
                 upper = self.scope(upper).map_or(NONE, |it| it.upper);
             }
-            let (class, this_context, is_static_this_context) = match what {
-                Ok(class) => (class.id().0, class.id().0, false),
+            let (class, this_context, this_side) = match what {
+                Ok(class) => (class.id().0, class.id().0, ClassSide::Instance),
                 Err(_) if upper == NONE => continue,
                 Err(func) => {
-                    let (this_context, is_static) = self.this_of_function(func, upper);
-                    (NONE, this_context, is_static)
+                    let (this_context, this_side) = self.this_of_function(func, upper);
+                    (NONE, this_context, this_side)
                 }
             };
             self.scopes.push(ThisScope {
@@ -481,7 +489,7 @@ impl<'a> Analyzer<'a> {
                 upper,
                 class,
                 this_context,
-                is_static_this_context,
+                this_side,
             });
             upper = self.scopes.len() as u32 - 1;
         }
@@ -512,37 +520,36 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    /// The class that `this` belongs to in `scope`, and whether `this` is the class itself.
-    fn this_class(&self, scope: u32) -> Option<(u32, bool)> {
+    /// The class that `this` belongs to in `scope`, and which side of it `this` is.
+    fn this_class(&self, scope: u32) -> Option<(u32, ClassSide)> {
         let scope = self.scope(scope).filter(|it| it.this_context != NONE)?;
-        Some((scope.this_context, scope.is_static_this_context))
+        Some((scope.this_context, scope.this_side))
     }
 
-    /// The class that an annotation `Foo` or `typeof Foo` refers to, and whether it's the class
-    /// itself.
-    fn class_of_annotation(&self, scope: u32, ty: TypeNode<'a>) -> Option<(u32, bool)> {
+    /// The class that an annotation `Foo` or `typeof Foo` refers to, and which side of it.
+    fn class_of_annotation(&self, scope: u32, ty: TypeNode<'a>) -> Option<(u32, ClassSide)> {
         match ty.kind() {
             TypeKind::Ref { name, .. } => Some((
                 self.find_class_scope_with_name(scope, name.as_ident()?.name())?,
-                false,
+                ClassSide::Instance,
             )),
             TypeKind::Typeof { expr, .. } => Some((
                 self.find_class_scope_with_name(scope, expr.as_ident()?)?,
-                true,
+                ClassSide::Static,
             )),
             _ => None,
         }
     }
 
     /// Upstream's `getObjectClass`, for the object of a member access in `scope`.
-    fn get_object_class(&self, scope: u32, object: Expr<'a>) -> Option<(u32, bool)> {
+    fn get_object_class(&self, scope: u32, object: Expr<'a>) -> Option<(u32, ClassSide)> {
         let name = match object.kind() {
             ExprKind::This => return self.this_class(scope),
             ExprKind::Ident(name) => name,
             _ => return None,
         };
         if let Some(class) = self.find_class_scope_with_name(scope, name) {
-            return Some((class, true));
+            return Some((class, ClassSide::Static));
         }
         let symbol = object.symbol()?;
         let first = Variable::new(symbol).defs().next()?;
@@ -574,11 +581,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn count_reference(&mut self, member: usize, is_write: bool) {
+    fn count_reference(&mut self, member: usize, access: Access) {
         if let Some(member) = self.usage.members.get_mut(member) {
-            match is_write {
-                true => member.write_count += 1,
-                false => member.read_count += 1,
+            match access {
+                Access::Write => member.write_count += 1,
+                Access::Read => member.read_count += 1,
             }
         }
     }
@@ -587,17 +594,24 @@ impl<'a> Analyzer<'a> {
     /// children.
     fn member_expression(&mut self, node: Expr<'a>, object: Expr<'a>, name: Atom, at: u32) {
         let scope = self.scope_at(at);
-        if let Some((class, is_static)) = self.get_object_class(scope, object)
+        if let Some((class, side)) = self.get_object_class(scope, object)
             && let Some(member) = self.usage.find(
                 class,
                 MemberKey {
                     name,
                     is_private: false,
-                    is_static,
+                    side,
                 },
             )
         {
-            self.count_reference(member, is_write_only_usage(node));
+            self.count_reference(
+                member,
+                if is_write_only_usage(node) {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            );
         }
     }
 
@@ -606,20 +620,27 @@ impl<'a> Analyzer<'a> {
         let scope = self.scope_at(at);
         let contexts = self.chain(scope).map(|scope| scope.this_context);
         let member = contexts.filter(|&class| class != NONE).find_map(|class| {
-            let find = |is_static| {
+            let find = |side| {
                 self.usage.find(
                     class,
                     MemberKey {
                         name,
                         is_private: true,
-                        is_static,
+                        side,
                     },
                 )
             };
-            find(false).or_else(|| find(true))
+            find(ClassSide::Instance).or_else(|| find(ClassSide::Static))
         });
         if let Some(member) = member {
-            self.count_reference(member, parent.is_some_and(is_write_only_usage));
+            self.count_reference(
+                member,
+                if parent.is_some_and(is_write_only_usage) {
+                    Access::Write
+                } else {
+                    Access::Read
+                },
+            );
         }
     }
 
@@ -627,7 +648,7 @@ impl<'a> Analyzer<'a> {
     /// member.
     fn this_destructuring(&mut self, at: u32, keys: impl Iterator<Item = Option<Key<'a>>>) {
         let scope = self.scope_at(at);
-        let Some((class, is_static)) = self.this_class(scope) else {
+        let Some((class, side)) = self.this_class(scope) else {
             return;
         };
         for key in keys.flatten() {
@@ -637,21 +658,21 @@ impl<'a> Analyzer<'a> {
                     MemberKey {
                         name: name.atom(),
                         is_private: false,
-                        is_static,
+                        side,
                     },
                 )
             {
-                self.count_reference(member, false);
+                self.count_reference(member, Access::Read);
             }
         }
     }
 
     /// `thisContext` and `isStaticThisContext` of upstream's `IntermediateScope`, for a function
     /// with a body or a static block that's directly in the scope `upper`.
-    fn this_of_function(&self, func: Func<'a>, upper: u32) -> (u32, bool) {
+    fn this_of_function(&self, func: Func<'a>, upper: u32) -> (u32, ClassSide) {
         let class = self.scope(upper).map_or(NONE, |scope| scope.class);
         if func.kind() == FnKind::StaticBlock {
-            return (class, true);
+            return (class, ClassSide::Static);
         }
         let member = match func.owner() {
             Node::Member(member) => Some(member),
@@ -666,16 +687,19 @@ impl<'a> Analyzer<'a> {
             _ => None,
         };
         if let Some(member) = member {
-            return (class, member.is_static());
+            return match member.is_static() {
+                true => (class, ClassSide::Static),
+                false => (class, ClassSide::Instance),
+            };
         }
         let this_type = func.this_param().and_then(Param::ty).map(TypeNode::kind);
         if let Some(TypeKind::Ref { name, .. }) = this_type
             && let Some(name) = name.as_ident()
             && let Some(class) = self.find_class_scope_with_name(upper, name.name())
         {
-            return (class, false);
+            return (class, ClassSide::Instance);
         }
-        (NONE, false)
+        (NONE, ClassSide::Instance)
     }
 
     /// Handles `this` if it's the right side of `pattern = this`.
@@ -771,8 +795,8 @@ pub fn analyze_class_member_usage<'a>(
         if !is_private && !matches!(tag_of(obj), Some(ExprTag::This | ExprTag::Ident)) {
             continue;
         }
-        // JSX tag names aren't `MemberExpression`s either.
-        if e.is_jsx_tag_name() || is_in_type_query(e) {
+        // JSX tag names aren't `MemberExpression`s either. The `#a` of `typeof this.#a` is a `PrivateIdentifier`.
+        if e.is_jsx_tag_name() || !is_private && is_in_type_query(e) {
             continue;
         }
         match is_private {

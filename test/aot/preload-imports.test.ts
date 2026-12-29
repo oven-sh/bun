@@ -97,7 +97,7 @@ test.concurrent("what the product imports too stays the product's, and the run s
 test.concurrent("a helper that the product imports too is the product's, and the run says what to do", async () => {
   const { stderr, exitCode } = await run(helperOfProductToo, "");
   expect(stderr).toContain("TypeError: Cannot assign to Buffer.isEncoding");
-  expect(stderr).toContain(`import from "bun:test" in it or name it as a preload`);
+  expect(stderr).toContain(`import from "bun:test" in it or load it as a preload`);
   expect(exitCode).toBe(1);
 });
 

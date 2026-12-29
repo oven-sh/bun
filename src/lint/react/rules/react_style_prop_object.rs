@@ -41,7 +41,7 @@ impl Rule for StylePropObject {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // Upstream treats `React.#createElement()` as a `createElement` call.
-        match file.mentions("createElement") || (!file.language().is_oxlint && file.mentions("#createElement")) {
+        match file.mentions("createElement") || (!file.language().is_oxlint() && file.mentions("#createElement")) {
             true => on.calls_named(&["createElement"]),
             false => on,
         }
@@ -49,7 +49,7 @@ impl Rule for StylePropObject {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         // oxlint doesn't run the rule on files that can't contain JSX.
-        if !file.mentions("style") || (file.language().is_oxlint && !is_jsx(file)) {
+        if !file.mentions("style") || (file.language().is_oxlint() && !is_jsx(file)) {
             return None;
         }
         Some(State::default())
@@ -69,20 +69,20 @@ impl StylePropObject {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         for attribute in jsx.attrs().iter().filter(|it| it.key().is_some_and(|key| key.is("style"))) {
             let Some(value) = get_prop_value(attribute) else {
                 continue;
             };
             // oxlint reports at the value.
-            let whole = if is_oxlint { value.span() } else { attribute.span() };
+            let whole = if tool == Tool::Oxlint { value.span() } else { attribute.span() };
             let report_span = match value {
                 AttributeValue::StringLiteral(_) => Some(whole),
                 AttributeValue::ExpressionContainer(_) => {
                     value.as_expression().and_then(|it| invalid_value_span(it, whole, cx))
                 }
                 // oxlint allows an element.
-                AttributeValue::Element(_) | AttributeValue::Fragment(_) => (!is_oxlint).then_some(whole),
+                AttributeValue::Element(_) | AttributeValue::Fragment(_) => (tool == Tool::Eslint).then_some(whole),
             };
             let Some(report_span) = report_span else {
                 continue;
@@ -91,12 +91,12 @@ impl StylePropObject {
                 Some(ExprKind::Ident(name) | ExprKind::String(name)) => {
                     Some(name.bytes()).filter(|it| !strings::contains_char(it, b':'))
                 }
-                Some(ExprKind::This) if !is_oxlint => Some(&b"this"[..]),
+                Some(ExprKind::This) if tool == Tool::Eslint => Some(&b"this"[..]),
                 _ => None,
             };
             // oxlint doesn't check `<a.b>`, `<a:b>` or `<this>`.
-            if !name.map_or(is_oxlint, |name| self.allows(name)) {
-                cx.report(report_span, message(is_oxlint));
+            if !name.map_or(tool == Tool::Oxlint, |name| self.allows(name)) {
+                cx.report(report_span, message(tool));
             }
         }
     }
@@ -105,9 +105,9 @@ impl StylePropObject {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint has nodes for parentheses, so it doesn't match a parenthesized argument.
-        let is_seen = |it: &Expr<'a>| !is_oxlint || !it.is_parenthesized();
+        let is_seen = |it: &Expr<'a>| tool == Tool::Eslint || !it.is_parenthesized();
         let arguments = call.args();
         let Some(ExprKind::Object(properties)) = arguments.get(1).filter(is_seen).map(Expr::kind) else {
             return;
@@ -115,33 +115,33 @@ impl StylePropObject {
         let name = match arguments.first().filter(is_seen).map(Expr::kind) {
             Some(ExprKind::Ident(name)) => Some(name),
             // Upstream only applies `allow` to an identifier.
-            Some(ExprKind::String(name)) if is_oxlint => Some(name),
+            Some(ExprKind::String(name)) if tool == Tool::Oxlint => Some(name),
             _ => None,
         };
         // oxlint only checks calls whose first argument is an identifier or a string.
-        if name.map_or(is_oxlint, |name| self.allows(name.bytes())) {
+        if name.map_or(tool == Tool::Oxlint, |name| self.allows(name.bytes())) {
             return;
         }
         // oxlint accepts `createElement` on anything but `document`.
-        let is_creation = match is_oxlint {
-            true => is_create_element_call(call),
-            false => is_create_element(e, cx.state.pragma.get_or_init(|| get_from_context(cx.file()))),
+        let is_creation = match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => is_create_element(e, cx.state.pragma.get_or_init(|| get_from_context(cx.file()))),
         };
         if !is_creation {
             return;
         }
         let is_style = |it: &Prop<'a>| {
-            it.key().is_some_and(|key| match is_oxlint {
+            it.key().is_some_and(|key| match tool {
                 // oxlint also matches `"style"` and `["style"]`.
-                true => static_name(key).is_some_and(|name| name.is("style")),
-                false => matches!(key.kind(), KeyKind::Ident(name) if name.is("style")),
+                Tool::Oxlint => static_name(key).is_some_and(|name| name.is("style")),
+                Tool::Eslint => matches!(key.kind(), KeyKind::Ident(name) if name.is("style")),
             })
         };
         // Upstream only checks the first one.
-        let check_limit = if is_oxlint { usize::MAX } else { 1 };
+        let check_limit = if tool == Tool::Oxlint { usize::MAX } else { 1 };
         for value in properties.iter().filter(is_style).take(check_limit).filter_map(Prop::value) {
             if let Some(report_span) = invalid_value_span(value, value.span(), cx) {
-                cx.report(report_span, message(is_oxlint));
+                cx.report(report_span, message(tool));
             }
         }
     }
@@ -151,8 +151,8 @@ impl StylePropObject {
     }
 }
 
-fn message(is_oxlint: bool) -> &'static Message {
-    if is_oxlint { STYLE_PROP_OBJECT } else { STYLE_PROP_NOT_OBJECT }
+fn message(tool: Tool) -> &'static Message {
+    if tool == Tool::Oxlint { STYLE_PROP_OBJECT } else { STYLE_PROP_NOT_OBJECT }
 }
 
 fn is_non_nullary_literal(expression: Expr) -> bool {
@@ -162,7 +162,7 @@ fn is_non_nullary_literal(expression: Expr) -> bool {
 /// Returns where to report `value` (an expression in braces or a property value) if it isn't an object. A literal is
 /// reported at `whole`.
 fn invalid_value_span<'a>(value: Expr<'a>, whole: Span, cx: &mut Cx<'a, StylePropObject>) -> Option<Span> {
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         return is_invalid_expression(value, &mut cx.state).then_some(whole);
     }
     let Some(name) = value.as_ident() else {

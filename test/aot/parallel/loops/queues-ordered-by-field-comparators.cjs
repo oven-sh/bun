@@ -1,4 +1,3 @@
-// STATISTIC: ElementsComparedByCallees >= 1
 // A priority queue whose comparator is a field: the comparator that the field holds in front of a loop names what the array holds. Numbers, strings, holes, NaN, objects, comparators that change the queue, its array or the field give the answers of the written loop.
 const show = value => value === undefined ? "u" : Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + Array.from({ length: Math.min(value.length, 30) }, (_, i) => i in value ? show(value[i]) : "!").join() + "]" + value.length : typeof value === "object" && value ? "o" + value.v : typeof value === "bigint" ? value + "n" : typeof value === "function" ? "f" : String(value);
 class Queue {

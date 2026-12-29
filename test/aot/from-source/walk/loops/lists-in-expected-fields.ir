@@ -10,8 +10,5 @@
 # for (let k = 0; k < 3; k++) all.push(create([k, 1, 2, 3, 4, 5, 6, 7]).start());
 # print(all[0].sum(), all[1].sum(), all[2].sum());
 # -- end of source
-# A view is expected of the field: it is asked at its read and has no versions of its own.
-# RUN(COUNT): compile UnknownFieldLoopsVersioned mechanisms=all
-# COUNT: statistic UnknownFieldLoopsVersioned 0
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 62 65 68

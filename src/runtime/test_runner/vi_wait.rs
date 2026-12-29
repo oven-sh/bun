@@ -44,7 +44,7 @@ pub(crate) struct ViWait {
     /// For `Kind::Poll`, the wait is also dropped once this test ends.
     test: Option<RunningEntry>,
     pub(crate) timer: EventLoopTimer,
-    abort_handle: AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     keep_alive: KeepAlive,
     /// Roots the wrapper until the wait settles or is cancelled.
     root: StrongCell,

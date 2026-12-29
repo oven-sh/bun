@@ -1,0 +1,232 @@
+warning: `parse_port` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:168:5
+   |
+LL |     parse_port(s).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+   = note: `#[warn(defaulted_failure)]` on by default
+
+warning: `parse_port` can reject its input, and `.unwrap_or_default` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:172:5
+   |
+LL |     parse_port(s).unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and `.unwrap_or_else` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:176:5
+   |
+LL |     parse_port(s).unwrap_or_else(|_| u16::MAX)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and `.unwrap_or_else` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:180:5
+   |
+LL |     parse_port(s).unwrap_or_else(|_| Default::default())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:184:5
+   |
+LL |     parse_port(s).ok().unwrap_or(80)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `Header::is_open` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:188:5
+   |
+LL |     h.is_open(s).unwrap_or(true)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `Header::is_open` that gets overridden
+  --> $DIR/defaulted_failure.rs:83:12
+   |
+LL |         if s.is_empty() {
+   |            ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_pair` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:192:5
+   |
+LL |     parse_pair(s).unwrap_or((0, 0))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_pair` that gets overridden
+  --> $DIR/defaulted_failure.rs:41:18
+   |
+LL |     let (a, b) = s.split_once(':').ok_or(ParseError::Empty)?;
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `Header::parse_limit` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:196:5
+   |
+LL |     h.parse_limit(s).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `Header::parse_limit` that gets overridden
+  --> $DIR/defaulted_failure.rs:54:12
+   |
+LL |         if n > self.limit {
+   |            ^^^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and the `else` here returns success when that happens. Rejected input is reported as handled
+  --> $DIR/defaulted_failure.rs:200:5
+   |
+LL | /     let Ok(port) = parse_port(s) else {
+LL | |         return Ok(());
+LL | |     };
+   | |______^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and the `else` here returns success when that happens. Rejected input is reported as handled
+  --> $DIR/defaulted_failure.rs:208:5
+   |
+LL |     let Ok(port) = parse_port(s) else { return };
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and the `else` here returns success when that happens. Rejected input is reported as handled
+  --> $DIR/defaulted_failure.rs:213:5
+   |
+LL | /     let Some(port) = parse_port(s).ok() else {
+LL | |         return Ok(());
+LL | |     };
+   | |______^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `parse_port` can reject its input, and the `else` here returns success when that happens. Rejected input is reported as handled
+  --> $DIR/defaulted_failure.rs:221:5
+   |
+LL |     let Some(port) = parse_port(s).ok() else { return };
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `parse_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:20:8
+   |
+LL |     if s.is_empty() {
+   |        ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `Header::send_checked` can reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:226:5
+   |
+LL |     h.send_checked(s).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `Header::send_checked` that gets overridden
+  --> $DIR/defaulted_failure.rs:105:16
+   |
+LL |             if s.is_empty() {
+   |                ^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `check_port` can reject its input, and `.unwrap_or_default` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:230:5
+   |
+LL |     check_port(s).unwrap_or_default()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the check in `check_port` that gets overridden
+  --> $DIR/defaulted_failure.rs:115:5
+   |
+LL |     parse_port(s)?;
+   |     ^^^^^^^^^^^^^^
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `listed_by_config` is listed in `defaulted-failure-callees` as able to reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:234:5
+   |
+LL |     listed_by_config(s).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `core::num::<impl u32>::from_str_radix` is listed in `defaulted-failure-callees` as able to reject its input, and `.unwrap_or` here replaces the rejection with a fixed value. Rejected input carries on as if it were fine
+  --> $DIR/defaulted_failure.rs:238:5
+   |
+LL |     u32::from_str_radix(s, 16).unwrap_or(0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on with `?`, or match on it here while the reason is still attached
+
+warning: `let_else_reporting_failure_is_fine` turns its `ParseError` into `false`, and this call ignores the `false`. A failure inside `let_else_reporting_failure_is_fine` is treated as success
+  --> $DIR/defaulted_failure.rs:410:13
+   |
+LL |     let _ = let_else_reporting_failure_is_fine("a", &mut ports);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the error becomes `false` here
+  --> $DIR/defaulted_failure.rs:344:9
+   |
+LL |         return false;
+   |         ^^^^^^^^^^^^
+   = help: return the `Result` from `let_else_reporting_failure_is_fine` and decide here what failure means. At minimum mark it `#[must_use]`
+   = note: `#[warn(error_collapsed_to_bool)]` on by default
+
+warning: `let_else_returning_none_is_fine` turns its `ParseError` into `None`, and this call ignores the `None`. A failure inside `let_else_returning_none_is_fine` is treated as success
+  --> $DIR/defaulted_failure.rs:411:13
+   |
+LL |     let _ = let_else_returning_none_is_fine("a");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the error becomes `None` here
+  --> $DIR/defaulted_failure.rs:352:9
+   |
+LL |         return None;
+   |         ^^^^^^^^^^^
+   = help: return the `Result` from `let_else_returning_none_is_fine` and decide here what failure means. At minimum mark it `#[must_use]`
+
+warning: 18 warnings emitted
+

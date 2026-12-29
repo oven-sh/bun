@@ -10,11 +10,11 @@ use core::ffi::{c_int, c_void};
 use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 use std::os::windows::io::{
-    AsRawHandle, BorrowedHandle, FromRawHandle as _, HandleOrInvalid, HandleOrNull,
+    AsHandle, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, HandleOrInvalid, HandleOrNull,
     IntoRawHandle as _, OwnedHandle,
 };
 
-use bun_core::WStr;
+use bun_core::{WStr, WStrRef};
 use bun_windows_sys as win32;
 use bun_windows_sys as windows;
 use bun_windows_sys::externs;
@@ -34,18 +34,19 @@ pub use bun_windows_sys::ws2_32;
 /// locally so adding an extern doesn't require touching `bun_windows_sys`.
 pub mod kernel32 {
     use super::{
-        BOOL, CONDITION_VARIABLE, DWORD, FileNotifyChangeFilter, HANDLE, IO_COUNTERS, LPCWSTR,
-        LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED, SRWLOCK, STARTUPINFOW,
-        SYSTEMTIME, ULONG, ULONG_PTR,
+        BOOL, BOOLEAN, CONDITION_VARIABLE, COORD, DWORD, FileNotifyChangeFilter, HANDLE, HPCON,
+        HRESULT, IO_COUNTERS, LPCWSTR, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED,
+        SRWLOCK, STARTUPINFOW, SYSTEMTIME, ULONG, ULONG_PTR, WStrRef,
     };
-    pub use bun_windows_sys::externs::{GetConsoleMode, GetExitCodeProcess};
     pub use bun_windows_sys::kernel32::*;
     use core::ffi::c_void;
+    use std::os::windows::io::{BorrowedHandle, HandleOrInvalid, HandleOrNull};
+
+    /// A pointer that can only be null.
+    pub type Null = Option<&'static core::convert::Infallible>;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        // safe: by-value DWORD write to the TEB; cannot fault.
-        pub safe fn SetLastError(dwErrCode: DWORD);
         // ── IOCP / async directory watching ──
         /// Whoever waits on `ExistingCompletionPort` gets the requests on `FileHandle` from then on.
         pub(super) fn CreateIoCompletionPort(
@@ -79,21 +80,76 @@ pub mod kernel32 {
             lpCompletionRoutine: LPOVERLAPPED_COMPLETION_ROUTINE,
         ) -> BOOL;
 
-        // safe: by-value `HANDLE` + `DWORD`; a bad handle yields
-        // `WAIT_FAILED` + GetLastError, no UB.
-        pub safe fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
-        pub(super) fn CreateEventW(
-            lpEventAttributes: *mut c_void,
+        pub(super) safe fn CreateEventW(
+            lpEventAttributes: Null,
             bManualReset: BOOL,
             bInitialState: BOOL,
-            lpName: LPCWSTR,
-        ) -> std::os::windows::io::HandleOrNull;
-
-        // ── file moves ──
-        pub(super) fn MoveFileExW(
-            lpExistingFileName: LPCWSTR,
-            lpNewFileName: LPCWSTR,
+            lpName: Null,
+        ) -> HandleOrNull;
+        pub(super) safe fn CreateJobObjectA(lpJobAttributes: Null, lpName: Null) -> HandleOrNull;
+        pub(super) safe fn AssignProcessToJobObject(
+            hJob: BorrowedHandle<'_>,
+            hProcess: HANDLE,
+        ) -> BOOL;
+        pub(super) safe fn IsProcessInJob(
+            hProcess: BorrowedHandle<'_>,
+            hJob: BorrowedHandle<'_>,
+            result: &mut BOOL,
+        ) -> BOOL;
+        pub(super) safe fn OpenProcess(
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwProcessId: DWORD,
+        ) -> HandleOrNull;
+        pub(super) safe fn CreatePseudoConsole(
+            size: COORD,
+            hInput: BorrowedHandle<'_>,
+            hOutput: BorrowedHandle<'_>,
             dwFlags: DWORD,
+            phPC: &mut HPCON,
+        ) -> HRESULT;
+
+        // ── names ──
+        pub(super) safe fn MoveFileExW(
+            lpExistingFileName: WStrRef<'_>,
+            lpNewFileName: WStrRef<'_>,
+            dwFlags: DWORD,
+        ) -> BOOL;
+        pub(super) safe fn GetFileAttributesW(lpFileName: WStrRef<'_>) -> DWORD;
+        pub(super) safe fn SetFileAttributesW(
+            lpFileName: WStrRef<'_>,
+            dwFileAttributes: DWORD,
+        ) -> BOOL;
+        pub(crate) safe fn SetCurrentDirectoryW(lpPathName: WStrRef<'_>) -> BOOL;
+        pub(super) safe fn DeleteFileW(lpFileName: WStrRef<'_>) -> BOOL;
+        pub(super) safe fn CreateSymbolicLinkW(
+            lpSymlinkFileName: WStrRef<'_>,
+            lpTargetFileName: WStrRef<'_>,
+            dwFlags: DWORD,
+        ) -> BOOLEAN;
+        pub(super) safe fn CreateHardLinkW(
+            newFileName: WStrRef<'_>,
+            existingFileName: WStrRef<'_>,
+            securityAttributes: Null,
+        ) -> BOOL;
+        pub(super) safe fn CreateDirectoryExW(
+            lpTemplateDirectory: WStrRef<'_>,
+            lpNewDirectory: WStrRef<'_>,
+            lpSecurityAttributes: Null,
+        ) -> BOOL;
+        pub(super) safe fn CreateNamedPipeW(
+            lpName: WStrRef<'_>,
+            dwOpenMode: DWORD,
+            dwPipeMode: DWORD,
+            nMaxInstances: DWORD,
+            nOutBufferSize: DWORD,
+            nInBufferSize: DWORD,
+            nDefaultTimeOut: DWORD,
+            lpSecurityAttributes: Null,
+        ) -> HandleOrInvalid;
+        pub(super) safe fn SetEnvironmentVariableW(
+            lpName: WStrRef<'_>,
+            lpValue: Option<WStrRef<'_>>,
         ) -> BOOL;
 
         /// `lpOverlapped` may be null for a handle opened without `FILE_FLAG_OVERLAPPED`.
@@ -117,8 +173,6 @@ pub mod kernel32 {
             Flags: ULONG,
         ) -> BOOL;
 
-        /// No preconditions; reads the calling thread's ID.
-        pub safe fn GetCurrentThreadId() -> DWORD;
         pub safe fn GetLocalTime(lpSystemTime: &mut SYSTEMTIME);
         pub(super) safe fn SetHandleInformation(
             hObject: HANDLE,
@@ -160,39 +214,29 @@ pub mod kernel32 {
 
 pub use bun_windows_sys::BOOL;
 pub use bun_windows_sys::BOOLEAN;
-pub use bun_windows_sys::CHAR;
 pub use bun_windows_sys::DWORD;
 pub use bun_windows_sys::LPVOID;
 pub use bun_windows_sys::PATH_MAX_WIDE;
 pub use bun_windows_sys::WORD;
-/// `PVOID` (winnt.h) — alias of `LPVOID`. Keep the alias so existing
-/// callers (`bun_shim_impl`) don't need rewriting.
-pub type PVOID = LPVOID;
+
 pub use bun_windows_sys::COORD;
 pub use bun_windows_sys::FALSE;
-pub use bun_windows_sys::FILE_BEGIN;
 pub use bun_windows_sys::FILE_END;
 pub use bun_windows_sys::FILE_OPEN;
 pub use bun_windows_sys::INVALID_HANDLE_VALUE;
 pub use bun_windows_sys::LARGE_INTEGER;
-pub use bun_windows_sys::LPCSTR;
-pub use bun_windows_sys::LPCVOID;
 pub use bun_windows_sys::LPCWSTR;
-pub use bun_windows_sys::LPSTR;
 pub use bun_windows_sys::LPWSTR;
 pub use bun_windows_sys::NT_ERROR;
 pub use bun_windows_sys::NT_SUCCESS;
 pub use bun_windows_sys::NTSTATUS;
 pub use bun_windows_sys::TRUE;
-pub use bun_windows_sys::UINT;
 pub use bun_windows_sys::ULONG;
-pub use bun_windows_sys::UNICODE_STRING;
 pub use bun_windows_sys::WCHAR;
 /// `STARTF_USESTDHANDLES` (winbase.h).
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
 /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (consoleapi.h).
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-pub const MOVEFILE_COPY_ALLOWED: DWORD = 0x2;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 /// `FSCTL_SET_SPARSE` (winioctl.h).
@@ -201,43 +245,29 @@ pub use bun_windows_sys::FILETIME;
 
 pub use bun_core::windows_sys::STD_ERROR_HANDLE;
 pub use bun_windows_sys::DUPLICATE_SAME_ACCESS;
-pub use bun_windows_sys::FILE_ALL_INFORMATION;
 pub use bun_windows_sys::FILE_ATTRIBUTE_DIRECTORY;
-pub use bun_windows_sys::FILE_ATTRIBUTE_HIDDEN;
 pub use bun_windows_sys::FILE_ATTRIBUTE_NORMAL;
 pub use bun_windows_sys::FILE_ATTRIBUTE_READONLY;
 pub use bun_windows_sys::FILE_ATTRIBUTE_REPARSE_POINT;
-pub use bun_windows_sys::FILE_ATTRIBUTE_TEMPORARY;
-pub use bun_windows_sys::FILE_BASIC_INFORMATION;
-pub use bun_windows_sys::FILE_DEVICE_CONSOLE;
-pub use bun_windows_sys::FILE_DEVICE_NAMED_PIPE;
-pub use bun_windows_sys::FILE_DEVICE_NULL;
 pub use bun_windows_sys::FILE_DIRECTORY_FILE;
-pub use bun_windows_sys::FILE_FS_DEVICE_INFORMATION;
-pub use bun_windows_sys::FILE_FS_VOLUME_INFORMATION;
-pub use bun_windows_sys::FILE_INFO_BY_HANDLE_CLASS;
-pub use bun_windows_sys::FILE_INFORMATION_CLASS;
 pub use bun_windows_sys::FILE_NON_DIRECTORY_FILE;
 pub use bun_windows_sys::FILE_OPEN_REPARSE_POINT;
 pub use bun_windows_sys::FILE_SHARE_DELETE;
 pub use bun_windows_sys::FILE_SHARE_READ;
 pub use bun_windows_sys::FILE_SHARE_WRITE;
 pub use bun_windows_sys::FILE_SYNCHRONOUS_IO_NONALERT;
-pub use bun_windows_sys::FS_INFORMATION_CLASS;
 pub use bun_windows_sys::IO_STATUS_BLOCK;
-pub use bun_windows_sys::OBJECT_ATTRIBUTES;
 pub use bun_windows_sys::STANDARD_RIGHTS_READ;
-pub use bun_windows_sys::advapi32;
 pub use bun_windows_sys::kernel32::SetConsoleCtrlHandler;
-pub use bun_windows_sys::user32;
-pub use bun_windows_sys::{CONSOLE_SCREEN_BUFFER_INFO, SMALL_RECT};
 pub use bun_windows_sys::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
 pub use bun_windows_sys::{DELETE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE};
 pub use bun_windows_sys::{
     FILE_FLAG_OVERLAPPED, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
-pub use bun_windows_sys::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE};
+pub use bun_windows_sys::{
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+};
 
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
@@ -245,9 +275,6 @@ pub(crate) const LONG_PATH_PREFIX: [u16; 4] =
     [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
 pub(crate) const NT_OBJECT_PREFIX_U8: [u8; 4] = *b"\\??\\";
-
-pub use bun_paths::PathBuffer;
-pub use bun_paths::WPathBuffer;
 
 pub use bun_windows_sys::HANDLE;
 pub use bun_windows_sys::HMODULE;
@@ -367,20 +394,17 @@ pub fn CreateIoCompletionPort(
     file_handle: HANDLE,
     completion_key: ULONG_PTR,
     concurrent_threads: DWORD,
-) -> core::result::Result<HANDLE, bun_errno::SystemErrno> {
-    // SAFETY: nobody waits on the port yet.
+) -> core::result::Result<OwnedHandle, bun_errno::SystemErrno> {
+    // SAFETY: nobody waits on the port yet; the result is a new handle or null.
     let h = unsafe {
-        kernel32::CreateIoCompletionPort(
+        HandleOrNull::from_raw_handle(kernel32::CreateIoCompletionPort(
             file_handle,
             ptr::null_mut(),
             completion_key,
             concurrent_threads,
-        )
+        ))
     };
-    if h.is_null() {
-        return Err(bun_errno::SystemErrno::EIO);
-    }
-    Ok(h)
+    OwnedHandle::try_from(h).map_err(|_| bun_errno::SystemErrno::EIO)
 }
 
 pub use bun_windows_sys::externs::BY_HANDLE_FILE_INFORMATION;
@@ -419,15 +443,6 @@ fn fill_utf16_buf(mut call: impl FnMut(&mut [u16]) -> usize) -> Result<Vec<u16>,
         }
         buffer.resize(len + 1, 0);
     }
-}
-
-fn GetFullPathNameW(path: &WStr, buffer: &mut [u16]) -> Result<usize, Win32Error> {
-    let len = buffer.len() as DWORD;
-    // SAFETY: `path` is NUL-terminated; it writes at most `len` units.
-    let rc = unsafe {
-        kernel32::GetFullPathNameW(path.as_ptr(), len, buffer.as_mut_ptr(), ptr::null_mut())
-    };
-    check_len(rc, buffer.len())
 }
 
 pub fn get_full_path_name(path: &WStr) -> Result<Vec<u16>, Win32Error> {
@@ -474,18 +489,35 @@ pub fn eq_ignore_case(a: &[u16], b: &[u16]) -> bool {
 }
 
 /// kernel32 can report a path that is too long as missing.
-fn path_ptr(path: &WStr) -> Result<*const u16, Win32Error> {
+fn path_ref(path: &WStr) -> Result<WStrRef<'_>, Win32Error> {
     if path.len() >= bun_paths::PATH_MAX_WIDE {
         return Err(Win32Error::FILENAME_EXCED_RANGE);
     }
-    Ok(path.as_ptr())
+    Ok(path.into())
 }
 
 /// Manual-reset, not signalled, and without a name.
 pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
-    // SAFETY: both pointers are optional.
-    let event = unsafe { kernel32::CreateEventW(ptr::null_mut(), TRUE, FALSE, ptr::null()) };
+    let event = kernel32::CreateEventW(None, TRUE, FALSE, None);
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
+}
+
+/// `object_name` is a full NT object name.
+pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
+    let mut handle: HANDLE = ptr::null_mut();
+    let object = nt::Object::Named {
+        root: None,
+        name: object_name,
+    };
+    let rc = nt::with_object_attributes(object, |attributes| {
+        // SAFETY: both pointers are valid for the call.
+        unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
+    });
+    if !NT_SUCCESS(rc) {
+        return Err(rc);
+    }
+    // SAFETY: an out-param that success fills with a new handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 pub fn set_event(event: &OwnedHandle) {
@@ -544,7 +576,7 @@ pub fn CreateFileW(
     // SAFETY: `file_name` is NUL-terminated; the result is a new handle or `INVALID_HANDLE_VALUE`.
     let handle = unsafe {
         HandleOrInvalid::from_raw_handle(externs::CreateFileW(
-            path_ptr(file_name)?,
+            path_ref(file_name)?.as_ptr(),
             desired_access,
             share_mode,
             ptr::null_mut(),
@@ -557,8 +589,7 @@ pub fn CreateFileW(
 }
 
 pub fn MoveFileExW(from: &WStr, to: &WStr, flags: DWORD) -> Result<(), Win32Error> {
-    // SAFETY: both are NUL-terminated.
-    check(unsafe { kernel32::MoveFileExW(path_ptr(from)?, path_ptr(to)?, flags) })
+    check(kernel32::MoveFileExW(path_ref(from)?, path_ref(to)?, flags))
 }
 
 fn FlushFileBuffers(file: HANDLE) -> Result<(), Win32Error> {
@@ -611,9 +642,21 @@ pub fn NtCreateFile(
     object_name: &[u16],
     options: NtCreateFileOptions,
 ) -> Result<OwnedHandle, NTSTATUS> {
+    // SAFETY: a new file inherits what is null here.
+    unsafe { NtCreateFileAs(root_directory, object_name, options, ptr::null_mut()) }
+}
+
+/// SAFETY: `security_descriptor`, which is for a file that this makes, is null or valid for the call.
+unsafe fn NtCreateFileAs(
+    root_directory: Option<HANDLE>,
+    object_name: &[u16],
+    options: NtCreateFileOptions,
+    security_descriptor: *mut c_void,
+) -> Result<OwnedHandle, NTSTATUS> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle: HANDLE = ptr::null_mut();
     let rc = nt::with_file_object_attributes(root_directory, object_name, |attributes| {
+        attributes.SecurityDescriptor = security_descriptor;
         // SAFETY: every pointer is null or valid for the call.
         unsafe {
             ntdll::NtCreateFile(
@@ -646,17 +689,16 @@ pub fn NtCreateFile(
 /// https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle
 pub fn GetFileInformationByHandle(file: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION, Win32Error> {
     let mut info: BY_HANDLE_FILE_INFORMATION = bun_core::ffi::zeroed();
-    // SAFETY: `info` is a valid out-param.
-    check(unsafe { externs::GetFileInformationByHandle(file, &raw mut info) })?;
+    check(externs::GetFileInformationByHandle(file, &mut info))?;
     Ok(info)
 }
 
 pub fn GetFileAttributesW(file_name: &WStr) -> Result<DWORD, Win32Error> {
-    // SAFETY: `file_name` is NUL-terminated.
-    match unsafe { externs::GetFileAttributesW(path_ptr(file_name)?) } {
-        INVALID_FILE_ATTRIBUTES => Err(Win32Error::get()),
-        attributes => Ok(attributes),
+    let attributes = kernel32::GetFileAttributesW(path_ref(file_name)?);
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(Win32Error::get());
     }
+    Ok(attributes)
 }
 
 /// Returns the length written. `FILENAME_EXCED_RANGE` if `buf` is too small.
@@ -702,19 +744,6 @@ pub const FILE_TYPE_DISK: DWORD = 0x0001;
 pub const FILE_TYPE_CHAR: DWORD = 0x0002;
 pub const FILE_TYPE_PIPE: DWORD = 0x0003;
 pub(crate) const FILE_TYPE_REMOTE: DWORD = 0x8000;
-
-pub use SetCurrentDirectoryW as SetCurrentDirectory;
-/// Each process has a single current directory made up of two parts:
-///
-/// - A disk designator that is either a drive letter followed by a colon, or a server name and share name (\\servername\sharename)
-/// - A directory on the disk designator
-///
-/// The current directory is shared by all threads of the process: If one thread changes the current directory, it affects all threads in the process. Multithreaded applications and shared library code should avoid calling the SetCurrentDirectory function due to the risk of affecting relative path calculations being performed by other threads. Conversely, multithreaded applications and shared library code should avoid using relative paths so that they are unaffected by changes to the current directory performed by other threads.
-///
-/// Note that the current directory for a process is locked while the process is executing. This will prevent the directory from being deleted, moved, or renamed.
-pub use bun_windows_sys::externs::SetCurrentDirectoryW;
-
-pub use bun_windows_sys::externs::RtlNtStatusToDosError;
 
 pub use bun_windows_sys::externs::SaferiIsExecutableFileType;
 
@@ -767,24 +796,9 @@ pub fn is_app_container() -> bool {
     })
 }
 
-unsafe extern "system" {
-    #[link_name = "CreateHardLinkW"]
-    fn CreateHardLinkW_raw(
-        newFileName: LPCWSTR,
-        existingFileName: LPCWSTR,
-        securityAttributes: *mut win32::SECURITY_ATTRIBUTES,
-    ) -> BOOL;
-}
-
 pub fn CreateHardLinkW(new_file_name: &WStr, existing_file_name: &WStr) -> Result<(), Win32Error> {
-    // SAFETY: both are NUL-terminated; null security attributes.
-    let result = check(unsafe {
-        CreateHardLinkW_raw(
-            path_ptr(new_file_name)?,
-            path_ptr(existing_file_name)?,
-            ptr::null_mut(),
-        )
-    });
+    let (link, existing) = (path_ref(new_file_name)?, path_ref(existing_file_name)?);
+    let result = check(kernel32::CreateHardLinkW(link, existing, None));
     bun_sys::syslog!(
         "CreateHardLinkW({}, {}) = {}",
         bun_core::fmt::utf16(new_file_name),
@@ -800,18 +814,15 @@ pub fn CopyFileW(source: &WStr, dest: &WStr, fail_if_exists: bool) -> Result<(),
     static EMPTY_DEST: [u16; 2] = [0, 0];
     let dest = match dest.first() {
         None | Some(0) => EMPTY_DEST[1..].as_ptr(),
-        Some(_) => path_ptr(dest)?,
+        Some(_) => path_ref(dest)?.as_ptr(),
     };
     // SAFETY: both are NUL-terminated.
-    check(unsafe { externs::CopyFileW(path_ptr(source)?, dest, fail_if_exists.into()) })
+    check(unsafe { externs::CopyFileW(path_ref(source)?.as_ptr(), dest, fail_if_exists.into()) })
 }
-
-/// `bun.windows.Error` — alias for `Win32Error`.
-pub type Error = Win32Error;
 
 /// `bun.windows.translateNTStatusToErrno` — thin wrapper over the canonical
 /// table in `bun_errno::windows::translate_ntstatus_to_errno`. This crate only
-/// adds the debug-build `Output::debug_warn` diagnostics (which `bun_errno`
+/// adds the debug-build `debug_warn!` diagnostics (which `bun_errno`
 /// cannot emit without an upward dep).
 pub fn translate_nt_status_to_errno(err: NTSTATUS) -> E {
     // Both `NTSTATUS` newtypes are `#[repr(transparent)] (pub u32)`; round-trip
@@ -865,11 +876,10 @@ pub fn GetCurrentProcessId() -> DWORD {
     GetCurrentProcessId()
 }
 
-pub use bun_windows_sys::{PEB, RTL_USER_PROCESS_PARAMETERS, TEB, teb};
+pub use bun_windows_sys::teb;
 
-pub fn AssignProcessToJobObject(job: &impl AsRawHandle, process: HANDLE) -> Result<(), Win32Error> {
-    // SAFETY: by-value handles only; a bad one fails the call.
-    check(unsafe { externs::AssignProcessToJobObject(job.as_raw_handle(), process) })
+pub fn AssignProcessToJobObject(job: &impl AsHandle, process: HANDLE) -> Result<(), Win32Error> {
+    check(kernel32::AssignProcessToJobObject(job.as_handle(), process))
 }
 
 pub use bun_windows_sys::externs::GetCurrentProcess;
@@ -987,16 +997,11 @@ pub fn set_abort_handler(handler: Option<extern "C" fn(c_int)>) {
 // Job Object structures + JOBOBJECTINFOCLASS consts — canonical definitions
 // live in bun_windows_sys::externs. Do NOT re-declare here.
 pub use bun_windows_sys::externs::{
-    IO_COUNTERS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-    JobObjectExtendedLimitInformation,
+    IO_COUNTERS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
 };
 
 pub fn OpenProcess(desired_access: DWORD, process_id: DWORD) -> Result<OwnedHandle, Win32Error> {
-    // SAFETY: the result is a new handle or null.
-    let process = unsafe {
-        HandleOrNull::from_raw_handle(externs::OpenProcess(desired_access, FALSE, process_id))
-    };
+    let process = kernel32::OpenProcess(desired_access, FALSE, process_id);
     OwnedHandle::try_from(process).map_err(|_| Win32Error::get())
 }
 
@@ -1042,7 +1047,7 @@ pub fn user_unique_id() -> u32 {
 
 pub(crate) fn CreateDirectoryW(path: &WStr) -> Result<(), Win32Error> {
     // SAFETY: `path` is NUL-terminated; null security attributes.
-    check(unsafe { externs::CreateDirectoryW(path_ptr(path)?, ptr::null_mut()) })
+    check(unsafe { externs::CreateDirectoryW(path_ref(path)?.as_ptr(), ptr::null_mut()) })
 }
 
 pub(crate) fn CreateSymbolicLinkW(
@@ -1050,27 +1055,19 @@ pub(crate) fn CreateSymbolicLinkW(
     target: &WStr,
     flags: u32,
 ) -> Result<(), Win32Error> {
-    // SAFETY: both are NUL-terminated.
-    check(unsafe { externs::CreateSymbolicLinkW(path_ptr(link)?, path_ptr(target)?, flags) }.into())
+    check(kernel32::CreateSymbolicLinkW(path_ref(link)?, path_ref(target)?, flags).into())
 }
 
 pub(crate) fn DeleteFileW(path: &WStr) -> Result<(), Win32Error> {
-    // SAFETY: `path` is NUL-terminated.
-    check(unsafe { externs::DeleteFileW(path_ptr(path)?) })
+    check(kernel32::DeleteFileW(path_ref(path)?))
 }
 
 pub fn CreateDirectoryExW(
     template_directory: &WStr,
     new_directory: &WStr,
 ) -> Result<(), Win32Error> {
-    // SAFETY: both are NUL-terminated; null security attributes.
-    check(unsafe {
-        externs::CreateDirectoryExW(
-            path_ptr(template_directory)?,
-            path_ptr(new_directory)?,
-            ptr::null_mut(),
-        )
-    })
+    let (template, path) = (path_ref(template_directory)?, path_ref(new_directory)?);
+    check(kernel32::CreateDirectoryExW(template, path, None))
 }
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
@@ -1191,18 +1188,17 @@ fn lowbox_dos_name_fallback(
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
     };
-    if !(nt.len() > device.len()
-        && nt[..device.len()] == device[..]
-        && nt[device.len()] == u16::from(b'\\'))
-    {
+    let Some(rest) = nt
+        .strip_prefix(&device[..])
+        .filter(|rest| rest.first() == Some(&u16::from(b'\\')))
+    else {
         bun_sys::syslog!(
             "GetFinalPathNameByHandleW({:p}) = denied (not on system volume: {})",
             hFile,
             bun_core::fmt::utf16(nt)
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
-    }
-    let rest = &nt[device.len()..];
+    };
     let total = 2 + rest.len();
     if total >= out_buffer.len() {
         return Err(GetFinalPathNameByHandleError::NameTooLong);
@@ -1360,13 +1356,6 @@ pub const ENABLE_LINE_INPUT: DWORD = 0x002;
 pub const ENABLE_PROCESSED_INPUT: DWORD = 0x001;
 pub const ENABLE_WINDOW_INPUT: DWORD = 0x008;
 pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x200;
-pub const ENABLE_WRAP_AT_EOL_OUTPUT: DWORD = 0x0002;
-pub const ENABLE_PROCESSED_OUTPUT: DWORD = 0x0001;
-
-pub use bun_windows_sys::externs::GetConsoleCP;
-pub use bun_windows_sys::externs::GetConsoleOutputCP;
-pub use bun_windows_sys::externs::SetConsoleCP;
-pub use bun_windows_sys::externs::SetStdHandle;
 
 pub struct DeleteFileOptions {
     pub(crate) dir: Option<HANDLE>,
@@ -1394,16 +1383,9 @@ pub fn DeleteFileBun(sub_path_w: &[u16], options: DeleteFileOptions) -> bun_sys:
         windows::FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT // would we ever want to delete the target instead?
     };
 
-    let object_name = if sub_path_w.starts_with(&[b'.' as u16, 0]) {
-        // Windows does not recognize this, but it does work with empty string.
-        &sub_path_w[..0]
-    } else {
-        sub_path_w
-    };
-
     let opened = NtCreateFile(
         options.dir.filter(|_| !bun_paths::is_absolute(sub_path_w)),
-        object_name,
+        sub_path_w,
         NtCreateFileOptions {
             access_mask: windows::SYNCHRONIZE | windows::DELETE,
             disposition: windows::FILE_OPEN,
@@ -1471,7 +1453,6 @@ pub const MS_VC_EXCEPTION: u32 = 0x406d1388;
 #[allow(nonstandard_style)]
 pub mod disposition {
     use core::ffi::c_long;
-    pub const ExceptionContinueExecution: c_long = 0;
     pub const ExceptionContinueSearch: c_long = 1;
 }
 
@@ -1508,22 +1489,7 @@ pub const EXCEPTION_STACK_OVERFLOW: u32 = 0xC00000FD;
 /// Exit code of a process terminated by the default `CTRL_C_EVENT` handler.
 pub const STATUS_CONTROL_C_EXIT: u32 = 0xC000013A;
 
-/// `EXCEPTION_RECORD` (winnt.h).
-#[repr(C)]
-pub struct EXCEPTION_RECORD {
-    pub ExceptionCode: u32,
-    pub ExceptionFlags: u32,
-    pub ExceptionRecord: *mut EXCEPTION_RECORD,
-    pub ExceptionAddress: *mut core::ffi::c_void,
-    pub NumberParameters: u32,
-    pub ExceptionInformation: [usize; 15],
-}
-/// `EXCEPTION_POINTERS` (winnt.h) — passed to vectored handlers.
-#[repr(C)]
-pub struct EXCEPTION_POINTERS<'a> {
-    pub ExceptionRecord: &'a EXCEPTION_RECORD,
-    pub ContextRecord: Option<&'a CONTEXT>,
-}
+pub use bun_windows_sys::{EXCEPTION_POINTERS, EXCEPTION_RECORD};
 
 /// Best-effort `major.build` string from `RtlGetVersion`. Cached in a
 /// `OnceLock<String>` so the per-call allocation goes away after the first
@@ -1535,12 +1501,6 @@ pub fn detect_runtime_version() -> &'static str {
         std::format!("{}.{}", info.dwMajorVersion, info.dwBuildNumber)
     })
 }
-
-pub use bun_windows_sys::externs::InitializeProcThreadAttributeList;
-
-pub use bun_windows_sys::externs::UpdateProcThreadAttribute;
-
-pub use bun_windows_sys::externs::IsProcessInJob;
 
 pub(crate) const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x80000;
 pub(crate) const PROC_THREAD_ATTRIBUTE_JOB_LIST: DWORD = 0x2000D;
@@ -1566,11 +1526,7 @@ const JOB_LIMIT_FLAGS_KILL_TREE_ON_CLOSE: DWORD = JOB_OBJECT_LIMIT_KILL_ON_JOB_C
 
 /// An anonymous Job.
 fn CreateJobObjectA() -> Result<OwnedHandle, Win32Error> {
-    // SAFETY: null arguments ask for an anonymous Job; the result is a new handle or null.
-    let job = unsafe {
-        HandleOrNull::from_raw_handle(externs::CreateJobObjectA(ptr::null_mut(), ptr::null()))
-    };
-    OwnedHandle::try_from(job).map_err(|_| Win32Error::get())
+    OwnedHandle::try_from(kernel32::CreateJobObjectA(None, None)).map_err(|_| Win32Error::get())
 }
 
 /// `SetInformationJobObject(job, JobObjectExtendedLimitInformation)` with only `LimitFlags` set.
@@ -1595,146 +1551,6 @@ pub fn create_kill_on_close_job() -> Option<OwnedHandle> {
     Some(job)
 }
 
-pub mod rescle {
-    use super::*;
-
-    unsafe extern "C" {
-        fn rescle__setWindowsMetadata(
-            exe_path: *const u16,    // exe_path
-            icon_path: *const u16,   // icon_path (nullable)
-            title: *const u16,       // title (nullable)
-            publisher: *const u16,   // publisher (nullable)
-            version: *const u16,     // version (nullable)
-            description: *const u16, // description (nullable)
-            copyright: *const u16,   // copyright (nullable)
-        ) -> c_int;
-    }
-
-    #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-    pub enum RescleError {
-        #[error("IconEditError")]
-        IconEditError,
-        #[error("InvalidVersionFormat")]
-        InvalidVersionFormat,
-        #[error("FailedToLoadExecutable")]
-        FailedToLoadExecutable,
-        #[error("FailedToSetIcon")]
-        FailedToSetIcon,
-        #[error("FailedToSetProductName")]
-        FailedToSetProductName,
-        #[error("FailedToSetCompanyName")]
-        FailedToSetCompanyName,
-        #[error("FailedToSetDescription")]
-        FailedToSetDescription,
-        #[error("FailedToSetCopyright")]
-        FailedToSetCopyright,
-        #[error("FailedToSetFileVersion")]
-        FailedToSetFileVersion,
-        #[error("FailedToSetProductVersion")]
-        FailedToSetProductVersion,
-        #[error("FailedToSetFileVersionString")]
-        FailedToSetFileVersionString,
-        #[error("FailedToSetProductVersionString")]
-        FailedToSetProductVersionString,
-        #[error("FailedToCommit")]
-        FailedToCommit,
-        #[error("WindowsMetadataEditError")]
-        WindowsMetadataEditError,
-        #[error(transparent)]
-        Utf16(#[from] bun_core::strings::ToUTF16Error),
-    }
-
-    pub fn set_windows_metadata(
-        exe_path: &WStr,
-        icon: Option<&[u8]>,
-        title: Option<&[u8]>,
-        publisher: Option<&[u8]>,
-        version: Option<&[u8]>,
-        description: Option<&[u8]>,
-        copyright: Option<&[u8]>,
-    ) -> Result<(), RescleError> {
-        const _: () = assert!(cfg!(windows));
-
-        // Validate version string format if provided
-        if let Some(v) = version {
-            // Empty version string is invalid
-            if v.is_empty() {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-
-            // Basic validation: check format and ranges
-            let mut parts_count: u32 = 0;
-            for part in bun_core::strings::tokenize(v, b".") {
-                if parts_count >= 4 {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                }
-                let Ok(_num) = bun_core::fmt::parse_int::<u16>(part, 10) else {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                };
-                // u16 already ensures value is 0-65535
-                parts_count += 1;
-            }
-            if parts_count == 0 {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-        }
-
-        // Allocate UTF-16 strings (global mimalloc; allocator param dropped)
-
-        let icon_path = icon.map(|icon| {
-            let mut path = bun_paths::OSPath::from(bun_paths::without_trailing_sep(icon));
-            bun_paths::to_native_in_place(path.as_mut_slice());
-            path
-        });
-        let icon_w: Option<&bun_core::WStr> = icon_path.as_deref();
-
-        let title_w = title
-            .map(|t| bun_core::strings::to_utf16_alloc_for_real(t, false, true))
-            .transpose()?;
-        let publisher_w = publisher
-            .map(|p| bun_core::strings::to_utf16_alloc_for_real(p, false, true))
-            .transpose()?;
-        let version_w = version
-            .map(|v| bun_core::strings::to_utf16_alloc_for_real(v, false, true))
-            .transpose()?;
-        let description_w = description
-            .map(|d| bun_core::strings::to_utf16_alloc_for_real(d, false, true))
-            .transpose()?;
-        let copyright_w = copyright
-            .map(|cr| bun_core::strings::to_utf16_alloc_for_real(cr, false, true))
-            .transpose()?;
-
-        // SAFETY: all pointers are NUL-terminated wide strings or null
-        let status = unsafe {
-            rescle__setWindowsMetadata(
-                exe_path.as_ptr(),
-                icon_w.map_or(ptr::null(), |iw| iw.as_ptr()),
-                title_w.as_ref().map_or(ptr::null(), |tw| tw.as_ptr()),
-                publisher_w.as_ref().map_or(ptr::null(), |pw| pw.as_ptr()),
-                version_w.as_ref().map_or(ptr::null(), |vw| vw.as_ptr()),
-                description_w.as_ref().map_or(ptr::null(), |dw| dw.as_ptr()),
-                copyright_w.as_ref().map_or(ptr::null(), |cw| cw.as_ptr()),
-            )
-        };
-        match status {
-            0 => Ok(()),
-            -1 => Err(RescleError::FailedToLoadExecutable.into()),
-            -2 => Err(RescleError::FailedToSetIcon.into()),
-            -3 => Err(RescleError::FailedToSetProductName.into()),
-            -4 => Err(RescleError::FailedToSetCompanyName.into()),
-            -5 => Err(RescleError::FailedToSetDescription.into()),
-            -6 => Err(RescleError::FailedToSetCopyright.into()),
-            -7 => Err(RescleError::FailedToSetFileVersion.into()),
-            -8 => Err(RescleError::FailedToSetProductVersion.into()),
-            -9 => Err(RescleError::FailedToSetFileVersionString.into()),
-            -10 => Err(RescleError::FailedToSetProductVersionString.into()),
-            -11 => Err(RescleError::InvalidVersionFormat.into()),
-            -12 => Err(RescleError::FailedToCommit.into()),
-            _ => Err(RescleError::WindowsMetadataEditError.into()),
-        }
-    }
-}
-
 /// In 100-ns ticks.
 pub struct ProcessTimes {
     pub creation: u64,
@@ -1744,16 +1560,13 @@ pub struct ProcessTimes {
 
 pub fn GetProcessTimes(process: HANDLE) -> Result<ProcessTimes, Win32Error> {
     let [mut creation, mut exit, mut kernel, mut user]: [FILETIME; 4] = bun_core::ffi::zeroed();
-    // SAFETY: each is a valid out-param.
-    check(unsafe {
-        externs::GetProcessTimes(
-            process,
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    })?;
+    check(externs::GetProcessTimes(
+        process,
+        &mut creation,
+        &mut exit,
+        &mut kernel,
+        &mut user,
+    ))?;
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     Ok(ProcessTimes {
         creation: ticks(creation),
@@ -1803,7 +1616,6 @@ pub fn GetProcessMemoryInfo(process: HANDLE) -> Result<PROCESS_MEMORY_COUNTERS, 
     check(unsafe { K32GetProcessMemoryInfo(process, &mut out, cb) })?;
     Ok(out)
 }
-pub use bun_windows_sys::externs::GetConsoleMode;
 
 #[derive(Default)]
 pub struct UpdateStdioModeFlagsOpts {
@@ -1818,8 +1630,8 @@ fn update_stdio_mode_flags(
 ) -> Result<DWORD, SystemErrno> {
     let fd = i.fd();
     let mut original_mode: DWORD = 0;
-    if kernel32_2::GetConsoleMode(fd.native(), &mut original_mode) == 0
-        || kernel32_2::SetConsoleMode(fd.native(), (original_mode | opts.set) & !opts.unset) == 0
+    if kernel32::GetConsoleMode(fd.native(), &mut original_mode) == 0
+        || kernel32::SetConsoleMode(fd.native(), (original_mode | opts.set) & !opts.unset) == 0
     {
         return Err(Win32Error::get().to_e());
     }
@@ -1848,7 +1660,7 @@ impl Drop for StdinModeGuard {
     #[inline]
     fn drop(&mut self) {
         if let Some(mode) = self.original {
-            let _ = kernel32_2::SetConsoleMode(bun_sys::Stdio::StdIn.fd().native(), mode);
+            let _ = kernel32::SetConsoleMode(bun_sys::Stdio::StdIn.fd().native(), mode);
         }
     }
 }
@@ -1865,11 +1677,6 @@ pub fn is_watcher_child() -> bool {
 
 pub fn become_watcher_manager() -> ! {
     // this process will be the parent of the child process that actually runs the script
-    unsafe extern "C" {
-        // safe: no args; C++ shim mutates process-global stdio inheritance
-        // flags — no preconditions.
-        safe fn windows_enable_stdio_inheritance();
-    }
     windows_enable_stdio_inheritance();
     let job = CreateJobObjectA().unwrap_or_else(|err| {
         // Print the Win32 error name, not the raw DWORD.
@@ -1892,7 +1699,7 @@ pub fn become_watcher_manager() -> ! {
     }
 
     loop {
-        let child = spawn_watcher_child(job.as_raw_handle()).unwrap_or_else(|code| {
+        let child = spawn_watcher_child(job.as_handle()).unwrap_or_else(|code| {
             // The executable can be renamed or replaced while `--watch` runs.
             bun_core::err_generic!(
                 "Failed to start \"<b>{}<r>\": {} <d>(CreateProcessW)<r>",
@@ -1902,8 +1709,6 @@ pub fn become_watcher_manager() -> ! {
             bun_core::Output::flush();
             bun_core::Global::exit(1);
         });
-        // `kernel32::WaitForSingleObject` is the local `safe fn` re-decl
-        // (by-value `HANDLE`/`DWORD` only); check `WAIT_FAILED` inline.
         if kernel32::WaitForSingleObject(child.as_raw_handle(), win32::INFINITE)
             == externs::WAIT_FAILED
         {
@@ -1914,7 +1719,7 @@ pub fn become_watcher_manager() -> ! {
             ));
         }
         let mut exit_code: DWORD = 0;
-        if kernel32_2::GetExitCodeProcess(child.as_raw_handle(), &mut exit_code) == 0 {
+        if kernel32::GetExitCodeProcess(child.as_raw_handle(), &mut exit_code) == 0 {
             let err = Win32Error::get();
             bun_core::Output::panic(format_args!(
                 "Failed to get exit code of child process: {:?}\n",
@@ -1932,7 +1737,7 @@ pub fn become_watcher_manager() -> ! {
 }
 
 /// Returns the failing call's `GetLastError()` as `Err`.
-fn spawn_watcher_child(job: HANDLE) -> Result<OwnedHandle, Win32Error> {
+fn spawn_watcher_child(job: BorrowedHandle<'_>) -> Result<OwnedHandle, Win32Error> {
     // https://devblogs.microsoft.com/oldnewthing/20230209-00/?p=107812
     let mut attr_size: usize = 0;
     // SAFETY: query size with null buffer
@@ -1946,7 +1751,7 @@ fn spawn_watcher_child(job: HANDLE) -> Result<OwnedHandle, Win32Error> {
     {
         return Err(Win32Error::get());
     }
-    let mut job_local = job;
+    let mut job_local = job.as_raw_handle();
     // SAFETY: p initialized above; job_local valid for sizeof(HANDLE)
     if unsafe {
         externs::UpdateProcThreadAttribute(
@@ -2040,7 +1845,7 @@ fn spawn_watcher_child(job: HANDLE) -> Result<OwnedHandle, Win32Error> {
         )
     };
     let mut is_in_job: BOOL = 0;
-    let _ = kernel32_2::IsProcessInJob(process.as_raw_handle(), job, &mut is_in_job);
+    let _ = kernel32::IsProcessInJob(process.as_handle(), job, &mut is_in_job);
     debug_assert!(is_in_job != 0);
     Ok(process)
 }
@@ -2068,6 +1873,18 @@ pub(crate) extern "C" fn Bun__LoadLibraryBunString(str_: &bun_core::String) -> *
 }
 
 pub use bun_windows_sys::externs::windows_enable_stdio_inheritance;
+
+/// `\??\C:\folder\name`: what `name` is in the folder that is open as `folder`.
+fn full_nt_path(folder: HANDLE, name: &[u16]) -> Option<bun_paths::OSPath> {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let len = GetFinalPathNameByHandleW(folder, &mut buf[..], win32::VOLUME_NAME_DOS).ok()?;
+    let folder = &mut buf[..len];
+    if !folder.starts_with(&LONG_PATH_PREFIX) {
+        return None;
+    }
+    folder[1] = b'?' as u16;
+    Some(bun_paths::OSPath::from_parts(&[&folder[..], name]))
+}
 
 /// With an open file source_fd, move it into the directory new_dir_fd with the name new_path_w.
 /// Does not close the file descriptor.
@@ -2154,6 +1971,15 @@ pub fn move_opened_file_at(
         format_args!("{:?}", rc)
     );
 
+    // Some file system filters of Windows 11 refuse every name that is relative to a handle.
+    if rc == win32::ntstatus::OBJECT_TYPE_MISMATCH
+        && !new_file_name.is_empty()
+        && !bun_paths::is_absolute(new_file_name)
+        && let Some(path) = full_nt_path(new_dir_fd.native(), new_file_name)
+    {
+        return move_opened_file_at(src_fd, new_dir_fd, &path[..], replace_if_exists);
+    }
+
     #[cfg(debug_assertions)]
     if rc == win32::ntstatus::ACCESS_DENIED {
         bun_core::debug_warn!(
@@ -2227,21 +2053,6 @@ mod kernel32_2 {
             lpBuffer: *mut WCHAR,
             nSize: DWORD,
         ) -> DWORD;
-        // safe: by-value `HANDLE`/`DWORD` only; bad handle → BOOL 0 +
-        // GetLastError, never UB. Out-param is `&mut DWORD` (non-null, valid
-        // for write). Local `safe fn` re-decls so in-crate callers drop the
-        // per-site `unsafe { }`; the `bun_windows_sys::externs` raw decls stay
-        // re-exported for out-of-crate callers.
-        pub(super) safe fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: &mut DWORD) -> BOOL;
-        pub(super) safe fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) -> BOOL;
-        pub(super) safe fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: &mut DWORD) -> BOOL;
-        // safe: by-value `HANDLE`×2; out-param is `&mut BOOL` (non-null, valid
-        // for write). Bad handle → BOOL 0 + GetLastError, never UB.
-        pub(super) safe fn IsProcessInJob(
-            hProcess: HANDLE,
-            hJob: HANDLE,
-            result: &mut BOOL,
-        ) -> BOOL;
     }
 }
 
@@ -2290,9 +2101,10 @@ pub fn GetEnvironmentVariableW(name: &WStr, buf: &mut [u16]) -> usize {
 
 /// `None` deletes the variable.
 pub fn SetEnvironmentVariableW(name: &WStr, value: Option<&WStr>) -> Result<(), Win32Error> {
-    let value = value.map_or(ptr::null(), WStr::as_ptr);
-    // SAFETY: `name` is NUL-terminated; `value` is null or NUL-terminated.
-    check(unsafe { externs::SetEnvironmentVariableW(name.as_ptr(), value) })
+    check(kernel32::SetEnvironmentVariableW(
+        name.into(),
+        value.map(Into::into),
+    ))
 }
 
 pub mod console;
@@ -2301,7 +2113,7 @@ pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
     guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
-    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    open_osfhandle, reopen_buffered, stat_with_exact_times, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;
@@ -2327,6 +2139,7 @@ mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;
 mod registry;
+pub mod rescle;
 pub mod system;
 mod user;
 pub use user::home_directory;
@@ -2352,9 +2165,10 @@ bun_core::declare_scope!(windowsUserUniqueId, visible);
 mod tests {
     use super::{
         DeleteFileBun, DeleteFileOptions, E, EnvironmentStrings, Win32Error, Win32ErrorExt as _,
-        check_len, system_volume_device,
+        check_len, full_nt_path, move_opened_file_at, system_volume_device, win32,
     };
-    use crate::{Error, Tag};
+    use crate::normalize_path_windows_tests::TempTree;
+    use crate::{Error, Fd, Tag};
 
     /// A Win32 code with no entry in `SystemErrno::init_win32_error`.
     const UNMAPPED: Win32Error = Win32Error(0xFFFE);
@@ -2379,6 +2193,46 @@ mod tests {
             Error::from_win32(Win32Error::ACCESS_DENIED, Tag::open).get_errno(),
             E::EPERM
         );
+    }
+
+    #[test]
+    fn a_file_is_renamed_to_the_full_path_of_a_name_in_an_open_folder() {
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let open = |path: &std::path::Path, access| {
+            (std::fs::OpenOptions::new().access_mode(access))
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        let tree = TempTree::new("full_path");
+        let short = tree.0.join("short");
+        // Longer than MAX_PATH.
+        let long = tree.0.join("d".repeat(200)).join("e".repeat(200));
+        let name: Vec<u16> = "to".encode_utf16().collect();
+
+        for folder in [short, long] {
+            std::fs::create_dir_all(&folder).unwrap();
+            let opened = open(&folder, win32::FILE_READ_ATTRIBUTES);
+            let path = full_nt_path(opened.as_raw_handle(), &name).unwrap();
+            assert!(bun_paths::is_absolute(&path[..]));
+
+            let rename = |content: &str, replace_if_exists| {
+                let from = folder.join("from");
+                std::fs::write(&from, content).unwrap();
+                let file = open(&from, win32::DELETE | win32::SYNCHRONIZE);
+                let file = Fd::from_system(file.as_raw_handle());
+                move_opened_file_at(file, Fd::INVALID, &path[..], replace_if_exists)
+            };
+            let read = || std::fs::read_to_string(folder.join("to")).unwrap();
+            rename("first", false).unwrap();
+            assert_eq!(read(), "first");
+            assert_eq!(rename("second", false).unwrap_err().get_errno(), E::EEXIST);
+            assert_eq!(read(), "first");
+            rename("third", true).unwrap();
+            assert_eq!(read(), "third");
+        }
     }
 
     /// Outside an AppContainer this exercises the same open + NT/NONE split

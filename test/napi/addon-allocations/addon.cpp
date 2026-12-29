@@ -23,6 +23,10 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
+
 namespace {
 
 void writeLine(int fd, const char* first, const char* second)
@@ -33,11 +37,28 @@ void writeLine(int fd, const char* first, const char* second)
     static_cast<void>(written);
 }
 
-void reportDamage(const char* owner, const char* kind)
+void reportBlock(const char* owner, const char* kind, const char* fault)
 {
     char line[256];
     snprintf(line, sizeof(line), "%s: the block from %s", owner, kind);
-    writeLine(2, line, " does not hold the bytes that were written to it");
+    writeLine(2, line, fault);
+}
+
+void reportDamage(const char* owner, const char* kind)
+{
+    reportBlock(owner, kind, " does not hold the bytes that were written to it");
+}
+
+// On macOS the runtime's operator new serves the whole process, and an addon has to get a block of the system allocator
+// from it. That allocator knows the size of its own blocks and of no others.
+bool systemAllocatorOwns(const void* block)
+{
+#ifdef __APPLE__
+    return malloc_size(block) > 0;
+#else
+    static_cast<void>(block);
+    return true;
+#endif
 }
 
 void announceRelease(const char* place) { writeLine(1, "released by ", place); }
@@ -138,6 +159,15 @@ public:
         for (int i = 0; i < 3; i++)
             fill(m_alignedNewArray[i].bytes, sizeof(Aligned::bytes), seed + i);
 
+        m_smallAlignment[0] = ::operator new(m_size, smallAlignment);
+        m_smallAlignment[1] = ::operator new[](m_size, smallAlignment);
+        m_smallAlignment[2] = ::operator new(m_size, smallAlignment, std::nothrow);
+        m_smallAlignment[3] = ::operator new[](m_size, smallAlignment, std::nothrow);
+        for (void* block : m_smallAlignment) {
+            if (block)
+                fill(block, m_size, seed);
+        }
+
         // Members of std::string that the C++ library defines out of line.
         m_string.clear();
         m_string.shrink_to_fit();
@@ -223,6 +253,26 @@ public:
         check(!(reinterpret_cast<uintptr_t>(m_alignedNewArray) % 128) && holds(m_alignedNewArray[2].bytes, sizeof(Aligned::bytes), seed + 2), "aligned new[]");
         delete[] m_alignedNewArray;
 
+        static const char* const smallAlignmentKinds[] = {
+            "operator new with an alignment of 4",
+            "operator new[] with an alignment of 4",
+            "operator new (std::nothrow) with an alignment of 4",
+            "operator new[] (std::nothrow) with an alignment of 4",
+        };
+        for (size_t i = 0; i < std::size(m_smallAlignment); i++) {
+            void* block = m_smallAlignment[i];
+            if (!block)
+                reportBlock(m_owner, smallAlignmentKinds[i], " is null");
+            else if (!systemAllocatorOwns(block))
+                reportBlock(m_owner, smallAlignmentKinds[i], " is not the system allocator's");
+            else
+                check(holds(block, m_size, seed), smallAlignmentKinds[i]);
+        }
+        ::operator delete(m_smallAlignment[0], smallAlignment);
+        ::operator delete[](m_smallAlignment[1], smallAlignment);
+        ::operator delete(m_smallAlignment[2], smallAlignment);
+        ::operator delete[](m_smallAlignment[3], smallAlignment);
+
         check(m_string.size() == m_stringLength && !m_string.compare(0, m_text.size(), m_text), "std::string");
         std::string().swap(m_string);
         check(m_strings.size() == 40 && m_strings[39] == makeText(39 * 9, seed) + "39", "std::vector<std::string>");
@@ -246,6 +296,9 @@ public:
 
 private:
     static constexpr size_t largeSize = 3 * 1024 * 1024 + 100;
+    // What llvm::allocate_buffer passes for the buckets of a DenseMap of ints. operator new takes an alignment below
+    // sizeof(void*), and posix_memalign and malloc_zone_memalign refuse one.
+    static constexpr std::align_val_t smallAlignment { 4 };
 
     static bool isZero(const void* block, size_t size)
     {
@@ -287,6 +340,7 @@ private:
     unsigned char* m_nothrowNew = nullptr;
     Aligned* m_alignedNew = nullptr;
     Aligned* m_alignedNewArray = nullptr;
+    void* m_smallAlignment[4] = {};
     std::string m_text;
     std::string m_string;
     std::string m_streamed;
@@ -528,6 +582,7 @@ struct Loan {
     size_t size;
     unsigned seed;
     void (*release)(void*);
+    std::thread::id lender;
 };
 
 Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
@@ -535,7 +590,7 @@ Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
     unsigned seed = nextSeed++;
     fill(block, size, seed);
     lentBlocks++;
-    return new Loan { kind, block, size, seed, release };
+    return new Loan { kind, block, size, seed, release, std::this_thread::get_id() };
 }
 
 void takeBack(napi_env, void* data, void* hint)
@@ -564,6 +619,8 @@ void takeBackText(napi_env, void* data, void* hint)
     auto* bytes = static_cast<unsigned char*>(loan->block);
     if (data != loan->block)
         writeLine(2, "the finalizer got another pointer than was lent for ", loan->kind);
+    if (loan->lender != std::this_thread::get_id())
+        writeLine(2, "the finalizer ran on another thread for ", loan->kind);
     bool wide = !strcmp(loan->kind, "an external UTF-16 string");
     for (size_t i = 0; i < loan->size; i++) {
         unsigned unit = wide ? static_cast<char16_t*>(loan->block)[i] : bytes[i];
@@ -621,6 +678,50 @@ napi_value createExternalUTF16String(napi_env env, napi_callback_info info)
     napi_value result;
     bool copied = false;
     CALL(node_api_create_external_string_utf16(env, static_cast<char16_t*>(block), length, takeBackText, loan, &result, &copied));
+    return result;
+}
+
+// Its characters are there for as long as the environment is.
+napi_value createExternalStringWithoutFinalizer(napi_env env, napi_callback_info)
+{
+    constexpr size_t length = 4096;
+    auto* text = static_cast<char*>(malloc(length));
+    fillWithText(text, length, 0);
+    auto release = [](void* text) {
+        for (size_t i = 0; i < length; i++)
+            static_cast<volatile char*>(text)[i] = 0;
+        free(text);
+    };
+    CALL(napi_add_env_cleanup_hook(env, release, text));
+    napi_value result;
+    bool copied = false;
+    CALL(node_api_create_external_string_latin1(env, text, length, nullptr, nullptr, &result, &copied));
+    return result;
+}
+
+// createExternalStringThatCalls(text, function)
+napi_value createExternalStringThatCalls(napi_env env, napi_callback_info info)
+{
+    size_t count = 2, length = 0;
+    napi_value arguments[2], result;
+    CALL(napi_get_cb_info(env, info, &count, arguments, nullptr, nullptr));
+    auto* text = static_cast<char*>(malloc(64));
+    CALL(napi_get_value_string_latin1(env, arguments[0], text, 64, &length));
+    napi_ref function;
+    CALL(napi_create_reference(env, arguments[1], 1, &function));
+    auto call = [](node_api_basic_env basic, void* text, void* hint) {
+        free(text);
+        auto env = const_cast<napi_env>(basic);
+        napi_handle_scope scope;
+        napi_value function, ignored;
+        napi_open_handle_scope(env, &scope);
+        napi_get_reference_value(env, static_cast<napi_ref>(hint), &function);
+        napi_call_function(env, function, function, 0, nullptr, &ignored);
+        napi_close_handle_scope(env, scope);
+        napi_delete_reference(env, static_cast<napi_ref>(hint));
+    };
+    bool copied = false;
+    CALL(node_api_create_external_string_latin1(env, text, length, call, function, &result, &copied));
     return result;
 }
 
@@ -776,6 +877,8 @@ NAPI_MODULE_INIT()
         { "createExternalArrayBuffer", createExternalArrayBuffer },
         { "createExternalLatin1String", createExternalLatin1String },
         { "createExternalUTF16String", createExternalUTF16String },
+        { "createExternalStringWithoutFinalizer", createExternalStringWithoutFinalizer },
+        { "createExternalStringThatCalls", createExternalStringThatCalls },
         { "createExternal", createExternal },
         { "wrapObject", wrapObject },
         { "addFinalizer", addFinalizer },

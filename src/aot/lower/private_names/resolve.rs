@@ -1,5 +1,5 @@
 use bun_sema::bind::{PrivateMembers, PrivateNameId};
-use bun_sema::hir::{Flags, MemberId};
+use bun_sema::hir::{ClassSide, Flags, MemberId};
 
 use super::{PrivateBinding, PrivateHolder, StoredValue};
 use crate::lower::{FileLowering, class, layouts};
@@ -9,14 +9,21 @@ impl FileLowering<'_, '_, '_, '_> {
         let declared = *self.bound.private_name(name);
         let transform = self.class_plan(declared.class).transform;
         let is_decorated = class::is_decorated_private_name(self.hir, transform, &declared);
-        let holder = if declared.is_static {
+        let holder = if declared.side == ClassSide::Static {
             PrivateHolder::ClassObject
         } else {
-            let layout = self.own_class_layout(declared.class);
+            let layout = match declared.members {
+                PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
+                    self.layout_of_private_storage(declared.class, member)
+                }
+                PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => {
+                    self.own_class_layout(declared.class)
+                }
+            };
             let own = layouts::own_fields(self, layout);
             let field = match declared.members {
                 PrivateMembers::Field(_) | PrivateMembers::AutoAccessor(_) => {
-                    own.find(layouts::private_key(self, layout, declared.name))
+                    own.find(layouts::private_key(self, layout, name))
                 }
                 PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => own.brand(),
             };
@@ -37,7 +44,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let holder = if self.hir[member].flags.contains(Flags::STATIC) {
             PrivateHolder::ClassObject
         } else {
-            let layout = self.own_class_layout(class);
+            let layout = self.layout_of_private_storage(class, member);
             let field = layouts::own_fields(self, layout).find_accessor_storage(member);
             let field = field.expect("the layout lists the private state of its class");
             PrivateHolder::Instance { layout, field }

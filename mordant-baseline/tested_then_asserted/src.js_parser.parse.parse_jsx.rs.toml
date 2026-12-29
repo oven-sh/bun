@@ -1,0 +1,2 @@
+[bun_js_parser]
+"tested_then_asserted:src/js_parser/parse/parse_jsx.rs" = 1

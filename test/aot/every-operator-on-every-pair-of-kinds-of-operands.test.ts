@@ -11,6 +11,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { built, spawned, told } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
+import { removedAtTheEnd } from "./harness/run";
 import { describe, test } from "./supported";
 
 const kinds: Record<string, string[]> = {
@@ -115,6 +116,7 @@ describe.concurrent("an operator gives what it gives under plain Bun, whatever k
   for (const name of Object.keys(programs)) {
     test(name, async () => {
       const executable = join(folder, isWindows ? `${name}.exe` : name);
+      await using _ = removedAtTheEnd(executable);
       built(
         await spawned(
           [bunExe(), "build", "--compile", "--aot", `./${name}.js`, "--outfile", executable],

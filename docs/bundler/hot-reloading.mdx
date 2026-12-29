@@ -127,6 +127,8 @@ import.meta.hot.accept("./foo", newModule => {
 
 Indicates that a dependency's module can be accepted. When the dependency is updated, Bun calls the callback with the new module.
 
+The dependency can also be an asset, such as an image or a JSON file. For a `.wasm` file that you import with `import source`, `newModule.default` is the new `WebAssembly.Module`. If you import its URL too, Bun calls the callback once for each of the two imports.
+
 ### With multiple dependencies
 
 ```ts title="index.ts" icon="/icons/typescript.svg"

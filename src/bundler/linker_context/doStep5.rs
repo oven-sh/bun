@@ -4,14 +4,16 @@ use core::mem::MaybeUninit;
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast::Loc;
-use bun_collections::{HashMap, VecExt};
+use bun_collections::VecExt;
 use bun_core::strings;
+use bun_hash::FxHashMap;
+use bun_sort::SharedSort;
 
 use crate::bundled_ast::{Flags as AstFlags, NamedImports};
 use bun_ast::symbol::Use as SymbolUse;
 use bun_ast::{
-    Binding, DeclaredSymbol, DeclaredSymbolList, Dependency, E, Expr, G, Part, PartSymbolUseMap,
-    Ref, S, Stmt,
+    Binding, DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, E, Expr, G, Part,
+    PartSymbolUseMap, Ref, S, Stmt,
 };
 
 use crate::options::Format;
@@ -27,8 +29,8 @@ impl LinkerContext<'_, '_> {
     ///
     /// # Safety
     ///
-    /// Until this returns, nothing else touches the rows that it takes from `split_raw()`.
-    pub(crate) unsafe fn do_step5(&self, source_index_: Index, _: usize) {
+    /// Until this returns, nothing else touches the rows that it takes from `items_raw()`.
+    pub(crate) unsafe fn do_step5(&self, source_index_: Index) {
         let source_index = source_index_.get();
         let _trace = perf::trace("Bundler.CreateNamespaceExports");
 
@@ -44,19 +46,18 @@ impl LinkerContext<'_, '_> {
         // we must use this arena here
         let arena: &Bump = worker.arena();
 
-        let (ast, meta) = (c.graph.ast.split_raw(), c.graph.meta.split_raw());
+        let (ast, meta) = (&c.graph.ast, &c.graph.meta);
         // SAFETY: `id < meta.len() == ast.len()`, and these rows are this call's alone. These five
         // columns are never borrowed whole, and step 5 writes no other.
         let (sorted_aliases, meta_flags, ast_flags, parts, named_imports) = unsafe {
             (
                 &mut *meta
-                    .sorted_and_filtered_export_aliases
-                    .cast::<js_meta::SortedAndFilteredExportAliases>()
+                    .items_raw::<"sorted_and_filtered_export_aliases", js_meta::SortedAndFilteredExportAliases>()
                     .add(id as usize),
-                &mut *meta.flags.cast::<js_meta::Flags>().add(id as usize),
-                &mut *ast.flags.cast::<AstFlags>().add(id as usize),
-                &mut *ast.parts.cast::<bun_ast::PartList>().add(id as usize),
-                &mut *ast.named_imports.cast::<NamedImports>().add(id as usize),
+                &mut *meta.items_raw::<"flags", js_meta::Flags>().add(id as usize),
+                &mut *ast.items_raw::<"flags", AstFlags>().add(id as usize),
+                &mut *ast.items_raw::<"parts", bun_ast::PartList>().add(id as usize),
+                &mut *ast.items_raw::<"named_imports", NamedImports>().add(id as usize),
             )
         };
 
@@ -120,7 +121,11 @@ impl LinkerContext<'_, '_> {
                         } else {
                             ambig.data.import_ref
                         };
-                        if main_data.import_ref != ambig_ref {
+                        if main_data.import_ref != ambig_ref
+                            && !c
+                                .bundle
+                                .bind_the_same_source(main_data.import_ref, ambig_ref)
+                        {
                             continue 'next_alias;
                         }
                         inner_count += ambig.re_exports.len() as usize;
@@ -154,7 +159,7 @@ impl LinkerContext<'_, '_> {
         // were lifted to ES module exports stands in for `module.exports`, so
         // it keeps the assignment order (the order of `resolved_exports`).
         if !is_lifted_commonjs {
-            strings::sort_asc(aliases.as_mut_slice());
+            aliases.shared_sort_by(|a, b| strings::order_utf16(a, b));
         }
         let export_aliases = aliases.into_bump_slice();
         *sorted_aliases = bun_alloc::AstAlloc::vec_from_iter(
@@ -179,7 +184,7 @@ impl LinkerContext<'_, '_> {
         );
 
         // Each part tracks the other parts it depends on within this file
-        let mut local_dependencies: HashMap<u32, u32> = HashMap::default();
+        let mut local_dependencies: FxHashMap<DependencyTarget, u32> = FxHashMap::default();
 
         // Lets the inner loop skip the lookup for files with no imports (≈ all leaf modules).
         let named_imports_is_empty = named_imports.is_empty();
@@ -196,7 +201,28 @@ impl LinkerContext<'_, '_> {
         let tlsp_overlay = &c.graph.meta.items_top_level_symbol_to_parts_overlay()[id as usize];
         let tlsp_ast = &c.graph.ast.items_top_level_symbols_to_parts()[id as usize];
 
+        // No longer uses, but they still decide which files run (step 6).
+        let mut inlined_imports: Vec<Ref> = Vec::new();
+
         let our_imports_to_bind: &RefImportData = &imports_to_bind[id as usize];
+        let imported = || {
+            our_imports_to_bind
+                .values()
+                .iter()
+                .map(|it| &it.data.import_ref)
+        };
+        let imports_constants = !c.graph.const_values.is_empty()
+            && imported().any(|it| c.graph.const_values.contains(it));
+        let is_inlined = |&ref_: &Ref| {
+            c.graph.symbols.get_const(ref_).is_some_and(|it| {
+                it.kind == bun_ast::symbol::Kind::TsEnum
+                    || it.is_empty_function()
+                    || it.is_identity_function()
+            })
+        };
+        meta_flags.needs_late_fold =
+            imports_constants || (c.options.minify_restructure && imported().any(is_inlined));
+
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
             // accesses off of imported symbols are inlined enum values and
@@ -220,10 +246,7 @@ impl LinkerContext<'_, '_> {
                     .get(ref_)
                     .unwrap();
                 // The parser drops the entry if a replaced macro call was the last plain use.
-                let use_: &mut SymbolUse = symbol_uses
-                    .get_or_put_value(*ref_, SymbolUse::default())
-                    .expect("OOM")
-                    .value_ptr;
+                let use_: &mut SymbolUse = symbol_uses.entry(*ref_).or_default();
 
                 // Rare path: this import is a TypeScript enum
                 if let Some(import_data) = our_imports_to_bind.get(ref_) {
@@ -262,49 +285,78 @@ impl LinkerContext<'_, '_> {
                 }
             }
 
-            // TODO: inline function calls here
+            // Also determine which function calls will be inlined, and so should not count as uses
+            let bound_to = |ref_| our_imports_to_bind.get(&ref_).map(|it| it.data.import_ref);
+            inlined_imports.clear();
+            for call in part.symbol_call_uses.slice() {
+                let callee_ref = bound_to(call.ref_).unwrap_or(call.ref_);
+                if let Some(callee) = c.graph.symbols.get_const(callee_ref)
+                    && (callee.is_empty_function()
+                        || (callee.is_identity_function() && call.is_single_non_spread_arg))
+                    && (c.graph.symbols.get_const(call.ref_)).is_some_and(|it| !it.calls_are_kept())
+                    && let Some(use_) = symbol_uses.get_ptr_mut(&call.ref_)
+                {
+                    meta_flags.needs_late_fold = true;
+                    use_.subtract(u32::from(!call.callee_may_move));
+                    if use_.count_estimate() == 0 {
+                        let _ = symbol_uses.swap_remove(&call.ref_);
+                        inlined_imports.extend((callee_ref != call.ref_).then_some(call.ref_));
+                    }
+                }
+            }
 
-            // TODO: Inline cross-module constants
+            // Rare path: an import is an inlined const value
+            if imports_constants {
+                symbol_uses.retain(|&ref_, _| {
+                    let is_inlined = (c.graph.symbols.get_const(ref_))
+                        .is_some_and(|it| it.can_inline_imported_const())
+                        && bound_to(ref_).is_some_and(|it| c.graph.const_values.contains(&it));
+                    inlined_imports.extend(is_inlined.then_some(ref_));
+                    !is_inlined
+                });
+            }
+
+            // Which chunks a chunk loads, and in what order, follows from the symbols that it imports.
+            // A direct "eval" reads them by name.
+            if c.graph.code_splitting
+                || c.graph.ast.items_module_scope()[id as usize].contains_direct_eval
+            {
+                for ref_ in inlined_imports.drain(..) {
+                    symbol_uses.put(ref_, SymbolUse::unscoped(1));
+                }
+            }
 
             // Now that we know this, we can determine cross-part dependencies
             // PERF: iterate the keys slice directly (the index-based
             // form re-loaded `keys.len()` and bounds-checked each access).
             let part_index_u32 = part_index as u32;
             let dependencies = &mut part.dependencies;
-            for &ref_ in part.symbol_uses.keys() {
-                debug_assert!({
-                    let j = part
-                        .symbol_uses
-                        .keys()
-                        .iter()
-                        .position(|k| *k == ref_)
-                        .unwrap();
-                    part.symbol_uses.values()[j].count_estimate() > 0
-                });
+            debug_assert!((part.symbol_uses.values().iter()).all(|it| it.count_estimate() > 0));
+            for &ref_ in part.symbol_uses.keys().iter().chain(&inlined_imports) {
+                // "var a; { var a }": the parts are listed under the merged symbol.
+                // The links of another file belong to the task for that file.
+                let declared = match ref_.source_index() == id {
+                    true => c.graph.symbols.follow(ref_),
+                    false => ref_,
+                };
 
-                // Inlined `c.top_level_symbols_to_parts(id, ref_)` against the
+                // Inlined `c.top_level_symbols_to_parts(id, declared)` against the
                 // hoisted per-file maps so the column pointer math (and the
                 // `&LinkerContext` deref) is out of the inner loop.
-                let other_parts: &[u32] = if let Some(overlay) = tlsp_overlay.get(&ref_) {
+                let other_parts: &[u32] = if let Some(overlay) = tlsp_overlay.get(&declared) {
                     overlay.as_slice()
-                } else if let Some(list) = tlsp_ast.get(&ref_) {
+                } else if let Some(list) = tlsp_ast.get(&declared) {
                     list.as_slice()
                 } else {
                     &[]
                 };
 
-                for &other_part_index in other_parts {
-                    let local = local_dependencies
-                        .get_or_put(other_part_index)
-                        .expect("unreachable");
-                    if !local.found_existing || *local.value_ptr != part_index_u32 {
-                        *local.value_ptr = part_index_u32;
-                        // note: if we crash on append, it is due to threadlocal heaps in mimalloc
-                        dependencies.push(Dependency {
-                            source_index: bun_ast::Index::source(source_index as usize),
-                            part_index: other_part_index,
-                        });
-                    }
+                if let Some(dependency) = Dependency::on_symbol(id, declared, other_parts)
+                    && local_dependencies.insert(dependency.target, part_index_u32)
+                        != Some(part_index_u32)
+                {
+                    // note: if we crash on append, it is due to threadlocal heaps in mimalloc
+                    dependencies.push(dependency);
                 }
 
                 // Also map from imports to parts that use them
@@ -367,9 +419,7 @@ impl LinkerContext<'_, '_> {
         );
 
         let mut ns_export_symbol_uses = PartSymbolUseMap::default();
-        ns_export_symbol_uses
-            .ensure_total_capacity(export_aliases.len())
-            .expect("OOM");
+        ns_export_symbol_uses.ensure_total_capacity(export_aliases.len());
 
         let initial_flags = *meta_flags;
         let needs_exports_variable = initial_flags.needs_exports_variable;
@@ -411,6 +461,7 @@ impl LinkerContext<'_, '_> {
         for &alias in export_aliases {
             let exp = resolved_exports.get(alias).unwrap();
             let mut exp_data = exp.data;
+            ns_export_dependencies.extend(exp.initialized_by);
 
             // If this is an export of an import, reference the symbol that the import
             // was eventually resolved to. We need to do this because imports have
@@ -453,13 +504,11 @@ impl LinkerContext<'_, '_> {
                 stmts: stmts_eat1!(Stmt::allocate(arena, S::Return { value: Some(value) }, loc,)),
                 loc,
             };
+            // TODO: test emoji work as expected (relevant for WASM exports)
+            let key = Expr::allocate(arena, E::String::init(alias), loc);
             properties.push(G::Property {
-                key: Some(Expr::allocate(
-                    arena,
-                    // TODO: test emoji work as expected (relevant for WASM exports)
-                    E::String::init(alias),
-                    loc,
-                )),
+                flags: E::own_key_property_flags(&key),
+                key: Some(key),
                 value: Some(Expr::allocate(
                     arena,
                     E::Arrow {
@@ -522,17 +571,9 @@ impl LinkerContext<'_, '_> {
             ns_export_symbol_uses.put_assume_capacity(exp_data.import_ref, SymbolUse::unscoped(1));
 
             // Make sure the part that declares the export is included
-            let parts =
-                self.top_level_symbols_to_parts(exp_data.source_index.get(), exp_data.import_ref);
-            ns_export_dependencies.ensure_unused_capacity(parts.len());
-            for &part_id in parts {
-                // Use a non-local dependency since this is likely from a different
-                // file if it came in through an export star
-                ns_export_dependencies.append_assume_capacity(Dependency {
-                    source_index: bun_ast::Index::source(exp_data.source_index.get() as usize),
-                    part_index: part_id,
-                });
-            }
+            let (other, symbol) = (exp_data.source_index.get(), exp_data.import_ref);
+            let parts = self.top_level_symbols_to_parts(other, symbol);
+            ns_export_dependencies.extend(Dependency::on_symbol(other, symbol, parts));
         }
 
         let mut declared_symbols = DeclaredSymbolList::default();
@@ -630,13 +671,11 @@ impl LinkerContext<'_, '_> {
             ));
             // Make sure this file depends on the "__export" symbol
             let parts = self.top_level_symbols_to_parts_for_runtime(export_ref);
-            ns_export_dependencies.ensure_unused_capacity(parts.len());
-            for &part_index in parts {
-                ns_export_dependencies.append_assume_capacity(Dependency {
-                    source_index: bun_ast::Index::RUNTIME,
-                    part_index,
-                });
-            }
+            ns_export_dependencies.extend(Dependency::on_symbol(
+                Index::RUNTIME.get(),
+                export_ref,
+                parts,
+            ));
 
             // Make sure the CommonJS closure, if there is one, includes "exports"
             ast_flags.insert(AstFlags::USES_EXPORTS_REF);

@@ -1,10 +1,9 @@
 use super::bits::{has_bit, insert_bit};
-use super::queries::find_entry;
+use super::queries::{find_entry, find_symbol};
 use super::references::ReferencePass;
 use super::{Binding, StoreKind, SymbolStore};
 use crate::atom::{Atom, known};
 use crate::bind::{AssignmentTarget, BoundBuilder, Parent, SymbolId};
-use crate::fold::{DefinePath, DefineRoot};
 use crate::hir::*;
 
 impl ReferencePass<'_, '_> {
@@ -33,17 +32,20 @@ impl ReferencePass<'_, '_> {
                     }
                 }
                 ExprKind::ImportMeta => {
-                    self.has_import_meta = true;
+                    let import_meta = self.import_meta.get_or_insert_default();
                     if bound.parent_of_expr(e) != Parent::None {
-                        self.import_meta_may_be_modified |= may_modify_import_meta(hir, bound, e);
-                        self.writes_import_meta_path |= writes_import_meta_path(hir, bound, e);
+                        import_meta.may_be_modified |= may_modify_import_meta(hir, bound, e);
+                        import_meta.has_path_written |= writes_import_meta_path(hir, bound, e);
                     }
                 }
                 _ => {}
             }
         }
-        if self.import_meta_may_be_modified && !self.writes_import_meta_path {
-            self.writes_import_meta_path = may_write_path_under_alias(hir, bound);
+        if let Some(import_meta) = &mut self.import_meta
+            && import_meta.may_be_modified
+            && !import_meta.has_path_written
+        {
+            import_meta.has_path_written = may_write_path_under_alias(hir, bound);
         }
         for (index, stmt) in hir.stmts.iter().enumerate() {
             let (StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. }) = stmt.kind else {
@@ -130,9 +132,6 @@ impl ReferencePass<'_, '_> {
             return;
         }
         let binding = self.evaluated_ident_binding(target);
-        if self.is_first_name_of_path_in_place(target, binding) {
-            return;
-        }
         insert_bit(&mut self.references.store_targets, target.idx());
         match binding {
             Binding::Symbol(symbol) => {
@@ -149,20 +148,6 @@ impl ReferencePass<'_, '_> {
         }
     }
 
-    fn is_first_name_of_path_in_place(&self, ident: ExprId, binding: Binding) -> bool {
-        let (hir, bound) = (self.lookup.hir, self.lookup.bound);
-        let (ExprKind::Ident(name), Binding::Symbol(symbol)) = (hir[ident].kind, binding) else {
-            return false;
-        };
-        let written = DefinePath {
-            root: DefineRoot::Global(name),
-            members: &[],
-        };
-        let mut names_in_place = self.names_in_place.iter();
-        names_in_place.any(|it| !it.is_one_name && it.path == written)
-            && bound.symbols[symbol.idx()].name != name
-    }
-
     fn find_binding_that_takes_store(&mut self, target: ExprId, named: SymbolId) -> SymbolId {
         let Some(own) = self.lookup.bound.own_binding_of_decorated_class(named) else {
             return named;
@@ -173,6 +158,35 @@ impl ReferencePass<'_, '_> {
             Err(index) => bindings.insert(index, (target, Binding::Symbol(own))),
         }
         own
+    }
+
+    /// `class A { [A.key]() {} }` reads the name before the class is made. Elsewhere in a decorated class the name is undefined until then.
+    pub(super) fn bind_names_in_keys_of_decorated_classes(&mut self) {
+        let (hir, bound) = (self.lookup.hir, self.lookup.bound);
+        let declarations = &bound.runtime.declarations;
+        if declarations.own_bindings_of_decorated_classes.is_empty() {
+            return;
+        }
+        for (index, class) in hir.classes.iter().enumerate() {
+            let inner = find_symbol(&declarations.inner_class_symbols, ClassId(index as u32));
+            let Some(inner) = inner else {
+                continue;
+            };
+            for member in class.members.iter() {
+                let PropKey::Computed(key) = hir.runtime_member_key(member) else {
+                    continue;
+                };
+                let mut root = hir.skip_type_assertions(key);
+                while let ExprKind::Dot { obj, .. } = hir[root].kind {
+                    root = hir.skip_type_assertions(obj);
+                }
+                if has_bit(&self.references.evaluated_idents, root.idx())
+                    && self.evaluated_ident_binding(root) == Binding::Symbol(inner)
+                {
+                    self.find_binding_that_takes_store(root, inner);
+                }
+            }
+        }
     }
 
     fn evaluated_ident_binding(&self, ident: ExprId) -> Binding {
@@ -249,7 +263,8 @@ pub(super) fn is_object_of_read(hir: &File<'_>, bound: &BoundBuilder, object: Ex
     }
 }
 
-fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
+#[inline]
+pub fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
     match hir[statement].kind {
         StmtKind::Expr(_) => true,
         StmtKind::If { test, .. }

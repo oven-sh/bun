@@ -5,11 +5,12 @@ use crate::bind::{BindOptions, Bound, RuntimeBindOptions, bind};
 use crate::file_analysis::{FileInputs, analyze_file};
 use crate::fold::{FoldError, FoldErrorKind, FoldInputs, FoldOptions};
 use crate::hir::{
-    BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func, Import,
-    ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey, PropKind, ResolutionMode,
-    Span, StmtId, StmtKind, TextRange, TypeNodeId, rare,
+    BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, FileKind, Flags, FnBody, FnKind, Func,
+    Import, ImportPhase, ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey,
+    PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, rare,
 };
 use crate::import_sites::JsxMode;
+use crate::resolve::ScriptKind;
 use crate::session::Session;
 
 const MAX_STRING_BYTES: usize = 1 << 16;
@@ -144,7 +145,7 @@ fn add_import(file: &mut FileBuilder, spec: Atom, type_only: bool, attributes: E
         named: Span::EMPTY,
         has_named_imports: false,
         type_only,
-        is_deferred: false,
+        phase: ImportPhase::Evaluation,
         mode: ResolutionMode::default(),
         stmt: StmtId::NONE,
         attributes,
@@ -263,8 +264,7 @@ fn add_function(file: &mut FileBuilder, parameter: Atom, body: &[StmtId]) -> Stm
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict: false,
-        is_strict_by_syntax: false,
+        strictness: Strictness::Sloppy,
     };
     let function = file.add_fn(function);
     file.stmt(StmtKind::Fn(function), 0)
@@ -443,19 +443,17 @@ fn commonjs_with_unused_import_has_no_error() {
 
 #[test]
 fn import_statement_in_commonjs_names_evidence() {
-    let cases: [(&[Evidence], CommonJsEvidence); 5] = [
-        (&[Evidence::Module], CommonJsEvidence::MODULE),
-        (&[Evidence::Exports], CommonJsEvidence::EXPORTS),
+    let cases: [(&[Evidence], CommonJsEvidence); 3] = [
         (&[Evidence::ExportAssignment], CommonJsEvidence::MODULE),
         (&[Evidence::With], CommonJsEvidence::WITH_STATEMENT),
         (
             &[Evidence::Module, Evidence::Exports, Evidence::With],
-            CommonJsEvidence::all(),
+            CommonJsEvidence::all() - CommonJsEvidence::TOP_LEVEL_RETURN,
         ),
     ];
     for (statements, evidence) in cases {
         let mut file = FileBuilder {
-            is_js: true,
+            kind: FileKind::Code(ScriptKind::Js),
             has_module_syntax: true,
             ..Default::default()
         };
@@ -472,6 +470,26 @@ fn import_statement_in_commonjs_names_evidence() {
         assert_eq!(summary.format, ModuleFormat::CommonJs, "{statements:?}");
         assert_eq!(summary.site_count, 1, "{statements:?}");
         assert_eq!(summary.errors, [expected], "{statements:?}");
+    }
+}
+
+#[test]
+fn import_statement_outweighs_names_of_commonjs() {
+    for evidence in [Evidence::Module, Evidence::Exports] {
+        let mut file = FileBuilder {
+            kind: FileKind::Code(ScriptKind::Js),
+            has_module_syntax: true,
+            ..Default::default()
+        };
+        let import = add_import(&mut file, known::module, false, ExprId::NONE);
+        let body = [import, add_evidence(&mut file, evidence)];
+        let summary = analyze(file, &body);
+        assert_eq!(summary.format, ModuleFormat::Esm, "{evidence:?}");
+        assert!(
+            summary.errors.is_empty(),
+            "{evidence:?}: {:?}",
+            summary.errors
+        );
     }
 }
 
@@ -518,19 +536,19 @@ fn top_level_await_outweighs_commonjs_evidence() {
 }
 
 #[test]
-fn top_level_return_is_no_evidence() {
+fn top_level_return_is_evidence() {
     let mut file = FileBuilder::default();
     let body = [file.stmt(StmtKind::Return(ExprId::NONE), 0)];
-    assert_eq!(analyze(file, &body).format, ModuleFormat::Esm);
+    assert_eq!(analyze(file, &body).format, ModuleFormat::CommonJs);
 }
 
 #[test]
-fn module_require_is_no_evidence() {
+fn module_require_is_weak_evidence() {
     let mut file = FileBuilder::default();
     let callee = add_member(&mut file, known::module, known::require);
     let body = [add_call(&mut file, callee)];
     let summary = analyze(file, &body);
-    assert_eq!(summary.format, ModuleFormat::Esm);
+    assert_eq!(summary.format, ModuleFormat::CommonJs);
     assert_eq!(summary.site_count, 1);
 
     let mut file = FileBuilder::default();

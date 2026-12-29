@@ -1,15 +1,16 @@
-//! Host name resolution with `GetAddrInfoExW`.
+//! Host name resolution with `GetAddrInfoW`.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem::offset_of;
 use core::ptr::{self, NonNull};
-use std::sync::Once;
 
-use super::{DWORD, HANDLE, OVERLAPPED, Win32Error, ws2_32};
+use bun_core::ZStr;
+
+use super::ws2_32;
 use crate::windows_format::addr_info::{encode_name, extract_ip_sockaddr};
 
 #[repr(C)]
-struct ADDRINFOEXW {
+struct ADDRINFOW {
     ai_flags: c_int,
     ai_family: c_int,
     ai_socktype: c_int,
@@ -17,152 +18,68 @@ struct ADDRINFOEXW {
     ai_addrlen: usize,
     ai_canonname: *mut u16,
     ai_addr: *mut u8,
-    ai_blob: *mut c_void,
-    ai_bloblen: usize,
-    ai_provider: *mut c_void,
-    ai_next: *mut ADDRINFOEXW,
+    ai_next: *mut ADDRINFOW,
 }
-const _: () = assert!(size_of::<ADDRINFOEXW>() == 72);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_addrlen) == 16);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_addr) == 32);
-const _: () = assert!(offset_of!(ADDRINFOEXW, ai_next) == 64);
-
-type CompletionRoutine = unsafe extern "system" fn(DWORD, DWORD, *mut OVERLAPPED);
+const _: () = assert!(size_of::<ADDRINFOW>() == 48);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_addrlen) == 16);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_addr) == 32);
+const _: () = assert!(offset_of!(ADDRINFOW, ai_next) == 40);
 
 #[link(name = "ws2_32")]
 unsafe extern "system" {
-    fn GetAddrInfoExW(
-        pName: *const u16,
+    fn GetAddrInfoW(
+        pNodeName: *const u16,
         pServiceName: *const u16,
-        dwNameSpace: DWORD,
-        lpNspId: *const c_void,
-        hints: *const ADDRINFOEXW,
-        ppResult: *mut *mut ADDRINFOEXW,
-        timeout: *const c_void,
-        lpOverlapped: *mut OVERLAPPED,
-        lpCompletionRoutine: Option<CompletionRoutine>,
-        lpHandle: *mut HANDLE,
+        pHints: *const ADDRINFOW,
+        ppResult: *mut *mut ADDRINFOW,
     ) -> c_int;
-    fn FreeAddrInfoExW(pAddrInfoEx: *mut ADDRINFOEXW);
+    fn FreeAddrInfoW(pAddrInfo: *mut ADDRINFOW);
 }
 
-#[link(name = "rpcrt4")]
-unsafe extern "system" {
-    safe fn RpcMgmtSetServerStackSize(ThreadStackSize: u32) -> i32;
-}
-
-const NI_MAXSERV: usize = 32;
-
-struct Query {
-    host: Option<[u16; AddrInfoList::MAX_NAME_LEN + 1]>,
-    service: Option<[u16; NI_MAXSERV]>,
-    hints: Option<ADDRINFOEXW>,
-}
-
-impl Query {
-    fn new(
-        host: Option<&[u8]>,
-        service: Option<&[u8]>,
-        hints: Option<&ws2_32::addrinfo>,
-    ) -> Result<Query, c_int> {
-        fn encode<const N: usize>(text: &[u8]) -> Result<[u16; N], c_int> {
-            let mut buf = [0; N];
-            encode_name(text, &mut buf).ok_or(ws2_32::EAI_NONAME)?;
-            Ok(buf)
-        }
-        Ok(Query {
-            host: host.map(encode).transpose()?,
-            service: service.map(encode).transpose()?,
-            hints: hints.map(|hints| ADDRINFOEXW {
-                ai_flags: hints.ai_flags,
-                ai_family: hints.ai_family,
-                ai_socktype: hints.ai_socktype,
-                ai_protocol: hints.ai_protocol,
-                ai_addrlen: 0,
-                ai_canonname: ptr::null_mut(),
-                ai_addr: ptr::null_mut(),
-                ai_blob: ptr::null_mut(),
-                ai_bloblen: 0,
-                ai_provider: ptr::null_mut(),
-                ai_next: ptr::null_mut(),
-            }),
-        })
-    }
-}
-
-type Callback = Box<dyn FnOnce(Result<AddrInfoList, c_int>) + Send>;
-
-#[repr(C)]
-struct AsyncLookup {
-    overlapped: OVERLAPPED,
-    list: *mut ADDRINFOEXW,
-    query: Query,
-    done: Callback,
-}
-
-impl AsyncLookup {
-    fn start(query: Query, done: Callback) {
-        /// The namespace that `GetAddrInfoW` queries.
-        const NS_DNS: DWORD = 12;
-        static STACK_SIZE: Once = Once::new();
-        // Each pending lookup occupies a thread of the process's default pool, which otherwise commits as much stack as the main thread.
-        STACK_SIZE.call_once(|| _ = RpcMgmtSetServerStackSize(4096));
-        ws2_32::ensure_started();
-        let this = bun_core::heap::into_raw(Box::new(AsyncLookup {
-            overlapped: bun_core::ffi::zeroed(),
-            list: ptr::null_mut(),
-            query,
-            done,
-        }));
-        // SAFETY: `this` is live until `complete`, which Winsock calls for a pending lookup only. The names are NUL-terminated.
-        unsafe {
-            let status = GetAddrInfoExW(
-                ((*this).query.host.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                ((*this).query.service.as_ref()).map_or(ptr::null(), |name| name.as_ptr()),
-                NS_DNS,
-                ptr::null(),
-                ((*this).query.hints.as_ref()).map_or(ptr::null(), ptr::from_ref),
-                &raw mut (*this).list,
-                ptr::null(),
-                this.cast(),
-                Some(Self::complete),
-                ptr::null_mut(),
-            );
-            if status != Win32Error::IO_PENDING.0.into() {
-                Self::complete(status as DWORD, 0, this.cast());
-            }
-        }
-    }
-
-    unsafe extern "system" fn complete(status: DWORD, _: DWORD, overlapped: *mut OVERLAPPED) {
-        if !cfg!(test) {
-            bun_core::Output::Source::configure_thread_no_js();
-        }
-        // SAFETY: `overlapped` is the first field of the box that `start` gave up, and a lookup ends once.
-        let this = unsafe { bun_core::heap::take(overlapped.cast::<AsyncLookup>()) };
-        (this.done)(match NonNull::new(this.list) {
-            Some(list) if status == 0 => Ok(AddrInfoList(list)),
-            _ => Err(status as c_int),
-        });
-    }
-}
-
-/// The list that `GetAddrInfoExW` returns.
-pub struct AddrInfoList(NonNull<ADDRINFOEXW>);
+/// The list that `GetAddrInfoW` returns.
+pub struct AddrInfoList(NonNull<ADDRINFOW>);
 
 impl AddrInfoList {
     pub const MAX_NAME_LEN: usize = 255;
 
-    /// Calls `done` on a thread of the system, or before it returns. `Err` is the `EAI_*` status, or 0 for an empty list.
-    pub fn lookup_async(
-        host: Option<&[u8]>,
-        service: Option<&[u8]>,
+    /// `Err` is the `EAI_*` status, or 0 for an empty list.
+    pub fn lookup(
+        host: Option<&ZStr>,
+        service: Option<&ZStr>,
         hints: Option<&ws2_32::addrinfo>,
-        done: Callback,
-    ) {
-        match Query::new(host, service, hints) {
-            Ok(query) => AsyncLookup::start(query, done),
-            Err(status) => done(Err(status)),
+    ) -> Result<AddrInfoList, c_int> {
+        const NI_MAXSERV: usize = 32;
+        fn encode<const N: usize>(text: &ZStr) -> Result<[u16; N], c_int> {
+            let mut buf = [0; N];
+            encode_name(text.as_bytes(), &mut buf).ok_or(ws2_32::EAI_NONAME)?;
+            Ok(buf)
+        }
+        let host = (host.map(encode::<{ AddrInfoList::MAX_NAME_LEN + 1 }>)).transpose()?;
+        let service = service.map(encode::<NI_MAXSERV>).transpose()?;
+        let hints = hints.map(|hints| ADDRINFOW {
+            ai_flags: hints.ai_flags,
+            ai_family: hints.ai_family,
+            ai_socktype: hints.ai_socktype,
+            ai_protocol: hints.ai_protocol,
+            ai_addrlen: 0,
+            ai_canonname: ptr::null_mut(),
+            ai_addr: ptr::null_mut(),
+            ai_next: ptr::null_mut(),
+        });
+        ws2_32::ensure_started();
+        let mut list = ptr::null_mut();
+        // SAFETY: each argument is null or valid for the call. The names are NUL-terminated.
+        let status = unsafe {
+            GetAddrInfoW(
+                host.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+                service.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+                hints.as_ref().map_or(ptr::null(), ptr::from_ref),
+                &raw mut list,
+            )
+        };
+        match NonNull::new(list) {
+            Some(list) if status == 0 => Ok(AddrInfoList(list)),
+            _ => Err(status),
         }
     }
 
@@ -182,14 +99,14 @@ impl AddrInfoList {
 
 impl Drop for AddrInfoList {
     fn drop(&mut self) {
-        // SAFETY: the list is from `GetAddrInfoExW`.
-        unsafe { FreeAddrInfoExW(self.0.as_ptr()) }
+        // SAFETY: the list is from `GetAddrInfoW`.
+        unsafe { FreeAddrInfoW(self.0.as_ptr()) }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use bun_core::ZBox;
 
     use super::ws2_32::{EAI_FAMILY, EAI_NONAME, EAI_SERVICE};
     use super::*;
@@ -211,12 +128,9 @@ mod tests {
         hints.ai_socktype = ws2_32::SOCK_STREAM;
         hints.ai_addrlen = 1;
         hints.ai_next = ptr::dangling_mut();
-        let to_vec = |list: AddrInfoList| list.addresses().map(Vec::from).collect();
-        let (result_tx, result_rx) = mpsc::channel();
-        let done =
-            Box::new(move |result: Result<_, _>| result_tx.send(result.map(to_vec)).unwrap());
-        AddrInfoList::lookup_async(Some(host), Some(service), Some(&hints), done);
-        result_rx.recv().unwrap()
+        let (host, service) = (ZBox::from_bytes(host), ZBox::from_bytes(service));
+        let list = AddrInfoList::lookup(Some(&host), Some(&service), Some(&hints))?;
+        Ok(list.addresses().map(Vec::from).collect())
     }
 
     #[test]

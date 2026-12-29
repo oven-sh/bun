@@ -15,11 +15,15 @@ const betweenStatements = "a comment between two statements";
 const inFunctionNobodyEnters = "a comment in a function that nobody enters";
 const longText = "a long text at the top level of the file";
 const inTable = "a text in a table at the top level of the file";
+const given = "a text that a function at the top level is given";
+const callOfFunction = `required("${given}")`;
 
 const program = `/** ${betweenStatements} */
 const holder: { none: any } = { none: null };
 let text = "${longText}";
 export const table = [1, { deep: ["${inTable}"] }, null] as const;
+function required(value: string) { if (process.argv.length > 99) throw new Error(value); return value; }
+let returned = ${callOfFunction};
 function nobodyEnters() { /* ${inFunctionNobodyEnters} */ return holder.none.x; }
 try {
   // ${inBlockAroundIt}
@@ -27,7 +31,7 @@ try {
 } catch (error) {
   console.log((error as Error).message);
 }
-console.log(text, table[1].deep[0]);
+console.log(text, table[1].deep[0], returned);
 `;
 
 function count(bytes: Buffer, text: string) {
@@ -83,6 +87,8 @@ describe("compile/aot/an executable keeps the text at the top level that an erro
       inFunctionNobodyEnters: count(bytes, inFunctionNobodyEnters),
       longText: count(bytes, longText),
       inTable: count(bytes, inTable),
+      given: count(bytes, given),
+      callOfFunction: count(bytes, callOfFunction),
     }).toEqual({
       statementThatFails: 1,
       inBlockAroundIt: 0,
@@ -90,6 +96,8 @@ describe("compile/aot/an executable keeps the text at the top level that an erro
       inFunctionNobodyEnters: 0,
       longText: 1,
       inTable: 1,
+      given: 1,
+      callOfFunction: 0,
     });
   });
 
@@ -98,7 +106,7 @@ describe("compile/aot/an executable keeps the text at the top level that an erro
     expect(count(await storedStrings("without-text"), statementThatFails)).toBe(0);
     const run = await spawned([path("without-text")], root, bunEnv);
     expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({
-      stdout: `null is not an Object.\n${longText} ${inTable}\n`,
+      stdout: `null is not an Object.\n${longText} ${inTable} ${given}\n`,
       exitCode: 0,
     });
   });

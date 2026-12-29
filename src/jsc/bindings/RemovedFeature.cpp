@@ -152,16 +152,11 @@ extern "C" JSC::EncodedJSValue Bun__throwForRemovedFunction(JSC::JSGlobalObject*
 
 extern "C" JSC::EncodedJSValue Bun__throwForRemovedBuiltin(JSC::JSGlobalObject* globalObject, uint16_t feature, uint32_t builtin)
 {
-#if ENABLE(AOT)
     const auto& table = JSC::AOT::BuiltinTable::singleton();
     JSC::AOT::BuiltinID id { builtin };
     if (!Bun::hasPublicPath(table, id))
         return Bun__throwForRemovedFeature(globalObject, feature);
     return Bun::throwFeatureRemovedError(globalObject, table.textOf(id), feature);
-#else
-    UNUSED_PARAM(builtin);
-    return Bun__throwForRemovedFeature(globalObject, feature);
-#endif
 }
 
 extern "C" [[noreturn]] void Bun__abortForRemovedFeature(uint16_t feature)
@@ -197,6 +192,15 @@ extern "C" [[noreturn]] void Bun__abortForRemovedLocaleData()
 {
     Bun::writeToStandardError("error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.\n"_span);
     _exit(70);
+}
+
+// Without this ICU would take the item for one that it never had, and answer something else.
+extern "C" [[noreturn]] void Bun__abortForRemovedICUData(uint16_t feature, const char* item, size_t itemLength)
+{
+    Bun::writeToStandardError("error: ICU asks for "_span);
+    Bun::writeToStandardError(std::span { item, itemLength });
+    Bun::writeToStandardError(", which isn't in this executable.\n"_span);
+    Bun__abortForRemovedFeature(feature);
 }
 
 extern "C" bool Bun__throwIfModuleIsRemoved(JSC::JSGlobalObject* globalObject, uint16_t feature, const char* specifier, size_t length, Bun::ErrorCode code)

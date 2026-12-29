@@ -1,3 +1,6 @@
+use bun_sort::SortByNumber;
+use core::cmp::Reverse;
+
 pub(crate) const CHAR_FREQ_COUNT: usize = 64;
 
 #[derive(Copy, Clone, Default)]
@@ -69,19 +72,7 @@ impl CharFreq {
                 };
             }
 
-            // Do NOT route through `CharAndCount::less_than` and map
-            // false→Greater — that comparator never returns `Equal`, which
-            // violates `sort_unstable_by`'s total-order contract (Rust 1.81+
-            // is permitted to panic on inconsistent comparators). `index` is
-            // unique so equality is unreachable in practice, but keep the
-            // comparator well-formed regardless.
-            arr.sort_unstable_by(|a, b| {
-                // descending by count, then ascending by (index, char).
-                b.count
-                    .cmp(&a.count)
-                    .then_with(|| a.index.cmp(&b.index))
-                    .then_with(|| a.char.cmp(&b.char))
-            });
+            arr.sort_by_number(|it| (Reverse(it.count), it.index as u32));
 
             break 'brk arr;
         };
@@ -145,23 +136,18 @@ fn scan_big(out: &mut Buffer, text: &[u8], delta: i32) {
 }
 
 fn scan_small(out: &mut Buffer, text: &[u8], delta: i32) {
-    // The field is naturally aligned, so operate on `out` directly
-    // (same treatment as `scan_big`).
+    static INDEX: [u8; 256] = {
+        let mut table = [u8::MAX; 256];
+        let mut i = 0;
+        while i < CHAR_FREQ_COUNT {
+            table[crate::NameMinifier::DEFAULT_TAIL[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
+    };
     for &c in text {
-        // Indices follow `NameMinifier::DEFAULT_TAIL` order
-        // (`a-zA-Z0-9_$` → 0..63), matching `scan_big` which writes digits
-        // at `out[52 + i]`. Starting digits at 53 instead would shift `'0'`
-        // to 53 and make `'9'` collide with `'_'` at 62, leaving slot 52 cold
-        // for `<32`-byte inputs and slightly skewing minified-name ranking
-        // when digits/underscores appear.
-        let i: usize = match c {
-            b'a'..=b'z' => c as usize - b'a' as usize,
-            b'A'..=b'Z' => c as usize - (b'A' as usize - 26),
-            b'0'..=b'9' => c as usize + (52 - b'0' as usize),
-            b'_' => 62,
-            b'$' => 63,
-            _ => continue,
-        };
-        out[i] += delta;
+        // Other characters add 0: a branch on the kind of character is hard to predict.
+        let i = usize::from(INDEX[usize::from(c)]);
+        out[i % CHAR_FREQ_COUNT] += delta * i32::from(i < CHAR_FREQ_COUNT);
     }
 }

@@ -23,11 +23,7 @@ impl PacketHeader {
     }
 
     pub(crate) fn encode(self) -> [u8; 4] {
-        [
-            u8::try_from(self.length & 0xff).expect("int cast"),
-            u8::try_from((self.length >> 8) & 0xff).expect("int cast"),
-            u8::try_from((self.length >> 16) & 0xff).expect("int cast"),
-            self.sequence_id,
-        ]
+        let [a, b, c, _] = self.length.to_le_bytes();
+        [a, b, c, self.sequence_id]
     }
 }

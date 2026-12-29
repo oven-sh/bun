@@ -33,7 +33,7 @@ extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
-extern "C" void Bun__crashHandler(const char* message, size_t message_len);
+extern "C" void Bun__crashHandler(FfiSlice<char> message);
 
 namespace Zig {
 class NapiRef;
@@ -156,10 +156,10 @@ struct napi_async_cleanup_hook_handle__ {
     }
 };
 
-#define NAPI_ABORT(message)                                    \
-    do {                                                       \
-        Bun__napi_suppress_crash_on_abort_if_desired();        \
-        Bun__crashHandler(message "", sizeof(message "") - 1); \
+#define NAPI_ABORT(message)                                        \
+    do {                                                           \
+        Bun__napi_suppress_crash_on_abort_if_desired();            \
+        Bun__crashHandler({ message "", sizeof(message "") - 1 }); \
     } while (0)
 
 #define NAPI_RELEASE_ASSERT(assertion, ...)                                                                         \
@@ -177,7 +177,8 @@ struct NapiEnv : public WTF::RefCounted<NapiEnv> {
 
 public:
     NapiEnv(Zig::GlobalObject* globalObject, const napi_module& napiModule)
-        : m_globalObject(globalObject)
+        : charactersOfAddons(WebCore::clientData(JSC::getVM(globalObject))->charactersOfAddons)
+        , m_globalObject(globalObject)
         , m_napiModule(napiModule)
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
@@ -194,6 +195,8 @@ public:
     // (a finalizer fired off the JS thread) posts work to the VM. Lives as long
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
+
+    const Box<HashCountedSet<const void*>> charactersOfAddons;
 
     void cleanup()
     {

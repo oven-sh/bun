@@ -6,16 +6,18 @@ use crate::program::code_load::CodeTarget;
 use crate::program::code_test_host::{
     StatementsHost, TestBuild, load_files, to_paths, with_compile_context,
 };
-use crate::resolve::{CodeFailure, CodeFile};
+use crate::resolve::{CaseSensitivity, CodeFailure, CodeFile};
 
 const FILE: CodeResolution<'static> = CodeResolution::File(CodeFile {
     path: b"/a.js",
     host_module: None,
+    required: None,
 });
 
 const FILE_CANDIDATE: ComputedCandidate<'static> = ComputedCandidate::File(CodeFile {
     path: b"/a.js",
     host_module: None,
+    required: None,
 });
 
 const fn host_module_candidate(id: u32) -> ComputedCandidate<'static> {
@@ -57,7 +59,7 @@ fn code_files_without_entries<'s, 'r>(
     CodeFiles {
         session: context.session,
         atoms: context.atoms,
-        is_case_sensitive: true,
+        case_sensitivity: CaseSensitivity::Sensitive,
         entries: Vec::new(),
         entry_points: Vec::new(),
         entry_of_file: Vec::new(),

@@ -1,5 +1,6 @@
 //! `bun pm fetch`: resolves like `bun install`, but only writes to the cache.
 
+use bun_collections::IdVec;
 use bun_core::{Output, ZBox};
 
 use super::add_remove_with_filter::root_package_json_path;
@@ -8,7 +9,7 @@ use super::install_with_manager::{install_with_manager, wait_for_everything_exce
 use super::package_manager_options::{Do, LogLevel};
 use super::{Command, PackageManager};
 use crate::network_task::ForTarballError;
-use crate::{DependencyID, PackageID, PreinstallState, TaskCallbackContext, invalid_dependency_id};
+use crate::{OptionalDependencyID, PackageID, PreinstallState, TaskCallbackContext};
 
 #[derive(Clone, Copy, Default)]
 pub struct Summary {
@@ -68,18 +69,19 @@ pub(crate) fn download_pinned_packages(
     let _ = manager.get_temporary_directory();
 
     // Enqueueing is keyed by dependency. Prefer a required one, so that failures are errors.
-    let dep_ids: Vec<DependencyID> = {
+    let dep_ids: IdVec<PackageID, OptionalDependencyID> = {
         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
-        let mut index = vec![invalid_dependency_id; manager.lockfile.packages.len()];
-        for (dep_id, &pkg_id) in manager.lockfile.buffers.resolutions.iter().enumerate() {
-            let Some(slot) = index.get_mut(pkg_id as usize) else {
+        let mut index =
+            IdVec::from_elem(OptionalDependencyID::NONE, manager.lockfile.packages.len());
+        for (dep_id, &pkg_id) in manager.lockfile.buffers.resolutions.iter_enumerated() {
+            let Some(slot) = index.get_mut(pkg_id) else {
                 continue;
             };
-            if *slot == invalid_dependency_id
-                || (!dependencies[*slot as usize].behavior.is_required()
-                    && dependencies[dep_id].behavior.is_required())
-            {
-                *slot = dep_id as DependencyID;
+            if slot.get().is_none_or(|chosen| {
+                !dependencies[chosen].behavior.is_required()
+                    && dependencies[dep_id].behavior.is_required()
+            }) {
+                *slot = dep_id.into();
             }
         }
         index
@@ -87,18 +89,17 @@ pub(crate) fn download_pinned_packages(
 
     let mut summary = Summary::default();
 
-    for (i, &dep_id) in dep_ids.iter().enumerate() {
+    for (pkg_id, &dep_id) in dep_ids.iter_enumerated() {
         // Nothing in the lockfile depends on this package.
-        if dep_id == invalid_dependency_id {
+        let Some(dep_id) = dep_id.get() else {
             continue;
-        }
-        let pkg_id = i as PackageID;
+        };
         if only.is_some_and(|only| only != pkg_id) {
             continue;
         }
-        let pkg = *manager.lockfile.packages.get(i);
+        let pkg = *manager.lockfile.packages.get(pkg_id.index());
         let resolution = pkg.resolution;
-        let behavior = manager.lockfile.buffers.dependencies[dep_id as usize].behavior;
+        let behavior = manager.lockfile.buffers.dependencies[dep_id].behavior;
 
         if !resolution.can_enqueue_install_task()
             || pkg.meta.is_disabled(cpu, os, libc.for_dependency(behavior))

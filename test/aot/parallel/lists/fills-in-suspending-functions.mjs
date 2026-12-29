@@ -1,5 +1,6 @@
 // A value from in front is stored into lists by loops of generators and async functions.
-// STATISTIC: StoredValuesDistinguished >= 6
+// STATISTIC: ElementFillLoopsHoisted >= 4
+// STATISTIC: ValuesStoredByAnyKind >= 10
 // STATISTIC: LoopVersioningAttemptsFailed = 0
 function* nested(array) {
   const output = [];

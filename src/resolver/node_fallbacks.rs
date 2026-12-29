@@ -11,6 +11,11 @@ pub const IMPORT_PATH: &[u8] = b"/bun-vfs$$/node_modules/";
 // because 24 bytes == 8 * 3 --> read and compare three u64s
 const _: () = assert!(IMPORT_PATH.len().is_multiple_of(8));
 
+/// On Windows, the resolver gives `IMPORT_PATH` a drive and backslashes.
+pub(crate) fn is_polyfill_dir(dir: &[u8]) -> bool {
+    bun_core::strings::contains(dir, b"bun-vfs$$")
+}
+
 pub(crate) struct FallbackModule {
     pub path: fs::Path<'static>,
     // PackageJSON has heap-backed fields (`Box<[u8]>`, hash maps) that cannot
@@ -181,9 +186,7 @@ pub(crate) fn map() -> &'static StringHashMap<FallbackModule> {
 }
 
 pub fn contents_from_path(path: &[u8]) -> Option<&'static [u8]> {
-    debug_assert!(path.starts_with(IMPORT_PATH));
-
-    let module_name = &path[IMPORT_PATH.len()..];
+    let module_name = path.strip_prefix(IMPORT_PATH)?;
     let module_name = &module_name
         [..bun_core::strings::index_of_char_usize(module_name, b'/').unwrap_or(module_name.len())];
 

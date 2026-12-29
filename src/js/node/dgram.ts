@@ -49,6 +49,7 @@ const async_id_symbol = Symbol("async_id_symbol");
 const { throwNotImplemented, ErrnoException, ExceptionWithHostPort, builtinChannel } = require("internal/shared");
 const {
   validateString,
+  validateStringWithoutNullBytes,
   validateNumber,
   validateFunction,
   validatePort,
@@ -144,7 +145,6 @@ function isInt32(value): value is number {
 // COMPILING HOST's <errno.h> value, so on Windows it reports -9/-22/-105
 // where Node/libuv report the synthetic -4083/-4071/-4081.
 const UV_EBADF = process.platform === "win32" ? -4083 : -9;
-const UV_EEXIST = process.platform === "win32" ? -4075 : -17;
 const UV_EINVAL = process.platform === "win32" ? -4071 : -22;
 // Unlike the codes above, ECANCELED's number differs across the POSIX
 // platforms (Linux 125, Darwin 89, FreeBSD 85) and is a libuv-synthetic
@@ -156,10 +156,6 @@ const UV_ECANCELED: number = $bindgen("node_util_binding.bind.ts", "ecanceledErr
 const kNoTrySend = Array.prototype.indexOf.$call(process.execArgv, "--test-udp-no-try-send") !== -1;
 
 const getFdFn = $bindgen("udp_socket.bind.ts", "getFd") as (socket: $Node.UDPSocketHandle) => number;
-// Read-only query of the process-wide DGRAM_FDS registry the native layer
-// already maintains, so bind({ fd }) can synchronously report EEXIST like
-// libuv's uv_udp_open() without keeping a second per-VM copy of the same fact.
-const isFdAdoptedFn: (fd: number) => boolean = $bindgen("udp_socket.bind.ts", "dgramIsFdAdopted");
 // Fresh getsockname on a live socket's descriptor: the cached `.address`
 // getter can be stale for an adopted-but-unbound fd once the kernel
 // auto-binds on first sendto(); Node calls getsockname on every address().
@@ -327,9 +323,18 @@ interface UDPHandle {
   [kOwnerSymbol]?: $Node.DgramSocket;
 }
 
+// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/dgram.js#L31-L42
+function defaultLookup(address: string, family: number, callback: LookupCallback) {
+  if (isIP(address) === family) {
+    process.nextTick(callback, null, address, family);
+    return;
+  }
+  return require("node:dns").lookup(address, family, callback);
+}
+
 function newHandle(type: string, lookup: LookupFunction | undefined) {
   if (lookup === undefined) {
-    lookup = require("node:dns").lookup as LookupFunction;
+    lookup = defaultLookup;
   } else {
     validateFunction(lookup, "lookup");
   }
@@ -528,13 +533,10 @@ function handleGetSendQueueCount(this: UDPHandle) {
 function onMessage(nread: number, handle: UDPHandle, buf: Buffer, rinfo: RemoteInfo) {
   const self = handle[kOwnerSymbol]!;
   if (nread < 0) {
-    return self.emit(
-      "error",
-      Object.assign(new Error("recvmsg"), {
-        syscall: "recvmsg",
-        errno: nread,
-      }),
-    );
+    const error: NodeJS.ErrnoException = new Error("recvmsg");
+    error.syscall = "recvmsg";
+    error.errno = nread;
+    return self.emit("error", error);
   }
   rinfo.size = buf.length; // compatibility
   self.emit("message", buf, rinfo);
@@ -675,6 +677,7 @@ function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
 Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , callback */) {
   // bind(cb): a function first argument is the callback, not a port.
   let port = typeof port_ === "function" ? null : port_;
+  let address = port !== null && typeof port === "object" ? port.address : address_;
 
   healthCheck(this);
   const state = this[kStateSymbol];
@@ -682,6 +685,8 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
   if (state.bindState !== BIND_STATE_UNBOUND) {
     throw $ERR_SOCKET_ALREADY_BOUND();
   }
+
+  if (typeof address === "string") validateStringWithoutNullBytes(address, "address");
 
   state.bindState = BIND_STATE_BINDING;
 
@@ -723,25 +728,17 @@ Socket.prototype.bind = function (this: $Node.DgramSocket, port_, address_ /* , 
     if (type !== "UDP") {
       throw $ERR_INVALID_FD_TYPE(type);
     }
-    // Query the native registry so bind({ fd }) throws synchronously like
-    // uv_udp_open (startBunSocket routes the same failure to emit('error')).
-    if (isFdAdoptedFn(fd)) {
-      throw new ErrnoException(UV_EEXIST, "open");
-    }
     startBunSocket(this, state, { fd });
     return this;
   }
 
-  let address;
-  let exclusive;
+  let exclusive = false;
 
   if (port !== null && typeof port === "object") {
-    address = port.address || "";
     exclusive = !!port.exclusive;
     port = port.port;
-  } else {
-    address = typeof address_ === "function" ? "" : address_;
-    exclusive = false;
+  } else if (typeof address === "function") {
+    address = "";
   }
 
   // Defaulting address for bind to all interfaces
@@ -857,7 +854,9 @@ function releaseSharedHandle(state: DgramState, handle: SharedHandle) {
 function startBunSocket(
   self: $Node.DgramSocket,
   state: DgramState,
-  createOptions: { fd: number | undefined } | { hostname: string; port: number; flags: number },
+  createOptions:
+    | { fd: number | undefined; hostname?: undefined; port?: undefined }
+    | { fd?: undefined; hostname: string; port: number; flags: number },
   sharedHandle?: SharedHandle,
 ) {
   try {
@@ -938,12 +937,18 @@ function startBunSocket(
       err => {
         state.bindState = BIND_STATE_UNBOUND;
         if (sharedHandle) releaseSharedHandle(state, sharedHandle);
-        self.emit("error", err);
+        self.emit(
+          "error",
+          require("internal/net/errors").bindException(err, createOptions.hostname, createOptions.port),
+        );
       },
     );
-  } catch (err) {
+  } catch (nativeError) {
+    const err = require("internal/net/errors").bindException(nativeError, createOptions.hostname, createOptions.port);
     state.bindState = BIND_STATE_UNBOUND;
     if (sharedHandle) releaseSharedHandle(state, sharedHandle);
+    // bind({ fd }) is the caller, and node throws what handle.open(fd) returns.
+    else if (createOptions.fd !== undefined) throw err;
     self.emit("error", err);
   }
 }
@@ -957,7 +962,7 @@ Socket.prototype.connect = function (this: $Node.DgramSocket, port, address, cal
     address = "";
   }
 
-  validateString(address, "address");
+  validateStringWithoutNullBytes(address, "address");
 
   const state = this[kStateSymbol];
 
@@ -1186,7 +1191,7 @@ Socket.prototype.send = function (this: $Node.DgramSocket, buffer, offset, lengt
     callback = address;
     address = undefined;
   } else if (address != null) {
-    validateString(address, "address");
+    validateStringWithoutNullBytes(address, "address");
   }
 
   healthCheck(this);
@@ -1344,17 +1349,20 @@ Socket.prototype[SymbolAsyncDispose] = async function (this: $Node.DgramSocket) 
     return;
   }
   const promise = $newPromise();
-  this.close(FunctionPrototypeBind.$call(onAsyncDisposeClosed, undefined, promise));
+  this.close(createAsyncDisposeClosedCallback(promise));
 
   return promise;
 };
 
-function onAsyncDisposeClosed(promise: Promise<unknown>, err?: unknown) {
-  if (err) {
-    $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
-  } else {
-    $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
-  }
+// A closure, not bind(). A patched Function.prototype.bind would receive a function that settles any argument without a type check.
+function createAsyncDisposeClosedCallback(promise: Promise<unknown>) {
+  return (err?: unknown) => {
+    if (err) {
+      $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
+    } else {
+      $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
+    }
+  };
 }
 
 function socketCloseNT(self: $Node.DgramSocket) {

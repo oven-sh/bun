@@ -157,7 +157,7 @@ buildBothWays("compile/aot/options of Bun.build: resolving and output", {
       "node_modules/custom/package.json": `{ "name": "custom", "version": "1.0.0", "exports": { "./jsx-runtime": "./runtime.js", "./jsx-dev-runtime": "./runtime.js" } }`,
       "node_modules/custom/runtime.js": `export function jsx(type, props) { return { custom: type, ...props }; } export const jsxs = jsx, jsxDEV = jsx, Fragment = "f";`,
     },
-    options: `entrypoints: ["./main.tsx"], jsx: { runtime: "automatic", importSource: "custom" }`,
+    options: `entrypoints: ["./main.tsx"], development: true, jsx: { runtime: "automatic", importSource: "custom" }`,
     plugins: [tellEverything],
   },
   "several entry points": {

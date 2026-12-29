@@ -24,6 +24,8 @@ const serverEndpoint = await listen(mustCall(async (serverSession) => {
   serverDone.resolve();
 }), {
   transportParams: { maxDatagramFrameSize: 1200 },
+  // Bun: a late ACK or a probe of the client would be answered with a reset.
+  endpoint: { disableStatelessReset: true },
   ondatagram() {
     throw testError;
   },

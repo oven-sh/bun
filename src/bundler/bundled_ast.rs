@@ -41,6 +41,7 @@ pub struct BundledAst<'arena> {
     pub(crate) import_records: import_record::List<'arena>,
 
     pub(crate) hashbang: StoreStr,
+    pub(crate) trivia: &'arena bun_ast::trivia::Trivia<'arena>,
     /// See `Ast::directives`.
     pub(crate) directives: StoreSlice<Stmt>,
     /// See `Ast::export_default_alias_of_import`.
@@ -48,11 +49,12 @@ pub struct BundledAst<'arena> {
     pub(crate) parts: part::List<'arena>,
     pub(crate) url_for_css: &'arena [u8],
     pub(crate) symbols: symbol::List<'arena>,
-    pub(crate) module_scope: Scope,
+    pub(crate) module_scope: Scope<'arena>,
     pub(crate) char_freq: Option<bun_alloc::AstBox<CharFreq>>,
     pub(crate) exports_ref: Ref,
     pub(crate) module_ref: Ref,
     pub(crate) wrapper_ref: Ref,
+    pub(crate) import_meta_ref: Ref,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub tla_check: TlaCheck,
 
@@ -76,7 +78,7 @@ pub struct BundledAst<'arena> {
     /// on the server.
     pub(crate) target: bun_ast::Target,
 
-    // const_values: ConstValuesMap,
+    pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
 
     pub(crate) flags: Flags,
@@ -90,16 +92,18 @@ bun_collections::multi_array_columns! {
         module_type: ModuleType,
         import_records: import_record::List<'arena>,
         hashbang: StoreStr,
+        trivia: &'arena bun_ast::trivia::Trivia<'arena>,
         directives: StoreSlice<Stmt>,
         export_default_alias_of_import: Ref,
         parts: part::List<'arena>,
         url_for_css: &'arena [u8],
         symbols: symbol::List<'arena>,
-        module_scope: Scope,
+        module_scope: Scope<'arena>,
         char_freq: Option<bun_alloc::AstBox<CharFreq>>,
         exports_ref: Ref,
         module_ref: Ref,
         wrapper_ref: Ref,
+        import_meta_ref: Ref,
         top_level_await_keyword: bun_ast::Range,
         tla_check: TlaCheck,
         named_imports: NamedImports,
@@ -111,6 +115,7 @@ bun_collections::multi_array_columns! {
         commonjs_named_exports: CommonJSNamedExports,
         redirect_import_record_index: u32,
         target: bun_ast::Target,
+        const_values: bun_ast::ast_result::ConstValuesMap,
         ts_enums: bun_ast::ast_result::TsEnumsMap,
         flags: Flags,
     }
@@ -147,6 +152,7 @@ impl<'arena> BundledAst<'arena> {
             module_type: ModuleType::Unknown,
             import_records: import_record::List::new_in(arena),
             hashbang: StoreStr::EMPTY,
+            trivia: &bun_ast::trivia::Trivia::EMPTY,
             directives: StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             parts: part::List::new_in(arena),
@@ -157,6 +163,7 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: Ref::NONE,
             module_ref: Ref::NONE,
             wrapper_ref: Ref::NONE,
+            import_meta_ref: Ref::NONE,
             top_level_await_keyword: bun_ast::Range::NONE,
             tla_check: TlaCheck::default(),
             named_imports: NamedImports::default(),
@@ -168,6 +175,7 @@ impl<'arena> BundledAst<'arena> {
             commonjs_named_exports: CommonJSNamedExports::default(),
             redirect_import_record_index: u32::MAX,
             target: bun_ast::Target::Browser,
+            const_values: bun_ast::ast_result::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             flags: Flags::empty(),
         }
@@ -209,6 +217,7 @@ impl<'arena> BundledAst<'arena> {
             import_records: ast.import_records,
 
             hashbang: ast.hashbang,
+            trivia: ast.trivia,
             directives: ast.directives,
             export_default_alias_of_import: ast.export_default_alias_of_import,
             parts: ast.parts,
@@ -220,6 +229,7 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: ast.exports_ref,
             module_ref: ast.module_ref,
             wrapper_ref: ast.wrapper_ref,
+            import_meta_ref: ast.import_meta_ref,
             top_level_await_keyword: ast.top_level_await_keyword,
             tla_check: TlaCheck::default(),
             // These are used when bundling. They are filled in during the parser pass
@@ -240,7 +250,7 @@ impl<'arena> BundledAst<'arena> {
 
             target: ast.target,
 
-            // const_values: ast.const_values,
+            const_values: ast.const_values,
             ts_enums: ast.ts_enums,
 
             flags,
@@ -277,7 +287,7 @@ impl<'arena> BundledAst<'arena> {
                 return;
             }
             self.url_for_css = 'url_for_css: {
-                // Encode as base64
+                // Always base64: esbuild percent-encodes an SVG, but its raw quotes break code that reads the URL back.
                 let encode_len = bun_base64::encode_len(contents);
                 let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
                 let total_buffer_len = data_url_prefix_len + encode_len;

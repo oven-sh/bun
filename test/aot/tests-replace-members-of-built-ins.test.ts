@@ -35,8 +35,8 @@ const imports = `
 async function runTests(directory: string, ...flags: string[]) {
   const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--timeout=60000", ...flags], directory, bunEnv);
   const results = [...stderr.matchAll(/^\((pass|fail)\) (.*?)(?: \[.*\])?$/gm)].map(match => `${match[1]} ${match[2]}`);
-  // A crash prints only there, and the comparison below would hide it.
-  if (exitCode !== 0 && exitCode !== 1) console.error(stderr);
+  // Why a test failed, or the program crashed, stands only there, and the comparisons below would hide it.
+  if (exitCode !== 0) console.error(stderr);
   return { stdout, results, exitCode };
 }
 
@@ -96,6 +96,26 @@ test("mock.restore() gives back every member that was spied on", async () => {
       test("restored", () => {
         console.log(fold("e\\u0301").length, lookUp(new Map([["a", 1]]), "a"), listOf(new Set([1, 2])));
       });`,
+  });
+});
+
+test("a loop over a string calls no mock of a string method", async () => {
+  await expectCompiledToRunAsPlain({
+    "one.test.js": `
+      import { expect, spyOn, test } from "bun:test";
+      function itemsOf(iterable) {
+        const items = [];
+        for (const item of iterable) items.push(item);
+        return items;
+      }
+      function check(spy) {
+        const items = itemsOf(JSON.parse('"a😀b"'));
+        const calls = spy.mock.calls.length;
+        spy.mockRestore();
+        expect({ items, calls }).toEqual({ items: ["a", "😀", "b"], calls: 0 });
+      }
+      test("charCodeAt", () => check(spyOn(String.prototype, "charCodeAt").mockReturnValue(0)));
+      test("substring", () => check(spyOn(String.prototype, "substring").mockReturnValue("mocked")));`,
   });
 });
 

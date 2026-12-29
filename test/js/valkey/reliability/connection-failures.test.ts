@@ -1258,6 +1258,30 @@ describe("Valkey: Recovering After fail()", () => {
     });
   });
 
+  test.skipIf(isWindows)("refuses a null byte in the path of a unix socket", () => {
+    expect(() => new RedisClient("redis+unix:///tmp/a%00b.sock")).toThrow(
+      "The unix socket path must not contain null bytes",
+    );
+  });
+
+  test.skipIf(isWindows).each([
+    ["a b.sock", "a b.sock"],
+    ["a b.sock", "a%20b.sock"],
+    ["é.sock", "é.sock"],
+    ["a%20b.sock", "a%2520b.sock"],
+  ])("reaches the unix socket %j written as %j in the URL", async (name, written) => {
+    using dir = tempDir("valkey-unix", {});
+    const stub = helloServer();
+    await stub.listenUnix(path.join(String(dir), name));
+    const client = new RedisClient(`redis+unix://${dir}/${written}`, { autoReconnect: false });
+    try {
+      expect(await client.ping()).toBe("PONG");
+    } finally {
+      client.close();
+      await stub.close();
+    }
+  });
+
   // The close for a dial that failed before a socket existed runs from the
   // event loop; until then the client must look like it is dialling, so that
   // whatever JS runs first neither dials on top of it nor is ignored.
@@ -2066,13 +2090,7 @@ describe("Valkey: Recovering After fail()", () => {
     }
   });
 
-  // subscribe() before connect() with the default offline queue stores the
-  // listener and queues the SUBSCRIBE; when the dial then fails for good the
-  // queued SUBSCRIBE is rejected but the listener stays, so the process is
-  // held alive. #33290 registers the listener on the server's subscribe
-  // confirmation instead, which closes this route; a -ERR reply to SUBSCRIBE
-  // (an ACL NOPERM, say) leaves the same orphan and is closed the same way.
-  test.todo("the process exits after a queued subscribe() is rejected by a dial that fails for good", async () => {
+  test("the process exits after a queued subscribe() is rejected by a dial that fails for good", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -2358,13 +2376,14 @@ describe("Valkey: Recovering After fail()", () => {
         socket.on("data", chunk => {
           const text = chunk.toString("latin1");
           if (text.includes("HELLO")) {
+            // pause() reads on until its buffer is full, which makes room for a client that was stuck already.
+            if (connection === 1) socket._handle.readStop();
             socket.write("+OK\\r\\n");
             if (connection === 1) {
-              socket.pause();
               const poll = setInterval(() => {
                 if (!existsSync(resumeFile)) return;
                 clearInterval(poll);
-                socket.resume();
+                socket._handle.readStart();
                 const [handed, peerClosed] = readFileSync(resumeFile, "utf8").split(" ").map(Number);
                 const expected = handed - ${STUCK_VALUE_BYTES};
                 let last = -1;

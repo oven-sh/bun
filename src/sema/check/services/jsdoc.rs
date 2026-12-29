@@ -223,8 +223,20 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         result
     }
 
-    /// `last(node.jsDoc)`
     fn tags_attached_to(&self, file: FileId, node: Node, text: &[u8]) -> Option<Tags> {
+        let comment = self.comment_attached_to(file, node, text)?;
+        Some(parse_tags(text, comment.start, comment.end, &|| {
+            self.c.is_stack_low()
+        }))
+    }
+
+    /// `last(node.jsDoc)`
+    pub(super) fn comment_attached_to(
+        &self,
+        file: FileId,
+        node: Node,
+        text: &[u8],
+    ) -> Option<std::ops::Range<usize>> {
         let hir = self.c.hir(file);
         let kind = hir.kind(node);
         if !can_have_js_doc(kind) {
@@ -258,8 +270,10 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             let comment = text.get(range.0..range.1).unwrap_or_default();
             comment.starts_with(b"/**") && comment.get(3) != Some(&b'/')
         };
-        let &(start, end) = ranges.iter().rfind(is_js_doc)?;
-        Some(parse_tags(text, start, end, &|| self.c.is_stack_low()))
+        ranges
+            .iter()
+            .rfind(is_js_doc)
+            .map(|&(start, end)| start..end)
     }
 
     /// `getNextJSDocCommentLocation`

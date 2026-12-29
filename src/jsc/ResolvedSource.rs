@@ -19,6 +19,8 @@ pub struct ResolvedSource {
     pub source_url: BunString,
 
     pub is_commonjs_module: bool,
+    /// The module has a module source object that the host makes (see `Bun::moduleLoaderModuleSource`).
+    pub has_module_source: bool,
     /// `bun build --compile`: `StringImpl::hash()` of `source_code`, computed at build time (0 = not known).
     pub source_code_hash: u32,
 
@@ -50,26 +52,46 @@ pub struct ResolvedSource {
     pub origin_path: BunString,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModuleSystem {
+    Esm,
+    CommonJs,
+}
+
+impl From<ModuleSystem> for bun_options_types::Format {
+    fn from(system: ModuleSystem) -> Self {
+        match system {
+            ModuleSystem::Esm => Self::Esm,
+            ModuleSystem::CommonJs => Self::Cjs,
+        }
+    }
+}
+
 /// The AST fields a `ResolvedSource` needs, copied out before the printer consumes the AST.
 #[derive(Clone, Copy)]
 pub struct PrintedAst {
-    pub is_commonjs_module: bool,
+    pub system: ModuleSystem,
     depends_on_more_than_source: bool,
 }
 
 impl PrintedAst {
     pub fn new(ast: &bun_ast::Ast) -> Self {
         Self {
-            is_commonjs_module: ast.has_commonjs_export_names
-                || ast.exports_kind == bun_ast::ExportsKind::Cjs,
+            system: if ast.has_commonjs_export_names
+                || ast.exports_kind == bun_ast::ExportsKind::Cjs
+            {
+                ModuleSystem::CommonJs
+            } else {
+                ModuleSystem::Esm
+            },
             depends_on_more_than_source: ast.depends_on_more_than_source,
         }
     }
 
     /// For an entry of the transpiler's cache
-    pub fn cached(is_commonjs_module: bool) -> Self {
+    pub fn cached(system: ModuleSystem) -> Self {
         Self {
-            is_commonjs_module,
+            system,
             depends_on_more_than_source: false,
         }
     }
@@ -84,7 +106,7 @@ impl ResolvedSource {
     pub fn printed(ast: PrintedAst, source_code: BunString) -> Self {
         Self {
             source_code,
-            is_commonjs_module: ast.is_commonjs_module,
+            is_commonjs_module: ast.system == ModuleSystem::CommonJs,
             depends_on_more_than_source: ast.depends_on_more_than_source,
             ..Default::default()
         }
@@ -172,5 +194,5 @@ extern "C" fn ResolvedSource__freeBytecode(bytecode: *mut u8) {
     unsafe { bun_alloc::default_alloc::free(bytecode.cast()) };
 }
 
-bun_core::assert_ffi_layout!(ResolvedSource, 136, 8; is_prelinked_module @ 77, depends_on_more_than_source @ 78, is_static @ 79, bytecode_cache @ 80, module_info @ 104);
+bun_core::assert_ffi_layout!(ResolvedSource, 136, 8; has_module_source @ 49, is_prelinked_module @ 77, depends_on_more_than_source @ 78, is_static @ 79, bytecode_cache @ 80, module_info @ 104);
 bun_core::assert_ffi_layout!(Bytecode, 24, 8; owned @ 16, persistent @ 17, entry_offset @ 20);

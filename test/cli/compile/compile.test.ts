@@ -68,13 +68,15 @@ describe.concurrent("bun compile", () => {
     });
   });
 
+  const untyped = {
+    "app.ts": `const rows = JSON.parse('[{"head":1}]');\nlet sum = 0;\nfor (let i = 0; i < 9; i++) for (const row of rows) sum += row.head;\nconsole.log(sum);`,
+  };
+  const said = ({ stdout, stderr }: { stdout: string; stderr: string }) => (stdout + stderr).split("\n");
+
   test.skipIf(!!unsupported)(
-    "prints four aligned rows, and --explain says how much is typed and why the rest is not",
+    "prints four aligned rows",
     async () => {
-      using dir = tempDir("compile-explain", {
-        "app.ts": `function first(text: string): number {\n  return JSON.parse(text).head;\n}\nconsole.log(first('{"head":1}'));`,
-      });
-      const said = ({ stdout, stderr }: { stdout: string; stderr: string }) => (stdout + stderr).split("\n");
+      using dir = tempDir("compile-rows", untyped);
       const built = await compile(String(dir), "app.ts");
       expect({ ...built, stdout: built.stdout.split("\n") }).toEqual({
         stdout: [
@@ -94,21 +96,34 @@ describe.concurrent("bun compile", () => {
       expect(labelEnds).toEqual([17, 17, 17, 17]);
       const megabytes = Number(/ (\d+\.\d) MB$/m.exec(built.stdout)![1]);
       expect(megabytes).toBeCloseTo(statSync(executable(String(dir), "app")).size / 1_000_000, 0);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!unsupported)(
+    "--explain says how much is typed and why the rest is not",
+    async () => {
+      using dir = tempDir("compile-explain", untyped);
       const explained = await compile(String(dir), "app.ts", "--explain");
-      const summary = said(explained).filter(line => /of property accesses|^Untyped code works/.test(line));
+      const summary = said(explained).filter(line => /of property accesses/.test(line));
       expect(summary).toEqual([
-        expect.stringMatching(
-          /^[\d.]+% of property accesses are one load: \d+ free, \d+ tested, [1-9]\d* by name \(\d+\)$/,
-        ),
+        expect.stringMatching(/^[\d.]+% of property accesses in your code run at full speed \(\d+ of \d+\), /),
       ]);
-      const accesses = Number(/(\d+) by name/.exec(summary[0]!)![1]);
-      expect(said(explained)).toContainEqual(expect.stringMatching(/^note: 1\. [a-z-]+: /));
-      expect(said(explained)).toContain(`note: ${accesses} of ${accesses} untyped access${accesses === 1 ? "" : "es"}`);
+      expect(said(explained)).toContainEqual(expect.stringMatching(/^(warn|note): The compiler can't tell /));
+      expect(said(explained)).toContainEqual(expect.stringMatching(/^ fix: /));
       expect(
-        said(await bun(String(dir), "build", "--compile", "--aot", "app.ts", "--explain")).filter(
-          line => !/\[\d/.test(line),
-        ),
+        said(
+          await bun(String(dir), "build", "--compile", "--aot", ...withoutDebugInformation, "app.ts", "--explain"),
+        ).filter(line => !/\[\d/.test(line)),
       ).toEqual(said(explained).filter(line => !/\[\d/.test(line)));
+    },
+    120_000,
+  );
+
+  test.skipIf(!!unsupported)(
+    "--explain takes a format, and only with --aot",
+    async () => {
+      using dir = tempDir("compile-explain-format", untyped);
       expect(await bun(String(dir), "build", "--compile", "app.ts", "--explain")).toEqual({
         stdout: "",
         stderr: "error: --explain requires --aot\n",
@@ -121,8 +136,8 @@ describe.concurrent("bun compile", () => {
         rank: 1,
         reason: expect.any(String),
         file: "app.ts",
-        line: 2,
-        source: "  return JSON.parse(text).head;",
+        line: 1,
+        source: `const rows = JSON.parse('[{"head":1}]');`,
       });
       expect(await bun(String(dir), "compile", "app.ts", "--explain=nonsense")).toEqual({
         stdout: "",

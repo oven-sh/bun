@@ -2,14 +2,12 @@ use crate::jsc::{JSGlobalObject, JSValue};
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings;
 
-use crate::shared::cached_structure::CachedStructure as PostgresCachedStructure;
 use bun_sql::postgres::postgres_protocol as protocol;
 use bun_sql::postgres::postgres_types as types;
 use bun_sql::postgres::postgres_types::AnyPostgresError;
-use bun_sql::shared::sql_query_result_mode::SQLQueryResultMode as PostgresSQLQueryResultMode;
 
-use crate::shared::sql_data_cell::Flags;
 pub(crate) use crate::shared::sql_data_cell::SQLDataCell;
+use crate::shared::sql_data_cell::{Flags, RowShape};
 
 type Result<T, E = AnyPostgresError> = core::result::Result<T, E>;
 
@@ -28,15 +26,12 @@ fn parse_bytea(hex: &[u8]) -> Result<SQLDataCell> {
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| AnyPostgresError::OutOfMemory)?;
-    // SAFETY: the decoder only writes into the spare bytes and returns how many it filled.
-    unsafe {
-        bun_core::vec::fill_spare(&mut buf, 0, |spare| {
-            match bun_core::decode_hex_to_bytes(&mut spare[..len], hex) {
-                Ok(written) => (written, Ok(())),
-                Err(_) => (0, Err(AnyPostgresError::InvalidByteSequence)),
-            }
-        })
-    }?;
+    bun_core::vec::append_with(&mut buf, len, |spare| {
+        strings::decode_hex_to_bytes_truncate_buf(spare, hex)
+    });
+    if buf.len() < len {
+        return Err(AnyPostgresError::InvalidByteSequence);
+    }
     Ok(SQLDataCell::bytea(buf))
 }
 
@@ -59,10 +54,16 @@ fn digits<'a>(mut bytes: &'a [u8], value: &mut u64) -> &'a [u8] {
     bytes
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberKind {
+    Integer,
+    Float,
+}
+
 /// `-?digits`, for a float `-?digits(.digits)?`, at the start of `bytes`, and what follows it.
 /// Only up to 15 digits: a double holds those exactly, and the power of ten too, so the division
 /// rounds once and gives what `parse_f64` gives.
-fn plain_number(bytes: &[u8], is_float: bool) -> Option<(JSValue, &[u8])> {
+fn plain_number(bytes: &[u8], kind: NumberKind) -> Option<(JSValue, &[u8])> {
     const POWERS_OF_TEN: [f64; 16] = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
     ];
@@ -77,7 +78,9 @@ fn plain_number(bytes: &[u8], is_float: bool) -> Option<(JSValue, &[u8])> {
     if count == 0 {
         return None;
     }
-    if is_float && let [b'.', after @ ..] = rest {
+    if kind == NumberKind::Float
+        && let [b'.', after @ ..] = rest
+    {
         rest = digits(after, &mut value);
         fraction = after.len() - rest.len();
         if fraction == 0 {
@@ -89,11 +92,14 @@ fn plain_number(bytes: &[u8], is_float: bool) -> Option<(JSValue, &[u8])> {
         return None;
     }
     let value = value as i64;
-    let number = if is_float {
-        let value = value as f64 / POWERS_OF_TEN[fraction];
-        JSValue::js_double_number(if negative { -value } else { value })
-    } else {
-        JSValue::js_number_from_int32(i32::try_from(if negative { -value } else { value }).ok()?)
+    let number = match kind {
+        NumberKind::Float => {
+            let value = value as f64 / POWERS_OF_TEN[fraction];
+            JSValue::js_double_number(if negative { -value } else { value })
+        }
+        NumberKind::Integer => JSValue::js_number_from_int32(
+            i32::try_from(if negative { -value } else { value }).ok()?,
+        ),
     };
     Some((number, rest))
 }
@@ -121,8 +127,8 @@ impl<'a> ArrayParser<'a> {
                 return array(cells);
             }
             (Some(b'{'), _) => {}
-            (_, T::int2 | T::int4) => return self.numbers(false),
-            (_, T::float4 | T::float8) => return self.numbers(true),
+            (_, T::int2 | T::int4) => return self.numbers(NumberKind::Integer),
+            (_, T::float4 | T::float8) => return self.numbers(NumberKind::Float),
             _ => {}
         }
         loop {
@@ -141,20 +147,22 @@ impl<'a> ArrayParser<'a> {
     }
 
     /// The rest of a level of numbers and NULLs, which need no cell each.
-    fn numbers(&mut self, is_float: bool) -> Result<SQLDataCell> {
+    fn numbers(&mut self, kind: NumberKind) -> Result<SQLDataCell> {
         use bun_core::fmt::{parse_decimal, parse_f64};
         let mut values: Vec<JSValue> = Vec::new();
         loop {
-            values.push(match plain_number(self.rest, is_float) {
+            values.push(match plain_number(self.rest, kind) {
                 Some((number, rest @ [end, ..])) if *end == self.delimiter || *end == b'}' => {
                     self.rest = rest;
                     number
                 }
                 _ => match self.bare_text()? {
                     b"NULL" => JSValue::NULL,
-                    text if is_float => JSValue::js_double_number(JSValue::purify_nan(
-                        parse_f64(text).ok_or(AnyPostgresError::InvalidCharacter)?,
-                    )),
+                    text if kind == NumberKind::Float => {
+                        JSValue::js_double_number(JSValue::purify_nan(
+                            parse_f64(text).ok_or(AnyPostgresError::InvalidCharacter)?,
+                        ))
+                    }
                     text => JSValue::js_number_from_int32(
                         parse_decimal(text).ok_or(AnyPostgresError::InvalidCharacter)?,
                     ),
@@ -384,9 +392,9 @@ fn from_binary(tag: types::Tag, bytes: &[u8]) -> Result<SQLDataCell> {
             Ok(SQLDataCell::float8(f64::from_be_bytes(bytes)))
         }
         T::timestamp | T::timestamptz => {
-            if bytes.len() != 8 {
-                return Err(AnyPostgresError::InvalidBinaryData);
-            }
+            let bytes: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| AnyPostgresError::InvalidBinaryData)?;
             Ok(SQLDataCell::date(
                 crate::postgres::types::date::from_binary(bytes),
             ))
@@ -455,26 +463,16 @@ impl<'a> Putter<'a> {
     pub(crate) fn to_js(
         &mut self,
         array: JSValue,
-        structure: JSValue,
         flags: Flags,
-        result_mode: PostgresSQLQueryResultMode,
-        cached_structure: Option<&PostgresCachedStructure>,
+        shape: RowShape<'_>,
     ) -> Result<JSValue, AnyPostgresError> {
         // A short DataRow still has to match the Structure built from these fields.
         for (i, field) in self.fields.iter().enumerate().skip(self.list.len()) {
             self.list
                 .push(SQLDataCell::null_for_column(i as u32, &field.name_or_index));
         }
-        SQLDataCell::to_js_object(
-            self.global_object,
-            array,
-            structure,
-            &mut self.list,
-            flags,
-            result_mode as u8,
-            cached_structure,
-        )
-        .map_err(crate::jsc::js_error_to_postgres)
+        SQLDataCell::to_js_object(self.global_object, array, &mut self.list, flags, shape)
+            .map_err(crate::jsc::js_error_to_postgres)
     }
 
     fn put_impl<const IS_RAW: bool>(

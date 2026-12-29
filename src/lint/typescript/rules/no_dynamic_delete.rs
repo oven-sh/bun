@@ -42,15 +42,15 @@ impl Rule for NoDynamicDelete {
             return;
         };
         // ESLint has a `ChainExpression` around `a?.[b]`.
-        let is_acceptable = match cx.language().is_oxlint {
+        let is_acceptable = match cx.language().tool() {
             // It doesn't look inside parentheses: `delete (a[b])`.
-            true => operand.is_parenthesized() || oxlint_is_acceptable_index_expression(index),
-            false => is_acceptable_index_expression(index),
+            Tool::Oxlint => operand.is_parenthesized() || oxlint_is_acceptable_index_expression(index),
+            Tool::Eslint => is_acceptable_index_expression(index),
         };
         if operand.is_in_optional_chain() || is_acceptable {
             return;
         }
         // oxlint points at the `delete`.
-        cx.report(if cx.language().is_oxlint { expr } else { index }, DYNAMIC_DELETE);
+        cx.report(if cx.language().is_oxlint() { expr } else { index }, DYNAMIC_DELETE);
     }
 }

@@ -46,13 +46,11 @@ function run(field, listens) {
     });
     server.listen(0, "127.0.0.1", () => {
       const client = net.connect(server.address().port, "127.0.0.1");
-      const limit = setTimeout(() => client.destroy(), 500);
       client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
       send = () => client.write("hello");
       client.on("data", () => {});
       client.on("error", () => {});
       client.on("close", () => {
-        clearTimeout(limit);
         server.close();
         resolve(log.join(" | "));
       });

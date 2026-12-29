@@ -3,6 +3,8 @@
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_sys::StatFS as RawStatFS;
 
+use super::stat::StatsKind;
+
 macro_rules! define_statfs_type {
     ($name:ident, big = $big:expr) => {
         #[allow(non_snake_case)]
@@ -133,11 +135,10 @@ pub(crate) enum StatFS {
 
 impl StatFS {
     #[inline]
-    pub(crate) fn init(stat_: &RawStatFS, big: bool) -> StatFS {
-        if big {
-            StatFS::Big(StatFSBig::init(stat_))
-        } else {
-            StatFS::Small(StatFSSmall::init(stat_))
+    pub(crate) fn init(stat_: &RawStatFS, kind: StatsKind) -> StatFS {
+        match kind {
+            StatsKind::Big => StatFS::Big(StatFSBig::init(stat_)),
+            StatsKind::Small => StatFS::Small(StatFSSmall::init(stat_)),
         }
     }
 

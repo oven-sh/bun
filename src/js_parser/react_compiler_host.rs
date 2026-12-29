@@ -15,57 +15,74 @@ use crate::parser::UsedAs;
 #[derive(Clone, Copy)]
 pub(crate) struct ReactCompilerCandidate {
     pub(crate) prev_may_replace_body: bool,
-    /// The function is handed to the compiler once its body has been visited.
-    pub(crate) is_taken: bool,
+    /// `Some` if the function is handed to the compiler once its body has been visited.
+    pub(crate) taken: Option<Taken>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Taken {
     /// The binding that names it: its own declaration, or the `A` in `const A = () => {}`.
     pub(crate) binding: Option<js_ast::Ref>,
     pub(crate) in_react_hoc: bool,
     pub(crate) is_top_level: bool,
 }
 
-pub struct ReactCompilerHost<'p, 'a, const TS: bool, const SCAN_ONLY: bool> {
-    p: &'p mut P<'a, TS, SCAN_ONLY>,
+pub struct ReactCompilerHost<'p, 'a, 'log, const TS: bool> {
+    p: &'p mut P<'a, 'log, TS>,
 }
 
-impl<'p, 'a, const TS: bool, const SCAN_ONLY: bool> ReactCompilerHost<'p, 'a, TS, SCAN_ONLY> {
+impl<'p, 'a, 'log, const TS: bool> ReactCompilerHost<'p, 'a, 'log, TS> {
     #[inline]
-    pub(crate) fn new(p: &'p mut P<'a, TS, SCAN_ONLY>) -> Self {
+    pub(crate) fn new(p: &'p mut P<'a, 'log, TS>) -> Self {
         Self { p }
     }
 }
 
-impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
-    for ReactCompilerHost<'_, 'a, TS, SCAN_ONLY>
-{
-    fn symbols(&self) -> &[js_ast::Symbol] {
+impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, '_, TS> {
+    fn symbols(&self) -> &[js_ast::Symbol<'_>] {
         self.p.symbols.as_slice()
     }
-    fn module_scope(&self) -> &js_ast::Scope {
-        &self.p.module_scope
+    fn module_members(&self) -> &js_ast::scope::Members<'_> {
+        &self.p.module_scope().members
+    }
+    fn module_generated(&self) -> &[js_ast::Ref] {
+        &self.p.module_scope().generated
     }
     fn import_records(&self) -> &[js_ast::ImportRecord<'_>] {
         self.p.import_records.items()
     }
+    fn uses_own_name(&self) -> bool {
+        (self.p.react_compiler_own_name)
+            .is_some_and(|name| self.p.symbols[name.inner_index() as usize].use_count_estimate > 0)
+    }
+    fn cannot_be_props(&self, parameter: js_ast::Loc) -> bool {
+        self.p.react_compiler_non_props.contains(&parameter)
+    }
     fn is_module_level(&self, ref_: js_ast::Ref) -> bool {
+        // Declared in the scope of the arguments, but not by anything that the compiler replaces.
+        if self.p.react_compiler_own_name == Some(ref_) {
+            return true;
+        }
         let Some(symbol) = self.p.symbols.get(ref_.inner_index() as usize) else {
             return false;
         };
-        let name = symbol.original_name.slice();
+        let name = symbol.original_name;
         // `current_scope` is the body of the function being compiled, and its parent holds the arguments.
-        let mut outer = self.p.current_scope().parent.and_then(|args| args.parent);
-        while let Some(scope) = outer {
-            if (scope.members.get(name)).is_some_and(|member| member.ref_ == ref_) {
-                return true;
-            }
-            outer = scope.parent;
-        }
-        false
+        self.p.open_scopes().skip(2).any(|scope| {
+            scope
+                .members
+                .get(name)
+                .is_some_and(|member| member.ref_ == ref_)
+        })
     }
     fn namespace_of_import_item(&self, item: js_ast::Ref) -> Option<js_ast::Ref> {
         let symbol = self.p.symbols.get(item.inner_index() as usize)?;
-        let name = symbol.original_name.slice();
+        let name = symbol.original_name;
         let mut all = self.p.import_items_for_namespace.iter();
         all.find_map(|(namespace, items)| (items.get(name)?.ref_ == item).then_some(*namespace))
+    }
+    fn is_import_item(&self, ref_: js_ast::Ref) -> bool {
+        self.p.is_import_item.contains(ref_)
     }
     fn is_raw_template(&self, ref_: js_ast::Ref) -> bool {
         self.p.runtime_imports.at(b"__rawTemplate") == Some(ref_)
@@ -78,7 +95,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         self.p.load_name_from_ref(ref_)
     }
 
-    fn scope_for_loc(&self, _loc: bun_ast::Loc) -> Option<&js_ast::Scope> {
+    fn members_for_loc(&self, _loc: bun_ast::Loc) -> Option<&js_ast::scope::Members<'_>> {
         // Post-visit, identifier refs are already resolved; lowering's
         // inline name→symbol resolution is unused.
         None
@@ -127,7 +144,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
                     loc: bun_ast::Loc::EMPTY,
                     ref_: new_ref,
                 };
-                p.is_import_item.insert(new_ref, ());
+                p.is_import_item.insert(new_ref);
                 p.jsx_imports.set(kind, loc_ref);
                 new_ref
             }
@@ -147,7 +164,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         let name = p.arena.alloc_slice_copy(name);
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Other, name);
         // current_scope is the FunctionBody of the function being compiled.
-        VecExt::append(&mut p.current_scope_mut().generated, ref_);
+        VecExt::append(&mut p.current_scope.generated, ref_);
         ref_
     }
 
@@ -156,7 +173,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         let name = p.arena.alloc_slice_copy(name);
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Import, name);
         VecExt::append(&mut p.module_scope_mut().generated, ref_);
-        p.is_import_item.insert(ref_, ());
+        p.is_import_item.insert(ref_);
         ref_
     }
 
@@ -175,7 +192,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
         let name = p.arena.alloc_slice_copy(name);
         // current_scope is the component's FunctionBody here; find_symbol walks
         // up to module scope.
-        p.find_symbol(bun_ast::Loc::EMPTY, name).expect("oom").r#ref
+        p.find_symbol(bun_ast::Loc::EMPTY, name).r#ref
     }
 
     fn record_usage(&mut self, ref_: js_ast::Ref) {
@@ -205,28 +222,30 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
     }
 }
 
-impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, TS, SCAN_ONLY> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Drops the replaced body's symbols, or the renamer prints a new local `count` as `count2`.
     pub(crate) fn drop_symbols_of_replaced_function(&mut self, name: Option<js_ast::Ref>) {
-        let mut body = self.current_scope;
+        let body = &mut *self.current_scope;
         debug_assert!(body.kind == js_ast::scope::Kind::FunctionBody);
-        body.members = js_ast::scope::Members::EMPTY;
+        body.members = js_ast::scope::Members::Empty;
         body.children.clear();
-        if let Some(mut args) = body.parent {
+        // See `guard_against_hoisting`
+        body.generated.retain(|it| {
+            self.symbols[it.inner_index() as usize].kind != js_ast::symbol::Kind::HoistedFunction
+        });
+        if let Some(args) = self.outer_scopes.last_mut() {
             debug_assert!(args.kind == js_ast::scope::Kind::FunctionArgs);
             // Still printed: `arguments`, and `name` when a function expression declares it here.
-            let mut kept = js_ast::scope::Members::EMPTY;
+            let mut kept = js_ast::scope::Members::Empty;
             for (key, member) in args.members.iter() {
                 let kind = self.symbols[member.ref_.inner_index() as usize].kind;
                 if kind == js_ast::symbol::Kind::Arguments || Some(member.ref_) == name {
-                    // SAFETY: `put` stores `key` by reference, so it has to
-                    // outlive `args`. It is already the key of a member of
-                    // `args`, stored under the same contract.
-                    unsafe { kept.put(key, *member) };
+                    kept.put(key, *member);
                 }
             }
             args.members = kept;
-            args.children.retain(|child| *child == body);
+            args.children.retain(Option::is_none);
+            args.next_child = 1;
         }
     }
 
@@ -247,14 +266,14 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, TS, SCAN_ONLY> {
         let prev_may_replace_body = self.react_compiler_may_replace_body;
         let binding = (self.react_compiler_candidate_name.take()).filter(|r| r.is_valid());
         let in_react_hoc = core::mem::take(&mut self.react_compiler_in_react_hoc);
-        let mut is_taken = false;
+        let mut taken = None;
         if !is_method
             && !prev_may_replace_body
             && self.enclosing_class_keyword.len == 0
             && let Some(rc) = self.react_compiler.take()
         {
             let name = binding.map(|r| self.load_name_from_ref(r));
-            is_taken = rc.may_compile(
+            let may_compile = rc.may_compile(
                 &ReactCompilerHost::new(self),
                 name,
                 in_react_hoc,
@@ -264,15 +283,17 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, TS, SCAN_ONLY> {
                 has_rest_arg,
                 body,
             );
-            self.react_compiler_may_replace_body = is_taken;
+            self.react_compiler_may_replace_body = may_compile;
             self.react_compiler = Some(rc);
+            taken = may_compile.then_some(Taken {
+                binding,
+                in_react_hoc,
+                is_top_level,
+            });
         }
         ReactCompilerCandidate {
             prev_may_replace_body,
-            is_taken,
-            binding,
-            in_react_hoc,
-            is_top_level,
+            taken,
         }
     }
 
@@ -292,6 +313,79 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, TS, SCAN_ONLY> {
                 .then_some(true)
             }
             _ => None,
+        }
+    }
+
+    /// Skips the type of a parameter, and notes it for the React Compiler if props can't have that type.
+    pub(crate) fn skip_parameter_type(
+        &mut self,
+        parameter: js_ast::Loc,
+    ) -> Result<(), crate::Error> {
+        if self.options.features.react_compiler.is_enabled() {
+            let before = self.lexer.snapshot();
+            // A syntax error is reported when the type is read again below.
+            self.lexer.is_log_disabled = true;
+            if matches!(self.scan_non_props_type(), Ok(true)) {
+                self.react_compiler_non_props.push(parameter);
+            }
+            self.lexer.restore(&before);
+        }
+        self.skip_type_script_type(js_ast::op::Level::Lowest)
+    }
+
+    /// Whether the type is a primitive, a literal, an array, a tuple or a function, which
+    /// babel-plugin-react-compiler's `isValidPropsAnnotation` rejects. May stop in the middle of the type.
+    fn scan_non_props_type(&mut self) -> Result<bool, crate::Error> {
+        use crate::lexer::T;
+        use crate::typescript::{SkipTypeOptions, SkipTypeOptionsBitset};
+        use js_ast::op::Level;
+
+        let mut is_non_props = match self.lexer.token {
+            T::TIdentifier => matches!(
+                self.lexer.identifier,
+                b"abstract" | b"bigint" | b"boolean" | b"never" | b"number" | b"string" | b"symbol"
+            ),
+            T::TStringLiteral
+            | T::TNoSubstitutionTemplateLiteral
+            | T::TTemplateHead
+            | T::TNumericLiteral
+            | T::TBigIntegerLiteral
+            | T::TMinus
+            | T::TTrue
+            | T::TFalse
+            | T::TOpenBracket
+            | T::TLessThan
+            | T::TNew => true,
+            T::TOpenParen => {
+                let before = self.lexer.snapshot();
+                let is_function = self.try_skip_type_script_arrow_args_with_backtracking()?;
+                self.lexer.restore(&before);
+                is_function
+            }
+            _ => false,
+        };
+        let head = SkipTypeOptionsBitset::only(SkipTypeOptions::StopBeforeSuffix);
+        self.skip_type_script_type_with_opts::<false>(Level::Lowest, head, None)?;
+        loop {
+            match self.lexer.token {
+                T::TDot => {
+                    self.lexer.next()?;
+                    self.lexer.next()?;
+                    let _ = self.skip_type_script_type_arguments::<{ crate::parser::TypeArgumentsIn::Type }>()?;
+                    is_non_props = false;
+                }
+                T::TOpenBracket => {
+                    self.lexer.next()?;
+                    is_non_props = self.lexer.token == T::TCloseBracket;
+                    if !is_non_props {
+                        self.skip_type_script_type(Level::Lowest)?;
+                    }
+                    self.lexer.expect(T::TCloseBracket)?;
+                }
+                T::TComma | T::TCloseParen => return Ok(is_non_props),
+                // A union, an intersection, a conditional type, or a default value, which hides the type from Babel.
+                _ => return Ok(false),
+            }
         }
     }
 

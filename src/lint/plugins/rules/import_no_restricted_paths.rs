@@ -201,7 +201,7 @@ impl Rule for NoRestrictedPaths {
         let cwd = modules.cwd();
         let systems = Systems { esmodule: true, commonjs: true, amd: false };
         for visited in module_visitor::visit(file, systems) {
-            let Resolved::File(found) = resolvers.resolve(file, visited.specifier, visited.is_require) else {
+            let Resolved::File(found) = resolvers.resolve(file, visited.specifier, visited.module_system) else {
                 continue;
             };
             let report = |message: &'static Message| cx.report(visited.source, message).data("importPath", visited.specifier);

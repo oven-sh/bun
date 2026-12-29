@@ -13,7 +13,7 @@ use crate::generated_bindgen::scope_functions::{
 use crate::test_runner::bun_test::{self, BaseScopeCfg, BunTest, Calling, Collection, Flavor};
 use crate::test_runner::bun_test::js_fns::{GenericHookTag, Signature, create_hook};
 use crate::test_runner::test_context;
-use crate::test_runner::test_context_fixtures::TestFixtures;
+use crate::test_runner::test_context_fixtures::{FixtureMethod, TestFixtures};
 use crate::test_runner::test_context_parameter::{ContextParameter, SharedContextParameter, TEXT_LEFT_OUT};
 use crate::test_runner::jest;
 
@@ -154,7 +154,8 @@ impl ScopeFunctions {
         value: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let fixtures = self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], "test.extend()", false)?;
+        let fixtures =
+            self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Extend)?;
         let cfg = BaseScopeCfg { flavor: Flavor::Vitest, ..Default::default() };
         create_bound(global, ScopeFunctions { fixtures, ..ScopeFunctions::new(Mode::Test, cfg) }, "test")
     }
@@ -172,7 +173,7 @@ impl ScopeFunctions {
                 "test.override() can only be called on a function that test.extend() returned"
             )));
         }
-        self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], "test.override()", true)?;
+        self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Override)?;
         Ok(js::bound_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED))
     }
 
@@ -181,21 +182,21 @@ impl ScopeFunctions {
         &self,
         global: &JSGlobalObject,
         arguments: [JSValue; 3],
-        signature: &'static str,
-        is_override: bool,
+        method: FixtureMethod,
     ) -> JsResult<JSValue> {
+        let signature = method.signature();
         if self.mode == Mode::Describe {
             return Err(global.throw(format_args!("{} cannot be called on {}", signature, self)));
         }
         let buntest = bun_test::clone_active_strong();
         let collecting = buntest.as_deref().filter(|buntest| buntest.phase.get() == bun_test::Phase::Collection);
-        if is_override && buntest.is_some() && collecting.is_none() {
+        if method == FixtureMethod::Override && buntest.is_some() && collecting.is_none() {
             return Err(global.throw(format_args!(
                 "Cannot call {} inside a test. Call it inside describe() instead.",
                 signature
             )));
         }
-        TestFixtures::define(global, arguments, signature, self.fixtures, collecting, is_override)
+        TestFixtures::define(global, arguments, method, self.fixtures, collecting)
     }
 
     fn hook(&self, global: &JSGlobalObject, tag: GenericHookTag) -> JsResult<JSValue> {
@@ -536,23 +537,16 @@ impl ScopeFunctions {
         let vm = global.bun_vm();
         let mut test_id_for_debugger: i32 = 0;
         if let Some(debugger) = vm.debugger.get() {
-            if debugger.test_reporter_agent.is_enabled() {
-                debugger.test_reporter_agent.next_test_id.update(|n| n + 1);
-                let id = debugger.test_reporter_agent.next_test_id.get();
-                let name = StringView::from_bytes(description.unwrap_or(b"(unnamed)"));
-                let parent_id = match bun_test.active_scope().base.test_id_for_debugger.get() {
-                    0 => -1,
-                    parent_id => parent_id,
-                };
-                debugger.test_reporter_agent.report_test_found(
-                    id,
-                    &name,
-                    match self.mode {
-                        Mode::Describe => TestReporterKind::Describe,
-                        Mode::Test => TestReporterKind::Test,
-                    },
-                    parent_id,
-                );
+            let name = description.unwrap_or(b"(unnamed)");
+            let parent_id = match bun_test.active_scope().base.test_id_for_debugger.get() {
+                0 => -1,
+                parent_id => parent_id,
+            };
+            let kind = match self.mode {
+                Mode::Describe => TestReporterKind::Describe,
+                Mode::Test => TestReporterKind::Test,
+            };
+            if let Some(id) = debugger.test_reporter_agent.report_test_found(name, kind, parent_id) {
                 test_id_for_debugger = id;
             }
         }
@@ -581,7 +575,7 @@ impl ScopeFunctions {
                     InheritedOptions { shuffle: options.inherited.shuffle, ..bun_test.active_scope().inherited }
                 };
                 let new_scope = bun_test.append_describe(description, base, inherited);
-                Collection::enqueue_describe_callback(bun_test, new_scope, callback)?;
+                Collection::enqueue_describe_callback(bun_test, new_scope, callback);
             }
             Mode::Test => {
                 // check for filter match
@@ -950,7 +944,7 @@ pub(crate) fn parse_arguments<'a>(
                 }
             };
             if let Some(repeats) = options.repeats {
-                if !is_vitest && result.options.retry.is_some() && result.options.retry.unwrap() != 0 {
+                if !is_vitest && result.options.retry.is_some_and(|retry| retry != 0) {
                     return Err(global.throw(format_args!("{}(): Cannot set both retry and repeats", signature)));
                 }
                 repeats_option = Some(repeats as u32);

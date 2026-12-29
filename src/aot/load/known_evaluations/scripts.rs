@@ -2,6 +2,7 @@ use bun_sema::atom::{Atom, Interner, NAME_IN_GLOBAL_SCOPE, known};
 use bun_sema::hir::{
     ExprId, ExprKind, FileBuilder, FnBody, FnId, FnKind, IdList, PatKind, StmtId, StmtKind,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashSet;
 
 use crate::engine::describe_regexp_syntax_error;
@@ -49,7 +50,7 @@ impl Script {
                 functions.push((file[nested].start, end));
             }
         }
-        functions.sort_unstable_by_key(|it| (it.0, std::cmp::Reverse(it.1)));
+        functions.sort_by_number(|it| (it.0, std::cmp::Reverse(it.1)));
         let mut end = 0;
         functions.retain(|it| {
             let is_outermost = it.0 >= end;

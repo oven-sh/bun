@@ -1,5 +1,5 @@
 use crate::bun_schema::api as Api;
-use bun_alloc::{AllocError, Arena};
+use bun_alloc::Arena;
 use bun_ast::Expr;
 use bun_core::ZStr;
 use bun_core::{Global, Output, env_var};
@@ -288,7 +288,7 @@ impl Options {
     /// `pm.lockfile` can disjointly borrow `pm.options` instead of needing the
     /// whole `&PackageManager`.
     pub fn scope_for_package_name(&self, name: &[u8]) -> &Npm::registry::Scope {
-        if name.is_empty() || name[0] != b'@' {
+        if name.first() != Some(&b'@') {
             return &self.scope;
         }
         let scope_name = Npm::registry::Scope::get_name(name);
@@ -425,24 +425,19 @@ impl Options {
 
     /// Applies the `publishConfig` of the package that's being published. Command-line flags take
     /// precedence.
-    pub fn apply_publish_config(
-        &mut self,
-        package_json: &Expr,
-        bump: &Arena,
-        package_name: &[u8],
-    ) -> Result<(), AllocError> {
+    pub fn apply_publish_config(&mut self, package_json: &Expr, bump: &Arena, package_name: &[u8]) {
         let Some(config) = package_json.get(b"publishConfig") else {
-            return Ok(());
+            return;
         };
 
         if self.publish_config.tag.is_empty() {
-            if let Some(tag) = config.get_string_cloned(bump, b"tag")? {
+            if let Some(tag) = config.get_string_cloned(bump, b"tag") {
                 self.publish_config.tag = leak_static(tag);
             }
         }
 
         if self.publish_config.access.is_none() {
-            if let Some(access) = config.get_string_cloned(bump, b"access")? {
+            if let Some(access) = config.get_string_cloned(bump, b"access") {
                 self.publish_config.access = Some(Access::from_str(access).unwrap_or_else(|| {
                     Output::err_generic("invalid `access` value: '{}'", (bstr::BStr::new(access),));
                     Global::crash();
@@ -453,7 +448,7 @@ impl Options {
         // Like in npm, `registry` only replaces the default registry, and `@scope:registry` only
         // the scope's.
         if !self.registry_from_command_line {
-            if let Some(url) = publish_config_registry(&config, bump, b"registry")? {
+            if let Some(url) = publish_config_registry(&config, bump, b"registry") {
                 self.scope = self.scope_for_publish_config(b"", &self.scope, url);
                 self.did_override_default_scope =
                     self.scope.url_hash != *Npm::registry::DEFAULT_URL_HASH;
@@ -463,15 +458,13 @@ impl Options {
         if package_name.starts_with(b"@") {
             let scope_name = Npm::registry::Scope::get_name(package_name);
             let key = [b"@".as_slice(), scope_name, b":registry"].concat();
-            if let Some(url) = publish_config_registry(&config, bump, &key)? {
+            if let Some(url) = publish_config_registry(&config, bump, &key) {
                 let current = self.scope_for_package_name(package_name);
                 let scope = self.scope_for_publish_config(scope_name, current, url);
                 self.registries
-                    .put(Npm::registry::Scope::hash(scope_name), scope)?;
+                    .put(Npm::registry::Scope::hash(scope_name), scope);
             }
         }
-
-        Ok(())
     }
 
     /// Returns the name of the setting that turns provenance on, or `None` if provenance is off. As
@@ -520,18 +513,17 @@ impl Options {
         }
     }
 
-    pub fn set_publish_target(&mut self, target: &PublishTarget) -> Result<(), AllocError> {
+    pub fn set_publish_target(&mut self, target: &PublishTarget) {
         self.publish_config = target.publish_config;
         self.scope = target.default_scope.clone();
         self.did_override_default_scope = target.did_override_default_scope;
         match &target.package_scope {
-            Some((hash, Some(scope))) => self.registries.put(*hash, scope.clone())?,
+            Some((hash, Some(scope))) => self.registries.put(*hash, scope.clone()),
             Some((hash, None)) => {
                 self.registries.remove(hash);
             }
             None => {}
         }
-        Ok(())
     }
 }
 
@@ -547,16 +539,10 @@ pub struct PublishTarget {
 
 /// Returns `publishConfig[key]` as an http(s) URL. Any other value is an error, so that nothing is
 /// published to the wrong place.
-fn publish_config_registry<'b>(
-    config: &Expr,
-    bump: &'b Arena,
-    key: &[u8],
-) -> Result<Option<&'b [u8]>, AllocError> {
-    let Some(value) = config.get(key) else {
-        return Ok(None);
-    };
-    match value.as_string_cloned(bump)? {
-        Some(url) if url.starts_with(b"https://") || url.starts_with(b"http://") => Ok(Some(url)),
+fn publish_config_registry<'b>(config: &Expr, bump: &'b Arena, key: &[u8]) -> Option<&'b [u8]> {
+    let value = config.get(key)?;
+    match value.as_string_cloned(bump) {
+        Some(url) if url.starts_with(b"https://") || url.starts_with(b"http://") => Some(url),
         not_a_url => {
             let got = not_a_url.map_or_else(String::new, |v| {
                 let v = bun_core::fmt::redacted_npm_url(v).to_string();
@@ -699,12 +685,9 @@ pub(crate) fn expand_home(path: &[u8]) -> Box<[u8]> {
 impl Options {
     pub(crate) fn load(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         env: &mut DotEnvLoader,
         cli: &CommandLineArguments,
-        // Every access below is a read of `config.*`; no field is ever written.
-        // Taking `&` (not `&mut`) keeps provenance coherent with the bundler/
-        // resolver storage (`Option<NonNull<api::BunInstall>>`).
         bun_install_ref: Option<&Api::BunInstall>,
         // The `.npmrc` for runtime auto-install. Only the registries and their credentials are read
         // from it.
@@ -766,7 +749,7 @@ impl Options {
                     self.registries.put(
                         Npm::registry::Scope::hash(name),
                         Npm::registry::Scope::from_api(name, registry.clone(), Some(&mut *env))?,
-                    )?;
+                    );
                 }
             }
 
@@ -831,11 +814,6 @@ impl Options {
 
             if config.disable_manifest_cache.unwrap_or(false) {
                 self.enable.set(Enable::MANIFEST_CACHE, false);
-            }
-
-            if config.force.unwrap_or(false) {
-                self.enable.set(Enable::MANIFEST_CACHE_CONTROL, false);
-                self.enable.set(Enable::FORCE_INSTALL, true);
             }
 
             if config.save_yarn_lockfile.unwrap_or(false) {
@@ -988,7 +966,7 @@ impl Options {
             self.registries.put(
                 Npm::registry::Scope::hash(name),
                 Npm::registry::Scope::from_api(name, registry, Some(&mut *env))?,
-            )?;
+            );
         }
 
         {
@@ -1156,7 +1134,7 @@ impl Options {
             cli.log_level
         };
         if cli.log_level.is_silent() {
-            log.level = bun_ast::Level::Err;
+            log.level.set(bun_ast::Level::Err);
             bun_ast::DEFAULT_LOG_LEVEL.store(bun_ast::Level::Err);
         }
         // SAFETY: main-thread CLI option load — single writer.

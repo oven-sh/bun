@@ -265,9 +265,7 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => ({ contents:
     },
     plugins: [replace({ "a.cjs": `exports.partial = true; throw new Error("thrown by the text of the plugin");` })],
     options: entry("main.cjs"),
-    prints: `thrown by the text of the plugin {"partial":true}\n`,
-    // A module that threw throws the same error when it is required again.
-    differs: { stdout: "thrown by the text of the plugin again: thrown by the text of the plugin\n" },
+    prints: "thrown by the text of the plugin again: thrown by the text of the plugin\n",
   },
   "the __esModule marker is that of the text of the plugin": {
     files: {
@@ -357,7 +355,8 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => ({ contents:
     differs: {
       stdout: "one.cjs from the plugin\ntwo.cjs from the plugin\n",
       told: ["one", "two"].map(
-        name => `onLoad path="<folder>/mods/${name}.cjs" namespace="file" loader="js" defer=function side="server"`,
+        name =>
+          `onLoad path="<folder>/mods/${name}.cjs" namespace="file" loader="js" defer=function side="server" suffix="" pluginData=undefined`,
       ),
     },
   },

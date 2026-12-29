@@ -7,7 +7,7 @@
 // JSDOMOperation.h #defines createNotEnoughArgumentsError → our wrapper.
 // Suspend it here so the wrapper can call the real JSC function, then
 // restore it — under unified builds the suspended macro would otherwise
-// leak into later siblings (JSDOMURL.cpp etc.) and they'd silently lose
+// leak into later siblings and they'd silently lose
 // the ERR_MISSING_ARGS code on the thrown error.
 #pragma push_macro("createNotEnoughArgumentsError")
 #undef createNotEnoughArgumentsError

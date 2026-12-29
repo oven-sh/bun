@@ -18,6 +18,8 @@ const holders = [
   "crypto",
   "navigator",
   "performance",
+  "PerformanceObserver",
+  "AbortSignal",
   "console",
   "Reflect",
   "Atomics",
@@ -28,7 +30,8 @@ const holders = [
 // The names of the holders and of their members are only known at run time, so nothing counts as used.
 const readsEveryKey = `for (const name of process.argv.slice(2)) {
   const holder = name === "globalThis" ? globalThis : globalThis[name];
-  for (const key of Reflect.ownKeys(holder)) {
+  const inherited = name === "performance" ? Reflect.ownKeys(Object.getPrototypeOf(holder)) : [];
+  for (const key of [...Reflect.ownKeys(holder), ...inherited]) {
     let answer;
     try {
       const value = holder[key];

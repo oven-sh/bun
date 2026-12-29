@@ -10,7 +10,7 @@
 # Here a call comes between the step and the read, and it deletes that very name. So the check tests the object itself and fails, and the read is done as written: it returns undefined.
 # Fault injection, testing=AssumeEnumeratorCurrent: the check relies on the step even though other code has run.
 # No run with the fault alone is stored, because the read would take the cleared slot of the deleted name for a value.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the read checks the object's structure and order word against the enumerator's.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the read checks the object's structure and order word against the enumerator's.
 # If they differ, the process crashes with a named error.
 # RUN(TAKEN): walk f1:Body mechanisms=all
 # TAKEN-NOT: IsEnumeratorCurrent {{*}}, {{*}}, {{*}}, {{*}} traits

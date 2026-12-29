@@ -40,7 +40,7 @@ impl ImportEdges {
                 let ModuleRef::File(target) = request.target else {
                     continue;
                 };
-                if request.kind != ModuleRequestKind::Import {
+                if request.kind() != ModuleRequestKind::Import {
                     continue;
                 }
                 let is_dropped = !keeps(ModuleRef::File(importer), request);
@@ -178,7 +178,7 @@ impl ModuleGraph {
         let is_alive = |file: FileId| left_out_files.binary_search(&file).is_err();
         let is_requested = |importer: FileId, module: ModuleRef| {
             self.requests(importer).iter().any(|request| {
-                request.kind == ModuleRequestKind::Import
+                request.kind() == ModuleRequestKind::Import
                     && request.target == module
                     && keeps(ModuleRef::File(importer), request)
             })
@@ -206,7 +206,7 @@ impl ModuleGraph {
         for &importer in self.record_files() {
             for request in self.requests(importer) {
                 if let Some(&index) = index_by_module.get(&request.target)
-                    && request.kind == ModuleRequestKind::Import
+                    && request.kind() == ModuleRequestKind::Import
                     && keeps(ModuleRef::File(importer), request)
                 {
                     requesters[index as usize].push(importer);

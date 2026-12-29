@@ -64,11 +64,14 @@ impl FormatCommand {
             )
         {
             let only_unprinted = flag.as_bytes().starts_with(b"--debug-unprinted-comments");
-            let is_oxfmt = flag.as_bytes().ends_with(b"-oxfmt");
+            let flavor = match flag.as_bytes().ends_with(b"-oxfmt") {
+                true => bun_lint_driver::fmt::FormatFlavor::Oxfmt,
+                false => bun_lint_driver::fmt::FormatFlavor::Prettier,
+            };
             for file in files {
                 let path = file.as_bytes();
                 let listed = bun_format_conformance::read_file(path).and_then(|text| {
-                    bun_lint_driver::fmt::debug_comments(path, &text, only_unprinted, is_oxfmt)
+                    bun_lint_driver::fmt::debug_comments(path, &text, only_unprinted, flavor)
                 });
                 let listed = listed.unwrap_or_else(|| b"REFUSED\n".to_vec());
                 let out = [directory.as_bytes(), b"/", path, b".txt"].concat();
@@ -128,15 +131,16 @@ impl FormatCommand {
             Global::exit(0);
         }
         let cwd = options.cwd.clone();
-        run_and_exit(b"fmt", cwd.as_deref(), |environment| {
+        run_and_exit(b"fmt", cwd.as_deref(), |environment, js_engine| {
             let mut defaults = None;
             read_bunfigs(
                 ctx,
+                js_engine,
                 Tag::FormatCommand,
                 b"fmt",
-                &mut |file, path, is_from_flag| {
+                &mut |file, path, origin| {
                     let section = bun_lint_driver::bunfig::format(file)?;
-                    defaults = section.map(|it| it.from_bunfig_at(path, is_from_flag));
+                    defaults = section.map(|it| it.from_bunfig_at(path, origin));
                     Ok(match defaults {
                         Some(_) => Above::Unwanted,
                         None => Above::Needed,

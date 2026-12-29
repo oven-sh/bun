@@ -20,6 +20,7 @@ pub(crate) struct ShellCondExprStatTask {
     /// `run_from_thread_pool` can
     /// `statat` without touching the interpreter off-thread.
     pub cwd_fd: bun_sys::Fd,
+    pub is_wanted: fn(bun_sys::Mode) -> bool,
 }
 
 /// Error result of a glob-expansion task.
@@ -45,7 +46,7 @@ impl ShellWork for ShellGlobTask {
             Err(e) => self.err = Some(ShellGlobErr::Unknown(e)),
         }
     }
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         crate::shell::states::expansion::Expansion::on_glob_walk_done(
             interp,
             self.expansion,

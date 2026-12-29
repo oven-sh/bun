@@ -7,10 +7,10 @@
 // CHECK-NEXT: Branch [[isEval]] -> taken [[known]](), notTaken [[ordinary]](| 0)
 // CHECK: [[known]]():
 // CHECK-NEXT: CheckEvaluation
-// CHECK-NEXT: Jump -> next [[join]]([[c]])
+// CHECK-NEXT: Return [[c]]
 // CHECK: [[ordinary]]([[other]]):
 // CHECK: [[returned]] = Call [[other]],
-// CHECK: Jump -> next [[join]]([[returned]])
+// CHECK: ReturnCall [[returned]]
 
 // RUN(NONE): lower
 // NONE-NOT: DirectEval

@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use std::io::Write as _;
 
 use crate::bindgen::{JsLocal, JsScope};
 use crate::bun_string_jsc;
@@ -30,25 +29,19 @@ impl BuildMessage {
     pub fn get_notes(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         JSValue::create_array_from_iter(global, self.msg.notes.iter(), |note| {
-            BuildMessage::create(
+            Ok(BuildMessage::create(
                 global,
                 bun_ast::Msg {
                     data: note.clone(),
                     kind: bun_ast::Kind::Note,
                     ..Default::default()
                 },
-            )
+            ))
         })
     }
 
     pub(crate) fn to_string_fn(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "BuildMessage: {}",
-            bstr::BStr::new(&self.msg.data.text)
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("BuildMessage: {}", bstr::BStr::new(&self.msg.data.text)).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 
@@ -56,14 +49,14 @@ impl BuildMessage {
         global: &JSGlobalObject,
         msg: bun_ast::Msg,
         // resolve_result: *const Resolver.Result,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let build_error = BuildMessage {
             msg,
             // resolve_result: resolve_result.*,
             logged: Cell::new(false),
         };
 
-        Ok(build_error.to_js(global))
+        build_error.to_js(global)
     }
 
     pub fn to_string(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {

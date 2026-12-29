@@ -525,7 +525,7 @@ const query = db.query("INSERT INTO test (value) VALUES ($value)");
 
 try {
   query.run({ $value: BigInt(Number.MAX_SAFE_INTEGER) ** 2n });
-} catch (e) {
+} catch (e: any) {
   console.log(e.message);
 }
 ```

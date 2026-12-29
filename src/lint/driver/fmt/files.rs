@@ -3,8 +3,8 @@
 
 use super::Finished;
 use super::cli::Options;
-use super::config::{Configs, Flavor, Scope, oxc_glob, prettier_glob};
-use crate::gitignore::{self, Chain, GitIgnores};
+use super::config::{Configs, Conventions, Scope, oxc_glob, prettier_glob};
+use crate::gitignore::{self, Chain, GitIgnores, IgnoreSyntax, Like};
 use crate::run::{Fatal, Pool};
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
 use crate::{fs, paths};
@@ -12,6 +12,7 @@ use bun_collections::index_sort;
 use bun_core::strings;
 use bun_lint::glob::Picomatch;
 use bun_lint::linter::config::glob_error;
+use bun_lint::paths::PathKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_threading::Guarded;
 use std::cell::LazyCell;
@@ -487,12 +488,10 @@ pub(crate) struct Ignored {
 }
 
 impl Ignored {
-    /// `is_native` is [`Configs::is_native`].
     pub(crate) fn new(
         options: &Options,
         cwd: &[u8],
-        flavor: Flavor,
-        is_native: bool,
+        conventions: Conventions,
     ) -> Result<Ignored, Fatal> {
         let mut directories: Vec<&[u8]> = vec![b".git", b".sl", b".svn", b".hg", b".jj"];
         if !options.with_node_modules {
@@ -500,15 +499,19 @@ impl Ignored {
         }
         // Prettier only reads the working directory's `.gitignore`, so a project with a Prettier config gets only that
         // one.
-        let follows_git = is_native && options.ignore_path.is_none();
+        let follows_git = conventions == Conventions::Native && options.ignore_path.is_none();
         // oxfmt reads every `.gitignore` along the way, as Git does.
-        let default: &[Vec<u8>] = match flavor {
-            Flavor::Prettier if !follows_git => {
+        let default: &[Vec<u8>] = match conventions {
+            Conventions::Native | Conventions::Prettier if !follows_git => {
                 &[b".gitignore".to_vec(), b".prettierignore".to_vec()]
             }
             _ => &[b".prettierignore".to_vec()],
         };
-        let is_oxfmt = flavor == Flavor::Oxfmt;
+        let is_oxfmt = conventions == Conventions::Oxfmt;
+        let syntax = match conventions {
+            Conventions::Native | Conventions::Prettier => IgnoreSyntax::Prettier,
+            Conventions::Oxfmt => IgnoreSyntax::Oxc,
+        };
         // Prettier doesn't read `info/exclude`. It's chained to `.gitignore`, the first of `default`, which Git checks
         // before it.
         let cannot_read = |file: &[u8], error: &bun_sys::Error| {
@@ -540,9 +543,9 @@ impl Ignored {
             match options.pipes.read(&file) {
                 Ok(text) => files.extend(
                     match gitignore::root_of_exclude_file(&file, cwd) {
-                        Some(root) => gitignore::with_excludes(None, &root, &text, is_oxfmt),
+                        Some(root) => gitignore::with_excludes(None, &root, &text, syntax),
                         None => {
-                            gitignore::with_text(excludes, paths::dirname(&file), &text, is_oxfmt)
+                            gitignore::with_text(excludes, paths::dirname(&file), &text, syntax)
                         }
                     }
                     .map(Some),
@@ -562,7 +565,7 @@ impl Ignored {
         ] {
             if !lines.is_empty() {
                 let lines = lines.join(&b"\n"[..]);
-                files.extend(gitignore::with_text(None, start, &lines, is_oxfmt).map(Some));
+                files.extend(gitignore::with_text(None, start, &lines, syntax).map(Some));
             }
         }
         Ok(Ignored {
@@ -593,15 +596,15 @@ impl Ignored {
     }
 
     /// True for entries that `fast-glob` never visits.
-    fn is_never_visited(&self, path: &[u8], name: &[u8], is_directory: bool) -> bool {
-        (is_directory && self.directories.contains(&name)) || self.is_negated(path)
+    fn is_never_visited(&self, path: &[u8], name: &[u8], kind: PathKind) -> bool {
+        (kind == PathKind::Directory && self.directories.contains(&name)) || self.is_negated(path)
     }
 
     /// True if an ignore file matches an entry reached by walking its parent directories, none of which is ignored.
-    fn ignores_entry(&self, path: &[u8], is_directory: bool) -> bool {
+    fn ignores_entry(&self, path: &[u8], kind: PathKind) -> bool {
         self.files
             .iter()
-            .any(|chain| gitignore::is_ignored_in_search(chain, path, is_directory))
+            .any(|chain| gitignore::is_ignored_in_search(chain, path, kind))
     }
 
     /// Returns Git's ignore files that apply in `directory`, or `None` if they aren't read.
@@ -704,7 +707,7 @@ fn search(
             true => Arc::clone(&directory.above),
             false => configs.for_listed_directory(
                 &directory.path,
-                entries.iter().map(|it| (&it.name[..], it.is_directory)),
+                &entries,
                 &directory.above,
                 await_turn,
             )?,
@@ -721,26 +724,24 @@ fn search(
         }
         let (mut files, mut directories, mut now) = (Vec::new(), Vec::new(), Vec::new());
         // Links are neither followed nor formatted.
-        for entry in entries.iter().filter(|it| !it.is_link) {
-            let path = paths::join(&directory.path, &entry.name);
-            if ignored.is_never_visited(&path, &entry.name, entry.is_directory) {
+        for entry in entries.iter().filter(|it| it.kind != fs::LinkKind::Link) {
+            let (path, kind) = (paths::join(&directory.path, &entry.name), entry.path_kind());
+            if ignored.is_never_visited(&path, &entry.name, kind) {
                 continue;
             }
             let relative = paths::relative(&ignored.cwd, &path);
-            if ignored.ignores_entry(&path, entry.is_directory)
-                || git.is_ignored(&path, entry.is_directory)
-            {
-                if match entry.is_directory {
-                    true => enters(&relative),
-                    false => matches(&relative),
+            if ignored.ignores_entry(&path, kind) || git.is_ignored(&path, kind) {
+                if match kind {
+                    PathKind::Directory => enters(&relative),
+                    PathKind::File => matches(&relative),
                 } {
                     ignored.skipped_a_match.store(true, Ordering::Relaxed);
                 }
                 continue;
             }
-            let is_ignored_by_configuration = is_ignored_by_configuration
-                || gitignore::is_ignored(ignore_patterns, &path, entry.is_directory);
-            if entry.is_directory {
+            let is_ignored_by_configuration =
+                is_ignored_by_configuration || gitignore::is_ignored(ignore_patterns, &path, kind);
+            if kind == PathKind::Directory {
                 if enters(&relative) {
                     directories.push(Directory {
                         path,
@@ -1061,7 +1062,8 @@ pub(crate) fn expand_as_oxfmt(
         if *kind == fs::Kind::Directory {
             let matches =
                 |relative: &[u8]| globs.is_empty() || globs.iter().any(|it| it.matches(relative));
-            let Some(git) = GitIgnores::for_search(path, true, || *are_all_in_repositories) else {
+            let Some(git) = GitIgnores::for_search(path, Like::Oxc, || *are_all_in_repositories)
+            else {
                 continue;
             };
             found.append(&mut search(

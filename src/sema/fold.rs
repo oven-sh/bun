@@ -21,20 +21,21 @@ mod removed_by_bun_run;
 mod run_order;
 mod string_affixes;
 
+pub(crate) use children::push_parameter_decorators;
 pub use children::{TreeNode, push_children};
 pub use data_literals::data_value_of;
 pub(crate) use dead_code::mark_nodes_below;
 pub(crate) use evaluate::is_exact_power;
 use evaluate::{Evaluator, Value};
 pub use inputs::{
-    Define, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, PathInPlace,
-    RuntimeValueKind, StoredByMocks,
+    Define, DefineOfParser, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions,
+    NAME_OF_IMPORT_META, PathInPlace, RuntimeValueKind, StoredByMocks,
 };
 pub use known_sets::KnownSets;
 pub(crate) use known_sets::outermost_cast;
 pub use removed_by_bun_run::is_removed_where_never_run;
 pub(crate) use string_affixes::{
-    MembersBehindNames, Passes, PathBelowFolder, PathEnd, find_export_of_module,
+    MembersBehindNames, Passes, PathBelowFolder, PathEnd, PathFunction, find_export_of_module,
     find_export_of_module_with, find_members_below_module, trim_lead_surrogate_at_end,
     trim_to_last_segment, trim_trail_surrogate_at_start,
 };
@@ -207,7 +208,7 @@ pub struct Decisions<'s> {
     dead_stmts_under_minify_syntax: NodeBits<'s>,
     short_circuited_links: NodeBits<'s>,
     constant_reads: &'s [(ExprId, Constant)],
-    constants_of_lets: &'s [(ExprId, Constant)],
+    constants_outside_dead_zones: &'s [(ExprId, Constant)],
     truthy_without_effects: NodeBits<'s>,
     member_reads: NodeBits<'s>,
     folded_under_minify_syntax: NodeBits<'s>,
@@ -228,14 +229,15 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| reads[index].1)
     }
 
-    /// The value of a `let` whose only store is its initializer, a constant: a read finds it or throws in the dead zone.
-    pub fn constant_of_let(&self, expr: ExprId) -> Option<Constant> {
-        let reads = self.constants_of_lets;
+    /// The value of a `let`, or of a `const` read above its declaration, whose only store is its initializer, a
+    /// constant: a read finds it or throws in the dead zone.
+    pub fn constant_outside_dead_zone(&self, expr: ExprId) -> Option<Constant> {
+        let reads = self.constants_outside_dead_zones;
         let found = reads.binary_search_by_key(&expr, |read| read.0);
         found.ok().map(|index| reads[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn decision(&self, expr: ExprId) -> Decision<'s> {
         if !self.is_decided.has(expr.idx()) {
             return Decision::Unknown;
@@ -261,7 +263,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| &constants[index])
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn constant(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
         let Some(node) = hir.exprs.get(expr.idx()) else {
             return FoldedValue::Unknown;
@@ -587,6 +589,7 @@ pub fn apply_template(
     }
 }
 
+/// Copies `list` into `arena`. An empty list allocates nothing.
 pub(crate) fn slice_in<'s, T: Copy>(list: &[T], arena: &'s Arena) -> &'s [T] {
     if list.is_empty() {
         return &[];

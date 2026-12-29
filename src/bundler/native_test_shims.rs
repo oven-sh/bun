@@ -6,9 +6,9 @@ use core::ffi::{c_char, c_int, c_void};
 use std::time::Duration;
 
 macro_rules! not_called_by_tests {
-    ($($name:ident)*) => {
+    ($($name:ident $(@ $krate:ident)?)*) => {
         $(
-            #[unsafe(no_mangle)]
+            #[unsafe(export_name = concat!($(stringify!($krate), ".",)? stringify!($name)))]
             #[linkage = "weak"]
             extern "C" fn $name() -> ! {
                 panic!(concat!(stringify!($name), " has no stand-in in native_test_shims.rs"));
@@ -18,24 +18,23 @@ macro_rules! not_called_by_tests {
 }
 
 not_called_by_tests! {
-    __bun_resolver_parse_dependency
-    __bun_resolver_init_package_manager
-    __bun_macro_context_call
-    __bun_macro_collect_vm_garbage
-    __bun_jsc_wtf_string_hash
-    __bun_jsc_host_builtins
-    __bun_jsc_generate_internal_module_bytecode_from_source
-    __bun_jsc_generate_internal_module_bytecode
-    __bun_jsc_generate_cached_bytecode
-    __bun_jsc_encoder_string_table_take
-    __bun_jsc_encoder_string_table_slot
-    __bun_jsc_encoder_string_table_new
-    __bun_jsc_bytecode_link_encoder_new
-    __bun_jsc_bytecode_link_encoder_finish
-    __bun_jsc_bytecode_link_encoder_destroy
-    __bun_jsc_bytecode_link_encoder_add_module
-    __bun_jsc_bytecode_link_encoder_add_internal_module_from_source
-    __bun_jsc_bytecode_link_encoder_add_internal_module
+    __bun_resolver_parse_dependency @ bun_resolver
+    __bun_resolver_init_package_manager @ bun_resolver
+    __bun_call_macro @ bun_bundler
+    __bun_jsc_wtf_string_hash @ bun_bundler
+    __bun_jsc_host_builtins @ bun_bundler
+    __bun_jsc_generate_internal_module_bytecode_from_source @ bun_bundler
+    __bun_jsc_generate_internal_module_bytecode @ bun_bundler
+    __bun_jsc_generate_cached_bytecode @ bun_bundler
+    __bun_jsc_encoder_string_table_take @ bun_bundler
+    __bun_jsc_encoder_string_table_slot @ bun_bundler
+    __bun_jsc_encoder_string_table_new @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_new @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_finish @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_destroy @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_module @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_internal_module_from_source @ bun_bundler
+    __bun_jsc_bytecode_link_encoder_add_internal_module @ bun_bundler
     __bun_dispatch__JsEventLoop__Jsc__tick
     __bun_dispatch__JsEventLoop__Jsc__js_poster
     __bun_dispatch__JsEventLoop__Jsc__auto_tick
@@ -47,14 +46,16 @@ not_called_by_tests! {
     __bun_dispatch__DevServerHandle__Bake__is_file_cached
     __bun_dispatch__DevServerHandle__Bake__handle_parse_task_failure
     __bun_dispatch__DevServerHandle__Bake__finalize_bundle
-    __bun_dispatch__DevServerHandle__Bake__current_bundle_start_data
+    __bun_dispatch__DevServerHandle__Bake__finish_async_bundle
     __bun_dispatch__DevServerHandle__Bake__barrel_needed_exports
     __bun_dispatch__DevServerHandle__Bake__asset_hash
     URL__getFileURLString
     JSBundlerPlugin__hasOnBeforeParsePlugins
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
-    JSBundlerPlugin__anyMatches
+    JSBundlerPlugin__anyLoadMatches
+    JSBundlerPlugin__anyResolveMatches
+    Yarr__RegularExpression__deinit
 }
 
 #[unsafe(no_mangle)]
@@ -82,7 +83,7 @@ extern "C" fn Bun__JSC__operationMathPow(base: f64, exponent: f64) -> f64 {
 // No text is a URL here: whoever asks goes on as behind a text that does not parse.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
-extern "C" fn URL__getHref(_text: &bun_core::String) -> bun_core::String {
+extern "C" fn URL__getHref(_text: &bun_core::String, _exclude_fragment: bool) -> bun_core::String {
     bun_core::String::DEAD
 }
 
@@ -91,7 +92,14 @@ extern "C" fn URL__getHref(_text: &bun_core::String) -> bun_core::String {
 extern "C" fn URL__getHrefJoin(
     _base: &bun_core::String,
     _relative: &bun_core::String,
+    _exclude_fragment: bool,
 ) -> bun_core::String {
+    bun_core::String::DEAD
+}
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn URL__pathFromFileURL(_url: &bun_core::String) -> bun_core::String {
     bun_core::String::DEAD
 }
 

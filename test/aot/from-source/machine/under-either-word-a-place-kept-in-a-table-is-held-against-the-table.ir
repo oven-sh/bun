@@ -1,7 +1,7 @@
 # `has` finds the location of a key in a table and keeps it for the `get` that follows. In a user's build the read at that location has no bounds check.
 # Fault injection, testing=UnderstateEffects:Builtin/Map.prototype.clear/CollectionStorage: the effects of clear claim that it does not write the table's storage.
 # So the location is kept across the call to clear, and the get reads where nothing of the table is left.
-# The read is checked with --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), with proof-checks, and where only the emitters check every index.
+# The read is checked with --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), with proof-checks, and where only the emitters check every index.
 # The check requires that there is a table, that the table is live and holds values of the width that the location says, that the entry is in use, and that its key is live.
 # Otherwise the process crashes with a named error.
 # The test has no run with only the fault injected.

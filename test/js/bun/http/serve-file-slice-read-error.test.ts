@@ -8,8 +8,8 @@
 // read-error path: heap-use-after-free under ASAN.)
 //
 // A small ptrace supervisor counts the read() calls on the served file and
-// injects EIO into the second one. Bun issues read() as a raw syscall on Linux
-// (rustix linux_raw backend), so LD_PRELOAD cannot intercept it.
+// injects EIO into the second one. Bun issues read() as a raw syscall on Linux,
+// so LD_PRELOAD cannot intercept it.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, tempDir } from "harness";
 import { constants } from "node:os";

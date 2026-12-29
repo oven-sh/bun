@@ -35,7 +35,7 @@ impl Rule for NoThrowLiteral {
         let StmtKind::Throw(argument) = stmt.kind() else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(argument, cx);
         }
         if !ast_utils::could_be_error(argument) {

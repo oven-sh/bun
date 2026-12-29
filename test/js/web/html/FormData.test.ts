@@ -1,5 +1,6 @@
+import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 describe("FormData", () => {
@@ -441,6 +442,77 @@ describe("FormData", () => {
     } finally {
       setSyntheticAllocationLimitForTesting(originalLimit);
     }
+  });
+
+  it("refuses a multipart value that has too many characters for a string", async () => {
+    const limit = 1024 * 1024;
+    const body = (value: Buffer) =>
+      Buffer.concat([
+        Buffer.from('--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n'),
+        value,
+        Buffer.from("\r\n--b--\r\n"),
+      ]);
+    const parse = (value: Buffer) => (FormData as any).from(body(value), "b");
+    const headers = { "content-type": "multipart/form-data; boundary=b" };
+    let formData;
+    const originalLimit = setSyntheticAllocationLimitForTesting(limit);
+    try {
+      formData = new Response(body(Buffer.alloc(limit + 1, "a")), { headers }).formData();
+      expect(() => parse(Buffer.alloc(limit + 1, "a"))).toThrow("Cannot create a string longer than");
+      expect(parse(Buffer.alloc(limit * 1.5, "\u65e5")).get("a")).toHaveLength(limit / 2);
+      expect(parse(Buffer.alloc(limit * 1.5, "\u00e9")).get("a")).toHaveLength(limit * 0.75);
+    } finally {
+      setSyntheticAllocationLimitForTesting(originalLimit);
+    }
+    await expect(formData).rejects.toThrow("Cannot create a string longer than");
+  });
+
+  it.each(["append", "set"] as const)("%s() makes the name of a blob well-formed", method => {
+    const [form, blob] = [new FormData(), new Blob(["a"])];
+    (blob as any).name = "\ud800";
+    form[method]("a", blob);
+    expect((form.get("a") as File).name).toBe("\ufffd");
+  });
+
+  describe.each([
+    ["a SharedArrayBuffer", "new SharedArrayBuffer(1 << 16)", "new Uint8Array(it)"],
+    ...(isWindows ? [] : [["a mapped file", `"./form"`, "Bun.mmap(it)"]]),
+  ])("from() parses a copy of %s", (_, memory, open) => {
+    it.concurrent.each([
+      ["URL-encoded", "a=%41", "", undefined],
+      ["multipart", '--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n€', "\r\n--b--\r\n", "b"],
+    ])("%s", async (_, start, end, boundary) => {
+      using dir = tempDir("form-data-from", { form: Buffer.alloc(1 << 16) });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const it = ${memory}, bytes = ${open}.fill(0x61), end = Buffer.from(${JSON.stringify(end)});
+           bytes.set(Buffer.from(${JSON.stringify(start)}));
+           bytes.set(end, bytes.length - end.length);
+           const code = \`onmessage = ({ data: it }) => {
+             const middle = ${open}.subarray(64, -64);
+             postMessage(0);
+             for (;;) Buffer.prototype.fill.call(middle.fill(0x61), "é");
+           }\`;
+           const worker = new Worker(URL.createObjectURL(new Blob([code])));
+           worker.postMessage(it);
+           worker.onmessage = () => {
+             const lengths = new Set();
+             for (let i = 0; i < ${isDebug || isASAN ? 50 : 1000}; i++)
+               lengths.add(FormData.from(bytes, ${JSON.stringify(boundary)}).length);
+             console.log([...lengths].join());
+             process.exit(0);
+           };`,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("1\n");
+      expect(exitCode).toBe(0);
+    });
   });
 
   it("throws when the entry list can't grow", async () => {
@@ -974,6 +1046,118 @@ describe("Content-Type header propagation", () => {
   });
 });
 
+describe.each(["after", "before"])("a multipart file part with Content-Type %s Content-Disposition", order => {
+  it.each([
+    // https://github.com/oven-sh/bun/issues/33012
+    ["banner", "image/webp", "content", "image/webp"],
+    ["a.txt", "text/plain", "content", "text/plain"],
+    ["a.json", "text/plain; charset=iso-8859-1", "content", "text/plain; charset=iso-8859-1"],
+    ["a.bin", "image/png", "content", "image/png"],
+    ["a.png", "text/html", "content", "text/html"],
+    ["a.webm", "audio/webm", "content", "audio/webm"],
+    ["a.ts", "video/mp2t", "content", "video/mp2t"],
+    ["a.js", "text/javascript", "content", "text/javascript"],
+    ["notes", "text/plain", "BM: milk", "text/plain"],
+    ["a.html", "Text/HTML; Charset=X", "content", "text/html; charset=x"],
+    ["a.xml", "text/xml", "content", "text/xml"],
+    ["a.xml", "application/atom+xml; a=b", "content", "application/atom+xml; a=b"],
+    ["a.rs", "text/plain", "content", "text/plain"],
+    ["a.html.png", "image/png", "content", "image/png"],
+    ["a.html5", "text/plain", "content", "text/plain"],
+    ["a.js_old", "text/plain", "content", "text/plain"],
+    ["a.webm", "video/webm;codecs=vp8,opus", "content", "video/webm;codecs=vp8,opus"],
+    ["a.png", "application/octet-streamx", "content", "application/octet-streamx"],
+
+    ["a.png", "application/octet-stream", "content", "image/png"],
+    ["a.png", "Application/Octet-Stream ; x=y", "content", "image/png"],
+    ["10:30.png", "application/octet-stream", "content", "image/png"],
+    ["blob", "application/octet-stream", "GIF89a", "image/gif"],
+    ["blob", "application/octet-stream", "content", "application/octet-stream"],
+    ["a.png", "", "content", "image/png"],
+    ["blob", "", "content", ""],
+    ["a.png", "image/png;, text/html", "content", "image/png"],
+
+    ["a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.HTML", "text/plain", "content", "text/html;charset=utf-8"],
+    [".html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html. .", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html::$DATA", "image/png", "content", "text/html;charset=utf-8"],
+    ["C:\\b.png\\a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["b:a.html", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html", "image/png; x=text/html", "content", "text/html;charset=utf-8"],
+    ["a.html", "video/x+xml", "content", "text/html;charset=utf-8"],
+    ["a.html", "text/xml", "content", "text/html;charset=utf-8"],
+    ["a.html?", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html/x/..", "image/png", "content", "text/html;charset=utf-8"],
+    ["a.html.", "application/octet-stream", "GIF89a", "text/html;charset=utf-8"],
+    ["a.js", "image/png", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "image/javascript", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis", "content", "text/javascript;charset=utf-8"],
+    ["a.js", "application/javascript; charset=shift_jis; charset=utf-8", "content", "text/javascript;charset=utf-8"],
+    ["a.html", "application/javascript", "content", "text/html;charset=utf-8"],
+    ["a.xml", "video/x+xml", "content", "application/xml"],
+    ["a.svg", "image/png", "content", "image/svg+xml"],
+    ["a.xhtml", "image/png", "content", "application/xhtml+xml"],
+    ["a.xml", "image/png", "content", "application/xml"],
+  ])("named %s and sent as %s (%s) has the type %j", async (filename, declared, text, type) => {
+    const lines = [
+      `Content-Disposition: form-data; name="file"; filename="${filename}"`,
+      "X-Other: 1",
+      `Content-Type: ${declared}`,
+    ];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n${text}\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({ port: 0, fetch: req => Response.json(req.headers.get("content-type")) });
+    expect({
+      name: file.name,
+      type: file.type,
+      forwarded: await (await fetch(server.url, { method: "PUT", body: file })).json(),
+      text: await file.text(),
+    }).toEqual({
+      name: filename,
+      type,
+      // fetch() doesn't send a guess.
+      forwarded: type && type === declared.toLowerCase() ? type : null,
+      text,
+    });
+  });
+
+  it.each([
+    ["a.js", "application/javascript"],
+    ["a.js", "Application/JavaScript; Charset=UTF-8"],
+    ["a.js", 'application/javascript;charset="utf-8"'],
+    ["a.mjs", "application/x-javascript"],
+    ["a.cjs", "application/ecmascript"],
+    ["a.js", "application/x-ecmascript"],
+    ["a.js", "text/x-javascript"],
+    ["a.js", "text/ecmascript"],
+    ["a.js", "text/x-ecmascript"],
+  ])("named %s and sent as %s is JavaScript, and that's no guess", async (filename, declared) => {
+    const lines = [`Content-Disposition: form-data; name="file"; filename="${filename}"`, `Content-Type: ${declared}`];
+    if (order === "before") lines.reverse();
+    const formData = await new Response(`--b\r\n${lines.join("\r\n")}\r\n\r\n1\r\n--b--\r\n`, {
+      headers: { "Content-Type": "multipart/form-data; boundary=b" },
+    }).formData();
+    const file = formData.get("file") as File;
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(file, { headers: { forwarded: String(req.headers.get("content-type")) } }),
+    });
+    const { headers } = await fetch(server.url, { method: "PUT", body: file });
+    const type = "text/javascript;charset=utf-8";
+    expect({
+      type: file.type,
+      forwarded: headers.get("forwarded"),
+      served: headers.get("content-type"),
+      disposition: headers.get("content-disposition"),
+    }).toEqual({ type, forwarded: type, served: type, disposition: null });
+  });
+});
+
 it("drops multipart part Content-Type values containing control characters", async () => {
   // A part header line is only terminated by an exact \r\n, so a bare LF can
   // survive inside a part's Content-Type value. That value becomes the
@@ -1055,6 +1239,26 @@ test("FormData.toJSON merges duplicate numeric field names into an array", async
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
   expect(stdout.trim().split("\n")).toEqual(['{"0":["a","b","c"],"tag":["x","y"]}', '{"0":["first","second"]}']);
+  expect(exitCode).toBe(0);
+});
+
+test("getAll() and toJSON() run no setter of Array.prototype", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const form = new FormData();
+        for (const value of ["1", "2", "3"]) form.append("a", value);
+        Object.defineProperty(Array.prototype, 2, { set() { throw new Error("called"); } });
+        console.log(JSON.stringify(form.getAll("a")), JSON.stringify(form));
+      `,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe('["1","2","3"] {"a":["1","2","3"]}\n');
   expect(exitCode).toBe(0);
 });
 

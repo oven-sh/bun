@@ -158,7 +158,6 @@ class Heir extends Base {
 new Heir();
 console.log("made");
 #### delete-super-key.js prints
-the key runs
 ReferenceError
 made
 #### delete-through-handed-object.mjs

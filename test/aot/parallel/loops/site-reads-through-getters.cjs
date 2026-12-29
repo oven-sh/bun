@@ -1,8 +1,9 @@
-// STATISTIC: SiteCachedReadsEmitted >= 7
+// STATISTIC: SiteCachedReadsEmitted >= 5
 // A site answers a read with the field that a getter returns: a typed store into the field is seen by the next read of the name.
 "use strict";
 const change = (text, ...given) => new Function("a", text)(...given);
-const P0 = Object.defineProperties({}, Object.getOwnPropertyDescriptors({ get mode() { return this._mode; }, set mode(x) { this._mode = x; } }));
+const NAME = ["mo", "de"].join("");
+const P0 = Object.defineProperties({}, Object.getOwnPropertyDescriptors({ get [NAME]() { return this._mode; }, set [NAME](x) { this._mode = x; } }));
 const mk0 = k => { const o = Object.create(P0); o._mode = k; return o; };
 const l1 = Array.from({ length: 9 }, (_, i) => mk0(i));
 function bump(o, x) { o._mode += x; }

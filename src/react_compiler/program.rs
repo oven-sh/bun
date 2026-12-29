@@ -7,7 +7,7 @@
 //!
 //! The compiler is invoked **per-function, post-visit** from the parser's
 //! statement visitor (S::Function / S::Local / S::ExportDefault arms), after
-//! `visit_stmts(body)` has consumed every `scopes_in_order` entry for that
+//! `visit_stmts(body)` has opened every scope of that
 //! body and resolved all identifier refs. JSX has been lowered to
 //! `E::Call { was_jsx_element: true }`. The compiled body replaces the
 //! original in place; a final `finish()` call emits the runtime import and
@@ -19,14 +19,14 @@ use crate::hir::environment::OutputMode;
 use crate::hir::environment_config::EnvironmentConfig;
 #[cfg(any(debug_assertions, bun_asan, feature = "fixtures"))]
 use crate::hir::environment_config::{
-    ExhaustiveEffectDepsMode, ExternalFunctionConfig, InstrumentationConfig,
+    ExhaustiveDepsReportMode, ExternalFunctionConfig, InstrumentationConfig,
 };
 use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
-    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Scope, Stmt, StoreSlice, Symbol,
-    b, flags,
+    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Stmt, StoreSlice, Symbol, b,
+    flags, scope::Members,
 };
 
 use crate::ReactCompilerOptions;
@@ -59,13 +59,24 @@ pub enum JsxImportKind {
 /// getters and finishes (returning an owned `HirFunction`) before codegen
 /// takes any `&mut self`, so the two never overlap.
 pub trait Host {
-    fn symbols(&self) -> &[Symbol];
-    fn module_scope(&self) -> &Scope;
+    fn symbols(&self) -> &[Symbol<'_>];
+    fn module_members(&self) -> &Members<'_>;
+    fn module_generated(&self) -> &[Ref];
     fn import_records(&self) -> &[ImportRecord<'_>];
 
     /// The operand of each `x as T` with the cast, in the order of the operands. The parser drops casts.
     fn type_casts(&self) -> &[(Loc, Loc)] {
         &[]
+    }
+
+    /// Whether the function is an expression that refers to itself by its own name, which is in scope nowhere else.
+    fn uses_own_name(&self) -> bool {
+        false
+    }
+
+    /// Whether the parameter at this location has a type that props can't have. The parser drops types.
+    fn cannot_be_props(&self, _parameter: Loc) -> bool {
+        false
     }
 
     /// The `x` of each `x = d` in a pattern with the whole, in the order of the `x`. The parser has no node for it.
@@ -84,6 +95,11 @@ pub trait Host {
         None
     }
 
+    /// An import that the parser generated (JSX runtime, `import.meta.glob`) has a symbol of kind `Other`.
+    fn is_import_item(&self, _ref: Ref) -> bool {
+        false
+    }
+
     /// Whether `ref_` is `__rawTemplate` of the runtime, which the parser calls where a tagged template has text outside ASCII.
     fn is_raw_template(&self, _ref: Ref) -> bool {
         false
@@ -93,7 +109,7 @@ pub trait Host {
     fn is_module_level(&self, ref_: Ref) -> bool {
         self.symbols()
             .get(ref_.inner_index() as usize)
-            .and_then(|sym| self.module_scope().members.get(sym.original_name.slice()))
+            .and_then(|sym| self.module_members().get(sym.original_name))
             .is_some_and(|member| member.ref_ == ref_)
     }
     fn source(&self) -> &[u8];
@@ -104,9 +120,9 @@ pub trait Host {
     /// name lookup; kept for the few `SourceContentsSlice` refs codegen mints.
     fn ref_name(&self, ref_: Ref) -> &[u8];
 
-    /// The `Scope` created at `loc`, if any. Unused post-visit (refs are
+    /// The members of the scope at `loc`, if any. Unused post-visit (refs are
     /// already resolved); always returning `None` is correct.
-    fn scope_for_loc(&self, loc: bun_ast::Loc) -> Option<&Scope>;
+    fn members_for_loc(&self, loc: bun_ast::Loc) -> Option<&Members<'_>>;
 
     /// `Ref` for a JSX runtime symbol (jsx/jsxs/jsxDEV/Fragment/createElement),
     /// declaring it on the parser's `jsx_imports` table on first use so the
@@ -229,7 +245,7 @@ pub fn collect_import_bindings(
         let local_name = |ref_: Ref| -> Option<crate::hir::StoreStr> {
             symbols
                 .get(ref_.inner_index() as usize)
-                .map(|sym| sym.original_name)
+                .map(|sym| sym.original_name.into())
         };
         if !import.star_name_loc.is_empty() {
             if let Some(name) = local_name(import.namespace_ref) {
@@ -604,16 +620,14 @@ pub(crate) fn parse_fixture_pragmas(source: &[u8], opts: &mut ReactCompilerOptio
             b"validateExhaustiveEffectDependencies" => {
                 env.validate_exhaustive_effect_dependencies = match val {
                     None | Some(b"true") | Some(b"\"all\"") | Some(b"all") => {
-                        ExhaustiveEffectDepsMode::All
+                        Some(ExhaustiveDepsReportMode::All)
                     }
-                    Some(b"false") | Some(b"\"off\"") | Some(b"off") => {
-                        ExhaustiveEffectDepsMode::Off
-                    }
+                    Some(b"false") | Some(b"\"off\"") | Some(b"off") => None,
                     Some(b"\"missing-only\"") | Some(b"missing-only") => {
-                        ExhaustiveEffectDepsMode::MissingOnly
+                        Some(ExhaustiveDepsReportMode::MissingOnly)
                     }
                     Some(b"\"extra-only\"") | Some(b"extra-only") => {
-                        ExhaustiveEffectDepsMode::ExtraOnly
+                        Some(ExhaustiveDepsReportMode::ExtraOnly)
                     }
                     _ => env.validate_exhaustive_effect_dependencies,
                 };
@@ -1042,6 +1056,8 @@ fn get_component_or_hook_like(
         if is_component_name(fn_name) {
             let is_component = calls_hooks_or_creates_jsx_in_stmts(host, body)
                 && is_valid_component_params(host, args, has_rest_arg)
+                && (in_react_hoc
+                    || (args.first()).is_none_or(|it| !host.cannot_be_props(it.binding.loc)))
                 && !returns_non_node_in_stmts(body);
             return if is_component {
                 Some(ReactFunctionType::Component)

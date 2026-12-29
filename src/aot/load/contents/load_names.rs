@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::mem::take;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
@@ -28,6 +29,7 @@ use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use smallvec::{SmallVec, smallvec};
 
 use super::entry_points::is_relative_path;
+use super::held_requires::find_names_for_held_requires;
 use super::scan::{ContentsScan, ScanInput};
 use super::worker_entries::is_url_with_code;
 use crate::builtins::{BuiltinId, KeyOfModuleCache, ResolvedBuiltins, RuntimeModule, table};
@@ -74,13 +76,17 @@ pub(crate) struct NamedLoads {
     pub loads_by_unknown_name: bool,
     pub loads_by_path_alone: bool,
     pub loads_by_unknown_path: bool,
+    pub loads_by_unknown_name_without_site: bool,
     pub may_go_to_loader_of_host: bool,
+    pub known_name_may_go_to_loader_of_host: bool,
+    sites_left_to_loader_of_host: Vec<u32>,
     pub unknown_names_at: Vec<u32>,
     pub sought_from_unknown_folders: Vec<(Atom, bool)>,
     pub written_arms_of_unknown_names: Vec<(Atom, bool)>,
     pub followed_names: Vec<(Atom, bool)>,
-    pub guessed_arms: Vec<Atom>,
-    pub arms_of_makers_called_first: Vec<Atom>,
+    /// Each with the argument that it is written in.
+    pub guessed_arms: Vec<(Atom, ExprId)>,
+    pub names_for_held_require: Vec<Atom>,
     pub files_missing_at_build_at: Vec<u32>,
     pub data_missing_at_build_at: Vec<u32>,
     pub under_parameters: Vec<LoadUnderParameter>,
@@ -574,7 +580,7 @@ fn names_data_missing_at_build(
                 && (input.is_data)(atoms.bytes(text)))
 }
 
-fn constant_text(request: &FinishedFile<'_, '_>, expression: ExprId) -> Option<Atom> {
+pub(super) fn constant_text(request: &FinishedFile<'_, '_>, expression: ExprId) -> Option<Atom> {
     match request.analysis.decisions.constant(request.hir, expression) {
         FoldedValue::Constant(Constant::String(text))
         | FoldedValue::ConstantOutsideDeadZone(Constant::String(text)) => Some(text),
@@ -796,6 +802,23 @@ fn find_parameter_that_names_load(
     Some((function, place as u32, requires))
 }
 
+fn find_identifiers_written(
+    hir: &File<'_>,
+    written_names: &OnceCell<FxHashMap<Atom, Vec<ExprId>>>,
+    name: Atom,
+) -> Vec<ExprId> {
+    let all = written_names.get_or_init(|| {
+        let mut all: FxHashMap<Atom, Vec<ExprId>> = FxHashMap::default();
+        for (expression, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
+            if let ExprKind::Ident(name) = node.kind {
+                all.entry(name).or_default().push(expression);
+            }
+        }
+        all
+    });
+    all.get(&name).cloned().unwrap_or_default()
+}
+
 fn find_loads_under_parameter(
     request: &FinishedFile<'_, '_>,
     site: &ImportSite,
@@ -806,18 +829,7 @@ fn find_loads_under_parameter(
     let Some((function, place, requires)) = find_parameter_that_names_load(request, site) else {
         return SmallVec::new();
     };
-    let find_written = |written: Atom| -> Vec<ExprId> {
-        let all = written_names.get_or_init(|| {
-            let mut all: FxHashMap<Atom, Vec<ExprId>> = FxHashMap::default();
-            for (expression, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
-                if let ExprKind::Ident(name) = node.kind {
-                    all.entry(name).or_default().push(expression);
-                }
-            }
-            all
-        });
-        all.get(&written).cloned().unwrap_or_default()
-    };
+    let find_written = |written: Atom| find_identifiers_written(hir, written_names, written);
     let exported = exported_names.get_or_init(|| ExportedNames::new(hir, bound));
     let mut properties = find_names_exported_for(hir, bound, exported, function, &find_written);
     let kind = hir.runtime_function_kind(function);
@@ -1007,11 +1019,13 @@ fn is_made_with_own_require(request: &FinishedFile<'_, '_>, callee: ExprId) -> b
     let ExprKind::Call(call) = hir[made].kind else {
         return false;
     };
-    hir.ids(hir[call].args).any(|it| {
-        let it = hir.skip_type_assertions(it);
-        matches!(hir[it].kind, ExprKind::Ident(_))
-            && bound.binding(it) == Binding::CommonJs(CommonJsVariable::Require)
-    })
+    let mut arguments = hir.ids(hir[call].args);
+    arguments.any(|it| is_own_require(hir, bound, hir.skip_type_assertions(it)))
+}
+
+fn is_own_require(hir: &File<'_>, bound: &Bound<'_>, expression: ExprId) -> bool {
+    matches!(hir[expression].kind, ExprKind::Ident(_))
+        && bound.binding(expression) == Binding::CommonJs(CommonJsVariable::Require)
 }
 
 fn add_names_in(
@@ -1107,12 +1121,15 @@ impl ContentsScan<'_, '_> {
         {
             names.whole_exports_at = Some(index as u32);
         }
-        names.may_go_to_loader_of_host |= !matches!(
+        if !matches!(
             request.resolutions[index],
             SiteResolution::Constant(
                 CodeResolution::File(_) | CodeResolution::HostModule(_) | CodeResolution::Erased
             )
-        );
+        ) {
+            names.may_go_to_loader_of_host = true;
+            names.sites_left_to_loader_of_host.push(index as u32);
+        }
         if input.loads_code_from_disk {
             let resolution = request.resolutions[index];
             if names_file_missing_at_build(request, input, site, resolution) {
@@ -1224,6 +1241,7 @@ impl ContentsScan<'_, '_> {
         if self.builtins.builtin_of_expression(callee) == Some(BuiltinId::ProcessGetBuiltinModule) {
             let has_unknown_name = add_names_in(self, argument, true);
             self.found.names.loads_by_unknown_name |= has_unknown_name;
+            self.found.names.loads_by_unknown_name_without_site |= has_unknown_name;
             return;
         }
         if is_made_with_own_require(request, callee)
@@ -1234,8 +1252,8 @@ impl ContentsScan<'_, '_> {
                 && gives_first_argument_to_own_require(hir, bound, decisions, hir[call]);
             let names = &mut self.found.names;
             match is_proven {
-                true => names.arms_of_makers_called_first.push(text),
-                false => names.guessed_arms.push(text),
+                true => names.names_for_held_require.push(text),
+                false => names.guessed_arms.push((text, argument)),
             }
         }
         match resolve_loader_alias(hir, bound, &analysis.decisions, callee) {
@@ -1243,6 +1261,7 @@ impl ContentsScan<'_, '_> {
                 let has_unknown_name = add_names_in(self, argument, true);
                 self.found.names.loads_by_unknown_name |= has_unknown_name;
                 self.found.names.loads_by_unknown_path |= has_unknown_name;
+                self.found.names.loads_by_unknown_name_without_site |= has_unknown_name;
             }
             Some(LoaderAlias::Import(symbol)) => {
                 let first_new = self.found.names.modules.len();
@@ -1400,6 +1419,12 @@ impl ContentsScan<'_, '_> {
 
     pub(super) fn finish_names(&mut self) {
         self.look_at_mentions_of_functions_that_load();
+        let held = find_names_for_held_requires(
+            self.request,
+            take(&mut self.mentions_of_require),
+            self.reads_create_require,
+        );
+        self.found.names.names_for_held_require.extend(held);
         let (request, builtins, input) = (self.request, self.builtins, self.input);
         let atoms = request.atoms;
         let names = &mut self.found.names;
@@ -1427,8 +1452,8 @@ impl ContentsScan<'_, '_> {
                     ImportSpecifier::Constant(text) => Some(text),
                     _ => None,
                 });
-                (names.guessed_arms)
-                    .extend(written.filter(|&it| !is_relative_path(atoms.bytes(it))));
+                let written = written.filter(|&it| !is_relative_path(atoms.bytes(it)));
+                (names.guessed_arms).extend(written.map(|it| (it, site.specifier_node)));
             }
         }
         sort_named_modules(&mut names.modules, atoms);
@@ -1445,5 +1470,9 @@ impl ContentsScan<'_, '_> {
             sites.shared_sort_unstable();
             sites.dedup();
         }
+        let unknown = &names.unknown_names_at;
+        names.known_name_may_go_to_loader_of_host = take(&mut names.sites_left_to_loader_of_host)
+            .iter()
+            .any(|site| unknown.binary_search(site).is_err());
     }
 }

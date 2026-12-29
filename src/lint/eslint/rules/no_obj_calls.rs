@@ -149,14 +149,14 @@ impl Rule for NoObjCalls {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return On::new().finish();
         }
         On::new().exprs(&[ExprTag::Call, ExprTag::New])
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return file.mentions_any(&OXLINT_GLOBAL_OBJECTS).then(|| {
                 Some(Oxlint {
                     objects: OXLINT_GLOBAL_OBJECTS.map(|it| file.name_of(it)),

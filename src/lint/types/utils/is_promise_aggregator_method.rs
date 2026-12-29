@@ -26,7 +26,7 @@ fn tsgolint_is_promise_aggregator_method(node: Expr) -> bool {
 /// `isPromiseAggregatorMethod(context, services, node)`: true if the call `node` calls `all`, `allSettled`, `race` or
 /// `any` on the `Promise` constructor.
 pub fn is_promise_aggregator_method(node: Expr) -> bool {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         return tsgolint_is_promise_aggregator_method(node);
     }
     ts_utils::is_promise_aggregator_method(node, |object| {

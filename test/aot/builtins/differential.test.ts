@@ -641,11 +641,6 @@ function defineTests(): void {
     writeFileSync(notCheckedPath, notCheckedHeader + lines.sort().join(""));
   }
 
-  if (dump.entries.length === 0) {
-    test.skip("this build of Bun has no ahead-of-time compiler", () => {});
-    return;
-  }
-
   beforeAll(runWorkers, maxAttemptsPerWorker * secondsPerAttempt * 1000);
   if (isUpdate) afterAll(writeList);
 

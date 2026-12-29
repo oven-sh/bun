@@ -41,7 +41,7 @@ impl Config {
         let needs_types = |id: &[u8]| {
             registry
                 .find_preferring(id, true)
-                .is_some_and(|it| it.meta.requires_types)
+                .is_some_and(|it| it.meta.needs_types())
         };
         on.iter()
             .filter(|(id, is_built_in)| with_types || !(*is_built_in && needs_types(id)))

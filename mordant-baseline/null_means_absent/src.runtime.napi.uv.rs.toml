@@ -1,0 +1,2 @@
+[bun_runtime]
+"null_means_absent:src/runtime/napi/uv.rs" = 1

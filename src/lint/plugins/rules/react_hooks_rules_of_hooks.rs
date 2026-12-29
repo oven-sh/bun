@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use crate::oxlint::{self, rules_of_hooks::Flow};
 use bun_core::strings;
 use bun_lint::code_path::{Event, Step, steps};
@@ -93,13 +94,13 @@ fn is_locally_declared_use(callee: Expr) -> bool {
 /// the plugin.
 fn calls_hook(callee: Expr) -> bool {
     is_hook(callee)
-        && !(callee.file().language().has_no_foreign_config && is_locally_declared_use(callee))
+        && !(callee.file().language().has_no_foreign_config() && is_locally_declared_use(callee))
 }
 
 /// Storybook renders a story's `render` function as a component, so it can call hooks.
 fn is_story_render(name: FunctionName, file: &File) -> bool {
     matches!(name, FunctionName::Ident(name, _) if name.is("render"))
-        && file.language().has_no_foreign_config
+        && file.language().has_no_foreign_config()
         && strings::contains(paths::basename(file.path()), b".stories.")
 }
 
@@ -237,8 +238,8 @@ impl Ranges {
     pub(crate) fn new(ranges: impl Iterator<Item = Span>) -> Ranges {
         let (mut starts, mut ends): (Vec<u32>, Vec<u32>) =
             ranges.map(|it| (it.start, it.end)).unzip();
-        starts.sort_unstable();
-        ends.sort_unstable();
+        starts.sort_numbers();
+        ends.sort_numbers();
         Ranges { starts, ends }
     }
 
@@ -301,7 +302,7 @@ impl<'a> Memo<'a> {
                 .comments()
                 .filter(|it| strings::contains(it.value(), SUPPRESSION));
             let mut lines: Vec<u32> = comments.map(|it| file.line_of(it.end()) + 1).collect();
-            lines.sort_unstable();
+            lines.sort_numbers();
             lines
         });
         !lines.is_empty()
@@ -327,34 +328,29 @@ fn name_without_react_namespace(callee: Expr) -> Option<Name> {
 /// The number of paths through part of a code path, which doubles with every `if`. It's only ever compared with 0 or
 /// with another count, so it's stored modulo a prime.
 #[derive(Copy, Clone, PartialEq, Eq)]
-struct Count {
-    residue: u64,
-    is_zero: bool,
+enum Count {
+    Zero,
+    /// The residue, which can be 0.
+    Positive(u64),
 }
 
 impl Count {
     const MODULUS: u64 = (1 << 61) - 1;
-    const ZERO: Count = Count {
-        residue: 0,
-        is_zero: true,
-    };
-    const ONE: Count = Count {
-        residue: 1,
-        is_zero: false,
-    };
+    const ONE: Count = Count::Positive(1);
 
     fn plus(self, other: Count) -> Count {
-        Count {
-            residue: (self.residue + other.residue) % Count::MODULUS,
-            is_zero: self.is_zero && other.is_zero,
+        match (self, other) {
+            (Count::Zero, it) | (it, Count::Zero) => it,
+            (Count::Positive(a), Count::Positive(b)) => Count::Positive((a + b) % Count::MODULUS),
         }
     }
 
     fn times(self, other: Count) -> Count {
-        Count {
-            residue: (u128::from(self.residue) * u128::from(other.residue)
-                % u128::from(Count::MODULUS)) as u64,
-            is_zero: self.is_zero || other.is_zero,
+        match (self, other) {
+            (Count::Zero, _) | (_, Count::Zero) => Count::Zero,
+            (Count::Positive(a), Count::Positive(b)) => {
+                Count::Positive((u128::from(a) * u128::from(b) % u128::from(Count::MODULUS)) as u64)
+            }
         }
     }
 }
@@ -504,7 +500,7 @@ impl<'a> Paths<'a> {
         let mut positions: FxHashMap<u32, usize> = FxHashMap::default();
         let mut zeros = Zeros::default();
         let mut entering = Some(start);
-        let mut returned = Count::ZERO;
+        let mut returned = Count::Zero;
         loop {
             if let Some(segment) = entering.take() {
                 let cache = match direction {
@@ -518,7 +514,7 @@ impl<'a> Paths<'a> {
                             top.back_edge_targets.push(at);
                         }
                     }
-                    returned = Count::ZERO;
+                    returned = Count::Zero;
                 } else if let Some(&cached) = cache.get(&segment.id()) {
                     returned = cached;
                 } else if let Some((cyclic_from, owner)) = zeros.get(segment.id()) {
@@ -526,7 +522,7 @@ impl<'a> Paths<'a> {
                         top.cyclic_from = top.cyclic_from.min(cyclic_from);
                         top.back_edge_targets.push(owner);
                     }
-                    returned = Count::ZERO;
+                    returned = Count::Zero;
                 } else {
                     let is_thrown = self.thrown.contains(&segment.id());
                     let neighbors = if is_thrown {
@@ -538,7 +534,7 @@ impl<'a> Paths<'a> {
                     stack.push(Frame {
                         segment,
                         sum: if is_thrown || !neighbors.is_empty() {
-                            Count::ZERO
+                            Count::Zero
                         } else {
                             Count::ONE
                         },
@@ -548,14 +544,14 @@ impl<'a> Paths<'a> {
                         back_edge_targets: BinaryHeap::new(),
                         owned: Vec::new(),
                     });
-                    returned = Count::ZERO;
+                    returned = Count::Zero;
                 }
             }
             let Some(top) = stack.last_mut() else {
                 return returned;
             };
             top.sum = top.sum.plus(returned);
-            returned = Count::ZERO;
+            returned = Count::Zero;
             if let Some(&neighbor) = top.neighbors.get(top.next) {
                 top.next += 1;
                 entering = Some(neighbor);
@@ -583,7 +579,7 @@ impl<'a> Paths<'a> {
                     }
                     // A reachable segment always has a path from the start, so a zero only means the count was
                     // requested from inside a cycle.
-                    if segment.is_reachable() && sum.is_zero {
+                    if segment.is_reachable() && sum == Count::Zero {
                         self.from_start.remove(&segment.id());
                         match top.back_edge_targets.peek() {
                             Some(&owner) => {
@@ -1016,15 +1012,11 @@ impl RulesOfHooks {
 
         for &(segment, hook) in hooks {
             let mut possibly_has_early_return = false;
-            let mut flow = Flow {
-                is_reachable: true,
-                is_cyclic: false,
-                is_conditional: false,
-            };
+            let mut flow = Flow::Unconditional;
             if let Some((paths, all_paths_from_start_to_end, shortest_final_path_length)) =
                 &mut analyzed
             {
-                flow.is_reachable = false;
+                flow = Flow::Unreachable;
                 if let Some(segment) = segment.filter(|it| it.is_reachable()) {
                     let length = paths.shortest_path_length_to_start(segment);
                     possibly_has_early_return =
@@ -1035,10 +1027,12 @@ impl RulesOfHooks {
                     let paths_from_start_to_end = paths
                         .count(segment, Direction::FromStart)
                         .times(paths.count(segment, Direction::ToEnd));
-                    flow = Flow {
-                        is_reachable: true,
-                        is_cyclic: paths.cyclic.contains(&segment.id()),
-                        is_conditional: paths_from_start_to_end != *all_paths_from_start_to_end,
+                    flow = if paths.cyclic.contains(&segment.id()) {
+                        Flow::Cyclic
+                    } else if paths_from_start_to_end != *all_paths_from_start_to_end {
+                        Flow::Conditional
+                    } else {
+                        Flow::Unconditional
                     };
                 }
             }
@@ -1048,10 +1042,9 @@ impl RulesOfHooks {
                 }
                 continue;
             }
-            if !flow.is_reachable {
+            if flow == Flow::Unreachable {
                 continue;
             }
-            let is_cycled = flow.is_cyclic;
             let is_use = is_react_function(hook, "use");
             let report = |message: &'static Message| cx.report(hook, message).data("hook", hook.text());
             let mut reports: smallvec::SmallVec<[&'static Message; 2]> = smallvec::SmallVec::new();
@@ -1059,18 +1052,14 @@ impl RulesOfHooks {
             if is_use && memo.is_inside_try_catch(hook) {
                 reports.push(TRY_CATCH);
             }
-            if !is_use && (is_cycled || memo.is_inside_do_while_loop(hook)) {
+            if !is_use && (flow == Flow::Cyclic || memo.is_inside_do_while_loop(hook)) {
                 reports.push(LOOP);
             }
             if is_directly_inside_component_or_hook {
                 if func.is_some_and(Func::is_async) {
                     reports.push(ASYNC);
                 }
-                if !is_cycled
-                    && flow.is_conditional
-                    && !is_use
-                    && !memo.is_inside_do_while_loop(hook)
-                {
+                if flow == Flow::Conditional && !is_use && !memo.is_inside_do_while_loop(hook) {
                     reports.push(CONDITIONAL);
                 }
             } else if is_in_class {

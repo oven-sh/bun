@@ -53,7 +53,7 @@ function run(name, deed, armsAt, hasBody) {
     });
     server.listen(0, "127.0.0.1", () => {
       const client = net.connect(server.address().port, "127.0.0.1");
-      const limit = setTimeout(() => client.destroy(), 500);
+      const limit = setTimeout(() => client.destroy(), 10000);
       client.write(
         hasBody
           ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"

@@ -107,6 +107,9 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
           `const input = new Uint8Array(${SIZE});
           const held = [];
           try { for (;;) held.push(new ArrayBuffer(${SIZE})); } catch {}
+          // With --hardened-malloc=on strings have addresses of their own, with room left when there is none for buffers.
+          // Stops at the first that is not whole, too: whether it throws is what the tests are about.
+          try { for (let text; (text = new TextDecoder("latin1").decode(input)).length === ${SIZE}; ) held.push(text); } catch {}
           ${script}`,
           ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"'],
         );
@@ -232,6 +235,26 @@ describe.skipIf(!isASAN)("a Rust-allocated string whose allocation fails is repo
       "toString(base64url)": allocationFailed,
       "StringDecoder(utf8).write": allocationFailed,
       "StringDecoder(base64).write": allocationFailed,
+    });
+  });
+
+  test.concurrent("StringDecoder.prototype.write of a chunk under 16 MiB, which it converts itself", async () => {
+    const results = await resultsUnderCap(
+      envWithAsanCap(12),
+      `
+      const write = (start, fill) => new StringDecoder().write(Buffer.alloc(${9 * MiB}, fill).fill(start, 0, 6, "hex"));
+      await run("well-formed", () => write("c480", "a"));
+      await run("ill-formed from the start", () => write("ff", "a"));
+      // The 6 MiB that are measured fit under the cap. A unit for each byte behind an invalid one does not.
+      results["fits"] = write("c480", "\\u3042").length;
+      await run("has to grow", () => write("c480ff", "\\u3042"));
+      `,
+    );
+    expect(results).toEqual({
+      "well-formed": allocationFailed,
+      "ill-formed from the start": allocationFailed,
+      "fits": 3 * MiB + 1,
+      "has to grow": allocationFailed,
     });
   });
 

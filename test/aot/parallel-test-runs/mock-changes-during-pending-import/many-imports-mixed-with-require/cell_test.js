@@ -1,19 +1,17 @@
 const { test, vi } = require('bun:test');
-const calls = async n => {
-  const start = performance.now();
-  const all = [];
-  for (let i = 0; i < n; i++) { all.push(import('./m.mjs')); all.push(import('./plain.mjs')); require('./c.cjs'); }
-  if (false) for (let i = 0; i < n; i++) require('./c.cjs');
-  await Promise.all(all);
-  return performance.now() - start;
-};
-test('calls of import() under way under a mock', async () => {
+test('calls of import() under way under a mock, and require()', async () => {
   vi.doMock('./m.mjs', () => ({ word: 'mock' }));
   await import('./m.mjs');
   await import('./plain.mjs');
-  await calls(2000);
-  const small = Math.min(await calls(3000), await calls(3000), await calls(3000));
-  const large = Math.min(await calls(48000), await calls(48000));
-  console.log('SAID 1', large > small * 96 + 10 ? 'over' : 'linear');
+  const mocked = [];
+  const plain = [];
+  const required = new Set();
+  for (let i = 0; i < 48000; i++) {
+    mocked.push(import('./m.mjs'));
+    plain.push(import('./plain.mjs'));
+    required.add(require('./c.cjs'));
+  }
+  console.log('SAID 1', (await Promise.all(mocked)).every(module => module.word === 'mock'));
+  console.log('SAID 2', new Set(await Promise.all(plain)).size, required.size);
   console.log('SAID zz end');
 }, 120000);

@@ -187,6 +187,7 @@ Once it finds the `foo` package, Bun reads its `package.json` to determine the p
   "exports": {
     "bun": "./index.js",
     "node-addons": "./index.js", // unless --no-addons was passed
+    "module-sync": "./index.mjs", // an ES module without top-level await
     "node": "./index.js",
     "require": "./index.js", // if the importer uses require()
     "import": "./index.mjs", // if the importer uses import
@@ -307,7 +308,7 @@ Bun includes its own implementation of a few npm packages. When you import one o
 | `abort-controller`, `abort-controller/polyfill`                                       | The global `AbortController` and `AbortSignal`.                                                                                |
 | `next/dist/compiled/undici`, `next/dist/compiled/node-fetch`, `next/dist/compiled/ws` | The same built-in modules as `undici`, `node-fetch`, and `ws`.                                                                 |
 
-A built-in module does not implement every API of the package it replaces. For example, the built-in `undici` exports `Agent`, `Pool`, `Client`, `ProxyAgent`, and `MockAgent` so that imports succeed. These classes do not manage connections, and `fetch` ignores the `dispatcher` option. `stream()`, `pipeline()`, `connect()`, and `upgrade()` throw an error. If your code needs an API that is missing, [open an issue](https://bun.com/issues).
+A built-in module does not implement every API of the package it replaces. For example, the built-in `undici` exports `Agent`, `Pool`, `Client`, `ProxyAgent`, and `MockAgent` so that imports succeed. These classes do not manage connections, and `fetch` ignores the `dispatcher` option. `EnvHttpProxyAgent` has a `compose()` method that returns the agent and applies no interceptor. The other classes have no `compose()` method. `interceptors.decompress()` returns an interceptor that throws an error when a dispatcher applies it. `stream()`, `pipeline()`, `connect()`, and `upgrade()` throw an error. If your code needs an API that is missing, [open an issue](https://bun.com/issues).
 
 Bun matches the whole specifier. Any other subpath, such as `undici/package.json`, resolves to the installed package. For a replaced specifier, `require.resolve()` and `import.meta.resolve()` return the name of the built-in module instead of a file path. For example, both `"undici"` and `"next/dist/compiled/undici"` resolve to `"undici"`.
 
@@ -324,11 +325,13 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
   "compilerOptions": {
     "paths": {
       "config": ["./config.ts"], // map specifier to file
-      "components/*": ["components/*"] // wildcard matching
+      "components/*": ["./components/*"] // wildcard matching
     }
   }
 }
 ```
+
+Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.
 
 Bun also supports [Node.js-style subpath imports](https://nodejs.org/api/packages.html#subpath-imports) in `package.json`, where mapped paths must start with `#`. TypeScript and editors resolve these too, and you can use both mechanisms together.
 
@@ -385,7 +388,48 @@ import ResizeWorker from "./resize.ts?worker";
 const worker = new ResizeWorker({ name: "resize" });
 ```
 
-These work in `bun run` and `bun test`. `bun build` doesn't resolve import paths that have a query string.
+These work in `bun run` and `bun test`. `bun build` reports an error for them. It ignores any other `?query` or `#hash` to find the file, and bundles one copy of the module for each. The development server has one module for each file, so it reports an error for a `#hash`.
+
+---
+
+## Import phases
+
+`import source` gives you the compiled [`WebAssembly.Module`](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Module) of a `.wasm` file. Bun compiles the file, but doesn't instantiate it and doesn't load what the module itself imports.
+
+```ts
+import source addModule from "./add.wasm";
+
+const { exports } = new WebAssembly.Instance(addModule);
+const add = exports.add as (a: number, b: number) => number;
+add(1, 2); // 3
+
+// The dynamic form gives the same object
+const again = await import.source("./add.wasm");
+again === addModule; // true
+```
+
+`bun check` type-checks both forms. `tsc` 6.0 doesn't parse them.
+
+A plain `import path from "./add.wasm"` of the same file still gives its path.
+
+Only a WebAssembly module has a module source. For any other module, `import source` throws a `SyntaxError` with the code `ERR_SOURCE_PHASE_NOT_DEFINED`, and the source import doesn't run that module. In a TypeScript file, Bun removes an `import source` whose binding you never use, as it removes any unused import. Then there is no error.
+
+`import defer * as ns from "./heavy.ts"` and `await import.defer("./heavy.ts")` load a module and the modules it imports. Bun runs the ES modules among them the first time you read one of the module's exports. Bun runs built-in modules and modules with top-level `await` while the import loads. The same goes for CommonJS modules that use `require`, `module` or `exports`. An error from one of those modules fails the import, not the first read.
+
+`bun build` copies the `.wasm` file of an `import source` or `import.source()` to the output directory, and `bun build --compile` embeds it. The output format has to be `esm`.
+
+- With `--target bun` or `--target node`, the import stays in the output and points at the copy.
+- With `--target browser`, the bundle fetches and compiles the copy, so the browser doesn't need to support the syntax. `import source` becomes a top-level `await`, so you can't `require()` a file that uses it. In an import cycle, put it before the other imports of the file.
+
+`bun build` keeps an [external](/bundler#external) import as written, and an import of a file with the [`copy` loader](/bundler/loaders#copy) as an import of the copy. It also keeps a call whose specifier is not a string at build time. The exception is `esm` output for `--target browser`: there, such an `import.source()` and a source import of a URL fetch and compile the file at runtime.
+
+`bun build` doesn't bundle what `import.defer()` imports. If the specifier is a string, the import has to be external or use the `copy` loader, and the output format has to be `esm`.
+
+`bun build` does bundle a module that `import defer * as ns` imports, as it bundles the module of a plain import. That module runs when the bundle loads. `bun build` warns about this unless the import is in `node_modules`.
+
+[`--aot`](/compiler/compatibility#webassembly) supports `import source`, `import.source()` and `import.defer()`. The executable holds what they import.
+
+The development server supports `import source` and `import.source()` of `.wasm` files, and reloads their importers when the file changes. A module waits for the files that it imports with `import source`, so it can run after `DOMContentLoaded`, as with top-level `await`. The development server doesn't support `import.defer()`.
 
 ---
 

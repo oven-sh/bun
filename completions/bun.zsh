@@ -502,6 +502,8 @@ _bun_run_completion() {
         '--port[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '-p[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '--smol[Use less memory, but run garbage collection more often]' \
+        '--check[Type check before running. Nothing runs if there are type errors]' \
+        '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--minify[Minify (experimental)]' \
         '--minify-syntax[Minify syntax and inline data (experimental)]' \
         '--minify-whitespace[Minify Whitespace (experimental)]' \
@@ -588,15 +590,20 @@ _bun_build_completion() {
         '*: :->file' \
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
-        '--minify[Enable all minification flags]' \
+        '--development[Set NODE_ENV=development. The default is production]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
         '--minify-identifiers[Shorten variable names]' \
+        '--minify-restructure[Also rewrite branches, loops and calls]' \
         '--sourcemap[Generate sourcemaps]: :->sourcemap' \
         '--target[The intended execution environment for the bundle. "browser", "bun" or "node"]: :->target' \
         '--splitting[Whether to enable code splitting (requires --outdir)]' \
         '--compile[generating a standalone binary from a TypeScript or JavaScript file]' \
+        '--check[Type check the entry points and what they import. Nothing is bundled if there are type errors]' \
+        '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--dts[Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir]' \
+        '--library[Build a package to publish\: JavaScript, .d.ts files and a package.json]' \
         '--format[Specifies the module format to be used in the generated bundles]: :->format' &&
         ret=0
 
@@ -796,7 +803,8 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
-        '--minify[Enable all minification flags]' \
+        '--development[Set NODE_ENV=development. The default is production]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \
         '--tsconfig-override[Use this tsconfig.json]:tsconfig-override:_files' \
         '--compile-exec-argv[Prepend arguments to the executable'"'"'s execArgv]:compile-exec-argv' \
@@ -811,11 +819,11 @@ _bun_compile_completion() {
         '--compile-inspector[Let a debugger attach to the executable]' \
         '--compile-in-place[Keep modules at their paths on disk. The executable only runs on the machine that built it]' \
         '--no-compile-function-source[Don'"'"'t embed function source code. fn.toString() returns \[native code\]]' \
+        '--no-compile-runtime[Write the compiled program without the Bun runtime]' \
         '--no-aot[Bundle the JavaScript into the executable instead of compiling it to machine code]' \
         '--trim[Remove the Bun and Node.js APIs your code never calls from the executable]' \
         '--trim-locales[Keep only these locales, such as en,de-AT. Implies --trim]:trim-locales' \
-        '--library[Build a package to publish instead of an executable]' \
-        '--outdir[With --library\: the folder the package is written to]:outdir:_files -/' \
+        '--outdir[With --target=browser\: the folder the HTML files are written to]:outdir:_files -/' \
         '--no-script[Run this command even if the project has a compile script]' \
         '--cwd[Set the working directory]:cwd:_files -/' \
         '--help[Print this help menu]' \
@@ -835,13 +843,19 @@ _bun_check_completion() {
         '--no-pretty[One line per error]' \
         '--all[Show every error]' \
         '--threads[Number of threads]:threads' \
+        '--incremental[Check only what a change affects]' \
+        '-i[Check only what a change affects]' \
+        '--force[Check every file, whatever was saved]' \
+        '-f[Check every file, whatever was saved]' \
         '--no-follow-imports[Report only the errors of the files you name]' \
         '--timing[Print load and check times, and the slowest files]' \
         '--cwd[Set the working directory]:cwd:_files -/' \
         '--no-script[Run the type checker even if the project has a check script]' \
+        '--runExternalCode[Run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--aot[Also report the errors bun compile would report for these entry points]' \
         '--explain[With --aot\: print a report. guards lists every type guard that can fail at run time]:report' \
         '--define[With --aot\: substitute k with v while parsing, like bun compile --define]:define' \
+        '--development[With --aot\: check a development build, like bun compile --development]' \
         '--help[Print this help menu]' \
         '-h[Print this help menu]' &&
         ret=0
@@ -881,6 +895,7 @@ _bun_lint_completion() {
         '--output-file[Write the report to a file]:output-file:_files' \
         '-o[Write the report to a file]:output-file:_files' \
         '--quiet[Report errors only]' \
+        '--verbose[Print every note]' \
         '--max-warnings[Exit with 1 if there are more warnings than this]:max-warnings' \
         '--color[Always use colors]' \
         '--no-color[Never use colors]' \
@@ -1099,6 +1114,8 @@ _bun_test_completion() {
         '--port[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '-p[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '--smol[Use less memory, but run garbage collection more often]' \
+        '--check[Type check before running. Nothing runs if there are type errors]' \
+        '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--minify[Minify (experimental)]' \
         '--minify-syntax[Minify syntax and inline data (experimental)]' \
         '--minify-identifiers[Minify identifiers]' \

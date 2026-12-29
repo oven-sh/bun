@@ -1,10 +1,18 @@
 use core::ptr;
 
 use crate::jsc::{ExternColumnIdentifier, JSGlobalObject, JSValue, JsError, JsResult};
+use crate::shared::CachedStructure;
 use bun_collections::StringHashMap;
-use bun_core::UnwrapOrOom as _;
 use bun_core::WTFString;
-use bun_sql::shared::ColumnIdentifier;
+use bun_sql::shared::{ColumnIdentifier, SQLQueryResultMode};
+
+/// A `SQLQueryResultMode` with what it takes to make a row.
+#[derive(Clone, Copy)]
+pub(crate) enum RowShape<'a> {
+    Object(&'a CachedStructure),
+    Values,
+    Raw,
+}
 
 /// `DataCell` in SQLClient.cpp, which only reads it.
 #[repr(C)]
@@ -202,17 +210,24 @@ impl SQLDataCell {
         SQLDataCell::new(Value::Raw(Raw::new(bytes)))
     }
 
-    /// `construct_object_from_data_cell` with the column names of `cached_structure`.
+    /// `construct_object_from_data_cell` with the structure or column names of `shape`.
     pub(crate) fn to_js_object(
         global_object: &JSGlobalObject,
         array: JSValue,
-        structure: JSValue,
         cells: &mut [SQLDataCell],
         flags: Flags,
-        result_mode: u8,
-        cached_structure: Option<&crate::shared::CachedStructure>,
+        shape: RowShape<'_>,
     ) -> JsResult<JSValue> {
-        let (names, names_count) = match cached_structure.and_then(|c| c.fields.as_deref()) {
+        let (result_mode, structure, fields) = match shape {
+            RowShape::Object(cached) => (
+                SQLQueryResultMode::Objects,
+                cached.js_value(),
+                cached.fields(),
+            ),
+            RowShape::Values => (SQLQueryResultMode::Values, None, None),
+            RowShape::Raw => (SQLQueryResultMode::Raw, None, None),
+        };
+        let (names, names_count) = match fields {
             Some(f) => (f.as_ptr().cast_mut(), f.len() as u32),
             None => (ptr::null_mut(), 0),
         };
@@ -220,11 +235,11 @@ impl SQLDataCell {
         SQLDataCell::construct_object_from_data_cell(
             global_object,
             array,
-            structure,
+            structure.unwrap_or(JSValue::UNDEFINED),
             cells.as_mut_ptr(),
             cells.len() as u32,
             flags,
-            result_mode,
+            result_mode as u8,
             names,
             names_count,
         )
@@ -303,8 +318,7 @@ pub(crate) fn dedupe_columns<'a>(
         }
         match &mut *name_or_index {
             ColumnIdentifier::Name(name) => {
-                let found_existing = seen_fields.get_or_put(name).unwrap_or_oom().found_existing;
-                if found_existing {
+                if seen_fields.fetch_put(name, ()).is_some() {
                     *name_or_index = ColumnIdentifier::Duplicate(core::mem::take(name));
                     flags.insert(Flags::HAS_DUPLICATE_COLUMNS);
                 }

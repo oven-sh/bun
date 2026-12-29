@@ -4,7 +4,7 @@ use super::inputs::RuntimeValueKind;
 use super::{Constant, Decision, literal_constant};
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, CommonJsVariable};
-use crate::hir::{BinOp, Branches, Chain, ExprId, ExprKind, IdList, UnOp};
+use crate::hir::{BinOp, Branches, Chain, ExprFlags, ExprId, ExprKind, IdList, UnOp};
 use crate::import_sites::is_free_common_js;
 
 #[derive(Copy, Clone)]
@@ -18,6 +18,9 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn fold_expr(&mut self, e: ExprId) -> Folded {
         let hir = self.hir;
         let kind = hir[e].kind;
+        if hir.expr_flags(e).contains(ExprFlags::PASSED_LITERAL) {
+            self.mark_folded_by_build_alone(e);
+        }
         match kind {
             ExprKind::Unary { op, operand } => {
                 let folded = self.fold_unary(op, operand);
@@ -84,7 +87,7 @@ impl<'s> Folder<'_, 's> {
                 }
                 self.fold_call(e, hir[call])
             }
-            ExprKind::ImportCall { args } => self.fold_import_call(args),
+            ExprKind::ImportCall { args, .. } => self.fold_import_call(args),
             ExprKind::New(call) => self.fold_construction(e, hir[call]),
             ExprKind::Array(items) => {
                 self.note_array_literal(e, items);
@@ -226,11 +229,11 @@ impl<'s> Folder<'_, 's> {
             }
             BinOp::EqEq | BinOp::EqEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, is_equal),
-                None => self.fold_equality(op, left, right, true),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::NotEq | BinOp::NotEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, !is_equal),
-                None => self.fold_equality(op, left, right, false),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::In => self.fold_membership(left, right),
             BinOp::Pow => {
@@ -277,13 +280,7 @@ impl<'s> Folder<'_, 's> {
         Folded::new(value, left.effects.min(right.effects))
     }
 
-    fn fold_equality(
-        &self,
-        op: BinOp,
-        left: ExprId,
-        right: ExprId,
-        answer_when_equal: bool,
-    ) -> Folded {
+    fn fold_equality(&self, op: BinOp, left: ExprId, right: ExprId) -> Folded {
         let is_only_one_nullish = matches!(
             (self.is_nullish(left), self.is_nullish(right)),
             (Some(true), Some(false)) | (Some(false), Some(true))
@@ -292,7 +289,8 @@ impl<'s> Folder<'_, 's> {
             return self.fold_operands(op, left, right);
         }
         let effects = self.folded(left).effects.min(self.folded(right).effects);
-        Folded::new(Value::from(Constant::Boolean(!answer_when_equal)), effects)
+        let answer = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
+        Folded::new(Value::from(Constant::Boolean(answer)), effects)
     }
 
     pub(super) fn is_nullish(&self, e: ExprId) -> Option<bool> {
@@ -477,7 +475,7 @@ impl<'s> Folder<'_, 's> {
         }
         self.copy_condition(e, operand);
         let folded = self.folded(operand);
-        let is_type_test = !self.hir.is_js && matches!(self.hir[e].kind, ExprKind::As { .. });
+        let is_type_test = !self.hir.is_js() && matches!(self.hir[e].kind, ExprKind::As { .. });
         if is_type_test {
             return Folded::new(folded.value, folded.effects.min(Effects::TypeTest));
         }

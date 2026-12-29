@@ -1,26 +1,10 @@
 //! `--print-config`
 
+use bun_lint::json::{object, text};
 use bun_lint::language::{Global, Parser, SourceType};
 pub(crate) use bun_lint::linter::write_json_indented as write_indented;
 use bun_lint::linter::{Entry, ResolvedConfig, RuleId};
 use bun_lint::options::Json;
-
-// Not inlined, because the code that builds JSON to print calls these two over a hundred times.
-
-#[inline(never)]
-pub(crate) fn text(text: &[u8]) -> Json {
-    Json::String(text.to_vec())
-}
-
-#[inline(never)]
-pub(crate) fn object(entries: Vec<(&[u8], Json)>) -> Json {
-    Json::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.to_vec(), value))
-            .collect(),
-    )
-}
 
 /// Returns what ESLint prints for a file with `config`, except for the rules' default options, which ESLint fills in.
 /// `None` means the file isn't linted.
@@ -52,7 +36,7 @@ pub(crate) fn print(config: Option<&ResolvedConfig>) -> Vec<u8> {
                     Some(name) => name.to_vec(),
                     None => RuleId::Known(rule.entry.meta).to_vec(),
                 };
-                (id, rule.severity, &rule.options[..])
+                (id, rule.severity, rule.written_options())
             }
             Entry::Js(rule) => {
                 let id = rule.configured.rule.id.to_vec();

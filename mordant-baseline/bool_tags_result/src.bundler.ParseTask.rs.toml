@@ -1,0 +1,2 @@
+[bun_bundler]
+"bool_tags_result:src/bundler/ParseTask.rs" = 2

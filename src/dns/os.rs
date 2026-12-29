@@ -3,6 +3,7 @@
 use core::ffi::c_int;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
+use std::time::SystemTime;
 
 use bun_core::{Fd, Timespec, TimespecMockMode, ZStr, env_var};
 use bun_dns_client::{
@@ -130,7 +131,9 @@ impl<P: Poll> System for Os<P> {
     }
 
     fn wall_clock(&self) -> i64 {
-        bun_core::time::timestamp()
+        // `bun_core::time::timestamp()` divides an `i128`, and each cache hit gets here.
+        let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.map_or(0, |it| it.as_secs() as i64)
     }
 
     fn random(&mut self) -> Option<u16> {
@@ -248,12 +251,10 @@ impl<P: Poll> System for Os<P> {
                 return None;
             }
             while libc::feof(file) == 0 && libc::ferror(file) == 0 {
-                bun_core::vec::fill_spare(&mut text, room, |spare| {
-                    (
-                        libc::fread(spare.as_mut_ptr().cast(), 1, spare.len(), file),
-                        (),
-                    )
-                });
+                text.reserve(room);
+                let spare = text.spare_capacity_mut();
+                let read = libc::fread(spare.as_mut_ptr().cast(), 1, spare.len(), file);
+                bun_core::vec::commit_spare(&mut text, read);
             }
             let is_whole = libc::ferror(file) == 0;
             libc::fclose(file);

@@ -40,7 +40,8 @@
 // UNTYPED-NOT: onlyIfImported
 
 // RUN(ALONE): link
-// ALONE: module {{*}}path="{{*}}alone.json" displayPath={{*}}requireResult=DefaultExport {{*}}exports=[{name="default"
+// ALONE: module {{*}}path="{{*}}alone.json" displayPath={{*}}requireResult=DefaultExport
+// ALONE-NOT: name="sign"
 
 // RUN(MEMBERS): lower
 // MEMBERS-NOT: string="of the held file"

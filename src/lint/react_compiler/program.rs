@@ -21,15 +21,16 @@ use crate::suppression::{
 };
 use bun_core::strings;
 use bun_lint::ast::{
-    Call, Chain, Class, Expr, ExprKind, ExprTag, File, Flags, FnBody, FnKind, Func, Ident, Jsx,
-    Key, KeyKind, Keyword, List, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
-    StmtKind, StmtTag, TypeKind, TypeNode, UnOp, VarDecl, VarKind,
+    Call, Chain, Class, Expr, ExprKind, ExprTag, File, Flags, FnBody, FnKind, Func, Ident,
+    ImportPhase, Jsx, Key, KeyKind, Keyword, List, MemberKind, Name, Node, Param, Pat, PatKind,
+    Prop, PropKind, Stmt, StmtKind, StmtTag, TypeKind, TypeNode, UnOp, VarDecl, VarKind,
 };
 use bun_lint::span::Span;
 use bun_react_compiler::Categories;
 use bun_react_compiler::diagnostics::ErrorCategory;
 use bun_react_compiler::environment::is_hook_name;
 use bun_react_compiler::hir::ReactFunctionType;
+use bun_sort::SortByNumber;
 
 /// oxlint's `eslint_suppression_rules`: the compiler's defaults, plus oxlint's names for the same rules.
 const ESLINT_SUPPRESSION_RULES: [&str; 4] = [
@@ -1176,7 +1177,7 @@ fn second_parser_rejects<'a>(file: &'a File<'a>) -> bool {
             .is_some_and(|attributes| file.slice(attributes.keyword_span()) == rejected_keyword)
             || match stmt.kind() {
                 StmtKind::Import(import) => {
-                    import.phase().is_some()
+                    import.phase() != ImportPhase::Evaluation
                         || (import.named().iter()).any(|it| is_rejected_name(it.imported()))
                 }
                 StmtKind::ExportNamed(export) => (export.items().iter())
@@ -1191,7 +1192,7 @@ fn second_parser_rejects<'a>(file: &'a File<'a>) -> bool {
 
     let is_outermost = |func: &Func<'a>| func.has_body() && func.enclosing().is_none();
     let mut outermost: Vec<Span> = file.funcs().filter(is_outermost).map(Func::span).collect();
-    outermost.sort_unstable();
+    outermost.sort_numbers();
     let is_outside_functions = |at: Span| {
         let after = outermost.partition_point(|span| span.start <= at.start);
         let before = after.checked_sub(1).and_then(|it| outermost.get(it));

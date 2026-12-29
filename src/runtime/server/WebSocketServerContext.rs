@@ -1,6 +1,10 @@
+use core::cell::Cell;
+
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
 use bun_core::comptime_string_map::ComptimeStringMap;
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_uws as uws;
+use bun_uws_sys::web_socket::WebSockets;
 
 pub(crate) struct WebSocketServerContext {
     pub(crate) handler: Handler,
@@ -22,7 +26,7 @@ pub(crate) struct Handler {
     pub(crate) on_ping: JSValue,
     pub(crate) on_pong: JSValue,
 
-    pub(crate) app: Option<bun_ptr::BackRef<bun_uws_sys::web_socket::WebSockets>>,
+    pub(crate) app: Cell<Option<bun_ptr::BackRef<WebSockets>>>,
     /// Type-erased backref to the owning `NewServer`, set alongside `app`
     /// in `set_routes` (so it is in place before any socket can upgrade and
     /// refreshed whenever a reload installs a new context).
@@ -31,7 +35,7 @@ pub(crate) struct Handler {
     /// handler slots it carries, reachable while any socket is connected), and
     /// `ServerWebSocket` open/close events route the live-socket accounting
     /// through it.
-    pub(crate) server: Option<super::AnyServer>,
+    pub(crate) server: Cell<Option<super::AnyServer>>,
 
     // Always set manually.
     // LIFETIMES.tsv = STATIC (vm) / JSC_BORROW (global_object) — both outlive the handler.
@@ -53,6 +57,16 @@ bitflags::bitflags! {
 }
 
 impl Handler {
+    pub(crate) fn attach(&self, app: &WebSockets, server: super::AnyServer) {
+        self.app.set(Some(bun_ptr::BackRef::new(app)));
+        self.server.set(Some(server));
+    }
+
+    pub(crate) fn detach(&self) {
+        self.app.set(None);
+        self.server.set(None);
+    }
+
     /// `global_object` is a `BackRef` set by the server before any websocket
     /// connection exists; the global outlives every `ServerWebSocket`.
     #[inline]
@@ -103,7 +117,11 @@ impl Handler {
             return Ok(());
         }
 
-        let _ = VirtualMachine::get().uncaught_exception(global_object, error_value, false);
+        let _ = VirtualMachine::get().uncaught_exception(
+            global_object,
+            error_value,
+            ErrorOrigin::UncaughtException,
+        );
         Ok(())
     }
 
@@ -116,8 +134,8 @@ impl Handler {
             on_error: JSValue::ZERO,
             on_ping: JSValue::ZERO,
             on_pong: JSValue::ZERO,
-            app: None,
-            server: None,
+            app: Cell::new(None),
+            server: Cell::new(None),
             vm: bun_ptr::BackRef::new(VirtualMachine::get()),
             global_object: bun_ptr::BackRef::new(global_object),
             context: global_object.bun_vm().context_of_caller().id(),
@@ -211,8 +229,8 @@ fn deflate_option(
     let Some(value) = per_message_deflate.get_truthy(global_object, key)? else {
         return Ok(None);
     };
-    if value.is_boolean() {
-        return Ok(Some(if value.to_boolean() { shared } else { 0 }));
+    if let Some(enabled) = value.get_boolean() {
+        return Ok(Some(if enabled { shared } else { 0 }));
     }
     if value.is_string() {
         let name = value.to_js_string_view(global_object)?;
@@ -334,40 +352,40 @@ pub(crate) fn on_create(
 
     if let Some(value) = object.get(global_object, "closeOnBackpressureLimit")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects closeOnBackpressureLimit to be a boolean"
                 )));
-            }
+            };
 
-            server.close_on_backpressure_limit = value.to_boolean();
+            server.close_on_backpressure_limit = value;
         }
     }
 
     if let Some(value) = object.get(global_object, "sendPings")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects sendPings to be a boolean"
                 )));
-            }
+            };
 
-            server.send_pings_automatically = value.to_boolean();
+            server.send_pings_automatically = value;
         }
     }
 
     if let Some(value) = object.get(global_object, "publishToSelf")? {
         if !value.is_undefined_or_null() {
-            if !value.is_boolean() {
+            let Some(value) = value.get_boolean() else {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "websocket expects publishToSelf to be a boolean"
                 )));
-            }
+            };
 
             server
                 .handler
                 .flags
-                .set(HandlerFlags::PUBLISH_TO_SELF, value.to_boolean());
+                .set(HandlerFlags::PUBLISH_TO_SELF, value);
         }
     }
 

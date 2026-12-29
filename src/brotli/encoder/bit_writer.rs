@@ -1,4 +1,4 @@
-use super::matching::{load32, put_bytes};
+use super::matching::put_bytes;
 use crate::memory::{self, Result};
 
 const WORD: usize = size_of::<u64>();
@@ -80,6 +80,15 @@ pub(super) struct BitWriter {
 }
 
 impl BitWriter {
+    pub(super) fn clear(&mut self) {
+        self.buffer.clear();
+        self.position = 0;
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.buffer.capacity()
+    }
+
     /// Writing `bytes` more bytes will not allocate.
     pub(super) fn try_reserve(&mut self, bytes: usize) -> Result<()> {
         let needed = self.complete_count() + bytes + SPARE;
@@ -161,6 +170,11 @@ impl BitWriter {
         }
     }
 
+    /// `write` returns the new position.
+    pub(super) fn write_with(&mut self, write: impl FnOnce(&mut Vec<u8>, usize) -> usize) {
+        self.position = write(&mut self.buffer, self.position as usize) as u32;
+    }
+
     pub(super) fn write(&mut self, count: u32, value: u64) {
         self.write_bits(Bits::new(count, value));
     }
@@ -175,19 +189,11 @@ impl BitWriter {
         let start = self.complete_count();
         let (fit, rest) = bytes.split_at(bytes.len().min(self.buffer.len() - start));
         self.buffer[start..][..fit.len()].copy_from_slice(fit);
-        self.buffer.extend_from_slice(rest);
+        memory::extend(&mut self.buffer, rest);
         self.position += 8 * bytes.len() as u32;
         if let Some(incomplete) = self.buffer.get_mut(start + bytes.len()) {
             *incomplete = 0;
         }
-    }
-
-    /// Replaces up to 25 bits, more than four bytes before the position.
-    pub(super) fn overwrite(&mut self, position: usize, count: u32, value: u32) {
-        let shift = position % 8;
-        let old = load32(&self.buffer, position / 8);
-        let new = (old & !(((1 << count) - 1) << shift)) | (value << shift);
-        put_bytes(&mut self.buffer, position / 8, new.to_le_bytes());
     }
 }
 

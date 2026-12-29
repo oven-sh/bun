@@ -31,6 +31,8 @@ pub enum PollTag {
     ParentDeathWatchdog,
     #[cfg(not(windows))]
     MemoryPressure,
+    #[cfg(not(windows))]
+    FdPipe,
     SubprocessPipeReader,
     ShellPipeReader,
     ShellIoReader,
@@ -44,6 +46,8 @@ pub enum PollTag {
     LifecycleScript,
     InstallGit,
     SecurityScanReader,
+    ContentMapperReader,
+    ContentMapperWriter,
 }
 
 /// The receiver of an [`IoEvent`]. Safe to build: `set_owner` and `OwnedFilePoll::new` carry the contract.
@@ -118,7 +122,7 @@ impl IoEvent {
     }
 }
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// SAFETY: `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to.
-    pub(crate) fn __bun_run_io(owner: Owner, event: IoEvent);
+    pub(crate) unsafe fn __bun_run_io(owner: Owner, event: IoEvent);
 }

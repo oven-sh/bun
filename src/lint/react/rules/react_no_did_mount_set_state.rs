@@ -3,7 +3,6 @@ use crate::react::{
     supports_unsafe_lifecycle_prefix,
 };
 use crate::util_make_no_method_set_state_rule::{Mode, Walks, method_enclosing_set_state, should_be_noop};
-use crate::util_version::get_react_version_from_context;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
@@ -69,8 +68,8 @@ impl<const METHOD: usize> Rule for NoMethodSetState<METHOD> {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         let method = &METHODS[METHOD];
-        let is_oxlint = file.language().is_oxlint;
-        let is_candidate = if is_oxlint {
+        let tool = file.language().tool();
+        let is_candidate = if tool == Tool::Oxlint {
             (!method.oxlint_requires_jsx || is_jsx(file)) && file.mentions("setState") && file.mentions_any(method.names)
         } else {
             file.mentions_any(&["setState", "#setState"])
@@ -81,18 +80,14 @@ impl<const METHOD: usize> Rule for NoMethodSetState<METHOD> {
             return None;
         }
         // oxlint doesn't support `"detect"` or `defaultVersion`.
-        let check_unsafe_prefix = method.names.len() > 1
-            && match is_oxlint {
-                true => supports_unsafe_lifecycle_prefix(file),
-                false => get_react_version_from_context(file) >= (16, 3, 0),
-            };
+        let check_unsafe_prefix = method.names.len() > 1 && supports_unsafe_lifecycle_prefix(file);
         let names = if check_unsafe_prefix { method.names } else { &method.names[..1] };
         Some(State { names, ..State::default() })
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let names = cx.state.names;
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             let name_matches = |name: &[u8]| names.iter().any(|it| it.as_bytes() == name);
             if let Some(name) = method_enclosing_set_state(e, &name_matches, self.mode, &mut cx.state.walks)
                 && let Some(callee) = e.callee()

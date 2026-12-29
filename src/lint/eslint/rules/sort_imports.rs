@@ -132,9 +132,9 @@ impl SortImports {
         let previous_syntax = previous.syntax;
         if syntax != previous_syntax {
             if self.rank[syntax as usize] < self.rank[previous_syntax as usize] {
-                let name: fn(Syntax) -> &'static str = match cx.language().is_oxlint {
-                    true => Syntax::capitalized_name,
-                    false => Syntax::name,
+                let name: fn(Syntax) -> &'static str = match cx.language().tool() {
+                    Tool::Oxlint => Syntax::capitalized_name,
+                    Tool::Eslint => Syntax::name,
                 };
                 cx.report(statement, UNEXPECTED_SYNTAX_ORDER)
                     .data("syntaxA", name(syntax))
@@ -189,9 +189,9 @@ impl Rule for SortImports {
         }
         // oxlint stops at the first statement that isn't an import declaration.
         let first = file.body().iter().skip_while(|it| it.directive().is_some());
-        let end = match file.language().is_oxlint {
-            true => first.take_while(|it| it.tag() == StmtTag::Import).last().map_or(0, |it| it.span().end),
-            false => u32::MAX,
+        let end = match file.language().tool() {
+            Tool::Oxlint => first.take_while(|it| it.tag() == StmtTag::Import).last().map_or(0, |it| it.span().end),
+            Tool::Eslint => u32::MAX,
         };
         (end > 0).then_some((None, end))
     }

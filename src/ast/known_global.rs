@@ -99,10 +99,7 @@ impl KnownGlobal {
             return None;
         }
 
-        // SAFETY: `original_name` is an arena-owned slice valid for the
-        // lifetime of the symbol table (set at declaration time, never freed
-        // before `P` teardown).
-        let original_name = symbol.original_name.slice();
+        let original_name = symbol.original_name;
         let constructor = lookup(original_name)?;
 
         match constructor {

@@ -1,7 +1,7 @@
 // A JavaScript file of 4 MB or more is lowered in parts, on as many threads as the build has. `--aot-testing=LowersInParts` does the same with a
 // small one. The program does what it does under `bun run`, and the executable is the same on one thread and on all of them.
 import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { slot, spawned, unsupported } from "./harness/commands";
@@ -129,12 +129,28 @@ console.log(d.name, e.name, h.name, K.s.name, new K().f.name, K.q(), K.prototype
 console.log([1].map(function own() { return own.name; })[0], (function () {}).name === "", (class {}).name === "", (() => {}).name === "");
 `;
 
+// The class is created outside of the parts, and its methods are lowered in them. Each inferred its own type for `key`, and so its own place for `#q`.
+const keyed = `const sign = Symbol();
+let list = [];
+for (const at of "a") list.push(sign);
+if (process.argv.length > 99) for (const at of "b") list = list.filter(Boolean);
+ list.map(key => { class Keyed { [key] = 1; #p = "p"; #q = "q";
+  a() { return "aaaaaaaaaaaaaaaaaaaa"; }
+  b() { return "bbbbbbbbbbbbbbbbbbbb"; }
+  c() { return "cccccccccccccccccccc"; }
+  d() { return "dddddddddddddddddddd"; }
+  e() { return "eeeeeeeeeeeeeeeeeeee"; }
+  q() { return this.#q; } }
+console.log(new Keyed().q()); });
+`;
+
 describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
   test.each([
     ["modules in wrappers", wrapped],
     ["functions and classes of one scope", flat],
     ["hoisted functions beside initializers", hoisted],
     ["names that the code around a function gives it", named],
+    ["a class with a computed field whose key comes from a list that loops fill", keyed],
     ["modules in wrappers, all in one function", `\n(function () {${wrapped}}).call(this);\n`],
     ["functions and classes of one function", `;(() => {${flat}})();\n`],
     ["names given inside one function", `;(() => {${flat}${named}})();\n`],
@@ -178,3 +194,125 @@ describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
     }),
   );
 });
+
+test.skipIf(!!unsupported)("a file that imports what isn't there is not lowered in parts", () =>
+  slot(async () => {
+    using dir = tempDir("aot-in-parts-missing", {
+      "bundle.mjs": `import missing from "a-package-that-is-not-there";
+export function find(list, test) {
+  for (let n = 0; n < list.length; n++) {
+    const item = test(list[n], n);
+    if (item) return () => item + n;
+  }
+}
+export function count(list) { let total = 0; for (const item of list) total += find([item], x => x)(); return () => total; }
+export function name(a) { const b = a + missing; return () => b; }
+`,
+      "required.js": `try { require("./bundle.mjs"); } catch { console.log("thrown"); }`,
+      "imported.js": `try { console.log(await import("./bundle.mjs")); } catch { console.log("thrown"); }`,
+      "worker.js": `const worker = new Worker("./bundle.mjs"); worker.onerror = () => { console.log("thrown"); process.exit(0); };`,
+    });
+    const folder = String(dir);
+    for (const main of ["required", "imported", "worker"]) {
+      const built = await spawned(
+        [bunExe(), "build", "--compile", "--aot", "--aot-testing=LowersInParts", "--outfile", main, `./${main}.js`],
+        folder,
+        env,
+      );
+      expect(built.exitCode, built.stderr).toBe(0);
+      const ran = await spawned([join(folder, main)], folder, env);
+      expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "thrown\n", exitCode: 0 });
+    }
+  }),
+);
+
+// Two chains of functions, each of which calls the next one, through twelve files. The checker reaches a limit in some part of them, and which part that is depends on the order of the threads.
+function writeChains() {
+  const fileCount = 12;
+  const chains = [
+    {
+      name: "alias",
+      length: 4137,
+      fileOf: (index: number) => (index * 2) % fileCount,
+      body: (call: string) => `const v = ${call}; return v;`,
+    },
+    {
+      name: "copy",
+      length: 3486,
+      fileOf: (index: number) => (Math.floor(index / 40) * 4 + 1) % fileCount,
+      body: (call: string) => `const v = ${call}; return { n: v.n, k: v.k, l: v.l };`,
+    },
+  ];
+  const texts = Array.from({ length: fileCount }, () => [] as string[]);
+  const imported = Array.from({ length: fileCount }, () => new Map<string, number>());
+  const readers = Array.from({ length: fileCount }, () => [] as string[]);
+  for (const { name, length, fileOf, body } of chains) {
+    const callFrom = (file: number, index: number) => {
+      if (fileOf(index) !== file) imported[file].set(`${name}${index}`, fileOf(index));
+      return `${name}${index}(a)`;
+    };
+    for (let index = 0; index <= length; index++) {
+      const file = fileOf(index);
+      const result = index === length ? `return { n: 1, k: "a", l: ["x", "y"] };` : body(callFrom(file, index + 1));
+      texts[file].push(`export function ${name}${index}(a) { ${result} }`);
+    }
+    for (let reader = 0; reader < 24; reader++) {
+      const file = reader % fileCount;
+      const start = [0, length, (reader * 37) % (length + 1), (reader * 11) % Math.floor(length / 10)][reader % 4];
+      const call = callFrom(file, start);
+      const use = [
+        `const v = ${call}; t += v.n;`,
+        `for (const x of ${call}.l) t += x.length;`,
+        `const { n, k } = ${call}; t += n + k.length;`,
+      ][reader % 3];
+      readers[file].push(`${name}Reader${reader}`);
+      texts[file].push(`export function ${name}Reader${reader}(a) { let t = 0; ${use} return t; }`);
+    }
+  }
+  const files: Record<string, string> = {};
+  texts.forEach((functions, file) => {
+    const imports = [...imported[file]].map(([name, from]) => `import { ${name} } from "./m${from}.js";`);
+    files[`m${file}.js`] = [...imports, ...functions, ""].join("\n");
+  });
+  files["entry.js"] = [
+    ...readers.map((names, file) => `import { ${names.join(", ")} } from "./m${file}.js";`),
+    "let t = 0;",
+    ...readers.flat().map(name => `try { t += ${name}(1); } catch {}`),
+    "console.log(t);",
+  ].join("\n");
+  return files;
+}
+
+test.skipIf(!!unsupported)(
+  "a file in which a part gave up is the same in every build",
+  () =>
+    slot(async () => {
+      using dir = tempDir("aot-in-parts-gave-up", writeChains());
+      const folder = String(dir);
+      const programs = new Set<string>();
+      for (let build = 0; build < (isASAN ? 6 : 12); build++) {
+        const written = join(folder, `program${build}`);
+        const built = await spawned(
+          [
+            bunExe(),
+            "build",
+            "--compile",
+            "--aot",
+            "--aot-threads=8",
+            "--aot-testing=LowersInParts",
+            "--aot-testing=NoExecutable",
+            `--aot-out=${written}`,
+            "./entry.js",
+            "--outfile",
+            join(folder, "program"),
+          ],
+          folder,
+          env,
+        );
+        expect(built.exitCode, built.stderr).toBe(0);
+        programs.add(Bun.SHA256.hash(readFileSync(written), "hex"));
+      }
+      expect(programs.size).toBe(1);
+    }),
+  120_000,
+);

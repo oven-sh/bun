@@ -21,6 +21,7 @@ pub mod StandaloneModuleGraph;
 pub mod compiled_program;
 mod executable_file;
 pub mod executable_request;
+pub mod program_file;
 pub use compiled_program::{
     CompiledEntryPointInput, CompiledPackageNameInput, CompiledPathAliasInput, CompiledProgramInput,
 };

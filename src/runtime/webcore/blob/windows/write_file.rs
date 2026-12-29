@@ -117,7 +117,9 @@ impl WriteFile {
                 matches!(fd.stdio_tag(), Some(Stdio::StdOut | Stdio::StdErr))
                     || sys::windows::is_disk_file(*fd)
             }
-            Target::Path { resolved_path, .. } => !sys::windows::is_device_path(resolved_path),
+            Target::Path { resolved_path, .. } => {
+                (resolved_path.as_ref()).is_ok_and(|path| !sys::windows::is_device_path(path))
+            }
         };
         if !is_allowed {
             return None;

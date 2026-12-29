@@ -1,14 +1,16 @@
 use crate::mal_prelude::*;
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
+use bun_sort::SortByNumber;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::LinkerContext;
 use crate::js_meta;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
 use crate::linker_graph::is_external_dynamic_import;
 use crate::{
-    Chunk, CrossChunkImportItem, CrossChunkImportItemList, Index, IndexInt, Ref, RefImportData,
-    ResolvedExports, StableRef, WrapKind, chunk,
+    Chunk, CrossChunkImportItem, Index, IndexInt, Ref, RefImportData, ResolvedExports, StableRef,
+    WrapKind, chunk,
 };
 
 pub(crate) fn compute_cross_chunk_dependencies<'a>(
@@ -70,7 +72,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     import_records: &'a mut [bun_ast::import_record::List<'bump>],
     flags: &'a [js_meta::Flags],
     ast_flags: &'a [crate::bundled_ast::Flags],
-    entry_point_chunk_indices: &'a [IndexInt],
+    entry_point_chunk_indices: &'a [AtomicU32],
     imports_to_bind: &'a [RefImportData],
     wrapper_refs: &'a [Ref],
     exports_refs: &'a [Ref],
@@ -80,7 +82,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     parts_live: &'a [AutoBitSet],
     preload_entries: Option<&'a AutoBitSet>,
     chunks_runtime_ref: Ref,
-    symbols: &'a bun_ast::symbol::Map,
+    symbols: &'a bun_ast::symbol::Map<'a>,
 }
 
 impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
@@ -133,8 +135,9 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             source_index,
                         )
                     {
-                        let other_chunk_index =
-                            entry_point_chunk_indices[import_record.source_index.get() as usize];
+                        let other_chunk_index = entry_point_chunk_indices
+                            [import_record.source_index.get() as usize]
+                            .load(Ordering::Relaxed);
                         import_record.path.text = chunks[other_chunk_index as usize].unique_key;
                         import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
                         import_record.source_index = Index::INVALID;
@@ -151,7 +154,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             } else {
                                 &mut chunk_meta.dynamic_imports
                             };
-                            let _ = deps.put(other_chunk_index, ()); // OOM-only Result
+                            deps.put(other_chunk_index, ());
                         }
                     }
                 }
@@ -199,14 +202,17 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
                         if let Some(namespace_alias) = &symbol.namespace_alias {
+                            // Nothing declares the namespace of a file without exports.
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue 'refs;
+                            }
                             ref_to_use = namespace_alias.namespace_ref;
                         }
                         ref_to_use
                     };
 
                     if cfg!(debug_assertions) {
-                        // SAFETY: `original_name` is an arena slice valid for the link pass.
-                        let name = symbols.get_const(ref_to_use).unwrap().original_name.slice();
+                        let name = symbols.get_const(ref_to_use).unwrap().original_name;
                         debug!(
                             "Cross-chunk import: {} {:?}",
                             bstr::BStr::new(name),
@@ -219,7 +225,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     // be moved to a separate chunk than the use of a symbol even if
                     // the definition and use of that symbol are originally from the
                     // same source file.
-                    let _ = chunk_meta.imports.put(ref_to_use, ()); // OOM-only Result
+                    chunk_meta.imports.put(ref_to_use, ());
                 }
             }
         }
@@ -257,19 +263,20 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // property access off the namespace symbol instead of a bare
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
-                        if let Some(namespace_alias) =
-                            &symbols.get_const(target_ref).unwrap().namespace_alias
-                        {
+                        let symbol = symbols.get_const(target_ref).unwrap();
+                        if let Some(namespace_alias) = &symbol.namespace_alias {
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue;
+                            }
                             target_ref = namespace_alias.namespace_ref;
                         }
 
                         if cfg!(debug_assertions) {
-                            // SAFETY: arena slice valid for the link pass.
-                            let name = symbols.get_const(target_ref).unwrap().original_name.slice();
+                            let name = symbols.get_const(target_ref).unwrap().original_name;
                             debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
                         }
 
-                        let _ = chunk_meta.imports.put(target_ref, ()); // OOM-only Result
+                        chunk_meta.imports.put(target_ref, ());
                     }
                 }
 
@@ -277,14 +284,13 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     && preload_entries.is_set(chunk.entry_point.source_index() as usize)
                 {
                     let chunks_ref = symbols.follow(deps.chunks_runtime_ref);
-                    let _ = chunk_meta.imports.put(chunks_ref, ()); // OOM-only Result
+                    chunk_meta.imports.put(chunks_ref, ());
                 }
 
                 // Ensure "exports" is included if the current output format needs it
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
                 if flags.force_include_exports_for_entry_point || default_is_namespace {
-                    // result intentionally discarded
-                    let _ = chunk_meta.imports.put(
+                    chunk_meta.imports.put(
                         deps.exports_refs[chunk.entry_point.source_index() as usize],
                         (),
                     );
@@ -293,8 +299,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                 // Include the wrapper if present
                 // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1053-L1056
                 if flags.wrap != WrapKind::None {
-                    // result intentionally discarded
-                    let _ = chunk_meta.imports.put(
+                    chunk_meta.imports.put(
                         deps.wrapper_refs[chunk.entry_point.source_index() as usize],
                         (),
                     );
@@ -363,7 +368,7 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
         }
     }
     for imported in imported_chunks.iter_mut() {
-        imported.sort_unstable();
+        imported.sort_numbers();
         imported.dedup();
     }
     loop {
@@ -411,8 +416,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             if let Some(other_chunk_index) = symbol.chunk_index() {
                 if other_chunk_index as usize != chunk_index {
                     if cfg!(debug_assertions) {
-                        // SAFETY: arena slices valid for the link pass.
-                        let name = symbol.original_name.slice();
+                        let name = symbol.original_name;
                         let path = {
                             &c.parse_graph().input_files.items_source()
                                 [import_ref.source_index() as usize]
@@ -428,20 +432,16 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
                     {
                         let js = chunks[chunk_index].content.javascript_mut();
-                        let entry = js.imports_from_other_chunks.get_or_put_value(
-                            other_chunk_index,
-                            CrossChunkImportItemList::default(),
-                        )?;
-                        entry
-                            .value_ptr
+                        js.imports_from_other_chunks
+                            .entry(other_chunk_index)
+                            .or_default()
                             .push(CrossChunkImportItem { r#ref: import_ref });
                     }
-                    let _ = chunk_metas[other_chunk_index as usize]
+                    chunk_metas[other_chunk_index as usize]
                         .exports
-                        .get_or_put(import_ref);
+                        .insert(import_ref, ());
                 } else {
-                    // SAFETY: arena slice valid for the link pass.
-                    let name = symbol.original_name.slice();
+                    let name = symbol.original_name;
                     debug!(
                         "{} imports from itself (chunk {})",
                         bstr::BStr::new(name),
@@ -478,17 +478,17 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                     continue;
                 }
                 // Nothing is used from it; skip it if loading it runs nothing.
-                if inert.is_none() {
-                    inert = Some(inert_chunks(c, chunks)?);
-                }
-                if inert.as_ref().unwrap().is_set(other_chunk_index) {
+                let inert = match &inert {
+                    Some(inert) => inert,
+                    None => inert.insert(inert_chunks(c, chunks)?),
+                };
+                if inert.is_set(other_chunk_index) {
                     continue;
                 }
                 let js = chunks[chunk_index].content.javascript_mut();
-                let _ = js.imports_from_other_chunks.get_or_put_value(
-                    other_chunk_index as u32,
-                    CrossChunkImportItemList::default(),
-                );
+                js.imports_from_other_chunks
+                    .entry(other_chunk_index as u32)
+                    .or_default();
             }
         }
 
@@ -535,11 +535,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
         debug_assert_eq!(chunks.len(), chunk_metas.len());
         for (chunk, chunk_meta) in chunks.iter_mut().zip(chunk_metas.iter_mut()) {
-            if !matches!(chunk.content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(repr) = &mut chunk.content else {
                 continue;
-            }
-
-            let repr = chunk.content.javascript_mut();
+            };
 
             match c.options.output_format {
                 OutputFormat::Esm => {
@@ -565,7 +563,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                             alias_loc: bun_ast::Loc::EMPTY,
                             original_name: bun_ast::StoreStr::EMPTY,
                         });
-                        let _ = repr.exports_to_other_chunks.put(ref_, ()); // OOM-only Result
+                        repr.exports_to_other_chunks.put(ref_, ());
                     }
 
                     if clause_items.len() > 0 {
@@ -602,15 +600,10 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // (which only reads `chunks[other].exports_to_other_chunks` — disjoint), then write
         // the fields back at loop end.
         for chunk_index in 0..chunks.len() {
-            if !matches!(chunks[chunk_index].content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(js) = &mut chunks[chunk_index].content else {
                 continue;
-            }
-            let mut imports_from_other_chunks = core::mem::take(
-                &mut chunks[chunk_index]
-                    .content
-                    .javascript_mut()
-                    .imports_from_other_chunks,
-            );
+            };
+            let mut imports_from_other_chunks = core::mem::take(&mut js.imports_from_other_chunks);
             let mut cross_chunk_imports =
                 core::mem::take(&mut chunks[chunk_index].cross_chunk_imports);
             // `take` expresses the move-out/move-in: mutate the Vec, then

@@ -9,14 +9,7 @@
 /// single-threaded and reentrant: a host function may call back into JS, which
 /// may call back into Rust, but always on the *same* OS thread. There is no
 /// true concurrent aliasing — only stacked, same-thread reentrancy. `JsCell`
-/// is the Rust spelling of that contract.
-///
-/// `get_mut()` is therefore *not* sound under arbitrary `Sync` semantics — the
-/// `unsafe impl Sync` below is a lie to the type system that we discharge by
-/// the thread-affinity invariant: a `JsCell` embedded in `VirtualMachine` (or
-/// any JS-heap-adjacent struct) is only ever touched from its owning JS
-/// thread. Cross-thread access goes through `ConcurrentTask` /
-/// `enqueueTaskConcurrent`, which never hands out a `&JsCell`.
+/// is the Rust spelling of that contract: like `Cell<T>`, it is not `Sync`.
 ///
 /// This is morally `Cell<T>` with a `get_mut`-from-`&self` escape hatch and
 /// no `T: Copy` bound. [`Self::with_mut`] is the safe entry point (the
@@ -25,15 +18,6 @@
 /// explicitly.
 #[repr(transparent)]
 pub struct JsCell<T>(core::cell::UnsafeCell<T>);
-
-// SAFETY: see type-level docs — `JsCell` is only dereferenced on the owning
-// JS thread; the `Sync` impl exists so `&'static VirtualMachine` (which
-// contains `JsCell` fields) satisfies `'static`-bound trait objects and
-// `thread_local!` accessors without `T: Sync` cascading everywhere. It is NOT
-// a license for cross-thread `get_mut()`.
-unsafe impl<T> Sync for JsCell<T> {}
-// SAFETY: same single-thread-owner invariant as `Sync` above.
-unsafe impl<T> Send for JsCell<T> {}
 
 impl<T> JsCell<T> {
     #[inline(always)]
@@ -46,7 +30,8 @@ impl<T> JsCell<T> {
     /// possible — keep borrows short).
     #[inline(always)]
     pub fn get(&self) -> &T {
-        // SAFETY: single-JS-thread invariant — see type docs.
+        // SAFETY: `JsCell` is not `Sync`, so no other thread writes the value during this borrow.
+        // Unchecked invariant: no write on this thread overlaps it.
         unsafe { &*self.0.get() }
     }
 
@@ -86,8 +71,8 @@ impl<T> JsCell<T> {
     /// the mutation does not need to outlive a single expression.
     #[inline(always)]
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        // SAFETY: single-JS-thread invariant (see type docs); the `&mut T`
-        // is confined to `f`'s frame and cannot be stored or returned.
+        // SAFETY: `JsCell` is not `Sync`, so no other thread accesses the value during `f`, and the `&mut T`
+        // cannot escape `f`. Unchecked invariant: `f` does not access this cell again.
         f(unsafe { &mut *self.0.get() })
     }
 

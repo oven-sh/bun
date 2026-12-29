@@ -5445,9 +5445,9 @@ test.concurrent("successfully removes and corrects symlinks", async () => {
 });
 
 describe.concurrent("empty directory where a dependency symlink belongs", () => {
-  // ninja creates the directory of every declared output before running the
-  // command, and bun's own build declares `node_modules/<pkg>/package.json` as
-  // outputs of its `bun install` step, so the install finds an empty
+  // Build tools create the directory of every declared output before running
+  // the command, so with `node_modules/<pkg>/package.json` declared as an
+  // output of a `bun install` step, the install finds an empty
   // `node_modules/<pkg>/`. Only a directory with a package.json is left in
   // place: that is what `bun patch <pkg>` produces while the user edits it.
 
@@ -7937,10 +7937,13 @@ describe.concurrent("global virtual store", () => {
         bunExe(),
         "-e",
         `const { existsSync } = require("fs");
-        const [, path, stop] = process.argv;
+        const [, entry, path, stop] = process.argv;
         let missing = 0;
-        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!existsSync(path)) missing++;
+        // A lookup that went into the old entry ahead of the swap fails once that is removed. The next one finds the new entry.
+        const isThere = () => existsSync(entry) && (existsSync(path) || existsSync(path));
+        while (!existsSync(stop)) for (let i = 0; i < 500; i++) if (!isThere()) missing++;
         console.log(missing);`,
+        entry,
         join(entry, "node_modules", "no-deps", "package.json"),
         stop,
       ],

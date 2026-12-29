@@ -1,14 +1,12 @@
-use bun_alloc::AllocError;
-
 use crate::DELIMITER;
 
 fn trim_path_delimiters(input: &[u8]) -> &[u8] {
     let mut trimmed = input;
-    while !trimmed.is_empty() && trimmed[0] == DELIMITER {
-        trimmed = &trimmed[1..];
+    while let [DELIMITER, rest @ ..] = trimmed {
+        trimmed = rest;
     }
-    while !trimmed.is_empty() && trimmed[trimmed.len() - 1] == DELIMITER {
-        trimmed = &trimmed[0..trimmed.len() - 1];
+    while let [rest @ .., DELIMITER] = trimmed {
+        trimmed = rest;
     }
     trimmed
 }
@@ -19,22 +17,21 @@ pub struct EnvPath {
 }
 
 impl EnvPath {
-    pub fn init_capacity(capacity: usize) -> Result<Self, AllocError> {
-        // `Vec::with_capacity` aborts on OOM under the global mimalloc allocator.
-        Ok(Self {
+    pub fn init_capacity(capacity: usize) -> Self {
+        Self {
             buf: Vec::with_capacity(capacity),
-        })
+        }
     }
 
     pub fn slice(&self) -> &[u8] {
         self.buf.as_slice()
     }
 
-    pub fn append(&mut self, input: &[u8]) -> Result<(), AllocError> {
+    pub fn append(&mut self, input: &[u8]) {
         let trimmed = crate::without_trailing_sep(trim_path_delimiters(input));
 
         if trimmed.is_empty() {
-            return Ok(());
+            return;
         }
 
         if !self.buf.is_empty() {
@@ -44,6 +41,5 @@ impl EnvPath {
         } else {
             self.buf.extend_from_slice(trimmed);
         }
-        Ok(())
     }
 }

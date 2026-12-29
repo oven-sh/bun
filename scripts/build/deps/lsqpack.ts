@@ -8,6 +8,7 @@
 import type { Dependency, DirectBuild } from "../source.ts";
 
 const LSQPACK_COMMIT = "91567706c41c0d97ab8dc576873ecd472d7869fa";
+const LSQPACK_SHA256 = "10c1209fc1ed2c9b31a7e16ee34a62637ad906c8018e5a7cec9dbdcd6f3e73dd";
 
 /**
  * The width of `name_len` and `val_len` in `struct lsxpack_header`, which
@@ -27,6 +28,7 @@ export const lsqpack: Dependency = {
     kind: "github-archive",
     repo: "litespeedtech/ls-qpack",
     commit: LSQPACK_COMMIT,
+    sha256: LSQPACK_SHA256,
   }),
 
   patches: [
@@ -37,6 +39,9 @@ export const lsqpack: Dependency = {
     // The decoder asks dhi_prepare_decode() for room for the bytes it has in
     // hand, so the buffer of a long name or value grows as it arrives.
     "patches/lsqpack/decode-room-for-bytes-in-hand.patch",
+    // The decoder failed a field section with no field lines, which is valid
+    // (RFC 9204 section 4.5), and lsquic then closed the connection.
+    "patches/lsqpack/accept-empty-field-section.patch",
   ],
 
   // lsqpack.c is compiled inside the lsquic dep because lsquic feeds it a

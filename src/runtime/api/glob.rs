@@ -47,11 +47,7 @@ impl<'a> IntoError<'a> for ScanError<'a> {
 
 struct ScanOpts {
     cwd: Option<Box<[u8]>>,
-    dot: bool,
-    absolute: bool,
-    only_files: bool,
-    follow_symlinks: bool,
-    error_on_broken_symlinks: bool,
+    walk: walk::Options,
 }
 
 impl ScanOpts {
@@ -105,11 +101,13 @@ impl ScanOpts {
                 None => None,
             }
             .or_else(|| bun_core::working_directory_in_executable().map(Box::from)),
-            dot: options.dot,
-            absolute: options.absolute,
-            only_files: options.only_files,
-            follow_symlinks: options.follow_symlinks,
-            error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            walk: walk::Options {
+                dot: options.dot,
+                absolute: options.absolute,
+                only_files: options.only_files,
+                follow_symlinks: options.follow_symlinks,
+                error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            },
         })
     }
 }
@@ -122,7 +120,8 @@ pub(crate) mod standalone_accessor {
     use bun_glob::walk::{Accessor, AccessorDirEntry, AccessorDirIter};
     use bun_paths::Path;
     use bun_standalone_graph::Graph;
-    use bun_sys::{E, Error as SysError, FileKind, Result as Maybe, Stat, Tag};
+    use bun_standalone_graph::compiled_program::SourcePathKind;
+    use bun_sys::{E, Error as SysError, Result as Maybe, Stat, Tag};
 
     pub(crate) struct StandaloneAccessor;
 
@@ -156,7 +155,7 @@ pub(crate) mod standalone_accessor {
     }
 
     pub(crate) struct StandaloneDirIter {
-        entries: std::vec::IntoIter<(Box<[u8]>, bool)>,
+        entries: std::vec::IntoIter<(Box<[u8]>, SourcePathKind)>,
         name: Box<[u8]>,
     }
 
@@ -164,18 +163,13 @@ pub(crate) mod standalone_accessor {
         type Handle = StandaloneHandle;
 
         fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
-            let Some((name, is_dir)) = self.entries.next() else {
+            let Some((name, kind)) = self.entries.next() else {
                 return Ok(None);
             };
             self.name = name;
             Ok(Some(AccessorDirEntry {
                 name: &self.name,
-                kind: if is_dir {
-                    FileKind::Directory
-                } else {
-                    FileKind::File
-                },
-                symlink_target: None,
+                kind: bun_sys::FileKind::from(kind).into(),
             }))
         }
 
@@ -263,7 +257,6 @@ pub(crate) struct WalkTask {
     err: Option<WalkTaskErr>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct WalkJs {
     promise: JSPromiseStrong,
 }
@@ -332,35 +325,17 @@ impl Glob {
         }
         let match_opts = ScanOpts::new(argument, fn_name)?;
 
-        fn init_walker<'a, A: walk::Accessor>(
+        fn init_walker<A: walk::Accessor>(
             pattern: &[u8],
             opts: &ScanOpts,
-        ) -> Result<Box<walk::GlobWalker<A, false>>, ScanError<'a>> {
-            let result = match &opts.cwd {
-                Some(cwd) => walk::GlobWalker::<A, false>::init_with_cwd(
-                    pattern,
-                    cwd,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
-                None => walk::GlobWalker::<A, false>::init(
-                    pattern,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
+        ) -> Box<walk::GlobWalker<A, false>> {
+            let walker = match &opts.cwd {
+                Some(cwd) => {
+                    walk::GlobWalker::<A, false>::init_with_cwd(pattern, cwd, opts.walk, None)
+                }
+                None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
-            result
-                .map_err(|err| ScanError::Runtime(err.into()))?
-                .map(Box::new)
-                .map_err(ScanError::Sys)
+            Box::new(walker)
         }
 
         // Match the walker's root choice (`Iterator::init`): an absolute
@@ -390,13 +365,13 @@ impl Glob {
 
         if in_standalone_graph {
             return Ok(AnyGlobWalker::Standalone(
-                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts)?,
+                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts),
             ));
         }
         Ok(AnyGlobWalker::Fs(init_walker::<walk::SyscallAccessor>(
             self.pattern.slice(),
             &match_opts,
-        )?))
+        )))
     }
 }
 

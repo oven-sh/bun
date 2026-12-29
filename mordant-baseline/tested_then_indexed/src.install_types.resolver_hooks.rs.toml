@@ -1,0 +1,2 @@
+[bun_install_types]
+"tested_then_indexed:src/install_types/resolver_hooks.rs" = 1

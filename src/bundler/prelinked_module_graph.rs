@@ -8,6 +8,7 @@
 use bun_js_printer::analyze_transpiled_module::{
     FetchParameters, ModuleInfo, ModulePhase, RecordKind, StringID,
 };
+use bun_sort::SortByNumber;
 
 use crate::analyze_transpiled_module::ModuleInfoSlotTableBuilder;
 
@@ -128,7 +129,7 @@ pub fn module_count(bytes: &[u8]) -> Option<u32> {
 /// Serializes the graph for `modules` (graph module `i` is `modules[i]`). `string_table` gives a string's runtime slot
 /// (`EncoderStringTable::slotFor`); name hashes are `WTF::StringImpl::hash()`. Must run before `strings` is serialized
 /// (module keys are interned into it). `None` if the graph does not fit the format; the caller then keeps per-module
-/// `module_info` bodies.
+/// `module_info` bodies. A module with a source phase import does not fit: the format has one phase bit per request.
 pub(crate) fn build(
     modules: &[ModuleInput<'_>],
     strings: &mut ModuleInfoSlotTableBuilder,
@@ -220,10 +221,10 @@ pub(crate) fn build(
     for module in graph.iter_mut() {
         module
             .imports
-            .sort_by_key(|import| (hash(import.local), import.local));
+            .sort_by_number(|import| (hash(import.local), import.local));
         module
             .exports
-            .sort_by_key(|export| (hash(export.name), export.name));
+            .sort_by_number(|export| (hash(export.name), export.name));
     }
 
     Some(serialize(&graph, strings.count(), &hashes))
@@ -269,6 +270,10 @@ fn parse_module(
     };
     // Local string id → shared sid; the two sentinels are the same values on both sides.
     let mut shared = |id: StringID| -> u32 {
+        debug_assert!(
+            id != StringID::STAR_SOURCE,
+            "a module with a source phase request is declined before its records are read"
+        );
         if id.0 >= STAR_NAMESPACE {
             return id.0;
         }
@@ -281,7 +286,7 @@ fn parse_module(
     if info.flags.contains_import_meta {
         flags |= module_flags::HAS_IMPORT_META;
     }
-    if info.flags.is_typescript {
+    if info.flags.loader.is_typescript() {
         flags |= module_flags::IS_TYPESCRIPT;
     }
     if info.flags.has_tla {
@@ -321,18 +326,19 @@ fn parse_module(
             FetchParameters::Json => (3, 0),
             host => (4, shared(StringID(host.0))),
         };
+        let phase_bit = match phase {
+            ModulePhase::Evaluation => 0,
+            ModulePhase::Defer => PHASE_DEFER_BIT,
+            // A record names `STAR_SOURCE` only beside a request of this phase, so the records read below have none.
+            ModulePhase::Source => return None,
+        };
         request_index
             .entry((specifier.0, value.to_script_fetch_parameters_type()))
             .or_insert_with(|| index);
         requests.push(Request {
             specifier: shared(specifier),
             module,
-            attributes: fetch_kind
-                | if phase == ModulePhase::Defer {
-                    PHASE_DEFER_BIT
-                } else {
-                    0
-                },
+            attributes: fetch_kind | phase_bit,
             host_defined,
         });
     }

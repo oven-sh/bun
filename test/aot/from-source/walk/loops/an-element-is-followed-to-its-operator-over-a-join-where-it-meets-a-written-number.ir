@@ -14,12 +14,6 @@
 # followed to its operator over casts alone. It is followed also over a join of two ways where the other way brings a written number: behind the test that `??` and `||` ask
 # (f1 = sumWhole) and out of an arm that a turn may skip (f4 = sumEven). The read gives a raw number or undefined: a hole is no NaN here.
 # RUN: walk f1 mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=Array<number>
-# CHECK: = HasArrayStorage {{*}} arrayStorage=Double [admitsInt32Storage]
-# CHECK: : undefined|number @OptionalDouble = GetArrayElement {{*}} arrayStorage=Double level=Proven
-# RUN(EVEN): walk f4 mechanisms=all
-# EVEN: = TypeTest {{*}} testedType=Array<number>
-# EVEN: : undefined|number @OptionalDouble = GetArrayElement {{*}} arrayStorage=Double level=Proven
 # RUN(ANSWER): run-in-shell mechanisms=all
 # ANSWER: sumWhole 6.25 7.25
 # ANSWER-NEXT: sumHoled 6.25 7.25

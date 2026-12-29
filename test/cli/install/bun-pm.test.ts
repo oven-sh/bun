@@ -2487,13 +2487,16 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
     expect(exitCode).toBe(0);
   });
 
-  test.skipIf(!isLinux)("bun install works when a cache entry fits but <entry>/package.json does not", async () => {
+  test.skipIf(!isLinux).each([
+    ["a cache entry fits but <entry>/package.json does not", 0],
+    ["the cache fits but its entry does not", 8],
+  ])("bun install works when %s", async (_, over) => {
     using dir = tempDir("pm-cache-entry-just-fits", {
       ...project,
       "package.json": JSON.stringify({ dependencies: { bar: "file:bar.tgz" } }),
       "bar.tgz": await Bun.file(join(import.meta.dir, "bar-0.0.2.tgz")).bytes(),
     });
-    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length;
+    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length + over;
     let cacheDir = String(dir);
     // Each name has to stay under NAME_MAX (255).
     while (length - cacheDir.length > 255) cacheDir = join(cacheDir, Buffer.alloc(200, "d").toString());
@@ -2520,7 +2523,7 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
 
     const { stdout, stderr, exitCode } = await runPm(String(dir), ["cache", "rm"], { BUN_INSTALL_CACHE_DIR: tooLong });
 
-    expect(stderr).toContain("ENAMETOOLONG getting cache directory");
+    expect(stderr).toContain("error: could not get the cache directory: ENAMETOOLONG");
     expect(stdout).toBe("");
     expect(exitCode).toBe(1);
     expect(await exists(join(String(dir), "node_modules"))).toBeFalse();
@@ -3558,7 +3561,7 @@ describe.concurrent("usage text keeps its indent", () => {
     expect(lines).toContain("  bun pm default-trusted      print the default trusted dependencies list");
 
     expect([bare.stderr, help.stderr]).toEqual(["", ""]);
-    expect(unknown.stderr).toBe('\nerror: "no-such-subcommand" unknown command\n');
+    expect(unknown.stderr).toBe('\nerror: unknown command "no-such-subcommand"\n');
     expect([bare.exitCode, help.exitCode, unknown.exitCode]).toEqual([0, 0, 1]);
   });
 
@@ -3617,4 +3620,26 @@ describe.concurrent("usage text keeps its indent", () => {
       exitCode: 1,
     });
   });
+});
+
+test("bun pm ls --all lists a package that has node_modules in its name", async () => {
+  using dir = tempDir("pm-ls-name", {
+    "package.json": JSON.stringify({ name: "root", dependencies: { xnode_modules: "file:./a", c: "file:./c" } }),
+    "a/package.json": JSON.stringify({ name: "xnode_modules", version: "1.0.0", dependencies: { c: "file:../b" } }),
+    "b/package.json": JSON.stringify({ name: "c", version: "2.0.0" }),
+    "c/package.json": JSON.stringify({ name: "c", version: "1.0.0" }),
+  });
+  await using install = spawn({
+    cmd: [bunExe(), "install"],
+    cwd: String(dir),
+    env,
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  expect(await install.exited).toBe(0);
+
+  await using ls = spawn({ cmd: [bunExe(), "pm", "ls", "--all"], cwd: String(dir), env, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([ls.stdout.text(), ls.exited]);
+  expect(stdout.split("\n").slice(1)).toEqual(["├── c@c", "└── xnode_modules@a", "    └── c@b", ""]);
+  expect(exitCode).toBe(0);
 });

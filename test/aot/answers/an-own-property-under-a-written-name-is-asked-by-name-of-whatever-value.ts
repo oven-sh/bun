@@ -30,6 +30,7 @@ function byHasOwn(value: any) { return Object.hasOwn(value, "from"); }
 function tell(run: () => unknown) { try { report(run() as boolean); } catch (error) { report(error instanceof TypeError ? "TypeError" : String(error)); } }
 const span: any = [1, 2, 3];
 span.from = 0;
+for (let turn = 0; turn < 2; turn++) isSpan(span);
 tell(() => isSpan(span));
 span.to = 3;
 tell(() => isSpan(span));

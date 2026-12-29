@@ -61,6 +61,8 @@ pub struct FileAnalysis<'s> {
     /// The reads of paths that start at the working directory.
     pub reads_below_working_folder: &'s [(ExprId, Atom)],
     pub named_paths: &'s [NamedPath],
+    /// Paths that the file makes of its own folder's and keeps, as in `const file = path.join(import.meta.dirname, "a.txt")`.
+    pub kept_paths: &'s [(ExprId, Atom)],
     /// Files and folders that the file creates or writes to, relative to its own folder.
     pub paths_created: &'s [Atom],
     /// Written names of WebAssembly files, as in `folder + "a.wasm"` where `folder` may be the file's own.
@@ -212,7 +214,32 @@ pub fn analyze_file<'s>(
     atoms: &Interner<'s>,
     arena: &'s Arena,
 ) -> (Bound<'s>, FileAnalysis<'s>) {
-    analyze::run(hir, options, inputs, &file, atoms, arena)
+    analyze::run(hir, options, inputs, &file, atoms, arena, None)
+}
+
+/// Each returns whether it changed the tree, which is then bound again.
+pub trait TreeChanges<'s> {
+    fn change_bound_tree(&mut self, hir: &mut File<'s>, bound: &Bound<'s>) -> bool;
+
+    fn change_folded_tree(
+        &mut self,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool;
+}
+
+/// `analyze_file()`, with the changes made before imports are looked for, if the format of the file is known by then.
+pub fn analyze_file_with_changes<'s>(
+    hir: &mut File<'s>,
+    options: BindOptions,
+    inputs: &FoldInputs<'s>,
+    file: FileInputs<'s>,
+    atoms: &Interner<'s>,
+    arena: &'s Arena,
+    changes: &mut dyn TreeChanges<'s>,
+) -> (Bound<'s>, FileAnalysis<'s>) {
+    analyze::run(hir, options, inputs, &file, atoms, arena, Some(changes))
 }
 
 /// The bindings of a file that is neither folded nor scanned: those that `analyze_file` returns, unless they depend on

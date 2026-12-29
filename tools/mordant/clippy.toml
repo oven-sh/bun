@@ -1,0 +1,1 @@
+# Keeps clippy from finding the workspace's clippy.toml, whose rules are for the code that ships.

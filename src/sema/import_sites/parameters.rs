@@ -8,6 +8,7 @@ use crate::hir::{
     StmtKind,
 };
 use crate::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 pub fn is_exported(hir: &File<'_>, bound: &Bound<'_>, symbol: SymbolId) -> bool {
@@ -99,7 +100,7 @@ pub fn find_names_exported_for(
         local.and_then(|it| exported.of_local_names.get(&it)),
     ];
     let mut places: SmallVec<[u32; 2]> = found.into_iter().flatten().flatten().copied().collect();
-    places.sort_unstable();
+    places.sort_numbers();
     places.dedup();
     let exports = bound.table(bound.symbol(bound.file_symbol).exports);
     let names = places.into_iter().map(|place| exports[place as usize].0);

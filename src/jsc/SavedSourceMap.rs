@@ -11,9 +11,13 @@ use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap};
 use bun_threading::Guarded;
 use bun_wyhash::hash;
 
+use crate::resolved_source::ModuleSystem;
+
 #[derive(Default)]
 pub struct SavedSourceMap {
     map: Guarded<HashTable>,
+    /// Of texts that may never run, see [`Self::store_waiting`].
+    waiting: Guarded<HashTable>,
 }
 
 enum Value {
@@ -71,14 +75,23 @@ impl SavedSourceMap {
 // zig_hash_map uses an 80% max load factor.
 type HashTable = HashMap<u64, Value, IdentityContext<u64>>;
 
+/// As `Bun::hasCommonJSExtension()` has it, which decides whether C++ calls [`SavedSourceMap::store_waiting`].
+fn has_common_js_extension(path: &[u8]) -> bool {
+    let end = bun_core::strings::index_of_char_usize(path, b'?').unwrap_or(path.len());
+    let path = &path[..end];
+    path.ends_with(b".cjs") || path.ends_with(b".cts")
+}
+
 impl SavedSourceMap {
+    /// `system` is that of the text that the mappings are for.
     pub fn put_mappings(
         &self,
         source: &bun_ast::Source,
         mappings: MutableString,
-    ) -> bun_js_printer::Result<()> {
+        system: ModuleSystem,
+    ) {
         let Some(incoming) = InternalSourceMap::new(&mappings.list) else {
-            return Ok(());
+            return;
         };
 
         // --hot can re-read a file mid-rewrite (truncate + write) and transpile
@@ -88,12 +101,24 @@ impl SavedSourceMap {
         // with no mappings can never answer a lookup, so dropping it is never
         // worse than installing it.
         if incoming.mapping_count() == 0 && self.map.lock().contains_key(&hash(source.path.text)) {
-            return Ok(());
+            return;
         }
 
-        let blob = mappings.list.into_boxed_slice();
-        self.put_value(source.path.text, Value::Internal(blob));
-        Ok(())
+        let value = Value::Internal(mappings.list.into_boxed_slice());
+        if system == ModuleSystem::Esm && has_common_js_extension(source.path.text) {
+            self.waiting.lock().insert(hash(source.path.text), value);
+            return;
+        }
+        self.put_value(source.path.text, value);
+    }
+
+    /// The ES module text of a .cjs or .cts file doesn't run if the file has run as CommonJS. Until C++ knows that it runs, errors need the
+    /// map of the text that did.
+    pub fn store_waiting(&self, path: &[u8]) {
+        let value = self.waiting.lock().remove(&hash(path));
+        if let Some(value) = value {
+            self.put_value(path, value);
+        }
     }
 
     fn put_value(&self, path: &[u8], value: Value) {

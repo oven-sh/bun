@@ -21,7 +21,6 @@ holdSuitesOffSanitizers(
   "test/regression/issue/21177.test.ts",
   "test/regression/issue/21830.test.ts",
   "test/regression/issue/23077/23077.test.ts",
-  "test/regression/issue/23865.test.ts",
   "test/regression/issue/26851.test.ts",
   "test/regression/issue/30887.test.ts",
   "test/regression/issue/36450.test.ts",

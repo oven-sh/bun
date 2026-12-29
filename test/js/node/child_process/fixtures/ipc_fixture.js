@@ -3,8 +3,8 @@ const path = require("path");
 const net = require("net");
 
 if (process.argv[2] === "child") {
-  // Send initial message to parent
-  process.send({ status: "Child process started" });
+  // Stays for the greeting, which the parent could not send to a child that has left.
+  process.once("message", () => process.send({ status: "Child process started" }));
 } else {
   // Spawn child process with IPC enabled
   const child = spawn(process.execPath, [process.argv[1], "child"], {
@@ -16,8 +16,8 @@ if (process.argv[2] === "child") {
     console.log("Parent received:", JSON.stringify(message));
   });
 
-  // Handle child process exit
-  child.on("exit", code => {
+  // 'exit' can come while the channel is still open.
+  child.on("close", code => {
     console.log(`Child process exited with code ${code}`);
     try {
       console.log("send returned", child.send({ msg: "uh oh" }));

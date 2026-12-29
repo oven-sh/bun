@@ -10,15 +10,15 @@ use bun_sema::json::Json;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
-use bun_sema_driver::host::{Disk, Provided, from_native};
+use bun_sema_driver::host::{Disk, Provided, from_native, to_native};
 use bun_sema_driver::typed_files::{
     ModuleTypes, Output, annotate_implicit_any, build_typed_files, emitted_declarations_of,
-    module_types, tsconfig_of_sources, typed_path_beside,
+    javascript_path_beside, module_types, tsconfig_of_sources, typed_path_beside,
 };
 use bun_sema_driver::{Diagnostic, PlanOptions, Report, Request};
 use bun_threading::Guarded;
 
-use super::declarations::{LIBS_WITHOUT_CONFIGURATION, bundler_path};
+use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files, bundler_path};
 use super::{Entries, Paths, already_read, request, script_kinds_by_extension, with_pages};
 
 const SKIPPED_TYPED_FILES: &str =
@@ -54,7 +54,7 @@ pub(crate) struct TypedFiles {
     pub(crate) compiler_options: CompilerOptions,
 }
 
-pub(crate) fn warn_about_skipped_typed_files(option: &str, log: &mut bun_ast::Log) {
+pub(crate) fn warn_about_skipped_typed_files(option: &str, log: &bun_ast::Log) {
     log.add_warning_fmt(
         None,
         bun_ast::Loc::EMPTY,
@@ -191,7 +191,7 @@ fn options_of_sources(cwd: &[u8], tsconfig: Option<&[u8]>) -> CompilerOptions {
 pub(crate) fn warn_unless_package_states(
     outdir: &[u8],
     compiler_options: &CompilerOptions,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     let outdir = from_native(outdir);
     let disk = Disk::with_already_read(1, Default::default(), &outdir);
@@ -219,7 +219,7 @@ pub(crate) fn warn_unless_package_states(
 
 pub(crate) fn typed_files_for_build(
     asked: &TypedFilesRequest<'_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> TypedFiles {
     let &TypedFilesRequest {
         cwd,
@@ -294,8 +294,9 @@ pub(crate) fn typed_files_for_build(
         loop {
             let texts = typed.iter().chain(declarations).chain(libs);
             let texts = texts.chain(&without_sources);
+            let mut texts = texts.map(|file| (to_native(&file.0), &file.1[..]));
             let provided = Provided {
-                already_read: already_read(cwd, &mut texts.map(|file| (&file.0[..], &file.1[..]))),
+                already_read: already_read(cwd, &mut texts),
                 ..Default::default()
             };
             let provided = with_pages(cwd, provided);
@@ -339,9 +340,17 @@ pub(crate) fn typed_files_for_build(
             after_file: Some(&note),
             ..request(cwd, sources_tsconfig, &entries, options, 0, None)
         };
-        let mut texts = emitted.iter().map(|file| (&file.0[..], &file.1[..]));
+        let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));
+        let inputs = modules.iter().map(|it| to_native(&it.path));
+        let build_files = build_files(
+            cwd,
+            bundler_outdir,
+            &mut written.iter().filter_map(|it| it.entry_point),
+            &mut inputs.filter(|it| javascript_path_beside(it).is_none()),
+        );
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
+            build_files,
             ..Default::default()
         };
         bun_sema_driver::check_provided_then(&request, with_pages(cwd, provided), |_| ());
@@ -351,7 +360,7 @@ pub(crate) fn typed_files_for_build(
         true => without_emitted_declarations,
         false => build_typed_files(outdir, &outputs, modules, &emitted_modules),
     };
-    let mut warn = |why: core::fmt::Arguments<'_>| {
+    let warn = |why: core::fmt::Arguments<'_>| {
         log.add_warning_fmt(
             None,
             bun_ast::Loc::EMPTY,

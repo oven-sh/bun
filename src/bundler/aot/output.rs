@@ -1,3 +1,4 @@
+use super::assets::spell_folders_above_root;
 use super::{AotBuild, AotEntryPoint};
 use crate::OutputFile;
 use crate::options::{OutputKind, Side};
@@ -5,6 +6,7 @@ use crate::output_file::{IndexOptional, Options, OptionsData};
 use bun_aot::Compilation;
 use bun_aot::compile::{EntryPointPaths, ProgramSummary};
 use bun_ast::Loader;
+use bun_core::env::OperatingSystem;
 use bun_paths::portable;
 use bun_resolver::compiled_program::name_in_plain_executable;
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -78,7 +80,8 @@ impl EntryPointNames<'_> {
 
 impl AotEntryPoint {
     /// The path of an entry point has the separators of the host, `C:\a\b.ts`. That of an embedded file is as the compiler writes it, `C:/a/b.ts`.
-    pub fn is_source_of(&self, embedded: &OutputFile, is_windows: bool) -> bool {
+    pub fn is_source_of(&self, embedded: &OutputFile, host: OperatingSystem) -> bool {
+        let is_windows = host == OperatingSystem::Windows;
         let is_same = |(&left, &right): (&u8, &u8)| {
             left == right || (is_windows && portable::is_sep(left) && portable::is_sep(right))
         };
@@ -103,7 +106,9 @@ pub(crate) fn finish_build(
         levels_above_root,
         holds_source_paths,
         program_files: _,
+        prefixed_forms: _,
         names_added_to_builtins,
+        importers,
     } = compilation;
     let ProgramSummary {
         entry_points: entry_paths,
@@ -120,11 +125,14 @@ pub(crate) fn finish_build(
         starts_workers_from_unseen_code,
         entry_points,
         root_directory: Vec::new(),
+        working_directory: Vec::new(),
+        preserves_symlinks: false,
         root_folders_spelled,
         levels_above_root,
         holds_source_paths,
         names_plugin,
         names_added_to_builtins,
+        importers,
         further_package_names: Vec::new(),
         refused_data: Vec::new(),
         files_for_file_system: Default::default(),
@@ -158,11 +166,14 @@ fn collect_output_files(
     let file_names = names.file_names(&graph_paths);
     for ((index, entry), dest_path) in entry_paths.into_iter().enumerate().zip(file_names) {
         // An entry point that has the path of an embedded copy of its source: the copy is its file.
+        // Above the root, the program asks for the copy `../a` as `_.._/a`.
         let is_copy = |file: &&mut OutputFile| {
+            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
             !names.module_prefix.is_empty()
                 && file.output_kind == OutputKind::Asset
                 && file.entry_point_index.is_none()
-                && bun_paths::without_leading_dot_slash(&file.dest_path) == &dest_path[..]
+                && (path == &dest_path[..]
+                    || path.starts_with(b"../") && spell_folders_above_root(path) == dest_path[..])
         };
         match embedded.iter_mut().find(is_copy) {
             Some(copy) => copy.entry_point_index = Some(index as u32),
@@ -395,20 +406,41 @@ mod tests {
     }
 
     #[test]
+    fn embedded_copy_above_the_root_is_the_file_of_its_entry_point() {
+        let (files, _) = collect_output_files(
+            vec![
+                entry(b"/$bunfs/root/a.ts", b"/project/src/a.ts"),
+                entry(b"/$bunfs/_.._/_.._/lib/b.node", b"/project/lib/b.node"),
+            ],
+            &EntryPointNames {
+                module_prefix: PREFIX,
+                levels_above_root: 2,
+                shown: &names(&["a.ts"]),
+                embedded: &names(&["a.js"]),
+            },
+            vec![embedded_file(b"../lib/b.node", None)],
+        );
+        let paths: Vec<&[u8]> = files.iter().map(|file| &*file.dest_path).collect();
+        assert_eq!(paths, [&b"a.js"[..], b"../lib/b.node"]);
+        assert_eq!(files[1].entry_point_index, Some(1));
+    }
+
+    #[test]
     fn entry_point_is_the_source_of_its_embedded_copy() {
+        use OperatingSystem::{Linux, Windows};
         let entry_point = |source_path: &[u8]| AotEntryPoint {
             source_path: source_path.to_vec(),
             module_path: Vec::new(),
         };
         let copy = |source_path: &[u8]| create_entry_file(b"worker-1a2b.js", source_path, 0);
         let on_windows = entry_point(b"C:\\project\\worker.js");
-        assert!(on_windows.is_source_of(&copy(b"C:/project/worker.js"), true));
-        assert!(on_windows.is_source_of(&copy(b"C:\\project\\worker.js"), true));
-        assert!(!on_windows.is_source_of(&copy(b"C:/project/other.js"), true));
-        assert!(!on_windows.is_source_of(&copy(b"C:/project/worker.jsx"), true));
+        assert!(on_windows.is_source_of(&copy(b"C:/project/worker.js"), Windows));
+        assert!(on_windows.is_source_of(&copy(b"C:\\project\\worker.js"), Windows));
+        assert!(!on_windows.is_source_of(&copy(b"C:/project/other.js"), Windows));
+        assert!(!on_windows.is_source_of(&copy(b"C:/project/worker.jsx"), Windows));
         let elsewhere = entry_point(b"/project/a\\b.js");
-        assert!(elsewhere.is_source_of(&copy(b"/project/a\\b.js"), false));
-        assert!(!elsewhere.is_source_of(&copy(b"/project/a/b.js"), false));
+        assert!(elsewhere.is_source_of(&copy(b"/project/a\\b.js"), Linux));
+        assert!(!elsewhere.is_source_of(&copy(b"/project/a/b.js"), Linux));
     }
 
     #[test]

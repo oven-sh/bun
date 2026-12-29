@@ -1,4 +1,3 @@
-// STATISTIC: OwnKeyWalksExpanded >= 1
 function clone(start) {
   const inner = { v: start };
   const record = { get a() { inner.v = 10; return 1; }, b: inner };

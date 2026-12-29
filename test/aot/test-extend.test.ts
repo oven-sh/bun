@@ -66,7 +66,7 @@ describe.concurrent("test.extend()", () => {
       said: ["SAID () => { [native code] }"],
       results: ["(pass) no fixtures", "(fail) a fixture"],
       errors: [
-        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build holds no function source to read them from (--no-compile-function-source)",
+        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)",
       ],
       exitCode: 1,
     });

@@ -130,7 +130,10 @@ impl SupportsCondition<'_> {
         };
         match color {
             Ok(CssColor::Lab(lab)) => match *lab {
-                LABColor::Lab(_) | LABColor::Lch(_) => css::Features::LAB_COLORS,
+                // No browser has `lab()` without P3.
+                LABColor::Lab(_) | LABColor::Lch(_) => {
+                    css::Features::LAB_COLORS | css::Features::P3_COLORS
+                }
                 LABColor::Oklab(_) | LABColor::Oklch(_) => css::Features::OKLAB_COLORS,
             },
             Ok(CssColor::Predefined(color)) => match *color {
@@ -297,7 +300,7 @@ impl<'bump> SupportsCondition<'bump> {
                         if let SupportsCondition::Declaration(decl) = &in_parens {
                             let property_id = &decl.property_id;
                             let value = decl.value;
-                            let _ = seen_declarations.put(
+                            seen_declarations.put(
                                 SeenDeclKey(
                                     property_id.with_prefix(css::VendorPrefix::NONE),
                                     value,
@@ -320,7 +323,7 @@ impl<'bump> SupportsCondition<'bump> {
                                 d.property_id.add_prefix(property_id.prefix());
                             }
                         } else {
-                            let _ = seen_declarations.put(key, conditions.len());
+                            seen_declarations.put(key, conditions.len());
                             conditions.push(SupportsCondition::Declaration(Declaration {
                                 property_id,
                                 value,
@@ -334,8 +337,9 @@ impl<'bump> SupportsCondition<'bump> {
             }
         }
 
-        if conditions.len() == 1 {
-            let ret = conditions.pop().unwrap();
+        if conditions.len() == 1
+            && let Some(ret) = conditions.pop()
+        {
             return Ok(ret);
         }
 
@@ -466,9 +470,6 @@ impl<'bump, R> SupportsRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         block_to_css(&self.condition, dest, |d| self.rules.to_css(d, ctx))
     }
 }

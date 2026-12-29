@@ -37,6 +37,8 @@ leak:JSModuleLoader__import
 leak:dyld::ThreadLocalVariables
 leak:JSC__JSModuleLoader__loadAndEvaluateModule
 leak:uws_create_app
+# uws_create_app ends in a tail call to this, so an optimized build has no frame for the shim.
+leak:uWS::TemplatedApp<*>::create(ssl_ctx_st*)
 leak:uws_h3_create_app
 leak:lsquic_global_init
 leak:us_create_quic_client_context
@@ -83,10 +85,8 @@ leak:runtime.dns_jsc.dns.Resolver.globalLookupService
 leak:runtime.node.node_os.version
 leak:runtime.node.node_os.release
 leak:JSC::stringProtoFuncReplaceUsingRegExp
-leak:WebCore::parseTypeAndSubtype
 leak:runtime.node.util.parse_args.parseArgs
 leak:JSC::IntlDateTimeFormat::initializeDateTimeFormat
-leak:WebCore__DOMURL__fileSystemPath
 leak:runtime.node.node_fs_watcher.FSWatcher.Arguments.fromJS
 leak:jsc.web_worker.create
 leak:JSC::intlCollatorAvailableLocales

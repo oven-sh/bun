@@ -1,17 +1,17 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { closeSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
 import { openElf } from "../../../scripts/build/trim/elf-file.ts";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
-import { classOfIcuItem, itemsOf } from "../../../scripts/build/trim/icu-data.ts";
+import { classOfIcuItem } from "../../../scripts/build/trim/icu-data.ts";
 import { elfImage } from "../../../scripts/build/trim/linked-image.ts";
 import { unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
 import { findHolders, parseRetained } from "../../../scripts/build/trim/why.ts";
-import { packageOf } from "../icu-data-package.ts";
+import { packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
   addressInMap,
   archiver,
@@ -90,7 +90,8 @@ import {
   wholeSpellingsOutput,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-elf.test.ts";
 if (!canLink) skipNotice(testFile, linkSkipReason);
@@ -1168,9 +1169,9 @@ describeLink("ICU's data package", () => {
     const file = openElf(trimmed, "r")!;
     const image = elfImage(trimmed, file);
     closeSync(file.fd);
-    const names = itemsOf(image.bytes(start, end - start)!).map(({ name }) => name);
-    expect(names).not.toContain("coll/de.res");
-    expect(names).toContain("coll/root.res");
+    const removed = removedItemsOf(image.bytes(start, end - start)!);
+    expect(removed).toContain("coll/de.res");
+    expect(removed).not.toContain("coll/root.res");
   });
 
   test("a program without it lists none", async () => {

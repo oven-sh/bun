@@ -4,7 +4,10 @@ use super::declares_type_alone;
 use crate::atom::Atom;
 use crate::bind::{Binding, BindingInitializer, Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::check::Checker;
-use crate::hir::{self, ExprId, ExprKind, Flags, FnId, FnKind, Func, PatKind, StmtKind, has_body};
+use crate::check::services::SignatureKind;
+use crate::hir::{
+    self, ExprId, ExprKind, Flags, FnId, FnKind, Func, MappedModifier, PatKind, StmtKind, has_body,
+};
 use crate::program::{FileId, Sym};
 use crate::session::vec_from_iter_in;
 use crate::types::{
@@ -163,7 +166,7 @@ impl Checker<'_, '_> {
         if !self.is_out_of_sight_of_checked_files(site) {
             return None;
         }
-        let &[signature] = &self.signatures(constructor, false)[..] else {
+        let &[signature] = &self.signatures(constructor, SignatureKind::Call)[..] else {
             return None;
         };
         self.instance_type_by_signature(site, signature)
@@ -279,7 +282,7 @@ impl Checker<'_, '_> {
                 .iter()
                 .any(|&part| self.has_other_optional_members_than_mapped_type(part));
         }
-        if self.combined_mapped_optionality(object_type) == 0 {
+        if self.combined_mapped_optionality(object_type) == MappedModifier::None {
             return false;
         }
         let source = self.type_behind_mapped_types(object_type);
@@ -325,8 +328,10 @@ impl Checker<'_, '_> {
         }
         let constructed = self.sig_this_type(signature)?;
         let is_ordinary_object = self.is_declared_in_compiled_files(constructed)
-            && self.signatures(constructed, false).is_empty()
-            && self.signatures(constructed, true).is_empty();
+            && self.signatures(constructed, SignatureKind::Call).is_empty()
+            && self
+                .signatures(constructed, SignatureKind::Construct)
+                .is_empty();
         is_ordinary_object.then_some(constructed)
     }
 }

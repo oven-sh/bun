@@ -11,7 +11,7 @@ use crate::collections::FxHashSet as HashSet;
 use crate::collections::IndexMap;
 use crate::diagnostics::{CompilerError, ErrorCategory};
 use crate::hir::environment::{Environment, OutputMode};
-use crate::hir::environment_config::{EnvironmentConfig, ExhaustiveEffectDepsMode};
+use crate::hir::environment_config::EnvironmentConfig;
 use crate::hir::{
     HirFunction, InstructionKind, InstructionValue, ReactFunctionType, VariableBinding,
 };
@@ -117,7 +117,7 @@ pub fn lint_function(
         config.validate_no_derived_computations_in_effects &=
             wanted.has(ErrorCategory::EffectDerivationsOfState);
         if !wanted.has(ErrorCategory::EffectExhaustiveDependencies) {
-            config.validate_exhaustive_effect_dependencies = ExhaustiveEffectDepsMode::Off;
+            config.validate_exhaustive_effect_dependencies = None;
         }
     }
     let mut bindings = IndexMap::new();

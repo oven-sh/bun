@@ -75,6 +75,8 @@ const deeds = {
 function run(deed, encoding) {
   return new Promise(resolve => {
     const log = [];
+    const requestClosed = Promise.withResolvers();
+    let client, limit;
     const server = http.createServer((req, res) => {
       if (encoding) req.setEncoding(encoding);
       req.on("data", chunk => {
@@ -82,6 +84,8 @@ function run(deed, encoding) {
         process.nextTick(() => {
           log.push("deed");
           deed(req, log);
+          // For a body that never ends.
+          limit = setTimeout(() => client.destroy(), 500);
         });
       });
       req.on("end", () => {
@@ -90,19 +94,20 @@ function run(deed, encoding) {
       });
       req.on("close", () => {
         log.push("close");
+        requestClosed.resolve();
         if (!res.writableEnded) res.end("closed");
       });
     });
     server.listen(0, "127.0.0.1", () => {
-      const client = net.connect(server.address().port, "127.0.0.1");
-      const limit = setTimeout(() => client.destroy(), 500);
+      client = net.connect(server.address().port, "127.0.0.1");
       client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
       setTimeout(() => client.write("hello"), 20);
       client.on("data", () => {});
       client.on("error", () => {});
-      client.on("close", () => {
+      client.on("close", async () => {
         clearTimeout(limit);
         server.close();
+        await requestClosed.promise;
         setTimeout(() => resolve(log.join(" | ")), 30);
       });
     });

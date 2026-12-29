@@ -15,10 +15,10 @@ const PRECEDENCE_OF_ASSIGNMENT_EXPR: i32 = 1;
 
 /// Returns `kind` as the message prints it. oxlint capitalizes it.
 fn type_in_message<R: Rule>(kind: &'static str, cx: &Cx<'_, R>) -> &'static str {
-    match (cx.language().is_oxlint, kind) {
-        (false, _) => kind,
-        (true, "object") => "Object",
-        (true, _) => "Array",
+    match (cx.language().tool(), kind) {
+        (Tool::Eslint, _) => kind,
+        (Tool::Oxlint, "object") => "Object",
+        (Tool::Oxlint, _) => "Array",
     }
 }
 
@@ -144,7 +144,7 @@ impl Config {
             return;
         }
         let left = declaration.pat().as_ident();
-        let is_port_of_oxlint = cx.language().is_oxlint && R::META.plugin == Plugin::Eslint;
+        let is_port_of_oxlint = cx.language().is_oxlint() && R::META.plugin == Plugin::Eslint;
         let Some(kind) =
             self.perform_check(self.variable_declarator, left, property, is_port_of_oxlint)
         else {
@@ -229,7 +229,7 @@ impl Config {
         let (enabled, left) = (self.assignment_expression, target.as_ident());
         // In oxlint's port, `enforceForRenamedProperties` only applies to `a = b[c]`, and `a = b["a"]` gets one more
         // report, whatever the options are.
-        if cx.language().is_oxlint && R::META.plugin == Plugin::Eslint {
+        if cx.language().is_oxlint() && R::META.plugin == Plugin::Eslint {
             let (arrays, objects) = match property {
                 Property::Name(name) => (0, usize::from(enabled.object && left == Some(name))),
                 Property::Computed(index) => match index.kind() {
@@ -302,7 +302,7 @@ impl Rule for PreferDestructuring {
         if is_enabled(self.config.variable_declarator) {
             on = on.var_decls();
         }
-        if is_enabled(self.config.assignment_expression) || file.language().is_oxlint {
+        if is_enabled(self.config.assignment_expression) || file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::Assign]);
         }
         on
@@ -318,7 +318,7 @@ impl Rule for PreferDestructuring {
         if !declaration.init().is_some_and(is_member) {
             return;
         }
-        let has_type_annotation = cx.language().is_oxlint && declaration.ty().is_some();
+        let has_type_annotation = cx.language().is_oxlint() && declaration.ty().is_some();
         if !has_type_annotation || self.enforce_for_declaration_with_type_annotation {
             self.config
                 .check_variable_declarator(declaration, cx, !has_type_annotation);

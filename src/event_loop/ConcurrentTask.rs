@@ -48,8 +48,10 @@ pub mod task_tag {
         (@count $n:expr,) => { $n };
     }
     tags! {
+        AbortSteps,
         AnyTaskJob,               // bun_jsc::Job<C> (typed pool job, one erased tag)
         BakePendingReloadEvent,   // bake::dev_server::PendingReloadEvent
+        BroadcastMessage,
         BundleV2DeferredBatchTask, // bun_bundler::DeferredBatchTask::DeferredBatch
         BundleV2PluginResolve,    // bun.bundle_v2.Resolve (JS-thread hop)
         BundleV2PluginLoad,       // bun.bundle_v2.Load (JS-thread hop)
@@ -58,13 +60,15 @@ pub mod task_tag {
         BundleV2PluginLoadDeferred, // bun.bundle_v2.Load (`.defer()` notice to the bundle's loop)
         BundleV2ParseTaskResult,  // bun.bundle_v2.ParseTask.Result
         ChromePipeEvent,
-        DnsErrorDeferred,
+        DnsAnswers,
         ShellYesTask,             // shell.Interpreter.Builtin.Yes.YesTask
         CppTask,
-        DuplexUpgradeContext,
-        DuplexUpgradeContextFree,
+        UpgradedDuplex,
+        UpgradedDuplexFree,
+        FdPipe,
         FetchTasklet,
         FetchTaskletDeinit,
+        FetchTaskletDelivered,
         FetchTaskletPromiseSettle,
         FetchTaskletRequestDrain,
         FetchTaskletTrace,
@@ -72,14 +76,22 @@ pub mod task_tag {
         GraphContextStopAgain,
         GraphContextStopAndFree,
         DeadContextStopAgain,
+        DomContext,
+        H2HeldInput,              // bun_runtime::api::H2FrameParser
         HandledPromise,
         HotReloadTask,
         HTMLRewriterBackgroundPull,
         JSBundleCompletionTask,
+        StuckBuildsProbe,
         JSCDeferredWorkTask,
+        MacroInvocation,
+        MessagePipe,
+        MessagePortCloseEvent,
         NapiAsyncWork,            // FinishedAsyncWork
         NapiFinalizerTask,
         NativePromiseContextDeferredDerefTask,
+        ParentToWorker,
+        PerformanceObservers,
         PosixSignalTask,
         MemoryPressureTask,
         ProcessWaiterThreadTask,
@@ -94,8 +106,6 @@ pub mod task_tag {
         ServerAllConnectionsClosedTask,
         HTTPServerDeinit,
         HTTPSServerDeinit,
-        DebugHTTPServerDeinit,
-        DebugHTTPSServerDeinit,
         ShellAsync,
         ShellCondExprStatTask,
         ShellCpTask,
@@ -112,13 +122,17 @@ pub mod task_tag {
         AsyncCpTask,
         ShellAsyncCpTask,
         StreamPending,
+        TCPSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<false>
+        TLSSocketWriteCompletion, // bun_runtime::socket::DeferredWriteCompletion<true>
         ThreadSafeFunction,
         ThreadSafeFunctionRefRequest,
         UvHandleClose,            // an addon's uv_close
         UvLoopDispatch,           // an addon's uv_async_send
         UvWorkDone,               // work that an addon thread queued
         ValkeyDeferredClose,
-        WindowsNamedPipeContext,
+        WebSocket,
+        WindowsNamedPipe,
+        WorkerToParent,
     }
 }
 

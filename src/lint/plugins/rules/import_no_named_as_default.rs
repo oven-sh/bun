@@ -26,7 +26,7 @@ impl Rule for NoNamedAsDefault {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return (!is_waiting_for_modules(file) && file.modules().is_some()).then_some(State { maps: None });
         }
         if !file.has_stmts([StmtTag::Import]) {

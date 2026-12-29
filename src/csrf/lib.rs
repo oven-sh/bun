@@ -2,8 +2,10 @@
 //! It provides protection against Cross-Site Request Forgery attacks
 //! by generating and validating tokens using HMAC signatures
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 use bun_boringssl_sys as boring;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_sha_hmac::hmac;
 
@@ -134,8 +136,8 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     let mut buf = [0u8; boring::EVP_MAX_MD_SIZE as usize + 32];
     let mut token = options.token;
     // check if ends with \0
-    if !token.is_empty() && token[token.len() - 1] == 0 {
-        token = &token[0..token.len() - 1];
+    if let [rest @ .., 0] = token {
+        token = rest;
     }
 
     // Reshaped for borrowck — compute decoded_len, then borrow buf immutably afterward
@@ -184,16 +186,12 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     // it could also be a handcrafted token that is invalid
 
     // Extract timestamp (first 8 bytes)
-    let timestamp = u64::from_be_bytes(decoded[0..8].try_into().expect("infallible: size matches"));
+    let timestamp = u64::from_be_bytes(bytes_at(decoded, 0));
 
     // Check if token has expired
     let current_time: u64 = bun_core::time::milli_timestamp() as u64; // @bitCast i64 -> u64
     // Extract expires_in (last 8 bytes)
-    let expires_in = u64::from_be_bytes(
-        decoded[24..32]
-            .try_into()
-            .expect("infallible: size matches"),
-    );
+    let expires_in = u64::from_be_bytes(bytes_at(decoded, 24));
     {
         // respect the token's expiration time
         if expires_in > 0 {

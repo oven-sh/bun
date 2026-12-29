@@ -1,0 +1,171 @@
+warning: `too_big` and `fragmented` of `Refusals` hold one state: exactly one of `too_big` and `fragmented` is `true`
+  --> $DIR/bool_cluster.rs:7:5
+   |
+LL |     too_big: bool,
+   |     ^^^^^^^
+   |
+note: `too_big` can be `true` from here
+  --> $DIR/bool_cluster.rs:14:5
+   |
+LL | /     Refusals {
+LL | |         too_big: true,
+LL | |         exhausted: false,
+LL | |         fragmented: false,
+LL | |         slots_leaked,
+LL | |     }
+   | |_____^
+note: `fragmented` can be `true` from here
+  --> $DIR/bool_cluster.rs:23:5
+   |
+LL | /     Refusals {
+LL | |         too_big: false,
+LL | |         exhausted: false,
+LL | |         fragmented: true,
+LL | |         slots_leaked: 0,
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `too_big`, `fragmented`
+   = note: `#[warn(bool_cluster)]` on by default
+
+warning: `read`, `write` and `append` of `Mode` hold one state: exactly one of `read` and `write` is `true`, exactly one of `read` and `append` is `true`, `write` and `append` are always `true` together
+  --> $DIR/bool_cluster.rs:33:5
+   |
+LL |     read: bool,
+   |     ^^^^
+   |
+note: `read` can be `true` from here
+  --> $DIR/bool_cluster.rs:45:17
+   |
+LL |           None => Mode {
+   |  _________________^
+LL | |             read: true,
+LL | |             write: false,
+LL | |             append: false,
+LL | |         },
+   | |_________^
+note: `write` can be `true` from here
+  --> $DIR/bool_cluster.rs:40:21
+   |
+LL |           Some(()) => Mode {
+   |  _____________________^
+LL | |             read: false,
+LL | |             write: true,
+LL | |             append: true,
+LL | |         },
+   | |_________^
+note: `append` can be `true` from here
+  --> $DIR/bool_cluster.rs:40:21
+   |
+LL |           Some(()) => Mode {
+   |  _____________________^
+LL | |             read: false,
+LL | |             write: true,
+LL | |             append: true,
+LL | |         },
+   | |_________^
+   = help: replace them with an enum of the 2 of 8 combinations that occur: `read`, `write` + `append`
+
+warning: `too_big` and `fragmented` of `RefusalsTwin` hold one state: `too_big` and `fragmented` are never both `true`
+  --> $DIR/bool_cluster.rs:65:5
+   |
+LL |     too_big: bool,
+   |     ^^^^^^^
+   |
+note: `too_big` can be `true` from here
+  --> $DIR/bool_cluster.rs:71:5
+   |
+LL | /     RefusalsTwin {
+LL | |         too_big: true,
+LL | |         exhausted: false,
+LL | |         fragmented: false,
+LL | |     }
+   | |_____^
+note: `fragmented` can be `true` from here
+  --> $DIR/bool_cluster.rs:79:5
+   |
+LL | /     RefusalsTwin {
+LL | |         too_big: false,
+LL | |         exhausted: false,
+LL | |         fragmented: true,
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `too_big`, `fragmented`
+
+warning: `a`, `b` and `c` of `Assigned` hold one state: exactly one of `a` and `b` is `true`, `a` and `c` are never both `true`, `c` is only `true` while `b` is
+  --> $DIR/bool_cluster.rs:103:5
+   |
+LL |     a: bool,
+   |     ^
+   |
+note: `a` can be `true` from here
+  --> $DIR/bool_cluster.rs:109:5
+   |
+LL | /     Assigned {
+LL | |         a: true,
+LL | |         b: false,
+LL | |         c: false,
+LL | |     }
+   | |_____^
+note: `b` can be `true` from here
+  --> $DIR/bool_cluster.rs:117:17
+   |
+LL |       let mut s = Assigned {
+   |  _________________^
+LL | |         a: false,
+LL | |         b: true,
+LL | |         c: false,
+LL | |     };
+   | |_____^
+note: `c` can be `true` from here
+  --> $DIR/bool_cluster.rs:122:5
+   |
+LL |     s.c = true;
+   |     ^^^^^^^^^^
+   = help: replace them with an enum of the 3 of 8 combinations that occur: `a`, `b`, `b` + `c`
+
+warning: `a` and `b` of `Lent` hold one state: exactly one of `a` and `b` is `true`
+  --> $DIR/bool_cluster.rs:170:5
+   |
+LL |     a: bool,
+   |     ^
+   |
+note: `a` can be `true` from here
+  --> $DIR/bool_cluster.rs:176:5
+   |
+LL | /     Lent {
+LL | |         a: true,
+LL | |         b: false,
+LL | |         c: false,
+LL | |     }
+   | |_____^
+note: `b` can be `true` from here
+  --> $DIR/bool_cluster.rs:184:5
+   |
+LL | /     Lent {
+LL | |         a: false,
+LL | |         b: true,
+LL | |         c: false,
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `a`, `b`
+
+warning: `a` and `b` of `Pair` hold one state: exactly one of `a` and `b` is `true`
+  --> $DIR/bool_cluster.rs:220:5
+   |
+LL |     a: bool,
+   |     ^
+   |
+note: `a` can be `true` from here
+  --> $DIR/bool_cluster.rs:225:5
+   |
+LL |     Pair { a: true, b: false }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: `b` can be `true` from here
+  --> $DIR/bool_cluster.rs:229:5
+   |
+LL |     Pair { a: false, b: true }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `a`, `b`
+
+warning: 6 warnings emitted
+

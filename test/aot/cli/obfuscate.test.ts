@@ -236,7 +236,11 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
 
         const executable = await compile(folder, "obfuscated", buildFlags.obfuscate);
         const obfuscated = await spawned([executable], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // What require.resolve() gives is a path in the executable too, not one of the machine that built it.
+        const paths = plain.stdout.split("\n")[1];
+        const resolved = paths.slice(0, paths.indexOf(",")).replace("readsItsOwnPath", "isResolved");
+        const stdout = plain.stdout.replace(/(?<=\/readsItsOwnPath\.ts ).*(?= required$)/m, () => resolved);
+        expect({ ...obfuscated }).toMatchObject({ stdout, stderr: plain.stderr, exitCode: 0 });
 
         const bytes = bytesAndStoredStrings(executable);
         const held = (name: string) => bytes.includes(name);
@@ -259,6 +263,42 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
         expect(
           unread.filter(name => bytesAndStoredStrings(join(folder, executableName("plain"))).includes(name)),
         ).toEqual(unread);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "a name that only a type spells is not in the executable",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-obfuscate-names-of-types", {
+          "app.ts": `type Point = { x: number; y: number; unwrittenField?: number };
+type Key = "x" | "y" | "unwrittenText";
+const points: Point[] = [];
+for (let i = 0; i < 50; i++) points.push({ x: i, y: 2 * i });
+function sum(of: Point, key: keyof Point) {
+  let all = 0;
+  for (let i = 0; i < 50; i++) all += of[key] ?? 0;
+  return all;
+}
+const switches: { x?: number; y?: number; unwrittenText?: number }[] = [{ x: 1 }, { x: 3, y: 2 }];
+function count(key: Key) {
+  let found = 0;
+  for (const each of switches) if (each[key]) found++;
+  return found;
+}
+const given = process.argv[2] ?? "y";
+let all = 0;
+for (const point of points) all += sum(point, given as keyof Point) + count(given as Key);
+console.log(all);
+`,
+        });
+        const folder = String(dir);
+        const executable = await compile(folder, "obfuscated", buildFlags.obfuscate);
+        const run = await spawned([executable], folder, env);
+        expect({ ...run }).toMatchObject({ stdout: "122550\n", stderr: "", exitCode: 0 });
+        const bytes = bytesAndStoredStrings(executable);
+        expect(["unwrittenField", "unwrittenText"].filter(name => bytes.includes(name))).toEqual([]);
       }),
     buildLimit,
   );
@@ -300,7 +340,14 @@ for (const load of loads) await load().catch(error => console.log(said(error)));
           "wantsPackage",
         ]);
         const obfuscated = await spawned([await compile(folder, "obfuscated", buildFlags.obfuscate)], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // The error of a require() that would have to wait names the module by its number.
+        const withoutPath = (text: string) => text.replace(/async module "[^"]*"/, "async module");
+        expect(obfuscated.stdout).toMatch(/async module "#\d+"/);
+        expect({ ...obfuscated, stdout: withoutPath(obfuscated.stdout) }).toMatchObject({
+          stdout: withoutPath(plain.stdout),
+          stderr: plain.stderr,
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );

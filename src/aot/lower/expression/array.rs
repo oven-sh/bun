@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use bun_sema::hir::{Branches, ExprId, ExprKind, NodeData};
+use bun_sema::atom::Atom;
+use bun_sema::hir::{Branches, ExprId, ExprKind, IdList, NodeData};
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::id::BuiltinId;
@@ -8,7 +9,7 @@ use crate::diagnostic_codes::Code;
 use crate::engine::{
     RegExpLiteralCreation, classify_regexp_literal, describe_regexp_construction_error,
 };
-use crate::ir::generated::{BlockRole, RegExpFlags};
+use crate::ir::generated::RegExpFlags;
 use crate::ir::{StringId, TypeId, TypeTable, ValueId};
 use crate::lower::call::Arguments;
 use crate::lower::context::regexp_pattern_as_printed;
@@ -71,7 +72,7 @@ fn emit_deeply_nested_regexp(
     letters: &[u8],
 ) -> ValueId {
     let after = lowering.create_block();
-    let handler = lowering.begin_handler(BlockRole::CatchHandler, None);
+    let handler = lowering.begin_handler();
     let created = emit_regexp_construction(lowering, pattern, letters);
     lowering.end_handler(handler);
     lowering.jump(after);
@@ -88,11 +89,9 @@ fn emit_deeply_nested_regexp(
 pub(super) fn lower_array_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
+    elements: IdList<ExprId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Array(elements) = hir[literal].kind else {
-        unreachable!("lower_array_literal takes an Array expression");
-    };
     let contents = lowering.file.array_literal_contents(literal);
     let elements: SmallVec<[ExprId; 8]> = hir.ids(elements).collect();
     lowering.lower_elements(contents, &[], &elements, hir[literal].pos)
@@ -101,10 +100,9 @@ pub(super) fn lower_array_literal(
 pub(super) fn lower_regexp_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
+    pattern: Atom,
+    flags: Atom,
 ) -> ValueId {
-    let ExprKind::Regex { pattern, flags } = lowering.file.hir[literal].kind else {
-        unreachable!("lower_regexp_literal takes a Regex expression");
-    };
     if lowering.file.is_invalid_regexp_literal_left_out(literal) {
         let empty = lowering.file.intern_bytes(b"(?:)");
         return lowering.builder.new_reg_exp(empty, RegExpFlags::default());
@@ -125,7 +123,7 @@ pub(super) fn lower_regexp_literal(
     if creation == RegExpLiteralCreation::NeverBuilt
         && let Some(message) = describe_regexp_construction_error(&text, letters)
     {
-        let error = emit_syntax_error(lowering, &message);
+        let error = emit_syntax_error(lowering, message);
         lowering.emit_throw(error);
         return lowering.builder.undefined();
     }

@@ -128,23 +128,30 @@ impl MarkedSlots {
     #[inline(never)]
     fn grow(&mut self, count: usize) {
         let len = slots_for::<TaskPlacement>(count, self.marks.len());
-        let mut bigger = MarkedSlots {
-            slots: vec![0; len].into_boxed_slice(),
-            marks: vec![0; len].into_boxed_slice(),
-        };
+        let (mut slots, mut marks) = (vec![0; len], vec![0; len]);
         // If a zeroed page from the operating system is read before it's written, its first write causes a second page
         // fault, which interrupts every other thread. So write to each page first. A slot is only read after it's
         // written.
-        for page in bigger.marks.chunks_mut(4 << 10) {
+        for page in marks.chunks_mut(4 << 10) {
             *std::hint::black_box(&mut page[0]) = 0;
         }
-        for (&packed, _) in (self.slots.iter().zip(&self.marks)).filter(|it| *it.1 != 0) {
-            bigger.put(bigger.free_slot((packed >> 32) as u32), packed);
+        // The compiler knows the length of these two, so it can prove that `at` is in bounds.
+        let (new_slots, new_marks): (&mut [u64], &mut [u8]) =
+            (&mut slots[..len], &mut marks[..len]);
+        for (&packed, &mark) in self.slots.iter().zip(&self.marks) {
+            if mark != 0 {
+                let tag = (packed >> 32) as u32;
+                let at = free_slot::<TaskPlacement>(len, tag, |at| u64::from(new_marks[at]));
+                (new_slots[at], new_marks[at]) = (packed, mark);
+            }
         }
-        *self = bigger;
+        *self = MarkedSlots {
+            slots: slots.into_boxed_slice(),
+            marks: marks.into_boxed_slice(),
+        };
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_or_vacancy(
         &self,
         spread: u64,
@@ -179,7 +186,10 @@ impl MarkedSlots {
         }
         let at = match self.marks.get(vacancy.at) {
             Some(0) if vacancy.table_len == self.marks.len() => vacancy.at,
-            _ => self.free_slot(spread as u32),
+            _ => {
+                cold_path();
+                self.free_slot(spread as u32)
+            }
         };
         self.put(at, slot_value(spread, number));
     }
@@ -219,7 +229,7 @@ pub struct Vacancy {
 
 impl Vacancy {
     /// No search was done.
-    const UNKNOWN: Vacancy = Vacancy {
+    pub(crate) const UNKNOWN: Vacancy = Vacancy {
         at: 0,
         table_len: 0,
     };
@@ -233,7 +243,7 @@ impl HashIndex {
     }
 
     /// Like `find`, but a miss returns the `Vacancy` to pass to `fill`.
-    #[inline]
+    #[inline(always)]
     pub fn find_or_vacancy(
         &self,
         spread: u64,
@@ -374,14 +384,20 @@ pub fn spread_word(word: u64) -> u64 {
 #[inline]
 fn cell_at<C: Copy + Default>(cells: &mut Vec<C>, index: usize) -> &mut C {
     if index >= cells.len() {
-        cold_path();
-        cells.resize(index + 1, C::default());
+        grow_cells(cells, index);
     }
     &mut cells[index]
 }
 
+/// Ids are assigned in order, so the cells of the next ones are added too.
+#[cold]
+#[inline(never)]
+fn grow_cells<C: Copy + Default>(cells: &mut Vec<C>, index: usize) {
+    cells.resize((index + 1).next_multiple_of(64), C::default());
+}
+
 #[inline]
-fn cell_mut<C: Copy + Default>(cells: &mut Vec<C>, index: u32) -> &mut C {
+pub(crate) fn cell_mut<C: Copy + Default>(cells: &mut Vec<C>, index: u32) -> &mut C {
     cell_at(cells, index as usize)
 }
 
@@ -407,75 +423,75 @@ fn clear_cells<C>(cells: &mut Vec<C>) {
 
 // ───────────────────────────── pages ─────────────────────────────
 
-/// The number of cells in a page, and of page numbers in a list of pages.
-const PAGE: usize = 64;
+/// The number of cells in a page, which is one cache line.
+pub(crate) const PAGE: usize = 16;
+/// The number of page numbers in a list of pages.
+const LIST: usize = 32;
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Page([u32; PAGE]);
 
 /// Sparse cells over a large range of numbers. A cell is 0 until it's written. All of a task's tables allocate their
-/// pages here, so a task pays for what it touches, 256 bytes at a time, rather than for the size of the program.
+/// pages here, so a task pays for what it touches, a page at a time, rather than for the size of the program.
 ///
-/// Each table has a directory, a `Vec<u32>`. Cell `at` is found in three steps: `directory[at / PAGE / PAGE]` is the
-/// number of a list, entry `at / PAGE % PAGE` of that list is the number of a page, and entry `at % PAGE` of that page
-/// is the cell. A number is 0 where nothing was written, which ends the search.
+/// Each table has a directory, a `Vec<u32>`. Cell `at` is found in three steps: `directory[at / PAGE / LIST]` is the
+/// number of a list, entry `at / PAGE % LIST` of that list is the number of a page, and entry `at % PAGE` of that page
+/// is the cell. A number is one more than an index, or 0 where nothing was written, which ends the search.
 #[derive(Default)]
-struct Pages {
-    /// The lists and the pages. Entry 0 is unused, because the number 0 means "nothing written".
-    pool: Vec<[u32; PAGE]>,
+pub(crate) struct Pages {
+    lists: Vec<[u32; LIST]>,
+    pages: Vec<Page>,
 }
 
 impl Pages {
-    const MOST_KEPT: usize = (4 << 20) / size_of::<[u32; PAGE]>();
+    const MOST_KEPT: usize = (4 << 20) / size_of::<Page>();
 
-    #[inline]
-    fn get(&self, directory: &[u32], at: usize) -> u32 {
-        let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0);
-        if list == 0 {
-            return 0;
-        }
-        let page = self.pool[list as usize][at / PAGE % PAGE];
-        if page == 0 {
-            return 0;
-        }
-        self.pool[page as usize][at % PAGE]
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
     }
 
-    #[cold]
-    #[inline(never)]
-    fn add(&mut self) -> u32 {
-        if self.pool.is_empty() {
-            self.pool.reserve_exact(Self::MOST_KEPT);
-            self.pool.push([0; PAGE]);
+    /// Returns the index of the page of cell `at`, which is out of range if there is none.
+    #[inline]
+    fn page_of(&self, directory: &[u32], at: usize) -> usize {
+        let list = directory.get(at / PAGE / LIST).copied().unwrap_or(0) as usize;
+        match list.wrapping_sub(1) {
+            list if list < self.lists.len() => {
+                (self.lists[list][at / PAGE % LIST] as usize).wrapping_sub(1)
+            }
+            _ => usize::MAX,
         }
-        self.pool.push([0; PAGE]);
-        (self.pool.len() - 1) as u32
     }
 
     #[inline]
-    fn cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
-        let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0) as usize;
-        let page = match list {
-            0 => 0,
-            _ => self.pool[list][at / PAGE % PAGE] as usize,
-        };
-        match page {
-            0 => self.add_cell(directory, at),
-            _ => &mut self.pool[page][at % PAGE],
+    pub(crate) fn get(&self, directory: &[u32], at: usize) -> u32 {
+        match self.page_of(directory, at) {
+            page if page < self.pages.len() => self.pages[page].0[at % PAGE],
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
+        match self.page_of(directory, at) {
+            page if page < self.pages.len() => &mut self.pages[page].0[at % PAGE],
+            _ => self.add_page(directory, at),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn add_cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
-        let list = cell_at(directory, at / PAGE / PAGE);
+    fn add_page(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
+        let list = cell_at(directory, at / PAGE / LIST);
         if *list == 0 {
-            *list = self.add();
+            self.lists.push([0; LIST]);
+            *list = self.lists.len() as u32;
         }
-        let list = *list as usize;
-        let mut page = self.pool[list][at / PAGE % PAGE];
-        if page == 0 {
-            page = self.add();
-            self.pool[list][at / PAGE % PAGE] = page;
-        }
-        &mut self.pool[page as usize][at % PAGE]
+        let page = self.pages.len();
+        self.pages.push(Page::default());
+        self.lists[*list as usize - 1][at / PAGE % LIST] = page as u32 + 1;
+        &mut self.pages[page].0[at % PAGE]
     }
 
     /// Calls `take` for each nonzero cell in `range` and resets those cells to 0.
@@ -487,16 +503,16 @@ impl Pages {
     ) {
         let mut at = range.start;
         while at < range.end {
-            let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0);
+            let list = directory.get(at / PAGE / LIST).copied().unwrap_or(0) as usize;
             if list == 0 {
-                at = (at / PAGE / PAGE + 1) * PAGE * PAGE;
+                at = (at / PAGE / LIST + 1) * PAGE * LIST;
                 continue;
             }
-            let page = self.pool[list as usize][at / PAGE % PAGE] as usize;
+            let page = self.lists[list - 1][at / PAGE % LIST] as usize;
             let end = ((at / PAGE + 1) * PAGE).min(range.end);
             if page != 0 {
                 for at in at..end {
-                    let raw = std::mem::take(&mut self.pool[page][at % PAGE]);
+                    let raw = std::mem::take(&mut self.pages[page - 1].0[at % PAGE]);
                     if raw != 0 {
                         take(at, raw);
                     }
@@ -506,12 +522,12 @@ impl Pages {
         }
     }
 
-    fn clear(&mut self) {
-        if self.pool.capacity() > Self::MOST_KEPT {
-            self.pool = Vec::new();
-        } else {
-            self.pool.clear();
+    pub(crate) fn clear(&mut self) {
+        if self.pages.capacity() > Self::MOST_KEPT {
+            *self = Pages::default();
         }
+        self.lists.clear();
+        self.pages.clear();
     }
 }
 
@@ -554,8 +570,8 @@ pub(crate) struct Half<'s> {
     earlier: Vec<(u32, Vec<u32>)>,
     /// In a table keyed by node: the entries of `Buffer::shadow`, keyed by `node_word`.
     sparse: Hashed<u64, u32>,
-    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<(u64, T)>` of
-    /// the values with their keys, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
+    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<T>` of
+    /// the values, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
     typed: Option<Box<dyn Reusable + Send + 's>>,
 }
 
@@ -775,11 +791,13 @@ impl<'s> Half<'s> {
     #[cold]
     #[inline(never)]
     fn grow_row(&mut self, index: u32) {
-        let cells = (self.nodes as usize).max(index as usize + 1);
-        match self.dense.is_empty() {
-            true => self.dense = vec![0; cells],
-            false => self.dense.resize(cells, 0),
-        }
+        // `nodes` is too low for a leaf that's parsed in its task.
+        let cells = match index < self.nodes {
+            true => self.nodes as usize,
+            false => (index as usize + 1).next_power_of_two().max(64),
+        };
+        // Not `vec![0; cells]`: a cell is read before it's written. See `MarkedSlots::grow`.
+        self.dense.resize(cells, 0);
     }
 
     /// True if `earlier` has the row of `file`. `ordinal` is the file's ordinal, or 0 if it has none.
@@ -819,7 +837,7 @@ impl Log {
 }
 
 /// A `Buffer` has room for this many tables.
-pub(crate) const MAX_TABLES: usize = 80;
+pub(crate) const MAX_TABLES: usize = 96;
 
 /// The task-local parts of all `Buffered` tables, indexed by slot. A field of the `Task`. They're stored inline in the
 /// task, not behind a pointer, so a table whose slot is a compile-time constant finds its part at a fixed offset from
@@ -986,7 +1004,8 @@ impl<'s> Buffer<'s> {
             && !*is_imported
             && log.is_none()
             && ordinals.is_empty()
-            && pages.pool.is_empty()
+            && pages.lists.is_empty()
+            && pages.len() == 0
             && halves.iter().all(Half::is_like_new)
     }
 
@@ -1259,7 +1278,10 @@ impl<'s> Buffer<'s> {
     #[inline]
     pub(crate) fn shadowed(&self, slot: u32, file: u32, index: u32) -> u32 {
         match self.half(slot) {
-            Some(half) if !half.sparse.is_empty() => half.sparse_cell(node_word(file, index)),
+            Some(half) if !half.sparse.is_empty() => {
+                cold_path();
+                half.sparse_cell(node_word(file, index))
+            }
             _ => 0,
         }
     }

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashSet;
 
 use crate::ir::{LayoutId, TypeId};
@@ -32,7 +33,7 @@ impl FamilyFacts {
     }
 
     pub(crate) fn finish(mut self) -> FamilyFacts {
-        self.layouts_with_members_without_layout.sort_unstable();
+        self.layouts_with_members_without_layout.sort_numbers();
         self.layouts_with_members_without_layout.dedup();
         self.seen_conversions = FxHashSet::default();
         self.seen_member_flows = FxHashSet::default();

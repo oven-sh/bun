@@ -29,7 +29,8 @@ const onlyWithNodeUtil = [
   "module internal/util/comparisons",
   "module internal/util/deprecate",
   "module internal/util/mime",
-  "native JSMIMEParams.cpp:createJSMIMEBinding",
+  "native MIMEType.bind.ts:MIMEParams",
+  "native MIMEType.bind.ts:MIMEType",
   "native node_os.bind.ts:cpus",
   "native node_os.bind.ts:networkInterfaces",
   "native parse_args.rs:parseArgs",
@@ -57,14 +58,11 @@ describe.concurrent("the built-in code that is part of every program", () => {
     );
   });
 
-  test.failing(
-    "the computed keys in what node:events brings leave the report closed (not yet: a listener under the name constructor counts as a call of Function and its kin, and globalThis, process and Bun escape)",
-    async () => {
-      await closedReport(
-        `const { EventEmitter } = require("node:events"); new EventEmitter().on("constructor", () => {}).emit("constructor");`,
-      );
-    },
-  );
+  test("the computed keys in what node:events brings leave the report closed", async () => {
+    await closedReport(
+      `const { EventEmitter } = require("node:events"); new EventEmitter().on("constructor", () => {}).emit("constructor");`,
+    );
+  });
 
   const hostClasses = `declare const URL: any, performance: any;\n`;
   const printed = [

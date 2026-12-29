@@ -1,20 +1,22 @@
 use bun_sema::atom::{Atom, known, written_name};
-use bun_sema::bind::{Binding, BindingInitializer, Decl, FnOwner, Parent, SymbolId};
+use bun_sema::bind::{
+    Binding, BindingInitializer, ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId,
+};
 use bun_sema::check::aot::{
     ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef, ClassShape,
     FunctionRef, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes,
     ShapeKind, UnknownParent,
 };
 use bun_sema::hir::{
-    self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
+    self, BinOp, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
 };
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::OwnFields;
 use super::object_types::can_be_field;
-use crate::diagnostic_codes::Code;
 use crate::ir::generated::{
     Field, FieldFlags, FieldForm, Layout, LayoutFlags, LayoutKind, LimitId, StaticField,
 };
@@ -60,6 +62,18 @@ impl FileLowering<'_, '_, '_, '_> {
         Binding::Symbol(self.bound.declared_symbol(Decl::Class(class)))
     }
 
+    /// Whether the class has a name of its own, and shows it.
+    pub(in crate::lower) fn shows_own_class_name(&mut self, class: ClassId) -> bool {
+        if self.hir[class].name.is_none() {
+            return false;
+        }
+        let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
+            return true;
+        };
+        self.has_standard_class_decorators(class)
+            || !self.leaves_out_own_name(value, self.class_binding(class))
+    }
+
     pub(in crate::lower) fn intern_class_name(&mut self, class: ClassId) -> StringId {
         let node = self.hir[class];
         if self.has_standard_class_decorators(class) {
@@ -71,6 +85,10 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn hidden_key(&mut self, owner: LayoutId, text: &[u8]) -> PropertyKeyId {
         let text = self.intern_bytes(text);
+        self.private_key_of_text(owner, text)
+    }
+
+    fn private_key_of_text(&mut self, owner: LayoutId, text: StringId) -> PropertyKeyId {
         let key = PropertyKey::from_private_name(text, owner);
         self.fragment.property_keys.intern(key)
     }
@@ -88,7 +106,11 @@ impl FileLowering<'_, '_, '_, '_> {
         types: PositionTypes,
     ) -> DeclaredType {
         if home != self.file || types.written.written().is_some() || !self.is_checked() {
-            return self.create_field_position(home, types);
+            let position = self.create_field_position(home, types);
+            return match home == self.file {
+                true => self.mark_never(position, types.written.written()),
+                false => position,
+            };
         }
         let position = self.create_position(types);
         match [TypeTable::UNDEFINED, TypeTable::NULL, TypeTable::NULLISH].contains(&position.ty) {
@@ -131,10 +153,15 @@ impl FileLowering<'_, '_, '_, '_> {
         shape: &ClassShape<'_>,
         declared_this: Option<CheckerTypeId>,
         mut public_capacity: u64,
+        is_listed: &dyn Fn(&ClassMember) -> bool,
     ) {
         let hir = self.queries.files().hir(home);
         let mut accessor_keys: SmallVec<[PropertyKeyId; 8]> = SmallVec::new();
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance)
+        {
             match entry.kind {
                 ObjectMemberKind::Getter
                 | ObjectMemberKind::Setter
@@ -146,13 +173,18 @@ impl FileLowering<'_, '_, '_, '_> {
                 MemberName::Symbol(_) | MemberName::Private(_) => {}
             }
         }
-        accessor_keys.sort_unstable();
+        accessor_keys.sort_numbers();
         accessor_keys.dedup();
-        let is_field =
-            |entry: &&ClassMember| !entry.is_static && entry.kind == ObjectMemberKind::Field;
+        let is_field = |entry: &&ClassMember| {
+            entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field
+        };
         let is_large =
             shape.members.iter().filter(is_field).count() >= FEWEST_FIELDS_OF_LARGE_CLASS;
-        for entry in shape.members.iter().filter(|entry| !entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Instance && is_listed(entry))
+        {
             match entry.kind {
                 ObjectMemberKind::Field => {}
                 _ => continue,
@@ -162,18 +194,14 @@ impl FileLowering<'_, '_, '_, '_> {
                     continue;
                 }
                 ClassMemberSource::Member(_) | ClassMemberSource::ParameterProperty(_) => true,
-                ClassMemberSource::ThisStore(_) => false,
+                ClassMemberSource::ThisStore { .. } => false,
                 ClassMemberSource::PrototypeStore(_) | ClassMemberSource::StaticStore(_) => {
                     continue;
                 }
             };
-            let Some((key, mut flags)) = self.find_field_key(layout, entry.name) else {
+            let Some((key, mut flags)) = self.find_field_key(layout, home, entry) else {
                 continue;
             };
-            let is_decorated = matches!(entry.source, ClassMemberSource::Member(node) if class::has_decorators(hir, hir[node].modifiers));
-            if is_decorated && flags.contains(FieldFlags::IS_PRIVATE) {
-                flags |= FieldFlags::IS_HIDDEN;
-            }
             if !is_declared
                 && (accessor_keys.binary_search(&key).is_ok()
                     || self.queries.inherits_accessor(shape, entry.name))
@@ -183,7 +211,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if !entry.is_optional {
                 flags |= FieldFlags::IS_REQUIRED;
             }
-            if entry.may_be_defined_above {
+            if entry.source.may_be_defined_above() {
                 flags |= FieldFlags::MAY_BE_DEFINED_ABOVE;
             }
             let declared_member = match (is_declared, declared_this) {
@@ -276,7 +304,8 @@ impl FileLowering<'_, '_, '_, '_> {
                             is_drawn_from_use = expected.is_expected();
                         }
                         if self.says_nullish_alone(expected) {
-                            let checked = self.queries.typed_array_in_named_fields(shape, entry);
+                            let checked =
+                                Ok(self.queries.typed_array_in_named_fields(shape, entry));
                             let types = PositionTypes { checked, ..types };
                             let named_alike = self.create_expected_position(types, false);
                             if named_alike.is_expected() {
@@ -469,7 +498,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn find_value_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
-        let ClassMemberSource::ThisStore(store) = source else {
+        let ClassMemberSource::ThisStore { store, .. } = source else {
             return None;
         };
         let assignment = match self.bound.parent_of_expr(store) {
@@ -680,9 +709,8 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let definition = Layout {
             kind: LayoutKind::Instance,
-            name: node
-                .name
-                .is_some()
+            name: self
+                .shows_own_name(function.function)
                 .then(|| self.intern_own_name(function.function)),
             module: Some(self.module_id()),
             position: node.start,
@@ -708,12 +736,7 @@ impl FileLowering<'_, '_, '_, '_> {
         for name in self.queries.names_used_off_instances(class) {
             let name = self.name_key(name);
             if can_be_field(self, name) {
-                let parent_is_parameter = parent == UnknownParent::Parameter;
-                self.fragment.note_name_of_heir(NameOfHeir {
-                    heir,
-                    parent_is_parameter,
-                    name,
-                });
+                (self.fragment).note_name_of_heir(NameOfHeir { heir, parent, name });
             }
         }
     }
@@ -767,15 +790,22 @@ impl FileLowering<'_, '_, '_, '_> {
     fn find_field_key(
         &mut self,
         owner: LayoutId,
-        name: MemberName,
+        home: FileId,
+        entry: &ClassMember,
     ) -> Option<(PropertyKeyId, FieldFlags)> {
-        match name {
+        match entry.name {
             MemberName::String(name) => {
                 let key = self.name_key(name);
                 can_be_field(self, key).then_some((key, FieldFlags::default()))
             }
             MemberName::Private(name) => {
-                let key = private_key(self, owner, name);
+                let text = match entry.source {
+                    ClassMemberSource::Member(member) => {
+                        self.intern_private_name_of_member(home, member, name)
+                    }
+                    _ => self.intern_bytes(written_name(self.queries.atom_bytes(name))),
+                };
+                let key = self.private_key_of_text(owner, text);
                 Some((key, FieldFlags::IS_PRIVATE))
             }
             MemberName::Symbol(name) => {
@@ -792,42 +822,103 @@ impl FileLowering<'_, '_, '_, '_> {
         let home = class.file;
         let mut fields = OwnFields::default();
         if class::has_instance_brand(hir, bound, class.class) {
-            let token = Type::opaque(OpaqueKind::ClassToken);
-            let token = self.fragment.types.intern(token);
-            fields.add(Field {
-                key: Some(self.hidden_key(layout, b"class brand")),
-                declared: DeclaredType::from_compiler(token),
-                flags: FieldFlags::IS_REQUIRED
-                    | FieldFlags::IS_PRIVATE
-                    | FieldFlags::IS_HIDDEN
-                    | FieldFlags::IS_BRAND
-                    | FieldFlags::IS_IMMUTABLE
-                    | if class::brand_is_of_methods(hir, bound, class.class) {
-                        FieldFlags::IS_BRAND_OF_METHODS
-                    } else {
-                        FieldFlags::default()
-                    },
-                ..Field::default()
-            });
+            self.add_brand(&mut fields, layout, class);
         }
+        let is_listed = |entry: &ClassMember| is_of_layout(hir, class.class, entry, None);
         let written_private_field_count = fields.as_slice().len()
-            + count_private_fields(shape)
-            + instance_accessor_members(hir, class.class).count();
+            + count_private_fields(shape, &is_listed)
+            + (instance_accessor_members(hir, class.class))
+                .filter(|&member| is_stored_in(hir, class.class, member, None))
+                .count();
         let limit = self.inputs.limits.get(LimitId::FieldsInKeyOrder);
         let owner = StateOwner::Class(class.class);
         let mut states = self.private_state_fields(layout, home, owner);
         states.truncate(limit.saturating_sub(written_private_field_count as u64) as usize);
         let private_field_count = written_private_field_count + states.len();
         let public_capacity = limit.saturating_sub(private_field_count as u64);
-        self.add_named_fields(&mut fields, home, layout, shape, None, public_capacity);
+        self.add_named_fields(
+            &mut fields,
+            home,
+            layout,
+            shape,
+            None,
+            public_capacity,
+            &is_listed,
+        );
+        self.add_accessor_storages(&mut fields, layout, class, None);
+        for state in states {
+            fields.add(state);
+        }
+        fields.finish()
+    }
+
+    pub(super) fn compute_more_private_fields(
+        &mut self,
+        layout: LayoutId,
+        class: ClassRef,
+        first: MemberId,
+    ) -> OwnFields {
+        let hir = self.queries.files().hir(class.file);
+        let shape = self.queries.class_shape(class);
+        let mut fields = OwnFields::default();
+        self.add_brand(&mut fields, layout, class);
+        let is_listed = |entry: &ClassMember| is_of_layout(hir, class.class, entry, Some(first));
+        self.add_named_fields(&mut fields, class.file, layout, shape, None, 0, &is_listed);
+        self.add_accessor_storages(&mut fields, layout, class, Some(first));
+        fields.finish()
+    }
+
+    fn add_brand(&mut self, fields: &mut OwnFields, layout: LayoutId, class: ClassRef) {
+        let files = self.queries.files();
+        let (hir, bound) = (files.hir(class.file), files.bound(class.file));
+        let token = Type::opaque(OpaqueKind::ClassToken);
+        let token = self.fragment.types.intern(token);
+        fields.add(Field {
+            key: Some(self.hidden_key(layout, b"class brand")),
+            declared: DeclaredType::from_compiler(token),
+            flags: FieldFlags::IS_REQUIRED
+                | FieldFlags::IS_PRIVATE
+                | FieldFlags::IS_HIDDEN
+                | FieldFlags::IS_BRAND
+                | FieldFlags::IS_IMMUTABLE
+                | if class::brand_is_of_methods(hir, bound, class.class) {
+                    FieldFlags::IS_BRAND_OF_METHODS
+                } else {
+                    FieldFlags::default()
+                },
+            ..Field::default()
+        });
+    }
+
+    fn add_accessor_storages(
+        &mut self,
+        fields: &mut OwnFields,
+        layout: LayoutId,
+        class: ClassRef,
+        first: Option<MemberId>,
+    ) {
+        let home = class.file;
+        let hir = self.queries.files().hir(home);
+        let shape = self.queries.class_shape(class);
         for member in instance_accessor_members(hir, class.class) {
+            if !is_stored_in(hir, class.class, member, first) {
+                continue;
+            }
             let flags = FieldFlags::IS_REQUIRED | FieldFlags::IS_PRIVATE;
             let (key, flags) = match hir.runtime_member_key(member) {
-                PropKey::Private(name) => (private_key(self, layout, name), flags),
+                PropKey::Private(name) => {
+                    let text = self.intern_private_name_of_member(home, member, name);
+                    (self.private_key_of_text(layout, text), flags)
+                }
                 PropKey::None | PropKey::Name(_) | PropKey::Computed(_) => {
                     let text = format!("#{}", member.0 - hir[class.class].members.start);
                     let key = self.hidden_key(layout, text.as_bytes());
-                    (key, flags | FieldFlags::IS_HIDDEN)
+                    let is_in_weak_map = class::has_decorators(hir, hir[member].modifiers)
+                        && !(hir.has_typescript_semantics() && hir.legacy_decorators);
+                    match is_in_weak_map {
+                        true => (key, flags | FieldFlags::IS_HIDDEN),
+                        false => (key, flags),
+                    }
                 }
             };
             let source = ClassMemberSource::Member(member);
@@ -843,20 +934,6 @@ impl FileLowering<'_, '_, '_, '_> {
             };
             fields.add_accessor_storage(member, storage);
         }
-        for state in states {
-            fields.add(state);
-        }
-        let count = fields.as_slice().len() as u64;
-        if count > limit && class.file == self.file {
-            let position = class_position(&hir[class.class]);
-            let span = self.span_at(position);
-            let (limit, count) = (limit.to_string(), count.to_string());
-            let purpose = LimitId::FieldsInKeyOrder.purpose();
-            let arguments = [purpose.as_bytes(), limit.as_bytes(), count.as_bytes()];
-            self.diagnostics
-                .report(Code::ProgramLimitExceeded, span, &arguments);
-        }
-        fields.finish()
     }
 
     pub(super) fn compute_constructor_function_fields(
@@ -882,6 +959,7 @@ impl FileLowering<'_, '_, '_, '_> {
             shape,
             declared_this,
             public_capacity,
+            &|_| true,
         );
         for state in states {
             fields.add(state);
@@ -995,10 +1073,16 @@ impl FileLowering<'_, '_, '_, '_> {
         let names_of_functions: FxHashSet<MemberName> = shape
             .members
             .iter()
-            .filter(|entry| entry.is_static && entry.kind != ObjectMemberKind::Field)
+            .filter(|entry| {
+                entry.side == ClassSide::Static && entry.kind != ObjectMemberKind::Field
+            })
             .map(|entry| entry.name)
             .collect();
-        for entry in shape.members.iter().filter(|entry| entry.is_static) {
+        for entry in shape
+            .members
+            .iter()
+            .filter(|entry| entry.side == ClassSide::Static)
+        {
             match entry.kind {
                 ObjectMemberKind::Field if !names_of_functions.contains(&entry.name) => {}
                 _ => continue,
@@ -1010,7 +1094,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if class::has_private_static_storage(hir, node) {
                 continue;
             }
-            let Some((key, _)) = self.find_field_key(layout, entry.name) else {
+            let Some((key, _)) = self.find_field_key(layout, class.file, entry) else {
                 continue;
             };
             if keys.insert(key) {
@@ -1061,7 +1145,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 added.push((first, property));
             }
         }
-        added.sort_unstable();
+        added.sort_numbers();
         added.into_iter().map(|(_, property)| property).collect()
     }
 
@@ -1117,10 +1201,20 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(in crate::lower) fn private_key(
     file: &mut FileLowering<'_, '_, '_, '_>,
     owner: LayoutId,
-    name: Atom,
+    name: PrivateNameId,
 ) -> PropertyKeyId {
-    let text = written_name(file.queries.atom_bytes(name));
-    file.hidden_key(owner, text)
+    let text = file.intern_private_name(file.file, name);
+    file.private_key_of_text(owner, text)
+}
+
+pub(in crate::lower) fn private_state_key(
+    file: &mut FileLowering<'_, '_, '_, '_>,
+    owner: LayoutId,
+    home: FileId,
+    state: SymbolId,
+) -> PropertyKeyId {
+    let text = file.intern_private_state_name(home, state);
+    file.private_key_of_text(owner, text)
 }
 
 pub(in crate::lower) fn class_position(node: &hir::Class) -> u32 {
@@ -1130,10 +1224,34 @@ pub(in crate::lower) fn class_position(node: &hir::Class) -> u32 {
     }
 }
 
-fn count_private_fields(shape: &ClassShape<'_>) -> usize {
+fn is_stored_in(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    member: MemberId,
+    first: Option<MemberId>,
+) -> bool {
+    class::find_first_of_more_private_names(hir, class, member) == first
+}
+
+fn is_of_layout(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    entry: &ClassMember,
+    first: Option<MemberId>,
+) -> bool {
+    match (entry.name, entry.source) {
+        (MemberName::Private(_), ClassMemberSource::Member(member)) => {
+            is_stored_in(hir, class, member, first)
+        }
+        _ => first.is_none(),
+    }
+}
+
+fn count_private_fields(shape: &ClassShape<'_>, is_listed: &dyn Fn(&ClassMember) -> bool) -> usize {
     let members = shape.members.iter();
     members
-        .filter(|entry| !entry.is_static && entry.kind == ObjectMemberKind::Field)
+        .filter(|entry| is_listed(entry))
+        .filter(|entry| entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field)
         .filter(|entry| match entry.name {
             MemberName::Private(_) => true,
             MemberName::String(_) | MemberName::Symbol(_) => false,
@@ -1224,7 +1342,9 @@ pub(in crate::lower) fn define_class_layout(
     };
     let definition = Layout {
         kind: LayoutKind::Instance,
-        name: node.name.is_some().then(|| file.intern_class_name(class)),
+        name: file
+            .shows_own_class_name(class)
+            .then(|| file.intern_class_name(class)),
         module: Some(file.module_id()),
         position: class_position(&node),
         base,
@@ -1235,6 +1355,17 @@ pub(in crate::lower) fn define_class_layout(
         ..Layout::default()
     };
     file.fragment.define_layout(layout, definition);
+    for first in class::list_more_private_names(file.hir, class) {
+        let layout = file.layout_of_more_private_names(reference, first);
+        let definition = Layout {
+            kind: LayoutKind::Instance,
+            module: Some(file.module_id()),
+            position: class_position(&node),
+            fields: super::own_fields(file, layout).as_slice().to_vec(),
+            ..Layout::default()
+        };
+        file.fragment.define_layout(layout, definition);
+    }
     for supertype in supertypes {
         file.add_conversion(layout, supertype);
     }

@@ -2,8 +2,6 @@ pub(crate) struct BufferVectorized;
 
 mod _impl {
     use super::*;
-    #[cfg(target_os = "macos")]
-    use core::ffi::c_void;
 
     use crate::node::Encoding;
     use crate::webcore::encoding::{self as encoder, dispatch_encoding};
@@ -42,7 +40,7 @@ mod _impl {
             // `ALLOW_PARTIAL_WRITE = true`: Node's `Fill` (node_buffer.cc) copies
             // `min(encodedLength, fillLength)` raw bytes of the encoding, so the
             // repeat loop below always doubles a seed equal to the full encoding.
-            let result = if str.is_16bit() {
+            let written = if str.is_16bit() {
                 let s = str.utf16_slice();
                 dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u16::<{ Encoding::Utf16le as u8 }, true>(s, buf),
@@ -52,9 +50,6 @@ mod _impl {
                 dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u8::<{ Encoding::Utf16le as u8 }, true>(s, buf),
                 }, |E| encoder::write_u8::<E, true>(s, buf))
-            };
-            let Ok(written) = result else {
-                return false;
             };
 
             if written == 0 && !str.is_empty() {
@@ -70,41 +65,17 @@ mod _impl {
                 }
                 #[cfg(target_os = "macos")]
                 4 => {
-                    let (pattern, rest) = buf.split_at_mut(4);
-                    // SAFETY: macOS libc memset_pattern4; pattern is 4 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern4(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<4>(buf);
                     return true;
                 }
                 #[cfg(target_os = "macos")]
                 8 => {
-                    let (pattern, rest) = buf.split_at_mut(8);
-                    // SAFETY: macOS libc memset_pattern8; pattern is 8 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern8(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<8>(buf);
                     return true;
                 }
                 #[cfg(target_os = "macos")]
                 16 => {
-                    let (pattern, rest) = buf.split_at_mut(16);
-                    // SAFETY: macOS libc memset_pattern16; pattern is 16 bytes, rest is the remaining buffer.
-                    unsafe {
-                        bun_sys::c::memset_pattern16(
-                            rest.as_mut_ptr().cast::<c_void>(),
-                            pattern.as_ptr().cast::<c_void>(),
-                            rest.len(),
-                        );
-                    }
+                    bun_sys::c::memset_pattern::<16>(buf);
                     return true;
                 }
                 _ => {}

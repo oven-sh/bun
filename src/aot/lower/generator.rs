@@ -1,4 +1,4 @@
-use bun_sema::hir::{self, ExprId, ExprKind, Flags, FnId};
+use bun_sema::hir::{self, ExprId, Flags, FnId};
 
 use smallvec::SmallVec;
 
@@ -101,13 +101,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 pub(crate) fn lower_yield(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    value: ExprId,
 ) -> ValueId {
-    let ExprKind::Yield { value, star } = lowering.file.hir[expression].kind else {
-        unreachable!("lower_yield takes a Yield expression");
-    };
-    if star {
-        return lowering.lower_yield_star(expression, value);
-    }
     let operand = value.some();
     let value = match operand {
         Some(operand) => lowering.lower_expression(operand),

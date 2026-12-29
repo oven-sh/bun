@@ -16,7 +16,7 @@ use crate::js::utils::string::{
 };
 use crate::options::{QuoteProperties, QuoteStyle};
 use crate::syntax_error::{Message, SyntaxError as Reason};
-use crate::text::{is_next_line_empty, make_string};
+use crate::text::{CommentKind, is_next_line_empty, make_string};
 use bun_highway::index_of_interesting_character_in_string_literal;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -117,12 +117,31 @@ impl Owner {
 pub(super) struct Comment {
     pub(super) start: u32,
     pub(super) end: u32,
-    pub(super) is_block: bool,
+    pub(super) kind: CommentKind,
     /// The innermost node that contains it.
     pub(super) enclosing: Owner,
     /// That node's children before and after it.
     pub(super) preceding: Owner,
     pub(super) following: Owner,
+}
+
+/// What came last in an open container.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Previous {
+    Nothing,
+    Hole,
+    /// The index of an element, or of a property's value.
+    Value(u32),
+}
+
+impl Previous {
+    #[inline]
+    pub(super) fn value(self) -> Option<u32> {
+        match self {
+            Previous::Value(value) => Some(value),
+            Previous::Nothing | Previous::Hole => None,
+        }
+    }
 }
 
 /// The kinds of an array's elements read so far.
@@ -143,13 +162,11 @@ struct Open {
     count: u32,
     /// The sum of its contents' widths.
     width: u32,
-    /// The last value, if it isn't a hole.
-    last_value: Option<u32>,
+    previous: Previous,
     /// The last property or element that isn't a hole.
     last_child: Owner,
     /// The name of the property being read.
     name: u32,
-    is_last_hole: bool,
     /// Only for an array.
     elements: ElementKinds,
     has_blank: bool,
@@ -363,7 +380,7 @@ impl Reader<'_, '_> {
     fn comment(&mut self, enclosing: Owner, preceding: Owner) -> Result<()> {
         let start = self.at;
         let rest = self.text.get(start + 2..).unwrap_or_default();
-        let (len, is_block) = match self.text.get(start + 1) {
+        let (len, kind) = match self.text.get(start + 1) {
             Some(b'/') => {
                 let mut len =
                     bun_core::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len());
@@ -374,12 +391,12 @@ impl Reader<'_, '_> {
                 {
                     len = separator;
                 }
-                (len, false)
+                (len, CommentKind::Line)
             }
             Some(b'*') => {
                 let len = bun_core::strings::index_of(rest, b"*/").ok_or(SyntaxError)? + 2;
                 self.line_breaks += bun_core::strings::count_char(&rest[..len], b'\n') as u32;
-                (len, true)
+                (len, CommentKind::Block)
             }
             _ => return Err(SyntaxError),
         };
@@ -387,7 +404,7 @@ impl Reader<'_, '_> {
         self.tree.comments.push(Comment {
             start: start as u32,
             end: self.at as u32,
-            is_block,
+            kind,
             enclosing,
             preceding,
             following: Owner::NONE,
@@ -428,10 +445,9 @@ impl Reader<'_, '_> {
             node,
             count: 0,
             width: 0,
-            last_value: None,
+            previous: Previous::Nothing,
             last_child: Owner::NONE,
             name: 0,
-            is_last_hole: false,
             elements: ElementKinds::Unknown,
             has_blank: false,
             requires_quotes: false,
@@ -606,8 +622,7 @@ impl Reader<'_, '_> {
                 self.at += 1;
                 let open = self.tree.open.last_mut().ok_or(SyntaxError)?;
                 open.count += 1;
-                open.last_value = None;
-                open.is_last_hole = true;
+                open.previous = Previous::Hole;
                 open.elements = ElementKinds::Mixed;
                 let (array, preceding) = (Owner::node(open.node), open.last_child);
                 self.skip_trivia(array, preceding)?;
@@ -623,7 +638,7 @@ impl Reader<'_, '_> {
         let open = self.tree.open.last_mut().ok_or(SyntaxError)?;
         let container = self.tree.nodes[open.node as usize].kind;
         if container == Kind::Array {
-            let previous = open.last_value.map(|it| self.tree.nodes[it as usize].kind);
+            let previous = (open.previous.value()).map(|it| self.tree.nodes[it as usize].kind);
             let is_like_previous =
                 node.is_container() && node.count > 1 && previous.is_none_or(|it| it == node.kind);
             let is_number = match node.kind {
@@ -645,13 +660,12 @@ impl Reader<'_, '_> {
         }
         open.count += 1;
         open.width = open.width.saturating_add(node.width);
-        open.last_value = Some(value);
+        open.previous = Previous::Value(value);
         open.last_child = if container == Kind::Object {
             Owner::property(open.name)
         } else {
             Owner::node(value)
         };
-        open.is_last_hole = false;
         let (enclosing, preceding) = (Owner::node(open.node), open.last_child);
 
         self.line_breaks = 0;
@@ -765,7 +779,7 @@ impl Reader<'_, '_> {
                 .saturating_add(2 + 2 * u32::from(config.bracket_spacing)),
             (false, false) => sum
                 .saturating_add(separators)
-                .saturating_add(2 + u32::from(open.is_last_hole)),
+                .saturating_add(2 + u32::from(open.previous == Previous::Hole)),
         };
         State::AfterValue(open.node)
     }

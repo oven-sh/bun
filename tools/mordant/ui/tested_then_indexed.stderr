@@ -1,0 +1,198 @@
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:29:25
+   |
+LL |     !text.is_empty() && text[0] == b'-'
+   |                         ^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:29:6
+   |
+LL |     !text.is_empty() && text[0] == b'-'
+   |      ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+   = note: `#[warn(tested_then_indexed)]` on by default
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:32:29
+   |
+LL |     items.len() > 0 && items[items.len() - 1] == b'/'
+   |                             ^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:32:5
+   |
+LL |     items.len() > 0 && items[items.len() - 1] == b'/'
+   |     ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:38:5
+   |
+LL |     text[0] + text[1] + text[2]
+   |     ^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:35:8
+   |
+LL |     if text.len() < 3 {
+   |        ^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:41:31
+   |
+LL |     if text.len() >= 2 { &text[1..text.len() - 1] } else { text }
+   |                               ^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:41:8
+   |
+LL |     if text.len() >= 2 { &text[1..text.len() - 1] } else { text }
+   |        ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:44:39
+   |
+LL |     if text.starts_with(b"ab") { &text[b"ab".len()..] } else { text }
+   |                                       ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:44:8
+   |
+LL |     if text.starts_with(b"ab") { &text[b"ab".len()..] } else { text }
+   |        ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:47:40
+   |
+LL |     if text.starts_with(PREFIX) { &text[PREFIX.len()..] } else { text }
+   |                                        ^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:47:8
+   |
+LL |     if text.starts_with(PREFIX) { &text[PREFIX.len()..] } else { text }
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:50:35
+   |
+LL |     if text.ends_with(end) { &text[..text.len() - end.len()] } else { text }
+   |                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:50:8
+   |
+LL |     if text.ends_with(end) { &text[..text.len() - end.len()] } else { text }
+   |        ^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:54:21
+   |
+LL |         return &text[4..];
+   |                     ^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:53:8
+   |
+LL |     if begins(text, b"max=") {
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:57:21
+   |
+LL |         return &text[..text.len() - 3];
+   |                     ^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:56:8
+   |
+LL |     if finishes(text, b".gz") {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:64:14
+   |
+LL |         _ => text[0],
+   |              ^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:62:5
+   |
+LL |     match text.len() {
+   |     ^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:68:25
+   |
+LL |     !text.is_empty() && text[0] == 1
+   |                         ^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:68:6
+   |
+LL |     !text.is_empty() && text[0] == 1
+   |      ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:72:21
+   |
+LL |         text = &text[4..];
+   |                     ^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:71:11
+   |
+LL |     while text.len() >= 4 {
+   |           ^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:81:16
+   |
+LL |     queue.items[0]
+   |                ^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:77:8
+   |
+LL |     if queue.items.is_empty() {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:148:23
+   |
+LL |             each(items[2]);
+   |                       ^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:147:12
+   |
+LL |         if len > 2 {
+   |            ^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:186:10
+   |
+LL |     &text[..start.len()]
+   |          ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:182:8
+   |
+LL |     if text.len() < start.len() {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: 15 warnings emitted
+

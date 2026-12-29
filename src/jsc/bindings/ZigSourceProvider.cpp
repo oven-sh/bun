@@ -6,6 +6,7 @@
 #include "MimallocWTFMalloc.h"
 
 #include "ZigGlobalObject.h"
+#include "JSCommonJSModule.h"
 #include "wtf/Assertions.h"
 
 #include <JavaScriptCore/Completion.h>
@@ -13,7 +14,6 @@
 #include <wtf/text/StringHash.h>
 #include <sys/stat.h>
 #include <JavaScriptCore/SourceCodeKey.h>
-#include <mimalloc.h>
 #include <JavaScriptCore/CodeCache.h>
 #include "BunBuiltinNames.h"
 
@@ -34,6 +34,11 @@ RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
         bytecode->setPayloadIsPersistent();
     bytecode->setEntryOffset(m_entryOffset);
     return bytecode;
+}
+
+// BunAOTRuntime.cpp
+namespace Bun {
+void willCreateVM();
 }
 
 namespace Zig {
@@ -76,6 +81,26 @@ extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
 extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
+extern "C" void Bun__storeWaitingSourceMap(void* bun_vm, const BunString* path);
+
+static void addToCodeCoverage(SourceProvider& provider)
+{
+    BunString sourceURL = Bun::toString(provider.sourceURL());
+    WTF::String sourceString = provider.source().toStringWithoutCopying();
+    BunString source = Bun::toString(sourceString);
+    ByteRangeMapping__generate(&sourceURL, &source, provider.asID(), provider.m_alreadyBundled);
+}
+
+void willRunModuleText(GlobalObject* globalObject, SourceProvider& provider)
+{
+    if (!std::exchange(provider.m_mayNeverRun, false)) [[likely]]
+        return;
+    BunString sourceURL = Bun::toString(provider.sourceURL());
+    Bun__storeWaitingSourceMap(globalObject->bunVM(), &sourceURL);
+    if (globalObject->vm().controlFlowProfiler() && BunTest__shouldGenerateCodeCoverage(&sourceURL))
+        addToCodeCoverage(provider);
+}
+
 Ref<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
     ResolvedSource& resolvedSource,
@@ -92,6 +117,11 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
+
+    // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
+    bool mayNeverRun = sourceType != JSC::SourceProviderSourceType::Program && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString);
+    if (mayNeverRun)
+        sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
 
     bool isCodeCoverageEnabled = !!globalObject->vm().controlFlowProfiler();
 
@@ -136,12 +166,9 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto provider = getProvider();
 
-    if (shouldGenerateCodeCoverage) {
-        BunString providerURL = Bun::toString(provider->sourceURL());
-        WTF::String providerSourceString = provider->source().toStringWithoutCopying();
-        BunString providerSource = Bun::toString(providerSourceString);
-        ByteRangeMapping__generate(&providerURL, &providerSource, provider->asID(), provider->m_alreadyBundled);
-    }
+    provider->m_mayNeverRun = mayNeverRun;
+    if (shouldGenerateCodeCoverage && !mayNeverRun)
+        addToCodeCoverage(provider);
 
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());
@@ -178,6 +205,7 @@ JSC::VM& vmForBytecodeCache()
 {
     if (!s_vmForBytecodeCache) {
         const auto heapSize = JSC::HeapType::Small;
+        Bun::willCreateVM();
         auto vmPtr = JSC::VM::tryCreate(heapSize);
         vmPtr->refSuppressingSaferCPPChecking();
         s_vmForBytecodeCache = vmPtr.get();
@@ -213,10 +241,10 @@ extern "C" void Bun__EncoderStringTable__destroy(JSC::EncoderStringTable* table)
     delete table;
 }
 
-extern "C" void Bun__EncoderStringTable__serialize(JSC::EncoderStringTable* table, const uint64_t* hotStringHashes, size_t hotStringHashCount, void* ctx, void (*append)(void* ctx, const uint8_t* bytes, size_t len))
+extern "C" void Bun__EncoderStringTable__serialize(JSC::EncoderStringTable* table, const uint64_t* hotStringHashes, size_t hotStringHashCount, void* ctx, void (*append)(void* ctx, FfiSlice<uint8_t> bytes))
 {
     Vector<uint8_t> bytes = table->serialize(std::span { hotStringHashes, hotStringHashCount });
-    append(ctx, bytes.span().data(), bytes.size());
+    append(ctx, { bytes.span().data(), bytes.size() });
 }
 
 extern "C" void JSC__Heap__setInitialAllocationBudget(JSC::VM* vm, size_t bytes)
@@ -377,12 +405,12 @@ extern "C" void Bun__BytecodeOrder__setLinkedPayload(JSC::VM* vm, const uint8_t*
 
 // BUN_BYTECODE_ORDER_OUT, when the process exits: what every VM of the process recorded (JSC::bytecodeOrderRecording),
 // for bun_bundler::bytecode_order::write to name. `take` is called once; what it is given is gone when it returns.
-extern "C" void Bun__BytecodeOrder__takeRecording(void* ctx, void (*take)(void* ctx, const JSC::RecordedOrderSource* sources, size_t sourceCount, const JSC::RecordedOrderFunction* functions, size_t functionCount, const unsigned* evaluatedSources, size_t evaluatedSourceCount, const unsigned* rejectedSources, size_t rejectedSourceCount, const uint64_t* strings, size_t stringCount))
+extern "C" void Bun__BytecodeOrder__takeRecording(void* ctx, void (*take)(void* ctx, FfiSlice<JSC::RecordedOrderSource> sources, FfiSlice<JSC::RecordedOrderFunction> functions, FfiSlice<unsigned> evaluatedSources, FfiSlice<unsigned> rejectedSources, FfiSlice<uint64_t> strings))
 {
     static_assert(sizeof(JSC::RecordedOrderSource) == 16 && offsetof(JSC::RecordedOrderSource, entryOffset) == 8, "bun_bundler::bytecode_order::RecordedSource");
     static_assert(sizeof(JSC::RecordedOrderFunction) == 12 && offsetof(JSC::RecordedOrderFunction, key) == 4 && offsetof(JSC::OrderFunctionKey, kind) == 4, "bun_bundler::bytecode_order::RecordedFunction");
     auto recording = JSC::bytecodeOrderRecording();
-    take(ctx, recording.sources.span().data(), recording.sources.size(), recording.functions.span().data(), recording.functions.size(), recording.evaluatedSources.span().data(), recording.evaluatedSources.size(), recording.rejectedSources.span().data(), recording.rejectedSources.size(), recording.strings.span().data(), recording.strings.size());
+    take(ctx, { recording.sources.span().data(), recording.sources.size() }, { recording.functions.span().data(), recording.functions.size() }, { recording.evaluatedSources.span().data(), recording.evaluatedSources.size() }, { recording.rejectedSources.span().data(), recording.rejectedSources.size() }, { recording.strings.span().data(), recording.strings.size() });
 }
 
 // BUN_BYTECODE_DIGEST_OUT: JSC::digestOfAllCachedCode for one module of the executable.

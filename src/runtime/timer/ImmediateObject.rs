@@ -1,4 +1,5 @@
 use bun_jsc::bindgen::{JsScope, JsWrapper};
+use bun_jsc::event_loop::QueuedImmediate;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
@@ -55,7 +56,7 @@ impl ImmediateObject {
 
         let mut armed = Armed::new(this, vm);
         match queued {
-            Some(queued) => vm.enqueue_immediate_task(queued.into_raw().cast()),
+            Some(queued) => vm.enqueue_immediate_task(Self::into_queue(queued)),
             None => {
                 let timers = timer_all_of(vm);
                 let min_delay = i64::from(timers.fake_timers.min_delay_ms());
@@ -67,6 +68,16 @@ impl ImmediateObject {
         wrapper.phase.set(Phase::Live(armed));
         js_timer::did_schedule(cx, id, true);
         this
+    }
+
+    fn into_queue(this: RefPtr<Self>) -> QueuedImmediate {
+        // SAFETY: transfers the ref that `this` owned.
+        unsafe { QueuedImmediate::from_raw(this.into_raw().cast()) }
+    }
+
+    pub(crate) fn from_queue(task: QueuedImmediate) -> RefPtr<Self> {
+        // SAFETY: guaranteed by the contract of `QueuedImmediate::from_raw`.
+        unsafe { RefPtr::from_raw(task.into_raw().cast()) }
     }
 
     fn waits_in(&self) -> WaitsIn {

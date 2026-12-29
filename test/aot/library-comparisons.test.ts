@@ -80,7 +80,7 @@ describe.concurrent("comparisons in a library", () => {
     async flags => {
       using dir = tempDir("aot-library-comparisons", files);
       const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
-      expect(await spawned(library, bunExe(), "compile", "--library", ...flags, "src/index.ts")).toMatchObject({
+      expect(await spawned(library, bunExe(), "build", "--library", ...flags, "src/index.ts")).toMatchObject({
         stderr: "",
         exitCode: 0,
       });

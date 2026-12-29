@@ -25,21 +25,23 @@ pub(crate) fn parse_data_module<'s>(
     source: &SourceFile<'_>,
     arena: &'s Arena,
     atoms: &Interner<'s>,
+    note_file_read: &dyn Fn(&[u8], usize),
 ) -> ParsedDataModule<'s> {
     let (mut failure, mut failed_at) = (None, None);
     let module = messages.with_log(|log| {
-        let module = provider.parse_data(source, arena, atoms, log);
+        let module = provider.parse_data_noting_files(source, arena, atoms, log, note_file_read);
+        let msgs = log.msgs.get_mut();
         if matches!(module, Err(DataFailure::InvalidText))
-            && let Some(first) = log.msgs.iter().position(|it| it.kind == Kind::Err)
+            && let Some(first) = msgs.iter().position(|it| it.kind == Kind::Err)
         {
-            failure = Some(log.msgs[first].data.text.to_vec());
-            failed_at.clone_from(&log.msgs[first].data.location);
-            for message in log.msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
+            failure = Some(msgs[first].data.text.to_vec());
+            failed_at.clone_from(&msgs[first].data.location);
+            for message in msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
                 message.kind = Kind::Warn;
             }
-            log.warnings += core::mem::take(&mut log.errors);
+            log.warnings.update(|n| n + log.errors.take());
         }
-        for message in log.msgs.iter_mut().filter(|it| it.data.location.is_none()) {
+        for message in msgs.iter_mut().filter(|it| it.data.location.is_none()) {
             message.data.location = Some(Location {
                 file: Box::from(to_native(source.path)),
                 ..Default::default()
@@ -83,6 +85,7 @@ pub(crate) fn parse_json<'s>(
         None,
         text,
         atoms,
+        false,
         false,
         false,
         false,
@@ -218,7 +221,8 @@ mod tests {
     use super::*;
     use crate::diagnostics::Diagnostics;
     use crate::load::source_provider::{
-        DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, WithoutServices,
+        DeferredLoad, FILE_NAMESPACE, Failed, LoadRequest, Loaded, Resolution, ResolveRequest,
+        WithoutServices,
     };
     use bstr::BStr;
     use bun_ast::Log;
@@ -432,11 +436,19 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.toml",
             contents: b"a = 1",
             loader: Loader::Toml,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let default = default_export(&parsed.hir);
         let ExprKind::Unary {
             op: UnOp::Void,
@@ -450,7 +462,7 @@ mod tests {
         assert_eq!(parsed.host_values, undefined);
         assert!(parsed.web_assembly.is_none());
         assert_eq!(parsed.failure, None);
-        assert_eq!(written_log(&messages).errors, 1);
+        assert_eq!(written_log(&messages).errors.get(), 1);
     }
 
     #[test]
@@ -459,15 +471,23 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: b"{",
             loader: Loader::Json,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let said = &b"\"/project/a.json\" is not valid JSON"[..];
         assert_eq!(parsed.failure.as_deref(), Some(said));
         let log = written_log(&messages);
-        assert_eq!((log.errors, log.warnings), (0, 1));
+        assert_eq!((log.errors.get(), log.warnings.get()), (0, 1));
     }
 
     #[test]
@@ -476,13 +496,21 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.wasm",
             contents: b"\0asm",
             loader: Loader::Wasm,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         assert!(parsed.web_assembly.is_none());
-        assert_eq!(written_log(&messages).errors, 1);
+        assert_eq!(written_log(&messages).errors.get(), 1);
     }
 
     #[test]
@@ -492,11 +520,19 @@ mod tests {
         let messages = LoadMessages::default();
         let parse = |loader| {
             let source = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/a.wasm",
                 contents: b"\0asm",
                 loader,
             };
-            parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms)
+            parse_data_module(
+                &EmbeddingProvider,
+                &messages,
+                &source,
+                arena,
+                &atoms,
+                &|_, _| {},
+            )
         };
 
         let wasm = parse(Loader::Wasm);
@@ -520,11 +556,19 @@ mod tests {
         let messages = LoadMessages::default();
         let parse = |loader| {
             let source = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/a.bin",
                 contents: b"\0asm\x01\0\0\0",
                 loader,
             };
-            parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms)
+            parse_data_module(
+                &EmbeddingProvider,
+                &messages,
+                &source,
+                arena,
+                &atoms,
+                &|_, _| {},
+            )
         };
 
         let file = parse(Loader::File);
@@ -545,11 +589,19 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.wasm",
             contents: b"\0asm\x02\0\0\0",
             loader: Loader::File,
         };
-        let file = parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms);
+        let file = parse_data_module(
+            &EmbeddingProvider,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         assert!(file.web_assembly.is_none());
         assert!(written_log(&messages).msgs.is_empty());
     }
@@ -560,11 +612,19 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: br#"{"a":1}"#,
             loader: Loader::Json,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let [(root, HostValue::Data(value))] = *parsed.host_values else {
             panic!("expected one value, found {:?}", parsed.host_values);
         };

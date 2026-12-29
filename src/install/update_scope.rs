@@ -2,8 +2,7 @@ use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 use bstr::BStr;
-use bun_collections::bit_set::Range;
-use bun_collections::{DynamicBitSet, HashMap, index_sort};
+use bun_collections::{HashMap, IdSet, index_sort};
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, UnwrapOrOom as _, pretty, strings};
 use bun_semver::string::Builder as StringBuilder;
@@ -12,12 +11,12 @@ use crate::dependency::Behavior;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, reachable};
 use crate::package_manager::Options::LogLevel;
-use crate::package_manager::UpdateTargetWorkspace;
 use crate::package_manager::workspace_selection::{self, RootSelection};
+use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
 use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PackageManager, PackageNameHash, invalid_package_id};
+use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
 
 /// Which workspaces a `bun update` may re-resolve and rewrite; a non-workspace package's rows are in scope when one of those workspaces reaches it.
 pub struct UpdateScope<'a> {
@@ -27,8 +26,8 @@ pub struct UpdateScope<'a> {
     /// `--depth 0`: only the dependencies of the root and of workspaces are in scope.
     direct_only: bool,
     /// Walked by `plan_named` before rows are invalidated; otherwise `reachable()` walks the lockfile it is given.
-    planned: Option<&'a DynamicBitSet>,
-    lazy: OnceCell<DynamicBitSet>,
+    planned: Option<&'a IdSet<PackageID>>,
+    lazy: OnceCell<IdSet<PackageID>>,
 }
 
 impl<'a> UpdateScope<'a> {
@@ -47,7 +46,7 @@ impl<'a> UpdateScope<'a> {
         invoking: Option<PackageNameHash>,
         no_filter: bool,
         direct_only: bool,
-        planned: Option<&'a DynamicBitSet>,
+        planned: Option<&'a IdSet<PackageID>>,
     ) -> UpdateScope<'a> {
         UpdateScope {
             targets,
@@ -82,68 +81,66 @@ impl UpdateScope<'_> {
     }
 
     /// Packages reachable from the in-scope workspaces; every package when `is_whole_workspace()`.
-    pub(crate) fn reachable<'s>(&'s self, lockfile: &Lockfile) -> &'s DynamicBitSet {
+    pub(crate) fn reachable<'s>(&'s self, lockfile: &Lockfile) -> &'s IdSet<PackageID> {
         if let Some(planned) = self.planned {
             return planned;
         }
         self.lazy.get_or_init(|| self.walk(lockfile))
     }
 
-    fn walk(&self, lockfile: &Lockfile) -> DynamicBitSet {
+    fn walk(&self, lockfile: &Lockfile) -> IdSet<PackageID> {
         let pkg_res = lockfile.packages.items_resolution();
         if self.whole_workspace {
-            let mut all = DynamicBitSet::init_empty(pkg_res.len()).unwrap_or_oom();
+            let mut all = IdSet::init_empty(pkg_res.len()).unwrap_or_oom();
             all.set_all(true);
             return all;
         }
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
         let buf = lockfile.buffers.string_bytes.as_slice();
-        let roots: Vec<PackageID> = (0..pkg_res.len())
+        let roots: Vec<PackageID> = pkg_res
+            .ids()
             .filter(|&id| {
                 let tag = pkg_res[id].tag;
                 matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
-                    && self.contains_workspace(
-                        tag == ResolutionTag::Root,
+                    && self.contains_workspace(Importer::new(
+                        tag,
                         name_hashes[id],
                         names[id].slice(buf),
-                    )
+                    ))
             })
-            .map(|id| id as PackageID)
             .collect();
         // The root's `workspaces` listing is not a dependency edge; a `workspace:` dependency between members is.
         reachable::packages_from(
             lockfile,
             lockfile.buffers.resolutions.as_slice(),
             &roots,
-            false,
-            reachable::Options::all(0),
+            reachable::Skip::WorkspaceEdges,
+            reachable::Options::all(PackageID::ROOT),
         )
     }
 
-    pub fn contains_workspace(
-        &self,
-        is_root: bool,
-        name_hash: PackageNameHash,
-        name: &[u8],
-    ) -> bool {
+    pub fn contains_workspace(&self, importer: Importer<'_>) -> bool {
         match self.targets {
-            Some(targets) => targets.iter().any(|t| t.matches(is_root, name_hash, name)),
-            None => match self.invoking {
-                None => is_root,
-                Some(hash) => !is_root && hash == name_hash,
+            Some(targets) => targets.iter().any(|t| t.matches(importer)),
+            None => match importer {
+                Importer::Root => self.invoking.is_none(),
+                Importer::Member { name_hash, .. } => self.invoking == Some(name_hash),
             },
         }
     }
 
-    fn contains_package(&self, lockfile: &Lockfile, id: usize) -> bool {
+    fn contains_package(&self, lockfile: &Lockfile, id: PackageID) -> bool {
         let tag = lockfile.packages.items_resolution()[id].tag;
         match tag {
-            ResolutionTag::Root | ResolutionTag::Workspace => self.contains_workspace(
-                tag == ResolutionTag::Root,
-                lockfile.packages.items_name_hash()[id],
-                lockfile.packages.items_name()[id].slice(lockfile.buffers.string_bytes.as_slice()),
-            ),
+            ResolutionTag::Root | ResolutionTag::Workspace => {
+                self.contains_workspace(Importer::new(
+                    tag,
+                    lockfile.packages.items_name_hash()[id],
+                    lockfile.packages.items_name()[id]
+                        .slice(lockfile.buffers.string_bytes.as_slice()),
+                ))
+            }
             // Packages appended after the walk (ids past its end) count as in scope.
             _ => {
                 !self.direct_only
@@ -158,8 +155,7 @@ impl UpdateScope<'_> {
         match lockfile
             .packages
             .items_dependencies()
-            .iter()
-            .position(|slice| slice.contains(dep_id))
+            .find_id(|slice| slice.contains(dep_id))
         {
             Some(owner) => self.contains_package(lockfile, owner),
             None => true,
@@ -167,21 +163,14 @@ impl UpdateScope<'_> {
     }
 
     /// One bit per dependency row; rows covered by no package's slice (orphans left by the differ) stay unset.
-    pub fn walkable_rows(&self, lockfile: &Lockfile) -> DynamicBitSet {
-        let mut walk =
-            DynamicBitSet::init_empty(lockfile.buffers.dependencies.len()).unwrap_or_oom();
-        for (id, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+    pub fn walkable_rows(&self, lockfile: &Lockfile) -> IdSet<DependencyID> {
+        let mut walk = IdSet::init_empty(lockfile.buffers.dependencies.len()).unwrap_or_oom();
+        for (id, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             if slice.len == 0 {
                 continue;
             }
             if self.contains_package(lockfile, id) {
-                walk.set_range_value(
-                    Range {
-                        start: slice.begin() as usize,
-                        end: slice.end() as usize,
-                    },
-                    true,
-                );
+                walk.set_range_value(slice.at(0)..slice.at(slice.len as usize), true);
             }
         }
         walk
@@ -206,9 +195,13 @@ fn is_pattern(arg: &[u8]) -> bool {
 
 struct Pattern {
     raw: &'static [u8],
-    negated: bool,
     glob: bun_glob::Prepared<&'static [u8]>,
-    hit: bool,
+    kind: PatternKind,
+}
+
+enum PatternKind {
+    Negated,
+    Positive { hit: bool },
 }
 
 impl Pattern {
@@ -221,9 +214,12 @@ impl Pattern {
         }
         Pattern {
             raw,
-            negated,
             glob: bun_glob::Prepared::new(glob),
-            hit: false,
+            kind: if negated {
+                PatternKind::Negated
+            } else {
+                PatternKind::Positive { hit: false }
+            },
         }
     }
 }
@@ -238,7 +234,7 @@ fn strip_negations(arg: &[u8]) -> &[u8] {
 
 fn has_version_suffix(arg: &[u8]) -> bool {
     let rest = strip_negations(arg);
-    rest.len() > 1 && strings::contains_char(&rest[1..], b'@')
+    matches!(rest, [_, after_first @ ..] if strings::contains_char(after_first, b'@'))
 }
 
 fn name_of_plain_arg(arg: &[u8]) -> &[u8] {
@@ -310,7 +306,7 @@ fn exit_on_lockfile_load_failure(manager: &mut PackageManager, subject: &[u8]) -
         crate::lockfile::LoadResult::NotFound => missing(silent, subject),
         crate::lockfile::LoadResult::Err(cause) => {
             if !silent {
-                cause.report(manager.log_mut());
+                cause.report(manager.log);
             }
             Global::exit(1);
         }
@@ -386,10 +382,12 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         selected
             .ids
             .into_iter()
-            .map(|id| UpdateTargetWorkspace {
-                is_root: resolutions[id as usize].tag == ResolutionTag::Root,
-                name_hash: name_hashes[id as usize],
-                name: Box::from(names[id as usize].slice(buf)),
+            .map(|id| {
+                UpdateTargetWorkspace::from(Importer::new(
+                    resolutions[id].tag,
+                    name_hashes[id],
+                    names[id].slice(buf),
+                ))
             })
             .collect()
     });
@@ -419,7 +417,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
             decided.insert(StringBuilder::string_hash(name_of_plain_arg(arg)), ());
         }
 
-        for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+        for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             if slice.len == 0 {
                 continue;
             }
@@ -430,17 +428,17 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
             if !owner_is_ws && !include_transitive {
                 continue;
             }
-            for i in slice.begin() as usize..slice.end() as usize {
+            for i in slice.ids() {
                 if !walk.is_set(i) {
                     continue;
                 }
-                let target = resolutions[i];
-                if target == invalid_package_id
-                    || matches!(
-                        pkg_res[target as usize].tag,
-                        ResolutionTag::Root | ResolutionTag::Workspace
-                    )
-                {
+                let Some(target) = resolutions[i].get() else {
+                    continue;
+                };
+                if matches!(
+                    pkg_res[target].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                ) {
                     continue;
                 }
                 checked += 1;
@@ -448,9 +446,11 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 if owner_is_ws && !selects(groups, dep.behavior) {
                     continue;
                 }
-                let real = pkg_names[target as usize].slice(buf);
+                let real = pkg_names[target].slice(buf);
                 let alias = dep.name.slice(buf);
-                let mut positive_hit = patterns.iter().all(|p| p.negated);
+                let mut positive_hit = patterns
+                    .iter()
+                    .all(|p| matches!(p.kind, PatternKind::Negated));
                 let mut excluded = false;
                 for pattern in patterns.iter_mut() {
                     if !matches(&pattern.glob, real)
@@ -458,18 +458,17 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                     {
                         continue;
                     }
-                    if pattern.negated {
-                        excluded = true;
-                    } else {
-                        pattern.hit = true;
-                        positive_hit = true;
+                    match &mut pattern.kind {
+                        PatternKind::Negated => excluded = true,
+                        PatternKind::Positive { hit } => {
+                            *hit = true;
+                            positive_hit = true;
+                        }
                     }
                 }
                 if positive_hit
                     && !excluded
-                    && decided
-                        .insert(pkg_name_hashes[target as usize], ())
-                        .is_none()
+                    && decided.insert(pkg_name_hashes[target], ()).is_none()
                 {
                     // The named path matches `npm:` aliases through the real name, so the real name reaches both spellings.
                     names.push(Box::from(real));
@@ -479,7 +478,10 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
     }
 
     let mut failed = false;
-    for pattern in patterns.iter().filter(|p| !p.negated && !p.hit) {
+    for pattern in patterns
+        .iter()
+        .filter(|p| matches!(p.kind, PatternKind::Positive { hit: false }))
+    {
         failed = true;
         if !groups.is_default() {
             Output::err_generic(
@@ -529,7 +531,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         Global::exit(0);
     }
 
-    index_sort::sort_vec_unstable_by(&mut names, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut names, |a, b| a.cmp(b));
     static EXPANDED_NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
     static EXPANDED_POSITIONALS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
     let expanded = EXPANDED_NAMES.get_or_init(|| names);

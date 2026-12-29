@@ -167,6 +167,12 @@ pub fn resets_modules(id: BuiltinId) -> bool {
     )
 }
 
+#[inline]
+pub fn mocks_modules(object: BuiltinId) -> bool {
+    let mut members = members(object).iter();
+    object == canonical_id(BuiltinId::BunTestMock) || members.any(|&member| resets_modules(member))
+}
+
 pub fn fakes_timers(id: BuiltinId) -> bool {
     matches!(
         canonical_id(id),

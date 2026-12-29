@@ -28,14 +28,11 @@ pub struct JSPropertyIteratorOptions {
 impl JSPropertyIteratorOptions {
     /// Shorthand for the most common call-site shape; the remaining
     /// options take the [`Default`] values.
-    pub const fn new(skip_empty_name: bool, include_value: bool) -> Self {
+    #[inline]
+    pub fn with_values() -> Self {
         Self {
-            skip_empty_name,
-            include_value,
-            own_properties_only: true,
-            observable: true,
-            only_non_index_properties: false,
-            include_symbols: false,
+            include_value: true,
+            ..Self::default()
         }
     }
 }
@@ -65,7 +62,11 @@ pub struct PropertyIteratorOptions {
 impl From<PropertyIteratorOptions> for JSPropertyIteratorOptions {
     #[inline]
     fn from(o: PropertyIteratorOptions) -> Self {
-        Self::new(o.skip_empty_name, o.include_value)
+        Self {
+            skip_empty_name: o.skip_empty_name,
+            include_value: o.include_value,
+            ..Self::default()
+        }
     }
 }
 
@@ -146,8 +147,8 @@ impl<'a> JSPropertyIterator<'a> {
             self.iter_i.set(self.iter_i.get() + 1);
             let mut name = bun_core::StringView::DEAD;
             let mut value = JSValue::ZERO;
+            let iter = self.impl_().expect("len > 0 implies impl_ is Some");
             if self.options.include_value {
-                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
                 let current: JSValue = if self.options.observable {
                     JSPropertyIteratorImpl::get_name_and_value(
                         iter,
@@ -172,7 +173,6 @@ impl<'a> JSPropertyIterator<'a> {
                 value = current;
             } else {
                 // Exception check is unnecessary here because it won't throw.
-                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
                 Bun__JSPropertyIterator__getName(iter, &mut name, i);
             }
 

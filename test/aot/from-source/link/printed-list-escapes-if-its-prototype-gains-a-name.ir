@@ -1,0 +1,11 @@
+# `console.log(rows)` reads "stack" off `rows`, and the file lays a function under that name on Array.prototype. Whoever reads it may change the list, so no read of the list is proven.
+# The other side stands in a-list-and-a-function-that-are-printed-stay-known.ir
+# -- source: printed-list-escapes-if-its-prototype-gains-a-name.js
+# const place = process.argv.length - 2;
+# Array.prototype.stack = function () {};
+# const rows = [["a"], ["b"]];
+# console.log(rows);
+# console.log(rows[place]?.[place]);
+# -- end of source
+# RUN: link accesses mechanisms=all
+# CHECK-NOT: read f0

@@ -97,12 +97,16 @@ impl<'h> Resolver<'h> {
                         files.insert(self.keep(file));
                     }
                 }
-                if let Some(required) = required.filter(|required| *required != path) {
-                    let (imported, required) = (self.keep(&path), self.keep(&required));
+                let required = required.filter(|required| *required != path);
+                let required = required.map(|required| self.keep(&required));
+                if let Some(required) = required {
                     let mut required_files = self.code_state().required_files.lock();
-                    required_files.entry(imported).or_insert(required);
+                    required_files.insert(required);
                 }
-                return CodeResolution::File(self.code_file(&path, None));
+                return CodeResolution::File(CodeFile {
+                    required,
+                    ..self.code_file(&path, None)
+                });
             }
             FoundCode::External(_) => CodeFailure::ModuleNotFound,
             FoundCode::NotFound(failure) => failure,
@@ -199,8 +203,7 @@ impl<'h> Resolver<'h> {
 
     pub(crate) fn module_type_where_imported(&self, path: &[u8]) -> DeclaredModuleType {
         let of_package = self.package_module_type(path);
-        let is_contradicted = self.code_options().builds_executable
-            && of_package == DeclaredModuleType::CommonJs
+        let is_contradicted = of_package == DeclaredModuleType::CommonJs
             && self.declared_module_type(path) == DeclaredModuleType::Esm;
         match is_contradicted {
             true => DeclaredModuleType::Unknown,
@@ -222,7 +225,7 @@ impl<'h> Resolver<'h> {
         }
         let real_directory = self.host.realpath(parent_directory(found));
         let expected = inside(&real_directory, basename(found));
-        match is_same_path(&real, &expected, self.host.is_case_sensitive()) {
+        match is_same_path(&real, &expected, self.host.case_sensitivity()) {
             true => found.to_vec(),
             false => real,
         }
@@ -232,6 +235,7 @@ impl<'h> Resolver<'h> {
         CodeFile {
             path: self.keep(path),
             host_module,
+            required: None,
         }
     }
 
@@ -292,6 +296,7 @@ impl<'h> Resolver<'h> {
             CodeResolution::File(CodeFile {
                 path,
                 host_module: None,
+                ..
             }) => match host.add_module_with_query(path, query, request.kind) {
                 Some(path) => CodeResolution::File(self.code_file(&path, None)),
                 None => CodeResolution::NotFound(CodeFailure::QueryString),

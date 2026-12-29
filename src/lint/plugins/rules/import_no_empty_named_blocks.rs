@@ -37,7 +37,7 @@ impl Rule for NoEmptyNamedBlocks {
             return;
         }
         // oxlint checks the AST. The plugin checks the tokens for any `{` followed by a `}`, including `with {}`.
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if import.has_named_imports() || import.attributes().is_some_and(|it| it.entries().is_empty()) {
                 check_tokens(stmt, cx);
             }

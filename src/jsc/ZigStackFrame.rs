@@ -6,7 +6,6 @@ use bstr::BStr;
 use bun_core::Output;
 use bun_core::String as BunString;
 use bun_core::StringOrView;
-use bun_url::URL as ZigURL;
 
 use crate::exception_list;
 use crate::{ZigStackFrameCode, ZigStackFramePosition};
@@ -20,25 +19,74 @@ pub struct ZigStackFrame<'a> {
     pub code_type: ZigStackFrameCode,
     pub is_async: bool,
 
-    /// This informs formatters whether to display as a blob URL or not
     pub remapped: bool,
+
+    /// A frame of the stack that the error was thrown with, below those of the stack that it was made with.
+    pub is_of_throw: bool,
 
     /// -1 means not set.
     pub jsc_stack_frame_index: i32,
 }
 
 impl ZigStackFrame<'_> {
-    pub(crate) fn snapshot(
-        &self,
-        root_path: &[u8],
-        origin: Option<&ZigURL<'_>>,
-    ) -> exception_list::StackFrame {
+    pub(crate) fn is_in_builtin_module(&self) -> bool {
+        let url = &self.source_url;
+        url.starts_with_ascii(b"bun:")
+            || url.starts_with_ascii(b"node:")
+            || url.starts_with_ascii(b"internal:")
+    }
+
+    /// Whether the frame can have lines of the program's source, to print above the name of an error.
+    pub(crate) fn has_source(&self) -> bool {
+        let url = &self.source_url;
+        !(self.is_in_builtin_module()
+            || url.is_empty()
+            || url.eq_ascii(b"native")
+            || url.eq_ascii(b"unknown")
+            || url.eq_ascii(b"[unknown]")
+            || url.starts_with_ascii(b"[source:"))
+    }
+
+    /// Whether the stack that an error was `made` with shows where it was `thrown`: the code of `node:assert` left its own
+    /// frames out of that stack, or a function further up caught the error and threw it again. A function is known by its name
+    /// here, so one without a name may be another one.
+    pub(crate) fn lists_throw(made: &[Self], thrown: &[Self]) -> bool {
+        let is_same_place = |a: &Self, b: &Self| {
+            a.source_url.eql(&b.source_url)
+                && a.position.line == b.position.line
+                && a.position.column == b.position.column
+        };
+        let is_same_function = |a: &Self, b: &Self| {
+            !a.function_name.is_empty()
+                && a.function_name.eql(&b.function_name)
+                && a.source_url.eql(&b.source_url)
+        };
+        let are_same_places = |made: &[&Self], thrown: &[&Self]| {
+            (made.iter().zip(thrown)).all(|(a, b)| is_same_place(a, b))
+        };
+        let made: Vec<&Self> = made.iter().filter(|it| it.has_source()).collect();
+        let thrown: Vec<&Self> = thrown.iter().filter(|it| it.has_source()).collect();
+        let Some((top_of_thrown, callers)) = thrown.split_first() else {
+            return false;
+        };
+        let leaves_top_out = !made.is_empty()
+            && (made.len()..=thrown.len())
+                .any(|length| are_same_places(&made, &thrown[thrown.len() - length..]));
+        let is_thrown_again = (0..made.len()).any(|i| {
+            made.len() - i == thrown.len()
+                && is_same_function(made[i], top_of_thrown)
+                && are_same_places(&made[i + 1..], callers)
+        });
+        leaves_top_out || is_thrown_again
+    }
+
+    pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
         let mut file = Vec::<u8>::new();
         if !self.source_url.is_empty() {
             write!(
                 &mut file,
                 "{}",
-                self.source_url_formatter(root_path, origin, LineColumn::Exclude, false)
+                self.source_url_formatter(root_path, LineColumn::Exclude, false)
             )
             .expect("Vec<u8> write is infallible");
         }
@@ -58,6 +106,7 @@ impl ZigStackFrame<'_> {
         position: ZigStackFramePosition::INVALID,
         is_async: false,
         remapped: false,
+        is_of_throw: false,
         jsc_stack_frame_index: -1,
     };
 
@@ -86,14 +135,12 @@ impl ZigStackFrame<'_> {
     pub(crate) fn source_url_formatter<'a>(
         &'a self,
         root_path: &'a [u8],
-        origin: Option<&'a ZigURL<'a>>,
         line_column: LineColumn,
         enable_color: bool,
     ) -> SourceURLFormatter<'a> {
         SourceURLFormatter {
             source_url: &self.source_url,
             line_column,
-            origin,
             root_path,
             position: self.position,
             enable_color,
@@ -113,7 +160,6 @@ pub struct SourceURLFormatter<'a> {
     pub(crate) source_url: &'a BunString,
     pub(crate) position: ZigStackFramePosition,
     pub(crate) enable_color: bool,
-    pub(crate) origin: Option<&'a ZigURL<'a>>,
     pub(crate) line_column: LineColumn,
     pub(crate) remapped: bool,
     pub(crate) root_path: &'a [u8],
@@ -128,40 +174,22 @@ impl<'a> fmt::Display for SourceURLFormatter<'a> {
         }
 
         let source_slice_ = self.source_url.to_utf8();
-        let mut source_slice: &[u8] = source_slice_.slice();
+        let source_slice: &[u8] = source_slice_.slice();
 
-        if !self.remapped {
-            if let Some(origin) = self.origin {
-                write!(f, "{}", BStr::new(origin.display_protocol()))?;
-                f.write_str("://")?;
-                write!(f, "{}", BStr::new(origin.display_hostname()))?;
-                f.write_str(":")?;
-                write!(f, "{}", BStr::new(origin.port))?;
-                f.write_str("/blob:")?;
-
-                if source_slice.starts_with(self.root_path) {
-                    source_slice = &source_slice[self.root_path.len()..];
-                }
-            }
-            write!(f, "{}", BStr::new(source_slice))?;
+        if self.remapped
+            && self.enable_color
+            && self.root_path.len() > bun_paths::root(self.root_path).len()
+            && let Some(below_root) = source_slice.strip_prefix(self.root_path)
+        {
+            let root_path = bun_paths::without_trailing_sep(self.root_path);
+            let relative_path = bun_paths::without_leading_sep(below_root);
+            f.write_str(Output::pretty_fmt!("<d>", true))?;
+            write!(f, "{}", BStr::new(root_path))?;
+            f.write_str(bun_paths::SEP_STR)?;
+            f.write_str(Output::pretty_fmt!("<r><cyan>", true))?;
+            write!(f, "{}", BStr::new(relative_path))?;
         } else {
-            if self.enable_color {
-                let not_root = self.root_path.len() > bun_paths::root(self.root_path).len();
-                if not_root && source_slice.starts_with(self.root_path) {
-                    let root_path = bun_paths::without_trailing_sep(self.root_path);
-                    let relative_path =
-                        bun_paths::without_leading_sep(&source_slice[self.root_path.len()..]);
-                    f.write_str(Output::pretty_fmt!("<d>", true))?;
-                    write!(f, "{}", BStr::new(root_path))?;
-                    f.write_str(bun_paths::SEP_STR)?;
-                    f.write_str(Output::pretty_fmt!("<r><cyan>", true))?;
-                    write!(f, "{}", BStr::new(relative_path))?;
-                } else {
-                    write!(f, "{}", BStr::new(source_slice))?;
-                }
-            } else {
-                write!(f, "{}", BStr::new(source_slice))?;
-            }
+            write!(f, "{}", BStr::new(source_slice))?;
         }
 
         if self.line_column == LineColumn::Include

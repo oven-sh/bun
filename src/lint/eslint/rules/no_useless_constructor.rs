@@ -95,17 +95,17 @@ fn check_constructor<'a, R: Rule>(member: Member<'a>, cx: &Cx<'a, R>) {
         }
     };
     // oxlint points at the whole of an empty constructor, and at the name of one that only calls `super`.
-    let location = match (cx.language().is_oxlint, member.constructor_keyword()) {
-        (true, Some(name)) if has_super_class => name.span(),
-        (true, _) => member.span(),
+    let location = match (cx.language().tool(), member.constructor_keyword()) {
+        (Tool::Oxlint, Some(name)) if has_super_class => name.span(),
+        (Tool::Oxlint, _) => member.span(),
         // Before ESLint 10 it's the whole constructor.
-        (false, _) if cx.language().eslint_major < 10 => member.span(),
-        (false, _) => Span::new(member.span().start, name_end),
+        (Tool::Eslint, _) if cx.language().eslint_major < 10 => member.span(),
+        (Tool::Eslint, _) => Span::new(member.span().start, name_end),
     };
-    let message = match (cx.language().is_oxlint, has_super_class) {
-        (false, _) => NO_USELESS_CONSTRUCTOR,
-        (true, false) => EMPTY_CONSTRUCTOR,
-        (true, true) => REDUNDANT_SUPER_CALL,
+    let message = match (cx.language().tool(), has_super_class) {
+        (Tool::Eslint, _) => NO_USELESS_CONSTRUCTOR,
+        (Tool::Oxlint, false) => EMPTY_CONSTRUCTOR,
+        (Tool::Oxlint, true) => REDUNDANT_SUPER_CALL,
     };
     cx.report(location, message)
         .labels_with(|labels| {

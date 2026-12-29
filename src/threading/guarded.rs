@@ -1,6 +1,7 @@
 //! A wrapper around a mutex, and a value protected by the mutex.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 
 use crate::Mutex;
@@ -56,6 +57,11 @@ impl<Value> GuardedBy<Value, Mutex> {
         }
     }
 
+    /// For `debug_assert!`: always `true` in release builds.
+    pub fn is_held_by_current_thread(&self) -> bool {
+        self.mutex.is_held_by_current_thread()
+    }
+
     /// Runs `f` under the lock, for a critical section that lets another thread free `*this`.
     ///
     /// # Safety
@@ -78,7 +84,10 @@ impl<Value, M: RawMutex> GuardedBy<Value, M> {
     /// releases the lock on drop.
     pub fn lock(&self) -> GuardedLock<'_, Value, M> {
         self.mutex.lock();
-        GuardedLock { guarded: self }
+        GuardedLock {
+            guarded: self,
+            _not_send: PhantomData,
+        }
     }
 
     /// Lock-free mutable access when the caller already has `&mut self`
@@ -92,8 +101,11 @@ impl<Value, M: RawMutex> GuardedBy<Value, M> {
 
 /// RAII guard returned by [`GuardedBy::lock`]. Dereferences to the protected value and releases
 /// the underlying mutex when dropped.
+#[must_use = "the mutex unlocks immediately if the guard is dropped"]
 pub struct GuardedLock<'a, Value, M: RawMutex> {
     guarded: &'a GuardedBy<Value, M>,
+    /// The macOS and Windows mutexes must be unlocked by the thread that locked them.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl<'a, Value> GuardedLock<'a, Value, Mutex> {

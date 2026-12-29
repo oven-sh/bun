@@ -230,7 +230,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_new_collection =
             iterator.is_some_and(|iterator| self.file.is_fixed_method(iterator));
         let value = self.lower_expression(items);
-        if is_new_collection {
+        if is_new_collection || self.is_only_mention_of_arguments(items) {
             return self.emit_copy_by_spread(call, items, value);
         }
         self.set_position(self.file.hir[items].pos);

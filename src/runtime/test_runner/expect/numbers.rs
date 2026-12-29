@@ -53,10 +53,10 @@ impl Expect {
         let m = this.begin(cx, name, EXPECTED).count();
         let received = m.received()?;
         let expected = expected.to_js();
-        let order = match (received.is_number(), expected.is_number()) {
-            (true, true) => received.as_number().partial_cmp(&expected.as_number()),
-            (true, false) if expected.is_big_int() => compare_big_int(expected, received).map(Ordering::reverse),
-            (false, is_number) if received.is_big_int() && (is_number || expected.is_big_int()) => {
+        let order = match (received.get_number(), expected.get_number()) {
+            (Some(received), Some(expected)) => received.partial_cmp(&expected),
+            (Some(_), None) if expected.is_big_int() => compare_big_int(expected, received).map(Ordering::reverse),
+            (None, number) if received.is_big_int() && (number.is_some() || expected.is_big_int()) => {
                 compare_big_int(received, expected)
             }
             _ => return Err(m.global.throw(format_args!("Expected and actual values must be numbers or bigints"))),
@@ -83,21 +83,21 @@ impl Expect {
     ) -> Verdict {
         let m = this.begin(cx, "toBeCloseTo", params!("<green>expected<r>, precision")).count();
         let (expected, precision) = (expected.to_js(), precision.to_js());
-        if !expected.is_number() {
+        let Some(expected_number) = expected.get_number() else {
             return Err(m.global.throw_invalid_argument_type("toBeCloseTo", "expected", "number"));
-        }
+        };
         if !precision.is_undefined() && !precision.is_number() {
             return Err(m.global.throw_invalid_argument_type("toBeCloseTo", "precision", "number"));
         }
         let precision = if precision.is_undefined() { 2.0 } else { precision.as_number() };
         let received = m.received()?;
-        if !received.is_number() {
+        let Some(received_number) = received.get_number() else {
             return Err(m.global.throw_invalid_argument_type("expect", "received", "number"));
-        }
+        };
 
-        let same_infinity = received.as_number().is_infinite() && received.as_number() == expected.as_number();
+        let same_infinity = received_number.is_infinite() && received_number == expected_number;
         let expected_difference = 10.0_f64.powf(-precision) / 2.0;
-        let difference = if same_infinity { 0.0 } else { (received.as_number() - expected.as_number()).abs() };
+        let difference = if same_infinity { 0.0 } else { (received_number - expected_number).abs() };
         if m.passes(same_infinity || difference < expected_difference) {
             return m.pass();
         }
@@ -125,13 +125,13 @@ impl Expect {
     ) -> Verdict {
         let (m, received) = this.start(cx, "toBeWithin", params!("<green>start<r><d>, <r><green>end<r>"))?;
         let (start, end) = (start.to_js(), end.to_js());
-        if !start.is_number() {
+        let Some(start_number) = start.get_number() else {
             return Err(m.global.throw(format_args!("toBeWithin() requires the first argument to be a number")));
-        }
-        if !end.is_number() {
+        };
+        let Some(end_number) = end.get_number() else {
             return Err(m.global.throw(format_args!("toBeWithin() requires the second argument to be a number")));
-        }
-        if m.passes(received.is_number() && (start.as_number()..end.as_number()).contains(&received.as_number())) {
+        };
+        if m.passes(received.get_number().is_some_and(|number| (start_number..end_number).contains(&number))) {
             return m.pass();
         }
         fail!(

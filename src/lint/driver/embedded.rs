@@ -3,12 +3,12 @@
 //! Scripts are found the way oxlint finds them, by searching the text. Only the scripts themselves are parsed. Each one
 //! is a separate program that can't see the file's other scripts or its template.
 
-use crate::lint::{Context, RuleFilter};
+use crate::lint::{Context, EmbeddedScript, RuleFilter};
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::fix::Fix;
 use bun_lint::linter::config::oxlint_runs_on;
-use bun_lint::linter::{LintMessage, LintResult, ResolvedConfig, RuleId};
+use bun_lint::linter::{LintMessage, LintResult, LintStatus, ResolvedConfig, RuleId};
 use bun_lint::rule::Plugin;
 use bun_sema::resolve::ScriptKind;
 
@@ -103,7 +103,7 @@ fn attribute<'t>(content: &'t [u8], target: &[u8]) -> Option<Option<&'t [u8]>> {
     loop {
         let skipped = rest.iter().take_while(|&&it| is_space(it) || it == b'/');
         rest = &rest[skipped.count()..];
-        if rest.is_empty() || rest[0] == b'>' {
+        if matches!(rest.first(), None | Some(b'>')) {
             return None;
         }
         let is_end_of_name = |it: &u8| is_space(*it) || matches!(it, b'=' | b'>' | b'/');
@@ -293,9 +293,9 @@ fn scripts_of(framework: Framework, text: &[u8]) -> Vec<Script> {
     }
 }
 
-/// The `should_run` of the oxlint 1.80 rules that check for these file extensions. There's no way to tell what the
+/// The `should_run` of the oxlint 1.87 rules that check for these file extensions. There's no way to tell what the
 /// template uses or assigns to, and `$:` is Svelte syntax. Each rule was tried.
-fn runs(framework: Framework, is_typescript: bool, rule: &RuleId) -> bool {
+fn runs(framework: Framework, kind: ScriptKind, rule: &RuleId) -> bool {
     let RuleId::Known(meta) = rule else {
         return true;
     };
@@ -303,12 +303,11 @@ fn runs(framework: Framework, is_typescript: bool, rule: &RuleId) -> bool {
         (Plugin::Eslint | Plugin::TypeScript, "no-unused-vars")
         | (Plugin::TypeScript, "consistent-type-imports") => true,
         (Plugin::Eslint, "no-unused-labels") => framework == Framework::Svelte,
-        (Plugin::Eslint, "prefer-const") | (Plugin::ReactHooks, "rules-of-hooks") => {
-            framework != Framework::Astro
-        }
+        (Plugin::Eslint, "prefer-const" | "no-unassigned-vars")
+        | (Plugin::ReactHooks, "rules-of-hooks") => framework != Framework::Astro,
         _ => false,
     };
-    !is_off && oxlint_runs_on(meta, is_typescript)
+    !is_off && oxlint_runs_on(meta, kind)
 }
 
 /// A script's starting position in the file.
@@ -363,16 +362,17 @@ impl Origin {
             (message.line, message.column) = self.position((message.line, message.column));
         }
         message.end = message.end.map(|it| self.position(it));
-        message.comments_apply_at = message
-            .comments_apply_at
-            .map(|(start, end)| (self.position(start), self.position(end)));
+        for (start, end) in message
+            .extras
+            .iter_mut()
+            .flat_map(|it| &mut it.comments_apply_at)
+        {
+            (*start, *end) = (self.position(*start), self.position(*end));
+        }
         for (start, end, _) in message.details.iter_mut().flat_map(|it| &mut it.labels) {
             (*start, *end) = (self.position(*start), self.position(*end));
         }
-        message.fix.iter_mut().for_each(|it| self.fix(it));
-        for suggestion in &mut message.suggestions {
-            self.fix(&mut suggestion.fix);
-        }
+        message.fixes_mut().for_each(|it| self.fix(it));
     }
 }
 
@@ -401,15 +401,18 @@ impl Context<'_, '_> {
         let mut all = LintResult::default();
         let scripts = scripts_of(framework, text);
         for (index, &script) in scripts.iter().enumerate() {
-            let is_typescript = matches!(script.kind, ScriptKind::Ts | ScriptKind::Tsx);
             let filter = |rule: &RuleId, severity: Severity| {
-                runs(framework, is_typescript, rule)
+                runs(framework, script.kind, rule)
                     && outer.is_none_or(|outer| outer(rule, severity))
             };
             let code = &text[script.start..script.end];
-            let how = (script.kind, index > 0);
-            let mut result = self.verify_script(path, code, config, how, &filter);
-            if result.thrown.is_some() {
+            let embedded = EmbeddedScript {
+                kind: script.kind,
+                filter: &filter,
+                is_later: index > 0,
+            };
+            let mut result = self.verify_script(path, code, config, embedded);
+            if matches!(result.status, LintStatus::Thrown(_)) {
                 return result;
             }
             let origin = Origin::of(text, script.start);
@@ -419,7 +422,11 @@ impl Context<'_, '_> {
             all.messages.append(&mut result.messages);
             all.suppressed.append(&mut result.suppressed);
             all.skipped_rules.append(&mut result.skipped_rules);
-            all.handed_back = all.handed_back.or(result.handed_back);
+            if all.status == LintStatus::Linted
+                && matches!(result.status, LintStatus::HandedBack(_))
+            {
+                all.status = result.status;
+            }
         }
         all
     }

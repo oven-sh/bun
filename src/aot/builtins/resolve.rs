@@ -19,6 +19,7 @@ pub use self::imports::find_module_export;
 pub use self::module_cache::{KeyOfModuleCache, is_module_cache, is_table_of_loaders};
 pub use self::module_values::commonjs_variable_builtin;
 pub use self::resolver::FileFacts;
+use self::resolver::PartOfFile;
 pub use self::runtime_dialect::set_natives;
 pub use self::unnamed_uses::can_lay_key_that_native_code_asks_of_process;
 use super::names::BuiltinNames;
@@ -37,9 +38,10 @@ use core::ops::Range;
 use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum SourceDialect {
     Program,
+    #[default]
     Runtime,
 }
 
@@ -168,6 +170,20 @@ pub const LOADED_BELOW_VITEST: &[u8] = b"%loaded-below-vitest";
 pub const LOADED_BY_WORKER: &[u8] = b"%loaded-by-worker";
 pub const GLOBALS_LEFT_ALONE: &[u8] = b"%globals-left-alone";
 pub const BUN_OF_TEST_FILE: &[u8] = b"%bun";
+pub const HELPERS_OF_IMPORT_PHASES: [(&[u8], BuiltinId); 3] = [
+    (
+        b"%importDeferredByName",
+        BuiltinId::CompilerHelpersImportDeferredByName,
+    ),
+    (
+        b"%loadModuleSource",
+        BuiltinId::CompilerHelpersLoadModuleSource,
+    ),
+    (
+        b"%throwWithoutModuleSource",
+        BuiltinId::CompilerHelpersThrowWithoutModuleSource,
+    ),
+];
 
 fn keyword_accepts(keyword: Keyword, constant: Constant) -> bool {
     match (keyword, constant) {
@@ -215,6 +231,15 @@ pub fn passes_every_assertion(
     true
 }
 
+/// How the members of the language that no name reaches are kept.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum LanguageMembers {
+    Held,
+    #[default]
+    AskedOfText,
+    LeftToUnseenCode,
+}
+
 pub struct ResolveInput<'a, 's> {
     pub hir: &'a hir::File<'s>,
     pub bound: &'a Bound<'s>,
@@ -227,8 +252,7 @@ pub struct ResolveInput<'a, 's> {
     pub dialect: SourceDialect,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
-    pub holds_language: bool,
-    pub is_text_asked: bool,
+    pub language_members: LanguageMembers,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -262,10 +286,17 @@ impl CommonJsBuiltins {
     }
 }
 
+#[derive(Copy, Clone, Default, Debug)]
+enum UnknownLoads {
+    #[default]
+    None,
+    OfBuiltinModules,
+    OfPaths,
+}
+
 struct WhereMoreIsHandedOn {
     uses: RuntimeUses,
-    loads_unknown_modules: bool,
-    hands_on_loader_of_paths: bool,
+    unknown_loads: UnknownLoads,
 }
 
 struct ExposedReceivers {
@@ -298,6 +329,7 @@ pub struct ResolvedBuiltins {
     stores_with_module_exports: Box<[ExprId]>,
     replaced_members: Box<[BuiltinId]>,
     opened_holders: Box<[BuiltinId]>,
+    replaces_promise: bool,
     names_added: Box<[(BuiltinId, Atom)]>,
     spy_calls: Box<[SpyCall]>,
     hands_spy_on: bool,
@@ -314,8 +346,7 @@ pub struct ResolvedBuiltins {
     may_call_unnamed_evaluator: bool,
     exposed: Box<[BuiltinId]>,
     uses: RuntimeUses,
-    loads_unknown_modules: bool,
-    hands_on_loader_of_paths: bool,
+    unknown_loads: UnknownLoads,
     where_hooks_of_instanceof_exist: Option<Box<WhereMoreIsHandedOn>>,
     hooks_of_instanceof_may_exist: OnceLock<()>,
     where_tests_lay_names_above: Option<Box<WhereTestsLayNamesAbove>>,
@@ -502,6 +533,11 @@ impl ResolvedBuiltins {
         &self.opened_holders
     }
 
+    /// Not found in a test run.
+    pub fn replaces_promise(&self) -> bool {
+        self.replaces_promise
+    }
+
     pub fn names_added(&self) -> &[(BuiltinId, Atom)] {
         &self.names_added
     }
@@ -671,18 +707,19 @@ impl ResolvedBuiltins {
         self.uses
     }
 
-    pub fn loads_unknown_modules(&self) -> bool {
+    fn unknown_loads(&self) -> UnknownLoads {
         match self.find_what_holds_where_more_is_handed_on() {
-            Some(held) => held.loads_unknown_modules,
-            None => self.loads_unknown_modules,
+            Some(held) => held.unknown_loads,
+            None => self.unknown_loads,
         }
     }
 
+    pub fn loads_unknown_modules(&self) -> bool {
+        !matches!(self.unknown_loads(), UnknownLoads::None)
+    }
+
     pub fn hands_on_loader_of_paths(&self) -> bool {
-        match self.find_what_holds_where_more_is_handed_on() {
-            Some(held) => held.hands_on_loader_of_paths,
-            None => self.hands_on_loader_of_paths,
-        }
+        matches!(self.unknown_loads(), UnknownLoads::OfPaths)
     }
 
     pub fn keys_of_entries_handed_on(&self) -> &[KeyOfModuleCache] {
@@ -735,7 +772,7 @@ impl ResolvedBuiltins {
 }
 
 pub fn resolve_file(input: &ResolveInput<'_, '_>) -> ResolvedBuiltins {
-    resolver::run(input, None, None)
+    resolver::run(input, None)
 }
 
 pub fn resolve_within(
@@ -743,5 +780,5 @@ pub fn resolve_within(
     ranges: &[Range<u32>],
     facts: &FileFacts,
 ) -> ResolvedBuiltins {
-    resolver::run(input, Some(ranges), Some(facts))
+    resolver::run(input, Some(PartOfFile::new(ranges, Some(facts))))
 }

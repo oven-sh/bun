@@ -1,25 +1,27 @@
 //! Calls, their arguments and member accesses.
 
+use super::follow::Watched;
 use super::function::{ArrowOptions, ExprOptions, FunctionOptions, Grouped, Part};
 use super::*;
+use crate::text::CommentKind;
 
 type Elements = SmallVec<[Option<FormatElement>; 4]>;
 
 impl<'a> Emitter<'a, '_> {
     #[inline]
     pub(super) fn boundary_after_object(&mut self) {
-        if !self.is_oxfmt {
+        if self.flavor == Flavor::Prettier {
             self.boundary();
         }
     }
 
     pub(super) fn is_call_expression(&self, id: Id) -> bool {
-        self.kind(id) == K::Call && (self.is_javascript || !self.is_chain_root(id))
+        self.kind(id) == K::Call && (self.language.is_javascript() || !self.is_chain_root(id))
     }
 
     pub(super) fn is_member_expression(&self, id: Id) -> bool {
         matches!(self.kind(id), K::Dot | K::Index)
-            && (self.is_javascript || !self.is_chain_root(id))
+            && (self.language.is_javascript() || !self.is_chain_root(id))
     }
 
     pub(super) fn strip_non_null(&self, mut id: Id) -> Id {
@@ -54,7 +56,7 @@ impl<'a> Emitter<'a, '_> {
         }
         if matches!(self.kind(node.a), K::Dot | K::Index)
             && (!self.is_chain_root(node.a)
-                || (self.is_javascript && !self.needs_parentheses(node.a)))
+                || (self.language.is_javascript() && !self.needs_parentheses(node.a)))
         {
             return self.member_chain(id);
         }
@@ -158,7 +160,9 @@ impl<'a> Emitter<'a, '_> {
         callee.kind == K::Dot
             && !call.has(flag::CHAIN)
             && match object.kind {
-                K::Meta => object.end - object.start == 11 && self.is_name(callee.b, b"resolve"),
+                K::Meta => {
+                    self.text_of(callee.a) == b"import.meta" && self.is_name(callee.b, b"resolve")
+                }
                 K::Ident => is_require(object) && self.is_name(callee.b, b"resolve"),
                 K::Dot => {
                     is_require(self.node(object.a))
@@ -185,7 +189,7 @@ impl<'a> Emitter<'a, '_> {
                     && self.params(second).len() <= 1
                     && self.kind(self.node(second).d) == K::Body))
             && self.is_test_callee(node.a)
-            && !(self.is_oxfmt && self.has_comments_around_items(node.c))
+            && !(self.flavor == Flavor::Oxfmt && self.has_comments_around_items(node.c))
     }
 
     fn is_test_callee(&self, callee: Id) -> bool {
@@ -220,7 +224,7 @@ impl<'a> Emitter<'a, '_> {
             | (b"describe", [b"shuffle"])
             | (b"test", [b"extend"])
             | (b"bench", [] | [b"only" | b"skip" | b"todo"])
-            | (b"Deno", [b"test"]) => self.is_oxfmt,
+            | (b"Deno", [b"test"]) => self.flavor == Flavor::Oxfmt,
             _ => false,
         }
     }
@@ -231,7 +235,7 @@ impl<'a> Emitter<'a, '_> {
         count > 1
             && parent.kind == K::Call
             && parent.a == id
-            && (self.is_javascript || !self.is_chain_root(id))
+            && (self.language.is_javascript() || !self.is_chain_root(id))
             && (1..count).contains(&self.list(parent.c).len())
     }
 
@@ -268,7 +272,7 @@ impl<'a> Emitter<'a, '_> {
                 && self.grouped_layout(args).is_none();
             return self.group_if(!is_loose, |e| e.plain_arguments(call));
         }
-        if self.is_oxfmt && self.is_template_on_its_own_line_only_argument(call) {
+        if self.flavor == Flavor::Oxfmt && self.is_template_on_its_own_line_only_argument(call) {
             return self.arguments_on_one_line(call);
         }
         let has_empty_line =
@@ -282,7 +286,7 @@ impl<'a> Emitter<'a, '_> {
         if self.kind(call) == K::Call && self.is_long_curried_call(call) {
             return self.plain_arguments(call);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.group(|e| e.plain_arguments(call));
         }
         let start = self.f.reserve_tag();
@@ -301,14 +305,14 @@ impl<'a> Emitter<'a, '_> {
         let (list, args) = (self.node(call).c, self.args(call));
         let write = |e: &mut Self, is_expanded: bool| {
             e.token("(");
-            e.soft_block_indent_with_space(is_expanded && !e.is_oxfmt, |e| {
+            e.soft_block_indent_with_space(is_expanded && e.flavor == Flavor::Prettier, |e| {
                 e.items(
                     list,
                     e.node(list).start,
                     |e, previous, next, comment| {
-                        let keeps_empty_line = match e.is_oxfmt {
-                            true => e.has_empty_line_before(next, comment),
-                            false => e.is_next_line_empty(e.node(previous).end),
+                        let keeps_empty_line = match e.flavor {
+                            Flavor::Oxfmt => e.has_empty_line_before(next, comment),
+                            Flavor::Prettier => e.is_next_line_empty(e.node(previous).end),
                         };
                         match keeps_empty_line {
                             true => e.line_of(LineMode::Empty),
@@ -324,7 +328,7 @@ impl<'a> Emitter<'a, '_> {
             });
             e.token(")");
         };
-        if self.is_oxfmt && self.is_template_on_its_own_line_only_argument(call) {
+        if self.flavor == Flavor::Oxfmt && self.is_template_on_its_own_line_only_argument(call) {
             return self.give_up();
         }
         let has_empty_line =
@@ -343,7 +347,7 @@ impl<'a> Emitter<'a, '_> {
             let is_broken = before_last_end
                 .iter()
                 .any(|it| self.has_line_break_after(it))
-                || at_end.iter().any(|it| it.is_line);
+                || at_end.iter().any(|it| it.kind == CommentKind::Line);
             return match is_broken {
                 true => self.group_with(true, None, |e| write(e, true)),
                 false => self.give_up(),
@@ -352,7 +356,7 @@ impl<'a> Emitter<'a, '_> {
         if self.kind(call) == K::Call && self.is_long_curried_call(call) {
             return write(self, false);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.group(|e| write(e, false));
         }
         let start = self.f.reserve_tag();
@@ -375,7 +379,8 @@ impl<'a> Emitter<'a, '_> {
                 .is_empty();
         let is_literal = matches!(self.kind(last), K::Object | K::Array);
         if has_comments
-            && (self.can_group_expression_argument(last) || (is_literal && !self.is_oxfmt))
+            && (self.can_group_expression_argument(last)
+                || (is_literal && self.flavor == Flavor::Prettier))
         {
             return None;
         }
@@ -388,7 +393,7 @@ impl<'a> Emitter<'a, '_> {
             .comments_between(node.start, self.node(first).start)
             .is_empty()
             || !(after.before_separator.is_empty() && after.at_end_of_line.is_empty())
-            || (self.is_oxfmt && self.has_line_break_after(after.leading_next));
+            || (self.flavor == Flavor::Oxfmt && self.has_line_break_after(after.leading_next));
         (!has_comments).then_some(first)
     }
 
@@ -409,12 +414,12 @@ impl<'a> Emitter<'a, '_> {
 
     fn is_empty_line_between(&self, argument: Id, next: Id) -> bool {
         let end = self.node(argument).end;
-        match self.is_oxfmt {
-            true => {
+        match self.flavor {
+            Flavor::Oxfmt => {
                 let between = self.slice(end, self.node(next).start);
                 between.len() > 2 && strings::count_char(between, b'\n') >= 2
             }
-            false => self.is_next_line_empty(end),
+            Flavor::Prettier => self.is_next_line_empty(end),
         }
     }
 
@@ -422,16 +427,16 @@ impl<'a> Emitter<'a, '_> {
         let args = self.args(call);
         self.group_with(true, None, |e| {
             e.token("(");
-            e.soft_block_indent_with_space(!e.is_oxfmt, |e| {
+            e.soft_block_indent_with_space(e.flavor == Flavor::Prettier, |e| {
                 for (i, &argument) in args.iter().enumerate() {
                     e.expr(argument);
                     let Some(&next) = args.get(i + 1) else {
                         break;
                     };
                     e.token(",");
-                    let keeps_empty_line = match e.is_oxfmt {
-                        true => e.has_empty_line_before(next, None),
-                        false => e.is_next_line_empty(e.node(argument).end),
+                    let keeps_empty_line = match e.flavor {
+                        Flavor::Oxfmt => e.has_empty_line_before(next, None),
+                        Flavor::Prettier => e.is_next_line_empty(e.node(argument).end),
                     };
                     match keeps_empty_line {
                         true => e.line_of(LineMode::Empty),
@@ -447,7 +452,7 @@ impl<'a> Emitter<'a, '_> {
     fn all_elements_broken_out(&mut self, call: Id, elements: &Elements) {
         self.group_with(true, None, |e| {
             e.token("(");
-            e.soft_block_indent_with_space(!e.is_oxfmt, |e| {
+            e.soft_block_indent_with_space(e.flavor == Flavor::Prettier, |e| {
                 for (i, &element) in elements.iter().enumerate() {
                     if i > 0 {
                         e.line();
@@ -476,7 +481,7 @@ impl<'a> Emitter<'a, '_> {
         self.is_function_like(first)
             && self.kind(node.d) == K::Body
             && !matches!(self.kind(second), K::Fn | K::Arrow | K::Cond | K::Spread)
-            && !(node.has(flag::PARENS) && self.is_oxfmt)
+            && !(node.has(flag::PARENS) && self.flavor == Flavor::Oxfmt)
             && self.is_hopefully_short_call_argument(second)
     }
 
@@ -553,7 +558,7 @@ impl<'a> Emitter<'a, '_> {
         let argument = args.get(grouped_index).copied().unwrap_or(NONE);
         let node = self.node(argument);
         let is_call = match self.kind(call) {
-            K::New => self.is_oxfmt,
+            K::New => self.flavor == Flavor::Oxfmt,
             kind => kind == K::Call,
         };
         let options = |grouped| match node.kind {
@@ -562,10 +567,7 @@ impl<'a> Emitter<'a, '_> {
                 grouped,
                 assignment_layout: None,
             }),
-            _ => ExprOptions::Function(FunctionOptions {
-                caches: true,
-                is_grouped: false,
-            }),
+            _ => ExprOptions::Function(FunctionOptions::Cached),
         };
         let caches = match node.kind {
             K::Fn => {
@@ -580,17 +582,14 @@ impl<'a> Emitter<'a, '_> {
             }
             _ => false,
         };
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let options = match node.kind {
                 _ if !caches => ExprOptions::None,
                 K::Arrow => ExprOptions::Arrow(ArrowOptions {
                     grouped: Some(layout),
                     ..Default::default()
                 }),
-                _ => ExprOptions::Function(FunctionOptions {
-                    caches: false,
-                    is_grouped: true,
-                }),
+                _ => ExprOptions::Function(FunctionOptions::Grouped),
             };
             if caches && may_be_decorated_function(self.tree, call, argument) {
                 return self.give_up();
@@ -628,7 +627,7 @@ impl<'a> Emitter<'a, '_> {
                 if (has_parameters || self.kind(function) == K::Arrow)
                     && (!self.remove_soft_lines_of_cached((function, Part::Parameters))
                         || (!has_parameters
-                            && self.is_oxfmt
+                            && self.flavor == Flavor::Oxfmt
                             && !self
                                 .remove_soft_lines_of_cached((function, Part::EmptyParameters))))
                 {
@@ -706,7 +705,8 @@ impl<'a> Emitter<'a, '_> {
                         continue;
                     }
                     let before = e.follow.forced_breaks;
-                    first_line = e.find_first_line(grouped, false, |e| e.expr(argument));
+                    let watched = Watched::Expanded { function: grouped };
+                    first_line = e.find_first_line(watched, |e| e.expr(argument));
                     breaks_in_grouped = e.follow.forced_breaks - before;
                 }
                 e.trailing_comma_after_arguments(call);
@@ -783,7 +783,7 @@ impl<'a> Emitter<'a, '_> {
         let start = self.f.elements().len();
         let needs_label = node.kind == K::Dot && self.may_need_label_of_object(id);
         match needs_label {
-            true if self.flat.is_on => return self.not_flat(),
+            true if self.flat.is_on() => return self.not_flat(),
             true => self.exactly(|e| e.expr(node.a)),
             false => self.expr(node.a),
         }
@@ -829,7 +829,7 @@ impl<'a> Emitter<'a, '_> {
         loop {
             match object.kind {
                 K::Dot | K::Index => object = self.node(object.a),
-                K::NonNull if self.is_oxfmt => object = self.node(object.a),
+                K::NonNull if self.flavor == Flavor::Oxfmt => object = self.node(object.a),
                 K::Call => return matches!(self.kind(object.a), K::Dot | K::Index),
                 _ => return false,
             }
@@ -839,7 +839,7 @@ impl<'a> Emitter<'a, '_> {
     fn should_inline_member(&self, id: Id, start: usize, needs_label: bool) -> bool {
         let node = self.node(id);
         let is_private = self.kind(node.b) == K::PrivateName;
-        if is_private && self.is_oxfmt {
+        if is_private && self.flavor == Flavor::Oxfmt {
             return true;
         }
         let mut outer = self.node(node.parent);
@@ -860,7 +860,7 @@ impl<'a> Emitter<'a, '_> {
                 return true;
             }
         }
-        let looks_through_chains = self.is_javascript || self.is_oxfmt;
+        let looks_through_chains = self.language.is_javascript() || self.flavor == Flavor::Oxfmt;
         let (mut child, mut is_on_left_edge) = (id, true);
         loop {
             if !looks_through_chains && self.is_chain_root(child) {

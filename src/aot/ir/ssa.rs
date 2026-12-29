@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SortByNumber;
 use core::ops::ControlFlow;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -10,7 +11,7 @@ use super::builder::{
     ENTRY_BLOCK, Edge, FunctionBuilder, ListInArena, LocalVariable, PendingBlock, PendingTarget,
     Place, TargetsByBlock, recycle_vector,
 };
-use super::generated::{BlockRole, Opcode, TerminatorKind};
+use super::generated::{Opcode, TerminatorKind};
 use super::ids::{ABSENT_WORD, BlockId, Id, TypeId, ValueId};
 
 const MAX_SPARE_DEFINITIONS: usize = 1 << 10;
@@ -199,6 +200,11 @@ impl SsaState {
     }
 
     #[inline]
+    pub(super) fn is_loop_header(&self, block: BlockId) -> bool {
+        self.states[block.index()].is_loop_header
+    }
+
+    #[inline]
     pub(super) fn predecessor_count(&self, block: BlockId) -> usize {
         self.states[block.index()].predecessors.len()
     }
@@ -238,7 +244,7 @@ impl SsaState {
             let recorded = state.definition_blocks.items(&self.listed_blocks);
             let mut blocks: SmallVec<[BlockId; 16]> = SmallVec::from_slice(recorded);
             state.definition_blocks.clear();
-            blocks.sort_unstable_by_key(|block| self.states[block.index()].ended_at);
+            blocks.sort_by_number(|block| self.states[block.index()].ended_at);
             for block in blocks {
                 self.record_ordered_definition(variable, block);
             }
@@ -380,9 +386,13 @@ impl SsaState {
 
     #[inline]
     fn count_read(&mut self, value: ValueId) {
-        if self.narrowed_from.is_empty() {
-            return;
+        if !self.narrowed_from.is_empty() {
+            self.count_read_of_narrowed_name(value);
         }
+    }
+
+    #[inline(never)]
+    fn count_read_of_narrowed_name(&mut self, value: ValueId) {
         if let Some(name) = self.narrowed_from.get_mut(&value) {
             name.read_count += 1;
         }
@@ -695,7 +705,7 @@ impl SsaState {
             predecessors.push(predecessor);
         }
         if !is_sorted {
-            predecessors.sort_unstable();
+            predecessors.sort_numbers();
             predecessors.dedup();
         }
         predecessors
@@ -724,10 +734,10 @@ fn for_each_edge_target(
             }
         }
     }
-    if let Some(handler) = &mut predecessor.handler
-        && handler.block == block
+    if let Some(covering) = &mut predecessor.covering
+        && covering.edge.block == block
     {
-        visit(handler);
+        visit(&mut covering.edge);
     }
 }
 
@@ -753,7 +763,7 @@ impl FunctionBuilder {
     }
 
     pub fn write_variable_kept_in_field(&mut self, variable: LocalVariable, value: ValueId) {
-        let covering = self.blocks[self.current_block.index()].covering;
+        let covering = self.handler_of(self.current_block);
         if !covering.is_some_and(|covering| covering.reads_fields)
             && self.must_split_before_store(variable)
         {
@@ -787,7 +797,7 @@ impl FunctionBuilder {
     }
 
     pub fn write_variable_at(&mut self, place: Place, variable: LocalVariable, value: ValueId) {
-        let covering = self.blocks[place.block.index()].covering;
+        let covering = self.handler_of(place.block);
         assert!(
             covering.is_none_or(|covering| variable.0 >= covering.visible_variable_count),
             "a store that a handler sees begins a block"
@@ -875,7 +885,7 @@ impl FunctionBuilder {
 
     fn must_split_before_store(&self, variable: LocalVariable) -> bool {
         let block = &self.blocks[self.current_block.index()];
-        let Some(covering) = block.covering else {
+        let Some(covering) = block.handler() else {
             return false;
         };
         let is_visible = variable.0 < covering.visible_variable_count;
@@ -964,7 +974,7 @@ impl FunctionBuilder {
                 (place, variable, parameter)
             })
             .collect();
-        made.sort_unstable_by_key(|entry| entry.0);
+        made.sort_by_number(|entry| entry.0);
         for (index, &(_, variable, parameter)) in made.iter().enumerate() {
             incomplete_variables.items_mut(&mut self.ssa.listed_variables)[index] = variable;
             parameters.items_mut(&mut self.listed_values)[index] = parameter;
@@ -973,7 +983,7 @@ impl FunctionBuilder {
 
     pub(super) fn order_late_parameters_as_declared(&mut self) {
         let mut headers = core::mem::take(&mut self.ssa.headers_with_late_parameters);
-        headers.sort_unstable();
+        headers.sort_numbers();
         headers.dedup();
         for block in headers {
             let state = &self.ssa.states[block.index()];
@@ -994,7 +1004,7 @@ impl FunctionBuilder {
             if order.is_sorted() {
                 continue;
             }
-            order.sort_unstable();
+            order.sort_numbers();
             lay_in_order(parameters.items_mut(&mut self.listed_values), &order);
             for predecessor in self.ssa.unique_predecessors(block) {
                 let listed_values = &mut self.listed_values;
@@ -1169,7 +1179,7 @@ impl FunctionBuilder {
     fn add_variable_parameter(&mut self, variable: LocalVariable, block: BlockId) -> ValueId {
         let pending = &self.blocks[block.index()];
         debug_assert!(
-            pending.role == BlockRole::Ordinary || variable.0 < pending.visible_variable_count,
+            (pending.landing).is_none_or(|it| variable.0 < it.visible_variable_count),
             "a handler reads only variables created before it"
         );
         let declared = self.ssa.variables[variable.0 as usize].declared;

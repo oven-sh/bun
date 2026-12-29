@@ -25,7 +25,7 @@ impl Rule for PreferEnumInitializers {
         let StmtKind::Enum(declaration) = stmt.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         for (index, member) in declaration.members().iter().enumerate() {
             // oxlint skips members whose name is a string.
             if member.init().is_some()

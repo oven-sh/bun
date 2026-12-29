@@ -9,6 +9,7 @@ import {
   type SectionGraph,
 } from "./graph.ts";
 import {
+  featureOfBuiltinFunctions,
   guardOrigins,
   stubKinds,
   type BuiltinKind,
@@ -100,12 +101,17 @@ export function onlyReturns(graph: SectionGraph, node: number): boolean {
   return true;
 }
 
+export function indexOfBuiltinFunctions(model: FeatureModel): number | undefined {
+  return model.features.find(({ name }) => name === featureOfBuiltinFunctions)?.index;
+}
+
 function decodeRecordSection(
   section: RecordSection,
   reading: GraphReading,
   modelFeatures: Set<number>,
   namedByEngine: readonly number[],
   decoded: DecodedRecords,
+  featureOfFunctions: number | undefined,
 ): void {
   const { object, bytes, references } = section;
   const { statistics } = decoded;
@@ -149,6 +155,7 @@ function decodeRecordSection(
       continue;
     }
     const entry = resolveAt(at + entryOffset);
+    if (entry === undefined && feature === featureOfFunctions) continue;
     if (origin === "Definition") {
       if (entry?.node !== guard.node) {
         decoded.unreadInputs.push({ kind: "UnreadInput", object, reason: "MalformedRecords" });
@@ -227,7 +234,7 @@ export function readEntryPoints(
     statistics: { records: 0, deadGuards: 0, guardsInsideEntryPoint: 0, definitions: 0, guardsOfEmptyEntryPoints: 0 },
   };
   for (const section of reading.recordSections)
-    decodeRecordSection(section, reading, modelFeatures, namedByEngine, decoded);
+    decodeRecordSection(section, reading, modelFeatures, namedByEngine, decoded, indexOfBuiltinFunctions(model));
   return {
     entryPoints: sortedUnique(
       [...decoded.entryPoints, ...guardEveryReference(reading.graph, decoded.definitions)],
@@ -316,6 +323,84 @@ export function findStaticTableEntryPoints(input: StaticTableInput): EntryPoint[
     }
   });
   return sortedUnique(entryPoints, compareEntryPoints);
+}
+
+const smallestFunctionInItsOwnGroup = 4096;
+
+export interface BuiltinFunctions {
+  /** The built-ins of each group. A large function is a group, and what is left of a class. */
+  groups: number[][];
+  groupOfEntry: Map<number, number>;
+  references: [referrer: number, entry: number][];
+}
+
+/** `recorded` is what the code says that puts the functions in property tables. Static tables need not say it. */
+export function findBuiltinFunctions(
+  input: StaticTableInput,
+  recorded: EntryPoint[],
+  guarded: EntryPoint[],
+): BuiltinFunctions {
+  const { graph } = input.reading;
+  const functionsOfName = new Map<string, { symbol: string; id: number; holder: number }[]>();
+  for (const { id, holder, nativeSymbols } of input.uses.functions ?? []) {
+    for (const symbol of nativeSymbols) {
+      const name = unqualifiedFunctionName(symbol);
+      const list = functionsOfName.get(name);
+      if (list === undefined) functionsOfName.set(name, [{ symbol, id, holder }]);
+      else list.push({ symbol, id, holder });
+    }
+  }
+  if (functionsOfName.size === 0) return { groups: [], groupOfEntry: new Map(), references: [] };
+  const referrersOf = findFunctionsNamedInData(input);
+  for (const { guard, entry } of recorded) {
+    const referrers = referrersOf.get(entry);
+    if (referrers === undefined) referrersOf.set(entry, [guard]);
+    else referrers.push(guard);
+  }
+  const isGuarded = new Set(guarded.map(({ entry }) => entry));
+  const entries = [...referrersOf.keys()].filter(
+    entry =>
+      !isGuarded.has(entry) &&
+      graph.aliases.get(entry) === undefined &&
+      graph.isExported[entry] === 0 &&
+      graph.isRoot[entry] === 0,
+  );
+  const names = entries.flatMap(entry => graph.names[entry]!.map(name => nameInSource(graph, name)));
+  const demangled = input.demangle(names);
+  const found: { key: string; holder: number; entry: number; builtins: number[] }[] = [];
+  let next = 0;
+  for (const entry of entries) {
+    const ofEachName = demangled.slice(next, (next += graph.names[entry]!.length)).map(name => {
+      const qualified = qualifiedFunctionName(name);
+      return (functionsOfName.get(unqualifiedFunctionName(qualified)) ?? []).filter(({ symbol }) =>
+        isNamedBy(symbol, qualified),
+      );
+    });
+    if (ofEachName.length === 0 || ofEachName.some(list => list.length === 0)) continue;
+    const functions = ofEachName.flat();
+    const holder = Math.min(...functions.map(({ holder }) => holder));
+    const isOfOneClass = functions.every(({ holder: other }) => other === holder);
+    const isAlone = graph.size[entry]! >= smallestFunctionInItsOwnGroup || !isOfOneClass;
+    const builtins = sortedUnique(
+      functions.map(({ id }) => id),
+      (a, b) => a - b,
+    );
+    found.push({ key: isAlone ? builtins.join() : `class ${holder}`, holder, entry, builtins });
+  }
+  found.sort((a, b) => a.holder - b.holder || compareText(a.key, b.key) || a.entry - b.entry);
+  const groups: number[][] = [];
+  const groupOfKey = new Map<string, number>();
+  const groupOfEntry = new Map<number, number>();
+  for (const { key, entry, builtins } of found) {
+    let group = groupOfKey.get(key);
+    if (group === undefined) groupOfKey.set(key, (group = groups.push([]) - 1));
+    groups[group] = sortedUnique([...groups[group]!, ...builtins], (a, b) => a - b);
+    groupOfEntry.set(entry, group);
+  }
+  const references = [...groupOfEntry.keys()].flatMap(entry =>
+    [...new Set(referrersOf.get(entry))].map((referrer): [number, number] => [referrer, entry]),
+  );
+  return { groups, groupOfEntry, references };
 }
 
 export interface CFunctionEntryPoints {

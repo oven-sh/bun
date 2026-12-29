@@ -7,6 +7,7 @@ pub use crate::types::BlockType;
 pub use crate::types::Renderer;
 pub use crate::types::SpanDetail;
 pub use crate::types::SpanType;
+pub use crate::types::Strikethrough;
 pub use crate::types::TextType;
 
 #[derive(Clone, Copy, Default)]
@@ -19,7 +20,7 @@ pub struct RenderOptions {
 #[derive(Clone, Copy)]
 pub struct Options {
     pub tables: bool,
-    pub strikethrough: bool,
+    pub strikethrough: Strikethrough,
     pub tasklists: bool,
     pub permissive_autolinks: bool,
     pub permissive_url_autolinks: bool,
@@ -47,8 +48,6 @@ pub struct Options {
     /// `:::name` starts a container that `:::` ends. Only for consumers that
     /// look at `BLOCK_DIRECTIVE`.
     pub directives: bool,
-    /// Strikethrough takes two tildes.
-    pub no_single_tilde: bool,
     /// See `compat.rs`.
     pub micromark: bool,
     /// See `compat.rs`: what a parser that follows micromark need not do.
@@ -60,7 +59,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             tables: true,
-            strikethrough: true,
+            strikethrough: Strikethrough::OneOrTwoTildes,
             tasklists: true,
             permissive_autolinks: false,
             permissive_url_autolinks: false,
@@ -81,7 +80,6 @@ impl Default for Options {
             footnotes: false,
             math_blocks: false,
             directives: false,
-            no_single_tilde: false,
             micromark: false,
             micromark_to_the_letter: false,
             mdx: false,
@@ -93,7 +91,7 @@ impl Options {
     // Private base (all-false) used for struct-update in the presets below.
     const NONE: Self = Self {
         tables: false,
-        strikethrough: false,
+        strikethrough: Strikethrough::Off,
         tasklists: false,
         permissive_autolinks: false,
         permissive_url_autolinks: false,
@@ -114,7 +112,6 @@ impl Options {
         footnotes: false,
         math_blocks: false,
         directives: false,
-        no_single_tilde: false,
         micromark: false,
         micromark_to_the_letter: false,
         mdx: false,
@@ -122,7 +119,7 @@ impl Options {
 
     pub const TERMINAL: Self = Self {
         tables: true,
-        strikethrough: true,
+        strikethrough: Strikethrough::OneOrTwoTildes,
         tasklists: true,
         permissive_url_autolinks: true,
         permissive_www_autolinks: true,
@@ -152,7 +149,6 @@ impl Options {
             footnotes: self.footnotes,
             math_blocks: self.math_blocks,
             directives: self.directives,
-            no_single_tilde: self.no_single_tilde,
             micromark: self.micromark,
             micromark_to_the_letter: self.micromark_to_the_letter,
             mdx: self.mdx,

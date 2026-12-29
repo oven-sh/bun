@@ -62,7 +62,7 @@ describe.concurrent("a library loads what its JavaScript loads", () => {
       "library/src/ring.js": `${statement}\nexport function ring() {\n  return ${expression};\n}\n`,
     });
     const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
-    expect(await spawned(library, bunExe(), "compile", "--library", "src/index.ts")).toMatchObject({
+    expect(await spawned(library, bunExe(), "build", "--library", "src/index.ts")).toMatchObject({
       stderr: "",
       exitCode: 0,
     });

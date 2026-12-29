@@ -4392,8 +4392,15 @@
           "multiple": false
         },
         {
+          "name": "development",
+          "description": "Set NODE_ENV=development. The default is production",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile",
-          "description": "Generate a standalone Bun executable containing your bundled code. Implies --production",
+          "description": "Generate a standalone Bun executable containing your bundled code",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4449,6 +4456,13 @@
           "description": "Build with sourcemaps - 'linked', 'inline', 'external', or 'none'",
           "hasValue": true,
           "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "input-sourcemaps",
+          "description": "Follow the sourcemaps of input files back to their original sources",
+          "hasValue": false,
           "required": false,
           "multiple": false
         },
@@ -4547,7 +4561,7 @@
         },
         {
           "name": "react-fast-refresh",
-          "description": "Enable React Fast Refresh transform (does not emit hot-module code, use this for testing)",
+          "description": "Enable React Fast Refresh transform (does not emit hot-module code, requires --development)",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4567,6 +4581,61 @@
           "multiple": false
         },
         {
+          "name": "tsconfig-raw",
+          "description": "Use this JSON in place of every tsconfig.json",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "abs-paths",
+          "description": "Use absolute paths in 'code', 'log' or 'metafile' (comma-separated)",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "line-limit",
+          "description": "Break lines soon after they reach this many bytes",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "legal-comments",
+          "description": "Where to put license comments: 'none', 'inline', 'eof', 'linked', or 'external'",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-overwrite",
+          "description": "Allow output files to overwrite input files",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "tree-shaking",
+          "description": "Remove unused top-level code: \"true\" or \"false\". Defaults to \"true\" unless --no-bundle is passed",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "drop-labels",
+          "description": "Remove statements with these labels, e.g. --drop-labels=DEV,TEST",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "emit-dce-annotations",
           "description": "Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed.",
           "hasValue": false,
@@ -4575,7 +4644,7 @@
         },
         {
           "name": "minify",
-          "description": "Enable all minification flags",
+          "description": "Minify syntax, whitespace and identifiers",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4602,11 +4671,26 @@
           "multiple": false
         },
         {
+          "name": "minify-restructure",
+          "description": "Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "css-chunking",
           "description": "Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS",
           "hasValue": false,
           "required": false,
           "multiple": true
+        },
+        {
+          "name": "css-target",
+          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
         },
         {
           "name": "conditions",
@@ -4669,8 +4753,15 @@
           "multiple": false
         },
         {
+          "name": "library",
+          "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "aot",
-          "description": "Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
+          "description": "(EXPERIMENTAL) Compile JavaScript and TypeScript to machine code at build time. Requires --compile",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4699,7 +4790,7 @@
         },
         {
           "name": "aot-harden",
-          "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, ignore-told-ranges. Runs slower",
+          "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower",
           "hasValue": true,
           "valueType": "val",
           "required": false,
@@ -4728,6 +4819,13 @@
           "multiple": false
         },
         {
+          "name": "no-compile-runtime",
+          "description": "With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile-in-place",
           "description": "With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it",
           "hasValue": false,
@@ -4736,7 +4834,7 @@
         },
         {
           "name": "trim",
-          "description": "Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile",
+          "description": "(EXPERIMENTAL) Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -5154,6 +5252,14 @@
       "name": "revision",
       "description": "Print version with revision and exit",
       "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "aot-program-file",
+      "description": "(EXPERIMENTAL) Run a file that bun compile --no-compile-runtime wrote. Has to be the first argument",
+      "hasValue": true,
+      "valueType": "val",
       "required": false,
       "multiple": false
     },

@@ -55,7 +55,7 @@ fn merge_kind(declaration: Declaration) -> MergeKind {
 /// The range of ESLint's `Identifier` for the name. oxlint's range excludes the type annotation.
 fn identifier_span(declaration: Declaration) -> Option<Span> {
     match declaration {
-        Declaration::Var(pat) | Declaration::Param(pat) if !pat.file().language().is_oxlint => {
+        Declaration::Var(pat) | Declaration::Param(pat) if !pat.file().language().is_oxlint() => {
             Some(utils::estree_span(Node::Pat(pat)))
         }
         _ => declaration.name_span(),
@@ -78,7 +78,7 @@ fn is_checked(scope: Scope, config: Config) -> bool {
 
 fn add_identifiers<'a>(config: Config, symbol: Symbol<'a>, into: &mut Vec<(DeclarationType, Span)>) {
     // oxlint treats declarations that TypeScript merges like any others, in source order.
-    let is_oxlint = symbol.file().language().is_oxlint;
+    let is_oxlint = symbol.file().language().is_oxlint();
     // oxlint also reports the overloads of a function that redeclares a global.
     let redeclares_global = is_oxlint && into.first().is_some_and(|it| it.0 == DeclarationType::Builtin);
     let mut add = |declarations: &mut dyn Iterator<Item = Declaration<'a>>| {
@@ -126,7 +126,7 @@ fn report<'a, R: Rule>(cx: &Cx<'a, R>, name: &'a [u8], declarations: &[(Declarat
         DeclarationType::Builtin => REDECLARED_AS_BUILTIN,
         _ => REDECLARED_BY_SYNTAX,
     };
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     // oxlint points at the previous declaration, except when a global is redeclared.
     let is_before = is_oxlint && first != DeclarationType::Builtin;
     for (&(_, previous), &(declaration_type, span)) in declarations.iter().zip(extra_declarations) {
@@ -146,10 +146,10 @@ fn report<'a, R: Rule>(cx: &Cx<'a, R>, name: &'a [u8], declarations: &[(Declarat
 
 /// For [`Rule::start`]: true if a single declaration can redeclare a global variable.
 pub fn can_redeclare_globals<'a>(config: Config, file: &'a File<'a>) -> bool {
-    match file.language().is_oxlint {
+    match file.language().tool() {
         // For oxlint, outside a module, anything named like a global redeclares it, in any scope.
-        true => config.builtin_globals && utils::oxlint::source_type(file) != SourceType::Module,
-        false => file.scope().symbols().len() != 0,
+        Tool::Oxlint => config.builtin_globals && utils::oxlint::source_type(file) != SourceType::Module,
+        Tool::Eslint => file.scope().symbols().len() != 0,
     }
 }
 
@@ -163,29 +163,29 @@ pub fn check_symbol<'a, R: Rule<State<'a> = bool>>(config: Config, symbol: Symbo
 
 fn check_declarations<'a, R: Rule<State<'a> = bool>>(config: Config, symbol: Symbol<'a>, cx: &Cx<'a, R>) {
     let count = symbol.declaration_count();
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     let scope = symbol.scope();
     let is_global = scope.kind() == ScopeKind::Global;
     // oxlint checks every scope.
-    if !is_oxlint && (count < 2 && !is_global || !is_checked(scope, config)) {
+    if tool == Tool::Eslint && (count < 2 && !is_global || !is_checked(scope, config)) {
         return;
     }
     // With `globalReturn`, a module has two file-wide scopes under the global one: a function scope and, inside it, the
     // module scope. Both rules check only the function scope.
-    if !is_oxlint && scope.kind() == ScopeKind::Module && cx.language().global_return {
+    if tool == Tool::Eslint && scope.kind() == ScopeKind::Module && cx.language().global_return {
         return;
     }
     let name = symbol.name().bytes();
-    let global = match is_oxlint {
-        true if cx.state => {
+    let global = match tool {
+        Tool::Oxlint if cx.state => {
             // Globals that an `env` defines don't count.
             let counts_as_global = ast_utils::is_builtin_global_of_oxlint(name) || cx.language().is_enabled_own_global(name);
             if counts_as_global { cx.file().global(name) } else { None }
         }
-        true => None,
+        Tool::Oxlint => None,
         // In a script, a top-level declaration and a configured global with the same name are the same variable.
-        false if is_global => cx.file().global(name),
-        false => None,
+        Tool::Eslint if is_global => cx.file().global(name),
+        Tool::Eslint => None,
     };
     if count < 2 && global.is_none() {
         return;

@@ -1,7 +1,7 @@
 use super::mention_use::{MentionUse, lookup_passes_holder_linked_anew};
 use super::mentions::mentioned_id;
 use super::resolver::{ExprState, Resolver};
-use super::{SourceDialect, passes_every_assertion, reads_what_wrapper_hands_in};
+use super::{LanguageMembers, SourceDialect, passes_every_assertion, reads_what_wrapper_hands_in};
 use crate::builtins::names::BuiltinNames;
 use crate::builtins::runtime_uses::{
     RoadsToNamespaces, SyntaxWithHelpers, is_name_of_language_member_with_code,
@@ -17,10 +17,11 @@ use bun_sema::bind::{
 };
 use bun_sema::fold::{Constant, Decision, Decisions, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, Flags, FnKind, MemberKey, MemberKind, PatId, PatKind,
-    PropKey, StmtKind, TemplatePart, UnOp, VarDeclId, VarKind,
+    self, BinOp, Chain, ExprId, ExprKind, Flags, FnKind, ImportPhase, MemberKey, MemberKind, PatId,
+    PatKind, PropKey, StmtKind, TemplatePart, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::hir_from_data::DataValue;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 
@@ -135,15 +136,11 @@ impl SyntaxOutsideExpressions {
                 _ => {}
             }
         }
-        syntax.marks.sort_unstable_by_key(|mark| mark.0);
-        syntax.dynamic_scopes.sort_unstable();
-        syntax.names_that_spell_constructor.sort_unstable();
-        syntax
-            .object_patterns
-            .sort_unstable_by_key(|pattern| pattern.0);
-        syntax
-            .written_targets
-            .sort_unstable_by_key(|target| target.0);
+        syntax.marks.sort_by_number(|mark| mark.0);
+        syntax.dynamic_scopes.sort_numbers();
+        syntax.names_that_spell_constructor.sort_numbers();
+        syntax.object_patterns.sort_by_number(|pattern| pattern.0);
+        syntax.written_targets.sort_by_number(|target| target.0);
         syntax
     }
 }
@@ -365,8 +362,13 @@ impl Resolver<'_, '_> {
                 self.output.syntax |= SyntaxWithHelpers::ITERATION;
             }
             ExprKind::Await(_) => self.output.syntax |= SyntaxWithHelpers::PROMISE,
-            ExprKind::ImportCall { .. } => {
+            ExprKind::ImportCall { phase, .. } => {
                 self.output.syntax |= SyntaxWithHelpers::PROMISE | SyntaxWithHelpers::IMPORT_CALL;
+                self.output.syntax |= match phase {
+                    ImportPhase::Evaluation => SyntaxWithHelpers::empty(),
+                    ImportPhase::Defer => SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+                    ImportPhase::Source => SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+                };
             }
             ExprKind::Assign {
                 op: None, target, ..
@@ -458,7 +460,7 @@ impl Resolver<'_, '_> {
     }
 
     pub(super) fn note_names_of_path(&mut self, path: &[Atom]) {
-        if !self.input.is_text_asked {
+        if self.input.language_members != LanguageMembers::AskedOfText {
             return;
         }
         for &name in path.iter().skip(1) {
@@ -735,7 +737,7 @@ impl Resolver<'_, '_> {
 
     fn collect_syntax_outside_expressions(&mut self) {
         let of_file;
-        let syntax = match self.facts {
+        let syntax = match self.facts() {
             Some(facts) => facts.syntax_outside_expressions(self.input.hir),
             None => {
                 of_file = SyntaxOutsideExpressions::of(self.input.hir);

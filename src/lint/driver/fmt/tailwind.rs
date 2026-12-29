@@ -48,14 +48,21 @@ impl TailwindId {
     }
 }
 
+#[derive(Clone)]
+enum Major {
+    V3 {
+        /// The nearest `tailwind.config.*`.
+        config: Option<Vec<u8>>,
+    },
+    V4,
+}
+
 /// The result of searching upwards from a directory.
 #[derive(Clone)]
 struct Found {
     /// The `tailwindcss` package's directory.
     root: Vec<u8>,
-    is_version_4: bool,
-    /// The nearest `tailwind.config.*`. Always `None` for version 4.
-    config: Option<Vec<u8>>,
+    version: Major,
 }
 
 /// `package` is the name Tailwind CSS is installed under.
@@ -78,18 +85,15 @@ fn find(directory: &[u8], package: &[u8]) -> Option<Found> {
         b"tailwind.config.mjs",
         b"tailwind.config.ts",
     ];
-    let is_version_4 = fs::is_file(&paths::join(&root, b"theme.css"));
-    let config = match is_version_4 {
-        true => None,
-        false => paths::ancestors(directory)
-            .flat_map(|it| names.map(|name| paths::join(it, name)))
-            .find(|it| fs::is_file(it)),
+    let version = match fs::is_file(&paths::join(&root, b"theme.css")) {
+        true => Major::V4,
+        false => Major::V3 {
+            config: paths::ancestors(directory)
+                .flat_map(|it| names.map(|name| paths::join(it, name)))
+                .find(|it| fs::is_file(it)),
+        },
     };
-    Some(Found {
-        root,
-        is_version_4,
-        config,
-    })
+    Some(Found { root, version })
 }
 
 /// Returns the version of the package `name` as resolved from `directory`.
@@ -104,7 +108,7 @@ pub(crate) fn version_in(package: &Json) -> Option<[u64; 3]> {
     let parsed = bun_semver::Version::parse_utf8(package.get(b"version")?.as_str()?);
     let version = parsed.version.min();
     parsed
-        .valid
+        .is_valid()
         .then_some([version.major, version.minor, version.patch])
 }
 
@@ -396,11 +400,11 @@ pub(crate) fn for_file(
     let follows_plugin = matches!(set_by, SetBy::Plugin(_));
     // The plugin bundles versions 3 and 4, for projects without the package and for options meant for the other
     // version.
-    let version_mismatch: Option<&[u8]> = match &found {
-        Some(found) if found.is_version_4 && config.is_some() && stylesheet.is_none() => {
+    let version_mismatch: Option<&[u8]> = match found.as_ref().map(|it| &it.version) {
+        Some(Major::V4) if config.is_some() && stylesheet.is_none() => {
             Some(b"tailwindConfig is for Tailwind CSS 3")
         }
-        Some(found) if !found.is_version_4 && stylesheet.is_some() => {
+        Some(Major::V3 { .. }) if stylesheet.is_some() => {
             Some(b"tailwindStylesheet is for Tailwind CSS 4")
         }
         _ => None,
@@ -420,7 +424,10 @@ pub(crate) fn for_file(
         .concat()),
         (Some(found), _) => Ok(TailwindId {
             root: found.root,
-            config: config.or_else(|| found.config.filter(|_| stylesheet.is_none())),
+            config: config.or_else(|| match found.version {
+                Major::V3 { config } => config.filter(|_| stylesheet.is_none()),
+                Major::V4 => None,
+            }),
             stylesheet,
             is_bundled,
         }),

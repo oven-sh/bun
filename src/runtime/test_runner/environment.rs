@@ -5,7 +5,7 @@ use bun_core::lexer::end_of_run;
 use bun_core::{Output, Timespec, TimespecMockMode};
 use bun_core::strings;
 use bun_jsc::event_loop::TopLevelWaitError;
-use bun_jsc::virtual_machine::{VirtualMachine, runtime_hooks};
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine, runtime_hooks};
 use bun_jsc::{
     JSInternalPromise, JSPromise, JSValue, JsError, JsResult,
     StringJsc as _, Strong, bun_string_jsc, js_promise,
@@ -87,8 +87,12 @@ pub(crate) struct Environment {
     comment: Option<Result<TestEnvironment, Box<[u8]>>>,
     options: Option<Box<[u8]>>,
     project: TestEnvironment,
-    is_entered: bool,
-    teardown: Option<Strong>,
+    stage: Stage,
+}
+
+enum Stage {
+    Fresh,
+    Entered { teardown: Option<Strong> },
 }
 
 impl Environment {
@@ -107,8 +111,7 @@ impl Environment {
                 .filter(|text| !text.is_empty())
                 .map(Box::from),
             project,
-            is_entered: false,
-            teardown: None,
+            stage: Stage::Fresh,
         }
     }
 
@@ -125,11 +128,12 @@ impl Environment {
         vm: &'a VirtualMachine,
         path: &[u8],
     ) -> crate::Result<&'a JSInternalPromise> {
-        if !core::mem::replace(&mut self.is_entered, true) {
+        if let Stage::Fresh = self.stage {
+            self.stage = Stage::Entered { teardown: None };
             if let Some(rejected) = self.enter(vm, path)? {
                 return Ok(rejected);
             }
-        } else if let Some(function) = &self.teardown {
+        } else if let Stage::Entered { teardown: Some(function) } = &self.stage {
             // --rerun-each loads the file again. It only needs a new environment if the window was closed.
             let is_closed = match function
                 .get()
@@ -183,20 +187,21 @@ impl Environment {
                 Err(err) => return rejected(vm, err).map(Some),
             };
             vm.set_main(Some(path));
-            let _ = vm.ensure_debugger(true);
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            let rejected_preload = (hooks.load_preloads)(vm)?;
+            vm.ensure_debugger(true);
+            let hooks = runtime_hooks();
+            let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
+            let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {
                 teardown(vm, &project);
             }
-            if rejected_preload.is_some() {
-                return Ok(rejected_preload);
+            if load.status() == js_promise::Status::Rejected {
+                return Ok(Some(load));
             }
         }
 
         let options = self.options.as_deref();
-        self.teardown = match setup(vm, kind, options, path, self.comment.is_some()) {
-            Ok(teardown) => teardown,
+        self.stage = match setup(vm, kind, options, path, self.comment.is_some()) {
+            Ok(teardown) => Stage::Entered { teardown },
             Err(err) => return rejected(vm, err).map(Some),
         };
         Ok(None)
@@ -204,7 +209,9 @@ impl Environment {
 
     #[optimize(size)]
     pub(crate) fn teardown(&mut self, vm: &VirtualMachine) {
-        if let Some(function) = self.teardown.take() {
+        if let Stage::Entered { teardown: function } = &mut self.stage
+            && let Some(function) = function.take()
+        {
             teardown(vm, &function);
         }
     }
@@ -306,5 +313,5 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
         }
         Err(err) => global.take_exception(err),
     };
-    let _ = vm.uncaught_exception(global, error, false);
+    let _ = vm.uncaught_exception(global, error, ErrorOrigin::UncaughtException);
 }

@@ -1,11 +1,7 @@
 #include "EventEmitter.h"
 #include "BunClientData.h"
 
-#include "Event.h"
-
 #include "DOMWrapperWorld.h"
-#include "EventNames.h"
-#include "JSErrorHandler.h"
 #include "JSEventListener.h"
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
@@ -202,7 +198,7 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 
     auto* listenersVector = data->eventListenerMap.find(eventType);
     if (!listenersVector) [[unlikely]] {
-        if (eventType == scriptExecutionContext()->vm().propertyNames->error && arguments.size() > 0) {
+        if (eventType == defaultGlobalObject()->vm().propertyNames->error && arguments.size() > 0) {
             Ref<EventEmitter> protectedThis(*this);
             auto* thisObject = protectedThis->m_thisObject.get();
             if (!thisObject)
@@ -219,7 +215,7 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 }
 
 // Intentionally creates a copy of the listeners vector to avoid event listeners added after this point from being run.
-// Note that removal still has an effect due to the removed field in RegisteredEventListener.
+// Note that removal still has an effect due to the removed field in SimpleRegisteredEventListener.
 // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
 bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, SimpleEventListenerVector listeners, const MarkedArgumentBuffer& arguments)
 {
@@ -227,8 +223,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
     ASSERT(!listeners.isEmpty());
     ASSERT(scriptExecutionContext());
 
-    auto& context = *scriptExecutionContext();
-    VM& vm = context.vm();
+    VM& vm = defaultGlobalObject()->vm();
 
     auto* thisObject = protectedThis->m_thisObject.get();
     JSC::JSValue thisValue = thisObject ? thisObject : JSC::jsUndefined();

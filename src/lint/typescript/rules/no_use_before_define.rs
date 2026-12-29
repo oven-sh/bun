@@ -84,7 +84,7 @@ fn name_in_closing_tag(reference: Reference) -> Option<Span> {
 /// True for the `a` in `export default a` and `export = a`, which can be a type. oxc treats it as a value, along with
 /// whatever the name resolves to.
 fn oxlint_treats_as_value(variable: Symbol, reference: Reference) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && matches!(reference.expr().map(Expr::parent), Some(Node::Stmt(it))
             if matches!(it.tag(), StmtTag::ExportDefault | StmtTag::ExportAssign))
         && variable.is_value_variable()
@@ -103,7 +103,7 @@ impl NoUseBeforeDefine {
         if config.ignore_type_references
             && (reference.is_type() && !oxlint_treats_as_value(variable, reference)
                 || reference_contains_type_query(reference)
-                || variable.file().language().is_oxlint && oxlint_is_in_type_member_key(reference))
+                || variable.file().language().is_oxlint() && oxlint_is_in_type_member_key(reference))
         {
             return false;
         }
@@ -111,7 +111,7 @@ impl NoUseBeforeDefine {
             return config.functions;
         }
         // oxc has no scope for the initializer of a field.
-        let is_oxlint = variable.file().language().is_oxlint;
+        let is_oxlint = variable.file().language().is_oxlint();
         let variable_scope = |scope: Scope<'a>| {
             let mut found = scope.variable_scope();
             while is_oxlint
@@ -184,7 +184,7 @@ impl NoUseBeforeDefine {
                 continue;
             }
             // oxlint makes no further checks on an allowed `export { a }`.
-            if cx.language().is_oxlint
+            if cx.language().is_oxlint()
                 && self.config.allow_named_exports
                 && is_named_export(reference)
             {
@@ -197,7 +197,7 @@ impl NoUseBeforeDefine {
             {
                 report(reference, reference.span(), cx);
                 // For oxlint the closing tag's name is a reference too.
-                if cx.language().is_oxlint
+                if cx.language().is_oxlint()
                     && let Some(closing) =
                         name_in_closing_tag(reference).filter(|it| it.end < definition_end)
                 {

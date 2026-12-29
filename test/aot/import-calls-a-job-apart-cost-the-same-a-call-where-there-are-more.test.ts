@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of runs.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";

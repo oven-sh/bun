@@ -9,7 +9,7 @@
 #include <JavaScriptCore/JSFFICallback.h>
 #include <JavaScriptCore/JSFFIFunction.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/JSCast.h>
 #include <JavaScriptCore/JSObject.h>
@@ -51,6 +51,7 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 #else
 
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Char) == 0, "FFI::Type tag drift");
+static_assert(static_cast<uint8_t>(JSC::FFI::Type::Uint32) == 6, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Int64) == 7, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Uint64) == 8, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Pointer) == 12, "FFI::Type tag drift");
@@ -96,11 +97,14 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
 }
 
+// Of this thread's VM. One that is collected without `close()` stays counted: what it is for may still call it.
+static thread_local unsigned openThreadsafeCallbacks = 0;
+
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
 {
     static_assert(sizeof(WebCore::ScriptExecutionContextIdentifier) <= sizeof(void*));
     auto contextId = static_cast<WebCore::ScriptExecutionContextIdentifier>(reinterpret_cast<uintptr_t>(invocation.embedderContext()));
-    WebCore::ScriptExecutionContext::postTaskTo(contextId, BunLoopKind::Regular, [protectedInvocation = Ref { invocation }](WebCore::ScriptExecutionContext&) mutable { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
+    WebCore::ScriptExecutionContext::postTaskTo(contextId, [protectedInvocation = Ref { invocation }](WebCore::ScriptExecutionContext&) mutable { JSC::FFI::runThreadsafeInvocation(protectedInvocation.get()); });
 }
 
 extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
@@ -151,14 +155,19 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     RETURN_IF_EXCEPTION(scope, {});
     if (!callback)
         RELEASE_AND_RETURN(scope, {});
+    if (threadsafe)
+        ++openThreadsafeCallbacks;
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(callback));
 }
 
 extern "C" void Bun__JSCFFICallbackClose(JSC::EncodedJSValue callbackValue)
 {
-    if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue)))
+    if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue))) {
+        if (callback->isThreadsafe() && !callback->isClosed())
+            --openThreadsafeCallbacks;
         callback->close();
+    }
 }
 
 // Implements JSVALUE_TO_SLOT_SLOW in src/runtime/ffi/FFI.h. Converts a cc() wrapper's arguments the way dlopen() does.
@@ -181,6 +190,13 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
         }
     }
 
+    // Converting an object to a small integer would call its valueOf().
+    if (type <= JSC::FFI::Type::Uint32 && value.isObject()) {
+        JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\''));
+        *threw = true;
+        return 0;
+    }
+
     uint64_t slot = 0;
     // Nothing could free a transcoded `cstring` after the call, so pass a null arena, which makes a JS string throw.
     JSC::FFI::writeSlotFromJSValue(globalObject, globalObject->ffiContext(), type, value, slot, nullptr);
@@ -192,6 +208,16 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 }
 
 #endif // defined(BUN_DISABLE_FFI)
+
+// Another thread can call one at any time, and none of them keeps the event loop alive.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__FFI__hasThreadsafeCallbacks()
+{
+#if defined(BUN_DISABLE_FFI)
+    return false;
+#else
+    return openThreadsafeCallbacks;
+#endif
+}
 
 extern "C" void Bun__FFI__throwIfDisabled(JSC::JSGlobalObject* globalObject)
 {

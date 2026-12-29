@@ -1,0 +1,94 @@
+warning: `raw` of `Child` is a placeholder unless `tag` is `Subproc`, and only read then
+  --> $DIR/field_valid_only_when.rs:17:5
+   |
+LL |     raw: *mut u8,
+   |     ^^^
+   |
+note: one of the reads of `raw`
+  --> $DIR/field_valid_only_when.rs:38:16
+   |
+LL |         return c.raw as usize;
+   |                ^^^^^
+   = help: make `tag` an enum that carries `raw` in that case
+   = note: `#[warn(field_valid_only_when)]` on by default
+
+warning: `reject` of `Verify` is `false` unless `request` is `true`, and only read then
+  --> $DIR/field_valid_only_when.rs:58:5
+   |
+LL |     reject: bool,
+   |     ^^^^^^
+   |
+note: one of the reads of `reject`
+  --> $DIR/field_valid_only_when.rs:81:25
+   |
+LL |         out += u8::from(v.reject);
+   |                         ^^^^^^^^
+   = help: make `request` an enum that carries `reject` in that case
+
+warning: `result` of `Job` is a placeholder unless `state` is `Running` or `Done`, and only read then
+  --> $DIR/field_valid_only_when.rs:101:5
+   |
+LL |     result: u64,
+   |     ^^^^^^
+   |
+note: one of the reads of `result`
+  --> $DIR/field_valid_only_when.rs:121:29
+   |
+LL |         State::Done => Some(j.result),
+   |                             ^^^^^^^^
+   = help: make `state` an enum that carries `result` in that case
+
+warning: `value` of `Slot` is a placeholder unless `live` is `true`, and only read then
+  --> $DIR/field_valid_only_when.rs:254:5
+   |
+LL |     value: u64,
+   |     ^^^^^
+   |
+note: one of the reads of `value`
+  --> $DIR/field_valid_only_when.rs:272:15
+   |
+LL |     if live { s.value } else { 0 }
+   |               ^^^^^^^
+   = help: make `live` an enum that carries `value` in that case
+
+warning: `count` of `Tally` is a placeholder unless `tag` is `Pipe`, and only read then
+  --> $DIR/field_valid_only_when.rs:305:5
+   |
+LL |     count: u32,
+   |     ^^^^^
+   |
+note: one of the reads of `count`
+  --> $DIR/field_valid_only_when.rs:324:25
+   |
+LL |         Tag::Subproc => t.count + 1,
+   |                         ^^^^^^^
+   = help: make `tag` an enum that carries `count` in that case
+
+warning: `node` of `Handle` is a placeholder unless `tag` is `Cmd`, and only read then
+  --> $DIR/field_valid_only_when.rs:391:5
+   |
+LL |     node: u32,
+   |     ^^^^
+   |
+note: one of the reads of `node`
+  --> $DIR/field_valid_only_when.rs:420:9
+   |
+LL |         h.node as usize
+   |         ^^^^^^
+   = help: make `tag` an enum that carries `node` in that case
+
+warning: `result` of `JobTwin` is a placeholder unless `state` is `Running` or `Done`, and only read then
+  --> $DIR/field_valid_only_when.rs:452:5
+   |
+LL |     result: u64,
+   |     ^^^^^^
+   |
+note: one of the reads of `result`
+  --> $DIR/field_valid_only_when.rs:488:33
+   |
+LL |         StateTwin::Done => Some(j.result),
+   |                                 ^^^^^^^^
+   = help: make `state` an enum that carries `result` in that case
+
+warning: 7 warnings emitted
+

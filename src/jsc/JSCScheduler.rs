@@ -42,14 +42,12 @@ impl JSCDeferredWorkTask {
 }
 
 /// JSC helper threads (DeferredWorkTimer): deliver a deferred-work job to the
-/// VM's `kind` loop (captured by `JSCTaskScheduler::onAddPendingWork` on the JS
-/// thread when the work was registered).
+/// VM's loop.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__queueJSCDeferredWorkTaskConcurrently(
     r: &crate::vm_handle::Shared,
     task: JSCDeferredWorkTask,
-    kind: crate::LoopKind,
 ) {
     crate::mark_binding!();
-    drop(r.post::<JSCDeferredWorkTask>(kind, task));
+    drop(r.post::<JSCDeferredWorkTask>(task));
 }

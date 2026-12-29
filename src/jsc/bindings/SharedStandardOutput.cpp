@@ -195,7 +195,12 @@ static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, con
     std::optional<JSC::SuspendExceptionScope> suspended;
     if (vm.exceptionForInspection() && !vm.hasPendingTerminationException())
         suspended.emplace(vm);
-    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patienceWithBriefCall, lane);
+    if (!JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) || !JSC::ThreadScheduler::tryRunElsewhere(vm, function, patienceWithBriefCall, lane))
+        return false;
+    // The earlier exception comes back in place of a termination.
+    suspended.reset();
+    JSC::BlockingScope::didCall(vm);
+    return true;
 }
 
 static JSC::VM* sharedVM()
@@ -208,7 +213,7 @@ static void runWrite(const auto& write)
 {
     JSC::VM* vm = sharedVM();
     if (!vm || !tryWriteElsewhere(*vm, nullptr, write))
-        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
+        JSC::BlockingScope::runCall(write);
 }
 
 extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
@@ -233,7 +238,7 @@ extern "C" void Bun__SharedStandardOutput__runSpawn(void* function, int32_t (*ca
     if (sharedVM())
         parent = WTF::Thread::tryCreate("JS Spawn"_s, WTF::move(spawn));
     if (!parent)
-        return JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, [&] { call(function); });
+        return JSC::BlockingScope::runCall([&] { call(function); });
     parent->detach();
     runWrite([&] { didSpawn->wait(); });
 }
@@ -249,7 +254,7 @@ static void withLockOfStream(int fd, const ScopedLambda<void()>& function)
     JSC::VM* vm = sharedVM();
     bool mayKeepOthersWaiting = vm && (bun_stdio_tty[fd] || kindOfStandardOutput(*vm, fd) != StandardOutputKind::Synchronous);
     if (!mayKeepOthersWaiting || !tryWriteElsewhere(*vm, &OutputBacklog::of(fd).lane, locked))
-        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, locked);
+        JSC::BlockingScope::runCall(locked);
 }
 
 static void behindBacklog(int fd, const ScopedLambda<void()>& function)

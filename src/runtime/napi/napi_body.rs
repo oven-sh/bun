@@ -2503,14 +2503,37 @@ unsafe extern "C" {
 /// `env` lives until its VM has run its cleanup hooks.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
-    unsafe extern "C" {
-        fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
-    }
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
+}
+
+/// # Safety
+/// As [`Bun__napi_register_cleanup_zig`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__napi_register_cleanup_with_threads(env: &NapiEnv) {
+    let rare_data = env.to_js().bun_vm().rare_data();
+    // SAFETY: fn contract.
+    unsafe { rare_data.push_cleanup_hook(env.as_mut_ptr().cast(), clean_up_env_with_threads) };
+}
+
+unsafe extern "C" {
+    fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
+}
+
+/// Any hook or finalizer can free the bytes of an external buffer, and the Threads have only been asked to end.
+///
+/// # Safety
+/// `env` is a `NapiEnv` of this thread, which lives until it is cleaned up.
+unsafe extern "C" fn clean_up_env_with_threads(env: *mut c_void) {
+    let vm = VirtualMachine::get();
+    if vm.handle().has_external_buffers() {
+        vm.end_script_of_js_threads();
+    }
+    // SAFETY: fn contract.
+    unsafe { Bun__napi_cleanup_env_cpp(env) };
 }
 
 /// # Safety

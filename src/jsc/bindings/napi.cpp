@@ -2399,6 +2399,8 @@ extern "C" napi_status napi_create_buffer_copy(napi_env env, size_t length,
     return napi_set_last_error(env, napi_ok);
 }
 
+extern "C" void Bun__VmHandle__countExternalBuffer(const BunVmHandleRef*, int delta);
+
 // SharedTask subclass with an armed flag so that the destructor can be
 // armed only after the wrapping JS object (JSUint8Array / JSArrayBuffer)
 // is successfully created. If creation throws, the destructor runs
@@ -2410,6 +2412,20 @@ extern "C" napi_status napi_create_buffer_copy(napi_env env, size_t length,
 // Neither survives a transfer to another thread, hence the untransferable mark, as in Node: https://github.com/nodejs/node/blob/v26.3.0/src/node_buffer.cc#L484-L490
 class NapiExternalBufferDestructor final : public SharedTask<void(void*)> {
 public:
+    // This test of threadsEnabled() takes the place of the one in ref().
+    static ALWAYS_INLINE Ref<NapiExternalBufferDestructor> create(NapiEnv& env, napi_finalize cb, void* hint)
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return adoptRef(newWithThreads(env, cb, hint));
+        return adoptRef(*new NapiExternalBufferDestructor(env, cb, hint));
+    }
+
+    static NEVER_INLINE NapiExternalBufferDestructor& newWithThreads(NapiEnv& env, napi_finalize cb, void* hint)
+    {
+        Bun__VmHandle__countExternalBuffer(env.vmHandle(), 1);
+        return *new NapiExternalBufferDestructor(env, cb, hint);
+    }
+
     NapiExternalBufferDestructor(WTF::Ref<NapiEnv>&& env, napi_finalize cb, void* hint)
         : m_env(WTF::move(env))
         , m_cb(cb)
@@ -2420,11 +2436,22 @@ public:
     // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
-        if (JSC::threadsEnabled() && m_armed && m_cb && !m_env->isOnJSThread()) [[unlikely]] {
-            ref();
-            m_env->doFinalizer([](napi_env, void* data, void* self) { adoptRef(*static_cast<NapiExternalBufferDestructor*>(self))->run(data); }, data, this);
-            return;
-        }
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return runWithThreads(data);
+        finalize(data);
+    }
+
+    NEVER_INLINE void runWithThreads(void* data)
+    {
+        Bun__VmHandle__countExternalBuffer(m_env->vmHandle(), -1);
+        if (!m_armed || !m_cb || m_env->isOnJSThread())
+            return finalize(data);
+        ref();
+        m_env->doFinalizer([](napi_env, void* data, void* self) { adoptRef(*static_cast<NapiExternalBufferDestructor*>(self))->finalize(data); }, data, this);
+    }
+
+    ALWAYS_INLINE void finalize(void* data)
+    {
         if (!m_armed || m_finalized)
             return;
         m_finalized = true;
@@ -2509,7 +2536,7 @@ extern "C" napi_status napi_create_external_buffer(napi_env env, size_t length,
 
     // Uses NapiExternalBufferDestructor instead of createSharedTask because
     // JSUint8Array::create can throw, and we must not call finalize_cb on failure.
-    Ref<NapiExternalBufferDestructor> destructor = adoptRef(*new NapiExternalBufferDestructor(WTF::Ref<NapiEnv>(*env), finalize_cb, finalize_hint));
+    Ref<NapiExternalBufferDestructor> destructor = NapiExternalBufferDestructor::create(*env, finalize_cb, finalize_hint);
     // Get pointer before using WTF::move
     auto* destructorPtr = destructor.ptr();
     auto arrayBuffer = ArrayBuffer::createFromBytesInPlace({ reinterpret_cast<const uint8_t*>(data), length }, WTF::move(destructor));
@@ -2547,7 +2574,7 @@ extern "C" napi_status napi_create_external_arraybuffer(napi_env env, void* exte
     // reachable failure between createFromBytes and arm() today; the
     // pattern is kept for parity with napi_create_external_buffer and to
     // guard any future early return added in between.
-    Ref<NapiExternalBufferDestructor> destructor = adoptRef(*new NapiExternalBufferDestructor(WTF::Ref<NapiEnv>(*env), finalize_cb, finalize_hint));
+    Ref<NapiExternalBufferDestructor> destructor = NapiExternalBufferDestructor::create(*env, finalize_cb, finalize_hint);
     // Get pointer before using WTF::move
     auto* destructorPtr = destructor.ptr();
     auto arrayBuffer = ArrayBuffer::createFromBytesInPlace({ reinterpret_cast<const uint8_t*>(external_data), byte_length }, WTF::move(destructor));

@@ -34,8 +34,17 @@ extern "C" void JSC__VM__sanitizeStack(JSC::VM* _Nonnull vm)
     JSC::sanitizeStackForVM(*vm);
 }
 
+static NEVER_INLINE void acquireHeapAccessWithThreads(JSC::VM& vm)
+{
+    vm.group()->acquireAccess(vm);
+    // For spawnSync().
+    JSC::BlockingScope::didCall(vm);
+}
+
 extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 {
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return acquireHeapAccessWithThreads(*vm);
     vm->heap.acquireAccess();
 }
 

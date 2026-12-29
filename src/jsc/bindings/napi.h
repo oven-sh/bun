@@ -33,6 +33,7 @@
 
 extern "C" bool Bun__thisThreadHasVM();
 extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
+extern "C" void Bun__napi_register_cleanup_with_threads(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
@@ -186,7 +187,6 @@ public:
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
     {
-        Bun__napi_register_cleanup_zig(this);
     }
 
     static Ref<NapiEnv> create(Zig::GlobalObject* globalObject, const napi_module& napiModule)

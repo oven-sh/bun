@@ -1457,6 +1457,139 @@ describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun
         expect(await run(main)).toEqual({ stdout: ["true true finalized true"], stderr: "", exitCode: 0 });
       });
     });
+
+    // The hook takes the buffer's pages away.
+    describe("with an external buffer", () => {
+      let prelude: string;
+      beforeAll(() => {
+        prelude = `${loaderOf("exit-addon-fixture.c")}
+          const buffer = load(path), input = native("stalled_input")(), output = native("stalled_output")();
+          const state = { step: 0 }, long = Buffer.alloc(200_000, "a").toString(), { pbkdf2Sync } = require("crypto");
+          const callback = (f, returns, ...args) => keep(new JSCallback(f, { returns, args }));
+          const numberStarted = native("number_started");
+          function start(f, hasStarted = () => numberStarted() || state.step) {
+            for (new Thread(f); !hasStarted(); ) Bun.sleepSync(1);
+          }
+          // For a call that keeps its native thread for about 100 ms in any build.
+          function numberOfRounds() {
+            const time = (begin = performance.now()) => (pbkdf2Sync("", "", 1000, 64, "sha512"), performance.now() - begin);
+            return Math.ceil(100_000 / Math.min(time(), time()));
+          }`;
+      });
+
+      const steps = ["hook", "async hook", "function", "wrap", "buffer"];
+      const cleanedUp = { stdout: steps, stderr: "", exitCode: 0 };
+      const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+      const exitDuring = (body: string, options?: Options) =>
+        inWorker(`${prelude} start(() => { ${body} }); process.exit();`, options);
+
+      describe("is the end of a Thread", () => {
+        describe.each([
+          ["that has a native thread to itself", {}],
+          ["that shares its native thread", oneCarrier],
+        ])("%s", (_, env) => {
+          test.each([
+            `fs.writeSync(output, long)`,
+            `Bun.write(Bun.file(output), long)`,
+            `Bun.spawnSync(["cat"], { stdio: [input, "ignore", "ignore"] })`,
+            `require("bun:ffi").cc({ source: "drain.c", symbols: { drain: { args: ["int"] } } }).symbols.drain(input)`,
+            `native("call_after_hook", "function")(callback(crypto.getRandomValues.bind(crypto, buffer.subarray(0, 8)), "ptr"))`,
+            `native("call_after_hook", "function")(callback(Array.prototype.pop.bind([buffer]), "ptr"))`,
+          ])("in %s", async call => {
+            const worker = `${prelude}
+              start(() => ((state.waits = 1), Atomics.wait(state, "waits", 1)), () => state.waits);
+              start(() => { ${call}; buffer[0]++; });
+              process.exit();`;
+            const files = {
+              "drain.c": "long read(int, void *, long); void drain(int fd) { for (char c; read(fd, &c, 1);); }",
+            };
+            // Only close() frees what cc() has made.
+            const options = { files, env: { ...env, ...(call.includes(".cc(") && withoutLeakCheck) } };
+            expect(await inWorker(worker, options)).toEqual(cleanedUp);
+          });
+        });
+
+        test("in a call from optimized code", async () => {
+          const body = `
+            const { noInline, numberOfDFGCompiles } = require("bun:jsc"), { writeSync } = fs;
+            const step = (fd, text) => (writeSync(fd, text), buffer[0]++);
+            noInline(step);
+            for (const fd = fs.openSync("/dev/null", "w"); !numberOfDFGCompiles(step); ) step(fd, "a");
+            step(output, long);`;
+          const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0", BUN_JSC_jitPolicyScale: "0.05" };
+          expect(await exitDuring(body, { env })).toEqual(cleanedUp);
+        });
+
+        test.each([
+          ["a typed array", "new Int32Array(new SharedArrayBuffer(4)), key = 0"],
+          ["a property", `{ key: 0 }, key = "key"`],
+        ])("that has been notified on %s, but has not run yet", async (_, place) => {
+          const body = `
+            const rounds = numberOfRounds(), place = ${place};
+            new Thread(() => (Atomics.wait(place, key, 0), buffer[0]++));
+            while (!Atomics.notify(place, key)) Bun.sleepSync(1);
+            state.step = 1;
+            pbkdf2Sync("", "", rounds, 64, "sha512");`;
+          expect(await exitDuring(body, { env: oneCarrier })).toEqual(cleanedUp);
+        });
+
+        test("that waits for a busy database", async () => {
+          const worker = `${prelude}
+            const { DatabaseSync } = require("node:sqlite");
+            keep(new DatabaseSync("db")).exec("create table t(x); begin immediate");
+            start(() => {
+              const db = new DatabaseSync("db");
+              db.function("started", () => (state.step = 1));
+              db.exec("pragma busy_timeout = 1000000; select started(); insert into t values (1)");
+            });
+            process.exit();`;
+          expect(await inWorker(worker)).toEqual(cleanedUp);
+        });
+      });
+
+      describe("does not wait for", () => {
+        test.each([
+          `native("until_hook", "ptr")(Buffer.alloc(8))`,
+          `native("until_refused")()`,
+          `native("until_called")()`,
+          `fs.readSync(input, buffer), fs.readSync(input, buffer)`,
+          `fs.createReadStream(null, { fd: input }).resume()`,
+        ])("%s, which it ends", async call => {
+          expect(await exitDuring(call)).toEqual(cleanedUp);
+        });
+
+        test("a call that never returns, on the main thread", async () => {
+          const main = `${prelude} process.on("exit", () => start(() => native("never_return")()));`;
+          expect(await run(main, { env: { BUN_DESTRUCT_VM_ON_EXIT: "0" }, exitsWithLiveVM: true })).toEqual(cleanedUp);
+        });
+      });
+
+      describe("in a compiled program", () => {
+        const cases = [
+          ["runs no catch clause", `try { fs.appendFileSync(output, long); } catch {} bytes[0]++;`],
+          ["runs no finally clause", `try { fs.appendFileSync(output, long); } finally { bytes[0]++; }`],
+        ];
+        let dir: ReturnType<typeof tempDir>;
+        let executable: string;
+
+        beforeAll(async () => {
+          dir = tempDir("threads-exit-compiled", {});
+          executable = join(String(dir), "program");
+          const worker = `${prelude}
+            const bytes = new Uint8Array(buffer.buffer);
+            start([${cases.map(([, body]) => `() => { ${body} }`)}][Number(process.env.CASE)]);
+            process.exit();`;
+          const args = ["compile", "main.js", "worker.js", "--outfile", executable];
+          expect(await inWorker(worker, { args })).toMatchObject({ exitCode: 0 });
+        }, 120_000);
+
+        afterAll(() => dir[Symbol.dispose]());
+
+        test.each(cases.map(([name], i) => [name, { CASE: String(i) }]))("%s", async (_, env) => {
+          expect(await run("", { executable, args: [], env })).toEqual(cleanedUp);
+        });
+      });
+    });
   },
 );
 

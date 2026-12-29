@@ -280,6 +280,9 @@ extern "C" void Bun__initializeSQLite()
             sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
             static auto* sleep = vfs->xSleep;
             vfs->xSleep = [](sqlite3_vfs* vfs, int microseconds) {
+                // Such a Thread cannot park, and would sleep through the whole timeout.
+                if (JSC::VM* vm = JSC::VMGroup::currentVM(); vm && vm->isThreadVM() && vm->group()->endsScriptAfterCalls() && vm->hasPendingTerminationException())
+                    return microseconds;
                 if (tryLetOtherThreadsOfVMRun(Seconds::fromMicroseconds(microseconds)))
                     return microseconds;
                 JSC::BlockingScope blocking;

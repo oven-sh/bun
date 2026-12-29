@@ -5699,8 +5699,16 @@ JSFunction* GlobalObject::thenable(Zig::FFIFunction handler)
 
 Ref<NapiEnv> GlobalObject::makeNapiEnv(const napi_module& mod)
 {
-    m_napiEnvs.append(NapiEnv::create(this, mod));
-    return m_napiEnvs.last();
+    Ref created = NapiEnv::create(this, mod);
+    NapiEnv& env = created;
+    m_napiEnvs.append(WTF::move(created));
+    // Together, so that there is one test of threadsEnabled() for both.
+    env.ref();
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__napi_register_cleanup_with_threads(&env);
+    else
+        Bun__napi_register_cleanup_zig(&env);
+    return adoptRef(env);
 }
 
 napi_env GlobalObject::makeNapiEnvForFFI()

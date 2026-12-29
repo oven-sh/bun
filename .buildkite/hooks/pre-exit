@@ -19,11 +19,20 @@
 
 set -uo pipefail
 
+# A job that runs out of time fails the build, and nothing else names it.
+if [ "${BUILDKITE_JOB_TIMED_OUT:-}" = "true" ]; then
+  printf '<details><summary><a><code>step timed out</code></a> - shard %s on <a href="%s">%s</a></summary>\n\nsee the job log for output\n\n</details>\n\n' \
+    "${BUILDKITE_PARALLEL_JOB:-0}" "${BUILDKITE_BUILD_URL:-}#${BUILDKITE_JOB_ID:-}" "${BUILDKITE_LABEL:-job}" \
+    | buildkite-agent annotate --append --style error --context step-timed-out --priority 5 2>&1 \
+    || echo "pre-exit: buildkite-agent annotate failed (non-fatal)"
+  exit 0
+fi
+
 status="${BUILDKITE_COMMAND_EXIT_STATUS:-0}"
 [ "$status" = "0" ] && exit 0
 [ -n "${BUILDKITE_JOB_ID:-}" ] || exit 0
 
-# Skip canceled/timed-out jobs: on cancel the agent SIGTERMs then SIGKILLs the
+# Skip canceled jobs: on cancel the agent SIGTERMs then SIGKILLs the
 # command, so the reporter had no chance to set the marker, and a canceled
 # build annotating every running job is noise, not signal. The agent's
 # Executor.Cancel() sets BUILDKITE_JOB_CANCELLED=true in the shell env

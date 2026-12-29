@@ -105,7 +105,7 @@ function checkRoom() {
 }
 begin("build.ts");
 const minutesOfJob = Number(process.env.BUILDKITE_TIMEOUT);
-if (minutesOfJob) setTimeout(reportLack, (minutesOfJob - 3) * 60_000 - performance.now(), "time").unref();
+if (minutesOfJob) setTimeout(reportLack, (minutesOfJob - 6) * 60_000 - performance.now(), "time").unref();
 if (ci.isBuildkite) setInterval(checkRoom, 250).unref();
 
 // A change of src/js or of WebKit mostly ends here.

@@ -574,6 +574,7 @@ pub(crate) fn get_ipc_instance(vm: &VirtualMachine) -> Option<&'static IPCInstan
 
     #[cfg(windows)]
     let data = {
+        bun_core::js_threads::did_open_input();
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         if data.windows_configure_client(fd).is_err() {
             bun_core::warn!("Unable to start IPC pipe '{:?}'", fd);

@@ -173,6 +173,7 @@ struct us_udp_socket_t *us_create_udp_socket_from_fd(
     int *err,
     void *user
 ) {
+    Bun__JSThreads__didOpenInput();
     if (bsd_prepare_adopted_udp_socket(fd)) {
         if (err != NULL) {
 #ifdef _WIN32
@@ -224,6 +225,7 @@ struct us_udp_socket_t *us_create_udp_socket(
     int *dns_error,
     void *user
 ) {
+    Bun__JSThreads__didOpenInput();
 
     /* IP_RECVERR is only useful when there is an on_recv_error handler to
      * drain the error queue; without one it only poisons subsequent sends. */

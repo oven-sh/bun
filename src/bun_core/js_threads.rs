@@ -39,6 +39,22 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Relaxed: only a hint for the scheduler.
+static MAY_ANSWER_REQUESTS: AtomicBool = AtomicBool::new(false);
+
+/// The process has opened a socket or streams a pipe or terminal, so somebody may wait for any one Thread from now on.
+#[unsafe(export_name = "Bun__JSThreads__didOpenInput")]
+pub extern "C" fn did_open_input() {
+    if !may_answer_requests() {
+        MAY_ANSWER_REQUESTS.store(true, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(export_name = "Bun__JSThreads__mayAnswerRequests")]
+pub extern "C" fn may_answer_requests() -> bool {
+    MAY_ANSWER_REQUESTS.load(Ordering::Relaxed)
+}
+
 /// What [`enabled`] will be for a program that runs from source.
 pub fn is_on_from_source(has_flag: bool) -> bool {
     crate::env_var::BUN_JSC_useJSThreads::get().unwrap_or(has_flag)

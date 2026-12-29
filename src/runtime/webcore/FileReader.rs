@@ -329,6 +329,9 @@ impl FileReader {
                             }
                             lazy_file = Some(opened.file);
                             pollable = opened.pollable;
+                            if pollable || (cfg!(windows) && is_stdin) {
+                                bun_core::js_threads::did_open_input();
+                            }
                             #[cfg(unix)]
                             {
                                 file_type = opened.file_type;

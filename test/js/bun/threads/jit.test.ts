@@ -1,6 +1,6 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
 import { expect, test } from "bun:test";
-import { bunExe } from "harness";
+import { bunEnv, bunExe } from "harness";
 import { interpreted, run } from "./schedules";
 
 const command = interpreted("jit-fixture.js");
@@ -74,4 +74,37 @@ test.concurrent("Error.captureStackTrace() keeps the code of async callers while
     stderr: "",
     exitCode: 0,
   });
+});
+
+// One at a time: a Thread that gets no core for too long is taken for stuck.
+test.each([
+  ["nothing", "", true],
+  ["a server", `Bun.serve({ port: 0, fetch: () => new Response() }).unref();`, false],
+  ["a UDP socket", `(await Bun.udpSocket({ hostname: "127.0.0.1" })).unref();`, false],
+  ["its standard input", `Bun.stdin.stream().getReader().read();`, false],
+])("whether busy Threads queue up in a process that has opened %s", async (_, open, queues) => {
+  const source = `${open}
+    const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
+    const warmUp = () => functions.forEach(f => f());
+    warmUp();
+    await new Thread(warmUp).asyncJoin();
+    const state = { running: 0 }, promises = [];
+    for (; promises.length < 12; await new Promise(setImmediate)) {
+      promises.push(new Thread(() => {
+        warmUp();
+        const count = Atomics.add(state, "running", 1) + 1;
+        for (const end = performance.now() + 120; performance.now() < end; );
+        Atomics.sub(state, "running", 1);
+        return count;
+      }).asyncJoin());
+    }
+    console.log((await Promise.all(promises)).sort((a, b) => a - b)[6] <= 3);
+    process.exit();`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", source],
+    env: { ...bunEnv, BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadsKeptApart: "512" },
+    stdin: "pipe",
+    stderr: "pipe",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([`${queues}\n`, "", 0]);
 });

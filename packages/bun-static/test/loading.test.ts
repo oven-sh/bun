@@ -100,6 +100,31 @@ process.exit(keys < ${keys} ? 11 : rounds < 50 ? 10 : 12);`,
   );
 });
 
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "a look for dead data does not put off the rest",
+  async () => {
+    using cwd = tempDir("bun-static-loading", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const size = () => /RssAnon:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;
+// Only a rest merges these texts.
+async function secondsUntilRest() {
+  globalThis.texts = Array.from({ length: 50000 }, () => "x".repeat(400 + process.argv.length).toUpperCase());
+  let seconds = 0;
+  for (const before = size(); size() > before - 5 && seconds < 40; seconds++) await Bun.sleep(1000);
+  return seconds;
+}
+const kept = (globalThis.kept = Array.from({ length: 3e6 }, (_, n) => ({ n, other: null })));
+kept.forEach((item, n) => (item.other = kept[(n * 7919) % kept.length]));
+await secondsUntilRest();
+console.log(await secondsUntilRest());`,
+    });
+    await build(cwd, "--without", "inference,trimming");
+    // It comes after 30 seconds, and the look after 11.
+    expect(Number(await run(cwd, "env", "BUN_STATIC_MEMORY_MB=640", "./main"))).toBeLessThan(36);
+  },
+  300_000,
+);
+
 test.concurrent.skipIf(!hasTier).each([[[]], [["--no-bundle"]]])(
   "import.meta.require gives the built-in modules that are imported %j",
   async flags => {

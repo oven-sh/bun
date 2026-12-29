@@ -47,7 +47,10 @@ RARE void plan_next_look(void) {
   // Only the share that was in vain counts.
   lull.paid_at = i64_max(lull.paid_at, now) + 100 * std::exchange(lull.cost, 0) * i64_min(lull.size, before) / (before + 1);
 }
-OUTLINE void time_look(B has_ended) { lull.cost += has_ended ? thread_time() : -thread_time(); }
+OUTLINE void time_look(B has_ended) {
+  f64 time = has_ended ? thread_time() : -thread_time();
+  lull.cost += time, time_of_looks += time;
+}
 // False while the scout has more to do. Without one, anything may be dead.
 OUTLINE B is_much_dead(void) {
   if (!scout) return (lean.is_on || FENCING || program.inspects || Natives::Memory::measure(0).room() < lull.size / 32 || !(scout = Scout::start())) && !lull.is_busy;
@@ -75,7 +78,7 @@ OUTLINE f64 collect_in_lull(void) {
   if (minds_looks && !scout && !HAS_PARTS) tell_of_look();
   B collects = is_much_dead();
   if ((u64)__builtin_frame_address(0) < HEAP) scrub_stack();
-  if (tests_scouts()) return NO_LULL;
+  if (tests_scouts()) return time_look(true), NO_LULL;
   if (collects && quiet_for_rest()) is_touring ? void() : begin_tour();
   else if (collects) doubt_build(), sys_wipe(), relieve_for_clients();
   if (minds_looks && !scout) tell_of_look();

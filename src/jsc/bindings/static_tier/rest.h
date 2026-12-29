@@ -24,6 +24,8 @@ static void trim_allocator(f64 now) {
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
 static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(), note_key_for_patterns(); }
+// The milliseconds of this period that have gone to lull.h. The program has waited meanwhile.
+NO_ROOT f64 time_of_looks;
 static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;
   NO_ROOT f64 since, spent, waited;
@@ -41,8 +43,8 @@ static f64 until_rest_is_due(f64 now) {
     if (quiet >= 20 && quiet < 40 && work - spent < (now - since) / 50 + 4) return largest = std::exchange(put_off, 0), rested_at = work, waited = since = 0;
   }
   if (since && now < since + period) return since + period - now;
-  f64 before = std::exchange(spent, thread_time()), from = std::exchange(since, now);
-  waited = from && spent - before < (now - from) / 50 ? waited + now - from : 0;
+  f64 before = std::exchange(spent, thread_time()), from = std::exchange(since, now), looked = std::exchange(time_of_looks, 0);
+  waited = from && spent - before - looked < (now - from) / 50 ? waited + now - from : 0;
   // A program that takes keys is there to stay, and would get its rest anyway. So one whose heap has never been nearly as large need not save up for it.
   // All such rests together go through at most five times the limit.
   u64 size = page_top - i64_max(first_own_page, FIRST_PAGE);

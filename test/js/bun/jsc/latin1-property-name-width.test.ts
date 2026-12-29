@@ -1,3 +1,4 @@
+import { jscDescribe } from "bun:jsc";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
@@ -47,4 +48,40 @@ test.concurrent.each([
     stderr: "",
     exitCode: 0,
   });
+});
+
+// Only an 8-bit string can become the name itself. A 16-bit one would be looked up each time that it is used as one.
+const add = <T extends URLSearchParams | FormData>(list: T, method: "append" | "set", name: string) => {
+  list[method](name, "");
+  return list;
+};
+test.each<[string, (name: string) => URLSearchParams | FormData | Promise<FormData>]>([
+  ["new URLSearchParams(string)", name => new URLSearchParams(name + "=\u540d")],
+  ["new URLSearchParams(pairs)", name => new URLSearchParams([[name, ""]])],
+  ["URLSearchParams.append()", name => add(new URLSearchParams(), "append", name)],
+  ["URLSearchParams.set()", name => add(new URLSearchParams(), "set", name)],
+  ["FormData.append()", name => add(new FormData(), "append", name)],
+  ["FormData.set()", name => add(new FormData(), "set", name)],
+  ["FormData.set() of a name that it has", name => add(add(new FormData(), "append", name), "set", name)],
+  [
+    "Response.formData()",
+    name =>
+      new Response(name + "=\u540d", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData(),
+  ],
+])("%s keeps a name as an 8-bit string if it is Latin-1", async (_, makeList) => {
+  const is8Bit = (string: string) => jscDescribe(string).includes("8Bit:(1)");
+  for (const [text, isLatin1] of [
+    ["name-\u00ff", true],
+    ["name-\u0100", false],
+  ] as const) {
+    const name = Buffer.from(text, "utf16le").toString("utf16le");
+    expect(is8Bit(name)).toBe(false);
+    const [key] = (await makeList(name)).keys();
+    expect([key, is8Bit(key)]).toEqual([text, isLatin1]);
+  }
+});
+
+test("the names of a 16-bit query string are decoded", () => {
+  const params = new URLSearchParams("a+b=\u540d&%2B+%C3%BF=&=x&\u012b+\u0125=&100%");
+  expect([...params.keys()]).toEqual(["a b", "+ \u00ff", "", "\u012b \u0125", "100%"]);
 });

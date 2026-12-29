@@ -1067,6 +1067,8 @@ extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
 
 extern "C" bool WTFStringImpl__borrowsCharacters(const WTF::StringImpl& string) { return string.isExternal(); }
 
+extern "C" bool WTFStringImpl__ownsCharacters(const WTF::StringImpl& string) { return WTF::AtomStringImpl::ownsCharacters(string); }
+
 extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
 
 static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }

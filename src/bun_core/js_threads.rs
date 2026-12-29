@@ -40,11 +40,13 @@ pub fn enabled() -> bool {
 }
 
 /// Odd if input has come since a scheduler last asked, so that most input only loads it. Relaxed: it is a hint.
+/// `loop.c` of uSockets has its own [`did_receive_input`], to save a call for each read.
+#[unsafe(export_name = "Bun__JSThreads__stateOfInput")]
 static VERSION_OF_INPUT: AtomicU32 = AtomicU32::new(0);
 
 /// From a socket, pipe or terminal, so somebody outside may be about to wait for a Thread.
-#[unsafe(export_name = "Bun__JSThreads__didReceiveInput")]
-pub extern "C" fn did_receive_input() {
+#[inline]
+pub fn did_receive_input() {
     if VERSION_OF_INPUT.load(Ordering::Relaxed) & 1 == 0 {
         VERSION_OF_INPUT.fetch_or(1, Ordering::Relaxed);
     }

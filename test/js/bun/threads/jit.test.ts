@@ -80,7 +80,7 @@ test.concurrent("Error.captureStackTrace() keeps the code of async callers while
 // One at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
   /** Each write of the program to stderr is answered on its stdin. */
-  async function countOf(source: string) {
+  async function countOf(source: string, env = {}) {
     const prelude = `
       const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
       const warmUp = () => functions.forEach(f => f());
@@ -104,6 +104,7 @@ describe("a queue of busy Threads", () => {
         BUN_JSC_useJSThreadsJIT: "1",
         BUN_JSC_jsThreadCarriers: "1",
         BUN_JSC_jsThreadsKeptApart: "512",
+        ...env,
       },
       stdin: "pipe",
       stderr: "pipe",
@@ -158,11 +159,86 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source), dependsOnLoad).toBeGreaterThan(0);
   });
 
-  test("gets on while a timer keeps starting more", async () => {
-    const source = `const first = start(30, 5);
-      setInterval(() => start(4, 5), 1);
+  // Of 80, a carrier takes some into its own queue.
+  test.each([30, 80])("of %d gets on while a timer keeps starting more", async count => {
+    const source = `const first = start(${count}, 2);
+      setInterval(() => start(4, 2), 1);
       exitWith((await first).length);`;
-    expect(await countOf(source)).toBe(30);
+    expect(await countOf(source)).toBe(count);
+  });
+
+  // Or a carrier that has been added once would go on taking Threads.
+  const noFreeCore = { WTF_numberOfProcessorCores: "1" };
+  const afterStarts = (count: number) =>
+    `while (Atomics.load(state, "started") < ${count}) await new Promise(setImmediate);`;
+
+  test("starts those that spin for each other while a timer keeps starting more", async () => {
+    const source = `const gate = { missing: 6 };
+      const spinners = Array.from({ length: gate.missing }, () => new Thread(() => {
+        for (Atomics.sub(gate, "missing", 1); Atomics.load(gate, "missing"); );
+      }).asyncJoin());
+      start(100, 0);
+      setInterval(() => start(4, 0), 1);
+      exitWith((await Promise.all(spinners)).length);`;
+    expect(await countOf(source, { ...noFreeCore, BUN_JSC_jsThreadsKeptApart: "0" })).toBe(6);
+  });
+
+  test("lets a timer's Threads go first after one of them has started another", async () => {
+    const source = `start(400, 10); ${afterStarts(3)}
+      await Bun.sleep(1);
+      const answers = Array.from({ length: 8 }, (_, i) => new Thread(() => {
+        if (!i) new Thread(() => {}).join();
+        for (const end = performance.now() + 10; performance.now() < end; );
+        return Atomics.load(state, "started");
+      }).asyncJoin());
+      exitWith(Math.max(...(await Promise.all(answers))));`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(200);
+  });
+
+  test("lets a timer's Thread go first if another Thread has started it", async () => {
+    const source = `new Thread(() => start(60, 20)); ${afterStarts(25)}
+      await Bun.sleep(1);
+      exitWith(await new Thread(() => Atomics.load(state, "started")).asyncJoin());`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(50);
+  });
+
+  test.each([3, 4])("lets a timer's Threads go first from a part that is taken at once, after %d", async count => {
+    const source = `start(60, 10); ${afterStarts(count)}
+      await Bun.sleep(1);
+      const answers = Array.from({ length: 16 }, () => new Thread(() => Atomics.load(state, "started")).asyncJoin());
+      start(400, 10);
+      exitWith(Math.max(...(await Promise.all(answers))));`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(40);
+  });
+
+  test("comes down to one VM once a timer has started all of it", async () => {
+    const source = `let inFlight = 0, ended = 0, alone = 0;
+      for (; alone < 6 && ended < 80; await Bun.sleep(1))
+        for (; inFlight < 6; inFlight++) start(1, 70).then(([count]) => (inFlight--, ended++, (alone = count > 1 ? 0 : alone + 1)));
+      exitWith(alone);`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThanOrEqual(6);
+  });
+
+  test("gets on while a timer replaces each that ends", async () => {
+    const source = `let inFlight = 6, ended = 0;
+      const next = () => start(1, 70).then(() => (inFlight--, ended++));
+      Promise.all(Array.from({ length: inFlight }, next)).then(() => exitWith(ended));
+      for (; ended < 30; await Bun.sleep(1)) for (; inFlight < 6; inFlight++) next();
+      exitWith(ended);`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(30);
+  });
+
+  test("keeps getting more VMs when input has stopped, while a Thread from that time waits", async () => {
+    const source = `const url = serve(), counts = Array.from({ length: 1000 }, () => start(1, 50));
+      for (const end = performance.now() + 300; performance.now() < end; ) await fetch(url);
+      start(1, 0);
+      // Input counts as steady for up to 600 ms.
+      await Bun.sleep(800);
+      const later = [];
+      for (const count of counts) if (Bun.peek.status(count) === "pending") count.then(([count]) => later.push(count));
+      while (later.length < 12 && counts.some(count => Bun.peek.status(count) === "pending")) await Bun.sleep(10);
+      exitWith(later.filter(count => count > 1).length);`;
+    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThan(2);
   });
 
   test.each(inputs)("gets more VMs during steady input from %s", async (_, define) => {

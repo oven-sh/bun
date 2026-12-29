@@ -299,6 +299,7 @@ pub(crate) struct TimersOfThread {
     zero_delay_is_due_when_idle: Cell<bool>,
     enabled_intervals: Cell<Vec<EnabledInterval>>,
     embedded: [Cell<EmbeddedTimer>; 2],
+    is_firing: Cell<bool>,
 }
 
 /// The state of a timer whose node is a field of [`All`], while another Thread uses that node.
@@ -352,6 +353,7 @@ impl All {
         self.active_timer_count.swap(&other.active_timer_count);
         self.immediate_ref_count.swap(&other.immediate_ref_count);
         self.delayed_at_ms.swap(&other.delayed_at_ms);
+        self.is_firing.swap(&other.is_firing);
         (self.zero_delay_is_due_when_idle).swap(&other.zero_delay_is_due_when_idle);
     }
 

@@ -379,6 +379,8 @@ An uncaught error that has no `stack` of its own and inherits from another error
 
 During that wait, and while a thread of a compiled executable waits for another to load a built-in such as `process.nextTick`, threads on the same native thread can't force a collection. `Bun.gc(true)` returns without one, a buffer or `WebAssembly.Memory` that only fits after one throws, and a heap snapshot waits for up to three seconds and then throws. A heap snapshot on any other thread, or the one that `--heap-prof` takes at exit, waits without a limit and can deadlock.
 
+While the first read of `stack` runs `Error.prepareStackTrace` for an error that has no frames, such as an SQL error, other threads read the default `stack`. If any code, including the formatter, gives `stack` another value, deletes it or freezes it meanwhile, that change stays and only the read that ran the formatter gets its result.
+
 In a `ShadowRealm` that a thread has created, other threads on the same native thread skip `Error.prepareStackTrace` while a call to it is waiting.
 
 ### Loops over a shared array

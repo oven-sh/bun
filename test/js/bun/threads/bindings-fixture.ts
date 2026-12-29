@@ -397,6 +397,88 @@ const cases: Record<string, () => unknown> = {
     assert.deepEqual([thread.join(), collected], ["prepared", true]);
   },
 
+  async "the stack of an SQL error is changed while another thread makes it"() {
+    // An ErrorResponse. sql/wire-frames.ts would load node:net and node:tls for every case.
+    const refusal = Buffer.from("E....SFATAL\0C28000\0Mrefused\0\0");
+    refusal.writeInt32BE(refusal.length - 1, 1);
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: it => void it.end(refusal) } });
+    async function makeError() {
+      await using sql = new Bun.SQL({ url: `postgres://user@127.0.0.1:${server.port}/db`, max: 1 });
+      return await sql.connect().catch(it => it);
+    }
+    const deletion = (object: any, key: string) => (delete object[key], () => !Object.hasOwn(object, key));
+
+    for (const [name, change] of Object.entries({ ...changesOfProperty, deletion })) {
+      for (const moment of ["getter found", "header", "formatter"]) {
+        const error = await makeError();
+        let isStillChanged!: () => boolean;
+        const reach = (it: string) =>
+          it === moment && (isStillChanged = new Thread(() => change(error, "stack")).join());
+        Object.defineProperty(error, "message", { get: () => (reach("header"), "refused") });
+        Error.prepareStackTrace = it => (it === error && reach("formatter"), "prepared");
+        const { get } = Object.getOwnPropertyDescriptor(error, "stack")!;
+        reach("getter found");
+        get!.call(error);
+        assert.ok(isStillChanged(), `${name}, ${moment}`);
+      }
+    }
+
+    const listed = await makeError();
+    const list = () => Object.defineProperty(listed, "stack", { enumerable: true });
+    list();
+    Error.prepareStackTrace = it => (new Thread(list).join(), `prepared ${it.stack}`);
+    assert.equal(listed.stack, "prepared PostgresError: refused");
+    assert.deepEqual(Object.getOwnPropertyDescriptor(listed, "stack"), {
+      value: "prepared PostgresError: refused",
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+
+    const captured = await makeError();
+    function capture() {
+      captured.stack = "changed";
+      Error.captureStackTrace(captured);
+    }
+    const captureElsewhere = () => new Thread(() => void capture()).join();
+    Error.prepareStackTrace = ({ stack }, frames) => (frames.length || captureElsewhere(), stack);
+    Reflect.get(captured, "stack");
+    assert.match(captured.stack, /at capture /);
+
+    const failed = await makeError();
+    Error.prepareStackTrace = () => {
+      throw 1;
+    };
+    assert.throws(() => failed.stack);
+    assert.equal(failed.stack, "PostgresError: refused");
+  },
+
+  "an error gets frames after a thread has found its lazy stack"() {
+    const error = new Error();
+    Error.captureStackTrace(error, race);
+    const { get } = Object.getOwnPropertyDescriptor(error, "stack")!;
+    Error.captureStackTrace(error);
+    const state = { isInside: 0, willStore: 0, didStore: 0 };
+    const writer = new Thread(() => {
+      Atomics.wait(state, "isInside", 0);
+      Atomics.store(state, "willStore", 1);
+      Atomics.notify(state, "willStore");
+      error.stack = "changed";
+      Atomics.store(state, "didStore", 1);
+      Atomics.notify(state, "didStore");
+    });
+    Error.prepareStackTrace = () => {
+      Atomics.store(state, "isInside", 1);
+      Atomics.notify(state, "isInside");
+      Atomics.wait(state, "willStore", 0);
+      // The store has to wait for this function, so this times out.
+      return Atomics.wait(state, "didStore", 0, 100);
+    };
+    get!.call(error);
+    writer.join();
+    assert.equal(error.stack, "changed");
+  },
+
   "mocks"() {
     const double = mock((it: number) => it * 2);
     repeat((_, step) => assert.equal(double(step), step * 2));

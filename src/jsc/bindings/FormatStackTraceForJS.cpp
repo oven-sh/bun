@@ -14,9 +14,11 @@
 #include "JavaScriptCore/ErrorInstance.h"
 #include "JavaScriptCore/ExceptionScope.h"
 #include "JavaScriptCore/Identifier.h"
+#include "JavaScriptCore/InternalFieldTuple.h"
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSCJSValue.h"
+#include "JavaScriptCore/JSCustomGetterFunction.h"
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/StackFrame.h"
@@ -171,6 +173,54 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     return jsString(vm, sb.toString().impl());
 }
 
+// With threads, an error without frames has this tuple in a private property while its lazy getter formats `stack`.
+// That can call JavaScript, which lets go of the error's lock, so another thread can replace `stack` meanwhile.
+namespace PendingStack {
+static constexpr unsigned numberOfGettersField = 0;
+static constexpr unsigned lastStoredField = 1; // The tuple itself until one has stored.
+
+static const Identifier& name(JSC::VM& vm) { return builtinNames(vm).lazyPrivateName(); }
+
+static InternalFieldTuple* of(JSC::VM& vm, JSObject* object)
+{
+    JSValue pending = object->isErrorInstance() ? object->getDirect(vm, name(vm)) : JSValue();
+    return pending ? dynamicDowncast<InternalFieldTuple>(pending) : nullptr;
+}
+
+// A change of its attributes wraps the getter in a function.
+static bool isLazyGetter(JSValue storage)
+{
+    if (auto* accessor = dynamicDowncast<GetterSetter>(storage)) {
+        auto* function = dynamicDowncast<JSCustomGetterFunction>(accessor->getter());
+        return function && function->getter() == JSCustomGetterFunction::CustomFunctionPointer(errorInstanceLazyStackCustomGetter);
+    }
+    return storage.isCustomGetterSetter();
+}
+
+// Stores unless `stack` has been replaced. False if the caller is not the pending getter.
+static NEVER_INLINE bool offer(JSObject* error, JSValue stack, JSArray* callSites = nullptr)
+{
+    // Error.captureStackTrace() can give the error frames meanwhile.
+    if (callSites && callSites->length())
+        return false;
+    auto& vm = error->vm();
+    JSC::CellLocker locker { error };
+    auto* pending = of(vm, error);
+    if (!pending)
+        return false;
+    unsigned attributes = 0;
+    JSValue current = error->getDirect(vm, JSC::Identifiers::stackAtom(), attributes);
+    JSValue lastStored = pending->getInternalField(lastStoredField);
+    if (lastStored == pending && current && isLazyGetter(current))
+        attributes = JSC::PropertyAttribute::DontEnum | 0;
+    else if (current != lastStored || (attributes & JSC::PropertyAttribute::ReadOnly))
+        return true;
+    pending->putInternalField(vm, lastStoredField, stack);
+    error->putDirect(vm, JSC::Identifiers::stackAtom(), stack, attributes);
+    return true;
+}
+}
+
 static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject, JSC::JSArray* callSites, JSValue prepareStackTrace)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -185,7 +235,8 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     if (callsPrepareStackTrace) {
         // In Node, if you console.log(error.stack) inside Error.prepareStackTrace
         // it will display the stack as a formatted string, so we have to do the same.
-        putDirectOrThrow(lexicalGlobalObject, errorObject, JSC::Identifiers::stackAtom(), stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
+        if (!JSC::threadsEnabled() || !PendingStack::offer(errorObject, stackStringValue, callSites)) [[likely]]
+            putDirectOrThrow(lexicalGlobalObject, errorObject, JSC::Identifiers::stackAtom(), stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
         RETURN_IF_EXCEPTION(scope, {});
 
         JSC::MarkedArgumentBuffer arguments;
@@ -835,6 +886,36 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionDefaultErrorPrepareStackTrace, (JSGlobalObjec
     return JSC::JSValue::encode(result);
 }
 
+// Under the error's lock.
+static NEVER_INLINE JSValue makeFramelessStackWithThreads(JSGlobalObject* globalObject, ErrorInstance* error)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto* pending = PendingStack::of(vm, error);
+    auto addGetters = [&](int32_t change) {
+        int32_t count = pending->getInternalField(PendingStack::numberOfGettersField).asInt32() + change;
+        pending->putInternalField(vm, PendingStack::numberOfGettersField, jsNumber(count));
+        error->putDirect(vm, PendingStack::name(vm), count ? JSValue(pending) : jsUndefined(), JSC::PropertyAttribute::DontEnum | 0);
+    };
+    if (!pending) {
+        pending = InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), jsNumber(0), jsUndefined());
+        pending->putInternalField(vm, PendingStack::lastStoredField, pending);
+    }
+    addGetters(1);
+
+    OrdinalNumber line;
+    OrdinalNumber column;
+    String sourceURL;
+    WTF::Vector<JSC::StackFrame> emptyTrace;
+    JSValue result = computeErrorInfoToJSValue(vm, emptyTrace, line, column, sourceURL, error);
+    if (!scope.exception()) [[likely]]
+        PendingStack::offer(error, result);
+    addGetters(-1);
+    RETURN_IF_EXCEPTION(scope, {});
+    return result;
+}
+
 JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -852,9 +933,14 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
     JSC::CellLocker locker { errorObject };
     // Another thread can have replaced this getter with its result, and taken the frames.
     if (JSC::threadsEnabled()) [[unlikely]] {
+        // As a lookup of `stack` does. It formats any frames, and other threads wait for that.
+        errorObject->materializeErrorInfoIfNeeded(vm);
+        RETURN_IF_EXCEPTION(scope, {});
         unsigned attributes = 0;
         if (JSValue stack = errorObject->getDirect(vm, JSC::Identifiers::stackAtom(), attributes); stack && !(attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
             return JSValue::encode(stack);
+        if (auto* frames = errorObject->stackTrace(); !frames || frames->isEmpty())
+            RELEASE_AND_RETURN(scope, JSValue::encode(makeFramelessStackWithThreads(globalObject, errorObject)));
     }
     auto stackTrace = errorObject->stackTrace();
 

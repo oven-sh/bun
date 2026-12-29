@@ -23,10 +23,13 @@ export const hasRunner =
 /**
  * Declares the tests of one file of `../conformance`. CI limits the time a test file may take, so the files divide
  * TypeScript's tests among them: this one runs every `shards`-th, from the `shard`-th. The sample, or the tests that
- * `ONLY` selects, are few enough for the first file.
+ * `ONLY` selects, are few enough for one file. The first two run them, each in its own way.
  */
 export function conformance(shard: number, shards: number) {
-  const isSkipped = !hasRunner || (sample !== undefined && shard > 0);
+  const isSkipped = !hasRunner || (sample !== undefined && shard > 1);
+  // A plain `bun check` parses TypeScript's libraries for its one program, which is two thirds of the time here. An `--aot` build
+  // shares them among its programs. The first file goes the first way everywhere, and on CI's Debian lanes all the files do.
+  const sharesLibraries = shard > 0 && (sample !== undefined || process.env.EXPECTED_PLATFORM_DISTRO !== "debian");
   const dir = tempDir("typescript-go", {});
   afterAll(() => dir[Symbol.dispose]());
 
@@ -49,7 +52,8 @@ export function conformance(shard: number, shards: number) {
         "--testlib=/tsc/testdata/tests/lib",
         `--threads=${availableParallelism()}`,
         `--every=${sample ?? shards}`,
-        `--first=${shard}`,
+        `--first=${sample ? 0 : shard}`,
+        ...(sharesLibraries ? ["--share-libraries"] : []),
         ...flags,
         ...(only ? [`--only=${only}`] : []),
         ...suites,

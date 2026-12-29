@@ -3585,6 +3585,35 @@ snapshots:
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("a workspace depends on the root with workspace:*", async () => {
+    using dir = tempDir("pnpm-v9-workspace-on-root", {
+      "package.json": JSON.stringify({ name: "lib", version: "1.0.0", bin: "cli.js" }),
+      "cli.js": "",
+      "pnpm-workspace.yaml": "packages:\n  - playground\n",
+      "playground/package.json": JSON.stringify({ name: "playground", dependencies: { lib: "workspace:*" } }),
+      "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  playground:
+    dependencies:
+      lib:
+        specifier: workspace:*
+        version: link:..
+`,
+    });
+
+    const { stderr, exitCode } = await migrate(String(dir));
+
+    expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+    expect(exitCode).toBe(0);
+    const bunLock = await bunLockOf(String(dir));
+    expect(bunLock).toContain(`"lib": ["lib@root:", { "bin": "cli.js" }]`);
+    await expectInstallToLeaveUnchanged(String(dir), bunLock);
+  });
+
   describe("registry tarball: urls", () => {
     // pnpm/pnpm#13534: GitHub Packages / npm Enterprise tarballs are not on the canonical `/-/` path
     test("recorded under the configured registry is kept", async () => {

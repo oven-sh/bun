@@ -8,6 +8,7 @@ import type { TrimTable } from "../../../scripts/build/trim/table.ts";
 import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
 import {
   cleanExit,
+  compileOnce,
   cxxFlags,
   embedderSource,
   entryPointsText,
@@ -229,7 +230,7 @@ let shared: ReturnType<typeof tempDir> | undefined;
 export async function compile(machine: Machine, folder: string, name: string, flags: string[] = []) {
   const source = [".c", ".cpp", ".S"].map(extension => name + extension).find(file => Bun.file(join(folder, file)).size > 0)!;
   const languageFlags = source.endsWith(".cpp") ? cxxFlags : [];
-  const compiled = await run([tools.clang!, `--target=${machine.target}`, "-O1", "-faddrsig", ...featureFlags, ...languageFlags, ...flags, "-c", source, "-o", `${name}.o`], folder);
+  const compiled = await compileOnce([tools.clang!, `--target=${machine.target}`, "-O1", "-faddrsig", ...featureFlags, ...languageFlags, ...flags], source, `${name}.o`, folder);
   expect(compiled).toEqual(cleanExit);
 }
 

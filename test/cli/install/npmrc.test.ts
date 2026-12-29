@@ -2635,6 +2635,11 @@ describe(".npmrc diagnostics", () => {
     expect(stderr).not.toContain("SECRETTOKEN");
   });
 
+  it("warns about an unknown option which has no value", async () => {
+    const stderr = await stderrOf(`registry=https://example.com/\n//example.com/:_authtoken=\n`);
+    expect(stderr).toContain("ignoring unknown .npmrc option _authtoken");
+  });
+
   it("names the file and line of an unknown option", async () => {
     const stderr = await stderrOf(`registry=https://example.com/\n\n//example.com/:_authtoken=SECRETTOKEN\n`);
     expect(stderr).toMatch(/ignoring unknown .npmrc option _authtoken[^\n]*\n\s+at \S+[\\/]\.npmrc:3:/);

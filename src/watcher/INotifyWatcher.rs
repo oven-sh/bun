@@ -308,10 +308,10 @@ fn process_inotify_event_batch(
     let mut last_event_id: WatchItemIndex = WatchItemIndex::MAX;
 
     for i in 0..watch_events.len() {
+        // Also without a name: the names of later events are merged into the first.
+        let unsorted_name_off = core::mem::replace(&mut watch_events[i].name_off, name_off);
         if watch_events[i].name_len > 0 {
-            changed_filepaths[name_off as usize] =
-                temp_name_list[watch_events[i].name_off as usize];
-            watch_events[i].name_off = name_off;
+            changed_filepaths[name_off as usize] = temp_name_list[unsorted_name_off as usize];
             name_off += 1;
         }
 

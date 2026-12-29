@@ -774,7 +774,7 @@ impl ByteStream {
                 self.append(stream, to_copy_len)?;
             }
 
-            let is_really_done = self.has_received_last_chunk.get();
+            let is_really_done = self.has_received_last_chunk.get() && !has_remaining;
 
             let into_array = || IntoArray {
                 value: self.value(),

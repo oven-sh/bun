@@ -8,7 +8,7 @@ import { ownFile } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,shapes]] [--with tours,floor,thrift,unmapping,stowing,berths,attic]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,shapes]] [--with tours,floor,thrift,unmapping,stowing,berths,attic,squeezing]
   [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,areas,sums,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,drafts,trimming,tidying,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--keep-recorded-patterns] [--record-coverage <file> | --coverage <file>]] [--map-by-page] [--file-calls threads|inline] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> [--whole-runs] -- <command that starts it>`;
@@ -85,7 +85,7 @@ if (
   // Caution is the default, but builds still ask for it.
   extras.some(
     name =>
-      !/^(tours|floor|thrift|unmapping|stowing|berths|attic)$/.test(name) &&
+      !/^(tours|floor|thrift|unmapping|stowing|berths|attic|squeezing)$/.test(name) &&
       (!/^(records|shapes|caution)$/.test(name) || !values.sealed),
   ) ||
   without.some(
@@ -126,6 +126,7 @@ try {
     withTours: extras.includes("tours"),
     withUnmapping: extras.includes("unmapping"),
     withAttic: extras.includes("attic"),
+    withSqueezing: extras.includes("squeezing"),
     verify: values["verify-prebuilt"],
     noFunctionSource: values["no-function-source"] || values["no-function-names"],
     noFunctionNames: values["no-function-names"],

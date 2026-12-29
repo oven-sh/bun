@@ -72,6 +72,8 @@ export interface PartOptions {
   withShapes?: boolean;
   /** Objects that are left alone take less memory, at the price of some time. See static_tier/attic.h. */
   withAttic?: boolean;
+  /** See squeezing.h. */
+  withSqueezing?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

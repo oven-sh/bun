@@ -802,6 +802,7 @@ export class Linker {
         stows: +!!this.front.options.withStowing,
         tidies: +!this.front.options.without?.includes("tidying"),
         sleep_rules,
+        squeezes: +!!this.front.options.withSqueezing,
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,

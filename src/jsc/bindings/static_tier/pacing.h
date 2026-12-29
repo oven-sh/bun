@@ -75,6 +75,7 @@ static i64 spurt;
 static B is_collecting_much;
 // The time that the last 64 or so have taken, and all the time that has passed meanwhile.
 static struct { Seconds spent, passed; } lately;
+static Seconds last_pause;
 // Full while collections take under a tenth of the time, and none from a quarter on. None either while somebody may be waiting for them.
 static void choose_thrift(Seconds took, Seconds gap) {
   auto& [spent, passed] = lately;
@@ -96,7 +97,7 @@ static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
   if (reason & FULLY) full_paid_at = end + took * 32;
   excess += took - gap / 50 - excess / 16, is_collecting_much = excess > 0_s;
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
-  choose_thrift(took, gap);
+  choose_thrift(last_pause = took, gap);
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
   haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, rationed(8 << 20))) : took * 12 > gap ? haste - haste / 16 : haste / 2;
 }
@@ -180,6 +181,7 @@ static B is_full_overdue(Marker& m, i64 young) {
 static i64 slack_for(i64 live) {
   return (UNLIKELY(Natives::Memory::isNearLimit(known_level)) && Natives::Network::servingInEngine && Natives::Loop::isServing() ? std::clamp<i64>(known_level.left, live / 8, live) : live) / 8;
 }
+#include "squeezing.h"
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, patience, last_old, least_room;
@@ -211,7 +213,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     // Slices may be keeping long texts alive.
     is_move_overdue = is_move_needed || last_live > 2 * live_after_move + (16 << 20) + 4 * full_work;
   }
-  i64 spare = (headroom + haste) >> has_leisure;
+  i64 spare = (headroom + haste) >> has_leisure, holes = i64_max(filled_holes + (1 << 20), 0);
   filled_holes = -(1 << 20) - haste;
   // Survivors that are still young may have replaced old cells too, and few bytes may take many pages.
   i64 most = last_live + i64_max((headroom + haste) * 3 / 4, patience) - (marked_bytes - old_bytes());
@@ -219,7 +221,9 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (is_prebuilding) return INSPECTS(THE_BUILD) ? 0 : 256 << 10;
   if (is_full_overdue(m, young) && !typed_at) full_at = -1;
   i64 least = i64_min(typed_at ? pace_spurt(m.reason, usage.live, young - (usage.live - before)) : pace_waves(m, usage, young, spare), room / 2);
-  return i64_max(i64_max(last_live + spare / 2 - usage.used, least), ((least_heap() >> has_leisure) + spare) / 6 + i64_min(young_work / 4, spare / 6));
+  i64 steady = ((least_heap() >> has_leisure) + spare) / 6 + i64_min(young_work / 4, spare / 6), usual = std::max({ last_live + spare / 2 - usage.used, least, steady });
+  B squeezes = typed_at && program.squeezes && !is_launching && usual < room / 4;
+  return squeezes ? squeeze.fit(usual, steady, usage.live - before, i64_max(young, 0), holes, m.is_young() ? last_pause : 0_s) : usual;
 }
 // Somebody is waiting while a large program launches, and most of what survives then is there to stay. So a survivor is marked once at first, and then twice.
 // That ends with the second full collection. Until then, garbage passes for old, up to that limit, and must not count as text to put away.

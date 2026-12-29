@@ -2,6 +2,7 @@
 #include "BunCompiledModules.h"
 
 #include "JavaScriptCore/CallData.h"
+#include "JavaScriptCore/CellWatch.h"
 #include "JavaScriptCore/ExceptionScope.h"
 #include "JavaScriptCore/JSCast.h"
 #include "headers-handwritten.h"
@@ -3372,8 +3373,10 @@ bool JSModuleMock::getOwnPropertySlotByIndex(JSObject* object, JSC::JSGlobalObje
 
 void JSModuleMock::getOwnPropertyNames(JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyNameArrayBuilder& names, JSC::DontEnumPropertiesMode mode)
 {
-    if (JSObject* exports = uncheckedDowncast<JSModuleMock>(object)->exports.get())
+    if (JSObject* exports = uncheckedDowncast<JSModuleMock>(object)->exports.get()) {
+        JSC::CellWatch::extend(object, exports);
         exports->methodTable()->getOwnPropertyNames(exports, globalObject, names, mode);
+    }
 }
 
 // As in Vitest, writing to a mocked module's namespace object changes the object the factory returned, which importers read.

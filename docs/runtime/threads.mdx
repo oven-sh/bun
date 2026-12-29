@@ -1014,7 +1014,7 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 
 ## URLs, streams and databases
 
-Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
+Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`. A thread that uses a getter or setter while another restores its spy gets the spy or the original. For that reason, calling such a spy yourself after another thread has restored it can call the original without recording the call. A method's spy that a thread has already read acts as any restored spy does, so don't restore one while threads call it.
 
 Threads share the dates of an `fs.Stats`. If you call a date getter of `Stats.prototype` yourself, it doesn't replace the object's own property, and returns its value if that is a `Date`.
 

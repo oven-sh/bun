@@ -99,13 +99,63 @@ describe.each(["0", "1"])("spies, JIT %s", jit => {
       while (!Atomics.load(state, "uses"));
       for (let overlaps = 0, end = performance.now() + 1000; overlaps < 5000 && performance.now() < end; ) {
         const before = Atomics.load(state, "uses");
-        // Unlike one of spyOn(), this spy still calls the original for a thread that found it before it was restored.
         vi.spyOn(buffer, "INSPECT_MAX_BYTES", "get").mockRestore();
         if (Atomics.load(state, "uses") !== before) overlaps++;
       }
       Atomics.store(state, "isDone", true);
       console.log(other.join());`;
     await expectToPrint(source, "0\n");
+  });
+
+  const storesAndReads = `(object.x = state.uses) === object.x`;
+  test.each([
+    ["a setter", `accessors`, `spyOn(object, "x", "set").mockRestore()`, storesAndReads],
+    ["a getter", `accessors`, `spyOn(object, "x", "get").mockRestore()`, storesAndReads],
+    ["an inherited setter", `Object.create(accessors)`, `spyOn(object, "x", "set"), mock.restore()`, storesAndReads],
+    ["a global variable", `Object.assign(globalThis, { x: 1 })`, `spyOn(object, "x").mockRestore()`, `x === 1`],
+    ["a value", `{ x: 1 }`, `spyOn(object, "x").mockRestore()`, `object.x === 1`],
+  ])("a thread uses %s while another restores it", async (_, object, spyAndRestore, isRight) => {
+    const source = `
+      import { mock, spyOn } from "bun:test";
+      const state = { isDone: false, uses: 0, x: 0 };
+      const accessors = { get x() { return state.x; }, set x(value) { state.x = value; } };
+      const object = ${object};
+      const other = new Thread(() => {
+        let wrong = 0;
+        for (state.uses++; !Atomics.load(state, "isDone"); state.uses++) if (!(${isRight})) wrong++;
+        return wrong;
+      });
+      while (!Atomics.load(state, "uses"));
+      for (let overlaps = 0, end = performance.now() + 1000; overlaps < 2000 && performance.now() < end; ) {
+        const before = Atomics.load(state, "uses");
+        ${spyAndRestore};
+        if (Atomics.load(state, "uses") !== before) overlaps++;
+      }
+      Atomics.store(state, "isDone", true);
+      console.log(other.join());`;
+    await expectToPrint(source, "0\n");
+  });
+
+  test.concurrent("a restored spy calls the original only as an accessor, and only on another thread", async () => {
+    const source = `
+      import { spyOn } from "bun:test";
+      const object = { get x() { return "original"; }, method: () => "original", get served() { return this.method; } };
+      const elsewhere = fn => new Thread(fn).join();
+      const spy = spyOn(object, "x", "get").mockReturnValue("mocked").mockReset();
+      console.log(elsewhere(() => object.x));
+      spy.mockRestore();
+      console.log(elsewhere(() => spy.call(object)), spy.mock.calls.length);
+      const method = spyOn(object, "method").mockRestore();
+      console.log(spy.call(object), elsewhere(() => spy()), elsewhere(() => method.call(object)));
+      const served = spyOn(object, "served").mockRestore();
+      console.log(elsewhere(() => served.call(object)));
+
+      const traps = {};
+      const proxy = (globalThis.kept = new Proxy(object, traps));
+      const stuck = spyOn(proxy, "x", "get");
+      traps.defineProperty = () => false;
+      try { stuck.mockRestore(); } catch { console.log(elsewhere(() => object.x), stuck.mock.calls.length); }`;
+    await expectToPrint(source, "undefined\noriginal 0\nundefined undefined undefined\nundefined\nundefined 1\n");
   });
 });
 

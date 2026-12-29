@@ -34,6 +34,8 @@
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/ButterflyInlines.h>
 #include <JavaScriptCore/CustomGetterSetter.h>
+#include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "JavaScriptCore/AOTHost.h"
 #include "BunPlugin.h"
 #include "BunCompiledModules.h"
@@ -327,10 +329,15 @@ private:
     std::optional<JSC::AllowLazyMaterializationOfImmutableProperties> m_allow;
 };
 
+static void willInstallAccessorWithThreads(GetterSetter*);
+
 static ALWAYS_INLINE void putOwnPropertyStorageImpl(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue storage, unsigned attributes, bool isOpaque)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (JSC::threadsEnabled() && (attributes & PropertyAttribute::Accessor))
+        willInstallAccessorWithThreads(uncheckedDowncast<GetterSetter>(storage));
 
     if (isOpaque) {
         PropertyDescriptor descriptor;
@@ -896,8 +903,63 @@ public:
 
     bool isRestoredSpy() const { return isSpy && !m_spyTarget; }
 
+    // A thread can find an accessor before another restores it, and call it afterwards. So with threads its spy keeps
+    // the implementation that it was installed with, and the ID of the thread that restored it, in a private property.
+    static constexpr unsigned originalImplementationField = 0;
+    static constexpr unsigned restoringThreadField = 1;
+
+    static JSValue currentThreadID(JSC::VM& vm) { return jsNumber(vm.isThreadVM() ? vm.groupMember()->threadID : 0); }
+
+    InternalFieldTuple* stateForLateCalls(JSC::VM& vm)
+    {
+        return tryJSDynamicCast<InternalFieldTuple*>(getDirect(vm, WebCore::builtinNames(vm).mockedFunctionPrivateName()));
+    }
+
+    void keepImplementationForLateCalls()
+    {
+        auto* installed = tryJSDynamicCast<JSMockImplementation*, Unknown>(m_configuration.fallbackImplmentation);
+        if (!installed)
+            return;
+        auto& vm = this->vm();
+        // Configuring the mock changes `installed` in place.
+        auto* original = JSMockImplementation::create(globalObject(), installed->structure(), installed->kind, installed->underlyingValue.get(), false);
+        putDirect(vm, WebCore::builtinNames(vm).mockedFunctionPrivateName(), InternalFieldTuple::create(vm, globalObject()->internalFieldTupleStructure(), original, jsUndefined()), JSC::PropertyAttribute::DontEnum | 0);
+    }
+
+    // Null unless the call can be that of an accessor which was found before it was restored.
+    NEVER_INLINE JSMockImplementation* implementationForLateCall(JSC::VM& vm, JSValue rawThis)
+    {
+        // A plain call gets the scope of its callee, and the accessor of a global variable gets the global object.
+        bool hasReceiver = rawThis.inherits<JSScope>() ? rawThis.inherits<JSGlobalObject>() : !rawThis.isUndefined();
+        auto* state = isSpy && hasReceiver ? stateForLateCalls(vm) : nullptr;
+        if (!state)
+            return nullptr;
+        if (JSValue restoringThread = state->getInternalField(restoringThreadField); restoringThread.isUndefined() || restoringThread == currentThreadID(vm))
+            return nullptr;
+        return uncheckedDowncast<JSMockImplementation>(state->getInternalField(originalImplementationField));
+    }
+
     // Puts the spied-on property back as it was; that can throw (a module namespace export, an indexed slot).
     void clearSpy(JSGlobalObject* globalObject, bool shouldReset = true)
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return clearSpyWithThreads(globalObject, shouldReset);
+        clearSpyImpl(globalObject, shouldReset);
+    }
+
+    NEVER_INLINE void clearSpyWithThreads(JSGlobalObject* globalObject, bool shouldReset)
+    {
+        auto& vm = this->vm();
+        auto* state = m_spyTarget ? stateForLateCalls(vm) : nullptr;
+        // Other threads can call the spy between its reset and its removal.
+        if (state)
+            state->putInternalField(vm, restoringThreadField, currentThreadID(vm));
+        clearSpyImpl(globalObject, shouldReset);
+        if (state)
+            state->putInternalField(vm, restoringThreadField, m_spyTarget ? jsUndefined() : currentThreadID(vm));
+    }
+
+    ALWAYS_INLINE void clearSpyImpl(JSGlobalObject* globalObject, bool shouldReset)
     {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         if (shouldReset) {
@@ -1178,6 +1240,16 @@ static SpyWeakHandleOwner& weakValueHandleOwner()
 {
     static NeverDestroyed<SpyWeakHandleOwner> jscWeakValueHandleOwner;
     return jscWeakValueHandleOwner;
+}
+
+static NEVER_INLINE void willInstallAccessorWithThreads(GetterSetter* accessor)
+{
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
+    for (JSObject* function : { accessor->getter(), accessor->setter() }) {
+        // A new spy is not marked as one before it is installed.
+        if (auto* mock = dynamicDowncast<JSMockFunction>(function); mock && !mock->isSpy && !mock->stateForLateCalls(mock->vm()))
+            mock->keepImplementationForLateCalls();
+    }
 }
 
 void JSMockFunction::didInstall(JSObject* target, const Identifier& key, JSValue original, unsigned attributes)
@@ -1760,7 +1832,7 @@ static void mockInstanceMethods(Zig::GlobalObject* globalObject, JSMockFunction*
     }
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
+JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
 {
     JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
@@ -1784,6 +1856,10 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObje
     JSMockImplementation* impl = fn->takeNextImplementation();
     if (!impl && prototypeMock) [[unlikely]]
         impl = prototypeMock->takeNextImplementation();
+    if (JSC::threadsEnabled() && !impl) [[unlikely]] {
+        if (auto* original = fn->implementationForLateCall(vm, callframe->thisValue()))
+            RELEASE_AND_RETURN(scope, JSValue::encode(runMockImplementation(globalObject, original, thisValue, args)));
+    }
 
     bool isIncomplete = impl && runsScriptOrThrows(impl);
     JSValue returnValue = jsUndefined();

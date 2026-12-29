@@ -996,7 +996,9 @@ struct Message {
     if (found == std::end(all)) {
       found--;
       for (auto& entry : all) if (!entry.string && !entry.is_used_by_engine()) forget_long(*(found = &entry));
-      B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW)) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
+      // A rope that has just been flattened is a view of all of its owner.
+      B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
+      B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);

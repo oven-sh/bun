@@ -493,3 +493,19 @@ describe.concurrent.skipIf(!hasTier)("a search goes through the pieces of a rope
       ),
     );
 });
+
+test.skipIf(!hasTier)("the engine shares the text of a long repetition, as it does any other", async () => {
+  using directory = scratch();
+  const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+  await Bun.write(
+    source,
+    `import { readFileSync } from "node:fs"; import { serialize } from "node:v8";
+    serialize(Array.from({ length: 2000 }, () => "".padEnd(5e4, process.argv[2])));
+    console.log(/VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] >> 10);`,
+  );
+  const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, ...MODES.parts];
+  expect(await run(command, {}, 600)).toMatchObject({ code: 0 });
+  const peakWith = async (unit: string) => parseInt((await run([exe, unit])).out);
+  // A single character is written at once. Copies would take 100 MB.
+  expect((await peakWith("ab")) - (await peakWith("a"))).toBeLessThan(40);
+});

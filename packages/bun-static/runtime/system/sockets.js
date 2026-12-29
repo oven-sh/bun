@@ -5,7 +5,6 @@
 // - data(bytes), and drain() after a write that returned false.
 // - close(error) unless the caller has closed it. There is no error at the end of the input. One has a "code", and a "stage": lookup, connect, tls or transfer.
 // - delaysEnd(size), if it has that, before the end of the input. See channels.js.
-// - progress(), if it has that, when more of the output leaves.
 //
 // "tls" has Bun's options, or for most of them a "context" from contextFor. Only "rejectUnauthorized: false" turns verification off.
 // Verified connections with the same context and "sessionKey" resume each other's sessions, as in session_cache.rs.
@@ -103,6 +102,8 @@ class Connection {
   #earlySession;
   /** When it last got any further. */
   since = $prelude.clock(1);
+  /** When output that had to wait has last got further. The caller may set it for other output. */
+  sentAt = 0;
   /** Tries the next address, which a task or the timer would also do. */
   #next;
   /** Starts again. That is only done once, and before "open". */
@@ -256,7 +257,7 @@ class Connection {
     this.#lost += size;
   }
   onProgress() {
-    if (has(this.handlers, "progress")) this.handlers.progress();
+    this.sentAt = $prelude.clock(1);
   }
   delaysEnd(size) {
     return !!this.handlers.delaysEnd?.(size);

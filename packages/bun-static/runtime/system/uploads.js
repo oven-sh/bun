@@ -241,11 +241,11 @@ class Sink {
     if (!count || this.#reason) return 0;
     const { size, framing } = this.#load;
     if (framing && (this.#written += count) > size) return (this.#mismatch(), 0);
-    if (!this.#socket.unsent) this.#socket.onProgress();
     const hasRoom = this.#socket.write(
       joinBytes(framing && size === undefined ? [`${count.toString(16)}\r\n`, chunk, "\r\n"] : [chunk]),
     );
     this.wroteAt = $prelude.clock(1);
+    if (hasRoom || !this.isFull) this.#socket.sentAt = this.wroteAt;
     if ((this.isFull = !hasRoom)) this.onFull();
     if (this.blocked || (hasRoom && ++this.#writes % WRITES_PER_TURN)) return count;
     ({ promise: this.blocked, resolve: this.#unblock } = Promise.withResolvers());
@@ -264,6 +264,8 @@ class Sink {
     if (!framing) return (this.#socket.end(), this.#onEnd(!this.blocked));
     if (this.#written < size) return this.#mismatch();
     this.beforeEnd(this.#written);
+    // An exchange that dozes does not restart its timeout at the end.
+    if (!this.isFull) this.#socket.onProgress();
     this.#onEnd(size === undefined ? this.#socket.write(joinBytes(["0\r\n\r\n"])) : !this.blocked);
   }
   fail(error) {

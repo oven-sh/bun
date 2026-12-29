@@ -159,6 +159,8 @@ class Link {
   #until = Infinity;
   #alarm = Infinity;
   #timer;
+  /** The time that it was last allowed. That starts again whenever output leaves. */
+  #allowed = 0;
   /** The end of its rest by the wall clock. The other one misses the time in which the machine sleeps. */
   #lastDate = Infinity;
   /** Input and an end that have come during a blocking call, and those that would pass them. */
@@ -172,14 +174,7 @@ class Link {
       $prelude.soon(() => this.#hear(...this.#deferred.shift()));
     };
     const delaysEnd = size => !this.#deferred.length && (this.user ?? this.dozer?.exchange)?.delaysEnd?.(size);
-    const handlers = {
-      open: pass("open"),
-      data: pass("data"),
-      drain: pass("drain"),
-      close: pass("close"),
-      delaysEnd,
-      progress: () => (this.user ?? this.dozer?.exchange)?.noteProgress(),
-    };
+    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close"), delaysEnd };
     if (links.size >= CROWD && --untilCount <= 0) countNeglected();
     this.socket = connect(options, handlers, true);
     links.add(this);
@@ -200,16 +195,17 @@ class Link {
     return (hasDropped = true);
   }
   /** From now on. Zero is no limit. */
-  allow(time) {
-    this.#until = time ? $prelude.clock(1) + time : Infinity;
+  allow(time, left = time) {
+    this.#allowed = time;
+    this.#until = time ? $prelude.clock(1) + left : Infinity;
     if (this.#until >= this.#alarm) return;
     clearTimeout(this.#timer);
-    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), time), this.#until];
+    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), left), this.#until];
   }
   #checkTime() {
-    const left = this.#until - $prelude.clock(1);
+    const left = Math.max(this.#until, this.socket.sentAt + this.#allowed) - $prelude.clock(1);
     this.#alarm = Infinity;
-    if (left > 0) return this.allow(left);
+    if (left > 0) return this.allow(this.#allowed, left);
     this.lookAtDozer() || this.dozer?.exchange?.wake();
     this.user ? this.user.expire() : this.close();
   }
@@ -282,7 +278,7 @@ function preconnect(plan) {
     clearTimeout(timer);
     event === "open" ? link.rest(pool, pool.lifetime) : link.close();
   }
-  link.user = { hear: event => event === "drain" || hear(event), doze() {}, noteProgress() {} };
+  link.user = { hear: event => event === "drain" || hear(event), doze() {} };
   link.socket.expect(false);
 }
 
@@ -1504,10 +1500,6 @@ class Exchange {
   }
   watchTime() {
     if (this.link?.user === this && !this.isPaused) this.link.allow(this.plan.timeout);
-  }
-  /** A request is not idle while it is leaving, even if it dozes. */
-  noteProgress() {
-    if (!this.isSent && !this.isPaused) this.link?.allow(this.plan.timeout);
   }
   expire() {
     $sys.setContext(this.context);

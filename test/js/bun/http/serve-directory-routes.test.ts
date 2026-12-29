@@ -27,8 +27,8 @@ const canInjectOpenat2Error =
     stderr: "ignore",
   }).exitCode === 0;
 
-// `refuse(call, code)` makes the kernel fail the routes' `open` or `fstat` on this thread. The last filter wins.
-const refuseSyscalls = /* js */ `
+// `refuse(code)` makes the kernel fail the routes' `open` on this thread. The last filter wins.
+const refuseOpen = /* js */ `
   const { dlopen, ptr } = require("bun:ffi");
   const { errno } = require("node:os").constants;
   const fs = require("node:fs");
@@ -59,20 +59,17 @@ const refuseSyscalls = /* js */ `
     if (prctl(PR_SET_NO_NEW_PRIVS, 1n, 0n, 0n, 0n) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, BigInt(ptr(program)), 0n, 0n))
       process.exit(3);
   }
-  function refuse(call, code) {
-    const [openat, openat2, fstat] = process.arch === "x64" ? [257, 437, 5] : [56, 437, 80];
-    if (call === "fstat") return filter(fstat, 0, 64, code);
+  function refuse(code) {
+    const [openat, openat2] = process.arch === "x64" ? [257, 437] : [56, 437];
     filter(openat2, 0, 0, code);
     filter(openat, 2, fs.constants.O_NONBLOCK, code);
   }
-  // The routes get descriptors from 64 on. LeakSanitizer's symbolizer inherits the filter and needs lower ones.
-  while (fs.openSync("/dev/null") < 63);
 `;
 const refuseEnv = { ...bunEnv, LIBC: isLinux ? libcPathForDlopen() : "" };
 const canRefuseSyscalls =
   isLinux &&
   Bun.spawnSync({
-    cmd: [bunExe(), "-e", refuseSyscalls + `refuse("open", "EIO");`],
+    cmd: [bunExe(), "-e", refuseOpen + `refuse("EIO");`],
     env: refuseEnv,
     stdout: "ignore",
     stderr: "ignore",
@@ -289,17 +286,16 @@ describe("Bun.serve() directory routes", () => {
     });
   });
 
-  it("no name that a client can send reaches error()", async () => {
+  // Guards the list of errors that give a 500.
+  it("no name that a client can send gives a 500", async () => {
     using dir = tempDir("serve-dir-odd-names", { "a.txt": "a" });
-    const errors: string[] = [];
-    server = serve({ port: 0, routes: { "/*": { dir: String(dir) } }, error: e => void errors.push(e.message) });
+    server = serve({ port: 0, routes: { "/*": { dir: String(dir) } } });
 
     const names = [
       ...["a.txt/b", "a.txt.", "a.txt%20", "a.txt/..namedfork/rsrc", "%FF", "%ED%A0%80", "%01", "%3C", "%7C", "*"],
       ...["CON", "nul", "COM1", "LPT1", "CONIN$", "$MFT", "$Extend/x", Buffer.alloc(1000, "a").toString()],
     ];
     const answers = await Promise.all(names.flatMap(name => [raw(`/${name}`), raw(`/${name}/`)]));
-    expect(errors).toEqual([]);
     // Windows and macOS take some of these for other names of `a.txt`.
     expect(answers.map(it => it.status).filter(status => status !== 404 && (isLinux || status !== 200))).toEqual([]);
   });
@@ -309,8 +305,14 @@ describe("Bun.serve() directory routes", () => {
     const options = /* js */ `{
       port: 0,
       hostname: "127.0.0.1",
-      routes: { "/static/*": { dir: "public" }, "/file": Bun.file("public/a.txt") },
+      routes: {
+        "/static/*": { dir: "public" },
+        "/file": Bun.file("public/a.txt"),
+        "/gone": Bun.file("public/b.txt"),
+        "/folder": Bun.file("public/sub"),
+      },
       fetch: () => new Response("fallback"),
+      error: () => process.exit(2),
     }`;
     async function run(cmd: string[], env: Record<string, string | undefined>) {
       using dir = tempDir("serve-dir-open-fails", files);
@@ -318,157 +320,112 @@ describe("Bun.serve() directory routes", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       return { answers: stdout && JSON.parse(stdout), stderr, exitCode };
     }
+    const oneWarning = expect.stringMatching(
+      /^warn: Bun\.serve\(\) answered 500 because a route could not open its file: EMFILE: .*\r?\n$/,
+    );
 
-    // Windows has no limit on handles that a test can reach.
-    it.skipIf(isWindows)("logs the error and answers 500 when no descriptor is left", async () => {
+    it("answers 500 when no descriptor is left", async () => {
+      const expected = {
+        // On Windows a directory route uses handles, which this limit doesn't count.
+        ...(!isWindows && { "static/a.txt": "500 ", "static/b.txt": "500 " }),
+        file: "500 ",
+        gone: "200 fallback",
+        folder: "200 fallback",
+      };
       const script = /* js */ `
         const { closeSync, openSync } = require("node:fs");
+        const { devNull } = require("node:os");
         using server = Bun.serve(${options});
         const ask = path => fetch(server.url + path).then(async res => res.status + " " + (await res.text()));
         // Opens the connection that the next requests use.
         await ask("");
         const held = [];
-        const answers = [];
-        for (const path of ["static/a.txt", "file"]) {
+        const answers = {};
+        for (const path of ${JSON.stringify(Object.keys(expected))}) {
           try {
-            for (;;) held.push(openSync("/dev/null"));
+            for (;;) held.push(openSync(devNull));
           } catch {}
-          answers.push(await ask(path));
+          answers[path] = await ask(path);
         }
         held.forEach(closeSync);
-        answers.push(await ask("static/a.txt"), await ask("file"));
-        console.log(JSON.stringify(answers));
+        console.log(JSON.stringify([answers, await ask("static/a.txt"), await ask("file")]));
       `;
-      const cmd = ["/bin/sh", "-c", 'ulimit -n 256 && exec "$0" -e "$1"', bunExe(), script];
-      const { answers, stderr, exitCode } = await run(cmd, bunEnv);
-      expect(answers, stderr).toEqual([...Array(2).fill("500 Something went wrong!"), "200 ", "200 "]);
-      expect(stderr.split("\n").filter(line => line.startsWith("EMFILE"))).toEqual([
-        "EMFILE: too many open files, open 'public/a.txt'",
-        "EMFILE: too many open files, open 'public/a.txt'",
-      ]);
-      expect(exitCode).toBe(1);
+      const lowLimit = isWindows ? [] : ["/bin/sh", "-c", 'ulimit -n 256 && exec "$@"', "sh"];
+      expect(await run([...lowLimit, bunExe(), "-e", script], bunEnv)).toEqual({
+        answers: [expected, "200 ", "200 "],
+        stderr: oneWarning,
+        exitCode: 0,
+      });
     });
 
-    it.skipIf(!canRefuseSyscalls).each(["open", "fstat"])("calls error() for a system error in %s", async call => {
-      const failures = ["EMFILE", "ENFILE", "ENOMEM", "EIO", "ESTALE", "ENOTCONN", "ETIMEDOUT"];
-      const misses = ["ENOENT", "EACCES", "ENXIO", "EBUSY", "EPERM"];
+    it.skipIf(!canRefuseSyscalls)("answers 500 only for a lack of resources", async () => {
+      const failures = ["EMFILE", "ENFILE", "ENOMEM"];
+      // A FUSE mount can answer a name that it doesn't like with `EIO`.
+      const misses = ["ENOENT", "EACCES", "EIO", "ESTALE", "ENOTCONN", "ETIMEDOUT", "ENXIO", "EBUSY", "EPERM"];
       // After `EPERM`, the directory route does without `openat2`.
       const codes = [...failures, ...misses, ...failures];
       const script = /* js */ `
-        ${refuseSyscalls}
-        using server = Bun.serve({ ...${options}, error: error => new Response(error.code, { status: 503 }) });
+        ${refuseOpen}
+        using server = Bun.serve(${options});
         const ask = path => fetch(server.url + path).then(async res => res.status + " " + (await res.text()));
         const answers = [];
         for (const code of ${JSON.stringify(codes)}) {
-          refuse(${JSON.stringify(call)}, code);
+          refuse(code);
           answers.push([code, await ask("static/a.txt"), await ask("file")]);
         }
         console.log(JSON.stringify(answers));
       `;
-      const { answers, stderr, exitCode } = await run([bunExe(), "-e", script], refuseEnv);
-      expect(answers, stderr).toEqual(
-        codes.map(code =>
-          misses.includes(code) ? [code, "404 ", "200 fallback"] : [code, "503 " + code, "503 " + code],
-        ),
-      );
-      expect(exitCode).toBe(0);
+      expect(await run([bunExe(), "-e", script], refuseEnv)).toEqual({
+        answers: codes.map(code => (misses.includes(code) ? [code, "404 ", "200 fallback"] : [code, "500 ", "500 "])),
+        stderr: oneWarning,
+        exitCode: 0,
+      });
+    });
+
+    it.skipIf(!canRefuseSyscalls)("answers 500 if there is no memory to look for the file either", async () => {
+      const script = /* js */ `
+        ${refuseOpen}
+        using server = Bun.serve(${options});
+        const ask = path => fetch(server.url + path).then(res => res.status);
+        await ask("");
+        refuse("EMFILE");
+        const [newfstatat, statx] = process.arch === "x64" ? [262, 332] : [79, 291];
+        for (const nr of [newfstatat, statx]) filter(nr, 0, -100 >>> 0, "ENOMEM");
+        console.log(await ask("gone"));
+      `;
+      // LeakSanitizer needs `stat` to find its symbolizer.
+      const env = { ...refuseEnv, ...straceEnv };
+      expect(await run([bunExe(), "-e", script], env)).toEqual({ answers: 500, stderr: oneWarning, exitCode: 0 });
     });
 
     it.skipIf(!canRefuseSyscalls).each([
-      ["http", "open", undefined],
-      ["https", "fstat", "http1.1"],
-      ["https", "open", "http2"],
-      ["https", "fstat", "http3"],
-    ])("sends what error() returns over %s after %s, protocol: %p", async (scheme, call, protocol) => {
+      ["http", undefined],
+      ["https", "http1.1"],
+      ["https", "http2"],
+      ["https", "http3"],
+    ])("answers 500 over %s, protocol: %p", async (scheme, protocol) => {
       const script = /* js */ `
-        ${refuseSyscalls}
+        ${refuseOpen}
         using server = Bun.serve({
           ...${options},
           ...${JSON.stringify(scheme === "https" ? { tls, http2: true, http3: true } : {})},
-          async error(error) {
-            const seen = error.message + ", pending: " + this.pendingRequests;
-            await new Promise(setImmediate);
-            return new Response("body", { status: 503, headers: { seen } });
-          },
         });
-        refuse(${JSON.stringify(call)}, "EIO");
+        refuse("EMFILE");
         const answers = [];
         for (const path of ["static/", "static/sub/", "static/a.txt", "file"]) {
           for (const [method, body] of [["GET"], ["HEAD"], ["POST", "unread"]]) {
             const init = { method, body, protocol: ${JSON.stringify(protocol)}, tls: { rejectUnauthorized: false } };
             const res = await fetch(server.url + path, init);
-            answers.push([res.status, res.headers.get("seen"), await res.text()]);
+            answers.push(res.status + " " + (await res.text()));
           }
         }
-        console.log(JSON.stringify(answers));
-      `;
-      const { answers, stderr, exitCode } = await run([bunExe(), "-e", script], refuseEnv);
-      expect(answers, stderr).toEqual(
-        ["public/index.html", "public/sub/index.html", "public/a.txt", "public/a.txt"].flatMap(path =>
-          ["body", "", "body"].map(body => [503, `EIO: i/o error, ${call} '${path}', pending: 1`, body]),
-        ),
-      );
-      expect(exitCode).toBe(0);
-    });
-
-    it.skipIf(!canRefuseSyscalls).each([false, true])("encodes the name, development: %p", async development => {
-      const script = /* js */ `
-        ${refuseSyscalls}
-        using server = Bun.serve({ ...${options}, development: ${development} });
-        refuse("open", "EIO");
-        const res = await fetch(server.url + "static/%3Cb%3E/%1B%22'%C3%A9@2x.png");
-        console.log(JSON.stringify([res.status, res.headers.get("content-type")]));
-      `;
-      const { answers, stderr, exitCode } = await run([bunExe(), "-e", script], refuseEnv);
-      expect(answers, stderr).toEqual([500, development ? "text/html;charset=utf-8" : "text/plain"]);
-      expect(stderr).toContain(`EIO: i/o error, open 'public/%3Cb%3E/%1B%22%27%C3%A9@2x.png'`);
-      expect(exitCode).toBe(1);
-    });
-
-    it.skipIf(!canRefuseSyscalls)("runs error() to its end in the server's module graph", async () => {
-      const script = /* js */ `
-        ${refuseSyscalls}
-        using graph = new Bun.ModuleGraph();
-        const opened = Promise.withResolvers();
-        const seen = [];
-        const server = graph.run(Bun.serve, {
-          ...${options},
-          fetch: (req, server) => void server.upgrade(req),
-          websocket: { open: opened.resolve, message() {}, close: () => void seen.push("close") },
-          error() {
-            queueMicrotask(() => seen.push("microtask"));
-            socket.close();
-            seen.push("error");
-            return new Response((async function* () { yield String(Bun.ModuleGraph.current === graph); })());
-          },
-        });
-        new WebSocket(server.url);
-        const socket = await opened.promise;
-        refuse("open", "EIO");
-        const inGraph = await (await fetch(server.url + "static/a.txt")).text();
-        console.log(JSON.stringify({ seen, inGraph }));
+        console.log(JSON.stringify([answers, server.pendingRequests]));
       `;
       expect(await run([bunExe(), "-e", script], refuseEnv)).toEqual({
-        answers: { seen: ["close", "error", "microtask"], inGraph: "true" },
-        stderr: "",
+        answers: [Array(12).fill("500 "), 0],
+        stderr: oneWarning,
         exitCode: 0,
       });
-    });
-
-    it.skipIf(!canRefuseSyscalls)("answers 503 in a worker that is exiting", async () => {
-      const worker = /* js */ `
-        ${refuseSyscalls}
-        const exit = () => (refuse("open", "EIO"), process.exit());
-        postMessage(Bun.serve({ ...${options}, fetch: exit }).port);
-      `;
-      const script = /* js */ `
-        const worker = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(worker)}])));
-        const { data: port } = await new Promise(resolve => (worker.onmessage = resolve));
-        const socket = require("node:net").connect(port, "127.0.0.1");
-        socket.write("GET /exit HTTP/1.1\\r\\nHost: a\\r\\n\\r\\nGET /static/a.txt HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
-        console.log((await Array.fromAsync(socket)).join("").split("HTTP/1.1 ").at(-1).slice(0, 3));
-      `;
-      expect(await run([bunExe(), "-e", script], refuseEnv)).toEqual({ answers: 503, stderr: "", exitCode: 0 });
     });
   });
 

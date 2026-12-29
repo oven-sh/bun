@@ -220,7 +220,7 @@ class Channel {
   /** As us_internal_dispatch_ready_poll, so that the same input leaves the connections of a server in the same states. */
   #onEventsOfClient(events) {
     if (events & FAILED) {
-      while (this.fd >= 0) (this.#onReset(), $prelude.runJobs());
+      while (this.fd >= 0) ($sys.setContext(this.watch.context), this.#onReset(), $prelude.runJobs());
       return;
     }
     const status = events !== READABLE && this.unsent && this.#flush(true);

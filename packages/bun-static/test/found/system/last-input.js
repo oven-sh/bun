@@ -1,4 +1,5 @@
 // A client sends something and leaves while the server still has output for it. That output fails, but the input arrives.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -46,7 +47,22 @@ async function webSocket(sendsAgain) {
   if (sendsAgain) socket.send("more");
 }
 
+/** The input and the reset come in one event. The store that a listener enters ends with that listener. */
+async function enterStore(storeOfServer) {
+  const storage = new AsyncLocalStorage();
+  const listen = () => net.createServer().listen(0, "127.0.0.1").unref();
+  const server = storeOfServer ? storage.run(storeOfServer, listen) : listen();
+  await once(server, "listening");
+  const client = net.connect(server.address().port, "127.0.0.1");
+  const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+  for (const event of ["data", "error", "close"]) socket.on(event, () => console.log(event, storage.getStore()));
+  socket.on("data", () => storage.enterWith("entered"));
+  (client.write("bye"), client.resetAndDestroy());
+}
+
 const cases = {
+  entersStore: () => enterStore(),
+  entersAnotherStore: () => enterStore("server"),
   plain: () => plain({}),
   halfOpen: () => plain({ allowHalfOpen: true }),
   pausedByIt: () => plain({}, socket => socket.pause()),

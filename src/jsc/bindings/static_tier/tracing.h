@@ -1609,8 +1609,6 @@ RARE void count_outside(Usage& usage, i64 newcomers) {
   usage.live += marked_outside, usage.used += marked_outside, usage.newcomers += newcomers;
 }
 
-// The next collection is of that kind once this many bytes are marked.
-static i64 full_at = -1, complete_at = 64 << 20;
 // Of the last full collection, and what may still be spent on those for "settle" before one of them is full.
 static i64 full_work, settling_work;
 // What a large program makes while it starts mostly stays. The collections of the build are not timed.

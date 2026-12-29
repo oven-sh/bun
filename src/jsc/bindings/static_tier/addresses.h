@@ -128,11 +128,18 @@ RARE void collect_for_room(u32 extent) {
 }
 // Where this heap lacks pages, and before a full collection. It may only have a few megabytes left to go round, since it cannot get back all that it has vacated.
 RARE B gets_pages_from_young(u64 bytes) {
-  // Old garbage may free much more.
-  NO_ROOT u32 tries;
   if ((u64)__builtin_frame_address(0) >= HEAP || is_in_malloc || is_collecting || !is_connected() || has_finished) return false;
-  if (marking_work() < i64_max(16 << 20, 16 * bytes) || !(++tries % 64) || !suffices_to_collect_both(room_under_limit())) return false;
-  return collect_for_room(0), !lacks_pages_for(bytes);
+  if (marking_work() < i64_max(16 << 20, 16 * bytes) || !suffices_to_collect_both(room_under_limit() + needed_for_bits())) return false;
+  // A collection of this heap alone keeps all that the engine has had, so the room that it leaves is no reason for a full one.
+  NO_ROOT B is_full_next;
+  if (full_at < 0 && !is_full_next) full_at = INT64_MAX;
+  if (collect_for_room(0), is_full_next = full_at < 0; lacks_pages_for(bytes)) return false;
+  if (NO_ROOT u32 tries; ++tries % 64) return true;
+  // Old garbage may free much more.
+  auto frees_more = [bytes, used = state.used_pages] { return collect(AMID_OBJECT | FULLY), state.used_pages + 4 * bytes / PAGE < used; };
+  // With room for only a few cells, nearly each would take a collection.
+  if (!unless_in_vain(frees_more) && idle_bytes() < HUGE_PAGE && lacks_pages_for(MB) && room_under_limit() > LEAST_LEFT + 2 * (i64)HUGE_PAGE) maps_pages_if_needed(MB / PAGE);
+  return !lacks_pages_for(bytes);
 }
 // Before a long string crosses from the engine. It only says so once, since malloc may have room by now that it cannot unmap.
 RARE B cannot_return_room(void) {

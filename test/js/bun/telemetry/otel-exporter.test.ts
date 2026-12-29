@@ -414,6 +414,22 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each<[string, () => string, number]>([
+    ["a date to come parks the batch", () => new Date(Date.now() + 100_000).toUTCString(), 1],
+    ["a date that has passed is no request to wait", () => new Date(Date.now() - 100_000).toUTCString(), 5],
+    ["neither is what is no date", () => "soon", 5],
+  ])("Retry-After: %s", async (_, value, attempts) => {
+    using c = collector(() => new Response(null, { status: 503, headers: { "retry-after": value() } }));
+    const { stdout, exitCode } = await run(
+      `Bun.otel.start({ instrumentations: [], exporters: [process.env.URL] });
+       Bun.otel.span("s", () => {});
+       await Bun.otel.forceFlush();
+       console.log(await (await fetch(process.env.URL)).json());`,
+      { URL: c.url },
+    );
+    expect({ stdout, exitCode }).toEqual({ stdout: attempts + "\n", exitCode: 0 });
+  });
+
   test("forceFlush() neither overrides Retry-After nor waits for it, and waits for the other exporters", async () => {
     using c = collector(() => new Response(null, { status: 429, headers: { "retry-after": "100" } }));
     const { stdout, exitCode } = await run(
@@ -1520,22 +1536,28 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(result).toEqual({ stdout: "main\nworker\n", stderr: "", exitCode: 0 });
   });
 
-  test("a node:worker_threads worker that throws has exported by the time its parent hears of it", async () => {
+  test.each([
+    ["node:worker_threads", `new threads.Worker(__filename).on("error", heard)`],
+    ["web", `Object.assign(new Worker(__filename), { onerror: heard })`],
+  ])("a %s worker that throws has exported by the time its parent hears of it", async (_, start) => {
     const result = await run(
-      `const { Worker, isMainThread, workerData } = require("node:worker_threads");
-       if (isMainThread) {
+      `const threads = require("node:worker_threads");
+       if (threads.isMainThread) {
          const shared = new Int32Array(new SharedArrayBuffer(8));
-         new Worker(__filename, { workerData: shared }).on("error", () => {
+         const heard = () => {
            console.log(Atomics.load(shared, 0));
            Atomics.store(shared, 1, 1);
            Atomics.notify(shared, 1);
-         });
+         };
+         ${start}.postMessage(shared);
        } else {
-         // Time for the error to overtake the export, if it can.
-         const exportSlowly = () => { Atomics.wait(workerData, 1, 0, 100); Atomics.store(workerData, 0, 1); };
-         Bun.otel.start({ exporters: [{ export: exportSlowly }] });
-         Bun.otel.span("worker", () => {});
-         throw new Error("thrown");
+         threads.parentPort.once("message", shared => {
+           // Time for the error to overtake the export, if it can.
+           const exportSlowly = () => { Atomics.wait(shared, 1, 0, 100); Atomics.store(shared, 0, 1); };
+           Bun.otel.start({ exporters: [{ export: exportSlowly }] });
+           Bun.otel.span("worker", () => {});
+           throw new Error("thrown");
+         });
        }`,
     );
     expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });

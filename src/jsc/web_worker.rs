@@ -1137,6 +1137,9 @@ fn on_unhandled_rejection(
     let after_exit = if matches!(worker.options.kind, WorkerKind::Node) {
         Some(report)
     } else {
+        virtual_machine::flush_telemetry(
+            virtual_machine::TelemetryFlush::WhileFunctionsCanBeCalled,
+        );
         worker.mailbox.report(report);
         None
     };

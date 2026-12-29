@@ -2482,8 +2482,8 @@ pub enum TelemetryFlush {
     AtExit,
     /// The process is replaced or kills itself, from any thread. A collector that is down must not hold it up.
     WithoutExit,
-    /// `bun test --isolate`, while the file's functions can still be called.
-    AtEndOfTestFile,
+    /// To the exporters of this thread's VM that are functions. It runs more script.
+    WhileFunctionsCanBeCalled,
 }
 
 /// Exports the OpenTelemetry spans that have ended.
@@ -5347,7 +5347,7 @@ impl VirtualMachine {
     /// outgoing global) before the blind socket-group close below.
     pub fn swap_global_for_test_isolation(&self) {
         debug_assert!(self.test_isolation_enabled.get());
-        flush_telemetry(TelemetryFlush::AtEndOfTestFile);
+        flush_telemetry(TelemetryFlush::WhileFunctionsCanBeCalled);
         // Only the file's graph and its context are torn down. The global object is kept.
         let shares_global = self.test_isolation_state.shares_global.get();
 

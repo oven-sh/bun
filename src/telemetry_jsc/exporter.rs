@@ -104,13 +104,21 @@ impl fmt::Display for SendError {
     }
 }
 
+fn seconds_to_wait(retry_after: &[u8]) -> Option<u32> {
+    let value = retry_after.trim_ascii();
+    (bun_core::fmt::parse_unsigned::<u32>(value, 10).ok()).or_else(|| {
+        let at = bun_core::wtf::parse_date(value).ok()?;
+        let left = at - bun_core::time::milli_timestamp() as f64;
+        (left > 0.0).then(|| (left / 1000.0).ceil() as u32)
+    })
+}
+
 fn check_response(response: &HTTPResponseMetadata, body: &[u8]) -> Result<(), SendError> {
     let code = response.status_code();
     if !(200..300).contains(&code) {
         return Err(SendError::Status {
             code,
-            retry_after_seconds: (response.header(b"retry-after"))
-                .and_then(|v| bun_core::fmt::parse_unsigned::<u32>(v.trim_ascii(), 10).ok()),
+            retry_after_seconds: response.header(b"retry-after").and_then(seconds_to_wait),
         });
     }
     match bun_telemetry_cold::decode::partial_success(body) {

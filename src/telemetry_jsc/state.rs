@@ -401,14 +401,16 @@ fn flush_configured(when: Flush) {
             processor::global().flush_blocking(Duration::from_secs(1), &is_http_thread_stuck);
             wait_for_warnings();
         }
-        (Flush::AtEndOfTestFile, Some(state)) if !state.js_exporters.borrow().is_empty() => {
+        (Flush::WhileFunctionsCanBeCalled, Some(state))
+            if !state.js_exporters.borrow().is_empty() =>
+        {
             processor::global().flush_for_owner(state.owner_key());
         }
         (Flush::BeforeScriptStops, Some(state)) if !state.js_exporters.borrow().is_empty() => {
             state.vm.flush_writes_at_exit();
             state.exit();
         }
-        (Flush::AtEndOfTestFile | Flush::BeforeScriptStops, _) => {}
+        (Flush::WhileFunctionsCanBeCalled | Flush::BeforeScriptStops, _) => {}
         (Flush::AtExit, Some(state)) => state.exit(),
         // Only workers have traced.
         (Flush::AtExit, None) => {

@@ -430,7 +430,9 @@ impl<'h> How<'h> {
         };
         // Our parser goes by the name for declaration files, and for oxc's source type.
         let name: &[u8] = match (script_kind, is_script) {
-            _ if is_read_by_oxfmt => self.path,
+            _ if is_read_by_oxfmt && self.range.is_none_or(|it| it.kind == RangeKind::LikeFile) => {
+                self.path
+            }
             (None, false) => b"a.d.mts",
             (None, true) => b"a.d.cts",
             (Some(_), false) => b"a.mts",

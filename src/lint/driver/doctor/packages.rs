@@ -51,10 +51,13 @@ pub(crate) fn is_for_linting(name: &[u8]) -> bool {
 
 /// Same for Prettier and oxfmt.
 pub(crate) fn is_for_formatting(name: &[u8]) -> bool {
-    let families: [&[u8]; 2] = [b"prettier-plugin", b"prettier-config"];
     matches!(name, b"prettier" | b"oxfmt")
-        || name.starts_with(b"@prettier/plugin-")
-        || families.iter().any(|it| is_in_family(name, it))
+        || is_prettier_plugin(name)
+        || is_in_family(name, b"prettier-config")
+}
+
+pub(crate) fn is_prettier_plugin(name: &[u8]) -> bool {
+    name.starts_with(b"@prettier/plugin-") || is_in_family(name, b"prettier-plugin")
 }
 
 /// Why a package has to stay installed.

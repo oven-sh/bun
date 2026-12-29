@@ -329,6 +329,7 @@ Still needed:   prettier, prettier-plugin-astro, prettier-plugin-packagejson, pr
     [[`file:///node_modules/${own}/index.js`], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], [sorter, sql]],
     [["./a.md"], [], [], 0, {}, ["prettier"], []],
     [["./a.md"], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], []],
+    [["a.md"], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], []],
     [[own, sorter], [own, sorter], [], 0, {}, ["prettier"], [sql]],
     [[own], ["prettier", own], ["--allow-unsupported"], 5, {}, [], ["prettier", sorter, sql]],
   ])("%j in the config, %j installed, %j", async (listed, names, flags, ...expected) => {
@@ -429,6 +430,19 @@ Still needed:   prettier, prettier-plugin-css-order (the skipped files need them
 Not checked:    other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
+  });
+
+  test("a local plugin only keeps Prettier and other plugins", async () => {
+    const { stdout } = await doctor(
+      {
+        ...installed("prettier"),
+        "package.json": dependencies("oxfmt", "prettier", "prettier-config-a", "prettier-plugin-a"),
+        ".prettierrc.json": '{ "plugins": ["./a.js"] }',
+        "a.js": "",
+      },
+      ["-f", "json"],
+    );
+    expect(JSON.parse(stdout).packages.removable).toEqual(["oxfmt", "prettier-config-a"]);
   });
 
   test("packages that a JavaScript config file imports are still needed", async () => {

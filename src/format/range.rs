@@ -42,7 +42,7 @@ pub struct ParseRange {
     pub is_in_generator: bool,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum RangeKind {
     LikeFile,
     /// For a part of an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.

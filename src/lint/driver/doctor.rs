@@ -20,7 +20,7 @@ use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
-pub(crate) use packages::{Need, Packages, is_for_formatting};
+pub(crate) use packages::{Need, Packages, is_for_formatting, is_prettier_plugin};
 use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;

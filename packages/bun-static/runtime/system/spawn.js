@@ -347,7 +347,7 @@ Object.defineProperty(Subprocess.prototype[Symbol.asyncDispose], "displayName", 
 function spawnWith(first, options, stdio, members) {
   const changed = { ...options, terminal: undefined, stdio };
   const child = Array.isArray(first) ? spawn(first, changed) : spawn(changed);
-  for (const key in members)
+  for (const key of Object.keys(members))
     Object.defineProperty(child, key, { __proto__: null, value: members[key], configurable: true });
   return child;
 }

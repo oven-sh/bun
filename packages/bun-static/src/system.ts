@@ -6,6 +6,7 @@ import { isBuiltin } from "node:module";
 import { basename, join } from "node:path";
 import { withImportedConstants, withPlainConstants } from "./constants";
 import { product } from "./dist";
+import { FILES_WITHOUT_ADDED_NAMES } from "./frames";
 import { ownFile } from "./home";
 import {
   callForError,
@@ -164,6 +165,13 @@ function narrow(code: string) {
   return Buffer.from(escaped, "latin1").toString("latin1");
 }
 
+/** For "isAddedName" of open/replaced.js. As text, the names would count as spelled by each program. */
+function hashesOfNames(code: string) {
+  const hashOf = (name: string) => [...name].reduce((hash, c) => (hash * 61 + c.charCodeAt(0)) % 16777213, 0);
+  const names = new Set(code.match(/(?<=[."])[a-z]\w*|\b[a-z]\w*(?=[:,\n]| [=}])/gi));
+  return Array.from(names, name => hashOf(name).toString(16).padStart(6, "0")).join("");
+}
+
 function catalogOfSources(shares?: boolean): Catalog {
   const names = readdirSync(DIRECTORY).sort();
   const areas: Area[] = names.filter(name => name.endsWith(".build.ts")).map(name => require(join(DIRECTORY, name)));
@@ -176,6 +184,9 @@ function catalogOfSources(shares?: boolean): Catalog {
     if (pattern) spelled.set(id, pattern);
     own.set(id, transpiler.transformSync(code));
   }
+  data.hashesOfNames = hashesOfNames(
+    Array.from(FILES_WITHOUT_ADDED_NAMES, file => own.get("./" + basename(file))).join(),
+  );
   const tops = [...own.keys()].filter(id => id.endsWith(".top"));
   const top = tops.map(id => own.get(id)).join("");
   const shared = new Set([...top.match(/(?<=^(function|var) )\$\w+/gm)!, "$supplierOf", "$optional", "$endOfOwnFiles"]);

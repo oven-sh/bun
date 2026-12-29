@@ -436,7 +436,7 @@ function parsed(parse, args) {
 }
 
 const binding = { Stats, Dirent };
-for (const key in OPERATIONS) {
+for (const key of Object.keys(OPERATIONS)) {
   const [parse, name] = [OPERATIONS[key], key.endsWith("v") ? key.slice(0, -1) : key];
   binding[key] = (...args) => {
     const call = parsed(parse, args);

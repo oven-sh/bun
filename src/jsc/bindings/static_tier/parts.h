@@ -480,6 +480,7 @@ OUTLINE V look_up(V v, Key key) {
     if ((n = find_own(o, key)) >= 0) break;
   }
   if (o && PROPERTIES(shape_of(o))[n].flags & ACCESSOR) return HOLE;
+  if (is_addition(o, key)) return HOLE;
   return remember_read(start, key, o, n, false), o ? +SLOT(body_of(o), n) : 0;
 }
 // "v" is a reference.

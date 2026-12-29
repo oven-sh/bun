@@ -62,6 +62,7 @@ static Inherited inherited_by(const Shape* s, Key key, R expected = 0) {
   if (!is_of_struct(s) || !is_atom(key) || is_replaced(R_P(structs[s->declared].proto), key)) return {};
   for (P o = R_P(structs[s->declared].proto); o; o = R_P(body_of(o)->proto))
     if (i64 n = find_atom(shape_of(o), key); n >= 0) {
+      if (is_addition(o, key)) return {};
       u32 flags = PROPERTIES(shape_of(o))[n].flags;
       V f = flags & ACCESSOR ? +ELEMENT(V_P(SLOT(body_of(o), n)), 0) : +SLOT(body_of(o), n);
       return !f || (f != expected && !has_tag(f, FUNCTION_TAG, FUNCTION_TAG)) ? Inherited {} : Inherited { flags & ACCESSOR ? CLAIMS_GETTER : CLAIMS_METHOD, !flags, f };

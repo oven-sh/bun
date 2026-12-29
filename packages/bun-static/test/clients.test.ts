@@ -82,6 +82,44 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
     await program.compare([server.url.href]);
   });
 
+  test.each([
+    ["values", "add(key, { value, writable: true })"],
+    ["constants", "add(key, { value })"],
+    ["accessors", "add(key, { get: () => value, set() {} })"],
+  ])("names that are added to Object.prototype are not those of native code, %s", async (_, addition) => {
+    using secure = secureServer();
+    using plain = rawServer(() => ok("direct"));
+    using program = await built(`const [secure, plain] = process.argv.slice(2);
+      const ca = await Bun.file("ca.pem").text();
+      const add = (key, d) => Object.defineProperty(Object.getPrototypeOf({}), key, d);
+      const show = async f => console.log((await outcome(f)).replace(/^[0-9]+$/, "answered"));
+      async function use() {
+        for (let n = 0; n < 2; n++) {
+          const o = { pool: n };
+          console.log(JSON.stringify([o.tls, o.proxy, o.unix, "tls" in o, process.env.http_proxy, process.env["http_" + "proxy".slice(n)]]));
+          await show(() => fetch(secure));
+          await show(() => fetch(secure, { tls: { ca } }));
+          await show(() => fetch(plain));
+          await show(() => new Bun.FetchSession().fetch(plain));
+        }
+      }
+      await use();
+      const added = { tls: { ca }, proxy: plain, unix: "missing", http_proxy: "http://127.0.0.1:1", headers: { a: "b" },
+        checkServerIdentity: () => new Error(), sessionKey: "key", encoding: "gzip" };
+      for (const [key, value] of Object.entries(added)) (${addition}, await use());`);
+    await program.compare([secure.url.href, `http://127.0.0.1:${plain.port}/`]);
+  });
+
+  test("a module that is imported does not see the names that are added later", async () => {
+    using direct = rawServer(() => ok("direct"));
+    using proxy = rawServer(() => ok("proxy"));
+    using program = await built(`import http from "node:http";
+      Object.defineProperty(Object.getPrototypeOf({}), process.argv[3], { value: "1" });
+      http.get(process.argv[2], response => response.on("data", text => (console.log("" + text), process.exit())));`);
+    const [url, http_proxy] = [direct, proxy].map(({ port }) => `http://127.0.0.1:${port}/`);
+    expect(await program.compare([url, "NODE_USE_ENV_PROXY"], { http_proxy })).toBe("direct\n");
+  });
+
   test("a session keeps the files that it was made with", async () => {
     using server = secureServer();
     using program = await built(`import fs from "node:fs";

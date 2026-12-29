@@ -308,6 +308,10 @@ static B dyn_is_for_library(void);
 INLINE B is_unseen_element(P start, Key key, P holder) {
   return UNLIKELY(key & 1) && holder && holder != start && is_list(start) && shape_of(holder)->flags & BUILTIN && dyn_is_for_library();
 }
+// See replaced.h too.
+static B is_added_name(Key), ignores_added_names(void);
+static V get_added(P start, Key, u32 n, V receiver, Site*);
+INLINE B is_addition(P holder, Key key) { return UNLIKELY(replaced_members) && holder == R_P(REALM->object) && is_added_name(key); }
 INLINE B is_replaced(P start, Key key) { return UNLIKELY(replaced_members) && find_replaced(start, key).holder; }
 // The layout of a new promise, while that is known to inherit the original "then" and "constructor". See "are_promises_plain".
 constexpr u64 NO_LAYOUT = ~0ul;
@@ -1495,7 +1499,7 @@ RARE Address copy_of_method(P holder, u32 n) {
 }
 static void remember_read(P start, Key key, P holder, u32 n, B is_accessor) {
   if (UNLIKELY(key == REALM->has_instance_key) && may_mislead_instanceof(shape_of(start))) return;
-  if ((is_accessor && is_packed(holder)) || is_replaced(start, key) || !is_cacheable(start, key)) return;
+  if ((is_accessor && is_packed(holder)) || is_replaced(start, key) || is_addition(holder, key) || !is_cacheable(start, key)) return;
   Address copy = 0;
   if (holder && holder != start && body_of(holder)->slots + 8 * n >= UPPER && !(copy = copy_of_method(holder, n))) return;
   watch_up_to(start, holder);
@@ -1541,6 +1545,7 @@ OUTLINE V get_slowly(P start, Key key, V receiver, Site* site = 0) {
     if ((n = find_own(o, key)) >= 0) break;
   }
   if (is_unseen_element(start, key, o) && key_index(key) >= LEN(start)) return 0;
+  if (is_addition(o, key)) return get_added(start, key, n, receiver, site);
   B is_accessor = o && PROPERTIES(shape_of(o))[n].flags & ACCESSOR;
   remember_read(start, key, o, n, is_accessor);
   return !o ? 0 : is_accessor ? call_getter(SLOT(body_of(o), n), receiver) : SLOT(body_of(o), n);
@@ -1642,7 +1647,8 @@ INLINE V get_by_text(P o, P name, auto with_atom) {
   if (i64 n = find_heap_key(SHAPE(b), name); n >= 0) return plain_value(b, n);
   Key key = key_of(P_V(name));
   if (is_atom(key)) return with_atom(key);
-  return get_unremembered(key & 1 || SHAPE(b)->flags & EXOTIC ? o : R_P(b->proto), key);
+  V found = get_unremembered(key & 1 || SHAPE(b)->flags & EXOTIC ? o : R_P(b->proto), key);
+  return found && is_addition(R_P(REALM->object), key) ? HOLE : found;
 }
 OUTLINE V get_by_text(P o, P name) { return get_by_text(o, name, [=](Key key) { return recall((Body*)(o + 4), key); }); }
 // As in a for...in. Or a hole.
@@ -1794,6 +1800,8 @@ OUTLINE void set_unless_length(V v, Key key, V value, B defines) {
   for (; o && (flags = own_flags(o, key)) < 0; o = defines ? 0 : R_P(body_of(o)->proto))
     if (!hidden && (shape_of(o)->flags & EXOTIC || is_typed_index(o, key))) return leave();
   if (is_unseen_element(start, key, o)) o = 0, flags = -1;
+  // With no memo, which would hold for the program too.
+  if (flags & (ACCESSOR | READ_ONLY) && is_addition(o, key) && !(SHAPE(b)->flags & CLOSED) && ignores_added_names()) return (void)put_own(start, key, value, 0);
   if (o && flags & ACCESSOR && !defines) {
     i64 n = find_own(o, key);
     V set = ELEMENT(V_P(SLOT(body_of(o), n)), 1);

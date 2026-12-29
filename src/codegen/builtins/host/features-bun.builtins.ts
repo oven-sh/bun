@@ -537,7 +537,8 @@ export default b.declarations(
       "Serve",
       "Cookie",
       "Buffer",
-      "BunInfo",
+      // ServerConfig::from_js reads `development` with ToBoolean, unless it is an object.
+      { feature: "BunInfo", when: b.whenPropertyOfOperandMayBeTruthy("options", "development") },
       ...usesWhenOptionsHave(serverTlsOptions, "TlsSockets", "Tls"),
       ...usesWhenOptionsHave(["http2", "http3"], "ServeHttp2"),
       ...usesWhenOptionsHave(["http3"], "Http3"),

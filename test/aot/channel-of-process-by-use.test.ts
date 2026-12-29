@@ -90,3 +90,57 @@ test("a listener added through a value that the compiler can't follow leaves the
     exitCode: 1,
   });
 }, 120_000);
+
+// The channel's JavaScript hangs on the `ipc` option of Bun.spawn. The compiler does not follow what require() answers: it reads the
+// option where the text of the call shows it, and takes it for written where nothing shows the options.
+test.concurrent.each([
+  ["direct", "", "Bun.spawn"],
+  ["require", "", `require("bun").spawn`],
+  ["a-pattern-off-require", `const { spawn } = require("bun");`, "spawn"],
+])(
+  "the channel works in a parent that calls Bun.spawn with `ipc`: %s",
+  async (name, declares, spawn) => {
+    using dir = tempDir(`channel-of-parent-${name}`, {
+      "parent.js": `
+${declares}
+const child = ${spawn}({
+  cmd: [process.argv[2], process.argv[3]],
+  stdio: ["ignore", "inherit", "inherit"],
+  ipc(message) {
+    console.log("parent got", message.text);
+    child.kill();
+  },
+});
+child.send({ text: "hello" });
+await child.exited;
+`,
+      "child.js": `process.on("message", message => process.send({ text: message.text + " and back" }));`,
+    });
+    const executable = join(String(dir), isWindows ? "parent.exe" : "parent");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--aot", "parent.js", "--outfile", executable],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toEqual({
+      stderr: expect.not.stringMatching(/^error\b/m),
+      exitCode: 0,
+    });
+    await using parent = Bun.spawn({
+      cmd: [executable, bunExe(), join(String(dir), "child.js")],
+      env: bunEnv,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([parent.stdout.text(), parent.stderr.text(), parent.exited]);
+    expect({ stdout, error: stderr.split("\n").find(line => /error/i.test(line)) ?? "", exitCode }).toEqual({
+      stdout: "parent got hello and back\n",
+      error: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

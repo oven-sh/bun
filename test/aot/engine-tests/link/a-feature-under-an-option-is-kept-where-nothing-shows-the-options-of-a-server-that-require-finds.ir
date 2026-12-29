@@ -1,0 +1,24 @@
+# function start(options) { return require("bun").serve(options); }
+# The link does not follow what require() answers and leaves the call to unseen code. Nothing shows its options: the call may meet every condition on them, the one on `app` too.
+# RUN: features
+# CHECK: feature Interpreter by BunServe
+# CHECK: feature Temporal by BunServe
+
+module m0 path="/app/main.cjs" displayPath="main.cjs" kind=CommonJs body=f0
+module m1 path="bun" displayPath="bun" kind=Runtime exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=Bun
+entry module=m0
+function f0 module=m0 kind=CommonJsModule flags=[IsSloppy] thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=GlobalThis
+    PropSet v1, v0 key="start"
+    Return v0
+}
+function f1 name="start" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = RequireModule module=m1 referrer=m0 specifier="bun"
+    v2 = PropGet v1 key="serve"
+    v3 = Convert v2 declared={type=builtin(BunServe) flags=[IsExpected]}
+    v4 = Call v3, v1, v0 calleeKey="serve" calleeName="Bun.serve"
+    Return v4
+}

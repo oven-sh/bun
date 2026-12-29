@@ -1617,10 +1617,6 @@ impl<'a> Serializer<'_, 'a> {
             }
         }
         let before = left.lengths_before;
-        // To release the name of a deleted property can run the finalizer of an addon.
-        if self.lists.names[TEMPORARY].has_atoms_since(before.names) {
-            self.world.script()?;
-        }
         self.lists.names[TEMPORARY].rewind(before.names);
         self.held.truncate(before.held as usize);
         self.close_object(left.is_shaped);

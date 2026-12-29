@@ -145,11 +145,6 @@ impl Names {
     }
 
     #[inline]
-    pub(super) fn has_atoms_since(&self, mark: Mark) -> bool {
-        self.long.len() > mark.long as usize || self.found.len() > mark.found as usize
-    }
-
-    #[inline]
     pub(super) fn rewind(&mut self, to: Mark) {
         self.entries.truncate(to.entries as usize);
         self.indices.truncate(to.indices as usize);

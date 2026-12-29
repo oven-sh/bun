@@ -5,6 +5,7 @@
 //! upstream function each piece of code corresponds to.
 
 #![feature(allocator_ext)]
+#![feature(hint_prefetch)]
 #![feature(thread_local)]
 #![feature(rust_cold_cc)]
 

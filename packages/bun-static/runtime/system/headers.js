@@ -366,6 +366,12 @@ let fieldsIn, isHeaders, moveHeaders;
 function makeRealHeaders() {
   return moveHeaders(this, constructInEngine(Headers, Headers, [initOf(fieldsIn(this))]));
 }
+/** Gives the engine's object these fields in place of its own. */
+function refilled(real, fields) {
+  for (const [name] of pairsOf(fieldsOfEngine(real))) leave(real, "delete", name);
+  for (const [name, value] of pairsOf(fields)) leave(real, "append", name, value);
+  return real;
+}
 class Headers {
   #fields;
   constructor(init = undefined, fields) {
@@ -426,11 +432,13 @@ class Headers {
   static {
     isHeaders = o => $isObject(o) && #fields in o;
     fieldsIn = o => ($isObject(o) && #fields in o ? o.#fields : undefined);
+    // Any request may throw, so the fields are given up last.
     moveHeaders = (o, real) => (
+      withOwnProperties(real, o),
       (o.#fields.listing().isOutdated = true),
       (o.#fields.movedWith = o),
       (o.#fields = undefined),
-      withOwnProperties(real, o)
+      real
     );
     Object.defineProperty(asBareInterface(this).prototype, "count", { configurable: false });
   }
@@ -443,4 +451,4 @@ const headersOf = fields => new Headers(OURS, fields);
 
 $provide("Headers", Headers);
 // prettier-ignore
-module.exports = { Headers, Fields, nameOf, trimmed, fieldsFrom, fieldsIn, fieldsOf, fieldsOfEngine, headersOf, moveHeaders, pairsOf, initOf };
+module.exports = { Headers, Fields, nameOf, trimmed, fieldsFrom, fieldsIn, fieldsOf, fieldsOfEngine, headersOf, moveHeaders, refilled, pairsOf, initOf };

@@ -87,7 +87,7 @@ class FormData {
       if (typeof value === "string" || value.file) append(list[n], shown(value));
       else append(list[n], require("./blobs").realBlobOf(value.part), value.name);
     }
-    return ((this.#list = this.#positions = undefined), withOwnProperties(real, this));
+    return (withOwnProperties(real, this), (this.#list = this.#positions = undefined), real);
   }
   static from(input, boundary = undefined) {
     const bytesOf = x => (typeof x === "string" ? encodeText(x) : bytesIn(x));

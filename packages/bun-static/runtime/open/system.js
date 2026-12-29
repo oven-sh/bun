@@ -1763,8 +1763,8 @@ const SYSTEM = {
   engineRunsScripts: () => $c_host_runs_code(),
   /** For such an object and the engine's. */
   watchProperties(o, real) {
-    o.$$twinIn = "";
-    ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
+    engine("watchReal", real);
+    ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
   },
   /** Whether it is a static array of bytes that has some, and all of an ordinary buffer that only static code has. */
   canMoveBytes(x) {

@@ -3,7 +3,17 @@
 
 // prettier-ignore
 const { OURS, bytesIn, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
-const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, initOf } = require("./headers");
+const {
+  Fields,
+  nameOf,
+  fieldsFrom,
+  fieldsIn,
+  fieldsOfEngine,
+  headersOf,
+  moveHeaders,
+  refilled,
+  initOf,
+} = require("./headers");
 const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
   NULL,
@@ -78,6 +88,14 @@ class Message {
   }
   /** Makes the engine's object with the function, which takes the body and the headers. */
   move(o, name, make) {
+    const { body } = this;
+    let real;
+    return $prelude.despiteTimeout(
+      () => (real = this.moveNow(o, name, make)),
+      () => real ?? (this.real && this.finishMoveLater(o, name, body.stream)),
+    );
+  }
+  moveNow(o, name, make) {
     const headersOf = real => readInEngine(name, "headers", real);
     const { body, fields, headers } = this;
     body.showFailure();
@@ -106,6 +124,16 @@ class Message {
     if (fieldsIn(headers))
       ($prelude.crossesAs(headers, () => moveHeaders(headers, headersOf(real))), $prelude.engine("list", headers));
     return withOwnProperties(real, o);
+  }
+  /** After a throw. The engine's object may have taken the body, so it stays. The headers may change until they next cross. */
+  finishMoveLater(o, name, stream) {
+    const { real, fields, headers } = this;
+    if (fieldsIn(headers))
+      $prelude.crossesAs(headers, () => moveHeaders(headers, refilled(readInEngine(name, "headers", real), fields)));
+    $prelude.crossesAs(o, () => {
+      if (stream) readInEngine(name, "body", real);
+      return ($prelude.engine("list", stream, headers), withOwnProperties(real, o));
+    });
   }
   /** For the engine's object. If the engine has the headers already, its constructor would only copy them. */
   shareHeaders(real) {

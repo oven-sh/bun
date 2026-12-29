@@ -489,9 +489,13 @@ function makeRealStream() {
   const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();
   const real = moved || (source.mirror = new (require("./streamMirrors").SourceMirror)(source)).real;
   source.hasMoved = !!moved;
-  if (source.facts) amended(real, source.facts);
-  withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
-  return (source.mirror?.takeQueue(true), real);
+  const finish = () => {
+    if (source.facts) amended(real, source.facts);
+    return withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
+  };
+  // The content is gone from here. If a request throws, the next crossing does the rest.
+  if (moved) $prelude.crossesAs(this, finish);
+  return (finish(), source.mirror?.takeQueue(true), real);
 }
 let mirrorOf, movedSourceOf;
 

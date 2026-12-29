@@ -3,7 +3,7 @@ import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls, withoutAsanQuarantine } 
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 
 const prelude = `
-  import { edenGC, fullGC, heapStats } from "bun:jsc";
+  import { edenGC, fullGC, heapStats, totalCompileTime } from "bun:jsc";
   import { once } from "node:events";
   import net from "node:net";
   import { connect as connectTLS } from "node:tls";
@@ -193,24 +193,24 @@ test("with --hot a Thread does not reload the server of another Thread of its VM
 });
 
 test("requests that have been answered do not count as old memory", async () => {
-  // The size of optimized code is part of extraMemorySize.
-  const env = { ...bunEnv, BUN_JSC_useDFGJIT: "0" };
-  const bytesPerRequest = await run(
-    `
+  const body = `
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const socket = net.connect(server.port, "127.0.0.1");
     async function send(count) {
       while (count--) (socket.write(request), await once(socket, "data"));
     }
     await send(10);
-    fullGC();
-    const before = heapStats().extraMemorySize;
-    await send(400);
-    edenGC();
-    return (heapStats().extraMemorySize - before) / 400;
-    `,
-    env,
-  );
+    // Optimized code counts as extra memory too, so the rounds in which something is compiled only warm up.
+    for (;;) {
+      const compileTime = totalCompileTime();
+      fullGC();
+      const before = heapStats().extraMemorySize;
+      await send(400);
+      edenGC();
+      if (totalCompileTime() === compileTime) return (heapStats().extraMemorySize - before) / 400;
+    }
+  `;
+  const bytesPerRequest = await run(body, { ...bunEnv, BUN_JSC_reportTotalCompileTimes: "1" });
   expect(bytesPerRequest).toBeLessThan(200);
 });
 

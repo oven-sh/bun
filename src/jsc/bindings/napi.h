@@ -238,7 +238,6 @@ public:
         // since ~NapiEnv may not run before process exit (late finalizers can
         // hold the last Ref past GlobalObject teardown).
         m_cleanupHooks = Napi::HookSet();
-        m_hasRunCleanupHooks = true;
         clearExceptionsBetweenFinalizers();
 
         // An execute() that is still running can use what a finalizer frees. The VM's teardown waits for the thread
@@ -291,6 +290,7 @@ public:
         instanceDataFinalizer.clear();
         // napi_get_instance_data is ungated: never hand out the finalized pointer.
         instanceData = nullptr;
+        m_hasRunFinalizers = true;
         clearExceptionsBetweenFinalizers();
     }
 
@@ -554,7 +554,7 @@ public:
     }
 
     inline bool isFinishingFinalizers() const { return m_isFinishingFinalizers; }
-    inline bool hasRunCleanupHooks() const { return m_hasRunCleanupHooks; }
+    inline bool hasRunFinalizers() const { return m_hasRunFinalizers; }
 
     // Node's env->can_call_into_js(). False for the whole of cleanup(): on_exit() stops the handle first.
     // And while a completion runs for a Bun.ModuleGraph context that has stopped (see below).
@@ -674,7 +674,7 @@ private:
     // The entry cleanup() is currently calling, if any (see BoundFinalizer::deactivate).
     const BoundFinalizer* m_currentFinalizer = nullptr;
     bool m_isFinishingFinalizers = false;
-    bool m_hasRunCleanupHooks = false;
+    bool m_hasRunFinalizers = false;
 
 public:
     // Set while a completion (async work's complete, a threadsafe function's call_js) runs for a

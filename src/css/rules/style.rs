@@ -69,7 +69,9 @@ impl<'bump, R> StyleRule<'bump, R> {
     }
 
     pub(crate) fn is_compatible(&self, targets: &css::targets::Targets) -> bool {
-        selector::is_compatible(self.selectors.v.slice(), targets)
+        let selectors = self.selectors.v.slice();
+        selector::is_compatible(selectors, targets)
+            && !selectors.iter().any(selector::has_misplaced_pseudo_class)
     }
 
     /// How many rules this rule prints as: a selector that a target cannot parse gets its own copy.

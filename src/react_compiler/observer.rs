@@ -242,8 +242,17 @@ impl Host for RecordingHost<'_> {
     fn namespace_of_import_item(&self, item: Ref) -> Option<Ref> {
         self.host.namespace_of_import_item(item)
     }
+    fn is_import_item(&self, ref_: Ref) -> bool {
+        self.host.is_import_item(ref_)
+    }
     fn is_raw_template(&self, ref_: Ref) -> bool {
         self.host.is_raw_template(ref_)
+    }
+    fn uses_own_name(&self) -> bool {
+        self.host.uses_own_name()
+    }
+    fn cannot_be_props(&self, parameter: Loc) -> bool {
+        self.host.cannot_be_props(parameter)
     }
     fn is_module_level(&self, ref_: Ref) -> bool {
         self.host.is_module_level(ref_)

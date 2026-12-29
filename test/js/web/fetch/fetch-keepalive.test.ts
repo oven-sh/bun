@@ -1543,3 +1543,168 @@ describe.skipIf(!isLinux || !cc)("socket calls of a kept connection", () => {
     });
   });
 });
+
+// The shim moves clocks by JUMP seconds once the file "jumped" exists. MOVES=sleep takes the clocks that run while the
+// machine sleeps, MOVES=all every clock, as a process sees them after SIGSTOP, MOVES=wall the wall clock, and MOVES=rest
+// every other one.
+describe.skipIf(!(isLinux || isMacOS) || !cc)("a kept connection after the clocks jump", () => {
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    dir = tempDir("keepalive-clock-jump", {
+      "ca.pem": tls.cert,
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/syscall.h>
+        #include <time.h>
+        #include <unistd.h>
+
+        static long jump(clockid_t clock) {
+          int wall = clock == CLOCK_REALTIME, in_sleep, awake;
+        #ifdef __APPLE__
+          in_sleep = clock == CLOCK_MONOTONIC || clock == CLOCK_MONOTONIC_RAW || clock == CLOCK_MONOTONIC_RAW_APPROX;
+          awake = clock == CLOCK_UPTIME_RAW || clock == CLOCK_UPTIME_RAW_APPROX;
+        #else
+          wall |= clock == CLOCK_REALTIME_COARSE;
+          in_sleep = clock == CLOCK_BOOTTIME;
+          awake = clock == CLOCK_MONOTONIC || clock == CLOCK_MONOTONIC_RAW || clock == CLOCK_MONOTONIC_COARSE;
+        #endif
+          const char *moves = getenv("MOVES");
+          int moved = wall ? strcmp(moves, "rest") : in_sleep ? strcmp(moves, "wall")
+            : awake && strcmp(moves, "wall") && strcmp(moves, "sleep");
+          return moved && !access("jumped", F_OK) ? atol(getenv("JUMP")) : 0;
+        }
+
+        #ifdef __APPLE__
+        static int moved_gettime(clockid_t clock, struct timespec *time) {
+          int result = clock_gettime(clock, time);
+          if (!result) time->tv_sec += jump(clock);
+          return result;
+        }
+        static uint64_t moved_nsec(clockid_t clock) {
+          return clock_gettime_nsec_np(clock) + jump(clock) * 1000000000L;
+        }
+        __attribute__((used, section("__DATA,__interpose"))) static const struct {
+          const void *replacement, *original;
+        } interpose[] = {
+          {(const void *) moved_gettime, (const void *) clock_gettime},
+          {(const void *) moved_nsec, (const void *) clock_gettime_nsec_np},
+        };
+        #else
+        int clock_gettime(clockid_t clock, struct timespec *time) {
+          int result = syscall(SYS_clock_gettime, clock, time);
+          if (!result) time->tv_sec += jump(clock);
+          return result;
+        }
+        #endif
+      `,
+    });
+    await Bun.$`${cc} -shared -fPIC -o shim.so shim.c`.cwd(String(dir)).env(bunEnv).quiet();
+  });
+  afterAll(() => dir[Symbol.dispose]());
+
+  type Kind = "http" | "https" | "http2" | "tunnel" | "unix";
+
+  /** How many connections two POSTs take, one on each side of the jump. */
+  async function connections(kind: Kind, moves: string, jump: number, sender = "fetch", keepAlive?: string) {
+    const ports = new Set<number>();
+    await using origin = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      ...(kind !== "http" && kind !== "unix" && { tls, http2: kind === "http2" }),
+      fetch(request, server) {
+        ports.add(server.requestIP(request)!.port);
+        return new Response("ok", { headers: keepAlive ? { "Keep-Alive": keepAlive } : {} });
+      },
+    });
+    await using other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    const sockets: Socket[] = [];
+    const proxy = createServer(client => {
+      client.once("data", head => {
+        const upstream = connect(origin.port!, "127.0.0.1", () => {
+          if (kind === "unix") upstream.write(head);
+          else client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+          client.pipe(upstream).pipe(client);
+        });
+        sockets.push(client, upstream);
+        for (const socket of [client, upstream]) socket.on("error", () => {});
+      });
+    });
+    using cwd = tempDir("jump", {});
+    const unix = kind === "unix" ? join(String(cwd), "s") : undefined;
+    await once(unix ? proxy.listen(unix) : proxy.listen(0, "127.0.0.1"), "listening");
+    try {
+      const init = {
+        method: "POST",
+        body: "x",
+        unix,
+        protocol: kind === "http2" ? "http2" : "http1.1",
+        proxy: kind === "tunnel" && {
+          url: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+          respectNoProxy: false,
+        },
+      };
+      const preload = isMacOS ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD";
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const send = ${sender};
+           const post = async () => console.log(await (await send("${origin.url}", ${JSON.stringify(init)})).text());
+           await post();
+           // HTTP/2 parks the connection after it reports the response, and before the same thread takes another request.
+           await fetch("${other.url}", { proxy: false });
+           require("fs").writeFileSync("jumped", "");
+           await post();`,
+        ],
+        cwd: String(cwd),
+        env: {
+          ...bunEnv,
+          [preload]: [join(String(dir), "shim.so"), bunEnv[preload]].filter(Boolean).join(":"),
+          MOVES: moves,
+          JUMP: String(jump),
+          NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem"),
+        },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect({ stdout, exitCode }).toEqual({ stdout: "ok\nok\n", exitCode: 0 });
+      return ports.size;
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
+    }
+  }
+
+  describe.each(["http", "https", "http2", "tunnel"] as const)("%s", kind => {
+    test.concurrent.each([
+      ["sleep", 120, 1],
+      ["sleep", 301, 2],
+      ["all", 120, 1],
+      ["all", 301, 2],
+      ["wall", -3600, 1],
+      ["rest", 301, 2],
+    ])("MOVES=%s by %i seconds takes %i connection(s)", async (moves, jump, expected) => {
+      expect(await connections(kind, moves, jump)).toBe(expected);
+    });
+  });
+
+  test.concurrent.each([
+    [61, 1],
+    [301, 2],
+  ])("a Unix socket: a sleep of %i seconds takes %i connection(s)", async (jump, expected) => {
+    expect(await connections("unix", "sleep", jump)).toBe(expected);
+  });
+
+  test.concurrent("a sleep counts toward keepAlive.idleTimeout", async () => {
+    const sender = `new Bun.FetchSession({ keepAlive: { idleTimeout: 20 } }).fetch`;
+    expect(await connections("http", "sleep", 30, sender)).toBe(2);
+  });
+
+  test.concurrent("a sleep counts toward Keep-Alive: timeout", async () => {
+    expect(await connections("http", "sleep", 30, "fetch", "timeout=20")).toBe(2);
+  });
+});

@@ -159,7 +159,7 @@
     ]
   },
   "src/runtime/node/fs_events.rs": {
-    "thread spawn": 1,
+    "thread spawn": 2,
     "unsafe impl Send": [
       "CoreFoundation",
       "StartedStream"

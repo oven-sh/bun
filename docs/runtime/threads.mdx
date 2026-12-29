@@ -1199,7 +1199,7 @@ Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. I
 
 `alert()`, `confirm()` and `prompt()` take turns. A thread prints its question once the previous one has been answered. If it had to wait for that, it also waits for queued output, as `console.log()` does. Otherwise it prints at once, which can be inside another write.
 
-Only the main thread can use `node:cluster`, `node:inspector`, `v8.GCProfiler`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks. The same goes for `setDefaultTimeout()`, `jest.setTimeout()`, `vi.setConfig()` and `vi.resetConfig()`.
+Only the main thread can use `node:cluster`, `node:inspector`, `v8.GCProfiler`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
 
 These modules keep state that all threads share, and don't synchronize all of it:
 

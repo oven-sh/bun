@@ -1055,7 +1055,7 @@ A `JSCallback` with `threadsafe: true` runs on the thread that created it. It do
 
 Read `errno` right after the call that sets it, because whatever runs in between can change it. Get its address before that call, as `__errno_location()` gives it on Linux, and read it with `read.i32()`.
 
-Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
+Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads. With `BUN_JSC_useJSThreads=1`, their configuration files load whole packages instead of only the parts that they use, which is slower.
 
 ### PostgreSQL and MySQL
 

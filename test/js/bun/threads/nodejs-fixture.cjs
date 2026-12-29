@@ -1286,6 +1286,56 @@ const cases = {
     assert.strictEqual(new Set(names.flat()).size, 2000);
   },
 
+  async "threads that first use a pskCallback together get the same name from an agent"() {
+    const agent = new (require("node:https").Agent)();
+    const callbacks = Array.from({ length: 2000 }, () => () => {});
+    const progress = { next: 0 };
+    const names = await race(() => {
+      const names = new Map();
+      // All of them work on the same callback, and none waits for one that has no core.
+      for (let i; (i = Atomics.load(progress, "next")) < callbacks.length;) {
+        names.set(callbacks[i], agent.getName({ pskCallback: callbacks[i] }));
+        Atomics.compareExchange(progress, "next", i, i + 1);
+      }
+      return [...names];
+    });
+    for (const [pskCallback, name] of names.flat()) assert.strictEqual(agent.getName({ pskCallback }), name);
+  },
+
+  async "any thread can read _idleStart of a timer, and only its own can set it"() {
+    using timer = setTimeout(() => {}, 1e6);
+    const start = timer._idleStart;
+    assert.strictEqual(new Thread(() => timer._idleStart).join(), start);
+    refusesOtherThreads(() => (timer._idleStart = start + 1));
+    assert.strictEqual(timer._idleStart, start);
+    timer._idleStart = start + 2;
+    assert.strictEqual(new Thread(() => timer._idleStart).join(), start + 2);
+  },
+
+  async "a PerformanceObserver refuses another thread before it changes what either observes"() {
+    const { PerformanceObserver } = require("node:perf_hooks");
+    function observeLookups() {
+      let hasEntry = false;
+      const observer = new PerformanceObserver(() => (hasEntry = true));
+      observer.observe({ type: "dns" });
+      async function expectEntry() {
+        await require("node:dns").promises.lookup("localhost");
+        await pollUntil(() => hasEntry);
+        observer.disconnect();
+      }
+      return { observer, expectEntry };
+    }
+    for (const call of [it => it.observe({ entryTypes: ["net"] }), it => it.disconnect()]) {
+      const ofMain = observeLookups();
+      await new Thread(async () => {
+        const own = observeLookups();
+        assert.throws(() => call(ofMain.observer), ConcurrentAccessError);
+        await own.expectEntry();
+      }).asyncJoin();
+      await ofMain.expectEntry();
+    }
+  },
+
   async "a connection emits an error for the SecureContext of another thread"() {
     const [tls, https, http2] = [require("node:tls"), require("node:https"), require("node:http2")];
     const { once } = require("node:events");

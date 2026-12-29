@@ -432,8 +432,8 @@ impl TimeoutObject {
         js::callback_set_cached(this_value.to_js(), cx.global(), value.to_js());
     }
 
-    pub(crate) fn get_idle_start(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
-        js::idle_start_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED)
+    pub(crate) fn get_idle_start(&self, this_value: JsWrapper<'_, Self>) -> JsResult<JSValue> {
+        Ok(js::idle_start_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED))
     }
 
     /// Node's deadline is `_idleStart + _idleTimeout`.
@@ -442,8 +442,11 @@ impl TimeoutObject {
         this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
         value: JsLocal<'_>,
-    ) {
-        let value = value.to_js();
+    ) -> JsResult<()> {
+        let (this, value) = (this_value.to_js(), value.to_js());
+        if this.belongs_to_another_thread() {
+            return this.throw_belongs_to_another_thread(cx.global());
+        }
         if self.is_linked()
             && let Some(idle_start) = value.get_number().filter(|ms| ms.is_finite())
         {
@@ -451,7 +454,8 @@ impl TimeoutObject {
             self.event_loop_timer.is_due_when_idle.set(false);
             timer_all().update(self.node(), &Timespec::EPOCH.add_ms(ms.max(0)));
         }
-        js::idle_start_set_cached(this_value.to_js(), cx.global(), value);
+        js::idle_start_set_cached(this, cx.global(), value);
+        Ok(())
     }
 }
 

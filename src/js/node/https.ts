@@ -443,12 +443,14 @@ function poolKeyPart(value: unknown): unknown {
 
 function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
-  if (id === undefined)
-    WeakMapPrototypeSet.$call(
-      poolKeyObjectIds,
-      value,
-      (id = USES_THREADS ? require("internal/threads").exclusively(() => ++poolKeyObjectCount) : ++poolKeyObjectCount),
-    );
+  if (USES_THREADS && id === undefined) {
+    id = require("internal/threads").exclusively(() => {
+      let stored = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
+      if (stored === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (stored = ++poolKeyObjectCount));
+      return stored;
+    });
+  }
+  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
   return `[object #${id}]`;
 }
 

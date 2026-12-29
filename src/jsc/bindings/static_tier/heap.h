@@ -653,6 +653,15 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 // See "note_time" in pacing.h.
 static B has_leisure;
 static i64 haste;
+// Finds how many bytes the heap has to use up between two collections, for those to take a twentieth of the time. That goes by the last 16 or so. See pacing.h.
+struct Meter {
+  MonotonicTime end;
+  Seconds spent, passed;
+  i64 bytes, paying;
+  void note(Seconds took, i64 used_up);
+  i64 least_garbage(void) const;
+};
+NO_ROOT constinit Meter server_meter {};
 // Each collection goes through all pages, also if a few long strings have had most of them.
 static i64 least_allowance;
 // How many bytes of garbage the process has room for beside its code, or 0 if that is not known to be short. See ration.h.

@@ -231,6 +231,8 @@ struct Bridge {
   // See host_access. 0 until it is known.
   WTF::Vector<u8> accesses { 0 };
   u64 held_bytes { 0 }, lasting_bytes { 0 }, sent_bytes { 0 }, engine_bytes { 0 }, sent_objects { 0 }, swept_at { 0 }, dropped_bytes { 0 };
+  // See "bytes_since_collection".
+  struct { u64 allocated, held_bytes; } at_collection {};
   // See new_bytes_behind.
   i64 claimed_bytes { 0 };
   // The new bytes that "share_bytes" has kept out of the engine's count since its last collection.
@@ -2628,6 +2630,12 @@ static void host_tidy(void) {
   if (BRIDGE.held_bytes < 2 * BRIDGE.lasting_bytes + (pages_in_use() + SPARE_PAGES / 2) * PAGE) return;
   collect_both(ON_REQUEST), BRIDGE.lasting_bytes = BRIDGE.held_bytes;
 }
+// What dead handles hold is garbage like any other. So this has all that the new ones may be holding.
+static i64 bytes_since_collection(void) {
+  i64 made = BRIDGE.realm->vm().heap.totalBytesAllocated() - BRIDGE.at_collection.allocated, sent = BRIDGE.held_bytes - BRIDGE.at_collection.held_bytes;
+  return allowance - until_collection + i64_max(made, sent);
+}
+static i64 room_for_pairs(void);
 INLINE B is_connected(void) { return the_bridge && BRIDGE.realm; }
 INLINE u64 requests_in_progress(void) { return is_connected() ? BRIDGE.depth : 0; }
 INLINE JSC::JSGlobalObject* engine_realm(void) { return BRIDGE.realm; }

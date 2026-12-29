@@ -1719,6 +1719,8 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
   // An even seed tests the skipping.
   if (STRESSING && stress.seed & 1) poison_stale_words();
+  auto served_until = is_closed_server() ? MonotonicTime::now() : MonotonicTime();
+  i64 used_up = served_until ? bytes_since_collection() : 0;
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
@@ -1790,6 +1792,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (!m.is_young()) tour_delay -= !!tour_delay;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
+  if (served_until) server_meter.note(MonotonicTime::now() - served_until, used_up), BRIDGE.at_collection = { BRIDGE.realm->vm().heap.totalBytesAllocated(), BRIDGE.held_bytes };
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
   is_collecting = false, full_collections += was_full = !m.is_young(), collected_at = start, loop_turns = 0;

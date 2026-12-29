@@ -11,6 +11,18 @@ static B forgets_peak;
 static i64 survivors[2];
 // The heap is nearly full, and has lost half of its room since the last full collection. It may not get to its next peak.
 static B is_room_short;
+// The steps below count on collections that are nearly free while the heap is small. That does not hold for a server whose I/O the engine does:
+// each goes through the tables of the bridge. So it measures them.
+INLINE B is_closed_server(void) { return !program.realm && is_connected() && Natives::Memory::hasServed && !STRESSING; }
+void Meter::note(Seconds took, i64 used_up) {
+  auto now = MonotonicTime::now();
+  spent += took - spent / 16, bytes += (used_up - bytes) / 16;
+  // A long wait says nothing about the work after it.
+  passed = std::min(passed + (now - std::exchange(end, now)) - passed / 16, spent * 200);
+  paying = passed > 0_s ? bytes * 20 * std::min(spent / passed, 1.0) : 0;
+}
+// A small heap gets no more than Bun would leave in its own. See "largeHeapSize" in ZigGlobalObject.cpp.
+i64 Meter::least_garbage(void) const { return std::min({ paying, (i64)rationed(i64_max(8 << 20, marked_bytes / 8)), 2 * room_for_pairs() }); }
 static B is_full_due(u32 reason) {
   if (is_room_short) return true;
   // One for the handles may come when next to nothing of a large allowance has been spent.
@@ -27,6 +39,7 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   // The most that has been alive since half of the heap last died, and the limit then. How often it has died, and for how many bytes "peak_bytes" stays.
   static i64 top_live, top_limit, waves, held;
   i64 live = marked_bytes, step = least_heap() + i64_min(live / 8, 16 * full_work), &rate = survivors[!!(m.reason & BETWEEN_TURNS)];
+  i64 least_garbage = server_meter.paying && !forgets_peak ? i64_min(server_meter.least_garbage(), room / 16) : 0;
   // Pages that are about to be given back are not worth filling again.
   if (has_many_dirty_pages()) held = 0;
   peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - ((held -= young) < 0) * young / 64;
@@ -38,6 +51,7 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     B is_only_growing = upper_size && is_marking_long() && patience.vain_until && !lean.is_on;
     // A mark takes longer once the heap is larger than the caches.
     headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, (is_only_growing ? i64_max(room_in_heap(), room) : room) / 2);
+    headroom = i64_max(headroom, least_garbage);
     base = live, limit = live + headroom, peak_live = i64_max(peak_live, live), rate -= rate / 16;
     // If the heap swells and dies again and again, a limit just below its crest would have all of it marked each time, right before it dies.
     if (2 * live < top_live && (top_live = 0, waves++) && top_limit > peak_bytes && top_limit < live + most_dirty_bytes()) peak_bytes = top_limit, held = 64 * top_limit;
@@ -50,6 +64,7 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (!m.is_young()) least_room = room / 2;
   is_room_short = room < i64_min(least_room, live / 8);
   full_at = base + (i64_max(limit, peak_bytes) - base) * 11 / 16;
+  if (least_garbage > 0) step = i64_max(step, base + least_garbage - live);
   return given = i64_min(i64_max(peak_bytes - live, step), room / 2);
 }
 

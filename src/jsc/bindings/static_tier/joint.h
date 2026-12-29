@@ -141,8 +141,12 @@ struct Joint final : JSC::HeapAnalyzer {
       tables[kind].taken = { first, end };
     }
   }
+  // What a search has found if it came to the end.
+  i64 most_behind = INT64_MAX;
   // Whether what only the pairs lead to has about so many bytes. The marks are only borrowed.
   B leads_to(Marker& m, i64 bytes) {
+    if (bytes > most_behind) return false;
+    i64 wanted = bytes;
     List<R> found, storage;
     // A detached view has lost its length, but not its storage. Other views may keep that too, or a live buffer may own it by now.
     auto weigh_detached = [&](P view) {
@@ -167,6 +171,7 @@ struct Joint final : JSC::HeapAnalyzer {
       }
     for (R p : found) put_bit(live_bits, p, false);
     for (R p : storage) put_bit(live_bits, p, false);
+    if (bytes > 0) most_behind = wanted - bytes;
     return bytes <= 0;
   }
   void put_back(Marker& m, B keeps_all, std::initializer_list<u32> kinds = { EXPOSED, EXPOSED_IDS, HANDLES }) {
@@ -513,9 +518,9 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + engine_cost, i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
-  // Those that are asked for come often, so there only what has been added since the last full one pays.
+  // Those that are asked for come often, so there only what has been added since the last full one pays. So it is for a busy server, whose handlers lead to all of its data.
   i64 survived = marked_bytes + marked_bulk;
-  least_marked = i64_min(least_marked, survived), survived -= joint.is_asked_for * least_marked;
+  least_marked = i64_min(least_marked, survived), survived -= (joint.is_asked_for || server_meter.paying > allowance) * least_marked;
   if (!joint.extent && !m.is_young() && survived > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
   // Or "release_handles" would hardly ever be tested.
   B is_left_out = is_tested && !program.realm && collections % 2;

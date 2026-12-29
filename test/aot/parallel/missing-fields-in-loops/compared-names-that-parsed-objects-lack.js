@@ -1,4 +1,7 @@
 // A loop that tests a missing property keeps that it is missing, until an object on the chain gets it. https://github.com/oven-sh/bun/issues/51837
+// COUNT: operation:operationAOTFillSiteAnswers <= 50
+// STATISTIC: SiteCachedReadsGrouped = 7
+// STATISTIC: SiteCachedReadGroupsEmitted = 6
 const rounds = JSON.parse("2000") | 0;
 
 function equals(list) {
@@ -18,9 +21,10 @@ function isTruthy(list) {
 function hasType(list) {
   let count = 0;
   for (let i = 0; i < rounds; i++) {
-    const row = list[i & 1];
-    count = (count + row.n) | 0;
-    if (typeof row.tag === "number") count++;
+    // Only here do two reads share a group.
+    const { n, tag } = list[i & 1];
+    count = (count + n) | 0;
+    if (typeof tag === "number") count++;
   }
   return count;
 }

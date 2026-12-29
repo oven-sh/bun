@@ -1,5 +1,6 @@
 // A constructor that only a handler calls finishes its objects without a call into the run time. https://github.com/oven-sh/bun/issues/51838
 // COUNT: operation:operationAOTTryFinishBirth <= 20
+// STATISTIC: SlowBodiesToldWhatCopiesHandThem >= 1
 class Span {
   duration = 0;
   constructor() {
@@ -23,6 +24,7 @@ class Base {
     this.kind = 1;
   }
 }
+// It never makes the counted call. The statistic says that its super() meets a guard on new.target.
 class Derived extends Base {
   duration = 0;
   constructor() {

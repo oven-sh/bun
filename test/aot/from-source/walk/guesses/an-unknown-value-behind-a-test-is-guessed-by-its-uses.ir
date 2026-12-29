@@ -1,5 +1,5 @@
 # What a test leaves of an unknown value says nothing of what arrives: the callee goes by how it uses it. https://github.com/oven-sh/bun/issues/51836
-# f1 = behindNull, f2 = behindUndefined, f3 = behindTypeof, f4 = behindDefault, f5 = inVariable, f6 = inStaticField, f12 = the arrow of captured
+# f1 = behindNull, f2 = behindUndefined, f3 = behindTypeof, f4 = behindDefault, f5 = inVariable, f6 = inStaticField, f12 = inClosure
 # -- source: an-unknown-value-behind-a-test-is-guessed-by-its-uses.mjs
 # function behindNull(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
 # function behindUndefined(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
@@ -7,7 +7,7 @@
 # function behindDefault(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
 # function inVariable() { const text = kept; let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
 # function inStaticField() { const text = Holder.kept; let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
-# function captured(text) { return () => { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }; }
+# function captured(text) { const inClosure = () => { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }; return inClosure; }
 # let kept;
 # class Holder { static kept; }
 # const source = JSON.parse("{}");

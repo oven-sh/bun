@@ -4,16 +4,18 @@ use core::cmp::Ordering;
 use std::sync::OnceLock;
 
 use bun_ast::ImportKind;
-use bun_collections::StringSet;
+use bun_collections::StringHashMap;
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{Path, SEP, is_sep};
 use bun_threading::Guarded;
 
 use crate::package_json::{Package, split_at_star};
-use crate::resolver::{Resolver, WrittenIn, path_in_node_modules};
+use crate::resolver::{Resolver, WrittenIn, path_in_node_modules, remember_miss};
 
 const SHARED_LIBRARY_EXTENSIONS: [&[u8]; 3] = [b".dylib", b".dll", b".so"];
 const VERSIONED_SHARED_LIBRARY_EXTENSION: &[u8] = b".so.";
+/// Not `MAX_PATH_BYTES`: on Windows the keys of `vain_searches` could then take 96 MB.
+pub(crate) const MAX_KEY_OF_SEARCH_BYTES: usize = 4096;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImageFile {
@@ -188,7 +190,14 @@ pub struct CompiledProgram {
     /// `StandaloneModuleGraph::find_folders_above_root_with_code`
     pub folders_above_root_with_code: OnceLock<Box<[usize]>>,
     /// The `key_of_search` of those that found nothing. Not in the resolver, of which other threads use bitwise copies.
-    vain_searches: Guarded<StringSet>,
+    vain_searches: Guarded<StringHashMap<Miss>>,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum Miss {
+    NotHeld,
+    /// The executable holds a file under the name, which may answer once the disk has lost its own.
+    LeftToDisk,
 }
 
 /// Answers the public path of the module compiled at that path, in memory that is never freed.
@@ -394,17 +403,20 @@ pub fn join_public_path(
     Some(spell_public_path(public_root, levels_above_root, &kept))
 }
 
+fn base_and_written<'p>(source_dir: &'p [u8], specifier: &'p [u8]) -> (&'p [u8], &'p [u8]) {
+    match is_relative_specifier(specifier) {
+        true => (source_dir, specifier),
+        false => (specifier, b""),
+    }
+}
+
 fn join_below_public_root<'p>(
     public_root: &[u8],
     levels_above_root: usize,
     source_dir: &'p [u8],
     specifier: &'p [u8],
 ) -> Option<Vec<&'p [u8]>> {
-    let (base, written): (&[u8], &[u8]) = if is_relative_specifier(specifier) {
-        (source_dir, specifier)
-    } else {
-        (specifier, b"")
-    };
+    let (base, written) = base_and_written(source_dir, specifier);
     if !is_bun_standalone_file_path(base) {
         return None;
     }
@@ -726,7 +738,7 @@ impl CompiledProgram {
             module_listing: OnceLock::new(),
             common_start_of_source_paths: OnceLock::new(),
             folders_above_root_with_code: OnceLock::new(),
-            vain_searches: Guarded::new(StringSet::new()),
+            vain_searches: Guarded::new(StringHashMap::new()),
         }
     }
 
@@ -918,44 +930,46 @@ impl CompiledProgram {
     /// A program with `root_on_build_machine` searches itself for every path on disk that it loads. `None`: the search is not remembered.
     pub(crate) fn key_of_search(
         &self,
-        path: &[u8],
+        source_dir: &[u8],
+        specifier: &[u8],
         load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<Vec<u8>> {
-        const MAX_PATH_LENGTH: usize = 4096;
+        let (base, written) = base_and_written(source_dir, specifier);
         let is_remembered = self.root_on_build_machine.is_some()
-            && bun_paths::is_fully_qualified(path)
-            && !is_bun_standalone_file_path(path)
-            && path.len() < MAX_PATH_LENGTH
+            && bun_paths::is_fully_qualified(base)
+            && !is_bun_standalone_file_path(base)
             // Without the image nothing is found, whatever the executable holds.
-            && self.module_lookup.get().is_some()
             && !bun_core::runs_no_compiled_program();
         if !is_remembered {
             return None;
         }
-        let mut key = Vec::with_capacity(path.len() + 128);
+        let extensions = search.extensions.iter().chain(search.extra_extensions);
+        let listed: usize = extensions.clone().map(|it| 1 + it.len()).sum();
+        let length = 1 + 2 * size_of::<usize>() + base.len() + written.len() + listed;
+        if length > MAX_KEY_OF_SEARCH_BYTES {
+            return None;
+        }
+        let mut key = Vec::with_capacity(length);
         key.push(load_kind as u8);
-        key.extend_from_slice(&path.len().to_ne_bytes());
-        key.extend_from_slice(path);
-        for extension in search.extensions.iter().chain(search.extra_extensions) {
+        for path in [base, written] {
+            key.extend_from_slice(&path.len().to_ne_bytes());
+            key.extend_from_slice(path);
+        }
+        for extension in extensions {
+            key.push(u8::try_from(extension.len()).ok()?);
             key.extend_from_slice(extension);
-            key.push(0);
         }
         Some(key)
     }
 
-    pub(crate) fn was_searched_in_vain(&self, key: &[u8]) -> bool {
-        self.vain_searches.lock().contains(key)
+    pub(crate) fn find_vain_search(&self, key: &[u8]) -> Option<Miss> {
+        self.vain_searches.lock().get(key).copied()
     }
 
-    pub(crate) fn note_vain_search(&self, key: &[u8]) {
-        // A program may make the paths from what it is asked for, so that there is no end of them.
-        const MAX_REMEMBERED: usize = 1024;
-        let mut searches = self.vain_searches.lock();
-        if searches.count() >= MAX_REMEMBERED {
-            searches.clear_and_free();
-        }
-        searches.insert(key);
+    pub(crate) fn note_vain_search(&self, key: &[u8], miss: Miss) {
+        debug_assert!(self.module_lookup.get().is_some());
+        remember_miss(&mut self.vain_searches.lock(), key, miss);
     }
 
     /// Where the root directory lies below the folder of this executable, wherever it is installed.
@@ -1231,10 +1245,7 @@ impl CompiledProgram {
         load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
-        let base = match is_relative_specifier(specifier) {
-            true => source_dir,
-            false => specifier,
-        };
+        let (base, _) = base_and_written(source_dir, specifier);
         if !bun_paths::is_absolute(base) || is_bun_standalone_file_path(base) {
             return None;
         }

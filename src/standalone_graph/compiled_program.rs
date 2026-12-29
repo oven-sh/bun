@@ -863,6 +863,11 @@ pub(crate) fn is_removed_by_program(key: &[u8]) -> bool {
     removed.iter().any(|it| is_at_or_below(key, it))
 }
 
+pub(crate) fn is_source_path_removed(name: &[u8]) -> bool {
+    HAS_REMOVED_PATHS.load(core::sync::atomic::Ordering::Acquire)
+        && absolute_key(name).is_some_and(|key| is_removed_by_program(&key))
+}
+
 fn record_removed_path(key: &[u8]) {
     let mut removed = REMOVED_PATHS.lock();
     if removed.iter().any(|it| is_at_or_below(key, it)) {

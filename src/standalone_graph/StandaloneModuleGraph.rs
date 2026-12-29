@@ -580,6 +580,9 @@ impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
     fn file_at_source_path(&self, path: &[u8]) -> Option<&'static [u8]> {
         self.find_at_source_path(path).map(|file| file.name)
     }
+    fn is_removed_by_program(&self, path: &[u8]) -> bool {
+        compiled_program::is_source_path_removed(path)
+    }
 }
 
 #[repr(C)]

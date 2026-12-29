@@ -354,6 +354,7 @@ struct How<'h> {
     path: &'h [u8],
     parser: PrettierParser,
     kind: ProgramKind,
+    range: ParseRange,
     grammar: Grammar,
     resolved: &'h Resolved,
     verifies: bool,
@@ -416,7 +417,7 @@ impl<'h> How<'h> {
         };
         // Our parser goes by the name for declaration files, and for oxc's source type.
         let name: &[u8] = match (script_kind, is_script) {
-            _ if is_read_by_oxfmt => self.path,
+            _ if is_read_by_oxfmt && self.range == ParseRange::LikeFile => self.path,
             (None, false) => b"a.d.mts",
             (None, true) => b"a.d.cts",
             (Some(_), false) => b"a.mts",
@@ -624,6 +625,7 @@ fn parse_code(
         path: code.path,
         parser: code.parser,
         kind: code.kind,
+        range: ParseRange::LikeFile,
         grammar: match ScriptKind::from_file_name(code.path) {
             Some(ScriptKind::Ts) => Grammar::Ts,
             Some(ScriptKind::Tsx) => Grammar::Tsx,
@@ -645,6 +647,7 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
         path,
         parser,
         kind: ProgramKind::Module,
+        range: ParseRange::LikeFile,
         grammar,
         resolved: &plain,
         verifies: false,
@@ -939,6 +942,7 @@ fn format(
         path: name,
         parser,
         kind: kinds.first().copied().unwrap_or(ProgramKind::Module),
+        range: ParseRange::LikeFile,
         grammar: grammars.first().copied().unwrap_or_default(),
         resolved,
         verifies,
@@ -1053,7 +1057,15 @@ fn print<'a>(
             ParseRange::LikeFile => how.kind,
             ParseRange::WithTopLevelAwait => ProgramKind::Module,
         };
-        with_file(&How { kind, ..*how }, part, |file, _, _| then(file))
+        with_file(
+            &How {
+                kind,
+                range,
+                ..*how
+            },
+            part,
+            |file, _, _| then(file),
+        )
     };
     let cursor = match bun_format::range::format_with_cursor(
         file,

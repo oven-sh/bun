@@ -30,7 +30,7 @@ fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {
 }
 
 /// How to parse the text of a range.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ParseRange {
     LikeFile,
     /// For a part of an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.

@@ -214,8 +214,8 @@ impl JSValue {
     }
     #[inline]
     pub fn is_cell(self) -> bool {
-        // NotCellMask = NumberTag | OtherTag (0xfffe_0000_0000_0000 | 0x2).
-        const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0002;
+        // NotCellMask = NumberTag | OtherTag | 0x1 (0xfffe_0000_0000_0000 | 0x2 | 0x1).
+        const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0003;
         !self.is_empty() && (self.0 & NOT_CELL_MASK) == 0
     }
     /// False for a cell the last completed GC found dead but the sweeper has not destroyed yet.
@@ -967,8 +967,7 @@ impl JSValue {
         }
     }
 
-    /// `get` for a key that is one of `BunCommonStrings.h`'s, without the
-    /// per-call `StringImpl` and atom-table probe.
+    /// `get` for a key that is one of `BunCommonStrings.h`'s. The VM's `JSString` of the key keeps its atom once it has been asked for it, so this skips what `get` does to find one: a comparison of characters in the VM's cache of identifiers and, for a name the cache has not kept, a lookup in the process's atom table.
     pub fn get_common_string(
         self,
         global: &JSGlobalObject,
@@ -1043,9 +1042,7 @@ impl JSValue {
             .get(global, property)?
             .filter(|v| !v.is_empty_or_undefined_or_null() && !(v.is_string() && !v.to_boolean())))
     }
-    /// `fast_get` (precached `JSC::Identifier`,
-    /// no StringImpl alloc / atom-table probe) followed by the same `truthyPropertyValue`
-    /// filter as `get_truthy`. Use this when the property name is a `BuiltinName`.
+    /// `fast_get` followed by the same `truthyPropertyValue` filter as `get_truthy`. Use this when the property name is a `BuiltinName`: the VM holds its `JSC::Identifier`, so this skips what `get_truthy` does to find one (a comparison of characters in the VM's cache of identifiers and, for a name the cache has not kept, a lookup in the process's atom table) and counts no reference on the atom.
     pub fn fast_get_truthy(
         self,
         global: &JSGlobalObject,

@@ -238,6 +238,8 @@ A thread ends the process when it calls `process.exit()`, or when one of its cal
 
 A listener that never returns hangs the process, as in Node.js. The other threads keep running until the listeners are done. If one of them exits or fails too, it waits for the first exit, and after 5 seconds it takes over and can replace the exit code.
 
+Once a `node:worker_threads` `Worker` has started a thread, Bun sends its uncaught error to the parent before its `"exit"` listeners run instead of after, so a parent that then exits or calls `worker.terminate()` can cut them off and lose its buffered output.
+
 Once a thread has started to print a fatal error, other threads can't set the exit code to 0, and their `process.exit(0)` exits with the code of that error. The message can be cut short or missing, and an `"exit"` listener can still see code 0. A `Thread` that has failed can set the code to 0 itself. That also covers the errors of every other `Thread`, earlier or later.
 
 An exit from a thread has these limits:

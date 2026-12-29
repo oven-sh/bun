@@ -1169,7 +1169,9 @@ pub(crate) fn on_unhandled_rejection(
     let report =
         worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
     // node reports it after the 'exit' handlers: the parent may end the process or this worker when it gets the error.
-    let after_exit = if matches!(worker.options.kind, WorkerKind::Node) {
+    // Other threads would run on meanwhile: they could report success, fail too, or hold a handler up for good.
+    let is_alone = vm.js_thread_group().is_none();
+    let after_exit = if is_alone && matches!(worker.options.kind, WorkerKind::Node) {
         Some(report)
     } else {
         worker.mailbox.report(report);

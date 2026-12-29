@@ -815,8 +815,14 @@ pub(crate) mod command {
         let command_line = argv.iter().skip(1 + env_argc).take_while(|word| {
             name_ahead = name_ahead.filter(|name| !core::ptr::eq(**name, *word));
             positionals += usize::from(name_ahead.is_none() && !word.starts_with(b"-"));
-            // `bun build` passes no arguments on, so all of them are its own.
-            (positionals < 2 || tag == Tag::BuildCommand) && *word != b"--"
+            let is_own = match tag {
+                // They pass no arguments on.
+                Tag::BuildCommand | Tag::ExecCommand => true,
+                // Its parser checks them: only that knows where the arguments of the package start.
+                Tag::BunxCommand => false,
+                _ => positionals < 2,
+            };
+            is_own && *word != b"--"
         });
         let mut previous: &[u8] = b"";
         let command_line = command_line
@@ -826,11 +832,16 @@ pub(crate) mod command {
             .filter(|_| tag != Tag::BunxCommand)
             .and_then(|text| super::node_options::split_environment_variable(text).ok())
             .unwrap_or_default();
-        let is_given = (argv.iter().skip(1).take(env_argc))
+        (argv.iter().skip(1).take(env_argc))
             .chain(command_line)
-            .any(is_permission_flag)
-            || node_options.iter().any(|word| is_permission_flag(word));
-        if is_given {
+            .for_each(refuse_if_permission_flag);
+        for word in &node_options {
+            refuse_if_permission_flag(word);
+        }
+    }
+
+    pub(crate) fn refuse_if_permission_flag(word: &[u8]) {
+        if is_permission_flag(word) {
             Output::err_generic("--permission can't be used with this command", ());
             Global::exit(1);
         }

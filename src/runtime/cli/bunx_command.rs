@@ -194,6 +194,7 @@ impl Options {
                 continue;
             }
 
+            Command::refuse_if_permission_flag(positional);
             if positional.first() == Some(&b'-') {
                 if positional == b"--version" || positional == b"-v" {
                     has_version = true;
@@ -294,6 +295,10 @@ impl Options {
                 maybe_package_name = Some(positional);
             }
 
+            // By now it can be the value of a flag: `--node-arg --permission`.
+            if let Some(word) = argv.get(i) {
+                Command::refuse_if_permission_flag(word.as_bytes());
+            }
             i += 1;
         }
 

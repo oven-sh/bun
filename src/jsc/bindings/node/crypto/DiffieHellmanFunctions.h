@@ -269,6 +269,7 @@ JSC::EncodedJSValue jsDiffieHellmanProtoFuncSetPrivateKeyTemplate(JSC::JSGlobalO
 
     auto* keyBuffer = Bun::getArrayBufferOrView(globalObject, scope, keyArg, "key"_s, callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
+    DecodedKey decoded { keyArg.isString() ? keyBuffer : nullptr };
     ASSERT(keyBuffer);
 
     auto span = keyBuffer->span();

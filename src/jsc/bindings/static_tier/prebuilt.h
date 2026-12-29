@@ -108,6 +108,8 @@ struct Prebuild {
   struct Path { u32 target; B is_doubtful; u32 at; std::span<const Key> keys; };
   // Each has its number of keys in front of those.
   WTF::Vector<u32> paths;
+  // The variables whose data a namespace or a built-in method may hand out.
+  WTF::Vector<u32> unfollowed;
   // Where a module may let other code run: at a step, or at an import if that is 0.
   struct Pause { u32 step, time, progress; };
   // As "declared" of a Plan.
@@ -374,23 +376,24 @@ class StaleSteps {
       if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key) code += flags & (+LAZY | ACCESSOR) || is_function(SLOT(body, n));
     return 2 * code <= count;
   }
-  // Whether it is no data but has some. Nothing follows that once code has passed it on, or has been handed what is in it.
-  B owns_data(V o) {
-    // A record has no methods to be found by. An accessor is a cell too.
-    if (!is_object(o)) {
-      u32 code = 0, unset = 0;
-      for (u32 n = 0; n < LEN(o); n++) code += is_function(UNTYPED(V, V_P(o) + 8 + 8 * n)), unset += !UNTYPED(V, V_P(o) + 8 + 8 * n);
-      return !code || code + unset < LEN(o);
-    }
-    if (is_data(o) || has_shape(o, shapes.regexp) || !is_receiver(o)) return false;
-    Body* body = body_of(V_P(o));
-    B owns = false;
-    each_below(o, [&](V inner) { owns = owns || (is_object(inner) && is_receiver(inner) && can_change(inner)); });
-    if (owns || is_frozen_data(o)) return owns;
-    if (!is_function(o) && has_contents(body->proto)) return true;
-    for (u32 n = 0; body->room && n < SHAPE(body)->count; n++)
-      if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key && !(flags & (+LAZY | ACCESSOR | READ_ONLY)) && key != REALM->prototype_key && !is_function(SLOT(body, n))) return true;
-    return false;
+  static void each_inner(V o, auto visit) { if (!is_tagged(o, I8_TAG, BYTES_TAG)) digest_with(o, [&](V inner) { return visit(inner), true; }); }
+  // Whether it has no code that could hand it out. An accessor is a cell, and a record may have had methods.
+  static B is_bare_data(V o) {
+    B is_bare = is_object(o) && is_data(o) && !is_promise(o);
+    if (is_bare) each_inner(o, [&](V inner) { is_bare &= is_object(inner) && !is_function(inner); });
+    return is_bare;
+  }
+  // The paths only show where code lets go of bare data that it has by name. Anything else may get anywhere, with all that it holds.
+  void expose_unfollowed(void) {
+    WTF::Vector<u32> work, of_system;
+    HashSet<u32> seen;
+    auto add = [&](V o) { if (has_contents(o) && seen.add(o).isNewEntry) work.append(o); };
+    for (auto& [at, variable] : b.variables) if (variable.module == NO_MODULE && !exposed.contains(at)) of_system.append(at);
+    for (auto& final : b.finals) if (!is_bare_data(final.object)) add(final.object);
+    for (u32 at : b.unfollowed) add(b.variables.get(at).value);
+    while (work.size())
+      if (u32 o = work.takeLast(); each_inner(o, add), !is_frozen_data(o)) expose(o);
+    for (u32 at : of_system) exposed.remove(at);
   }
   // Returns false if the key may lead elsewhere too.
   B look_into(const Prebuild::Path& path, V o, u64 n, auto go_on) {
@@ -566,10 +569,7 @@ public:
     take_precaution(b.is_cautious, "cycle", [&] { cycles = find_cycles(); });
     // Only the last report is read.
     if (b.assumes_encapsulation && (!b.is_cautious || b.shared->starts_over)) return;
-    take_precaution(!b.assumes_encapsulation, "exposed", [&] {
-      doubts_owners = true;
-      for (auto& final : b.finals) if (!exposed.contains(final.object) && owns_data(final.object)) expose(final.object);
-    });
+    take_precaution(!b.assumes_encapsulation, "exposed", [&] { doubts_owners = true, expose_unfollowed(); });
   }
 };
 // This finds the changes that a step has made through a variable of its own module.
@@ -929,6 +929,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     b.paths.appendList({ target, next(), next() });
     for (u32 keys = b.paths.last(); keys--;) b.paths.append(next());
   }
+  while (u32 at = next()) b.unfollowed.append(at);
   // The variables of an executable that is not at a fixed address cannot be kept.
   if (!b.lists_digests && (CHECKING || (u64)areas[0].data() >= IMAGE)) _exit(0);
   b.shared = (Prebuild::Shared*)mmap(0, sizeof *b.shared, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

@@ -95,12 +95,12 @@ const cases = PLACES.flatMap((place, k) => [
   ...OWNERS.map((owner, n) => programOf(owner, [], CALLERS[(n + k) % CALLERS.length], place)),
   ...DETOURS.map((detour, n) => programOf(OWNERS[(n + k) % 6], [detour], CALLERS[n % CALLERS.length], place)),
 ]);
-for (const records of ["--with", "--without"])
-  check("a declaration waits for a store by a detour, " + records + " records", together(cases).join!(cases), [
+// Only with encapsulation does the build have to find each of them.
+for (const flags of ["--with records", "--with encapsulation,records", "--with encapsulation --without records"])
+  check("a declaration waits for a store by a detour, " + flags, together(cases).join!(cases), [
     "--sealed",
     "--no-bundle",
-    records,
-    "records",
+    ...flags.split(" "),
   ]);
 check("it does in a single file", programOf(OWNERS[1], [DETOURS[12]], CALLERS[2], "alone"));
 

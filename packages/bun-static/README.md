@@ -236,8 +236,9 @@ the parameters of functions and methods, by their names. Unless the build is `--
 What a method or a callback stores to may change at any time, so only its own module uses that during the build, up to the next statement that is left.
 Data on a path from a top-level variable also counts as changed by code that passes it on, stores it or returns it, unless it is frozen. `--without caution` drops that, and so evaluates more.
 Functions, instances of the program's classes and objects that mostly have functions are no data.
-Without a profile, one that holds data may change at any time. With a profile or `--with encapsulation`, the build takes it to change only in the ways above, and warns of the declarations that rely on that.
-`--keep` lists them in `risks.txt`, and `--without encapsulation` leaves them to run time. Neither covers a function, or an object that only has functions, whose member is added or replaced through another name.
+Without a profile, those may change at any time, and so may data that has a function, a promise, a pattern, the object of a namespace, data that a method such as `sort` hands out, and all that any of them holds.
+With a profile or `--with encapsulation`, the build takes them to change only in the ways above, and warns of the declarations that rely on that. `--verify-prebuilt` compares those too.
+`--keep` lists them in `risks.txt`, and `--without encapsulation` leaves them to run time. Neither covers a top-level function that the declaration only passes on inside of another function, or the third parameter of a callback that the build cannot identify.
 This is no proof. Where the build relies on that, or is `--without caution`: of those objects, and of what code has from `this` (as above), from a closure or from a namespace, it misses an object that is stored in another at run time, passed inside of a literal, returned by another method or a getter, or given to a function by another name.
 It misses a store through a proxy or a bound method that the build has made, and a function or class under a computed key that is read through another variable. A declaration that makes a closure over such an object, or keeps such a function, is taken not to have looked into it.
 It also misses a store to a member of a function that, around a cycle, precedes the function's own module.

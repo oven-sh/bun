@@ -89,16 +89,15 @@ export async function prebuild(
     verify?: boolean;
     keep?: string;
     without?: string[];
-    record?: unknown;
-    profile?: unknown;
+    profile?: string;
     withEncapsulation?: boolean;
   },
 ) {
   const isCautious = !options.without?.includes("caution");
-  // The runs of a profile have compared the values.
+  // The runs of a profile have compared the values. A build that verifies has to cover all that one with a profile evaluates.
   const assumesEncapsulation =
     !options.without?.includes("encapsulation") &&
-    (!isCautious || !!(options.record || options.profile || options.withEncapsulation));
+    (!isCautious || !!(options.verify || options.profile || options.withEncapsulation));
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {

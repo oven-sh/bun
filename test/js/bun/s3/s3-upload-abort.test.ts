@@ -366,15 +366,68 @@ test.concurrent("a writer() that failed with nothing pending takes writes until 
       waitFor: `reqs.abort === 1`,
       then: `
         console.log("after the failure", w.write("hello"));
-        await w.flush();
+        console.log("flush()", await w.flush().catch(e => e.code));
         console.log("after flush()", w.write("hello"));
-        await w.end();
+        console.log("end()", await w.end());
         console.log("after end()", w.write("hello"));
       `,
       answer: { part: `error(403, "AccessDenied")` },
     }),
   ).toEqual({
-    stdout: `after the failure 5\nafter flush() 5\nafter end() 0\n{"create":1,"part":1,"complete":0,"abort":1,"put":0}\n`,
+    stdout: `after the failure 5\nflush() AccessDenied\nafter flush() 5\nend() 0\nafter end() 0\n{"create":1,"part":1,"complete":0,"abort":1,"put":0}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
+// Nothing tells script that the reply to Create was read. stat() gives it the time.
+test.concurrent.each([
+  { kind: "create", waitFor: "reqs.create === 1", requests: `{"create":1,"part":0,"complete":0,"abort":0,"put":0}` },
+  { kind: "part", waitFor: "reqs.abort === 1", requests: `{"create":1,"part":1,"complete":0,"abort":1,"put":0}` },
+])("end() rejects after $kind failed with nothing pending", async ({ kind, waitFor, requests }) => {
+  expect(
+    await run({
+      body: `const w = client.file("key").writer(opts); w.write(new Uint8Array(partSize));`,
+      waitFor,
+      then: `
+        await client.file("key").stat();
+        console.log(await Promise.resolve(w.end()).then(String, e => [e.name, e.code, e.message, e.path].join(" ")));
+        console.log(await w.end(), await w.flush());
+      `,
+      answer: { [kind]: `error(403, "AccessDenied")` },
+    }),
+  ).toEqual({
+    stdout: `S3Error AccessDenied message key\n0 0\n${requests}\n`,
+    stderr: "",
+    exited: 0,
+  });
+});
+
+test.concurrent.each([
+  ["nothing pending", ""],
+  ["flush() pending", "w.flush();"],
+])("the host's end() rejects after the graph of the writer() was disposed with %s", async (_, pending) => {
+  const body = `
+    const graph = new Bun.ModuleGraph();
+    const [leftover, ran] = [Promise.withResolvers(), Promise.withResolvers()];
+    let w;
+    graph.run(() => {
+      w = client.file("key").writer(opts);
+      w.write(new Uint8Array(partSize));
+      ${pending}
+      leftover.promise.then(() => (w.flush(), w.end(), ran.resolve()));
+    });
+  `;
+  const then = `
+    graph.dispose();
+    while (Date.now() < deadline && reqs.abort === 0) await Bun.sleep(10);
+    leftover.resolve();
+    await ran.promise;
+    console.log(await Promise.resolve(w.end()).then(String, e => e.code), w.end());
+  `;
+  const answer = { part: `createGate.promise.then(() => new Response(""))` };
+  expect(await run({ body, waitFor: `reqs.part === 1`, then, answer })).toEqual({
+    stdout: `AbortError 0\n{"create":1,"part":1,"complete":0,"abort":1,"put":0}\n`,
     stderr: "",
     exited: 0,
   });

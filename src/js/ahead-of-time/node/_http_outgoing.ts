@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d0558056989fd3973bd8f2131cb842448abda9b5e6e0cf4f14c2768e98f52636.
+// Written against that file with the SHA-256 e54f52de143344f5ba83105932a8d40d2f9e6de8c8a537c46b7c0f4dc827bea2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -159,6 +159,7 @@ function isContentDispositionField(s: string) {
 
 const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
 const RE_UTF8 = /^utf-?8$/i;
+const RE_BINARY_TO_TEXT = /^(?:hex|base64(?:url)?)$/i;
 // On the entry of outputData that starts with a head that may be beyond Latin-1.
 const kStartsWithHead = Symbol("kStartsWithHead");
 
@@ -2150,6 +2151,10 @@ function write_(
     }
     return false;
   }
+
+  // Buffer.byteLength() only estimates these.
+  if (encoding && typeof chunk === "string" && matches(RE_BINARY_TO_TEXT, encoding))
+    chunk = Buffer.from(chunk, encoding);
 
   let len: number | undefined;
 

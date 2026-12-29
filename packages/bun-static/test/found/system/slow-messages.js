@@ -7,7 +7,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { WebSocketServer } from "ws";
 import { checkpoint } from "../../system/common.js";
-import { key, leaf as cert } from "../../system/peers/network.json";
+import { leaf as cert, key } from "../../system/peers/network.json";
 
 const [TIMEOUT, DURATION, PAUSE, SIZE] = [2000, 4000, 100, 2 ** 24];
 const UPGRADE = `GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${"A".repeat(22)}==\r\n\r\n`;

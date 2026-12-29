@@ -5,7 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
 import { checkpoint } from "../../system/common.js";
-import { key, leaf as cert } from "../../system/peers/network.json";
+import { leaf as cert, key } from "../../system/peers/network.json";
 
 const [TIMEOUT, DURATION, PAUSE, SIZE] = [3000, 6000, 100, 2 ** 24];
 let end;

@@ -54,6 +54,7 @@ describe.skipIf(!!unsupported)("compile/aot/react-compiler", () => {
     ["impure-call-after-statement-in-catch", "impure"],
     ["parser-rewrites-before-the-compiler", "impure"],
     ["commonjs-component", "impure"],
+    ["require-of-a-react-package", "pure"],
     ["pure-components", "pure"],
     ["code-that-nothing-reaches-beside-a-component", "pure"],
   ])("same-as-bundle/%s", (name, purity) => {

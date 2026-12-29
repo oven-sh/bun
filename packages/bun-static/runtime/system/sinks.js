@@ -401,8 +401,9 @@ Object.defineProperties(prototype, {
   [Symbol.toStringTag]: { __proto__: null, value: "FileSink", configurable: true },
 });
 
-/** For process.stdout and the like. */
-function sinkOf(original) {
+/** For process.stdout and the like. A tty.WriteStream only writes at once if it does have a terminal. */
+function sinkOf(original, isOfTTY) {
+  if (isOfTTY) return new FileSink(writerOf(original));
   const fd = descriptorFor(original);
   return ($sys.setStreamBlocking(fd, true), new FileSink(new Writer().open(fd, $sys.streamKind(fd), true)));
 }

@@ -2884,7 +2884,7 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
         putDirectNamed(vm, heap, "totalGlobalHandlesMemory"_s, jsNumber(0));
         putDirectNamed(vm, heap, "usedGlobalHandlesMemory"_s, jsNumber(0));
         putDirectNamed(vm, heap, "usedMemory"_s, jsNumber(0));
-        putDirectNamed(vm, heap, "memoryLimit"_s, jsNumber(0));
+        putDirectNamed(vm, heap, "memoryLimit"_s, jsNumber(WTF::ramSize()));
         putDirectNamed(vm, heap, "mallocedMemory"_s, jsNumber(0));
         putDirectNamed(vm, heap, "externalMemory"_s, JSC::jsNumber(vm.heap.externalMemorySize()));
         putDirectNamed(vm, heap, "peakMallocedMemory"_s, jsNumber(0));

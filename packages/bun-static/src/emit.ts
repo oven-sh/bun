@@ -707,7 +707,7 @@ export class Emitter {
   protected made(code: Node, rep: Rep) {
     return this.result({ code, rep, type: this.instr.type }, true);
   }
-  #edge(from: Block, to: Block): Code {
+  #edge(from: Block, to: Block, drops = true): Code {
     const { ownership } = this;
     this.#jumpedTo.add(to);
     if (!this.held.size && !to.phis.length) return goto(this.#label(to));
@@ -726,7 +726,7 @@ export class Emitter {
       if (live.has(phi) && ownership.isOwned(phi) && ownership.tracked(input) && !dying.delete(base(input)))
         copies.push(this.share(this.value(input)));
     }
-    return [copies, [...dying].map(v => this.drop(v)), assignments, goto(this.#label(to))];
+    return [copies, drops && [...dying].map(v => this.drop(v)), assignments, goto(this.#label(to))];
   }
   #canSkip = (i: Instr) => {
     const [integers, turns] = [this.#integers, this.#turns];
@@ -859,17 +859,19 @@ export class Emitter {
   #label(b: Block) {
     return `${this.#integers ? "q" : "b"}${b.id}`;
   }
-  #return(value?: Value): Code {
+  #return(value?: Value, drops = true): Code {
     const rep = this.resultRep(this.instance);
     return [
-      [...this.held].map(v => this.drop(v)),
+      drops && [...this.held].map(v => this.drop(v)),
       ret(rep === "void" ? undefined : value ? as(value, rep) : zero(rep), !value),
     ];
   }
   protected unwind(): Code {
     const { block } = this.instr;
     if (!block.guarded && !this.ownership.guarded.has(this.instance)) return [call("uncaught", []), OOPS];
-    return block.handler ? this.#edge(block, block.handler) : this.#return();
+    // In a long list of calls, each would have code to drop the results of all before it. The collector can do that.
+    const drops = this.held.size <= 256;
+    return block.handler ? this.#edge(block, block.handler, drops) : this.#return(undefined, drops);
   }
   /** Before the instruction has done anything with the operands that it consumes. */
   #throw(raise: Code): Code {

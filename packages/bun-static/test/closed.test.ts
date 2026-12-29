@@ -349,3 +349,20 @@ describe.concurrent.skipIf(!hasTier)("a built-in that serves as a record", () =>
     await agrees(withRecords(`record.x = word; show(Object.keys(n > 5 ? Object : record))`), "closed");
   });
 });
+
+test.concurrent.skipIf(!hasTier)("the code for a long list of calls that may throw grows linearly", async () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-closed-"));
+  const sizes: number[] = [];
+  for (const length of [300, 600]) {
+    const calls = Array.from({ length }, (_, k) => `row(${k})`);
+    const top = `let bad;
+      function row(k) { if (k === bad) throw new Error("at " + k); const o = { k }; o.k++; return o; }
+      function sum(...rows) { let all = 0; for (const o of rows) all += o.k; return all; }
+      function caught() { let o = row(-2); try { o = row(-3); return sum(${calls}); } catch { return o.k; } }`;
+    const body = `for (bad = -1; bad < ${length}; bad += n + 5) show(caught(), attempt(() => show(sum(${calls}))));`;
+    const kept = join(directory.path, `${length}`);
+    expect((await agrees(body, "", top, ["--keep", kept])).isClosed).toBe(true);
+    sizes.push(Bun.file(join(kept, "program.ir")).size);
+  }
+  expect(sizes[1] / sizes[0]).toBeLessThan(2);
+});

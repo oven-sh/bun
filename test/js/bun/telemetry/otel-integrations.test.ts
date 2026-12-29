@@ -198,6 +198,29 @@ describe("node:fs / Bun.file / Bun.write", () => {
     expect(got.every(s => s.kind === 0)).toBe(true);
   });
 
+  test("a call on a descriptor has no span, so a stream has one and not one for each chunk", async () => {
+    using dir = tempDir("otel-fs-fd", { "in.txt": Buffer.alloc(256 * 1024, "a").toString() });
+    const file = path.join(String(dir), "in.txt");
+    await collect();
+    for await (const _ of fs.createReadStream(file, { highWaterMark: 1024 }));
+    const fd = fs.openSync(file, "r+");
+    fs.writeSync(fd, "a");
+    fs.writeFileSync(fd, "a");
+    fs.fsyncSync(fd);
+    await new Promise(resolve => fs.write(fd, "a", resolve));
+    await Bun.write(Bun.file(fd), "a");
+    await Bun.file(fd).text();
+    fs.closeSync(fd);
+    await using handle = await fs.promises.open(file);
+    await handle.stat();
+    await handle.readFile();
+    expect((await collect("bun.fs")).map(s => [s.name, s.attributes["file.path"]])).toEqual([
+      ["fs.open", file],
+      ["fs.openSync", file],
+      ["fs.open", file],
+    ]);
+  });
+
   test("Bun.write() to S3 is no fs span", async () => {
     const uploads: string[] = [];
     using s3 = Bun.serve({

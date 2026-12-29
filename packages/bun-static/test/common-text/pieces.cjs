@@ -26,6 +26,10 @@ function side() {
     (text, piece, n) => text.slice(n % 9000, (n % 9000) + 33_000) + piece,
     (text, piece, n) => text.slice(n % 9),
     (text, piece) => JSON.stringify([text]) + piece + text,
+    text => text + text,
+    (text, piece, n) => n + (text + piece).repeat(3),
+    (text, piece, n) => "".padEnd(2 * text.length + (n % text.length), n + text),
+    (text, piece, n) => text.padStart(text.length + 40_000, n + piece),
   ];
   const takes = [
     () => {},
@@ -67,7 +71,7 @@ const sides = [side(), require("node:vm").runInThisContext(`/* bun:jsc */ (${sid
 for (let round = 0; round <= +process.argv[2]; round++) {
   console.log(...sides.map(side => side.restart(round)));
   // Each round only has some kinds of steps.
-  const [sums, pieces, takes, tiers] = [1 + below(16), 1 + below(9), 2 + below(7), 1 + below(2)];
+  const [sums, pieces, takes, tiers] = [1 + below(20), 1 + below(9), 2 + below(7), 1 + below(2)];
   for (let n = 0; n < 150; n++) {
     const tier = (round + below(tiers)) % 2;
     const lasts = below(2);

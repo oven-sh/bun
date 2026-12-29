@@ -57,6 +57,10 @@ describe.concurrent.skipIf(!hasTier)("a sum that is only made to be passed", () 
   test.skipIf(isASAN)("nor with a limit on data", () =>
     compare("sums.cjs", "--without=inference", [String(length), "sums", steps], {}, "ulimit -d 2000000"),
   );
+  // A repetition of this length only stays unwritten where the memory ends before the heap does.
+  test.each(["doubled", "aroundRepeat"])("nor with a repetition, %s", kind =>
+    compare("sums.cjs", "--without=inference", [String(length), kind, steps], { BUN_STATIC_MEMORY_MB: "1500" }),
+  );
   test("is only flattened once if it is read", () =>
     compare("sums.cjs", "--without=inference", [String(length), "readSums", steps]));
   test.each([...MODES, "--without=inference,ropes"])("keeps its characters, %s", flags =>

@@ -20,13 +20,18 @@ static B is_first_sum_of(P owner) { return !(EXTRA(owner) & BUFFER) && is_common
 struct OwnRopes {
   typedef RopePiece<P> Piece;
   static constexpr B IS_PICKED_WHEN_FLAT = true;
-  static B has_pieces(P s) { return is_sum(s); }
+  // A repetition of a long unit is a sum of those. What is left of the last one is copied. See repeats.h.
+  static B has_pieces(P s) { return is_sum(s) || (is_rope(s) && is_repeat(s) && may_be_common(ROPE(s)->split, IS_WIDE(unit_of(s)))); }
   static B is_wide(P s) { return IS_WIDE(s); }
   static void each_piece(Piece sum, auto take) {
     Rope rope = *ROPE(sum.text);
-    take(Piece { R_P(rope.left), sum.at, rope.split }), take(Piece { R_P(rope.right), sum.at + rope.split, sum.length - rope.split });
+    if (is_repeat(sum.text)) for (u64 at = 0; at + rope.split <= sum.length; at += rope.split) take(Piece { R_P(rope.left), sum.at + at, rope.split });
+    else take(Piece { R_P(rope.left), sum.at, rope.split }), take(Piece { R_P(rope.right), sum.at + rope.split, sum.length - rope.split });
   }
   static P in_common(Piece piece) {
+    // Unlike other drafts, a repetition does not become flat however often it is copied.
+    if (P s = piece.text; is_rope(s) && is_repeat(s) && (BRIDGE.must_share || is_picked_for_common(bytes_of_text(s))) && can_make_common(bytes_of_text(s)))
+      flatten(s), make_common(owner_of_text(s));
     if (is_rope(piece.text) || !becomes_common(piece.text, piece.length)) return nullptr;
     return HISTORY(owner_of_text(piece.text)).is_piece = true, piece.text;
   }
@@ -242,11 +247,11 @@ RARE void make_room_for_flat(i64 coming) {
 RARE void make_room_for_sums(void) {
   i64 coming = 0;
   for (auto& item : BRIDGE.outgoing.subspan(BRIDGE.start))
-    if (P s = item.pointer; (u64)s >= HEAP && TAG(s) == STRING_TAG && LEN(s) > HUGE_TEXT && is_sum(s)) coming += size_when_flat(s);
+    if (P s = item.pointer; (u64)s >= HEAP && TAG(s) == STRING_TAG && LEN(s) > HUGE_TEXT && OwnRopes::has_pieces(s)) coming += size_when_flat(s);
   make_room_for_flat(coming);
 }
 RARE JSC::JSString* sum_for_engine(P s) {
-  if (!is_sum(s) || !StringImpl::isValidLength<char16_t>(LEN(s))) return nullptr;
+  if (!OwnRopes::has_pieces(s) || !StringImpl::isValidLength<char16_t>(LEN(s))) return nullptr;
   InHeap in_heap;
   // A message cannot throw if a limit leaves no room to flatten it.
   SetForScope sharing(BRIDGE.must_share, lean.is_on && lacks_pages_for(size_when_flat(s)) && is_beyond_limit(size_when_flat(s), spare_room() + HUGE_PAGE));

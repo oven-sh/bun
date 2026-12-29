@@ -42,6 +42,13 @@ function side() {
       sum: (own, other, n) => (other.last = own.text + n),
       sumOfPart: (own, other, n) => (other.last = own.text.slice(n % 999, length / 3) + "..."),
     },
+    doubled: {
+      sum: (own, other) => other.lengthOf((own.text += "x") + own.text),
+      repeated: (own, other, n) => (other.last = n + (own.text += "x").repeat(3)),
+    },
+    aroundRepeat: {
+      prefix: (own, other, n) => (other.last = n + (own.kept[0] ??= "ab".repeat(length))),
+    },
     // These are flattened once in Bun.
     readSums: {
       inTurn(own, other, n) {

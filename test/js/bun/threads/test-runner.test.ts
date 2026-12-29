@@ -145,6 +145,37 @@ test("the coverage report is made while threads call functions for the first tim
   expect(exitCode).toBe(0);
 });
 
+// Not concurrent: the two threads have to run at the same moment.
+test("two threads that read import.meta.env first get the same object", async () => {
+  // With --isolate, each file has its own.
+  const source = `
+    import { expect, test } from "bun:test";
+    test("same", () => {
+      const gate = { arrived: 0 };
+      const holders = [...Array(20).fill({ env: 0 }), import.meta];
+      const read = () => holders.map((holder, round) => {
+        for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2 * (round + 1); );
+        return holder.env;
+      }).pop();
+      const other = new Thread(read);
+      expect(read() === other.join()).toBe(true);
+    });`;
+  using dir = tempDir(
+    "threads-env",
+    Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`${i}.test.js`, source])),
+  );
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--useJSThreads", "--isolate"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(" 10 pass\n 0 fail\n");
+  expect(exitCode).toBe(0);
+});
+
 const callsOfFakeTimers = [
   "useFakeTimers()",
   "useRealTimers()",

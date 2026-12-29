@@ -141,6 +141,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
   }
 
   observe(options?: PerformanceObserverInit) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A PerformanceObserver");
     let requested: string[] | undefined;
     let isTypeMode = false;
     if (options != null && typeof options === "object") {
@@ -194,6 +195,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
   }
 
   disconnect() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A PerformanceObserver");
     this[kNodeObserver]?.disconnect();
     this[kNodeObserver] = undefined;
     return super.disconnect();

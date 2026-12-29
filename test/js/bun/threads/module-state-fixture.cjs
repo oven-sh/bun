@@ -232,6 +232,34 @@ row("node:http2", 20, async (id, atEnd) => {
   };
 });
 
+const arrivals = new Int32Array(new SharedArrayBuffer(4));
+
+// Threads that were woken would be too far apart. Each round shows that all of them are running at the moment.
+function meet(rounds) {
+  while (rounds--) {
+    const goal = (Math.floor(Atomics.add(arrivals, 0, 1) / ids.length) + 1) * ids.length;
+    while (Atomics.load(arrivals, 0) < goal);
+  }
+}
+
+// Only the first such requests of a process can race.
+row("node:http2 with a destroyed session", 1, async (_, atEnd) => {
+  const http2 = require("node:http2");
+  const server = http2.createServer((req, res) => res.end());
+  const port = await listen(server, atEnd);
+  const client = http2.connect(`http://${host}:${port}`).on("error", () => {});
+  await once(client.request().resume(), "close");
+  client.destroy(new Error());
+  return async () => {
+    meet(5);
+    client.request().on("error", () => {});
+    meet(1);
+    same(client.socket?.remotePort, port);
+    await null;
+    same(client.socket, undefined);
+  };
+});
+
 row("ws", 50, async (id, atEnd) => {
   const { WebSocket, WebSocketServer } = require("ws");
   const server = require("node:http").createServer();

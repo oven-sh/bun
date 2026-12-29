@@ -32,6 +32,19 @@ EXPORTED void count(const OnBeforeParseArguments *args, OnBeforeParseResult *res
   shout(args, result);
 }
 
+EXPORTED void only_read(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
+  result->fetchSourceCode(args, result);
+}
+
+EXPORTED void shout_in_typescript(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
+  if (args->default_loader == BUN_LOADER_TS) shout(args, result);
+}
+
+EXPORTED void shout_as_typescript(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
+  shout(args, result);
+  result->loader = BUN_LOADER_TS;
+}
+
 EXPORTED void refuse(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
   static const char message[] = "the native plugin refuses this file";
   BunLogOptions options = {0};

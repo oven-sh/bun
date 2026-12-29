@@ -14,7 +14,9 @@
 // not agree with length in message" and drops the connection). The dispatch
 // loop must enforce the frame boundary on every message.
 import { SQL } from "bun";
+import { heapStats } from "bun:jsc";
 import { afterAll, expect, test } from "bun:test";
+import { isASAN, isDebug } from "harness";
 import {
   listeningServer,
   pgAuthenticationOk,
@@ -171,6 +173,14 @@ const malformed: { name: string; frame: Buffer }[] = [
     frame: pgRaw("E", Buffer.concat([Buffer.from("S"), pgCString("ERROR"), Buffer.from("M"), Buffer.from("msg")])),
   },
   {
+    name: "NoticeResponse whose last field value has no NUL terminator",
+    frame: pgRaw("N", Buffer.concat([Buffer.from("S"), pgCString("NOTICE"), Buffer.from("M"), Buffer.from("msg")])),
+  },
+  {
+    name: "NoticeResponse with tail bytes after the list terminator",
+    frame: pgRaw("N", Buffer.concat([Buffer.from("S"), pgCString("NOTICE"), pgCString(""), pgCString("tail")])),
+  },
+  {
     // DataRow whose declared frame is longer than its body: the decoder reads
     // the one cell and returns, leaving the 8 padding bytes for the next
     // dispatch to misparse.
@@ -204,6 +214,26 @@ test("postgres: well-formed ParameterStatus and NotificationResponse during star
   try {
     const rows: any = await db`select n`.simple();
     expect(rows[0]).toEqual({ n: "after" });
+  } finally {
+    await db.close({ timeout: 0 }).catch(() => {});
+  }
+});
+
+// heapStats() does not count what ASAN allocates, and is slow in a debug build. Other threads only add to a count.
+test.skipIf(isASAN || isDebug)("postgres: the fields of a NoticeResponse are not copied", async () => {
+  const notice = pgRaw("N", Buffer.concat([pgCString("SNOTICE"), pgCString("Mskipped a row"), pgCString("")]));
+  const reply = [...Array(5000).fill(notice), ...okRow("after")];
+  current = { atStartup: [pgReadyForQuery()], atQuery: Array(5).fill(reply) };
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${port}/db`, max: 1 });
+  try {
+    let fewest = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const before = heapStats().mimalloc.malloc_normal_count;
+      const rows: any = await db`select n`.simple();
+      fewest = Math.min(fewest, heapStats().mimalloc.malloc_normal_count - before);
+      expect(rows[0]).toEqual({ n: "after" });
+    }
+    expect(fewest).toBeLessThan(5000);
   } finally {
     await db.close({ timeout: 0 }).catch(() => {});
   }

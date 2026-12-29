@@ -1,2 +1,0 @@
-[bun_boringssl]
-"tested_then_indexed:src/boringssl/lib.rs" = 1

@@ -18,7 +18,7 @@ A call with exactly one argument is allowed, because that's how you make an arra
 
 It's the TypeScript version of `no-array-constructor`.
 
-`--fix` rewrites the call as an array literal.
+`--fix` rewrites the call as an array literal. If the file declares or imports its own `Array`, or if the `[` would continue the line before it, only `--fix-dangerously` does.
 
 This rule is on by default in TypeScript files.
 

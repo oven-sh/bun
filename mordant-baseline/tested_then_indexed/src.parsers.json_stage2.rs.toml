@@ -1,2 +1,0 @@
-[bun_parsers]
-"tested_then_indexed:src/parsers/json_stage2.rs" = 5

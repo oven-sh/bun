@@ -1107,9 +1107,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let decls = data.decls.slice_mut();
             let mut kept = 0;
             for at in 0..decls.len() {
-                let is_var_require = decls[at].value.is_none()
-                    && matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
-                        if p.is_var_require(id.r#ref));
+                let is_var_require = matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
+                    if p.is_var_require(id.r#ref));
                 if !is_var_require {
                     decls.swap(kept, at);
                     kept += 1;
@@ -1655,9 +1654,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: stmt.loc,
                 });
                 return;
-            } else if block_stmts.len() == 1 && !statement_cares_about_scope(&block_stmts[0]) {
+            } else if let [only] = block_stmts
+                && !statement_cares_about_scope(only)
+            {
                 // Unwrap blocks containing a single statement
-                stmts.push(block_stmts[0]);
+                stmts.push(*only);
                 return;
             }
         }
@@ -2018,11 +2019,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// file is CommonJS, also inside a dead clause. Returns what to restore.
     pub(super) fn enter_dead_branch(&mut self) -> (bool, bool) {
         let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
-        (self.is_control_flow_dead, self.is_in_dead_clause) = (true, false);
+        // A value that `Define::insert_in_specifiers` inlines can change, so no branch on it is dead
+        self.is_control_flow_dead |= !self.uses_specifier_defines;
+        self.is_in_dead_clause = false;
         was_dead
     }
 
-    fn enter_dead_clause(&mut self) {
+    pub(super) fn enter_dead_clause(&mut self) {
         self.is_in_dead_clause |= !self.is_control_flow_dead;
         self.is_control_flow_dead = true;
     }

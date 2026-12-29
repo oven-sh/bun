@@ -657,6 +657,47 @@ describe.concurrent("socket", () => {
     20_000,
   );
 
+  it.concurrent.skipIf(isWindows)(
+    "a poll that ends more than a second late still counts as a sweep",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          import { sweepSocketTimers } from "bun:internal-for-testing";
+          let timeouts = 0;
+          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { timeout: () => void timeouts++, data() {} } });
+          sweepSocketTimers(1);
+          // Due at the second sweep. The poll for the timer passes the first one.
+          client.timeout(5);
+          const { promise, resolve } = Promise.withResolvers();
+          setTimeout(resolve, 4500);
+          console.log("ready");
+          await promise;
+          const early = timeouts;
+          sweepSocketTimers(1);
+          console.log(early, timeouts);
+          `,
+        ],
+        env: noGCEnv,
+        stderr: "inherit",
+      });
+      const reader = proc.stdout.getReader();
+      await reader.read();
+      // Nothing tells that the child has entered its poll.
+      await Bun.sleep(200);
+      proc.kill("SIGSTOP");
+      await Bun.sleep(6000);
+      proc.kill("SIGCONT");
+      const { value } = await reader.read();
+      expect(new TextDecoder().decode(value)).toBe("0 1\n");
+      expect(await proc.exited).toBe(0);
+    },
+    20_000,
+  );
+
   it.concurrent(
     "the event loop fires a timeout on the clock, and not early",
     async () => {

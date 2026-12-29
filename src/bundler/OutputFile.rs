@@ -47,9 +47,9 @@ pub struct OutputFile {
     pub includes_database_log: bool,
     /// `namespace:path` of a module that a plugin gave. `src_path` is its path alone, and names no file on disk.
     pub plugin_module: Option<Box<[u8]>>,
-    /// For a metafile: where a file was read that no module imports, as one of `--asset`. It has no `src_path`, because that pairs a file
+    /// For a metafile: where its bytes were read for no module, as those of `--asset`. They are no `src_path`, because that pairs a file
     /// with the entry point whose source it is.
-    pub asset_path: Option<Box<[u8]>>,
+    pub asset_paths: Vec<Box<[u8]>>,
 }
 
 #[derive(Default)]
@@ -90,7 +90,7 @@ impl OutputFile {
             exports: BundleExports::default(),
             includes_database_log: false,
             plugin_module: None,
-            asset_path: None,
+            asset_paths: Vec::new(),
         }
     }
 }
@@ -236,7 +236,7 @@ impl OutputFile {
             exports: BundleExports::default(),
             includes_database_log: false,
             plugin_module: None,
-            asset_path: None,
+            asset_paths: Vec::new(),
         }
     }
 
@@ -249,7 +249,7 @@ impl OutputFile {
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
             plugin_module: self.plugin_module.clone(),
-            asset_path: self.asset_path.clone(),
+            asset_paths: self.asset_paths.clone(),
             ..*self
         }
     }

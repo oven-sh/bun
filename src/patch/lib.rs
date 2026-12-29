@@ -1301,12 +1301,9 @@ fn parse_diff_line_paths(line: &[u8]) -> Option<(&[u8], &[u8])> {
     // const match = line.match(/^diff --git a\/(.*?) b\/(.*?)\s*$/)
 
     const PREFIX: &[u8] = b"diff --git a/";
-    if !line.starts_with(PREFIX) {
-        return None;
-    }
     // diff --git a/banana.ts b/banana.ts
     //              ^
-    let rest = strings::trim_right(&line[PREFIX.len()..], WHITESPACE);
+    let rest = strings::trim_right(line.strip_prefix(PREFIX)?, WHITESPACE);
     if rest.is_empty() {
         return None;
     }
@@ -1611,7 +1608,7 @@ fn git_diff_postprocess(stdout: &mut Vec<u8>, old_folder: &[u8], new_folder: &[u
 /// ```
 fn should_skip_line(line: &[u8]) -> bool {
     line.is_empty()
-        || (matches!(line[0], b' ' | b'-' | b'+')
+        || (matches!(line, [b' ' | b'-' | b'+', ..])
             // line like: "--- a/numbers.txt" or "+++ b/numbers.txt" we should not skip
-            && !(line.len() >= 4 && (&line[0..4] == b"--- " || &line[0..4] == b"+++ ")))
+            && !(line.starts_with(b"--- ") || line.starts_with(b"+++ ")))
 }

@@ -24,8 +24,8 @@ def memory(name, size):
 class Ladder:
     def __init__(self, world, name, is_writable=True):
         self.w, self.name, (self.entries, self.capacity) = world, name, memory(f"{name} memory", 4)
-        fields = {"capacity": (0, 8), "start": (8, 8), "len": (16, 8), "layout": (24, 332)}
-        self.struct = Struct(f"{name} ladder", (360, 8, fields), {"layout": 4}, is_writable)
+        fields = {"capacity": (0, 8), "start": (8, 8), "len": (16, 8), "layout": (24, 344)}
+        self.struct = Struct(f"{name} ladder", (368, 8, fields), {"layout": 4}, is_writable)
         self.entries.is_writable, self.parts = is_writable, [self.struct, self.entries]
 
     def enter(self, s):
@@ -60,7 +60,7 @@ class Ladder:
     def invariant(self, s, *others):
         """It may have got other memory."""
         capacity, start, len_ = (s.field(self.struct, it) for it in ("capacity", "start", "len"))
-        seen, places = self.seen(s, s.memory[self.struct][24:356]), [(self.entries, self.capacity), *others]
+        seen, places = self.seen(s, s.memory[self.struct][24:368]), [(self.entries, self.capacity), *others]
         is_there = [And(start == a.region.anchor, capacity == b) for a, b in places]
         facts = {self.name: And(order(len_, capacity, 1 << 50), Or(capacity == 0, *is_there), self.is_laid_out(seen))}
         facts[f"{self.name} fits"] = And(clauses(Implies(len_ != 0, self.fits(seen, len_))))
@@ -109,7 +109,8 @@ def run(w, step, own, other, work, places, found=None):
         w.end, w.start, w.older_len, w.room = map(get, ["end", "start", "older_len", "room"])
         w.parser, w.has_other, w.may_store = t.field(parts["r"], "parser"), BoolVal("other" in addresses), BoolVal(True)
         a = SimpleNamespace(to=values[-1].term)
-        defined = [Not(formula(Value(t.memory[parts[it]]).poison)) for it in addresses]
+        # A ladder ends with 4 bytes of padding.
+        defined = [Not(formula(Value(t.memory[parts[it]][: None if it == "r" else -4]).poison)) for it in addresses]
         facts = (
             {"defined": And(*defined, w.has_other == (get("attached") != 0), ULT(w.start, 1 << 32))}
             | w.facts(t, step.searches)

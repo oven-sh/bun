@@ -1,0 +1,34 @@
+warning: a failure of `text` ends in a panic
+  --> $DIR/pending_error_panics.rs:10:5
+   |
+LL |     item.text(host).map_err(|_| Full)
+   |     ^^^^^^^^^^^^^^^
+   |
+note: it gets here when this returns
+  --> $DIR/pending_error_panics.rs:14:5
+   |
+LL |     renamed(host, item).unwrap_or_else(|_| panic!("full"))
+   |     ^^^^^^^^^^^^^^^^^^^
+note: this panics
+  --> $DIR/pending_error_panics.rs:14:5
+   |
+LL |     renamed(host, item).unwrap_or_else(|_| panic!("full"))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+   = note: `#[warn(pending_error_panics)]` on by default
+
+warning: this panics when an argument fails to format, which a pending failure can cause
+  --> $DIR/pending_error_panics.rs:27:13
+   |
+LL |     let _ = std::io::Write::write_fmt(out, format_args!("{shown}"));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a failure of this becomes `fmt::Error`
+  --> $DIR/pending_error_panics.rs:21:20
+   |
+LL |         let text = self.1.text(self.0).map_err(|_| fmt::Error)?;
+   |                    ^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns the real error
+
+warning: 2 warnings emitted
+

@@ -90,6 +90,9 @@ pub trait CodeHost: Host {
     ) {
     }
 
+    /// If it `notes_unreached_files()`: `user` was analyzed with a value that `source` exports, or exports again.
+    fn note_value_source(&self, _user: &[u8], _source: &[u8]) {}
+
     /// True if the file, which has no known extension, parses as code.
     fn is_code(&self, _path: &[u8]) -> bool {
         true
@@ -364,6 +367,19 @@ pub trait CodeHost: Host {
         &self,
         _hir: &mut File<'s>,
         _bound: &Bound<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
+    /// Makes exports of the names that an ES module stores on `exports`.
+    fn export_stored_names<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _decisions: &Decisions<'s>,
         _payload: &mut Option<HostPayload>,
     ) -> TreeChange {
         TreeChange::Unchanged

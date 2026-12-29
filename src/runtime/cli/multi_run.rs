@@ -627,10 +627,9 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     } else {
         // Not a package.json script - run as a raw command
         // If it looks like a file path, prefix with bun executable
-        let is_file = !raw_name.is_empty()
-            && (raw_name[0] == b'.'
-                || bun_paths::is_sep(raw_name[0])
-                || has_runnable_extension(raw_name));
+        let is_file = raw_name.first().is_some_and(|&first| {
+            first == b'.' || bun_paths::is_sep(first) || has_runnable_extension(raw_name)
+        });
         let command_z: Box<[u8]> = if is_file {
             let bun_path: &[u8] = bun::self_exe_path().map(|z| z.as_bytes()).unwrap_or(b"bun");
             // Quote the bun path so that backslashes on Windows are not
@@ -677,8 +676,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     let mut script_names: Vec<Box<[u8]>> = Vec::new();
 
     let mut positionals: &[Box<[u8]>] = &ctx.positionals;
-    if !positionals.is_empty() && (&*positionals[0] == b"run" || &*positionals[0] == b"r") {
-        positionals = &positionals[1..];
+    if let [first, rest @ ..] = positionals
+        && matches!(&**first, b"run" | b"r")
+    {
+        positionals = rest;
     }
     for pos in positionals {
         if !pos.is_empty() {

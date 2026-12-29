@@ -1,10 +1,10 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{CompilerOption, is_strict_compiler_option_enabled};
-use bun_lint::types::utils::{get_constraint_info, is_possibly_truthy};
+use bun_lint::types::utils::{can_be_missing, get_constraint_info, is_possibly_truthy};
 use bun_lint::types::{Type, TypeFlags};
 use bun_lint::utils::ts_utils::{
-    is_conditional_test, is_missing_semicolon_before, is_strong_precedence_node,
+    is_conditional_test, is_missing_semicolon_before, is_only_tested, is_strong_precedence_node,
     is_weak_precedence_parent,
 };
 
@@ -287,6 +287,14 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     Some(fixer.replace(mutated_node, [before.as_slice(), text, after.as_slice()].concat()))
 }
 
+/// `list[1]?.done !== false` is true if there's no `list[1]`, and the type of `list[1]` doesn't say that there may be none.
+/// The fix would be `list[1]?.done`.
+fn has_same_result_if_missing(node: Expr, comparison: BooleanComparison) -> bool {
+    comparison.expression_is_nullable_boolean
+        || !can_be_missing(comparison.expression)
+        || comparison.boolean_literal && (comparison.negated || is_only_tested(node))
+}
+
 impl NoUnnecessaryBooleanLiteralCompare {
     fn check<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let Some(comparison) = get_boolean_comparison(node) else {
@@ -302,7 +310,7 @@ impl NoUnnecessaryBooleanLiteralCompare {
             (false, _) => DIRECT,
         };
         let tool = cx.language().tool();
-        cx.report(node, message).fix(|fixer| match tool {
+        cx.report(node, message).fix_where_safe(|| has_same_result_if_missing(node, comparison), |fixer| match tool {
             Tool::Oxlint => fix_as_tsgolint(fixer, node, comparison),
             Tool::Eslint => Some(fix(fixer, node, comparison)),
         });

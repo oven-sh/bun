@@ -87,7 +87,7 @@ impl<'a> Scanner<'a> {
                     return Some(Token::Dot);
                 }
                 [b'/', b'/', ..] => self.pos = line_end(text, self.pos + 2),
-                [b'/', b'*', ..] => self.pos += strings::index_of(&rest[2..], b"*/")? + 4,
+                [b'/', b'*', after @ ..] => self.pos += strings::index_of(after, b"*/")? + 4,
                 [b'#', b'!', ..] if self.pos == 0 => self.pos = line_end(text, 2),
                 [b'#', b'!', ..] => return None,
                 [b'#', ..] => {

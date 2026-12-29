@@ -49,6 +49,21 @@ pub fn parse_for_compile<'s>(
     parse_for_compile_in((arena, atoms.session()), options, text, atoms)
 }
 
+/// [`parse_for_compile`]. Also returns `hir::File::literals`.
+pub fn parse_for_compile_with_literals<'s>(
+    arena: &'s Arena,
+    options: &CompileParseOptions<'_>,
+    text: &[u8],
+    atoms: &Interner<'s>,
+) -> (File<'s>, Vec<(u32, u32)>) {
+    let file = parse_for_compile(arena, options, text, atoms);
+    let literals = SCRATCH.with_borrow_mut(|all| {
+        let scratch = all[0].get_or_insert_default();
+        std::mem::take(&mut scratch.literals)
+    });
+    (file, literals)
+}
+
 pub fn parse_for_compile_in<'s>(
     memory: (&'s Arena, &'s Session),
     options: &CompileParseOptions<'_>,

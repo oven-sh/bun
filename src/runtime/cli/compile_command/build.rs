@@ -656,15 +656,14 @@ fn list_sources(
             sources.push((name.to_vec(), file.size as u64));
             continue;
         }
-        let path = file.asset_path.as_deref().unwrap_or(&file.src_path);
-        if path.is_empty() {
-            continue;
-        }
-        let path = Path::resolve(&[working_directory, path]).to_vec();
-        // It may be gone by now.
-        sources.extend(describe(&path, Some(file.size)));
-        if file.includes_database_log {
-            sources.extend(describe(&[&path[..], b"-wal"].concat(), None));
+        let of_module = (!file.src_path.is_empty()).then_some(&file.src_path[..]);
+        for path in file.asset_paths.iter().map(|it| &it[..]).chain(of_module) {
+            let path = Path::resolve(&[working_directory, path]).to_vec();
+            // It may be gone by now.
+            sources.extend(describe(&path, Some(file.size)));
+            if file.includes_database_log {
+                sources.extend(describe(&[&path[..], b"-wal"].concat(), None));
+            }
         }
     }
     sources
@@ -817,15 +816,35 @@ fn emit_not_embedded_warnings(
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
-    found.extend(fs_only_paths.chain(with_text));
+    let found = fs_only_paths.chain(with_text).map(<[u8]>::to_vec);
+    let found: std::collections::BTreeSet<Vec<u8>> = found.collect();
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
-        if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
+        let path_under_root = spelled.strip_prefix(&root[..]);
+        let path_under_root = path_under_root.and_then(|it| it.strip_prefix(b"/"));
+        let is_found = path_under_root
+            .is_some_and(|it| found.contains(it) || is_folder_found_whole(&found, path, it));
+        if !is_found {
             log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }
     }
+}
+
+/// Whether `found` has every file below `folder`, by their paths from the root. Stops at the first folder that lacks one.
+fn is_folder_found_whole(
+    found: &std::collections::BTreeSet<Vec<u8>>,
+    folder: &[u8],
+    path_under_root: &[u8],
+) -> bool {
+    let join = |parent: &[u8], name: &[u8]| [parent, b"/", name].concat();
+    holds_path_below(found, path_under_root)
+        && list_in(folder).is_some_and(|(files, folders)| {
+            (files.iter()).all(|it| found.contains(&join(path_under_root, it)))
+                && folders.iter().all(|it| {
+                    is_folder_found_whole(found, &join(folder, it), &join(path_under_root, it))
+                })
+        })
 }
 
 fn holds_path_below(paths: &std::collections::BTreeSet<Vec<u8>>, folder: &[u8]) -> bool {
@@ -939,7 +958,7 @@ fn add_data_files_under_root(
             continue;
         }
         if let Some(mut file) = files.pop().filter(is_read_as_by_bun_run) {
-            file.asset_path = Some(data_file.clone());
+            file.asset_paths.push(data_file.clone());
             data.insert(spelled, file);
         }
     }
@@ -1049,9 +1068,11 @@ fn add_data_files_under_root(
     fs_only_paths
 }
 
-/// The file of a compiled module is empty: `require()` and `import()` find the code.
+/// The file of a compiled module is empty: `require()` and `import()` find the code. An asset can be empty too, and then that is its text.
 fn has_no_text(file: &OutputFile) -> bool {
-    file.size == 0 && file.output_kind.is_file_in_standalone_mode()
+    file.size == 0
+        && file.output_kind != options::OutputKind::Asset
+        && file.output_kind.is_file_in_standalone_mode()
 }
 
 type ModulesWithoutText = std::collections::BTreeMap<Box<[u8]>, usize>;
@@ -1163,7 +1184,7 @@ fn add_assets_under_root(
                 file.includes_database_log = true;
             }
             let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
-            file.asset_path = Some(source.to_vec().into());
+            file.asset_paths.push(source.to_vec().into());
             if let Some(from_root) = &from_root {
                 let path_in_asset = file
                     .dest_path
@@ -1194,13 +1215,16 @@ fn add_assets_under_root(
                 continue;
             };
             // A native addon that a module has embedded stands at the path of its source already.
-            let is_same_file = earlier
-                .is_some_and(|index| output_files[index].value.as_slice() == file.value.as_slice());
-            if !is_same_file {
-                return Err(AssetError::Collides {
-                    asset: asset.clone(),
-                    path: file.dest_path,
-                });
+            match earlier {
+                Some(index) if output_files[index].value.as_slice() == file.value.as_slice() => {
+                    output_files[index].asset_paths.extend(file.asset_paths);
+                }
+                _ => {
+                    return Err(AssetError::Collides {
+                        asset: asset.clone(),
+                        path: file.dest_path,
+                    });
+                }
             }
         }
     }
@@ -1335,8 +1359,10 @@ fn add_assets_in_place(
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
     // What a module has embedded stands at the path of its source already.
     let mut embedded: std::collections::BTreeSet<Box<[u8]>> = Default::default();
-    let with_bytes = output_files.iter().filter(|file| file.size > 0);
-    embedded.extend(with_bytes.map(|file| file.dest_path.clone()));
+    let is_embedded =
+        |file: &&OutputFile| file.size > 0 || file.output_kind == options::OutputKind::Asset;
+    let embedded_files = output_files.iter().filter(is_embedded);
+    embedded.extend(embedded_files.map(|file| file.dest_path.clone()));
     let mut modules_without_text = modules_without_text(output_files);
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {
@@ -1364,11 +1390,12 @@ fn add_assets_in_place(
             if embedded.contains(&written_dest[..]) {
                 continue;
             }
-            file.asset_path = Some([written_path.as_bytes(), path_in_asset].concat().into());
+            let source = [written_path.as_bytes(), path_in_asset].concat();
+            file.asset_paths.push(source.into());
             let at_real_path = (real_path != written_path.as_bytes()).then(|| {
                 let real_dest = graph_path(real_path, path_in_asset);
                 let mut copy = asset_output_file(real_dest, file.value.as_slice().to_vec());
-                copy.asset_path.clone_from(&file.asset_path);
+                copy.asset_paths.clone_from(&file.asset_paths);
                 copy
             });
             file.dest_path = written_dest.into_boxed_slice();

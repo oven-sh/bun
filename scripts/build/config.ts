@@ -12,7 +12,7 @@ import { homedir, arch as hostArch, platform as hostPlatform } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { locations, pins } from "./ci-images/spec.ts";
 import { NODEJS_ABI_VERSION, NODEJS_V8_VERSION, NODEJS_VERSION } from "./deps/nodejs-headers.ts";
-import { WEBKIT_VERSION } from "./deps/webkit.ts";
+import { previewCommit, WEBKIT_PREVIEW_COMMIT, WEBKIT_VERSION } from "./deps/webkit.ts";
 import { assert, BuildError } from "./error.ts";
 import { MACOS_SDK_VERSION, macosSdkVersion, resolveMacosSdkPath, resolveNativeMacosSdkPath } from "./macos-sdk.ts";
 import { clangTargetArch, toolchainOverride } from "./tools.ts";
@@ -66,9 +66,14 @@ const versionDefaults = {
 
 /**
  * Returns the `process.versions.webkit` string for `webkitVersion`. A tag
- * becomes the bare sha and a preview becomes `preview-pr-<N>-<sha8>`.
+ * becomes the bare sha, and so does the pinned version if it is a preview. Any
+ * other preview becomes `preview-pr-<N>-<sha8>`.
  */
 export function webkitVersionName(webkitVersion: string): string {
+  if (webkitVersion === WEBKIT_VERSION) {
+    const commit = previewCommit(WEBKIT_VERSION, WEBKIT_PREVIEW_COMMIT);
+    if (commit !== undefined) return commit;
+  }
   return webkitVersion.startsWith("autobuild-") ? webkitVersion.slice("autobuild-".length) : webkitVersion;
 }
 

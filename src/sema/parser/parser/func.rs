@@ -785,11 +785,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
-                let at = self.pos();
+                let at = (self.pos(), self.what_decides_an_arrow(allow_return_type));
                 // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
                 if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
                 {
-                    let read = self.not_arrows.partition_point(|&it| it < at);
+                    let read = self.not_arrows.partition_point(|it| it.0 < at.0);
                     self.not_arrows.drain(..read);
                 }
                 if self.not_arrows.binary_search(&at).is_err() {
@@ -833,13 +833,26 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
     }
 
+    /// What else than the text decides whether an arrow function starts at a position. `tsc` keeps its answer for the
+    /// position alone.
+    #[inline]
+    fn what_decides_an_arrow(&self, allow_return_type: bool) -> u32 {
+        match self.options.compiles {
+            true => self.context | u32::from(allow_return_type) << 31,
+            false => 0,
+        }
+    }
+
     /// `isParenthesizedArrowFunctionExpressionWorker`
     fn is_parenthesized_arrow_function(&mut self) -> Tristate {
+        // JavaScript can call a function named `async`, where TypeScript reports a mistake in an arrow function.
+        let mut can_be_call = false;
         if self.token() == T::Async {
             self.next();
             if self.newline_before() || !matches!(self.token(), T::OpenParen | T::LessThan) {
                 return Tristate::False;
             }
+            can_be_call = self.options.compiles && self.is_ecmascript;
         }
         let first = self.token();
         self.next();
@@ -850,13 +863,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::CloseParen => {
                     self.next();
                     return match self.token() {
-                        T::EqualsGreaterThan | T::Colon | T::OpenBrace => Tristate::True,
+                        T::EqualsGreaterThan => Tristate::True,
+                        // `a ? async() : b`
+                        T::Colon if can_be_call => Tristate::Unknown,
+                        T::Colon | T::OpenBrace if !can_be_call => Tristate::True,
                         _ => Tristate::False,
                     };
                 }
                 // "If encounter '([' or '({', this could be the start of a binding pattern."
                 T::OpenBracket | T::OpenBrace => return Tristate::Unknown,
                 // "Simple case: '(...'"
+                T::DotDotDot if can_be_call => return Tristate::Unknown,
                 T::DotDotDot => return Tristate::True,
                 _ => {}
             }
@@ -906,6 +923,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             if !self.options.language.has_jsx() || self.is_flow() {
                 return Tristate::Unknown;
+            }
+            // `async<a, b>(c)`
+            if can_be_call {
+                return Tristate::False;
             }
             // "JSX overrides"
             self.eat(T::Const);
@@ -973,12 +994,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => Ambiguity::Allowed,
             false => Ambiguity::Disallowed,
         };
-        // oxc first parses the parameters as an expression, in the context around the arrow function.
-        let outer_context = match self.options.dialect.is_oxc() {
-            true => self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL),
-            false => 0,
+        // oxc first parses the parameters as an expression, in the context around the arrow function. ECMAScript has the
+        // parameters of an arrow function in that context too, so code that is compiled is read this way.
+        let outer_context = self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL);
+        let context = match (self.options.dialect.is_oxc(), self.options.compiles) {
+            (true, _) => signature_context(flags) | outer_context,
+            (false, true) => outer_context,
+            (false, false) => signature_context(flags),
         };
-        let context = signature_context(flags) | outer_context;
         let odd_parameters = self.odd_parameters;
         let (this_param, params) = self.parameters_if(context, ambiguity)?;
         let parameters = (odd_parameters, this_param);

@@ -339,9 +339,8 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
                 let found = files.resolve_entity(file, scope, &names, meaning);
                 // `resolveEntityName`: `else if namespace == c.unknownSymbol { return namespace }`
                 if found.is_none()
-                    && names.len() > 1
-                    && let Some(first) =
-                        files.resolve_name(file, scope, names[0], SymFlags::NAMESPACE)
+                    && let [name, _, ..] = names[..]
+                    && let Some(first) = files.resolve_name(file, scope, name, SymFlags::NAMESPACE)
                     && files.resolve_alias(first).is_none()
                 {
                     return Some(Found::Symbol(files.unknown_symbol));
@@ -517,8 +516,8 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
         // `resolveEntityName`: `else if namespace == c.unknownSymbol { return namespace }`
         let namespace = SymFlags::NAMESPACE | SymFlags::ALIAS;
         if found.is_none()
-            && names.len() > 1
-            && let Some(first) = files.resolve_name(self.file, scope, names[0], namespace)
+            && let [name, _, ..] = names[..]
+            && let Some(first) = files.resolve_name(self.file, scope, name, namespace)
             && files.resolve_alias(first).is_none()
         {
             return Some(Found::Symbol(files.unknown_symbol));

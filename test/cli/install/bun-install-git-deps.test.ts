@@ -2850,6 +2850,30 @@ test.concurrent.each([
   expect(second.exitCode).toBe(0);
 });
 
+test.concurrent.skipIf(isWindows).each(["", "#pkg-a"])(
+  "resolves a signed commit when log.showSignature is set (%p)",
+  async committish => {
+    using dir = tempDir("git-dep-show-signature", { "gpg": "#!/bin/sh\necho 'gpg: Signature made' >&2\n" });
+    const root = String(dir);
+    chmodSync(join(root, "gpg"), 0o755);
+    writeFileSync(join(root, "config"), `[log]\nshowSignature = true\n[gpg]\nprogram = ${join(root, "gpg")}\n`);
+    const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+    const sh = new Bun.$.Shell().cwd(bare).env(gitEnv);
+    const signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----";
+    const commit = (await sh`git cat-file commit pkg-a`.text()).replace("\n\n", `\n${signature}\n\n`);
+    const signed = (await sh`git hash-object -t commit -w --stdin < ${Buffer.from(commit)}`.text()).trim();
+    await git(bare, "update-ref", "refs/heads/pkg-a", signed);
+    await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+    const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}${committish}` });
+
+    const env = { GIT_CONFIG_GLOBAL: join(root, "config") };
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([]);
+    expect((await lockedPackages(project)).pkg[2]).toBe(signed);
+    expect(exitCode).toBe(0);
+  },
+);
+
 // It's neither a URL nor an scp-style path, so git would read it as a directory in the project and clone that.
 test.concurrent.skipIf(isWindows)("does not hand a bare word to git clone", async () => {
   const { calls, stderr, exitCode } = await failingGitCalls("git+:latest");
@@ -2875,7 +2899,20 @@ test.concurrent("does not read a committish as an option of git", async () => {
   expect(exitCode).toBe(1);
 });
 
-// So does a bun.lock. Neither the URL nor the commit of a row is an option of git.
+test.concurrent("does not read a committish as a path in the project", async () => {
+  using dir = tempDir("git-dep-path-committish", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+  await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+  const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}#index.js` });
+  writeFileSync(join(project, "index.js"), "");
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(diagnostics(stderr)).toContain(`error: no commit matching "index.js" found for "pkg" (but repository exists)`);
+  expect(exitCode).toBe(1);
+});
+
+// A bun.lock can come from anyone too. Neither the URL nor the commit of a row is an option of git.
 test.concurrent.each([
   ["URL", (url: string, sha: string) => [`pkg@git+--upload-pack=touch written-by-git#${sha}`, {}, sha]],
   ["commit", (url: string) => [`pkg@${url}#--output=written-by-git`, {}, "--output=written-by-git"]],
@@ -3952,6 +3989,56 @@ test.concurrent("a commit is installed under the hash that identifies it", async
   expect(diagnostics(stderr)).toEqual([]);
   expect(await installedVersionOf(project, "dep")).toBe("main");
   expect(exitCode).toBe(0);
+});
+
+test.concurrent.each(["heads", "tags"])("a locked commit is installed beside refs/%s/<its hash>", async kind => {
+  using dir = tempDir("git-dep-ref-named-by-hash", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "dep", branch: "main" }]);
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#main` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+
+  const ref = `refs/${kind}/${branchCommits(bare).main}`;
+  await commitTo(bare, [{ ref, message: "other", files: packageFiles("dep", "other") }]);
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+  expect(exitCode).toBe(0);
+});
+
+const gitKnowsSha256 = Bun.spawnSync(["git", "init", "-h"], { env: gitEnv, stderr: "pipe" });
+test.concurrent.skipIf(!`${gitKnowsSha256.stdout}${gitKnowsSha256.stderr}`.includes("--object-format")).each([
+  ["sha1", "sha256"],
+  ["sha256", "sha1"],
+])("a %s hash is not a name in a %s repository", async (before, after) => {
+  using dir = tempDir("git-dep-other-format", {});
+  const root = String(dir);
+  const bare = join(root, "repo.git");
+  async function create(format: string, marker: string) {
+    rmSync(bare, { recursive: true, force: true });
+    await git(root, "init", "-q", "--bare", `--object-format=${format}`, bare);
+    await commitTo(bare, [{ ref: "refs/heads/main", message: marker, files: packageFiles("dep", marker) }]);
+  }
+  await create(before, "main");
+  const commit = branchCommits(bare).main;
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#${commit}` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+
+  await create(after, "other");
+  await git(bare, "update-ref", `refs/tags/${commit}`, "refs/heads/main");
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const locked = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(locked.stderr).toContain(`git commit "${commit}" for "dep" is not a SHA-`);
+  expect(locked.exitCode).toBe(1);
+
+  rmSync(join(project, "bun.lock"));
+  const unlocked = await runInstall(project, join(root, "third"), {});
+  expect(unlocked.stderr).toContain(`no commit matching "${commit}" found for "dep"`);
+  expect(unlocked.exitCode).toBe(1);
 });
 
 test.concurrent("a git dependency with a submodule, under the user's own settings for submodules", async () => {

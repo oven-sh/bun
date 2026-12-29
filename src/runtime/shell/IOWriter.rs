@@ -461,9 +461,7 @@ impl Queue {
             // Drop the *prefix* of the writers queue: Vec::drain(..idx).
             self.writers.drain(..self.writer_idx);
             self.writer_idx = 0;
-            if cfg!(debug_assertions) && !self.writers.is_empty() {
-                debug_assert!(self.buf.len() >= self.writers[0].len);
-            }
+            debug_assert!((self.writers.first()).is_none_or(|first| self.buf.len() >= first.len));
         }
 
         if !is_dead {

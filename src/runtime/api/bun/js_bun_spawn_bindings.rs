@@ -1165,6 +1165,7 @@ fn spawn_maybe_sync(
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
         Stdio::ReadableStream(stream) => Some(stream.value()),
+        Stdio::FileSlice(_) => Some(JSValue::UNDEFINED),
         _ => None,
     };
 
@@ -1352,7 +1353,7 @@ fn spawn_maybe_sync(
             Subprocess::js::terminal_set_cached(out, cx.global(), terminal_js_value);
         }
 
-        match subprocess.process.watch() {
+        match subprocess.process.watch_even_if_gone() {
             sys::Result::Ok(()) => {}
             sys::Result::Err(_) => {
                 send_exit_notification = true;

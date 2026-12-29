@@ -277,13 +277,14 @@ impl<'a> YarnLock<'a> {
                 continue;
             }
 
-            if indent == 0 && trimmed.ends_with(b":") {
+            if indent == 0
+                && let [specs_str @ .., b':'] = trimmed
+            {
                 if let Some(entry) = current_entry.take() {
                     self.consolidate_and_append_entry(entry);
                 }
 
                 current_specs.clear();
-                let specs_str = &trimmed[0..trimmed.len() - 1];
                 let mut specs_it = strings::split(specs_str, b",");
                 while let Some(spec) = specs_it.next() {
                     let spec_trimmed = strings::trim(spec, b" \"");

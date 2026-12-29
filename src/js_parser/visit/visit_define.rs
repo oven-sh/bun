@@ -42,6 +42,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         define: &DotDefine,
         used_as: UsedAs,
     ) -> bool {
+        if (define.data.flags).contains(DefineFlags::ONLY_IN_SPECIFIERS)
+            && !self.uses_specifier_defines
+        {
+            return false;
+        }
+
         // "delete a?.b" stays. So does "delete a['b']", unless `minify_syntax` has made it "delete a.b".
         let only_plain_dot = used_as == UsedAs::DeleteTarget
             || (define.data.flags).contains(DefineFlags::ONLY_MATCHES_PLAIN_DOT);
@@ -291,6 +297,22 @@ pub(super) fn end_substituted_optional_chain(
         && (is_substituted || !matches!(target.data, Data::EUndefined(_) | Data::EBinary(_)))
     {
         *chain = None;
+    }
+}
+
+/// "import.meta.env.KEY" => "import.meta.env?.KEY"
+#[cold]
+pub(super) fn allow_missing_import_meta_env(
+    chain: &mut Option<OptionalChain>,
+    target: &Expr,
+    used_as: UsedAs,
+) {
+    if chain.is_none()
+        && !used_as.is_assigned_or_deleted()
+        && !used_as.is_callee()
+        && matches!(target.data, Data::EDot(env) if *env.name == *b"env" && matches!(env.target.data, Data::EImportMeta(_)))
+    {
+        *chain = Some(OptionalChain::Start);
     }
 }
 

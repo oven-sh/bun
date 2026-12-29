@@ -1631,9 +1631,9 @@ pub(crate) fn write_note_on_refusal(writer: &mut impl bun_io::Write) {
             file,
             "",
         ),
-        name if name.starts_with(MISSING_EXPORT) => (
+        line if let Some(name) = line.strip_prefix(MISSING_EXPORT) => (
             "code from disk imported a name that the build left out",
-            &name[MISSING_EXPORT.len()..],
+            name,
             "",
         ),
         write => ("--aot refused a write to a read-only built-in", write, ""),

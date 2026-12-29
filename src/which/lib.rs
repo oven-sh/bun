@@ -149,13 +149,9 @@ static WIN_ALL_EXTENSIONS_W: [&[u16]; 4] = [w!("exe"), w!("cmd"), w!("bat"), w!(
 const WIN_EXTENSIONS: [&[u8]; 4] = [b"exe", b"cmd", b"bat", b"com"];
 
 pub(crate) fn ends_with_extension(str: &[u8]) -> bool {
-    if str.len() < 4 {
+    let Some([b'.', file_ext @ ..]) = str.last_chunk::<4>() else {
         return false;
-    }
-    if str[str.len() - 4] != b'.' {
-        return false;
-    }
-    let file_ext = &str[str.len() - 3..];
+    };
     for ext in WIN_EXTENSIONS {
         // all WIN_EXTENSIONS literals are 3 bytes
         if strings::eql_case_insensitive_asciii_check_length(file_ext, ext) {
@@ -291,7 +287,26 @@ fn which_win(found: &mut OSPath, path: &[u8], cwd: &[u8], bin: &[u8]) -> bool {
         || search_bin_in_path_list(found, path, bin, false, &WIN_COM_EXTENSION_W)
 }
 
-/// `search_bin_in_path` over every `;`-separated directory of `path`.
+/// The `;`-separated directories of `path`. One that is quoted may contain `;`.
+#[cfg(windows)]
+fn split_path_list(mut path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        let find = |byte, from: usize| {
+            strings::index_of_char_usize(&path[from..], byte).map(|at| from + at)
+        };
+        let closing_quote = match *path.first()? {
+            b'"' => find(b'"', 1)
+                .filter(|&at| matches!(path.get(at + 1), None | Some(b';')))
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let (dir, rest) = path.split_at(find(b';', closing_quote).unwrap_or(path.len()));
+        path = rest.get(1..).unwrap_or_default();
+        Some(strings::trim(dir, b"\""))
+    })
+}
+
+/// `search_bin_in_path` over every directory of `path`.
 #[cfg(windows)]
 fn search_bin_in_path_list(
     found: &mut OSPath,
@@ -300,6 +315,12 @@ fn search_bin_in_path_list(
     try_as_spelled: bool,
     extensions: &[&[u16]],
 ) -> bool {
-    strings::tokenize(path, b";")
+    split_path_list(path)
+        .flat_map(|entry| {
+            // The quotes can also be around several directories. The first and last part are left out: `"C:\a;b"` must not search `.\b`.
+            let first = strings::index_of_char_usize(entry, b';').unwrap_or(0);
+            let last = strings::last_index_of_char(entry, b';').unwrap_or(0);
+            core::iter::once(entry).chain(strings::tokenize(&entry[first..last], b";"))
+        })
         .any(|dir| search_bin_in_path(found, dir, bin, try_as_spelled, extensions))
 }

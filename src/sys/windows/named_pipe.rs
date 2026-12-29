@@ -72,9 +72,12 @@ pub fn is_duplex(handle: HANDLE) -> bool {
 pub(super) const MAX_REMOTE_TRANSFER_LEN: usize = 64 * 1024;
 
 pub fn max_transfer_len(handle: HANDLE) -> usize {
-    const FILE_REMOTE_DEVICE: ULONG = 0x10;
     match nt::query_volume_info::<FILE_FS_DEVICE_INFORMATION>(handle) {
-        Ok(device) if device.Characteristics & FILE_REMOTE_DEVICE != 0 => MAX_REMOTE_TRANSFER_LEN,
+        Ok(device)
+            if device.Characteristics & bun_windows_sys::externs::FILE_REMOTE_DEVICE != 0 =>
+        {
+            MAX_REMOTE_TRANSFER_LEN
+        }
         _ => usize::MAX,
     }
 }

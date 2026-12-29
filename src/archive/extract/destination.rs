@@ -18,7 +18,7 @@ use crate::Failure;
 #[cfg(windows)]
 use crate::make_path_u16;
 #[cfg(unix)]
-use crate::{directory_mode, is_symlink_target_safe};
+use crate::{directory_mode, is_resource_failure, is_symlink_target_safe};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -598,8 +598,7 @@ impl DeferredSymlinks {
             // Otherwise it has no place there, or the file system has none, which each says in its own way.
             let is_about_disk = match err.get_errno() {
                 E::EACCES | E::EPERM | E::EROFS => !destination.takes_files_beside(path.as_bytes()),
-                E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE => true,
-                _ => false,
+                errno => is_resource_failure(errno),
             };
             match is_about_disk {
                 true => Err(err.with_path(path)),

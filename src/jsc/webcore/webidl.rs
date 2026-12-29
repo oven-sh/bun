@@ -9,7 +9,9 @@ use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, WTFString};
 use bun_sort::{SortByText as _, TextPart};
 
-use crate::bindgen::{Callable, DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements, Result};
+use crate::bindgen::{
+    Callable, DirectValue, Error, JsHeap, JsLocal, JsScope, OrdinaryElements, Result,
+};
 use crate::js_final_object::{OtherProperties, OwnProperty, StringFields};
 use crate::js_object::{Identifier, Writable};
 use crate::{
@@ -145,6 +147,11 @@ impl Room {
     }
 }
 
+pub(super) fn not_a_sequence<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+    let message = format_args!("Value is not a sequence");
+    heap.error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message)
+}
+
 /// `sequence<T>`, which fails where a `WTF::Vector` of elements of that size would.
 pub(super) fn for_each_in_sequence<'a>(
     cx: &mut JsScope<'a>,
@@ -153,9 +160,7 @@ pub(super) fn for_each_in_sequence<'a>(
     mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
 ) -> JsResult<()> {
     if sequence.downcast::<JSObject>().is_none() {
-        let message = format_args!("Value is not a sequence");
-        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
-        return Err(error.into_js_error(cx.global()));
+        return Err(not_a_sequence(&cx.heap).into_js_error(cx.global()));
     }
     let mut room = Room::for_elements_of(element_size);
     sequence.try_for_each(cx, |cx, element| {

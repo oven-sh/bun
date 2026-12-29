@@ -59,11 +59,6 @@ impl Place {
     }
 }
 
-pub(super) fn name_of(member: Member) -> &'static str {
-    let (_, [name]) = Member::SPELLINGS[member as usize];
-    name
-}
-
 pub(super) trait Convert<'a>: Sized {
     /// What an error calls the type.
     const NAME: &'static str;
@@ -250,24 +245,6 @@ pub(super) struct Dictionary<'a> {
     /// `None` for `undefined` and `null`.
     object: Option<JsLocal<'a, JSObject>>,
     name: &'static str,
-    origin: Origin,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Origin {
-    Argument,
-    /// Decrypted JSON, which no script may see.
-    Parsed,
-}
-
-impl Origin {
-    /// What has been parsed loses its prototype before it is read.
-    pub(super) fn admit<'a>(self, heap: &JsHeap<'a>, value: JsLocal<'a>) -> JsLocal<'a> {
-        if let (Self::Parsed, Some(object)) = (self, value.downcast()) {
-            heap.clear_prototype_of_parsed_json(object);
-        }
-        value
-    }
 }
 
 impl<'a> Dictionary<'a> {
@@ -275,7 +252,6 @@ impl<'a> Dictionary<'a> {
         Self {
             object: Some(object),
             name,
-            origin: Origin::Argument,
         }
     }
 
@@ -283,15 +259,10 @@ impl<'a> Dictionary<'a> {
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
         name: &'static str,
-        origin: Origin,
     ) -> Result<'a, Self> {
         match value.downcast() {
             None if !value.is_undefined_or_null() => Err(type_error(heap)),
-            object => Ok(Self {
-                object,
-                name,
-                origin,
-            }),
+            object => Ok(Self { object, name }),
         }
     }
 
@@ -305,7 +276,7 @@ impl<'a> Dictionary<'a> {
         };
         let name = member.to_js_string(&cx.heap).to_atom();
         let value = object.get_by_impl(cx, &name)?;
-        Ok((!value.is_undefined()).then(|| self.origin.admit(&cx.heap, value)))
+        Ok((!value.is_undefined()).then_some(value))
     }
 
     pub(super) fn optional<T: Convert<'a>>(
@@ -327,14 +298,28 @@ impl<'a> Dictionary<'a> {
             .ok_or_else(|| self.missing(&cx.heap, member, T::NAME))
     }
 
-    #[cold]
     fn missing(self, heap: &JsHeap<'a>, member: Member, expected: &str) -> Error<'a> {
-        let (name, member) = (self.name, name_of(member));
-        let message = format_args!(
-            "Member {name}.{member} is required and must be an instance of {expected}"
-        );
-        heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
+        missing_member(heap, self.name, member, expected)
     }
+}
+
+pub(super) fn name_of(member: Member) -> &'static str {
+    let (_, [name]) = Member::SPELLINGS[member as usize];
+    name
+}
+
+#[cold]
+pub(super) fn missing_member<'a>(
+    heap: &JsHeap<'a>,
+    dictionary: &str,
+    member: Member,
+    expected: &str,
+) -> Error<'a> {
+    let member = name_of(member);
+    let message = format_args!(
+        "Member {dictionary}.{member} is required and must be an instance of {expected}"
+    );
+    heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
 }
 
 fn bit_of(usage: KeyUsage) -> Usages {
@@ -354,12 +339,16 @@ fn bit_of(usage: KeyUsage) -> Usages {
     }
 }
 
-pub(super) fn each_usage() -> impl Iterator<Item = (Usages, KeyUsage, &'static str)> {
+fn each_usage() -> impl Iterator<Item = (Usages, KeyUsage, &'static str)> {
     (KeyUsage::SPELLINGS.iter()).map(|&(usage, [name])| (bit_of(usage), usage, name))
 }
 
 pub(super) fn usage_named(name: EncodedSlice<'_>) -> Option<Usages> {
     each_usage().find_map(|(bit, _, it)| name.eq_ascii(it.as_bytes()).then_some(bit))
+}
+
+pub(super) fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> {
+    each_usage().filter_map(move |(bit, _, name)| usages.contains(bit).then_some(name))
 }
 
 /// `sequence<KeyUsage>`, as an argument of `SubtleCrypto`.

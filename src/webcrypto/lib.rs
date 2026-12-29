@@ -72,6 +72,7 @@ mod cipher;
 mod derivation;
 mod ec;
 mod error;
+mod json;
 mod jwk;
 mod key;
 mod okp;
@@ -90,7 +91,8 @@ pub use bun_boringssl::pkey::{Curve, PKey, RsaPadding, RsaPrivate};
 pub use cipher::{Cipher, CipherMode, CipherParams, key_wrap};
 pub use derivation::{Derivation, DeriveParams};
 pub use error::{Error, ErrorKind, Result};
-pub use jwk::{ExportedJwk, ImportedJwk, Jwk, KeyOps, encode_base64url};
+pub use json::{Json, JsonString, ToStringError};
+pub use jwk::{ExportedJwk, ImportedJwk, Jwk, JwkString, KeyOps, encode_base64url};
 pub use key::{
     Attributes, Details, Exported, GenerateParams, Generated, ImportParams, Key, KeyData,
 };

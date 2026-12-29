@@ -7,7 +7,7 @@ use bun_webcrypto::PKey;
 
 use crate::bindgen::{JsCellClass, JsHeap, JsLocal, JsScope, JsWrapper, Maybe};
 use crate::webcore::CryptoKey;
-use crate::{JSGlobalObject, JSObject, JSValue, JsResult};
+use crate::{JSGlobalObject, JSValue, JsResult};
 
 bun_opaque::opaque_handle! {
     pub struct JSKeyObject;
@@ -24,8 +24,6 @@ unsafe extern "C" {
     fn Bun__ExportedKey__delete(key: *mut RawExportedKey);
     safe fn Bun__ExportedKey__bytes(key: &RawExportedKey) -> FfiSlice<'_>;
     safe fn Bun__createCryptoError<'a>(global: &JSGlobalObject, code: u32) -> Maybe<'a>;
-    safe fn Bun__tryParseSecretJSON<'a>(heap: &JsHeap<'a>, utf8: &FfiSlice<'_>) -> Maybe<'a>;
-    safe fn Bun__clearPrototypeOfParsedJSON<'a>(heap: &JsHeap<'a>, object: JsLocal<'a, JSObject>);
     safe fn Bun__JSKeyObject__asymmetricKey(key: JsLocal<'_, JSKeyObject>) -> Option<PKey>;
     safe fn Bun__JSKeyObject__isInstance(value: JSValue) -> bool;
     safe fn Bun__JSKeyObject__type(key: JsLocal<'_, JSKeyObject>) -> KeyType;
@@ -83,18 +81,6 @@ impl<'a> JsScope<'a> {
     pub(crate) fn create_crypto_error(&mut self, code: u32) -> JsResult<JsLocal<'a>> {
         let global = self.global();
         crate::call_null_is_throw(global, || Bun__createCryptoError(global, code).get())
-    }
-}
-
-impl<'a> JsHeap<'a> {
-    /// It makes no `SyntaxError`, which would quote the text.
-    pub(crate) fn try_parse_secret_json(&self, utf8: &[u8]) -> JsResult<Option<JsLocal<'a>>> {
-        self.unless_thrown(|| Bun__tryParseSecretJSON(self, &utf8.into()).get())
-    }
-
-    /// Of a part of what that has returned.
-    pub(crate) fn clear_prototype_of_parsed_json(&self, object: JsLocal<'a, JSObject>) {
-        Bun__clearPrototypeOfParsedJSON(self, object);
     }
 }
 

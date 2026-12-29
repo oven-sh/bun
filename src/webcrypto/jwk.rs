@@ -5,7 +5,7 @@ use bun_core::{WTFString, WTFStringImplExt as _};
 
 use crate::ErrorKind::{Data, Operation};
 use crate::error::invalid_key_data;
-use crate::{Algorithm, Attributes, Family, Hash, Result, Secret, Usages};
+use crate::{Algorithm, Attributes, Family, Hash, JsonString, Result, Secret, Usages};
 
 #[derive(Clone, Copy)]
 pub struct KeyOps {
@@ -37,8 +37,13 @@ pub struct Jwk<Text, Bytes> {
     pub y: Option<Bytes>,
 }
 
+pub enum JwkString {
+    FromScript(WTFString),
+    Unwrapped(JsonString),
+}
+
 /// Its bytes are not decoded yet.
-pub type ImportedJwk = Jwk<WTFString, WTFString>;
+pub type ImportedJwk = Jwk<JwkString, JwkString>;
 /// Its bytes are not encoded yet.
 pub type ExportedJwk = Jwk<&'static str, Secret>;
 
@@ -91,9 +96,12 @@ pub(crate) trait Member {
     fn decode_leniently(&self) -> Option<Secret>;
 }
 
-impl Member for Option<WTFString> {
+impl Member for Option<JwkString> {
     fn is(&self, ascii: &str) -> bool {
-        (self.as_ref()).is_some_and(|it| it.to_encoded_slice().eq_ascii(ascii.as_bytes()))
+        (self.as_ref()).is_some_and(|it| match it {
+            JwkString::FromScript(it) => it.to_encoded_slice().eq_ascii(ascii.as_bytes()),
+            JwkString::Unwrapped(it) => it.code_units().eq(ascii.bytes().map(u16::from)),
+        })
     }
 
     fn is_absent_or(&self, ascii: &str) -> bool {
@@ -119,17 +127,24 @@ impl Member for Option<WTFString> {
 }
 
 fn with_bytes(
-    text: &WTFString,
+    text: &JwkString,
     narrow: fn(u16) -> u8,
     f: impl FnOnce(&[u8]) -> Option<Secret>,
 ) -> Option<Secret> {
-    match text.to_encoded_slice().code_units() {
-        CodeUnits::U8(latin1) => f(latin1),
-        CodeUnits::U16(utf16) => {
-            let mut bytes = Secret::try_zeroed(utf16.len())?;
-            (bytes.iter_mut().zip(utf16)).for_each(|(byte, &unit)| *byte = narrow(unit));
-            f(&bytes)
-        }
+    let narrowed = |len, units: &mut dyn Iterator<Item = u16>| {
+        let mut bytes = Secret::try_zeroed(len)?;
+        (bytes.iter_mut().zip(units)).for_each(|(byte, unit)| *byte = narrow(unit));
+        Some(bytes)
+    };
+    match text {
+        JwkString::FromScript(it) => match it.to_encoded_slice().code_units() {
+            CodeUnits::U8(latin1) => f(latin1),
+            CodeUnits::U16(utf16) => f(&narrowed(utf16.len(), &mut utf16.iter().copied())?),
+        },
+        JwkString::Unwrapped(it) => match it.ascii() {
+            Some(ascii) => f(ascii),
+            None => f(&narrowed(it.code_units().count(), &mut it.code_units())?),
+        },
     }
 }
 
@@ -211,7 +226,7 @@ impl ImportedJwk {
 
     /// `kty`, that the members which that requires are there, `use`, `key_ops` and `ext`.
     pub(crate) fn check(&self, attributes: Attributes) -> Result<()> {
-        let has = |members: &[&Option<WTFString>]| members.iter().all(|it| it.is_some());
+        let has = |members: &[&Option<JwkString>]| members.iter().all(|it| it.is_some());
         let (kty, is_complete) = match attributes.algorithm.family() {
             Family::Rsa => (
                 "RSA",

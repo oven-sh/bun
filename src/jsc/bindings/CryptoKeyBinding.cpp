@@ -10,11 +10,8 @@
 #include "headers-handwritten.h"
 #include "ncrypto.h"
 #include <JavaScriptCore/JSCInlines.h>
-#include <JavaScriptCore/JSONObject.h>
 #include <openssl/aes.h>
 #include <openssl/bytestring.h>
-#include <wtf/Scope.h>
-#include <wtf/unicode/UTF8Conversion.h>
 
 namespace Bun {
 
@@ -128,27 +125,6 @@ extern "C" EncodedJSValue Bun__createCryptoError(JSGlobalObject* globalObject, u
     JSValue error = createCryptoError(globalObject, scope, code, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(error);
-}
-
-extern "C" EncodedJSValue Bun__tryParseSecretJSON(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& utf8)
-{
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    StringView json(byteCast<Latin1Character>(utf8.span()));
-    Vector<char16_t> utf16;
-    auto overwrite = makeScopeExit([&] { OPENSSL_cleanse(utf16.mutableSpan().data(), utf16.sizeInBytes()); });
-    if (!json.containsOnlyASCII()) {
-        if (!utf16.tryGrow(utf8.len)) [[unlikely]] {
-            throwOutOfMemoryError(globalObject, scope);
-            return {};
-        }
-        json = std::span<const char16_t>(WTF::Unicode::convert(byteCast<char8_t>(utf8.span()), utf16.mutableSpan()).buffer);
-    }
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSONParse(globalObject, json)));
-}
-
-extern "C" void Bun__clearPrototypeOfParsedJSON(JSGlobalObject* globalObject, JSObject* object)
-{
-    object->setPrototypeDirect(globalObject->vm(), jsNull());
 }
 
 }

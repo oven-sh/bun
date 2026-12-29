@@ -41,7 +41,7 @@ import type { AddressInfo, Socket as NetSocket } from "node:net";
 import { connect, createServer as createNetServer } from "node:net";
 import { constants, tmpdir } from "node:os";
 import * as path from "node:path";
-import { Duplex, duplexPair, PassThrough, Writable } from "node:stream";
+import { Duplex, duplexPair, PassThrough, Readable, Writable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { finished as streamFinished } from "node:stream/promises";
 import { connect as tlsConnect } from "node:tls";
@@ -4384,6 +4384,44 @@ it("assignSocket() accepts serverless-http's socket stand-in, which has on() but
   res.end("hello");
   await finished;
   expect(out).toEndWith("\r\n\r\nhello");
+});
+
+it.each([1, 1 << 17])("chunks of %d bytes are piped to a socket stand-in that has no writableLength", async size => {
+  let out = "";
+  const socket = Object.assign(new EventEmitter(), {
+    _writableState: {},
+    writable: true,
+    cork() {},
+    uncork() {},
+    write(data: unknown, _: unknown, callback?: (() => void) | null) {
+      out += data;
+      callback?.();
+      return true;
+    },
+  });
+  const res = new ServerResponse(http11Req());
+  res.assignSocket(socket as any);
+  expect(res.write("<")).toBe(true);
+  const chunks = ["x", "y", "z"].map(it => Buffer.alloc(size, it).toString());
+  await once(Readable.from(chunks).pipe(res), "finish");
+  const body = out.slice(out.indexOf("\r\n\r\n") + 2);
+  expect(body.replace(/\r\n[0-9a-f]+\r\n/g, "")).toBe(`<${chunks.join("")}\r\n`);
+});
+
+it("a chunked response waits for a socket stand-in that is full, and uncorks it", async () => {
+  let [corked, drains] = [0, 0];
+  const res = new ServerResponse(http11Req()).on("drain", () => drains++);
+  const socket = {
+    _writableState: {},
+    writable: true,
+    cork: () => corked++,
+    uncork: () => corked--,
+    write: () => false,
+  };
+  res.assignSocket(Object.assign(new EventEmitter(), socket) as any);
+  expect([res.write("a"), res.write(Buffer.alloc(1 << 17))]).toEqual([false, false]);
+  await new Promise(setImmediate);
+  expect({ corked, drains }).toEqual({ corked: 0, drains: 0 });
 });
 
 it("end(chunk, callback) reports no error when the socket completes the write synchronously", () => {

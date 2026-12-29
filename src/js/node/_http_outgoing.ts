@@ -1124,9 +1124,16 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
   }
 
   let msgSocket;
-  if (!fromEnd && (msgSocket = msg.socket) && !msgSocket.writableCorked) {
-    msg.cork();
-    process.nextTick(connectionCorkNT, msg, msgSocket);
+  if (!fromEnd && (msgSocket = msg.socket)) {
+    const corked = msgSocket.writableCorked;
+    if (corked === undefined) {
+      // Only the write() of a stand-in tells whether it is full, so the message holds nothing back.
+      msgSocket.cork();
+      process.nextTick(connectionCorkNT, null, msgSocket);
+    } else if (!corked) {
+      msg.cork();
+      process.nextTick(connectionCorkNT, msg, msgSocket);
+    }
   }
 
   let ret;
@@ -1171,7 +1178,8 @@ function maybePrepareFinalChunk(msg, chunk, encoding) {
 }
 
 function connectionCorkNT(msg, socket) {
-  if (msg[kCorked] > 0) msg.uncork();
+  if (msg === null) socket.uncork();
+  else if (msg[kCorked] > 0) msg.uncork();
   // An uncork() with nothing corked left the count behind the socket's.
   else if (!msg.finished) socket.uncork();
 }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cda45e92885e948e436fddd3984e16fa8f95f3b8bc037f6de777f31f2b2378cc.
+// Written against that file with the SHA-256 6ce95cac8494f849fc51b9cc90a15df9e11f9e381e185afcbe7940deeb93c9b5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -2227,9 +2227,16 @@ function write_(
   }
 
   let msgSocket: $Node.HttpSocket | null;
-  if (!fromEnd && (msgSocket = msg.socket) && !msgSocket.writableCorked) {
-    msg.cork();
-    process.nextTick(connectionCorkNT, msg, msgSocket);
+  if (!fromEnd && (msgSocket = msg.socket)) {
+    const corked = msgSocket.writableCorked;
+    if (corked === undefined) {
+      // Only the write() of a stand-in tells whether it is full, so the message holds nothing back.
+      msgSocket.cork();
+      process.nextTick(connectionCorkNT, null, msgSocket);
+    } else if (!corked) {
+      msg.cork();
+      process.nextTick(connectionCorkNT, msg, msgSocket);
+    }
   }
 
   let ret;
@@ -2287,8 +2294,9 @@ function maybePrepareFinalChunk(
   return !!msg._header && msg._hasBody && !msg.chunkedEncoding;
 }
 
-function connectionCorkNT(msg: $Node.OutgoingMessage, socket: $Node.HttpSocket) {
-  if (msg[kCorked] > 0) msg.uncork();
+function connectionCorkNT(msg: $Node.OutgoingMessage | null, socket: $Node.HttpSocket) {
+  if (msg === null) socket.uncork();
+  else if (msg[kCorked] > 0) msg.uncork();
   // An uncork() with nothing corked left the count behind the socket's.
   else if (!msg.finished) socket.uncork();
 }

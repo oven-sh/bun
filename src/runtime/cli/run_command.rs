@@ -3301,12 +3301,41 @@ impl RunCommand {
         )
     }
 
+    fn read_node_script_from_stdin() -> bun_sys::Maybe<Vec<u8>> {
+        let mut source = Vec::new();
+        while let Err(err) = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut source) {
+            match err.get_errno() {
+                #[cfg(windows)]
+                bun_sys::E::EAGAIN
+                    if bun_sys::windows::named_pipe::set_blocking(Fd::stdin().native()).is_ok() => {
+                }
+                #[cfg(unix)]
+                bun_sys::E::EAGAIN => {
+                    let mut stdin = [bun_sys::posix::PollFd {
+                        fd: Fd::stdin().native(),
+                        events: bun_sys::posix::POLL_IN,
+                        revents: 0,
+                    }];
+                    // macOS does not report that the last writer of a FIFO has left.
+                    let timeout_ms = if cfg!(target_os = "macos") { 10 } else { -1 };
+                    bun_sys::posix::poll(&mut stdin, timeout_ms)?;
+                }
+                // Node.js reads a directory as an empty script.
+                bun_sys::E::EISDIR => break,
+                _ => return Err(err),
+            }
+        }
+        Ok(source)
+    }
+
     #[cold]
     #[inline(never)]
     fn exec_node_main(ctx: &mut ContextData, main: NodeMain) -> ! {
         if matches!(main, NodeMain::Stdin | NodeMain::CheckStdin) {
-            let mut source = Vec::new();
-            let _ = bun_sys::File::borrow(&Fd::stdin()).read_to_end_into(&mut source);
+            let source = Self::read_node_script_from_stdin().unwrap_or_else(|err| {
+                Output::err(err, "Failed to read the script from stdin", ());
+                Global::exit(1)
+            });
             ctx.runtime_options.eval.script = source.leak();
         }
         ctx.passthrough.splice(..0, ctx.positionals.drain(..));

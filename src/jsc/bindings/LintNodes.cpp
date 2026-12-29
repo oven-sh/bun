@@ -209,7 +209,7 @@ private:
     JSValue sliceOfExtra(uint32_t start, uint32_t end)
     {
         if (!m_extraText)
-            m_extraText = jsString(m_vm, String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(m_tree.extra)));
+            m_extraText = jsString(m_vm, String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(m_tree.extra)).releaseImpl());
         end = std::min(end, m_extraText->length());
         start = std::min(start, end);
         return jsSubstringOfResolved(m_vm, m_extraText, start, end - start);
@@ -222,7 +222,7 @@ private:
             return {};
         auto list = m_tree.lists.subspan(at + 1, m_tree.lists[at]);
         Vector<char16_t, 64> units(list.size(), [&](size_t i) { return static_cast<char16_t>(list[i]); });
-        return jsString(m_vm, String(units.span()));
+        return jsString(m_vm, String(units.span()).releaseImpl());
     }
 
     // What is made of the one or two words at `at` in the lists.
@@ -266,7 +266,7 @@ private:
         auto flags = Yarr::parseFlags(flagsText.data);
         if (!flags)
             return jsNull();
-        RegExp* regExp = RegExp::create(m_vm, text.data, *flags);
+        RegExp* regExp = RegExp::create(m_vm, text->get(), *flags);
         if (!regExp->isValid())
             return jsNull();
         return RegExpObject::create(m_vm, m_globalObject->regExpStructure(), regExp);
@@ -283,8 +283,10 @@ private:
         for (uint32_t i = 1; i <= length; ++i) {
             uint32_t id = m_tree.lists[at + i];
             JSValue item = id ? node(id) : jsNull();
-            if (!item)
+            if (!item) {
+                items.overflowCheckNotNeeded();
                 return {};
+            }
             items.append(item);
         }
         if (items.hasOverflowed()) [[unlikely]] {
@@ -439,7 +441,7 @@ JSString* LintNodeState::typeName(VM& vm, LintHost* host, uint8_t type)
 {
     auto& slot = m_typeNames[type];
     if (!slot) [[unlikely]]
-        slot.set(vm, host, jsOwnedString(vm, AtomString(name(m_typeNameReferences[type]))));
+        slot.set(vm, host, jsOwnedString(vm, AtomString(name(m_typeNameReferences[type])).impl()));
     return slot.get();
 }
 
@@ -449,7 +451,7 @@ JSString* LintNodeState::knownString(VM& vm, LintHost* host, uint32_t index)
         return nullptr;
     auto& slot = m_knownStrings[index];
     if (!slot) [[unlikely]]
-        slot.set(vm, host, jsOwnedString(vm, AtomString(name(m_knownStringNames[index]))));
+        slot.set(vm, host, jsOwnedString(vm, AtomString(name(m_knownStringNames[index])).impl()));
     return slot.get();
 }
 
@@ -465,8 +467,8 @@ __attribute__((minsize)) JSObject* LintNodeState::prototype(VM& vm, JSGlobalObje
     if (kind == Espree) {
         // acorn's `class Node`, for `constructor.name` and `instanceof`.
         JSFunction* constructor = JSFunction::create(vm, globalObject, 3, "Node"_s, jsLintIllegalConstructor, ImplementationVisibility::Public, NoIntrinsic, jsLintIllegalConstructor);
-        constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
-        prototype->putDirect(vm, vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+        prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
     } else {
         // oxlint's `get loc()`
         GetterSetter* loc = GetterSetter::create(vm, globalObject, host->sourceCode.locGetter.get(), nullptr);
@@ -542,7 +544,7 @@ __attribute__((minsize)) JSObject* LintNodeState::makeTemplate(JSGlobalObject* g
             else if (what == What::False)
                 same = jsBoolean(false);
             else if (what == What::Value)
-                same = jsOwnedString(vm, AtomString("value"_s));
+                same = jsOwnedString(vm, AtomString("value"_s).impl());
             like->putDirect(vm, key, same);
         }
     }
@@ -566,7 +568,7 @@ __attribute__((minsize)) JSObject* LintNodeState::visitorKeys(JSGlobalObject* gl
         MarkedArgumentBuffer keys;
         if (type >= typeCount()) {
             for (StringView key : StringView(keysOfOtherTypes[UINT32_MAX - type]).split(' '))
-                keys.append(jsOwnedString(vm, AtomString(key.span8())));
+                keys.append(jsOwnedString(vm, AtomString(key.span8()).impl()));
         } else {
             // oxlint has the keys of typescript-estree.
             const Layout& layout = m_layouts[kind == Espree ? Espree : TypeScript][type];
@@ -576,9 +578,13 @@ __attribute__((minsize)) JSObject* LintNodeState::visitorKeys(JSGlobalObject* gl
                     continue;
                 for (size_t i = 0; i < layout.properties.size(); i += 2) {
                     if (layout.properties[i + 1] == field)
-                        keys.append(jsOwnedString(vm, AtomString(name(layout.properties[i]))));
+                        keys.append(jsOwnedString(vm, AtomString(name(layout.properties[i])).impl()));
                 }
             }
+        }
+        if (keys.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return;
         }
         JSObject* list = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), keys);
         RETURN_IF_EXCEPTION(scope, void());
@@ -727,7 +733,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintTypeId, (JSGlobalObject * globalObject, CallFrame
         return JSValue::encode(jsUndefined());
     auto text = asString(name)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto type = LintHost::from(globalObject)->nodes.typeNamed(text.data);
+    auto type = LintHost::from(globalObject)->nodes.typeNamed(text->get());
     return JSValue::encode(type ? jsNumber(*type) : jsUndefined());
 }
 
@@ -899,7 +905,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
     MarkedArgumentBuffer originStrings;
     for (unsigned i = 0; i < origins->length(); ++i) {
         JSValue origin = origins->getIndex(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (originStrings.overflowCheckNotNeeded(), EncodedJSValue {}));
         originStrings.append(origin);
     }
     if (originStrings.hasOverflowed()) [[unlikely]]
@@ -954,7 +960,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
     for (uint32_t i = 0; i < message.pathCount; ++i) {
         auto words = message.paths.subspan(size_t(i) * LintCodePaths::pathWords, LintCodePaths::pathWords);
         JSObject* path = asObject(paths->getIndexQuickly(i));
-        path->putDirectOffset(vm, 0, jsNontrivialString(vm, makeString('s', i + 1)));
+        path->putDirectOffset(vm, 0, jsNontrivialString(vm, makeString('s', i + 1).releaseImpl()));
         path->putDirectOffset(vm, 1, originStrings.at(words[0]));
         path->putDirectOffset(vm, 2, words[1] ? paths->getIndexQuickly(words[1] - 1) : jsNull());
         JSObject* internal = JSFinalObject::create(vm, pathInternalStructure);
@@ -968,7 +974,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintCodePaths, (JSGlobalObject * globalObject, CallFr
             continue;
         auto words = message.segments.subspan(size_t(i) * LintCodePaths::segmentWords, LintCodePaths::segmentWords);
         JSObject* segment = asObject(segments->getIndexQuickly(i));
-        segment->putDirectOffset(vm, 0, jsNontrivialString(vm, makeString('s', words[0] + 1, '_', words[1])));
+        segment->putDirectOffset(vm, 0, jsNontrivialString(vm, makeString('s', words[0] + 1, '_', words[1]).releaseImpl()));
         segment->putDirectOffset(vm, 5, jsBoolean(words[2] & LintCodePaths::reachable));
         JSObject* internal = JSFinalObject::create(vm, segmentInternalStructure);
         segment->putDirectOffset(vm, 6, internal);
@@ -1066,11 +1072,19 @@ JSC_DEFINE_HOST_FUNCTION(jsLintTextsOfCallees, (JSGlobalObject * globalObject, C
             callees.append(executable);
         return IterationStatus::Continue;
     });
+    if (callees.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
     MarkedArgumentBuffer texts;
     for (size_t i = 0; i < callees.size(); i++) {
         auto* function = dynamicDowncast<FunctionExecutable>(callees.at(i));
         texts.append(function ? function->toString(globalObject) : jsEmptyString(vm));
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (texts.overflowCheckNotNeeded(), EncodedJSValue {}));
+    }
+    if (texts.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), texts)));
 }
@@ -1241,6 +1255,8 @@ extern "C" bool Bun__Lint__deferRequires(JSGlobalObject* globalObject, const Lat
     MarkedArgumentBuffer arguments;
     for (auto function : { jsLintIsLoadingChanged, jsLintIsCaught, jsLintIsLoading, jsLintIsOfKnownPackage, jsLintTextsOfCallees, jsLintMakeLazy, jsLintIsLazy, jsLintIsPlain, jsLintMakeAllLazy, jsLintSetWantsWhole })
         arguments.append(JSFunction::create(vm, globalObject, 0, String(), function, ImplementationVisibility::Private));
+    if (arguments.hasOverflowed()) [[unlikely]]
+        return false;
     JSValue make = JSC::call(globalObject, program, getCallData(program), jsUndefined(), arguments, exception);
     if (exception)
         return false;

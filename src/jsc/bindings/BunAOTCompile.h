@@ -47,7 +47,6 @@ extern "C" BunAOTResult* Bun__AOT__compile(
 extern "C" BunAOTBytes Bun__AOT__resultSection(const BunAOTResult*, JSC::AOT::Wire::ResultSection);
 extern "C" void Bun__AOT__freeResult(BunAOTResult*);
 extern "C" size_t Bun__AOT__imageAlignment();
-extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address);
 #endif
 extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity);
 extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags);
@@ -63,7 +62,6 @@ extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size
 
 // BunAOTHostBindings.cpp, generated
 extern "C" void Bun__AOT__registerHostBindings();
-extern "C" void Bun__AOT__setNamesOfHost();
 
 // BunAOTRuntime.cpp
 #if ENABLE(AOT)

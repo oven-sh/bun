@@ -233,7 +233,7 @@ static JSC::JSString* escapeHTMLString(JSC::JSGlobalObject* globalObject, JSC::J
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
-    return JSC::jsString(vm, std::move(escaped));
+    return JSC::jsString(vm, escaped.releaseImpl().releaseNonNull());
 }
 
 WTF::String escapeHTMLIfNeeded(WTF::StringView text)

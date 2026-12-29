@@ -43,7 +43,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
     if (PropertyWalk::isCompiledObject(object)) {
         auto visit = [&](const PropertyWalk::OwnProperty& property) {
             // Structure::canPerformFastPropertyEnumeration() refuses it too, enumerable or not.
-            if (property.name == vm.propertyNames->underscoreProto.impl())
+            if (property.name == JSC::Identifiers::underscoreProtoAtom().impl())
                 return IterationStatus::Done;
             if (property.attributes & JSC::PropertyAttribute::DontEnum)
                 return IterationStatus::Continue;

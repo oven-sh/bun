@@ -149,7 +149,7 @@ public:
         elements.ensureCapacity(a.count);
         for (uint32_t i = 0; i < a.count; ++i) {
             JSValue v = value(rows[i]);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (elements.overflowCheckNotNeeded(), JSValue()));
             elements.append(v);
         }
         if (elements.hasOverflowed()) [[unlikely]] {
@@ -206,7 +206,7 @@ private:
     {
         String strict = String::fromUTF8(s.span());
         if (!strict.isNull()) [[likely]]
-            return jsString(m_vm, WTF::move(strict));
+            return jsString(m_vm, strict.releaseImpl());
         return JSValue::decode(Bun__JSONRows__wtf8ToJS(m_globalObject, { s.ptr, s.len }));
     }
 

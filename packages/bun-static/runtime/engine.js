@@ -3648,6 +3648,30 @@ function bridge(roots, units, open) {
       makeError: binding.makeError,
       native: nativeAt,
       copySecureContext: binding.copySecureContext,
+      /** A tls.SecureContext whose own members are those of a static one. `ask` calls a function of Reflect on that. */
+      shareSecureContext(prototype, ask, ...members) {
+        // Printing goes by this, and not through the traps.
+        const copy = { __proto__: prototype };
+        for (let n = 0; n < members.length; n += 2) copy[members[n]] = members[n + 1];
+        function update(key) {
+          const d = ask("getOwnPropertyDescriptor", key);
+          d ? Reflect.defineProperty(copy, key, { __proto__: null, ...d }) : Reflect.deleteProperty(copy, key);
+        }
+        const updateAll = () => [...Reflect.ownKeys(copy), ...ask("ownKeys")].forEach(key => update(key));
+        const handler = {
+          __proto__: null,
+          // Each connection reads this one several times.
+          get: (_, key, self) =>
+            key === "context" ? ask("get", key, self) : (update(key), Reflect.get(copy, key, self)),
+          ownKeys: () => (updateAll(), Reflect.ownKeys(copy)),
+          preventExtensions: () => (ask("preventExtensions"), updateAll(), Reflect.preventExtensions(copy)),
+        };
+        for (const name of ["set", "has", "getOwnPropertyDescriptor"])
+          handler[name] = (...args) => (update(args[1]), Reflect[name](...args));
+        for (const name of ["defineProperty", "deleteProperty"])
+          handler[name] = (_, key, d) => ask(name, key, d) && (update(key), true);
+        return new Proxy(copy, handler);
+      },
       addLoader: (_, extension, load) => void (getBuiltinModule("module")._extensions[extension] = load),
       moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,

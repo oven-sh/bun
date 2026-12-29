@@ -185,8 +185,11 @@ Object.defineProperty(SecureContext.prototype, "constructor", {
 $isSecureContext = o =>
   o instanceof SecureContext || Object.getOwnPropertyDescriptor(o, "context")?.value instanceof SecureContext;
 $provide("SecureContext.bind.ts:SecureContext", SecureContext);
+/** A program may give the object another context later, in either tier. So its members stay here. */
 function makeSecureContext() {
-  return Object.assign($inEngine("node:tls.createSecureContext")(), this);
+  const { prototype } = $inEngine("node:tls.SecureContext");
+  const ask = (name, ...args) => Reflect[name](this, ...args);
+  return $prelude.engine("shareSecureContext", prototype, ask, ...Object.entries(this).flat());
 }
 
 /** Takes a createSecureContext of the engine's code. The sockets here cannot use what that returns, so it is made again. */

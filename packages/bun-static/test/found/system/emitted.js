@@ -131,6 +131,27 @@ const CASES = {
       log(...(await Promise.all([outcomeOf(server), ask({ port, ...identity })])), size > 8000);
     }
   },
+  /** An object that has been used gets the native context of another. */
+  async laterContext() {
+    const inEngine = runInThisContext(
+      `process.getBuiltinModule("tls"), (to, from) => void (to.context = from.context)`,
+    );
+    const define = (to, from) => Object.defineProperty(to, "context", { value: from.context });
+    for (const renew of [Object.assign, define, inEngine])
+      for (const use of ["callback", "added", "default"]) {
+        const first = { ...identity, ca: root };
+        const context = tls.createSecureContext(first);
+        const SNICallback = use === "callback" ? (_, done) => done(null, context) : undefined;
+        const server = SERVERS.tls({ ...first, requestCert: true, SNICallback });
+        if (use === "added") server.addContext("a.test", context);
+        if (use === "default") server.setSecureContext(context);
+        const ports = [await portOf(server), await listenInEngine(socket => server.emit("connection", socket))];
+        for (const ca of [root, other, root]) {
+          for (const port of ports) log(use, await ask({ port, ...identity }));
+          renew(context, tls.createSecureContext({ ...second, ca }));
+        }
+      }
+  },
   async received() {
     if (process.send) {
       const server = net.createServer({ pauseOnConnect: true }, socket => process.send("socket", socket));

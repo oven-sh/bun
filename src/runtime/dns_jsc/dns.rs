@@ -106,7 +106,7 @@ bun_output::declare_scope!(dns, hidden);
 bun_output::declare_scope!(DNSResolver, visible);
 
 // ──────────────────────────────────────────────────────────────────────────
-// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, no per-lookup threads.
+// dns_sd (macOS): DNSServiceQueryRecord over one shared mDNSResponder connection, or on the pool for Threads.
 // ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
@@ -294,6 +294,20 @@ mod lib_c {
             let LibcBackend::Query(query) = self else {
                 unreachable!()
             };
+            #[cfg(target_os = "macos")]
+            if bun_core::js_threads::enabled()
+                && matches!(query.options.backend, GetAddrInfoBackend::System)
+                && dns_sd::can_answer(query)
+                && let protocol = dns_sd::protocol_for_family(query.options.family)
+                && let Some(results) = dns_sd::lookup_blocking(protocol, &query.name)
+            {
+                *self = if results.is_empty() {
+                    LibcBackend::Err(AddrInfoError::NOT_FOUND)
+                } else {
+                    LibcBackend::Success(results)
+                };
+                return;
+            }
             let host = bun::ZBox::from_bytes(&query.name);
             let hints = query.options.to_libc();
             let mut port_buf = [0u8; 21];
@@ -1322,6 +1336,16 @@ pub(crate) mod internal {
     }
 
     fn work_pool_callback(req: Arc<Request>) {
+        #[cfg(target_os = "macos")]
+        if bun_core::js_threads::enabled()
+            && !is_dns_sd_disabled()
+            && let Some(host) = &req.key.host
+            && bun_core::ip_address::to_ip_address(host.as_bytes()).is_none()
+            && let protocol = dns_sd::protocol_for_hints(&get_hints())
+            && let Some(mut results) = dns_sd::lookup_blocking(protocol, host.as_bytes())
+        {
+            return dns_sd_complete(req, &mut results);
+        }
         let mut service_buf = [0u8; 21];
         let key = &req.key;
         let host = key.host.as_deref();
@@ -1358,13 +1382,17 @@ pub(crate) mod internal {
     }
 
     #[cfg(target_os = "macos")]
+    fn is_dns_sd_disabled() -> bool {
+        env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
+            .get()
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
     fn lookup_dns_sd(req: Arc<Request>, loop_: &Loop) -> Result<(), Arc<Request>> {
         use bun_uws::InternalLoopDataExt as _;
 
-        if env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
-            .get()
-            .unwrap_or(false)
-        {
+        if is_dns_sd_disabled() {
             return Err(req);
         }
         // Others wait for this entry of the cache, and a script may block its loop until one of them has connected.

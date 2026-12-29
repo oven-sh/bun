@@ -18,16 +18,9 @@ async function pollUntil(isTrue) {
     assert(Date.now() < deadline, String(isTrue));
 }
 
-// Bun.connect() caches names, and answers localhost itself. Only on macOS does the resolver behind that use an event loop.
-// Its /etc/hosts has one other name, at which nothing can listen.
-const isMacOS = process.platform === "darwin";
-const hostnames = ["host", "Host", "HOst", "HOST"].map(host => (isMacOS ? "broadcast" : "local") + host);
-
-async function tryConnecting(hostname, port) {
-  const connecting = Bun.connect({ hostname, port: isMacOS ? 0 : port, socket: { data() {} } });
-  if (isMacOS) await assert.rejects(connecting);
-  else (await connecting).end();
-}
+// Bun.connect() answers these itself. resolve-dns.test.ts has the same cases with names that go to mDNSResponder.
+const hostnames = [..."abcd"].map(label => `${label}.localhost`);
+const tryConnecting = async (hostname, port) => (await Bun.connect({ hostname, port, socket: { data() {} } })).end();
 
 function collectWarnings() {
   const codes = [];

@@ -934,7 +934,7 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
-On macOS, the `"system"` DNS backend of a `Thread` is `getaddrinfo()` on a thread pool, which reports a `ttl` of 0. With threads enabled, `Bun.connect()` and `WebSocket` resolve names that way on every thread.
+On macOS, the `"system"` DNS lookups of a `Thread` wait on a thread pool, as on Linux. With threads enabled, so do those of `dns.prefetch()`, `Bun.connect()`, `WebSocket`, SQL and Redis on every thread. Names that get no answer can fill that pool and delay other lookups.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
 

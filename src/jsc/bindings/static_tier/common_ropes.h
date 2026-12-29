@@ -15,6 +15,9 @@ template<typename Text> struct RopePiece { Text text; u64 at, length; };
 // A common string that is no buffer passes that on to its first sum.
 static B is_first_sum_of(P owner) { return !(EXTRA(owner) & BUFFER) && is_common(owner) && !PAGE_OF(owner)->outgrown && (PAGE_OF(owner)->outgrown = true); }
 
+// Those of the latest message that were left as ropes. See "prepare_for_engine".
+NO_ROOT struct { u64 turns, count, bytes; } waiting_sums;
+
 // The ropes of the two sides. "in_common" takes a piece that is no sum, and returns a flat string that starts with it, or null.
 // "flatten_in_common" returns the same for a sum. It only takes a new cell if the old one is outgrown, or if it is told to.
 struct OwnRopes {
@@ -28,17 +31,25 @@ struct OwnRopes {
     if (is_repeat(sum.text)) for (u64 at = 0; at + rope.split <= sum.length; at += rope.split) take(Piece { R_P(rope.left), sum.at + at, rope.split });
     else take(Piece { R_P(rope.left), sum.at, rope.split }), take(Piece { R_P(rope.right), sum.at + rope.split, sum.length - rope.split });
   }
+  // Nothing can collect between the pieces. So they stay as they are once a collection is owed, unless there is no other way.
+  static B may_flatten(void) { return !is_collection_owed || BRIDGE.must_share; }
+  // Nor may one take the room that has been made for the whole sums. If it is most of them, its own is not going to need that.
+  static B has_room_for(P piece) {
+    u64 bytes = bytes_of_text(piece), all = BRIDGE.must_share ? 0 : waiting_sums.bytes;
+    return can_make_common(bytes) && !cannot_get_pages_for(2 * bytes + (2 * bytes < all ? all : all - std::min(all, bytes)) + ROOM_FOR_ERROR);
+  }
   static P in_common(Piece piece) {
     // Unlike other drafts, a repetition does not become flat however often it is copied.
-    if (P s = piece.text; is_rope(s) && is_repeat(s) && (BRIDGE.must_share || is_picked_for_common(bytes_of_text(s))) && can_make_common(bytes_of_text(s)))
+    if (P s = piece.text; is_rope(s) && is_repeat(s) && may_flatten() && (BRIDGE.must_share || is_picked_for_common(bytes_of_text(s))) && has_room_for(s))
       flatten(s), make_common(owner_of_text(s));
     if (is_rope(piece.text) || !becomes_common(piece.text, piece.length)) return nullptr;
     return HISTORY(owner_of_text(piece.text)).is_piece = true, piece.text;
   }
   static P flatten_in_common(P s, Growth sum, B must_move) {
+    if (!may_flatten()) return nullptr;
     if (!flattens_in_place(s)) {
       B is_outgrown = sum.growing && PAGE_OF(sum.buffer)->outgrown < MAX_OUTGROWN;
-      if (!(is_outgrown || is_first_sum_of(sum.buffer) || must_move) || !can_make_common(bytes_of_text(s))) return nullptr;
+      if (!(is_outgrown || is_first_sum_of(sum.buffer) || must_move) || !has_room_for(s)) return nullptr;
       flatten(s);
     }
     return has_own_characters(owner_of_text(s), DATA(s)) ? (make_common(owner_of_text(s)), s) : nullptr;
@@ -258,7 +269,7 @@ RARE void make_room_for_sums(void) {
 // As it joins a message. A long sum stays a rope for now. If it then does not cross in its pieces, it is flattened where nothing can collect.
 // So only a few of each message wait, and the room for those is made here.
 RARE void prepare_for_engine(P rope) {
-  NO_ROOT u64 turns, count, bytes;
+  auto& [turns, count, bytes] = waiting_sums;
   if (!the_bridge || !may_be_common(LEN(rope), IS_WIDE(rope)) || !OwnRopes::has_pieces(rope)) return flatten_first(rope);
   if (crossed_sums(); std::exchange(turns, BRIDGE.turns) != BRIDGE.turns) count = bytes = 0;
   if (++count > 8) return (void)gets_flat(rope);

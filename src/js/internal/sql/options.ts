@@ -980,7 +980,7 @@ function mergeSslAlias(tls: TLSOptions, ssl: object, namedMode: SSLMode) {
   tls.serverName ||= tls.servername;
   for (const key in alias) {
     const value = alias[key];
-    if (value == null || tls[key] !== undefined) continue;
+    if (value == null || tls[key === "servername" ? "serverName" : key] !== undefined) continue;
     if (configured) {
       if (key !== "rejectUnauthorized") {
         throw $ERR_INCOMPATIBLE_OPTION_PAIR(

@@ -337,7 +337,7 @@ __attribute__((minsize)) NEVER_INLINE Shape makeShapeIn(JSGlobalObject* globalOb
     if (group != Implicit && group != MaybeImplicit) {
         if (!type || !type.isObject())
             return {};
-        prototype = asObject(type)->get(globalObject, vm.propertyNames->prototype);
+        prototype = asObject(type)->get(globalObject, JSC::Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!prototype.isObject())
             return {};
@@ -345,7 +345,7 @@ __attribute__((minsize)) NEVER_INLINE Shape makeShapeIn(JSGlobalObject* globalOb
 
     // What is the same in all of the objects. Empty: nothing is, or it's `undefined`.
     auto constantOf = [&](StringView key) -> JSValue {
-        auto string = [&](StringView text) { return jsOwnedString(vm, AtomString(text.span8())); };
+        auto string = [&](StringView text) { return jsOwnedString(vm, AtomString(text.span8()).impl()); };
         if (group == Scopes) {
             if (key == "type"_s)
                 return string(wordAt(scopeTypes, index));
@@ -633,15 +633,15 @@ private:
         if (node->structureID() == m_nameStructure) [[likely]]
             return node->getDirect(m_nameOffset);
         unsigned attributes;
-        PropertyOffset offset = node->structure()->get(m_vm, m_vm.propertyNames->name, attributes);
+        PropertyOffset offset = node->structure()->get(m_vm, JSC::Identifiers::nameAtom(), attributes);
         if (isValidOffset(offset) && !attributes) {
             m_nameStructure = node->structureID();
             m_nameOffset = offset;
             return node->getDirect(offset);
         }
-        JSValue value = dataProperty(node, m_vm.propertyNames->name);
+        JSValue value = dataProperty(node, JSC::Identifiers::nameAtom());
         if (!value)
-            value = dataProperty(node, m_vm.propertyNames->value);
+            value = dataProperty(node, JSC::Identifiers::valueAtom());
         if (!value || value.isObject() || value.isSymbol())
             return jsUndefined();
         JSString* name = value.toString(m_globalObject);
@@ -659,7 +659,7 @@ private:
             if (!number)
                 return string(argumentsString);
             Vector<char16_t, 32> units(m_message.list(number).size(), [&](size_t i) { return static_cast<char16_t>(m_message.list(number)[i]); });
-            return jsString(m_vm, String(units.span()));
+            return jsString(m_vm, String(units.span()).releaseImpl());
         }
         case 2:
             return m_names->getIndexQuickly(number);
@@ -1049,7 +1049,7 @@ JSString* libName(JSGlobalObject* globalObject, LintHost* host, uint32_t id)
         return nullptr;
     if (!names[id]) {
         LintSpan answer = Bun__Lint__ask(globalObject, askForName, reinterpret_cast<const uint8_t*>(&id), sizeof(id));
-        names[id].set(vm, host, jsOwnedString(vm, AtomString(std::span { byteCast<Latin1Character>(answer.ptr), answer.len })));
+        names[id].set(vm, host, jsOwnedString(vm, AtomString(std::span { byteCast<Latin1Character>(answer.ptr), answer.len }).impl()));
     }
     return names[id].get();
 }
@@ -1141,10 +1141,10 @@ JSArray* addAllLibVariables(JSGlobalObject* globalObject, LintHost* host)
         if (!name)
             continue;
         JSValue variable = known->get(globalObject, name);
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, (all.overflowCheckNotNeeded(), names.overflowCheckNotNeeded(), nullptr));
         if (variable.isUndefined()) {
             variable = makeQuietLibVariable(globalObject, host, shape, name, entry);
-            RETURN_IF_EXCEPTION(scope, nullptr);
+            RETURN_IF_EXCEPTION(scope, (all.overflowCheckNotNeeded(), names.overflowCheckNotNeeded(), nullptr));
         } else if (others.contains(variable.asCell()))
             continue;
         all.append(variable);
@@ -1155,6 +1155,12 @@ JSArray* addAllLibVariables(JSGlobalObject* globalObject, LintHost* host)
             continue;
         all.append(mentioned->getIndexQuickly(i));
         names.append(state.mentionedNames->getIndexQuickly(i));
+    }
+    if (all.hasOverflowed() || names.hasOverflowed()) [[unlikely]] {
+        // `||` stops at the first buffer that has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+        names.overflowCheckNotNeeded();
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
     }
     JSArray* variables = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), all);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1220,9 +1226,9 @@ JSC_DEFINE_HOST_FUNCTION(jsLintGlobalVariable, (JSGlobalObject * globalObject, C
     auto text = asString(name)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     // All of the names are ASCII.
-    if (!text->is8Bit() || !text->containsOnlyASCII())
+    if (!is8Bit(text) || !containsOnlyASCII(text))
         return JSValue::encode(jsUndefined());
-    auto bytes = text->span8();
+    auto bytes = span8(text);
     LintSpan answer = Bun__Lint__ask(globalObject, askForOne, byteCast<uint8_t>(bytes.data()), bytes.size());
     if (answer.len != 4)
         return JSValue::encode(jsUndefined());
@@ -1269,7 +1275,11 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
     if (!host->scopes.strings) {
         MarkedArgumentBuffer all;
         for (StringView text : StringView("arguments|readonly|writable|off|var|let|const|using|await using"_s).split('|'))
-            all.append(jsOwnedString(vm, AtomString(text.span8())));
+            all.append(jsOwnedString(vm, AtomString(text.span8()).impl()));
+        if (all.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
         JSArray* made = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), all);
         RETURN_IF_EXCEPTION(scope, {});
         host->scopes.strings.set(vm, host, made);
@@ -1345,6 +1355,10 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
         MarkedArgumentBuffer namesOfMentioned;
         for (unsigned i = 0; i < mentioned->length(); ++i)
             namesOfMentioned.append(asObject(mentioned->getIndexQuickly(i))->getDirect(maker.m_variableNameOffset));
+        if (namesOfMentioned.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
         JSArray* mentionedNames = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), namesOfMentioned);
         RETURN_IF_EXCEPTION(scope, {});
         host->scopes.mentionedNames.set(vm, host, mentionedNames);
@@ -1378,10 +1392,18 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
         MarkedArgumentBuffer starts;
         for (uint32_t start : message.list(it[7]))
             starts.append(jsNumber(start));
+        if (starts.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
         JSArray* list = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), starts);
         RETURN_IF_EXCEPTION(scope, {});
         explicitGlobals.append(variables->getIndexQuickly(index));
         explicitGlobals.append(list);
+        if (explicitGlobals.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
     }
     JSArray* explicitList = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), explicitGlobals);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1405,9 +1427,13 @@ JSC_DEFINE_HOST_FUNCTION(jsLintUsedVariables, (JSGlobalObject * globalObject, Ca
         if (state.variableWords[size_t(index) * LintScopes::variableWords + 2] & isUsed)
             continue;
         JSValue value = lintGet(globalObject, variables->getIndexQuickly(index), eslintUsed);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (used.overflowCheckNotNeeded(), encodedJSValue()));
         if (value.toBoolean(globalObject))
             used.append(jsNumber(index));
+    }
+    if (used.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
     }
     if (used.isEmpty())
         return JSValue::encode(jsUndefined());

@@ -998,6 +998,8 @@ fn topic_of(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Topic {
         ExposedVariable if name == b"exports" && place.is_some_and(|it| it.offset == 0) => {
             Topic::CommonJsExports
         }
+        // The built-in is the native module that exports the variable.
+        ExposedVariable if builtin_of(origin.builtin).is_some() => Topic::BuiltinImport,
         // The parent gets the class and its instances, and can hand anything back.
         CallResult | OtherFunction | PropertyRead if is_among(&known.calls_of_unseen_parents) => {
             Topic::Inheritance
@@ -1816,8 +1818,9 @@ fn type_names<'a>(cause: &Cause, names: Names<'a>) -> Vec<&'a [u8]> {
 
 /// A built-in that the program doesn't call by its name has no name here.
 fn origin_name(origin: &TypeOriginRecord, names: Names<'_>) -> Vec<u8> {
-    use TypeOriginReason::{BuiltinResult, CheckedResult};
-    let Some(builtin) = builtin_of(origin.builtin) else {
+    use TypeOriginReason::{BuiltinResult, CheckedResult, ExposedVariable};
+    let called = builtin_of(origin.builtin).filter(|_| origin.reason != ExposedVariable);
+    let Some(builtin) = called else {
         let name = names.text(origin.name);
         let is_written = |place| names.is_written_at(name, place);
         let is_helper = matches!(origin.reason, BuiltinResult | CheckedResult)
@@ -1835,7 +1838,8 @@ fn origin_name(origin: &TypeOriginRecord, names: Names<'_>) -> Vec<u8> {
 }
 
 fn message_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
-    let named = (cause.origin).filter(|origin| cause.topic == Topic::Origin(origin.reason));
+    let named = (cause.origin)
+        .filter(|it| [Topic::Origin(it.reason), Topic::BuiltinImport].contains(&cause.topic));
     let name = named.map(|origin| origin_name(&origin, names));
     wording_of(cause, names).message(&name.unwrap_or_default())
 }

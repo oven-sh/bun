@@ -130,6 +130,17 @@ describe.concurrent("an executable", () => {
     expect(await runCompiled({ "main.js": source }, env)).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(!!unsupported)("--aot lists the methods in the order of bun run", async () => {
+    const source = `
+      console.log(String(new Decimal(1).subtract(new Decimal("2.5")).abs()));
+      console.log(Reflect.ownKeys(Object.freeze(Decimal.prototype)).slice(0, 7).join());
+    `;
+    const stdout = "1.5\nisNaN,isFinite,exponent,mantissa,abs,negate,add\n";
+    using dir = tempDir("decimal-keys", { "main.js": source });
+    expect(await spawn([bunExe(), "main.js"], String(dir))).toEqual({ stdout, stderr: "", exitCode: 0 });
+    expect(await runCompiled({ "main.js": source }, env)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(!!unsupported).each([[[]], [["--aot-references", "wide"]], ...(canTrim ? [[["--trim"]]] : [])])(
     "--aot %j computes with Decimals in place, and calls what is none",
     async flags => {
@@ -296,6 +307,33 @@ describe.concurrent("an executable", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.skipIf(!!unsupported).each([
+    ["there", "Nothing", "4 3 3 2.5\n"],
+    ["taken away", "Decimal", "p4 p3 p3 p2.5\n"],
+  ])("--aot finds the constructor beside a polyfill where it is %s", async (_, name, stdout) => {
+    const source = `
+      class Polyfill {
+        constructor(value) { this.value = Number(value); }
+        add(other) { return new Polyfill(this.value + other.value); }
+        toString() { return "p" + this.value; }
+      }
+      Reflect.deleteProperty(globalThis, process.argv[9] ?? "${name}");
+      const D = globalThis.Decimal ?? Polyfill;
+      globalThis.Decimal ??= Polyfill;
+      const { Decimal: E } = globalThis;
+      const box = { total: new D(0), d: null, e: null, half: null };
+      const steps = [
+        texts => { for (let i = 0; i < texts.length; i++) box.total = box.total.add(new D(texts[i])); },
+        texts => { for (let i = 0; i < texts.length; i++) box.d = new D(i); },
+        texts => { for (let i = 0; i < texts.length; i++) box.e = new E(i); },
+        texts => { for (let i = 0; i < texts.length; i++) box.half = new Decimal(i).add(new E("-0.5")); },
+      ];
+      for (const step of steps) step(["0.5", "1.25", "2", "0.25"]);
+      console.log(Object.values(box).join(" "));
+    `;
+    expect(await runWithReusedDecimals(source, 4)).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 
   test.skipIf(!!unsupported)("--aot keeps totals apart in functions that suspend", async () => {

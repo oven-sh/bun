@@ -264,7 +264,7 @@ pub(super) fn to_js<'a>(heap: &JsHeap<'a>, jwk: &ExportedJwk) -> Fallible<'a, Js
 }
 
 /// With spaces after it, up to a multiple of `block_len`. As [`parse`], it makes no JavaScript value.
-pub(super) fn stringify(jwk: &ExportedJwk, block_len: usize) -> webcrypto::Result<Secret> {
+pub fn stringify(jwk: &ExportedJwk, block_len: usize) -> webcrypto::Result<Secret> {
     fn quoted(text: &[u8]) -> [&[u8]; 3] {
         [b"\"", text, b"\""]
     }

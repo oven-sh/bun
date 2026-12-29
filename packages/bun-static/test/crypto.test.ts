@@ -15,13 +15,13 @@ async function build(name: string, output: string, flags: string[]) {
   const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), sourceOf(name), "-o", output, "--without", "inference"];
   expect(await run([...cmd, ...flags])).toMatchObject({ exitCode: 0 });
 }
-async function compare(name: string, flags: string[], environments: object[]) {
+async function compare(name: string, flags: string[], environments: object[], args: string[] = []) {
   using directory = tempDir("bun-static-crypto", {});
   const output = `${directory}/main`;
-  const [expected] = await Promise.all([run([bunExe(), sourceOf(name)]), build(name, output, flags)]);
+  const [expected] = await Promise.all([run([bunExe(), sourceOf(name), ...args]), build(name, output, flags)]);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   for (const variables of environments)
-    expect({ variables, ...(await run([output], variables)) }).toEqual({ variables, ...expected });
+    expect({ variables, ...(await run([output, ...args], variables)) }).toEqual({ variables, ...expected });
 }
 
 describe.concurrent.skipIf(!hasTier)("cryptography", () => {
@@ -50,6 +50,8 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
   test("keeps keys and states from what the program replaces", () => compare("watched.js", [], [environments[0]]));
   test("takes no defaults from Object.prototype", () => compare("inherited.js", [], [environments[0]]));
   test("reads the members of a JWK as they are", () => compare("webkeys.js", [], [environments[0]]));
+  test("wraps and unwraps a JWK whatever objects inherit", () => compare("wrapped.js", [], [environments[0]]));
+  test("the same with unusual members", () => compare("wrapped.js", [], [{}], ["unusual"]));
   test("uses keys that are no longer parsed", () => compare("evicted.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
   test.skipIf(isASAN)("takes data and keys of 512 MB", () => compare("huge.js", [], [{}]));

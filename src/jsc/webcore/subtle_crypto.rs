@@ -99,7 +99,9 @@ use bun_webcrypto::{
     Verification,
 };
 
+pub use self::convert::usage_names;
 use self::convert::{Buffer, Convert as _, Member, Refusal, array_buffer, object};
+pub use self::json_web_key::stringify as stringify_jwk;
 pub use self::key::CryptoKey;
 use self::normalize::Identifier;
 use self::settle::{Fallible, Outcome, Output, Work};

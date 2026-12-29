@@ -264,7 +264,7 @@ pub(super) fn usage_named(name: EncodedSlice<'_>) -> Option<Usages> {
     each_usage().find_map(|(bit, _, it)| name.eq_ascii(it.as_bytes()).then_some(bit))
 }
 
-pub(super) fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> {
+pub fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> {
     each_usage().filter_map(move |(bit, _, name)| usages.contains(bit).then_some(name))
 }
 

@@ -153,3 +153,7 @@ leak:JSC::AOT::isExternalSpecifier
 # Global BitVectors, which store their pointer shifted.
 leak:StructureMemoryManager::tryMallocStructureBlockImpl
 leak:FFI::CallbackEntryPool::addBlock
+
+# test/js/bun/threads/jit.test.ts
+# The probes of debugging options such as traceBaselineJITExecution are never freed.
+leak:JSC::MacroAssembler::probeDebug

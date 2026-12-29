@@ -10,6 +10,7 @@ use crate::format::{BlockType, CodeKind, Encoding, INITIAL_REPEAT_OFFSETS, LONG_
 use crate::frame::BlockHeader;
 use crate::huffman;
 use crate::literals::{LITERALS_PADDING, LiteralsHeader};
+use crate::prefetch::{prefetch_huffman_table, prefetch_sequence_tables};
 use crate::sequences::{
     SequenceTables, predefined_tables, read_rle_table, read_table, run_sequences,
 };
@@ -121,6 +122,11 @@ impl BlockDecoder {
         let section = block.get(header.section_len..).ok_or(Error::Internal)?;
         let has_only_literals = section == [0];
 
+        if let Some(entropy) = entropy
+            && (header.encoding, self.huffman_source) == (Encoding::Repeat, Source::Dictionary)
+        {
+            prefetch_huffman_table(&entropy.huffman, header.count);
+        }
         let mut few_literals;
         let literals = match header.in_place(block, FEW_LITERALS) {
             Some(literals) => literals,
@@ -187,6 +193,12 @@ impl BlockDecoder {
             let (tables, stream) = select_tables(descriptions, own, sources, entropy)?;
             if room == 0 {
                 return Err(Error::DstSizeTooSmall);
+            }
+            if let Some(entropy) = entropy
+                && sources.contains(&Source::Dictionary)
+            {
+                let are_used = sources.iter().map(|&it| it == Source::Dictionary);
+                prefetch_sequence_tables(&entropy.sequences, are_used, count);
             }
             let start = padded.len() - stream.len();
             let state = &mut self.repeat_offsets;

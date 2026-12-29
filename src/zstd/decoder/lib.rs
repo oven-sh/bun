@@ -9,7 +9,7 @@
     clippy::unreachable
 )]
 #![warn(unused_must_use)]
-#![feature(allocator_ext, const_trait_impl, maybe_uninit_fill)]
+#![feature(allocator_ext, const_trait_impl, hint_prefetch, maybe_uninit_fill)]
 
 pub mod array;
 mod bits;
@@ -25,6 +25,7 @@ mod fse;
 mod huffman;
 mod literals;
 mod output;
+mod prefetch;
 mod sequences;
 mod stream;
 mod xxhash;

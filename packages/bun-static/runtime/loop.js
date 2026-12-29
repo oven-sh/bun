@@ -513,10 +513,10 @@ class Timer {
     if (!isImmediate && (!keepsTimeouts() || this.$$place < 0)) return sendCopy("timer", this.$$number);
     // The engine's code may change it, so the engine keeps it from now on. An immediate keeps its place here too.
     const age = isImmediate ? 0 : Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
-    const flags = timerHas(this, TimerIs.REPEATING) + "," + timerHas(this, TimerIs.HELD);
-    const note = "[" + this.$$number + "," + this.$$delay + "," + flags + "," + age + "]";
-    (this.$$noteMove(true), removeTimeout(this), $c_host_leave_note("moveTimer", note));
-    sendCopy("timer", this.$$number);
+    const [id, delay] = [numberOnly(this.$$number), numberOnly(this.$$delay)];
+    const [repeats, isHeld] = [+timerHas(this, TimerIs.REPEATING), +timerHas(this, TimerIs.HELD)];
+    (this.$$noteMove(true), removeTimeout(this), $c_host_note_timer(id, delay, repeats, isHeld, numberOnly(age)));
+    sendCopy("timer", id);
   }
   get _destroyed() {
     return !timerHas(this, TimerIs.WAITING) && !timerHas(this, TimerIs.FIRING);

@@ -2600,8 +2600,7 @@ function bridge(roots, units, open) {
       for (const [id, { _destroyed }] of timers) if (_destroyed) request(Op.TIMER, id, true);
       timerLimit = 2 * timers.size + 64;
     },
-    moveTimer(text) {
-      const { 0: id, 1: delay, 2: repeats, 3: isHeld, 4: age } = parse(text);
+    moveTimer(id, delay, repeats, isHeld, age) {
       OPERATIONS.startTimer(id, delay, repeats, isHeld);
       if (age) timers.get(id)._idleStart -= age;
     },
@@ -4112,7 +4111,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

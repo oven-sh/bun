@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -194,8 +194,8 @@ struct Bridge {
 
   Wrappers wrappers;
   WTF::Vector<i32> collected;
-  // See "host_leave_note". The engine has taken the first so many.
-  struct Note { String operation, text; };
+  // See "host_note_instance". The engine has taken the first so many.
+  struct Note { String path; std::array<f64, 5> timer; };
   WTF::Vector<Note> notes;
   u64 taken_notes = 0;
   Held held;
@@ -1155,8 +1155,10 @@ OUTLINE void take_notes(void) {
   auto scope = DECLARE_THROW_SCOPE(vm);
   while (BRIDGE.notes.size()) {
     auto note = WTF::move(BRIDGE.notes[BRIDGE.taken_notes++]);
-    if (BRIDGE.taken_notes == BRIDGE.notes.size()) BRIDGE.notes.clear(), BRIDGE.taken_notes = 0;
-    call_part(PART(Serve), { JSC::jsString(vm, WTF::move(note.operation)), JSC::jsString(vm, WTF::move(note.text)) });
+    if (BRIDGE.taken_notes == BRIDGE.notes.size()) BRIDGE.notes.shrink(0), BRIDGE.notes.shrinkCapacity(16), BRIDGE.taken_notes = 0;
+    auto timer = [&](u32 n) { return JSC::jsNumber(note.timer[n]); };
+    if (note.path.isNull()) call_part(PART(MoveTimer), { timer(0), timer(1), timer(2), timer(3), timer(4) });
+    else call_part(PART(NoteInstance), { JSC::jsString(vm, note.path.releaseImpl()) });
     RETURN_IF_EXCEPTION(scope, );
   }
 }
@@ -2246,11 +2248,12 @@ static void host_text(P s) {
   if (STRESSING && (u64)s >= HEAP) provoke_detour();
   flatten_first(s), host_bytes(s);
 }
-// An operation of engine.js that comes ahead of the next message to be read. It is for news that only goes once, and must not be lost with a message.
-static void host_leave_note(P operation, P text) {
-  Bridge::Note note { text_of(operation), text_of(text) };
+// A note comes ahead of the next message to be read. It is for news that only goes once, and must not be lost with a message.
+static void host_note_instance(P path) {
+  Bridge::Note note { text_of(path), {} };
   BRIDGE.notes.append(WTF::move(note));
 }
+static void host_note_timer(f64 id, f64 delay, u64 repeats, u64 is_held, f64 age) { BRIDGE.notes.append(Bridge::Note { {}, { id, delay, (f64)repeats, (f64)is_held, age } }); }
 // Takes back the message that is being written, if any. What is in front of it is being read by the engine.
 static void host_drop_message(void) {
   if (UNLIKELY(BRIDGE.outgoing.size() > BRIDGE.start)) forget_unsent(BRIDGE.start), BRIDGE.outgoing.shrink(BRIDGE.start);

@@ -184,8 +184,7 @@ function sendInstance(o) {
   "use reserve";
   "use shared";
   "use rare";
-  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined)
-    $c_host_leave_note("noteInstance", textOnly(it.path));
+  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined) $c_host_note_instance(textOnly(it.path));
   $c_host_text(isRealError(o) ? "error" : "object");
 }
 const isForeign = x => $is(x, "host") && $c_host_origin(x.$$id | 0) === Origin.FOREIGN;

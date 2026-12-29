@@ -330,6 +330,8 @@ namespace Files {
 inline bool areInline;
 // Whether this thread runs a job that was started while the main thread was serving. Without "areInline", any job counts.
 inline thread_local bool worksForServer;
+// See "Detour". The thread frees it once it has nothing to do.
+inline thread_local void* roomOfThread;
 // Whether this thread takes turns with the loop on one core.
 inline thread_local bool sharesCore;
 // Whether a seccomp filter might kill for a call that Bun would not make.

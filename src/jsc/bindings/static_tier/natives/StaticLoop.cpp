@@ -1151,6 +1151,7 @@ static void unlockAndHurry(std::unique_lock<std::mutex>& locker)
     pace.hasStandby = 2, locker.unlock(), wake(pace.hasStandby);
 }
 
+static void freeSpare() { Bun__StaticCodec__freeSpare(), free(std::exchange(Files::roomOfThread, nullptr)); }
 static void* runJobs(void* formerHelper)
 {
     // It may be notified after this thread has ended.
@@ -1170,11 +1171,11 @@ static void* runJobs(void* formerHelper)
             if (isParked)
                 mi_on_thread_idle_end();
             if (isLate)
-                Bun__StaticCodec__freeSpare(), hasSpare = false;
+                freeSpare(), hasSpare = false;
         }
         if (pool().idle--; pool().letsThreadLeave()) {
             pool().threads--, pool().mustShrink = false, pool().leaver = syscall(SYS_gettid);
-            return unlockAndWake(locker), Bun__StaticCodec__freeSpare(), nullptr;
+            return unlockAndWake(locker), freeSpare(), nullptr;
         }
     }
 }

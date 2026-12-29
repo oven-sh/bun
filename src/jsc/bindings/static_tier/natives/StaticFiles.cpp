@@ -83,8 +83,8 @@ struct Detour {
         if (!isAMD)
             return;
         static thread_local unsigned reads;
-        // The threads never end. It is aligned for O_DIRECT.
-        static thread_local void* own;
+        // It is aligned for O_DIRECT.
+        void*& own = roomOfThread;
         bool pays = costs[false] > 1.25 * costs[true], triesOther = !(++reads % 31);
         if (pays != triesOther && (own || (own = aligned_alloc(4096, most))))
             room = { static_cast<uint8_t*>(own), std::min(size, most) };

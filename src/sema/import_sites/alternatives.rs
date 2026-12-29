@@ -5890,7 +5890,7 @@ impl Follower<'_, '_, '_> {
                     returned.into_iter().for_each(|it| add(&mut values, it));
                 }
                 MemberKind::Method if self.is_following_passed => {
-                    let is_only_one = written.len() == 1 && written[0].of_classes.len() == 1;
+                    let is_only_one = matches!(written, [only] if only.of_classes.len() == 1);
                     if is_of_class_here || is_only_one {
                         add(&mut values, Held::Function(declared.func));
                     }

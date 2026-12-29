@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
-import { copyFileSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bothWays, bothWaysIn, run } from "./harness/embedded-files";
 import { describe, test } from "./supported";
@@ -656,6 +656,9 @@ say("CommonJS", path.join(__dirname, "..", "..", "far", "a.txt"));
     expect(output).toContain(
       `This reads "../../far/a.txt", which is in the executable, but this path doesn't reach it`,
     );
+    expect([...output.matchAll(/TS100087[^\n]* Build with --root (\S+)/g)].map(it => it[1])).toEqual(
+      Array(3).fill("../.."),
+    );
     expect(warned.length === 0 || warned.every(it => /main\.mjs|below\.mjs|own-dirname\.mjs/.test(it))).toBe(true);
 
     renameSync(join(String(dir), "moved-away"), join(String(dir), "app"));
@@ -1255,6 +1258,41 @@ console.log(fs.readFileSync(path.join(import.meta.dirname, "..", "data.txt"), "u
     120_000,
   );
 
+  const readsPublic = `import fs from "node:fs";
+import path from "node:path";
+const say = (label, read) => {
+  try {
+    console.log(label, String(read()));
+  } catch (error) {
+    console.log(label, error.code);
+  }
+};
+const folder = path.join(import.meta.dirname, "../../public");
+say("list", () => fs.readdirSync(folder).sort());
+say("file", () => fs.readFileSync(path.join(folder, "a.txt"), "utf8"));
+say("URL", () => fs.readFileSync(new URL("../../public/a.txt", import.meta.url), "utf8"));
+`;
+  const project = { "app/package.json": `{ "name": "app" }`, "app/public/a.txt": "a", "app/public/b.txt": "b" };
+
+  test("a read of the project's files two folders above the root is warned of", async () => {
+    using dir = tempDir("aot-read-above-the-working-directory", { ...project, "app/src/server/main.mjs": readsPublic });
+    const { built, compiled } = await bothWaysIn(String(dir), "app/src/server", "./main.mjs");
+    expect(compiled).toEqual({ stdout: "list ENOENT\nfile ENOENT\nURL ENOENT\n", stderr: "", exitCode: 0 });
+    const output = (built.stdout + built.stderr).replaceAll("\\", "/");
+    const warned = [...output.matchAll(/TS100098: This reads "([^"]+)"/g)].map(it => it[1]).sort();
+    expect(warned).toEqual(["../../public", "../../public/a.txt", "../../public/a.txt"]);
+    const advised = new Set(
+      [...output.matchAll(/Embed it with (--asset \.\.\/\.\.\/public --root \S+)/g)].map(it => it[1]),
+    );
+    expect([...advised]).toEqual(["--asset ../../public --root ../.."]);
+
+    renameSync(join(String(dir), "moved-away"), join(String(dir), "app"));
+    const flags = [...advised][0].split(" ");
+    const followed = await bothWaysIn(String(dir), "app/src/server", "./main.mjs", ...flags);
+    expect(followed.compiled).toEqual({ ...followed.plain, stdout: "list a.txt,b.txt\nfile a\nURL a\n" });
+    expect(followed.built.stdout + followed.built.stderr).not.toMatch(/TS100087|TS100098/);
+  }, 120_000);
+
   test("outside assets may share a base name", async () => {
     using dir = tempDir("aot-outside-assets-share-base-name", {
       "app/server/main.mjs": `import fs from "node:fs";
@@ -1268,6 +1306,61 @@ console.log(read("..", "one", "config.json"), read("..", "two", "config.json"), 
     const flags = ["--asset", "../one/config.json", "--asset", "../two/config.json"];
     const { plain, compiled } = await bothWaysIn(String(dir), "app/server", "./main.mjs", ...flags);
     expect(plain).toEqual({ stdout: "1 2 false\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
+  test.each([
+    ["has other bytes", "imported", "given"],
+    ["has bytes and the imported file has none", "", "given"],
+    ["has no bytes and the imported file has some", "imported", ""],
+  ])(
+    "an asset at the path of another file, which a module imports, is refused: it %s",
+    async (_, imported, given) => {
+      using dir = tempDir("aot-asset-collides-with-import", {
+        "main.mjs": `import path from "./folder/note.txt" with { type: "file" };\nconsole.log(path);\n`,
+        "folder/note.txt": imported,
+        "note.txt": given,
+      });
+      const build = async (...flags: string[]) => {
+        const command = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--asset-naming=[name].[ext]"];
+        const refused = await run(String(dir), [...command, "--asset", "./note.txt", "--outfile", "built.exe"]);
+        const errors = refused.stderr.split("\n").filter(line => line.startsWith("error"));
+        return { errors, exitCode: refused.exitCode };
+      };
+      const refused = {
+        errors: [`error: asset "./note.txt" collides with another embedded file at "note.txt"`],
+        exitCode: 1,
+      };
+      expect({ plain: await build(), aot: await build("--aot") }).toEqual({ plain: refused, aot: refused });
+    },
+    120_000,
+  );
+
+  test("an asset may be a file that a module imports, or have the same bytes", async () => {
+    using dir = tempDir("aot-asset-is-import", {
+      "app/main.mjs": `import { readFileSync } from "node:fs";
+import note from "./note.txt" with { type: "file" };
+import empty from "./empty.txt" with { type: "file" };
+import linked from "./folder/linked.txt" with { type: "file" };
+import copied from "./folder/copied.txt" with { type: "file" };
+console.log([note, empty, linked, copied].map(path => readFileSync(path, "utf8")).join());
+`,
+      "app/note.txt": "a note",
+      "app/empty.txt": "",
+      "app/linked.txt": "behind a link",
+      "app/folder/linked.txt": "behind a link",
+      "app/copied.txt": "twice",
+      "app/folder/copied.txt": "twice",
+    });
+    const app = join(String(dir), "app");
+    if (!isWindows) {
+      rmSync(join(app, "folder/linked.txt"));
+      symlinkSync("../linked.txt", join(app, "folder/linked.txt"));
+    }
+    const assets = ["note.txt", "empty.txt", "linked.txt", "copied.txt"];
+    const flags = ["--asset-naming=[name].[ext]", ...assets.flatMap(path => ["--asset", path])];
+    const { plain, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+    expect(plain).toEqual({ stdout: "a note,,behind a link,twice\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
   }, 120_000);
 

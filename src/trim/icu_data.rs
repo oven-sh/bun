@@ -187,14 +187,15 @@ impl TableOfContents {
         let mut tombstones = Vec::with_capacity(removed_items.len());
         let mut dead_ranges = Vec::new();
         for runs in removed_items.chunk_by(|run, next| run.items.end == next.items.start) {
-            let span = runs.first()?.items.start..runs.last()?.items.end;
+            let first = runs.first()?;
+            let span = first.items.start..runs.last()?.items.end;
             let extent = self.find_owned_extent(package, &span)?;
             let room = (extent.end - extent.start) / TOMBSTONE_SIZE;
             // Where the items are too small for that, the first run stands for all.
             let (runs, entries_of_first) = if room >= runs.len() as u32 {
-                (runs, runs[0].items.clone())
+                (runs, first.items.clone())
             } else if room > 0 {
-                (&runs[..1], span)
+                (core::slice::from_ref(first), span)
             } else {
                 continue;
             };

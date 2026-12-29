@@ -187,6 +187,34 @@ fn parse_srcset(input: &[u8]) -> Option<Vec<Candidate<'_>>> {
     }
 }
 
+/// True if `value` has a character reference like `&lt;` or `&#39;` that is neither in a string nor in `url()`.
+fn has_character_reference_in_code(value: &[u8]) -> bool {
+    let (mut at, mut end) = (0, None);
+    while let Some(&byte) = value.get(at) {
+        at += 1;
+        match (end, byte) {
+            (Some(_), b'\\') => at += 1,
+            (Some(it), _) if it == byte => end = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'' | b'`') => end = Some(byte),
+            (None, b'(') if value[..at].ends_with(b"url(") => end = Some(b')'),
+            (None, b'&') => {
+                let rest = &value[at..];
+                let name = rest.strip_prefix(b"#").unwrap_or(rest);
+                let len = name
+                    .iter()
+                    .take_while(|it| it.is_ascii_alphanumeric())
+                    .count();
+                if len > 0 && name.get(len) == Some(&b';') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     // ───────────────────────────── `textToDoc` ─────────────────────────────
 
@@ -613,6 +641,18 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let is_plain = !self.options.has_parent_parser && !strings::contains(raw_value, b"{{");
         let value = unescape_quote_entities(raw_value);
         let value = &value[..];
+        // `a &gt; b` would be read as `a & gt; b`, which is what Prettier prints.
+        if strings::contains_char(value, b'&') {
+            let name = attr.full_name();
+            if (matches!(&name[..], b"style" | b"allow")
+                || data::is_event_attribute(&name)
+                || name.starts_with(b"@")
+                || name.starts_with(b"v-on:"))
+                && has_character_reference_in_code(value)
+            {
+                return false;
+            }
+        }
         if attr.namespace.is_empty() {
             match &attr.name[..] {
                 b"srcset" if node.is_full_name(b"img") || node.is_full_name(b"source") => {

@@ -776,6 +776,31 @@ describe.concurrent("output files", () => {
     });
   });
 
+  test.each([
+    ["m.ts m.js --loader=.js:copy --outdir=out", `have different contents: "m.js"`],
+    ["a/x.txt b/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", `have different contents: "x.txt"`],
+    ["a/x.txt c/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", null],
+    ["a/x.txt m.ts --loader=.txt:copy --entry-naming=[name].[ext] --outdir=b", `overwrite input file "b/x.txt"`],
+    ["a/x.txt --loader=.txt:copy --outdir=a", null],
+    ["n.ts node_modules/p/i.js --outdir=.", `overwrite input file "node_modules/p/i.js"`],
+  ])("%s loses no file", async (args, error) => {
+    const inputs = {
+      "m.ts": `import x from "./b/x.txt" with { type: "text" }; f(x)`,
+      "m.js": "g()",
+      "n.ts": "",
+      "a/x.txt": "a",
+      "b/x.txt": "b",
+      "c/x.txt": "a",
+      "node_modules/p/i.js": "h( )",
+    };
+    using dir = tempDir("output-files", inputs);
+    expect(await build(String(dir), args)).toMatchObject(
+      error ? { stderr: expect.stringContaining(error), exitCode: 1, changed: [] } : { stderr: "", exitCode: 0 },
+    );
+    const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
+    expect(Object.keys(inputs).map(read)).toEqual(Object.values(inputs));
+  });
+
   test("--no-bundle names the inputs of the outputs that share a path", async () => {
     using dir = tempDir("output-files", { "a.ts": `//! a\nf();`, "a.js": `//! b\nf();` });
     const args = "a.ts a.js --no-bundle --sourcemap --legal-comments=external --outdir=out";

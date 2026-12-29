@@ -16,9 +16,8 @@ use crate::{MAX_PATH_BYTES, NameTooLong, PATH_MAX_WIDE, Path, StackPath, portabl
 /// Stand in for the C++ functions, which are not linked into this test binary.
 mod ffi_stubs {
     use bun_core::strings;
-    use bun_simdutf_sys::simdutf::{SIMDUTFResult, Status};
+    use bun_simdutf_sys::simdutf::{SIMDUTFProgress, SIMDUTFResult, Status};
 
-    const TOO_SHORT: Status = Status(2);
     const SURROGATE: Status = Status(6);
 
     unsafe fn slice_from_raw<'a, T>(units: *const T, len: usize) -> &'a [T] {
@@ -181,88 +180,26 @@ mod ffi_stubs {
     }
 
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn simdutf__convert_utf8_to_utf16le_with_errors(
-        buf: *const u8,
-        len: usize,
-        utf16_output: *mut u16,
-    ) -> SIMDUTFResult {
-        // SAFETY: see `slice_from_raw`.
-        let input = unsafe { slice_from_raw(buf, len) };
-        let mut written = 0usize;
-        let mut i = 0usize;
-        while i < len {
-            let b = input[i];
-            let cont = |off: usize| i + off < len && input[i + off] & 0xC0 == 0x80;
-            let (cp, adv): (u32, usize) = if b < 0x80 {
-                (b as u32, 1)
-            } else if (0xC2..0xE0).contains(&b) && cont(1) {
-                (
-                    (u32::from(b & 0x1F) << 6) | u32::from(input[i + 1] & 0x3F),
-                    2,
-                )
-            } else if (0xE0..0xF0).contains(&b) && cont(1) && cont(2) {
-                let cp = (u32::from(b & 0x0F) << 12)
-                    | (u32::from(input[i + 1] & 0x3F) << 6)
-                    | u32::from(input[i + 2] & 0x3F);
-                if (0xD800..=0xDFFF).contains(&cp) {
-                    return SIMDUTFResult {
-                        status: SURROGATE,
-                        count: i,
-                    };
-                }
-                (cp, 3)
-            } else if (0xF0..0xF5).contains(&b) && cont(1) && cont(2) && cont(3) {
-                (
-                    (u32::from(b & 0x07) << 18)
-                        | (u32::from(input[i + 1] & 0x3F) << 12)
-                        | (u32::from(input[i + 2] & 0x3F) << 6)
-                        | u32::from(input[i + 3] & 0x3F),
-                    4,
-                )
-            } else {
-                return SIMDUTFResult {
-                    status: TOO_SHORT,
-                    count: i,
-                };
-            };
-            // SAFETY: the caller reserved the space, which Miri checks here.
-            unsafe {
-                if cp <= 0xFFFF {
-                    utf16_output.add(written).write(cp as u16);
-                    written += 1;
-                } else {
-                    let v = cp - 0x10000;
-                    utf16_output.add(written).write(0xD800 + (v >> 10) as u16);
-                    utf16_output
-                        .add(written + 1)
-                        .write(0xDC00 + (v & 0x3FF) as u16);
-                    written += 2;
-                }
-            }
-            i += adv;
-        }
-        SIMDUTFResult {
-            status: Status::SUCCESS,
-            count: written,
-        }
-    }
-
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn simdutf__utf16_length_from_utf8(input: *const u8, length: usize) -> usize {
+    unsafe extern "C" fn simdutf__convert_utf8_prefix_to_utf16le(
+        input: *const u8,
+        length: usize,
+        output: *mut u16,
+        capacity: usize,
+    ) -> SIMDUTFProgress {
         // SAFETY: see `slice_from_raw`.
         let input = unsafe { slice_from_raw(input, length) };
-        input
-            .iter()
-            .map(|&b| {
-                if b & 0xC0 == 0x80 {
-                    0
-                } else if b >= 0xF0 {
-                    2
-                } else {
-                    1
-                }
-            })
-            .sum()
+        let text = input.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+        let text = &text[..text.floor_char_boundary(capacity)];
+        let mut written = 0;
+        for unit in text.encode_utf16() {
+            // SAFETY: the caller reserved the space, which Miri checks here.
+            unsafe { output.add(written).write(unit) };
+            written += 1;
+        }
+        SIMDUTFProgress {
+            read: text.len(),
+            written,
+        }
     }
 }
 

@@ -30,9 +30,10 @@ test("this lane can what it could", () => {
     throw new Error(
       `what-this-lane-can.json has no entry for lane "${lane}". Add this one: ${JSON.stringify({ [lane]: can })}`,
     );
-  const differing = capabilities.filter(
-    capability => could[capability] !== null && can[capability] !== could[capability],
-  );
+  // A lane tests a release build too, when Bun is released. ci.ts says which step has a canary.
+  const isHeld = (capability: Capability) =>
+    could[capability] !== null && (capability !== "canary build" || process.env.EXPECTED_PLATFORM_CANARY === "1");
+  const differing = capabilities.filter(capability => isHeld(capability) && can[capability] !== could[capability]);
   const state = (isAvailable: boolean | null | undefined) => (isAvailable ? "available" : "unavailable");
   const say = (capability: Capability) =>
     `${capability}: ${reasons[capability] === undefined ? "available" : `unavailable (${reasons[capability]})`}, but what-this-lane-can.json says ${state(could[capability])}`;

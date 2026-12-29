@@ -196,6 +196,16 @@ impl Body {
         (0..).zip(&self.blocks)
     }
 
+    /// Each call, with the block that it ends.
+    pub fn calls(&self) -> impl Iterator<Item = (Block, &Callee, &[Operand], &Place)> {
+        self.each_block().filter_map(|it| match &it.1.term {
+            Term::Call {
+                callee, args, dest, ..
+            } => Some((it.0, callee, &args[..], dest)),
+            _ => None,
+        })
+    }
+
     pub fn is_arg(&self, local: Local) -> bool {
         (1..=self.arg_count).contains(&local)
     }

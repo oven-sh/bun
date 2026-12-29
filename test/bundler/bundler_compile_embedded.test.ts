@@ -579,7 +579,7 @@ describe("bundler", () => {
 
   for (const additionalOptions of additionalOptionsIters) {
     const { bytecode = false, format, minify = false } = additionalOptions;
-    const NODE_ENV = minify ? "'production'" : undefined;
+    const NODE_ENV = minify ? "'production'" : bytecode ? "'development'" : undefined;
     itBundled("compile/ReactSSR" + (bytecode ? "+bytecode" : "") + "+" + format + (minify ? "+minify" : ""), {
       install: ["react@19.2.0-canary-b94603b9-20250513", "react-dom@19.2.0-canary-b94603b9-20250513"],
       format,

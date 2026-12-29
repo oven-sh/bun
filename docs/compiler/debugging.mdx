@@ -203,6 +203,7 @@ Run tests that need one of these with plain `bun test`.
 `mock.module()`, `vi.mock()`, `jest.mock()` and `spyOn()` on a module's exports work as in [`bun test`](/test/mocks). The differences are in when files run:
 
 - After a mock starts or ends, `bun test` can run the files that import the mocked module again. With `--aot`, some of those files can't run twice, so they keep the values they already computed.
+- The factory of a mock can't load a file that itself imports the mocked module or package. See [Keeping Part of the Original Module](/test/mocks#keeping-part-of-the-original-module) for what to do instead.
 - A mocked file can run more often than under `bun test`.
 - The original behind a mock, as from `vi.importActual()`, usually runs compiled. After `resetModules()`, it can run from source.
 - A mock of a CommonJS file ends with its test file. `bun test` can carry it over to later test files if a preload loaded the file with `require()`.
@@ -274,5 +275,7 @@ BUN_INSPECT="ws://127.0.0.1:6499/app" ./app
 ```
 
 The console, heap snapshots and CPU profiles work. Breakpoints, stepping and `debugger` statements don't.
+
+`inspector.open()` from `node:inspector` needs the flag too. Without it, the call does nothing and `inspector.url()` stays `undefined`.
 
 Code that you run in the console can change globals and modules like `node:http`, and your compiled code sees the change. The compiler has to allow for that, so the executable is larger and slower. Leave the flag out of production builds.

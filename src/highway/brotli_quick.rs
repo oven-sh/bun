@@ -147,6 +147,8 @@ pub struct Settings {
     pub landmark_bits: u32,
     /// Of the table of the places where matches have ended, or 0.
     pub seam_bits: u32,
+    /// Of the table that only has the dictionary, or 0.
+    pub prepared_bits: u32,
     /// To look only at the positions that stand out among so many on each side.
     pub radius: u32,
     /// With less in 4 KiB, it looks at few positions until it finds more.
@@ -182,8 +184,8 @@ pub struct Settings {
 impl Settings {
     fn table_sizes(&self) -> impl Iterator<Item = usize> {
         let used = self.table_bits.into_iter().take(self.table_count as usize);
-        let all = [self.landmark_bits, self.seam_bits].into_iter().chain(used);
-        all.map(|bits| (1 << bits) + 32)
+        let others = [self.prepared_bits, self.landmark_bits, self.seam_bits];
+        (others.into_iter().chain(used)).map(|bits| (1 << bits) + 32)
     }
 
     fn reach_past_window(&self, by: usize) -> bool {
@@ -204,6 +206,7 @@ impl Settings {
         (1..=3).contains(&self.table_count)
             && self.table_bits.iter().all(|&bits| bits <= 24)
             && self.landmark_bits.max(self.seam_bits) <= 24
+            && self.prepared_bits <= 26
             && (3..=8).contains(&a)
             && ((a..=24).contains(&b) || (self.shortcuts == 2 && b >= 3))
             && (a..=24).contains(&c)
@@ -268,7 +271,7 @@ impl Input<'_> {
 
 #[repr(C)]
 struct Memory {
-    tables: [*mut u32; 5],
+    tables: [*mut u32; 6],
     codes: *mut u64,
     literal_ends: *mut u16,
     literals: *mut u32,
@@ -303,8 +306,10 @@ struct State {
     word_credit: u32,
     stride: u32,
     indexed: u32,
-    kind: u16,
-    table_bits: u16,
+    skims: u8,
+    is_prepared: u8,
+    kind: u8,
+    table_bits: u8,
     last: [u32; 4],
 }
 
@@ -383,15 +388,19 @@ impl Compressor {
         }
     }
 
-    /// With empty tables. Not in the middle of a meta-block.
+    /// With empty tables, except for the one that only has the dictionary. Not in the middle of a meta-block.
     pub fn configure(&mut self, settings: &Settings) -> Result<(), TryReserveError> {
         assert!(settings.are_valid() && self.is_paused());
         let last_word = settings.first_word as usize + MAX_WORD_ADDRESS - 1;
         assert!(self.state.word_credit == 0 || settings.reach_past_window(last_word));
         let size = settings.table_sizes().sum();
         self.settings.table_count = 0;
+        if settings.prepared_bits != self.settings.prepared_bits {
+            self.state.is_prepared = 0;
+        }
         if size > self.tables.capacity() {
             self.tables = Vec::new();
+            self.state.is_prepared = 0;
         }
         self.tables.try_reserve_exact(size)?;
         (self.state.indexed, self.state.table_bits) = (0, 0);
@@ -453,7 +462,7 @@ impl Compressor {
 
     fn memory(&mut self) -> (Memory, *mut State, *mut Line) {
         assert!(!self.is_paused());
-        let mut tables = [self.tables.as_mut_ptr(); 5];
+        let mut tables = [self.tables.as_mut_ptr(); 6];
         let mut offset = 0;
         for (table, size) in tables.iter_mut().zip(self.settings.table_sizes()) {
             *table = table.wrapping_add(offset);
@@ -624,6 +633,7 @@ mod tests {
         table_count: 3,
         landmark_bits: 0,
         seam_bits: 10,
+        prepared_bits: 0,
         radius: 0,
         few_matches: 0,
         repeat_gain: 0,
@@ -680,6 +690,8 @@ mod tests {
         assert!(!accepts(|it| it.first_word = ROOM + 2));
         assert!(!accepts(|it| it.postfix_bits[2] = 1));
         assert!(!accepts(|it| it.table_count = 4));
+        assert!(accepts(|it| it.prepared_bits = 26));
+        assert!(!accepts(|it| it.prepared_bits = 27));
         assert!(!accepts(|it| it.grams[0] = 2));
         assert!(!accepts(|it| it.grams[0] = 9));
         assert!(!accepts(|it| it.grams[2] = 25));

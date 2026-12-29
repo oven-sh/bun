@@ -161,6 +161,18 @@ describe.concurrent("names", () => {
     expect(actual.sort()).toEqual(expected.sort());
   });
 
+  test("a method does not start in the name before it", async () => {
+    const methods = ["async a() {}", "get b() {}", "set c(x) {}", "*d() {}", "[Symbol.iterator]() {}"];
+    using dir = tempDir("sourcemap", {
+      "a.js": `export default other => ({\n${methods.map(it => `other, ${it},\n`).join("")}});`,
+    });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out");
+    const { origins } = await load(dir, "out/a.js");
+    expect(await origins("async a", "get b", "set c", "*d", "[Symbol")).toEqual(
+      [2, 3, 4, 5, 6].map(line => expect.stringMatching(new RegExp(`:${line}:\\d+$`))),
+    );
+  });
+
   test("without minification, only a name that collides is there", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `import "./b.js";\nvar same = use(), other = use(same);`,

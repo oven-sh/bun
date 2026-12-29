@@ -152,7 +152,10 @@ impl Checker<'_, '_> {
     /// `checkGrammarYieldExpression`
     pub(super) fn check_grammar_yield_expression(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
-        if !hir.yield_context(hir.node(e)) {
+        // The decorators of a generator's parameters run outside the generator.
+        let is_outside =
+            self.is_in_compile_build(file) && hir.is_in_decorator_of_parameter(hir.node(e));
+        if is_outside || !hir.yield_context(hir.node(e)) {
             // `grammarErrorOnFirstToken`
             self.early_grammar_error_at((file, hir[e].pos, 0), 1163, &[]);
         }

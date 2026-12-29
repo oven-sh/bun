@@ -1,0 +1,48 @@
+warning: an `Err` of this call is treated like `Ok(None)`, although the function returns that error type
+  --> $DIR/failure_as_success.rs:32:22
+   |
+LL |         sum ^= match make(n) {
+   |                      ^^^^^^^
+   |
+   = help: give the failure an arm of its own
+   = note: `#[warn(failure_as_success)]` on by default
+
+warning: `Err` from this call is treated like `Later`, and what it carries is not read
+  --> $DIR/failure_as_success.rs:62:15
+   |
+LL |         match self.write() {
+   |               ^^^^^^^^^^^^
+   |
+note: this method reads it
+  --> $DIR/failure_as_success.rs:70:27
+   |
+LL |         if let Wrote::Err(failure) = self.write() {
+   |                           ^^^^^^^
+   = help: give the failure an arm of its own
+
+warning: a `None` becomes the error code `Success`
+  --> $DIR/failure_as_success.rs:81:5
+   |
+LL |     code_of(raw).unwrap_or(Code::Success)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use a code that is an error
+
+warning: this makes an error whose code is `Success`
+  --> $DIR/failure_as_success.rs:85:5
+   |
+LL |     Failure::new(Code::Success)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use a code that is an error
+
+warning: this keeps an `Err` like a result, so a failed attempt is never made again
+  --> $DIR/failure_as_success.rs:90:5
+   |
+LL |     FILE.get_or_init(|| std::fs::read("data")).is_ok()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: keep only the `Ok` value
+
+warning: 5 warnings emitted
+

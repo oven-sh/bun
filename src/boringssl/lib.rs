@@ -18,6 +18,19 @@ use bun_core::{CStrRef, strings};
 pub use boring as c;
 pub use boring::rand_bytes;
 
+pub mod asn1;
+pub mod cipher;
+pub mod curve25519;
+pub mod digest;
+pub mod pkey;
+mod secret;
+pub use secret::Secret;
+
+/// For a function that returns 1 on success.
+fn succeeded(result: c_int) -> Option<()> {
+    (result == 1).then_some(())
+}
+
 pub fn load() {
     // Callers are expected to invoke this on a single thread during startup
     // before any concurrent BoringSSL use.
@@ -486,14 +499,14 @@ pub mod host_check {
 /// with that suffix; `SINGLE_LABEL_SUBDOMAINS` restricts the stripped prefix to
 /// a single label.
 fn match_dot_subdomain(pattern: &[u8], host: &[u8], single_label: bool) -> bool {
-    if pattern.len() < host.len() || strings::index_of_char(pattern, 0).is_some() {
-        return false;
-    }
-    let skip = &pattern[..pattern.len() - host.len()];
+    let (skip, suffix) = match pattern.len().checked_sub(host.len()) {
+        Some(at) if strings::index_of_char(pattern, 0).is_none() => pattern.split_at(at),
+        _ => return false,
+    };
     if single_label && strings::index_of_char(skip, b'.').is_some() {
         return false;
     }
-    eq_nocase(&pattern[skip.len()..], host)
+    eq_nocase(suffix, host)
 }
 
 fn set_peer(name: &[u8], out_peer: Option<&mut MaybeUninit<bun_core::String>>) {

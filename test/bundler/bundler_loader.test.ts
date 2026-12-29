@@ -714,9 +714,9 @@ describe("bundler", async () => {
       },
       entryNaming: "[dir]/[name]-[hash].[ext]",
       plugins(builder) {
-        builder.onLoad({ filter: new RegExp(`.${loader}$`) }, async ({ path }) => {
+        builder.onLoad({ filter: new RegExp(`\\.${ext}$`) }, async ({ path }) => {
           const result = await Bun.file(path).text();
-          return { contents: result, loader };
+          return { contents: result.replace("friends", "plugin"), loader };
         });
       },
       onAfterBundle(api) {
@@ -724,11 +724,11 @@ describe("bundler", async () => {
         const module = require(join(api.outdir, jsFile));
 
         if (loader === "json") {
-          expect(module.default).toStrictEqual({ hello: "friends" });
+          expect(module.default).toStrictEqual({ hello: "plugin" });
         } else if (loader === "text") {
-          expect(module.default).toStrictEqual('{ "hello": "friends" }');
+          expect(module.default).toStrictEqual('{ "hello": "plugin" }');
         } else {
-          api.assertFileExists(join("out", module.default));
+          api.expectFile(join("out", module.default)).toBe('{ "hello": "plugin" }');
         }
       },
     });

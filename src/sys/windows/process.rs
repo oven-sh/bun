@@ -346,6 +346,7 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
             InheritedHandles::Explicit(handle) => handles.extend(handle),
             InheritedHandles::All => should_inherit_all = true,
         }
+        handles.extend(super::private_folder::handles_for_children());
         let entries = options
             .descriptors
             .iter()
@@ -397,6 +398,9 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     };
     let global_job = (!options.is_detached).then(global_job).flatten();
     let child = create_process().map_err(Win32Error::to_node_errno)?;
+    if let Console::Pseudo(_) = options.console {
+        super::private_folder::duplicate_handles_for_child(child.handle.as_raw_handle());
+    }
     // Not at creation: a packaged app has to join the job that the processes of its package share first.
     for job in [global_job, options.job].into_iter().flatten() {
         let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());

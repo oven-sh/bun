@@ -57,6 +57,87 @@ describe("bundler", () => {
     });
   }
 
+  // https://github.com/oven-sh/bun/issues/51171
+  itBundled("compile/aot/ESModuleStoresOnExports", {
+    target: "bun",
+    compile: { aot: true },
+    files: {
+      "/entry.ts": /* js */ `
+        import * as pkg from "pkg";
+        import { Wallet, count, add } from "pkg";
+        const later = await import("pkg");
+        console.log(typeof pkg.Wallet, pkg.Wallet === Wallet, later.Wallet === Wallet, new Wallet().name, pkg.other);
+        add();
+        console.log(count, pkg.count, later.count, Object.keys(pkg).sort().join());
+      `,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./cjs/index.js", "module": "./esm/index.js" }`,
+      "/node_modules/pkg/cjs/index.js": `throw new Error("the build takes the ES module");`,
+      "/node_modules/pkg/esm/index.js": /* js */ `
+        import { isBrowser } from "./common.js";
+        export { other } from "./common.js";
+        if (!isBrowser) {
+          exports.Wallet = require("./wallet.js").default;
+          module.exports["count"] = 1;
+        }
+        export function add() { exports.count++; }
+        if (typeof exports === "object") exports.never = 1;
+      `,
+      "/node_modules/pkg/esm/common.js": `export const isBrowser = false; export const other = "other";`,
+      "/node_modules/pkg/esm/wallet.js": `
+        import { other } from "./index.js";
+        export default class NodeWallet { name = "wallet of " + other; }
+      `,
+    },
+    run: { stdout: "function true true wallet of other other\n2 2 2 Wallet,add,count,other" },
+  });
+
+  itBundled("compile/aot/StoreOnExportsBehindCheckInFunctionHidesNoExport", {
+    target: "bun",
+    compile: { aot: true },
+    files: {
+      "/entry.mjs": /* js */ `
+        import { foo, bar, join, always } from "./stars.mjs";
+        import { foo as fromTwoStars } from "./two-stars.mjs";
+        import * as ns from "./two-stars.mjs";
+        console.log(foo(), bar(), typeof join, always, fromTwoStars === foo, ns.foo === foo);
+        const stored = await import("./stores-default.mjs");
+        console.log(Object.keys(stored).join(), "default" in stored);
+      `,
+      "/impl.mjs": `export const foo = () => "foo";`,
+      "/object.cjs": `module.exports = { bar: () => "bar" };`,
+      "/stars.mjs": /* js */ `
+        import { foo } from "./impl.mjs";
+        import { bar } from "./object.cjs";
+        import { join } from "node:path";
+        export * from "./impl.mjs";
+        export * from "./object.cjs";
+        export * from "node:path";
+        function isCommonJS() {
+          if (typeof exports === "object") return true;
+          return false;
+        }
+        exports.always = "always";
+        if (isCommonJS()) {
+          exports.foo = foo;
+          exports.bar = bar;
+          exports.join = join;
+        }
+      `,
+      "/two-stars.mjs": `export * from "./impl.mjs"; export * from "./stores-foo.mjs";`,
+      "/stores-foo.mjs": /* js */ `
+        export const other = 1;
+        function isCommonJS() { return typeof module !== "undefined" && !!module.exports; }
+        if (isCommonJS()) exports.foo = "CommonJS";
+      `,
+      "/stores-default.mjs": /* js */ `
+        export function foo() {}
+        const isCommonJS = () => typeof exports === "object";
+        if (isCommonJS()) exports.default = foo;
+      `,
+    },
+    run: { stdout: "foo bar function always true true\nfoo false" },
+  });
+
   test.concurrent("compile/aot/BuildDoesNotDisturbTheCaller", async () => {
     using dir = tempDir("compile-aot-caller", {
       "app.ts": `console.log("from the executable");`,

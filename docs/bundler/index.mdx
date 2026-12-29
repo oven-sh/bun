@@ -112,36 +112,22 @@ The contents of `out/index.js` look something like this:
 // ...
 // ~20k lines of code
 // including the contents of `react-dom/client` and all its dependencies
-// this is where the $jsxDEV and $createRoot functions are defined
+// this is where the $jsx and $createRoot functions are defined
 
 // Component.tsx
 function Component(props) {
-  return $jsxDEV(
-    "h1",
-    {
-      children: props.message,
-    },
-    undefined,
-    false,
-    undefined,
-    this,
-  );
+  return $jsx("h1", {
+    children: props.message,
+  });
 }
 
 // index.tsx
 var rootNode = document.getElementById("root");
 var root = $createRoot(rootNode);
 root.render(
-  $jsxDEV(
-    Component,
-    {
-      message: "Sup!",
-    },
-    undefined,
-    false,
-    undefined,
-    this,
-  ),
+  $jsx(Component, {
+    message: "Sup!",
+  }),
 );
 ```
 
@@ -722,6 +708,41 @@ await Bun.build({
 ```
 
 The runtime and the bundler share Bun's plugin system. See [plugins](/bundler/plugins).
+
+### development
+
+Builds are for production by default. Pass `development` for a development build.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./index.tsx'],
+      outdir: './out',
+      development: true, // default is false
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.tsx --outdir ./out --development
+    ```
+  </Tab>
+</Tabs>
+
+|                                  | Default           | `development: true` |
+| -------------------------------- | ----------------- | ------------------- |
+| `process.env.NODE_ENV`           | `"production"`    | `"development"`     |
+| JSX                              | `jsx`             | `jsxDEV`            |
+| `.env` file for [`--env`](#env)  | `.env.production` | `.env.development`  |
+| `"development"` export condition | Off               | On, unless `--aot`  |
+
+- Setting `NODE_ENV` or passing `--watch` doesn't change the mode. To inline another file, like `.env.test`, pass `--env-file`.
+- If you pass no mode, a [`define`](#define) of `process.env.NODE_ENV` as `"development"` makes a development build. Another value, like `"staging"`, only replaces that expression.
+- [`minify`](#minify) and [`sourcemap`](#sourcemap) are off in both modes until you turn them on.
+- [`external`](#external) packages read `NODE_ENV` when the bundle runs. Set it to `production` there, or React's packages don't match.
+- Passing `--env=disable` to the CLI leaves `process.env.NODE_ENV` in the bundle. Bun and Node.js read it at runtime, and a browser throws.
+- In `Bun.build()`, the `NODE_ENV` that your script starts with still picks the `.env` file. For `.env.production`, run the script with `NODE_ENV=production`.
 
 ### env
 
@@ -2111,7 +2132,7 @@ interface BuildConfig {
    *   For example, `"MY_PUBLIC_*"` will only include env vars starting with "MY_PUBLIC_"
    */
   env?: "inline" | "disable" | `${string}*`;
-  development?: boolean;
+  development?: boolean; // default false
   minify?:
     | boolean
     | {

@@ -1785,3 +1785,35 @@ test.skipIf(!isWindows).each([
   // As in Node.js, the order is not certain: one in three on a busy machine. If the parent does not hold back, it is one in 15 at most.
   expect(receivedCount).toBe(10);
 });
+
+describe("a stdin that stands in the middle of a file is read from there", () => {
+  const file = "first line\nsecond line\nthird line";
+  const printLines = (lines: string) =>
+    `const lines = []; for await (const line of ${lines}) lines.push(line); process.stdout.write(lines.join("\\n"))`;
+  const scripts = {
+    "process.stdin": `process.stdin.pipe(process.stdout)`,
+    "readline": printLines(`require("readline").createInterface({ input: process.stdin })`),
+    "readFileSync(0)": `process.stdout.write(require("fs").readFileSync(0))`,
+    "Bun.stdin.stream()": `for await (const chunk of Bun.stdin.stream()) process.stdout.write(chunk)`,
+    "Bun.stdin.text()": `process.stdout.write(await Bun.stdin.text())`,
+    "console": printLines("console"),
+  };
+  test.concurrent.each(Object.entries(scripts))("%s", async (name, script) => {
+    using dir = tempDir("stdin-position", { "input.txt": file });
+    const read = async (position: number) => {
+      const fd = openSync(join(String(dir), "input.txt"), "r");
+      try {
+        if (position > 0) readSync(fd, Buffer.alloc(position));
+        await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdin: fd, stderr: "inherit" });
+        return await proc.stdout.text();
+      } finally {
+        closeSync(fd);
+      }
+    };
+    const positions = [0, "first line\n".length, file.length];
+    // On Windows, text() reads a file from its start, wherever the descriptor stands.
+    const readsAll = isWindows && name === "Bun.stdin.text()";
+    const expected = positions.map(position => (readsAll ? file : file.slice(position)));
+    expect(await Promise.all(positions.map(read))).toEqual(expected);
+  });
+});

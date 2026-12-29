@@ -4393,7 +4393,7 @@
         },
         {
           "name": "development",
-          "description": "Set NODE_ENV=development",
+          "description": "Set NODE_ENV=development. The default is production",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4561,7 +4561,7 @@
         },
         {
           "name": "react-fast-refresh",
-          "description": "Enable React Fast Refresh transform (does not emit hot-module code, use this for testing)",
+          "description": "Enable React Fast Refresh transform (does not emit hot-module code, requires --development)",
           "hasValue": false,
           "required": false,
           "multiple": false

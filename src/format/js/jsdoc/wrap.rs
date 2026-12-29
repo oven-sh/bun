@@ -159,9 +159,7 @@ fn tokenize_words(text: &[u8]) -> Vec<&[u8]> {
 
 /// True if `token` looks like `{@link Foo}`, possibly with something after it.
 fn is_inline_tag(token: &[u8]) -> bool {
-    token.len() >= 3
-        && token.starts_with(b"{@")
-        && strings::contains_char(&token[2..], b' ')
+    matches!(token, [b'{', b'@', rest @ ..] if strings::contains_char(rest, b' '))
         && strings::contains_char(token, b'}')
 }
 

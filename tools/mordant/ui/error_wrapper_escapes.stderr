@@ -1,0 +1,21 @@
+warning: the wrapper that `take_wrapper` returns can get to `run`
+  --> $DIR/error_wrapper_escapes.rs:13:9
+   |
+LL |         report(host, f, host.take_wrapper());
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: it comes from here
+  --> $DIR/error_wrapper_escapes.rs:13:25
+   |
+LL |         report(host, f, host.take_wrapper());
+   |                         ^^^^^^^^^^^^^^^^^^^
+note: this calls `error_wrapper_escapes::Host::run`
+  --> $DIR/error_wrapper_escapes.rs:6:8
+   |
+LL |     if host.run(handler, error).is_err() {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the error out of the wrapper first
+   = note: `#[warn(error_wrapper_escapes)]` on by default
+
+warning: 1 warning emitted
+

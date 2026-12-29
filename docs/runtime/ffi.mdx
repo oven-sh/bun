@@ -393,12 +393,13 @@ To convert from a pointer to an `ArrayBuffer`:
 
 ```ts
 import { ptr, toArrayBuffer } from "bun:ffi";
-let myTypedArray = new Uint8Array(32);
+const myTypedArray = new Uint8Array(32);
 const myPtr = ptr(myTypedArray);
 
 // toArrayBuffer accepts a `byteOffset` and `byteLength`
 // if `byteLength` is not provided, it is assumed to be a null-terminated pointer
-myTypedArray = new Uint8Array(toArrayBuffer(myPtr, 0, 32), 0, 32);
+// The new array uses the memory of `myTypedArray`, so keep both.
+const sameMemory = new Uint8Array(toArrayBuffer(myPtr, 0, 32), 0, 32);
 ```
 
 To read data from a pointer, you have two options. For long-lived pointers, use a `DataView`:
@@ -450,6 +451,22 @@ The `read` function behaves similarly to `DataView`, but it's usually faster bec
 `bun:ffi` does not manage memory for you. You must free the memory when you're done with it.
 
 #### From JavaScript
+
+The number that `ptr()` returns doesn't keep the `TypedArray` alive. Bun keeps it alive until the function that called `ptr()` returns, or until an `async` function or a generator is suspended by `await` or `yield`. In a loop, or where the function calls itself in its `return`, that holds only for the latest `TypedArray`.
+
+Keep a reference to the `TypedArray` if native code uses the pointer for longer, or if a loop collects several pointers. This includes a callback that returns the pointer, as in `buffers.map(buffer => ptr(buffer))`: the callback has returned by the time you use the pointers, so use `buffers` again after the native call.
+
+```ts
+import { ptr } from "bun:ffi";
+
+class Texture {
+  pixels = new Uint8Array(1024 * 1024 * 4);
+  // `this.pixels` keeps the memory alive for as long as the Texture
+  ptr = ptr(this.pixels);
+}
+```
+
+When a pointer is only needed for one call, pass the `TypedArray` itself as the `ptr` argument.
 
 To track when a `TypedArray` is no longer in use from JavaScript, use a [FinalizationRegistry](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/FinalizationRegistry).
 

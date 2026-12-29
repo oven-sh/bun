@@ -535,7 +535,7 @@ describe("bundler", () => {
       `,
     },
     target: "browser",
-    capture: ['"development"', "false", "true"],
+    capture: ['"production"', "true", "false"],
     env: {
       // undefined will ensure this variable is not passed to the bundler
       NODE_ENV: undefined,
@@ -551,6 +551,7 @@ describe("bundler", () => {
     },
     target: "browser",
     capture: ['"development"', "false", "true"],
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -587,6 +588,7 @@ describe("bundler", () => {
     },
     target: "browser",
     capture: ['"development"', "false", "true", '"development"', "false", "true", '"development"', "false", "true"],
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -720,6 +722,14 @@ describe("bundler", () => {
         console.error("Bundle contains </script> which will break if this bundle is placed in a script tag.");
         throw error;
       }
+    },
+  });
+  itBundled("edgecase/ScriptTagEscapeInUTF16", {
+    files: { "/entry.js": `f("é</script", "</SCRIPT</scripté", "é</scrip", "/scripté", "</ſcript");` },
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.js")
+        .toContain(`f("é<\\/script", "<\\/SCRIPT<\\/scripté", "é</scrip", "/scripté", "</ſcript");`);
     },
   });
   itBundled("edgecase/ScriptTagInTaggedTemplateNeedsNoHelper", {
@@ -1510,9 +1520,9 @@ describe("bundler", () => {
          const fn2 = require('./not_in_node_modules');
          console.log(fn2());
          import fn3 from 'fresh';
-         console.log(fn());
+         console.log(fn3());
          import fn4 from './not_in_node_modules';
-         console.log(fn2());
+         console.log(fn4());
        `,
       "/node_modules/fresh/index.js": /* js */ `
          module.exports = function() {
@@ -1579,6 +1589,7 @@ describe("bundler", () => {
     },
   });
   itBundled("edgecase/TSX_LessThanAmbiguity", {
+    development: true,
     files: {
       "/entry.tsx": `
         function expectJSX(item) {
@@ -2187,7 +2198,7 @@ describe("bundler", () => {
     packages: "external",
     target: "bun",
     run: {
-      file: "/src/entry.ts",
+      file: "/out/entry.js",
       stdout: `
         Hello World
       `,

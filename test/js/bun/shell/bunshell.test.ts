@@ -995,6 +995,17 @@ describe("bunshell", () => {
       TestBuilder.command`echo ${"a b"}~bak`
         .stdout("a b~bak\n")
         .runAsTest("backup-suffix idiom after interpolated value");
+      TestBuilder.command`echo ${""}~ ${"~a"}~`.stdout("~ ~a~\n").runAsTest("after an empty or quoted value");
+    });
+
+    describe("inside a word", () => {
+      TestBuilder.command`A=a; echo "a"~ 'a'~/b $A~ $(echo a)~ {a,b}~`
+        .stdout("a~ a~/b a~ a~ a~ b~\n")
+        .runAsTest("stays literal");
+      TestBuilder.command`echo *~`.file("a~", "").file("b", "").stdout("a~\n").runAsTest("after a glob");
+      TestBuilder.command`HOME=/h USERPROFILE=/h && echo {~,a} {a,~/b}`
+        .stdout("/h a a /h/b\n")
+        .runAsTest("expands at the start of a brace item");
     });
   });
 

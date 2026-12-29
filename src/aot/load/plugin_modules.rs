@@ -1,7 +1,7 @@
 use crate::diagnostics::LoadMessages;
 use crate::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
-    SourceProvider,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    SourceOrigin, SourceProvider,
 };
 use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::sync::atomic::{self, AtomicBool};
 
-const FILE_NAMESPACE: &[u8] = b"file";
 pub(super) const ENTRY_TEXT_NAMESPACE: &[u8] = b"entrytext";
 pub(crate) const FOLDER_OF_DATABASE_NAMESPACE: &[u8] = b"folder-of-database";
 const VIRTUAL_DIRECTORY: &[u8] = b"plugin/";
@@ -548,7 +547,7 @@ impl<'a> PluginModules<'a> {
         self.module_name(path).path
     }
 
-    fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
+    pub(crate) fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
         match self.virtual_module(path) {
             Some((namespace, plugin_path)) => ModuleName {
                 namespace,

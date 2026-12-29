@@ -143,6 +143,10 @@ impl ReadSource {
         self.0.update_ref(value);
     }
 
+    pub(crate) fn stat(&self) -> Option<sys::Stat> {
+        self.0.disk_file()?.stat()
+    }
+
     /// Requests one event of at most `max_len` bytes.
     pub(crate) fn read(&self, max_len: usize) {
         match &self.0 {

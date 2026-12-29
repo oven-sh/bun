@@ -227,14 +227,12 @@ describe("bundler", () => {
         return buf;
       }
 
-      schemaEncode({filename: "heyyyy", to: [1,2,3], page: 123, random: Math.random(), from: 158})
+      console.log(schemaEncode({filename: "heyyyy", to: [1,2,3], page: 123, random: Math.random(), from: 158}).readUInt32LE(31))
       `,
     },
     minifySyntax: true,
     target: "bun",
-    run: {
-      file: "/entry.js",
-    },
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "158" })),
   });
 
   // https://github.com/oven-sh/bun/issues/3660

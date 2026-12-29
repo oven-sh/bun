@@ -42,6 +42,15 @@ pub(crate) fn is_static_initializer(property: &G::Property) -> bool {
         || (property.flags.contains(flags::Property::IsStatic) && property.value.is_none())
 }
 
+/// The first method of a class, if it comes after the member at `index` and can go before it.
+/// Methods are defined before any initializer runs, but computed keys are evaluated in order.
+pub(crate) fn method_to_move_before(properties: &[G::Property], index: usize) -> Option<usize> {
+    let is_computed = |it: &G::Property| it.flags.contains(flags::Property::IsComputed);
+    let first = properties.iter().position(|it| it.value.is_some())?;
+    let (method, skipped) = properties.get(index..=first)?.split_last()?;
+    (!is_computed(method) || !skipped.iter().any(is_computed)).then_some(first)
+}
+
 /// The function declarations of a scope share one helper. The minifier needs the shortest names for itself.
 fn is_better_unrenamed(symbol: &symbol::Symbol, functions_in_scope: usize) -> bool {
     let len = symbol.original_name.len();

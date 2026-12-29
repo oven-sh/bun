@@ -783,7 +783,7 @@ export default {
     ["let x = 1; return x + x", "let x=1;return x+x"],
     ["let x = 1; return -x", "return-1"],
     ["let x = 1; return !x", "return!1"],
-    ["let x = 1; return ~x", "return~1"],
+    ["let x = 1; return ~x", "return-2"],
     ["let x = 1; return void x", "let x=1"],
     ["let x = 1; return x + arg0", "return 1+arg0"],
     ["let x = 1; return arg0 + x", "return arg0+1"],

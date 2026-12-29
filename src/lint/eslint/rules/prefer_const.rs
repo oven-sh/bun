@@ -227,6 +227,33 @@ fn find_variable_declaration<'a>(
     }
 }
 
+/// True if the program assigns to one of the variables of `declaration` later. ESLint counts the reported names, and can
+/// miss one: in `let { size, place: { left, top } } = box, step = 0` it takes three names for all of them.
+fn has_reassigned_variable(declaration: Stmt<'_>) -> bool {
+    let variables = Node::Stmt(declaration).declared_symbols();
+    variables.into_iter().any(|it| it.has_modifying_references() || it.references().any(is_written_through_type))
+}
+
+/// True for the `a` of `(a satisfies A) = b` and `(a as unknown as A) = b`, which typescript-eslint takes for a read.
+fn is_written_through_type(reference: Reference<'_>) -> bool {
+    let Some(mut target) = reference.expr() else {
+        return false;
+    };
+    while let Node::Expr(parent) = target.parent()
+        && matches!(parent.tag(), ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies | ExprTag::NonNull)
+    {
+        target = parent;
+    }
+    let Node::Expr(parent) = target.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        ExprKind::Assign { target: assigned, .. } => assigned == target,
+        ExprKind::Unary { op, .. } => matches!(op, UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec),
+        _ => utils::is_assignment_target(target),
+    }
+}
+
 /// The identifiers to report (`None` for a variable that isn't reported), grouped by the node that writes to them, in
 /// the order of ESLint's `Map`.
 #[derive(Default)]
@@ -442,7 +469,8 @@ impl PreferConst {
             let location = declared.unwrap_or_else(|| utils::estree_span(node));
             let report = cx.report(location, USE_CONST).data("name", name);
             if should_fix && let Some((statement, _)) = parent {
-                report.fix_where_safe(|| !is_exported_from_namespace(statement), |fixer| {
+                let is_safe = || !is_exported_from_namespace(statement) && !has_reassigned_variable(statement);
+                report.fix_where_safe(is_safe, |fixer| {
                     let range = statement.span_without_export();
                     let keyword = fixer.file().tokens_in(range).find(|token| token.is("let"))?;
                     // The fix covers the whole declaration, so that no other fix changes it in the same pass.

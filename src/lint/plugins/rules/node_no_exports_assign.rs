@@ -34,6 +34,7 @@ impl Rule for NoExportsAssign {
         {
             return;
         }
-        cx.report(target, NO_EXPORTS_ASSIGN).fix(|fixer| fixer.replace(target, "module.exports"));
+        // The module exports something else then.
+        cx.report(target, NO_EXPORTS_ASSIGN).fix_dangerously(|fixer| fixer.replace(target, "module.exports"));
     }
 }

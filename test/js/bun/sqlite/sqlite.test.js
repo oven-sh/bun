@@ -967,6 +967,26 @@ it("Database.deserialize accepts an ArrayBuffer", () => {
   expect(db2.prepare("SELECT * FROM test").all()).toEqual([{ id: 1, name: "Hello" }]);
 });
 
+it("Database.deserialize opens a database in WAL mode", () => {
+  using dir = tempDir("sqlite-deserialize-wal", {});
+  const file = path.join(String(dir), "wal.db");
+  using db = new Database(file);
+  db.run("PRAGMA journal_mode = WAL");
+  db.run("CREATE TABLE test (name TEXT)");
+  db.run("INSERT INTO test VALUES ('Hello')");
+  const serialized = db.serialize();
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const contents = readFileSync(file);
+  const before = Buffer.from(contents);
+
+  using deserialized = Database.deserialize(serialized);
+  deserialized.run("INSERT INTO test VALUES ('World')");
+  expect(deserialized.query("SELECT name FROM test").values()).toEqual([["Hello"], ["World"]]);
+  using opened = new Database(contents, { readonly: true });
+  expect(opened.query("SELECT name FROM test").values()).toEqual([["Hello"]]);
+  expect(contents.equals(before)).toBe(true);
+});
+
 it("Database.deserialize should support strict mode", () => {
   const db1 = new Database(":memory:");
   db1.run("CREATE TABLE test (name TEXT)");

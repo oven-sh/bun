@@ -11,7 +11,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--development" type="boolean">
-  Set <code>NODE_ENV=development</code>
+  Set <code>NODE_ENV=development</code>. The default is <code>production</code>
 </ParamField>
 
 <ParamField path="--tsconfig-raw" type="string">
@@ -276,7 +276,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--react-fast-refresh" type="boolean">
-  Enable React Fast Refresh transform (for development testing)
+  Enable React Fast Refresh transform. Requires <code>--development</code>
 </ParamField>
 
 <ParamField path="--react-compiler" type="boolean">
@@ -451,12 +451,4 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--app" type="boolean">
   <b>(EXPERIMENTAL)</b> Build a web app for production using Bun Bake
-</ParamField>
-
-<ParamField path="--debug-dump-server-files" type="boolean">
-  When <code>--app</code> is set, dump all server files to disk even for static builds
-</ParamField>
-
-<ParamField path="--debug-no-minify" type="boolean">
-  When <code>--app</code> is set, disable all minification
 </ParamField>

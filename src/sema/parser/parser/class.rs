@@ -648,6 +648,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         {
             self.error_at_token(1260, &[]);
         }
+        // In JavaScript, `constructor` with an escape in it is the same name. The lexer returns an identifier for it.
+        let name_token = match name_token {
+            T::Identifier
+                if self.options.compiles
+                    && self.lx.has_escape
+                    && self.lx.atom == known::constructor =>
+            {
+                T::Constructor
+            }
+            _ => name_token,
+        };
         let has_name = kind != MemberKind::Property
             || is_generator
             || name_token == T::OpenBracket

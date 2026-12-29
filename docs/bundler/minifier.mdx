@@ -31,10 +31,7 @@ The `--production` flag automatically enables minification:
 bun build ./index.ts --production --outfile=out.js
 ```
 
-The `--production` flag also:
-
-- Sets `process.env.NODE_ENV` to `production`
-- Enables the production-mode JSX import & transform
+Without it, `bun build` still [builds for production](/bundler#development), but doesn't minify.
 
 ### Granular control
 

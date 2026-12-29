@@ -238,7 +238,7 @@ pub(crate) fn escape_contents(
             _ => {
                 let end = strings::index_of_char_usize(text, b'\n').unwrap_or(text.len());
                 let (line, rest) = text.split_at(end);
-                write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
+                write_pre_quoted_string_inner::<_, { Encoding::Utf8 }, false>(
                     line,
                     out,
                     b'"',

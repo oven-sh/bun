@@ -1305,10 +1305,6 @@ pub(crate) mod js_bundler {
                         bun_core::copy_lowercase(&slice.slice()[0..len], &mut str_lower[0..len]);
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
-                        if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
-                            this.jsx.development_origin = api::JsxOrigin::Stated;
-                        }
                     } else if slice.slice().eq_ignore_ascii_case(b"preserve") {
                         this.jsx_preserve = true;
                     } else {
@@ -1893,12 +1889,10 @@ pub(crate) mod js_bundler {
                 compile.trim = settings.trim;
             }
 
-            let is_aot = (this.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
             this.node_env = match config.get_boolean_loose(global_this, "development")? {
                 Some(true) => options::RequestedNodeEnv::Development,
                 Some(false) => options::RequestedNodeEnv::Production,
-                None if is_aot => options::RequestedNodeEnv::ProductionByDefault,
-                None => options::RequestedNodeEnv::Unspecified,
+                None => options::RequestedNodeEnv::ProductionByDefault,
             };
 
             if let Some(compile) = this.compile.as_mut() {

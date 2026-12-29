@@ -1794,20 +1794,19 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
     /// [`put_static_key`] with a caller-supplied hash. `hash` MUST equal
     /// `self.hash_key(key)` (see [`hash_key`]); the insert trusts it without
     /// recomputing. Same zero-copy / `'static`-key contract as [`put_static_key`]:
-    /// overwrites the value if the key is already present.
+    /// overwrites the value if the key is already present, and returns it.
     #[inline]
-    pub fn put_static_key_hashed(&mut self, hash: u64, key: &'static [u8], value: V) {
+    pub fn put_static_key_hashed(&mut self, hash: u64, key: &'static [u8], value: V) -> Option<V> {
         use hashbrown::hash_map::RawEntryMut;
         match self
             .inner
             .raw_entry_mut()
             .from_key_hashed_nocheck(hash, key)
         {
-            RawEntryMut::Occupied(mut e) => {
-                e.insert(value);
-            }
+            RawEntryMut::Occupied(mut e) => Some(e.insert(value)),
             RawEntryMut::Vacant(e) => {
                 e.insert_hashed_nocheck(hash, StringHashMapKey::borrowed(key), value);
+                None
             }
         }
     }

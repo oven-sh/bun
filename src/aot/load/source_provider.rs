@@ -38,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -107,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,
@@ -259,6 +263,16 @@ pub trait SourceProvider: Sync {
         false
     }
 
+    /// Whether `keep_bytes_of_data_file` was called for a file below `folder`. As with `is_embedding_undecided`, whether `node:fs` finds the folder is known only later.
+    fn holds_undecided_files(&self, _folder: &[u8]) -> bool {
+        false
+    }
+
+    /// The root directory with which a path built from `import.meta` in `module_path` leads to `source_path`, if it doesn't with the one of this build.
+    fn find_root_that_reaches(&self, _module_path: &[u8], _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether `--asset` embeds the file or folder `source_path` and that path, as written, climbs two or more folders above the root directory while `module_path` lies at or below it. The folder of such a module is `/$bunfs/root` or lies below it, and that has one folder above it.
     fn is_asset_unreachable(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
@@ -272,10 +286,6 @@ pub trait SourceProvider: Sync {
     /// Returns true if `embed_file_implicitly()` has embedded `source_path`.
     fn is_embedded_implicitly(&self, _source_path: &[u8]) -> bool {
         false
-    }
-
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
     }
 
     /// The folder of the installed package that `module_path` is a file of.
@@ -328,7 +338,7 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable.
+    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable: a file, or a folder with all that it holds on the disk of the build.
     fn warn_if_not_embedded(&self, _source_path: &[u8], _warning: Msg) {}
 
     fn parse_data<'s>(
@@ -338,6 +348,18 @@ pub trait SourceProvider: Sync {
         atoms: &Interner<'s>,
         log: &mut Log,
     ) -> Result<DataModule<'s>, DataFailure>;
+
+    /// `note_file_read` gets the path and the size of each other file that the value of `file` depends on.
+    fn parse_data_noting_files<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+        _note_file_read: &dyn Fn(&[u8], usize),
+    ) -> Result<DataModule<'s>, DataFailure> {
+        self.parse_data(file, arena, atoms, log)
+    }
 
     fn bundle_pages(&self, pages: &[&[u8]], log: &mut Log) -> Result<Vec<Vec<u8>>, Failed> {
         match pages.is_empty() {

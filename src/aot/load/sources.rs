@@ -101,8 +101,6 @@ pub(crate) struct ParsedSource {
     pub builtins: ResolvedBuiltins,
     pub library_modules_named_in_text_left_to_run_time: Vec<RuntimeModule>,
     pub manual_mocks: Vec<Vec<u8>>,
-    /// The files that were read to find the texts which are compiled as part of this one. Listed only for a metafile.
-    pub sources_of_texts: Vec<Vec<u8>>,
     pub contents: FileContents,
     pub of_run: FileOfRun,
     pub byte_count: usize,
@@ -126,7 +124,6 @@ impl ParsedSource {
             builtins: ResolvedBuiltins::default(),
             library_modules_named_in_text_left_to_run_time: Vec::new(),
             manual_mocks: Vec::new(),
-            sources_of_texts: Vec::new(),
             contents: FileContents::default(),
             of_run: FileOfRun::default(),
             byte_count: 0,

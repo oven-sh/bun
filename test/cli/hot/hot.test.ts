@@ -1058,6 +1058,32 @@ it.skipIf(isWindows)("survives a directory event for a folder whose cached listi
   expect(await runner.exited).toBe(0);
 });
 
+it("reloads when an import is renamed() into place after a failed require() in its folder", async () => {
+  using dir = tempDir("hot-rename-after-miss", {
+    "lib/a.js": `export default "first";`,
+    "main.js": `
+      import a from "./lib/a.js";
+      try { require("./lib/missing"); } catch {}
+      console.log(a);
+      globalThis.keepAlive ??= setInterval(() => {}, 1e6);
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const stdout = follow(runner.stdout);
+  expect(await stdout("first")).toBe(true);
+  for (const text of ["second", "third"]) {
+    writeHotFileAtomicSync(join(String(dir), "lib/a.js"), `export default "${text}";`);
+    expect(await stdout(text)).toBe(true);
+  }
+});
+
 // Only inotify reports the changed entry's name, and PATH_MAX is 1024 on macOS.
 it.skipIf(!isLinux).each([
   ["a new file whose path is longer than PATH_MAX", Buffer.alloc(247, "n") + ".ts"],

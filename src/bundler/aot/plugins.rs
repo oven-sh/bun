@@ -1,5 +1,6 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
 use bun_ptr::detach_lifetime;
@@ -18,8 +19,6 @@ use crate::bundle_v2::api::JSBundler::{
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
-
-const FILE_NAMESPACE: &[u8] = b"file";
 
 #[derive(Default)]
 enum Pending {
@@ -548,7 +547,7 @@ unsafe fn create_record(
         source_file,
         resolve_dir,
         importer_namespace,
-        importer_suffix: b"",
+        plugin_data: None,
         specifier,
         with: request.attributes.to_vec(),
         importer_source_index: u32::MAX,

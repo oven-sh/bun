@@ -40,7 +40,8 @@ pub(crate) struct CodeBeside<'a> {
     /// Reads a file that the code names by its whole path, which may lie anywhere.
     pub read_file_at_whole_path: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Is told of each file that is read. What it holds may decide which texts are compiled, or that one isn't.
-    pub note_file_read: Option<&'a dyn Fn(&[u8])>,
+    /// By its path, with its size.
+    pub note_file_read: Option<&'a dyn Fn(&[u8], usize)>,
 }
 
 type FoundText = (CallId, Vec<Rc<[u8]>>);

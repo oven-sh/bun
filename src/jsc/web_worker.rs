@@ -929,7 +929,6 @@ impl WebWorker {
         // timers and I/O keep flowing meanwhile. Rooted for the loop's duration.
         let entry_promise = crate::Strong::create(promise.to_js(), vm.global());
 
-        self.flush_logs(vm);
         log!("[{}] event loop start", self.execution_context_id);
         // Messages and requests queued while the entry loaded are delivered. The loop below sees a stop.
         let _ = self.mailbox.global_scope_started(vm);
@@ -989,8 +988,6 @@ impl WebWorker {
             }
         }
         drop(entry_promise);
-
-        self.flush_logs(vm);
     }
 
     /// Phase 3: unpublish the VM's handle (a racing `request_termination` now finds
@@ -1027,12 +1024,18 @@ impl WebWorker {
     // Helpers (worker thread)
     // =========================================================================
 
+    /// Dispatches `error` at the global scope and returns the report for the parent.
     /// Leaves no exception pending. Both callers see a stop by themselves.
-    fn dispatch_error(&self, global: &JSGlobalObject, message: BunString, error: JSValue) {
-        let _ = JsScope::of(global, |cx| {
+    fn dispatch_error(
+        &self,
+        global: &JSGlobalObject,
+        message: BunString,
+        error: JSValue,
+    ) -> ErrorReport {
+        JsScope::of(global, |cx| {
             let error = JsLocal::new(&cx.heap, error);
-            (self.mailbox).report_uncaught(cx, self.options.kind, message, error)
-        });
+            ErrorReport::uncaught(cx, self.options.kind, message, error).0
+        })
     }
 
     /// Report the VM log (entry resolution / load errors) to the parent as the
@@ -1060,7 +1063,7 @@ impl WebWorker {
                 return;
             }
         };
-        self.dispatch_error(global, str, err);
+        self.mailbox.report(self.dispatch_error(global, str, err));
     }
 }
 
@@ -1128,12 +1131,24 @@ fn on_unhandled_rejection(
         return;
     }
     jsc::mark_binding();
-    worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
+    let report =
+        worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
+    // node reports it after the 'exit' handlers: the parent may end the process or this worker when it gets the error.
+    let after_exit = if matches!(worker.options.kind, WorkerKind::Node) {
+        Some(report)
+    } else {
+        worker.mailbox.report(report);
+        None
+    };
     // node runs the worker's process 'exit' handlers on an uncaught exception (code 1;
     // they may change process.exitCode). Run them before arming termination — a pending
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
     // and its processIsExiting guard stops shutdown() from running them twice.
+    vm.exit_handler.exit_code.set(1);
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
+    if let Some(report) = after_exit {
+        worker.mailbox.report(report);
+    }
     let _ = worker.set_requested_terminate();
     // Request the stop as `exit()` does, and unwind to `run()`.
     vm.handle_ref().request_termination();

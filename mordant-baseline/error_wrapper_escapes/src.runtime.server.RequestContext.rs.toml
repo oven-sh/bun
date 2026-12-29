@@ -1,0 +1,2 @@
+[bun_runtime]
+"error_wrapper_escapes:src/runtime/server/RequestContext.rs" = 1

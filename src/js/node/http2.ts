@@ -36,6 +36,7 @@ const {
 } = require("internal/shared");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const { kTimeout, getTimerDuration } = require("internal/timers");
+const { kCarriesHttp2 } = require("internal/net/symbols");
 const tls = require("node:tls");
 const net = require("node:net");
 const fs = require("node:fs");
@@ -96,6 +97,7 @@ const StringPrototypeTrim = String.prototype.trim;
 const ArrayPrototypePush = Array.prototype.push;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeSlice = String.prototype.slice;
 const StringPrototypeStartsWith = String.prototype.startsWith;
@@ -352,6 +354,8 @@ const sensitiveHeaders = Symbol.for("nodejs.http2.sensitiveHeaders");
 const bunHTTP2Native = Symbol.for("::bunhttp2native::");
 
 const bunHTTP2Socket = Symbol.for("::bunhttp2socket::");
+// The sessions that show their closing socket, from a request() to the next microtask.
+let closingSockets: WeakMap<WeakKey, TLSSocket | Socket> | undefined;
 const bunHTTP2OriginSet = Symbol("::bunhttp2originset::");
 const bunHTTP2StreamFinal = Symbol.for("::bunHTTP2StreamFinal::");
 const bunHTTP2WaitForTrailers = Symbol("::bunhttp2waitfortrailers::");
@@ -532,7 +536,30 @@ function resumeStream(stream) {
 }
 
 function onStreamTrailersReady() {
-  this.sendTrailers(this[kResponse][kTrailers]);
+  const trailers = this[kResponse][kTrailers];
+  try {
+    this.sendTrailers(trailers);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ERR_HTTP2_INVALID_HEADER_VALUE") throw error;
+    // The trailers end the stream, and the program has no call here that it could retry.
+    this.sendTrailers(withoutInvalidValues(trailers));
+  }
+}
+
+function withoutInvalidValues(fields: HeadersObject): HeadersObject {
+  const result = { ...fields };
+  const names = ObjectKeys(result);
+  for (let i = 0; i < names.length; i++) {
+    const value = result[names[i]];
+    const values = $isArray(value) ? value : [value];
+    const valid: string[] = [];
+    for (let j = 0; j < values.length; j++) {
+      const text = `${values[j]}`;
+      if (RegExpPrototypeExec.$call(/[\0\n\r]/, text) === null) $arrayPush(valid, text);
+    }
+    result[names[i]] = valid;
+  }
+  return result;
 }
 
 function onStreamCloseResponse() {
@@ -1394,14 +1421,14 @@ const proxySocketHandler = {
       case "setNoDelay":
         throw $ERR_HTTP2_NO_SOCKET_MANIPULATION();
       case "bytesWritten": {
-        const socket = session[bunHTTP2Socket];
+        const socket = session[bunHTTP2Socket] ?? closingSockets?.get(session);
         if (!socket) {
           throw $ERR_HTTP2_SOCKET_UNBOUND();
         }
         return socketBytesWritten(socket);
       }
       default: {
-        const socket = session[bunHTTP2Socket];
+        const socket = session[bunHTTP2Socket] ?? closingSockets?.get(session);
         if (!socket) {
           throw $ERR_HTTP2_SOCKET_UNBOUND();
         }
@@ -1411,7 +1438,7 @@ const proxySocketHandler = {
     }
   },
   getPrototypeOf(session) {
-    const socket = session[bunHTTP2Socket];
+    const socket = session[bunHTTP2Socket] ?? closingSockets?.get(session);
     if (!socket) {
       throw $ERR_HTTP2_SOCKET_UNBOUND();
     }
@@ -1436,7 +1463,7 @@ const proxySocketHandler = {
       case "setNoDelay":
         throw $ERR_HTTP2_NO_SOCKET_MANIPULATION();
       default: {
-        const socket = session[bunHTTP2Socket];
+        const socket = session[bunHTTP2Socket] ?? closingSockets?.get(session);
         if (!socket) {
           throw $ERR_HTTP2_SOCKET_UNBOUND();
         }
@@ -4640,6 +4667,7 @@ class ServerHttp2Session extends Http2Session {
       this.#alpnProtocol = "h2c";
     }
     this[bunHTTP2Socket] = socket;
+    socket[kCarriesHttp2] = true;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
     this.#encrypted = socket instanceof TLSSocket;
@@ -5002,6 +5030,10 @@ function destroySessionSocketDelayedNT(socket, error) {
 // What the session still owes stays behind an end or a write of the socket's own.
 function hasOwnEnding(socket) {
   return !!socket && (socket.writableEnded || socket._writableState?.writing);
+}
+
+function hideClosingSocket(session: Http2Session) {
+  closingSockets?.delete(session);
 }
 
 function endThenDestroySessionSocket(socket, error) {
@@ -5732,7 +5764,7 @@ class ClientHttp2Session extends Http2Session {
   get socket() {
     // After the session detaches from its socket node reports undefined, even
     // when the proxy had been handed out earlier.
-    const socket = this[bunHTTP2Socket];
+    const socket = this[bunHTTP2Socket] ?? closingSockets?.get(this);
     if (!socket) return undefined;
     if (this.#socket_proxy) return this.#socket_proxy;
     this.#socket_proxy = new Proxy(this, proxySocketHandler);
@@ -5851,6 +5883,7 @@ class ClientHttp2Session extends Http2Session {
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";
@@ -5878,6 +5911,7 @@ class ClientHttp2Session extends Http2Session {
         onConnect.bind(this),
       );
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
     }
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;
@@ -6111,10 +6145,19 @@ class ClientHttp2Session extends Http2Session {
     // if this call also destroys the socket: after close(), it closes when the peer does, if ever.
     // A Duplex from createConnection may never emit it (node wraps that one in a socket of its own).
     if (destroysSocket && socket instanceof net.Socket && !socket.destroyed) {
+      if (error || this[kInternalDestroy]) {
+        this.#closingSocket = socket;
+        socket.once("close", FunctionPrototypeBind.$call(this.#onClosingSocketClose, this));
+      }
       socket.once("close", FunctionPrototypeBind.$call(emitSessionCloseNT, undefined, this, asyncFrame));
     } else {
       process.nextTick(emitSessionCloseNT, this, asyncFrame);
     }
+  }
+
+  #closingSocket: TLSSocket | Socket | undefined;
+  #onClosingSocketClose() {
+    this.#closingSocket = undefined;
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
@@ -6277,6 +6320,12 @@ class ClientHttp2Session extends Http2Session {
       }
 
       if (this.destroyed) {
+        // Callers can read `session.socket` right after request().
+        const closingSocket = this.#closingSocket;
+        if (closingSocket) {
+          (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);
+          queueMicrotask(FunctionPrototypeBind.$call(hideClosingSocket, undefined, this));
+        }
         const req = new ClientHttp2Stream(undefined, this, headers);
         process.nextTick(destroyWithInvalidSessionNT, req);
         publishClientStreamCreated(req, headers);

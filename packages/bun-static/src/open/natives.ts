@@ -194,5 +194,6 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   forget_everything: runs("", VOID),
   dyn_start: pure("i", ANY),
   dyn_source: pure("f", () => T.make(T.STR)),
+  dyn_direction: pure("v", () => T.int(-1, 1)),
   dyn_source_end: pure("f", () => T.int(0, T.MAX_LENGTH)),
 };

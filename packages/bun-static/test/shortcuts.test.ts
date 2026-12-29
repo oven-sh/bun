@@ -59,19 +59,19 @@ test.concurrent.skipIf(!hasTier).each([
   900_000,
 );
 
-test.concurrent.skipIf(!hasTier)(
-  "toSorted sorts numbers about as fast as sort",
-  async () => {
+test.concurrent.skipIf(!hasTier).each(["list.toSorted", "new Float64Array(list).sort", "[...list, -0].sort"])(
+  "%s is about as fast as sort with plain numbers",
+  async method => {
     using directory = scratch();
     const [source, exe] = ["main.mjs", "exe"].map(directory.file);
     await Bun.write(
       source,
       `const list = Array.from({ length: 20_000 }, Math.random);
-      const ways = [() => list.toSorted((a, b) => a - b), () => list.slice().sort((a, b) => a - b)];
+      const ways = [() => ${method}((a, b) => a - b), () => list.slice().sort((a, b) => a - b)];
       const least = [Infinity, Infinity];
       for (let n = 0; n < 200; n++) {
         const start = performance.now();
-        list[n] = ways[n % 2]()[n];
+        list[n] = ways[n % 2]()[n + 1];
         least[n % 2] = Math.min(least[n % 2], performance.now() - start);
       }
       console.log(least[0] / least[1]);`,

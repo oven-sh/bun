@@ -1,4 +1,4 @@
-// toSorted with a comparator that only subtracts.
+// Sorting with a comparator that only subtracts.
 let seed = process.argv.length;
 const random = () => (seed = (seed * 16807) % 2147483647);
 const pick =
@@ -24,7 +24,11 @@ for (const [kind, make] of Object.entries(KINDS))
     for (const given of [list, Object.freeze([...list]), holey, list.with(5, undefined), list.with(-1, "1")]) {
       const [up, down] = [given.toSorted((a, b) => a - b), given.toSorted((a, b) => b - a)];
       console.log(kind, up.push(1), digest(up), digest(down), digest(given));
+      console.log(digest(given.slice().sort((a, b) => b - a)));
     }
+    for (const Typed of [Int8Array, Uint32Array, Float32Array, Float64Array])
+      for (const view of [Typed.from(list), Typed.from(holey)])
+        console.log(digest(view.toSorted((a, b) => b - a)), digest(view), digest(view.sort((a, b) => a - b)));
   }
 
 const numbers = Array.from({ length: 200 }, KINDS.integers);

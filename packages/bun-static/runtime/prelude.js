@@ -930,10 +930,11 @@ function sortList(list, compare) {
     item !== undefined ? $push(from, item) : $present(list, i) ? absent++ : holes++;
   }
   const count = from.length;
+  const direction = __inParts && $isDynamic(compare) ? $c_dyn_direction(compare) : $direction(compare);
   const order =
     compare === undefined
       ? orderOfTexts(from)
-      : $direction(compare) && count > 128 && $c_sort_by_difference(from, $direction(compare))
+      : direction && count > 128 && $c_sort_by_difference(from, direction)
         ? undefined
         : mergeSort(from, compare, !$is(list, "typed"));
 

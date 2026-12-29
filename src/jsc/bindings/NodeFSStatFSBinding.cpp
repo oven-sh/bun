@@ -161,7 +161,7 @@ private:
     void finishCreation(JSC::VM& vm, JSC::JSObject* prototype)
     {
         Base::finishCreation(vm, 0, "StatFs"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     }
 };
 
@@ -199,7 +199,7 @@ private:
     void finishCreation(JSC::VM& vm, JSC::JSObject* prototype)
     {
         Base::finishCreation(vm, 0, "BigIntStatFs"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     }
 };
 
@@ -210,7 +210,7 @@ JSC::Structure* createJSStatFSObjectStructure(JSC::VM& vm, JSC::JSGlobalObject* 
 
     // Add property transitions for all statfs fields
     PropertyOffset offset = 0;
-    structure = structure->addPropertyTransition(vm, structure, vm.propertyNames->type, 0, offset);
+    structure = structure->addPropertyTransition(vm, structure, JSC::Identifiers::typeAtom(), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "bsize"_s), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "frsize"_s), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "blocks"_s), 0, offset);
@@ -229,7 +229,7 @@ JSC::Structure* createJSBigIntStatFSObjectStructure(JSC::VM& vm, JSC::JSGlobalOb
 
     // Add property transitions for all bigint statfs fields
     PropertyOffset offset = 0;
-    structure = structure->addPropertyTransition(vm, structure, vm.propertyNames->type, 0, offset);
+    structure = structure->addPropertyTransition(vm, structure, JSC::Identifiers::typeAtom(), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "bsize"_s), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "frsize"_s), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, "blocks"_s), 0, offset);
@@ -386,7 +386,7 @@ inline JSValue constructJSStatFSObject(JSC::JSGlobalObject* lexicalGlobalObject,
     JSValue ffree = callFrame->argument(7);
 
     JSFinalObject* object = JSC::JSFinalObject::create(vm, structure);
-    object->putDirect(vm, vm.propertyNames->type, type, 0);
+    object->putDirect(vm, JSC::Identifiers::typeAtom(), type, 0);
     Bun::putDirectNamed(vm, object, "bsize"_s, bsize);
     Bun::putDirectNamed(vm, object, "frsize"_s, frsize);
     Bun::putDirectNamed(vm, object, "blocks"_s, blocks);

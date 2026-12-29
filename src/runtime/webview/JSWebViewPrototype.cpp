@@ -107,8 +107,8 @@ private:
         // `await using` calls asyncDispose if present (else dispose). Both
         // point to close — no async teardown to wait for.
         auto* closeFn = JSFunction::create(vm, globalObject, 0, "close"_s, jsWebViewProtoFuncClose, ImplementationVisibility::Public);
-        putDirect(vm, vm.propertyNames->disposeSymbol, closeFn, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
-        putDirect(vm, vm.propertyNames->asyncDisposeSymbol, closeFn, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
+        putDirect(vm, JSC::Identifiers::disposeSymbol(), closeFn, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
+        putDirect(vm, JSC::Identifiers::asyncDisposeSymbol(), closeFn, PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | 0);
     }
 };
 
@@ -678,14 +678,14 @@ JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_url, (JSGlobalObject * globalObject, En
 {
     auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));
     if (!thisObject) return JSValue::encode(jsEmptyString(globalObject->vm()));
-    return JSValue::encode(jsString(globalObject->vm(), thisObject->m_url));
+    return JSValue::encode(jsString(globalObject->vm(), thisObject->m_url.impl()));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_title, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));
     if (!thisObject) return JSValue::encode(jsEmptyString(globalObject->vm()));
-    return JSValue::encode(jsString(globalObject->vm(), thisObject->m_title));
+    return JSValue::encode(jsString(globalObject->vm(), thisObject->m_title.impl()));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_loading, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))

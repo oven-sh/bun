@@ -1,4 +1,4 @@
-import { cc, CString, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
+import { cc, CFunction, CString, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   chmodSync,
@@ -82,8 +82,7 @@ describe.skipIf(isASAN)("given an add(a, b) function", () => {
       expect(res.symbols.add(1, 2)).toBe(3);
     });
 
-    // FIXME: produces junk
-    it.skip("when passed arguments with incorrect types, throws an error", () => {
+    it("when passed arguments with incorrect types, throws an error", () => {
       // @ts-expect-error
       expect(() => res.symbols.add("1", "2")).toThrow();
     });
@@ -295,6 +294,74 @@ it("does not run a \`ptr\` getter, which could detach the buffer of an earlier a
       "bun:ffi cannot convert argument to 'ptr'",
     );
     expect(buffer.detached).toBe(false);
+  } finally {
+    library.close();
+  }
+});
+
+it("converts integer arguments of 32 bits or less as dlopen() does", () => {
+  const types = {
+    char: "char",
+    i8: "signed char",
+    u8: "unsigned char",
+    i16: "short",
+    u16: "unsigned short",
+    i32: "int",
+    u32: "unsigned",
+  } as const;
+  const names = Object.keys(types) as (keyof typeof types)[];
+  using dir = tempDir("bun-ffi-cc-small-int", {
+    "echo.c":
+      names.map(name => `double echo_${name}(${types[name]} a) { return a; }`).join("\n") +
+      `\nunsigned u32_result(void) { return 2147483648u; }\nlong long i64_result(void) { return 2147483648ll; }`,
+  });
+  const definitions = Object.fromEntries(
+    names.map(name => [`echo_${name}`, { args: [name], returns: "f64" }] as const),
+  );
+  const library = cc({
+    source: path.join(String(dir), "echo.c"),
+    symbols: { ...definitions, u32_result: { returns: "u32" }, i64_result: { returns: "i64_fast" } },
+  });
+  try {
+    const symbols = library.symbols as Record<string, any>;
+    const values = [
+      new Float64Array([5])[0],
+      1.9,
+      -1.9,
+      3e9,
+      2 ** 32 + 7,
+      NaN,
+      Infinity,
+      undefined,
+      null,
+      true,
+      false,
+      300n,
+      -1,
+    ];
+    for (const name of names) {
+      const echo = symbols[`echo_${name}`];
+      const engine = CFunction({ ptr: echo.ptr, args: [name], returns: "f64" }) as any;
+      expect(values.map(value => echo(value))).toEqual(values.map(value => engine(value)));
+      expect(() => echo("1")).toThrow(TypeError);
+      expect(() => echo({ valueOf: () => expect.unreachable() })).toThrow(TypeError);
+    }
+    expect(values.map(value => symbols.echo_u32(value))).toEqual([
+      5,
+      1,
+      2 ** 32 - 1,
+      3e9,
+      7,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      300,
+      2 ** 32 - 1,
+    ]);
+    expect([symbols.u32_result(), symbols.i64_result()]).toEqual([2 ** 31, 2 ** 31]);
   } finally {
     library.close();
   }
@@ -1325,7 +1392,7 @@ describe("double <-> JSValue conversions", () => {
     });
   });
 
-  // JSVALUE_TO_INT32 must decode double-encoded JSValues: whether a JS number
+  // Double-encoded JSValues must be decoded: whether a JS number
   // is int32-tagged or double-encoded is the engine's choice (JIT tier, double
   // speculation, Math.* provenance), so an int-typed JSCallback return that
   // truncates the raw encoded bits hands C 0 once the callback tiers up.
@@ -1662,6 +1729,21 @@ describe.skipIf(isASAN)("compiler runtime header directory under BUN_TMPDIR", ()
     const [stdout, stderr, exitCode] = await runFixture(String(dir));
 
     expect(readFileSync(path.join(String(dir), "sentinel.txt"), "utf8")).toBe("sentinel-unchanged\n");
+    expect(stdout).toBe("3\n");
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(isWindows)("does not cut a header that another process has open", async () => {
+    using dir = tempDir("bun-ffi-cc-rt-dir-open", files);
+    const headerDir = path.join(String(dir), `bun-cc-${process.getuid!()}`);
+    mkdirSync(headerDir, { mode: 0o700 });
+    writeFileSync(path.join(headerDir, "stdbool.h"), plantedHeader);
+    await using opened = await fs.open(path.join(headerDir, "stdbool.h"));
+
+    const [stdout, stderr, exitCode] = await runFixture(String(dir));
+
+    expect(await opened.readFile("utf8")).toBe(plantedHeader);
+    expect(readdirSync(headerDir).filter(name => name.endsWith(".tmp"))).toEqual([]);
     expect(stdout).toBe("3\n");
     expect(exitCode).toBe(0);
   });

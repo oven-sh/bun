@@ -82,14 +82,14 @@ impl Rule for JsxOneExpressionPerLine {
                 }
                 continue;
             }
-            // The previous child isn't the last on its line.
-            if let Some(it) = last_child {
-                it.report(None, e, cx);
-            }
             // `/^\s*\n/`
             let blanks = raw.len() - strings::trim_js_whitespace_start(raw).len();
             if strings::contains_char(raw.get(..blanks).unwrap_or_default(), b'\n') {
                 prev_child = None;
+            }
+            // The previous child isn't the last one.
+            if let Some(it) = last_child {
+                it.report(None, prev_child.is_some(), e, cx);
             }
             last_child = Some(Child { node, span, prev_child });
             // `/\n\s*$/`
@@ -97,21 +97,30 @@ impl Rule for JsxOneExpressionPerLine {
             prev_child = (!strings::contains_char(blanks, b'\n')).then_some(span);
         }
         if let Some(it) = last_child {
-            it.report(prev_child.is_some().then_some(closing_element), e, cx);
+            it.report(prev_child.is_some().then_some(closing_element), false, e, cx);
         }
     }
 }
 
 impl<'a> Child<'a> {
-    /// `next_child`: the closing tag, if it follows on the same line.
-    fn report(self, next_child: Option<Span>, parent: Expr<'a>, cx: &Cx<'a, JsxOneExpressionPerLine>) {
+    /// `next_child`: the closing tag, if it follows on the same line. `is_sibling_on_line`: another child does.
+    fn report(
+        self,
+        next_child: Option<Span>,
+        is_sibling_on_line: bool,
+        parent: Expr<'a>,
+        cx: &Cx<'a, JsxOneExpressionPerLine>,
+    ) {
         let Child { node, span, prev_child } = self;
         if prev_child.is_none() && next_child.is_none() {
             return;
         }
         let file = cx.file();
         let report = cx.report(span, MOVE_TO_NEW_LINE).listened_on(parent);
-        report.data("descriptor", node_descriptor(node, file.slice(span))).fix(|fixer| {
+        // This fix drops the space at the end of the text. The sibling's fix writes the `{' '}` for it, but the two touch,
+        // so only one of them is applied at a time. The sibling has to go first.
+        let is_last_on_line = || !(is_sibling_on_line && file.slice(span).ends_with(b" "));
+        report.data("descriptor", node_descriptor(node, file.slice(span))).fix_where_safe(is_last_on_line, |fixer| {
             let mut replace_text = Vec::new();
             if let Some(prev_child) = prev_child {
                 if is_space_between(file, prev_child, span) {

@@ -618,6 +618,17 @@ test.concurrent.each([
   });
 });
 
+test.concurrent("what alert, confirm and prompt print, and when prompt converts its default", async () => {
+  const script = `alert("A"); confirm("B"); prompt("C", { toString: () => (console.log("converts"), "d") });`;
+  await using proc = spawn({ cmd: [bunExe(), "-e", script], stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "A [Enter] B [y/N] C converts\n[d] ",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // The child's end of an extra pipe is overlapped. `ReadFile` waits for the signal of such a handle, which the end of any request on it sets.
 test.skipIf(!isWindows)("prompt waits on an overlapped stdin that another process writes to", async () => {
   const sharesItsPipe = `

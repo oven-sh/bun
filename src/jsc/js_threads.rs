@@ -169,6 +169,14 @@ pub(crate) unsafe fn with_standard_stream(stream: Destination, mut f: &mut dyn F
     unsafe { Bun__SharedStandardOutput__runBehindBacklog(is_stderr, f, call_on_any_thread) };
 }
 
+/// Waits for stdout as `console.log()` does, but a thread that is blocked already does not switch Threads.
+#[cold]
+pub fn write_to_standard_output(_: &Blocking, bytes: Vec<u8>) {
+    let mut write = move || bun_core::Output::writer().write_all(&bytes);
+    // SAFETY: it owns the bytes, and takes the writer of whichever thread calls it.
+    unsafe { with_standard_stream(Destination::Stdout, &mut write) };
+}
+
 /// In front of whatever depends on which thread the kernel takes this one to be.
 #[inline]
 pub fn keep_current_thread_on_vm() {

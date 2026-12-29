@@ -1874,7 +1874,7 @@ export default b.declarations(
 
   b.fn("alert", dialog(b.undefined)),
   b.fn("confirm", dialog(b.bool)),
-  // The message is written before the default value is converted.
+  // Without threads, the message is written before the default value is converted.
   b.fn("prompt", {
     ...operandCodeOnly,
     args: { message: b.string.loose.optional, defaultValue: b.any.optional },

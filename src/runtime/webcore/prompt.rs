@@ -6,29 +6,75 @@ use bun_core::EncodedSlice;
 use bun_core::Output;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::js_threads;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Only counted with threads.
+static FINISHED_TURNS: AtomicUsize = AtomicUsize::new(0);
 
 /// One thread at a time waits for a line. The JavaScript heap is not used meanwhile.
 struct StdinTurn {
     // First, so that it is released before this thread can wait for a collection.
     _lock: bun_threading::MutexGuard<'static>,
-    _blocking: bun_core::js_threads::Blocking,
+    blocking: js_threads::Blocking,
+    had_to_wait: bool,
 }
 
 impl StdinTurn {
     /// A collection can run until it is dropped.
     fn take(_: &JsHeap<'_>) -> Self {
         static STDIN: bun_threading::Mutex = bun_threading::Mutex::new();
-        let _blocking = bun_core::js_threads::Blocking::enter();
+        let turns_before = FINISHED_TURNS.load(Ordering::SeqCst);
+        let blocking = js_threads::Blocking::enter();
+        let _lock = STDIN.lock_guard();
         Self {
-            _lock: STDIN.lock_guard(),
-            _blocking,
+            _lock,
+            blocking,
+            had_to_wait: FINISHED_TURNS.load(Ordering::SeqCst) != turns_before,
         }
+    }
+}
+
+impl Drop for StdinTurn {
+    fn drop(&mut self) {
+        if js_threads::enabled() {
+            FINISHED_TURNS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// With threads it is not shown before its turn, so that an answer goes to the question last shown.
+#[derive(Default)]
+struct Question {
+    // A copy, because the arguments can be in the JavaScript heap.
+    held_back: Vec<u8>,
+}
+
+impl Question {
+    fn write(&mut self, text: &[u8]) {
+        if js_threads::enabled() {
+            self.held_back.extend_from_slice(text);
+        } else {
+            Output::writer().write_all(text);
+        }
+    }
+
+    fn ask(self, heap: &JsHeap<'_>) -> StdinTurn {
+        let turn = StdinTurn::take(heap);
+        if turn.had_to_wait {
+            // The thread that has just got its answer is likely to be printing.
+            js_threads::write_to_standard_output(&turn.blocking, self.held_back);
+        } else if !self.held_back.is_empty() {
+            // As without threads, it does not wait for what `process.stdout` has queued.
+            Output::writer().write_all(&self.held_back);
+        }
+        turn
     }
 }
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-alert
 pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
-    let output = Output::writer();
+    let mut question = Question::default();
 
     // 2. If the method was invoked with no arguments, then let message be the empty string; otherwise, let message be the method's first argument.
     if let Some(message) = message {
@@ -40,11 +86,11 @@ pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
             // *  We just don't do this because it's not necessary.
 
             // 5. Show message to the user, treating U+000A LF as a line break.
-            output.write_all(message);
+            question.write(message);
         }
     }
 
-    output.write_all(if message.is_some() {
+    question.write(if message.is_some() {
         b" [Enter] " as &[u8]
     } else {
         b"Alert [Enter] "
@@ -55,7 +101,7 @@ pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
     Output::flush();
 
     // 7. Optionally, pause while waiting for the user to acknowledge the message.
-    let _turn = StdinTurn::take(heap);
+    let _turn = question.ask(heap);
     let mut reader = Output::stdin_reader();
     loop {
         let Ok(byte) = reader.take_byte() else { break };
@@ -69,7 +115,7 @@ pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
 }
 
 pub(crate) fn confirm(heap: &JsHeap<'_>, message: Option<&[u8]>) -> bool {
-    let output = Output::writer();
+    let mut question = Question::default();
 
     if let Some(message) = message {
         // 2. Set message to the result of normalizing newlines given message.
@@ -77,13 +123,13 @@ pub(crate) fn confirm(heap: &JsHeap<'_>, message: Option<&[u8]>) -> bool {
 
         // 3. Set message to the result of optionally truncating message.
         // *  Not necessary so we won't do it.
-        output.write_all(message);
+        question.write(message);
     }
 
     // 4. Show message to the user, treating U+000A LF as a line break,
     //    and ask the user to respond with a positive or negative
     //    response.
-    output.write_all(if message.is_some() {
+    question.write(if message.is_some() {
         b" [y/N] " as &[u8]
     } else {
         b"Confirm [y/N] "
@@ -94,7 +140,7 @@ pub(crate) fn confirm(heap: &JsHeap<'_>, message: Option<&[u8]>) -> bool {
     Output::flush();
 
     // 6. Pause until the user responds either positively or negatively.
-    let _turn = StdinTurn::take(heap);
+    let _turn = question.ask(heap);
     let mut reader = Output::stdin_reader();
 
     let Ok(first_byte) = reader.take_byte() else {
@@ -223,7 +269,7 @@ pub(crate) fn prompt<'a>(
     default_value: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
-    let output = Output::writer();
+    let mut question = Question::default();
     // 4. Set default to the result of optionally truncating default.
     // *  We don't really need to do this.
     let default = default_value.map(JsLocal::to_js);
@@ -234,7 +280,7 @@ pub(crate) fn prompt<'a>(
 
         // 3. Set message to the result of optionally truncating message.
         // *  Not necessary so we won't do it.
-        output.write_all(message);
+        question.write(message);
     }
 
     // 4. Set default to the result of optionally truncating default.
@@ -243,7 +289,7 @@ pub(crate) fn prompt<'a>(
     //    and ask the user to either respond with a string value or
     //    abort. The response must be defaulted to the value given by
     //    default.
-    output.write_all(if message.is_some() {
+    question.write(if message.is_some() {
         b" " as &[u8]
     } else {
         b"Prompt "
@@ -252,10 +298,9 @@ pub(crate) fn prompt<'a>(
     if let Some(default) = default {
         let default_string = default.to_utf8(global)?;
 
-        output.print(format_args!(
-            "[{}] ",
-            bstr::BStr::new(default_string.slice())
-        ));
+        question.write(b"[");
+        question.write(default_string.slice());
+        question.write(b"] ");
     }
 
     // 6. Invoke WebDriver BiDi user prompt opened with this, "prompt" and message.
@@ -263,7 +308,7 @@ pub(crate) fn prompt<'a>(
     Output::flush();
 
     // 7. Pause while waiting for the user's response.
-    let turn = StdinTurn::take(&cx.heap);
+    let turn = question.ask(&cx.heap);
 
     // unset `ENABLE_VIRTUAL_TERMINAL_INPUT` on windows. This prevents backspace from
     // deleting the entire line

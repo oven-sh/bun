@@ -31,6 +31,11 @@ function collectDuring<T>(fn: () => T) {
   return thread;
 }
 
+function writeUntilQueued() {
+  while (process.stdout.write(Buffer.alloc(1 << 20, ".")));
+  console.error("queued");
+}
+
 function makeFifo() {
   Bun.spawnSync(["mkfifo", "fifo"]);
   return fs.openSync("fifo", "r+");
@@ -288,6 +293,36 @@ const scenarios: Record<string, () => unknown> = {
     const thread = collectDuring(() => prompt(""));
     console.error("collected");
     return thread.join();
+  },
+
+  "one question at a time"() {
+    const threads = [
+      collectDuring(() => confirm("A")),
+      collectDuring(() => alert("B")),
+      collectDuring(() => confirm("C")),
+      collectDuring(() => prompt("E", { toString: () => prompt("D") } as any)),
+    ];
+    console.log("ready");
+    return threads.map(thread => thread.join());
+  },
+
+  "a question behind a long write"() {
+    const threads = range(2).map(() => {
+      const message = { isConverted: false, toString: () => ((message.isConverted = true), "Q") };
+      const thread = new Thread(() => confirm(message as any));
+      while (!message.isConverted) Bun.sleepSync(1);
+      // The thread is in line before it next lets a collection run.
+      Bun.gc(true);
+      return thread;
+    });
+    writeUntilQueued();
+    return threads.map(thread => thread.join());
+  },
+
+  "a question ahead of a long write"() {
+    const first = confirm("Q");
+    writeUntilQueued();
+    return [first, confirm("Q")];
   },
 
   "compression and key derivation": () =>

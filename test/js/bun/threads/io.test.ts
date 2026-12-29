@@ -228,6 +228,60 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     expect(await proc.exited).toBe(0);
   });
 
+  test("alert, confirm and prompt show one question at a time", async () => {
+    const answers = new Map([
+      ["A [y/N] ", "y"],
+      ["B [Enter] ", ""],
+      ["C [y/N] ", "n"],
+      ["D ", "d"],
+      ["E [d] ", "e"],
+    ]);
+    await using proc = spawn("one question at a time");
+    const stderr = proc.stderr.text();
+    let shown = "";
+    let isReady = false;
+    for await (const text of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      shown += text;
+      isReady ||= shown.includes("ready\n");
+      shown = shown.replace("ready\n", "");
+      const isPartial = answers.keys().some(question => question !== shown && question.startsWith(shown));
+      if (!isReady || isPartial || !answers.size) continue;
+      expect([...answers.keys()]).toContain(shown);
+      proc.stdin.write(answers.get(shown) + "\n");
+      await proc.stdin.flush();
+      answers.delete(shown);
+      shown = "";
+    }
+    expect({ stdout: shown, stderr: await stderr, exitCode: await proc.exited }).toEqual(
+      success([true, null, false, "e"]),
+    );
+  });
+
+  // Only a question that has waited for another one also waits for queued output. Nothing is ever queued on Windows.
+  test.skipIf(isWindows).each([
+    ["a question behind a long write", "", "y\ny\n", "...Q [y/N] [true,true]\n"],
+    ["a question ahead of a long write", "y\n", "y\n", "...Q [y/N] ...[true,true]\n"],
+  ])("%s", async (scenario, answersBefore, answersAfter, expected) => {
+    await using proc = spawn(scenario, { lazy: true });
+    proc.stdin.write(answersBefore);
+    await proc.stdin.flush();
+    let output: Promise<string> | undefined;
+    let stderr = "";
+    for await (const text of proc.stderr.pipeThrough(new TextDecoderStream())) {
+      stderr += text;
+      if (!stderr.endsWith("queued\n")) continue;
+      output = proc.stdout.text();
+      proc.stdin.write(answersAfter);
+      await proc.stdin.end();
+    }
+    const withoutFirstQuestion = (await output)?.replace("Q [y/N] ", "").replace(/\.+/g, "...");
+    expect({ stdout: withoutFirstQuestion, stderr, exitCode: await proc.exited }).toEqual({
+      stdout: expected,
+      stderr: "queued\n",
+      exitCode: 0,
+    });
+  });
+
   test("console messages do not interleave", async () => {
     const { stdout, ...rest } = await run("console lines");
     const messages = stdout.replace(/(\d)\1{4999}/g, "<$1>").replace(/\s/g, "");

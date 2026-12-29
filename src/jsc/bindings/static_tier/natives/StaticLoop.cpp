@@ -889,8 +889,8 @@ struct Overflow {
     }
 };
 
-// The calls at the front of the queue that change nothing. They may wait for seconds, until the loop has room for their results.
-// In Bun they would be over by then. So a change goes ahead of them, or has them made at once if they would see it.
+// The calls at the front of the queue that change nothing. They may wait until the loop has room for their results, for seconds if memory is short.
+// In Bun they might be over by then. So a change goes ahead of them, or has them made at once if they would see it.
 struct Backlog {
     unsigned size = 0;
     std::list<Job>::iterator last;
@@ -1048,6 +1048,9 @@ struct Pool {
     size_t bytesAhead = 0;
     MonotonicTime waitsSince;
     bool isFarAhead() const { return bytesAhead > 8 << 20; }
+    // When Bun, whose threads never wait for the loop, would be through with the files so far.
+    // Reads must not be held back beyond that. They would see later changes, which any process may make, and through any link.
+    MonotonicTime readsAreDue;
     // When the loop last added a job.
     size_t memoryLeft = SIZE_MAX;
     bool fillsMemory() const { return isFarAhead() && bytesAhead > memoryLeft / 2; }
@@ -1140,7 +1143,7 @@ static size_t sizeOfFile(const Job& job, const Value& result)
     if (!job.isOfServer || !reply || reply->empty())
         return 0;
     auto* text = std::get_if<String>(&reply->front().held);
-    size_t size = text ? text->length() : reply->front().bytes().value_or(Bytes()).size();
+    size_t size = text ? text->sizeInBytes() : reply->front().bytes().value_or(Bytes()).size();
     return (job.isPaced ? size >= 1024 : size >= 16 << 10 && isFileJob(job)) ? size : 0;
 }
 // Returns whether the time is over.
@@ -1161,7 +1164,7 @@ static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t si
     // This thread may have had the loop's core until now.
     if (rest() > 0_s)
         pool().waitsSince = MonotonicTime::now();
-    while (left > 0_s && pool().isFarAhead()) {
+    while ((left = std::min(left, pool().readsAreDue - MonotonicTime::now())) > 0_s && pool().isFarAhead()) {
         bool isLate = pauseFor(locker, left);
         left = isLate && !pool().waiting.empty() && isFileJob(pool().waiting.front()) ? rest() : 0_s;
     }
@@ -1208,14 +1211,32 @@ static void noteResult(Job& job, Value&& value)
     job.finished.result = { job[0].number, Value(), job[1].number };
     job.finished.result[1] = std::move(value);
 }
+// These two with the lock. To have been faster than Bun for long does not allow a long pause.
+static void postponeReads(Seconds time, MonotonicTime now)
+{
+    auto& due = pool().readsAreDue;
+    if (due < now + 20_ms + time * Pool::maxThreads)
+        due = std::max(due, now - 1_ms) + time;
+}
+static void noteFile(size_t size, MonotonicTime askedAt)
+{
+    auto now = MonotonicTime::now();
+    if (!pool().bytesAhead)
+        pool().waitsSince = now;
+    pool().bytesAhead += size;
+    // At first the loop is still asking. To go on meanwhile would cost a third more CPU time.
+    pool().readsAreDue = std::max(pool().readsAreDue, askedAt + 10_ms);
+    // From the cache into new pages.
+    static const double bytesPerSecond = 1e9 * std::min(Bun__StaticTier__threadCount(), 4u);
+    postponeReads(Seconds(size / bytesPerSecond), now);
+}
 // With the lock. Returns whether the loop has to be told. The job may be gone.
 static bool addFinished(Job& job)
 {
     auto& list = job.isPlain ? pool().finishedPlain : pool().finished;
     list.splice(list.end(), pool().running, job.place);
-    if (job.finished.sizeOfFile && !pool().bytesAhead)
-        pool().waitsSince = MonotonicTime::now();
-    pool().bytesAhead += job.finished.sizeOfFile;
+    if (job.finished.sizeOfFile)
+        noteFile(job.finished.sizeOfFile, job.askedAt);
     if (job.isPlain)
         pool().hasPlain = 1;
     if (list.size() <= (job.isPlain && pool().hasTakenMany ? 1 : maxWholeJobs))
@@ -1338,9 +1359,10 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             if (results < 16 || now > pace.lastUse + Pace::nap)
                 return false;
         } else {
-            // A loop that is busy with something else may be waiting for a later job, so the room grows meanwhile.
-            double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
-            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms && !findsUrgentJob(false);
+            // With more threads, the loop would get less time than in Bun.
+            bool isAhead = pool().bytesAhead > 4 << 20
+                && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount())
+                && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;
             bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
@@ -1946,6 +1968,8 @@ static void noteCopy(const Finished& job)
         return;
     std::unique_lock locker(pool().lock);
     pool().bytesAhead -= job.sizeOfFile, pool().pace.lastUse = pool().waitsSince = MonotonicTime::now();
+    // Bun makes no copy. If threads went on for that time too, more would pile up than there.
+    postponeReads(Seconds(job.sizeOfFile / 2e9), pool().waitsSince);
     unlockAndWake(locker);
 }
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.

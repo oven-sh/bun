@@ -129,6 +129,20 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([await later(), name])).toEqual(printed(line));
   });
 
+  let builtSlow: Promise<string> | undefined;
+  test.serial.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET).each([
+    ["a new child", "child"],
+    ["another process", "running"],
+    ["a symbolic link", "soft"],
+    ["a hard link", "hard"],
+    ["a descriptor", "descriptor"],
+  ])("the reads of a slow program do not see a much later change through %s", async (_, name) => {
+    const output = await (builtSlow ??= build("slow-alone.mjs", flags));
+    const remover = "timeout 60 sh -c 'until [ -e go ]; do sleep 0.01; done; rm all/file'";
+    const prefix = name === "running" ? ["sh", "-c", remover + ' & exec "$@"', "sh"] : [];
+    expect(await run([...prefix, output, name, "2000", "100000"])).toEqual(printed("2000"));
+  });
+
   test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("the loop does not copy large files", async () => {
     expect(await run([await later(), "rooms"])).toEqual(printed("true"));
   });
@@ -176,8 +190,8 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
       expect(await run([...WITH_PIPE, ...cmd])).toEqual(printed("4096 4096 7 0"));
   });
 
-  test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("threads do not read far ahead of the program", async () => {
-    expect(await run([await many(), "ahead"])).toEqual(printed("100000000 true"));
+  test.serial.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("threads do not read far ahead of copies", async () => {
+    expect(await run([await many(), "ahead"])).toEqual(printed("480000000 true"));
   });
 
   let builtCrowd: Promise<string> | undefined;
@@ -207,6 +221,15 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
   test.skipIf(!hasCache)("nor does a write with --file-calls inline", async () => {
     const output = await build("many.mjs", `--without ${without} --file-calls inline`);
     expect(await run([output, "threads"])).toEqual(printed("1000 false false"));
+  });
+});
+
+describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("the reads of a slow server", () => {
+  let built: Promise<string> | undefined;
+  const server = () => (built ??= build("slow-server.mjs", "--without inference"));
+
+  test("do not see a much later change", async () => {
+    expect(await run([hold, "0", await server(), "soft", "1150", "400000"])).toEqual(printed("1150"));
   });
 });
 

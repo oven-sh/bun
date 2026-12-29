@@ -1533,7 +1533,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         fs.writeFileSync("file", Buffer.alloc(2 ** 19));
         let passed = 0;
         for (let round = 0; round < 30 && passed < 50; round++) {
-          let left = 200;
+          let left = 1000;
           function use() {
             for (const end = performance.now() + 0.5; performance.now() < end; );
             left--;

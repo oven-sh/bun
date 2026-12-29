@@ -224,12 +224,34 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
   });
 });
 
-describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("the reads of a slow server", () => {
+describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("the reads of a slow program", () => {
   let built: Promise<string> | undefined;
   const server = () => (built ??= build("slow-server.mjs", "--without inference"));
 
-  test("do not see a much later change", async () => {
+  test("do not see a much later change in a server", async () => {
     expect(await run([hold, "0", await server(), "soft", "1150", "400000"])).toEqual(printed("1150"));
+  });
+
+  /** The program believes that it has 400 MB. */
+  async function runInGroup(prefix: string[], cmd: string[]) {
+    const library = join(outputs + "", "group.so");
+    await run(["cc", "-shared", "-fPIC", join(import.meta.dir, "scarcity/group.c"), "-o", library]);
+    using root = tempDir("bun-static-group", {
+      "proc/self/cgroup": "0::/own\n",
+      "sys/fs/cgroup/own/memory.max": "400000000\n",
+    });
+    return await run([...prefix, "env", "LD_PRELOAD=" + library, ...cmd], { ROOT: root + "" });
+  }
+
+  test("nor if the files take more than half of its memory", async () => {
+    expect(await runInGroup([hold, "0"], [await server(), "soft", "1500", "200000", "50"])).toEqual(printed("1500"));
+  });
+
+  test.each(["parts", "inference"])("wait if the files would not fit, without %s and a server", async without => {
+    const output = await build("slow-alone.mjs", "--without " + without);
+    // Without a filter, the first reads take no thread.
+    for (const prefix of [[], [hold, "0"]])
+      expect(await runInGroup(prefix, [output, "memory", "4000", "200000"])).toEqual(printed("4000\ntrue"));
   });
 });
 

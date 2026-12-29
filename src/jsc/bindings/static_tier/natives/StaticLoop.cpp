@@ -952,6 +952,10 @@ struct Backlog {
 // So the next one stands by, and looks from time to time. Meanwhile no other is woken.
 struct Pace {
     static constexpr Seconds nap = 200_us;
+    // In bytes.
+    static constexpr size_t lead = 4 << 20;
+    // With so many calls, the loop looks how much memory is left. It may be long until it takes the first result.
+    static constexpr unsigned burst = 32;
     std::atomic<uint32_t> hasStandby = 0;
     // The jobs that threads are on.
     struct Active {
@@ -1052,8 +1056,22 @@ struct Pool {
     // Reads must not be held back beyond that. They would see later changes, which any process may make, and through any link.
     MonotonicTime readsAreDue;
     // When the loop last added a job.
-    size_t memoryLeft = SIZE_MAX;
-    bool fillsMemory() const { return isFarAhead() && bytesAhead > memoryLeft / 2; }
+    size_t memoryLeft = SIZE_MAX, mostMemory = 0;
+    // Of the jobs that have finished since the loop last had no file to copy.
+    size_t recentBytes = 0, recentJobs = 0;
+    // Since then. The last files of too many must not take all that is left.
+    bool wereTooMany = false;
+    // Only if the rest would not fit, since reads are then late. See "readsAreDue".
+    bool fillsMemory()
+    {
+        if (!isFarAhead() || bytesAhead <= memoryLeft / 2)
+            return false;
+        size_t jobs = running.size() + waiting.size() + (overflow ? overflow->calls.size() : 0);
+        // The heap also needs room for some copies.
+        size_t each = recentBytes / recentJobs, rest = jobs * each + std::min<size_t>(12 * each, 24 << 20);
+        size_t own = wereTooMany || bytesAhead + rest > mostMemory ? 0 : Memory::ownBytes();
+        return wereTooMany = !own || own + rest > mostMemory;
+    }
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
     unsigned threads = 0, starting = 0, idle = 0, paused = 0;
@@ -1171,12 +1189,13 @@ static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t si
 }
 
 // With the lock. A burst may come before a new process has looked for its limit.
-static void noteMemoryLeft(const Job& job)
+static void noteMemoryLeft(bool isBurst)
 {
     static bool hasLooked;
-    if (job.isOfServer && !Memory::limit.bytes && pool().waiting.size() >= 8 && !std::exchange(hasLooked, true))
+    if (isBurst && !Memory::limit.bytes && !std::exchange(hasLooked, true))
         Memory::measure(16 << 20);
     pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
+    pool().mostMemory = (Memory::level.own + Memory::level.room()) / 16 * 15;
 }
 static bool findsUrgentJob(bool alsoOfServers);
 // A loop that copies nothing for a second may be waiting for a later job.
@@ -1222,8 +1241,8 @@ static void noteFile(size_t size, MonotonicTime askedAt)
 {
     auto now = MonotonicTime::now();
     if (!pool().bytesAhead)
-        pool().waitsSince = now;
-    pool().bytesAhead += size;
+        pool().waitsSince = now, pool().recentBytes = pool().recentJobs = 0, pool().wereTooMany = false;
+    pool().bytesAhead += size, pool().recentBytes += size;
     // At first the loop is still asking. To go on meanwhile would cost a third more CPU time.
     pool().readsAreDue = std::max(pool().readsAreDue, askedAt + 10_ms);
     // From the cache into new pages.
@@ -1237,6 +1256,7 @@ static bool addFinished(Job& job)
     list.splice(list.end(), pool().running, job.place);
     if (job.finished.sizeOfFile)
         noteFile(job.finished.sizeOfFile, job.askedAt);
+    pool().recentJobs++;
     if (job.isPlain)
         pool().hasPlain = 1;
     if (list.size() <= (job.isPlain && pool().hasTakenMany ? 1 : maxWholeJobs))
@@ -1360,8 +1380,9 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
                 return false;
         } else {
             // With more threads, the loop would get less time than in Bun.
-            bool isAhead = pool().bytesAhead > 4 << 20
-                && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount())
+            bool isAhead = pool().bytesAhead > Pace::lead
+                && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount()
+                    || (now < pool().waitsSince + 1_s && pool().fillsMemory()))
                 && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;
@@ -1474,7 +1495,7 @@ static Value addJob(std::list<Job> added)
     auto& job = added.front();
     if (auto& inbox = pool().pace.inbox; job.isPaced) {
         std::unique_lock locker(inbox.lock);
-        if (pacedJobs++; inbox.isOpen && inbox.jobs.size() < maxWholeJobs)
+        if (++pacedJobs != Pace::burst && inbox.isOpen && inbox.jobs.size() < maxWholeJobs)
             return inbox.jobs.splice(inbox.jobs.end(), added), Value();
     }
     std::unique_lock locker(pool().lock);
@@ -1491,8 +1512,7 @@ static Value addJob(std::list<Job> added)
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
     if (job.isPaced)
         pool().pace.lastUse = MonotonicTime::now();
-    else
-        noteMemoryLeft(job);
+    noteMemoryLeft(job.isPaced ? pacedJobs >= Pace::burst : job.isOfServer && pool().waiting.size() >= 8);
     if (pool().paused && pool().fillsMemory() && !isRead(job))
         pool().hasCaughtUp.notify_one();
     place == pool().waiting.end() ? pool().enqueue(added) : pool().waiting.splice(place, added);
@@ -1970,6 +1990,8 @@ static void noteCopy(const Finished& job)
     pool().bytesAhead -= job.sizeOfFile, pool().pace.lastUse = pool().waitsSince = MonotonicTime::now();
     // Bun makes no copy. If threads went on for that time too, more would pile up than there.
     postponeReads(Seconds(job.sizeOfFile / 2e9), pool().waitsSince);
+    if (pacedJobs && pool().bytesAhead > Pace::lead)
+        noteMemoryLeft(true);
     unlockAndWake(locker);
 }
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.

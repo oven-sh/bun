@@ -8,6 +8,7 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readFileSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -27,7 +28,7 @@ function change() {
   else if (name === "soft") writeFileSync("soft/file", "new");
   else if (name === "hard") writeFileSync("hard", "new");
   else if (name === "descriptor") ftruncateSync(fd, 1);
-  else for (writeFileSync("go", ""); existsSync("all/file");) spin(1);
+  else if (name === "running") for (writeFileSync("go", ""); existsSync("all/file");) spin(1);
 }
 
 /** So many results take a second, and then comes the change. */
@@ -43,4 +44,6 @@ export async function readAll() {
   for (let n = 0; n < count; n++) reads.push(readFile("all/file", "utf8").then(take, () => {}));
   await Promise.all(reads);
   (closeSync(fd), console.log(whole));
+  if (name === "memory")
+    console.log(parseInt(readFileSync("/proc/self/status", "latin1").split("VmHWM:")[1]) < 400_000);
 }

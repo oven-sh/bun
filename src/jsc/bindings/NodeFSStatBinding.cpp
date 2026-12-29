@@ -18,6 +18,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/PropertyNameArray.h>
+#include <JavaScriptCore/JSCustomGetterFunction.h>
 #include "ZigGlobalObject.h"
 #include "ObjectBindings.h"
 #include "JavaScriptCore/DateInstance.h"
@@ -215,6 +216,34 @@ static const Identifier& identifier(JSC::VM& vm, DateFieldType dateField)
     ASSERT_NOT_REACHED();
 }
 
+// Another thread may have given the object this property since the caller found the getter.
+static NEVER_INLINE JSValue keepDateWithThreads(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, JSValue date)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::CellLocker threadLocker { object };
+    {
+        PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+        bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+        RETURN_IF_EXCEPTION(scope, {});
+        // A Proxy, or an object that another thread has just restricted.
+        if (slot.isTaintedByOpaqueObject())
+            return date;
+        if (hasProperty && slot.isValue()) {
+            JSValue current = slot.getValue(globalObject, propertyName);
+            RETURN_IF_EXCEPTION(scope, {});
+            // Threads that have made the same date have to share one object.
+            return current.inherits<DateInstance>() ? current : date;
+        }
+        // A native getter is this one, copied from the prototype.
+        if (hasProperty && slot.isAccessor() && !slot.getterSetter()->getter()->inherits<JSCustomGetterFunction>())
+            return date;
+    }
+    putDirectOrThrow(globalObject, object, propertyName, date, 0);
+    RETURN_IF_EXCEPTION(scope, {});
+    return date;
+}
+
 template<DateFieldType field, bool isBigInt>
 inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName)
 {
@@ -239,6 +268,8 @@ inline JSC::JSValue getDateField(JSC::JSGlobalObject* globalObject, JSC::Encoded
 
     JSValue result = JSC::DateInstance::create(vm, globalObject->dateStructure(), internalNumber);
     if (!thisObject->structure()->mayBePrototype()) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            RELEASE_AND_RETURN(scope, keepDateWithThreads(globalObject, thisObject, propertyName, result));
         putDirectOrThrow(globalObject, thisObject, propertyName, result, 0);
         RETURN_IF_EXCEPTION(scope, {});
     }

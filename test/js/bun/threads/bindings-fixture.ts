@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { KeyObject, createCipheriv, createHash, createHmac } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
-import { closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
+import { Stats, closeSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { devNull } from "node:os";
 import { resolve } from "node:path";
@@ -74,6 +74,22 @@ function agreeOnFirstReads<T>(objects: T[], read: (object: T) => unknown) {
   );
   assert.equal(objects.filter((object, i) => lists.some(list => list[i] !== read(object))).length, 0);
 }
+
+/** Each changes a property, and returns a test of whether the change is still there. */
+const changesOfProperty: Record<string, (object: any, key: string) => () => boolean> = {
+  store(object, key) {
+    object[key] = "changed";
+    return () => object[key] === "changed";
+  },
+  accessor(object, key) {
+    Object.defineProperty(object, key, { get: () => "changed" });
+    return () => object[key] === "changed";
+  },
+  readOnly(object, key) {
+    Object.defineProperty(object, key, { writable: false });
+    return () => !Object.getOwnPropertyDescriptor(object, key)!.writable;
+  },
+};
 
 /** One thread calls `change` for as long as the others call `read`. */
 function whileChanging(change: (step: number) => unknown, read: () => unknown) {
@@ -556,6 +572,27 @@ const cases: Record<string, () => unknown> = {
       else Reflect.get(it, "metafile");
     });
     assert.equal(results.filter(it => "metafile" in it).length, 0);
+  },
+
+  "the dates of fs.Stats are made once"() {
+    const stats = Array.from({ length: STEPS }, (_, i) => statSync(".", { bigint: i % 2 === 1 })!);
+    Object.defineProperty(stats[0], "mtime", Object.getOwnPropertyDescriptor(Stats.prototype, "mtime")!);
+    for (const key of ["atime", "mtime", "ctime", "birthtime"] as const) agreeOnFirstReads(stats, it => it[key]);
+  },
+
+  "a date of fs.Stats is changed while another thread makes it"() {
+    for (const bigint of [false, true]) {
+      for (const [name, change] of Object.entries(changesOfProperty)) {
+        const stats = statSync(".", { bigint })!;
+        const { mtimeMs } = stats;
+        let isStillChanged!: () => boolean;
+        Object.defineProperty(stats, "mtimeMs", {
+          get: () => ((isStillChanged = new Thread(() => change(stats, "mtime")).join()), mtimeMs),
+        });
+        assert.ok(stats.mtime instanceof Date);
+        assert.ok(isStillChanged(), name);
+      }
+    }
   },
 
   async "a bundler plugin's promise is settled by another thread"() {

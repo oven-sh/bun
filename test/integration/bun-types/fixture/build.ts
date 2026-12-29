@@ -16,6 +16,9 @@ expectAssignable<Bun.Build.CompileTarget>("bun-darwin-x64-modern");
 expectAssignable<Bun.Build.CompileTarget>("bun-darwin-arm64-baseline");
 expectAssignable<Bun.Build.CompileTarget>("bun-windows-x64-modern");
 
+expectAssignable<Bun.Build.CompileTarget>("bun-linux-arm64-android");
+expectAssignable<Bun.Build.CompileTarget>("bun-freebsd-x64");
+
 Bun.build({
   entrypoints: ["hey"],
   splitting: false,

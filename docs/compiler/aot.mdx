@@ -211,11 +211,11 @@ hello world
 
 `--aot-program-file` has to be the first argument, and everything after the path goes to your program. In `Bun.build`, pass `compile: { aot: true, runtime: false }`.
 
-- **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`. With [`--target`](#cross-compile), the file is for the `bun` of the same version on that platform.
+- **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`. With [`--target`](#cross-compile), the file is for the `bun` of the same version on that platform. With `--compile-executable-path`, it is for that build of `bun`.
 - **`process.execPath` is `bun`**, not your program. Start a copy of your program with `fork(process.argv[1])`. Pass the paths of files on disk in an argument or an environment variable.
 - **Flags for Bun**, like `--smol`, go in `--compile-exec-argv` or `BUN_OPTIONS`.
 - **Replace the file with `mv` while a program runs from it.** `cp` and `scp` write over the code that is running, which breaks the program. On Windows, stop the program first.
-- **There is no executable**, so `--trim`, `--compile-executable-path` and the `--windows-*` flags are errors.
+- **There is no executable**, so `--trim` and the `--windows-*` flags are errors. So is `--compile-executable-path`, unless `--target` names another platform.
 
 ## Read next
 

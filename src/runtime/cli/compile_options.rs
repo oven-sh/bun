@@ -262,6 +262,7 @@ pub(crate) enum OptionError<'a> {
     NeedsRuntime {
         option: OptionName,
     },
+    ProgramFileIsForThisBun,
     EmbeddedOptionLoadsCode {
         option: Box<[u8]>,
         excluded_by: OptionName,
@@ -385,6 +386,18 @@ impl OptionError<'_> {
                 out.extend_from_slice(b" with ");
                 write_spelling(OptionName::NoRuntime, origin, out);
                 out.extend_from_slice(b", which writes no executable");
+            }
+            OptionError::ProgramFileIsForThisBun => {
+                write_spelling(OptionName::ExecutablePath, origin, out);
+                out.extend_from_slice(b" with ");
+                write_spelling(OptionName::NoRuntime, origin, out);
+                out.extend_from_slice(match origin {
+                    RequestOrigin::CompileCommand | RequestOrigin::BuildFlag => {
+                        b" requires --target"
+                    }
+                    RequestOrigin::BuildApi => b" requires compile.target",
+                });
+                out.extend_from_slice(b" to name another platform. For this platform, the file is made for the Bun that compiles it");
             }
             OptionError::EmbeddedOptionLoadsCode {
                 option,
@@ -669,6 +682,9 @@ fn check_needs_no_runtime<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionErro
         let option = OptionName::NoRuntime;
         return Err(OptionError::HardenedBunRunsOnlyCompiledCode { option });
     }
+    if flags.has_executable_path && flags.target.is_this_bun() {
+        return Err(OptionError::ProgramFileIsForThisBun);
+    }
     let trim = &flags.trim;
     let symbols = OptionName::Developer("symbols");
     let option = if trim.locales.is_some() && !trim.removes_unused {
@@ -679,8 +695,6 @@ fn check_needs_no_runtime<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionErro
         OptionName::TrimWithout
     } else if trim.is_template {
         OptionName::TrimTemplate
-    } else if flags.has_executable_path {
-        OptionName::ExecutablePath
     } else if flags.has_windows_options {
         OptionName::Windows
     } else if (flags.developer_words.iter()).any(|it| OptionName::Developer(it.0) == symbols) {

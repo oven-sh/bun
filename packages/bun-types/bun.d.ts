@@ -3314,6 +3314,8 @@ declare module "bun" {
       | `bun-linux-${Architecture}-${Libc}`
       | `bun-linux-${Architecture}-${SIMD}`
       | `bun-linux-${Architecture}-${SIMD}-${Libc}`
+      | `bun-linux-${Architecture}-android`
+      | `bun-freebsd-${Architecture}`
       | `bun-windows-${Architecture}`
       | `bun-windows-x64-${SIMD}`;
     /**
@@ -4257,8 +4259,9 @@ declare module "bun" {
      *
      * With `false`, the output only holds the compiled program. Run it with
      * `bun --aot-program-file <path>`, using the same build of Bun that compiled it, or the
-     * same version for the platform of `target`. Without `outfile`, the file's name ends in
-     * `.aot`. It cannot be combined with `trim`, `executablePath` or `windows`.
+     * same version for the platform of `target`. With `executablePath`, which needs a `target`
+     * for another platform, only that build of Bun runs the file. Without `outfile`, the file's
+     * name ends in `.aot`. It cannot be combined with `trim` or `windows`.
      *
      * Equivalent CLI flag: `--no-compile-runtime`
      *

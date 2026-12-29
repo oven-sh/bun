@@ -1223,14 +1223,14 @@ fn open_program_file(path: &[u8]) -> (File, Trailer) {
         let [of_file, of_this] =
             [trailer.identity_of_bun, identity].map(|it| write_hexadecimal(&it));
         bun_core::err_generic!(
-            "{} was compiled by another build of Bun\n  compiled by  {} [{}]\n  started by   {} [{}]",
+            "{} was compiled for another build of Bun\n  compiled for  {} [{}]\n  started by    {} [{}]",
             bun_core::fmt::quote(path),
             BStr::new(trailer.name_of_bun()),
             BStr::new(&of_file[..8]),
             name_of_bun(&CompileTarget::default()),
             BStr::new(&of_this[..8])
         );
-        bun_core::note!("run it with the bun that compiled it, or compile it again");
+        bun_core::note!("run it with the bun that it was compiled for, or compile it again");
         Global::exit(1)
     }
     (file, trailer)

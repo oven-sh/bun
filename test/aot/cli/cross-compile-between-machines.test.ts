@@ -115,15 +115,18 @@ describe(`on ${self}`, () => {
     return file;
   }
 
-  /** --no-compile-runtime takes no --compile-executable-path. A build looks in its folder in front of the cache. */
+  /** With the Bun that the build is given, and with the one that it finds: a build looks in its folder in front of the cache. */
   async function compileProgramFile(target: string, cwd: string) {
+    const given = await compile(target, cwd, "program-file", "--no-compile-runtime", ...entryPoints);
     const installed = join(cwd, `${target}-v${Bun.version.replace(/-.*/, "")}`);
     await using _ = removedAtTheEnd(installed);
     copyFileSync(await bunOf(target), installed);
-    const outfile = join(folder, "program.aot");
+    const outfile = join(folder, exe("program", target));
     const flags = [`--target=${target}`, "--no-compile-runtime", `--outfile=${outfile}`];
     built(await spawned([await bunOf(self), "compile", ...entryPoints, ...flags], cwd, env));
-    return readFileSync(outfile);
+    const found = readFileSync(outfile);
+    expect(Bun.hash(given)).toBe(Bun.hash(found));
+    return found;
   }
 
   /** cross-compile.test.ts has the other direction. */

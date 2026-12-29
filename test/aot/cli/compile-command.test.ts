@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isMusl, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
 import { isHardened } from "../hardened";
@@ -94,6 +94,11 @@ const forOtherVersion =
   "can't build for another version of Bun. Remove the version from the target, or build with that version";
 const needsRuntime = (option: string, noRuntime = "--no-compile-runtime") =>
   `Cannot use ${option} with ${noRuntime}, which writes no executable`;
+const needsOtherPlatform = (options: string, target: string) =>
+  `${options} requires ${target} to name another platform. For this platform, the file is made for the Bun that compiles it`;
+const thisPlatform = `bun-${isWindows ? "windows" : process.platform}-${process.arch}${isMusl ? "-musl" : ""}`;
+const namesOfThisBun =
+  process.arch === "x64" ? ["", "-baseline", "-modern"].map(it => thisPlatform + it) : [thisPlatform];
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -108,7 +113,14 @@ const rejected: [string[], string][] = [
   [["compile", "--no-aot", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-compile-runtime", "--trim"], needsRuntime("--trim")],
   [["compile", "--no-compile-runtime", "--trim-locales=en"], needsRuntime("--trim-locales")],
-  [["compile", "--no-compile-runtime", "--compile-executable-path=bun"], needsRuntime("--compile-executable-path")],
+  ...[[], ...namesOfThisBun.map(name => [`--target=${name}`])].map((target): [string[], string] => [
+    ["compile", "--no-compile-runtime", "--compile-executable-path=bun", ...target],
+    needsOtherPlatform("--compile-executable-path with --no-compile-runtime", "--target"),
+  ]),
+  [
+    ["build", "--compile", "--aot", "--no-compile-runtime", "--compile-executable-path=bun"],
+    needsOtherPlatform("--compile-executable-path with --no-compile-runtime", "--target"),
+  ],
   [["compile", "--no-compile-runtime", "--aot-symbols"], needsRuntime("--aot-symbols")],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
   [["compile", "--development", "--production"], "--development cannot be used with --production"],
@@ -438,8 +450,12 @@ describe.concurrent("bun compile", () => {
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", functionSource: false } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", runtime: false } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, trim: true } },
-  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, windows: { title: "x" } } },
+  ...[{}, ...${JSON.stringify(namesOfThisBun.map(target => ({ target })))}].map(target => ({
+    entrypoints: ["./wrong.ts"],
+    compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath, ...target },
+  })),
+  { entrypoints: ["./wrong.ts"], target: "${thisPlatform}", compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath } },
   { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(otherVersion)}, outfile: "./out" } },
 ];
 for (const request of requests) {
@@ -464,8 +480,11 @@ for (const request of requests) {
         "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
         "compile.functionSource: false requires compile.aot: true\n" +
         "compile.runtime: false requires compile.aot: true\n" +
-        ["compile.trim", "compile.executablePath", "compile.windows"]
+        ["compile.trim", "compile.windows"]
           .map(option => needsRuntime(option, "compile.runtime: false") + "\n")
+          .join("") +
+        ["no target", ...namesOfThisBun, "the target of the build"]
+          .map(() => needsOtherPlatform("compile.executablePath with compile.runtime: false", "compile.target") + "\n")
           .join("") +
         `compile.aot ${forOtherVersion}\n`,
       exitCode: 0,

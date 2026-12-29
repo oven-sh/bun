@@ -190,13 +190,47 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.each([
-    `bun-freebsd-${process.arch}`,
-    `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}${isMusl ? "-musl" : ""}`,
-  ])("%s does not take the Bun of this platform", async target => {
+  // The stand-in is for Windows, which has to be another platform. cross-compile-between-machines.test.ts builds there.
+  test.skipIf(isWindows)("a program file is made for the Bun that the build is given", async () => {
+    const target = `bun-windows-${process.arch}`;
+    using dir = tempDir("cross-compile-program-file-path", {
+      "main.ts": "console.log(1);\n",
+      "build.mjs": `const [entrypoints, target] = [["./main.ts"], "${target}"];
+const compile = { aot: true, runtime: false, executablePath: "./template.exe" };
+await Bun.build({ entrypoints, compile: { ...compile, target, outfile: "./of-compile.aot" } });
+await Bun.build({ entrypoints, target, compile: { ...compile, outfile: "./of-build.aot" } });
+`,
+    });
+    const folder = String(dir);
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const flags = ["--no-compile-runtime", `--target=${target}`, "--compile-executable-path=template.exe", "main.ts"];
+    const builds = await Promise.all([
+      compile(folder, ...flags, "--outfile=compile.aot"),
+      spawned([bunExe(), "build", "--compile", "--aot", ...flags, "--outfile=build.aot"], folder, env),
+      spawned([bunExe(), "build.mjs"], folder, env),
+    ]);
+    builds.forEach(built);
+    const madeFor = (name: string) => {
+      const trailer = readFileSync(join(folder, name)).subarray(-128);
+      return { identity: trailer.latin1Slice(16, 32), platform: /\((.*)\)\0/.exec(trailer.latin1Slice(32))?.[1] };
+    };
+    const template = { identity: "the identity ...", platform: `Windows ${process.arch}` };
+    const names = ["compile.aot", "build.aot", "of-compile.aot", "of-build.aot"];
+    expect(names.map(madeFor)).toEqual(names.map(() => template));
+  });
+
+  test.each(
+    [
+      `bun-freebsd-${process.arch}`,
+      `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}${isMusl ? "-musl" : ""}`,
+    ].flatMap(target => [
+      [target, "--aot"],
+      [target, "--no-compile-runtime"],
+    ]),
+  )("%s does not take the Bun of this platform: %s", async (target, output) => {
     using dir = tempDir("cross-compile-mismatch", { "main.ts": "console.log(1);\n" });
     const flags = [`--target=${target}`, `--compile-executable-path=${bunExe()}`, "--outfile=out.exe"];
-    const { stderr, exitCode } = await compile(String(dir), "main.ts", ...flags);
+    const { stderr, exitCode } = await compile(String(dir), "main.ts", output, ...flags);
     expect(stderr).toContain(
       `error: ${bunExe()} is built for ${process.platform} ${process.arch}, and the target is '${target.replace("arm64", "aarch64")}-v`,
     );

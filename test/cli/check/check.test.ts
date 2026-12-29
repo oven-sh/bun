@@ -4752,6 +4752,22 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
       );
     });
 
+    test("names the missing project of a solution that has none for the script of an imported page", async () => {
+      using dir = project({
+        "html.d.ts": `declare module "*.html" {\n  const page: unknown;\n  export default page;\n}\n`,
+        "server.ts": `export { default } from "./web/index.html";\n`,
+        "web/index.html": `<script type="module" src="./app.ts"></script>\n`,
+        "web/app.ts": `export const a = 1;\n`,
+        "web/tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }),
+        "tsconfig.json": JSON.stringify({ compilerOptions: options, include: ["server.ts", "*.d.ts"] }),
+      });
+      expect(await check(dir, ["server.ts"])).toEqual({
+        stdout: "",
+        stderr: cannotRead(`"web/tsconfig.app.json"`) + "✓ No type errors in 2 files [time]",
+        exitCode: 0,
+      });
+    });
+
     // Mode 000 doesn't stop root, and Windows has no such mode.
     test.skipIf(isWindows || isRoot)("path arguments: names a solution's project without read permission", async () => {
       using dir = project({

@@ -194,7 +194,7 @@ fn no_files_found(pattern: &[u8]) -> Fatal {
 
 /// The error Node's `fs.statSync(path)` throws.
 fn cannot_follow(code: &str, label: &str, path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
+    let path = paths::escaped(&paths::to_native(path.to_vec()));
     let parts = [
         code.as_bytes(),
         b": ",

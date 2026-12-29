@@ -2198,6 +2198,7 @@ impl Report {
         self.unreadable.extend(other.unreadable);
         self.rejected_programs.extend(other.rejected_programs);
         self.without_include.extend(other.without_include);
+        self.missing_projects.extend(other.missing_projects);
         self.globals.extend(other.globals);
         self.listed_files.extend(other.listed_files);
         self.scripts_elsewhere.extend(other.scripts_elsewhere);

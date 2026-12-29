@@ -7106,6 +7106,14 @@ describe.skipIf(isWindows).concurrent("a symlink that's dangling or points to it
     },
   );
 
+  test("the name of a symlink that can't be followed is escaped", async () => {
+    const name = "b\n::error::c";
+    const { stderr, exitCode } = await linted(".eslintrc.json", { [name]: name });
+    // The helper turns the `\` into a `/`.
+    expect(stderr).toContain("ELOOP: too many symbolic links encountered, stat '<dir>/b/n::error::c'");
+    expect(exitCode).toBe(2);
+  });
+
   test("a directory with only a dangling symlink has no files to lint", async () => {
     const only = (flavor: string) => linted(flavor, { "gone.js": "nowhere.js" }, ["."], {});
     const [eslint8, oxlint] = await Promise.all([only(".eslintrc.json"), only(".oxlintrc.json")]);

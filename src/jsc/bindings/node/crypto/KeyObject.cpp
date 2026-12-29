@@ -31,9 +31,9 @@ static void emitCryptoKeyDeprecationWarning(JSGlobalObject* globalObject)
     zigGlobalObject->hasWarnedCryptoKeyDeprecation = true;
     auto& vm = globalObject->vm();
     Process::emitWarning(globalObject,
-        jsString(vm, makeString("Passing a CryptoKey to node:crypto functions is deprecated."_s)),
-        jsString(vm, makeString("DeprecationWarning"_s)),
-        jsString(vm, makeString("DEP0203"_s)),
+        jsString(vm, makeString("Passing a CryptoKey to node:crypto functions is deprecated."_s).releaseImpl()),
+        jsString(vm, makeString("DeprecationWarning"_s).releaseImpl()),
+        jsString(vm, makeString("DEP0203"_s).releaseImpl()),
         jsUndefined());
 }
 
@@ -57,7 +57,7 @@ void setEncodedValue(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* 
     JSValue encodedBn = encodeBignum(globalObject, scope, bn, size);
     RETURN_IF_EXCEPTION(scope, );
 
-    obj->putDirect(vm, Identifier::fromString(vm, name->value(globalObject)), encodedBn);
+    obj->putDirect(vm, Identifier::fromString(vm, String { name->value(globalObject)->get() }), encodedBn);
 }
 
 // BoringSSL represents ML-DSA / ML-KEM private keys as a seed (32 bytes for
@@ -108,7 +108,7 @@ JSC::JSValue KeyObject::exportJwkAkpKey(JSC::JSGlobalObject* lexicalGlobalObject
 
     Bun::putDirectNamed(vm, jwk, "kty"_s, jsNontrivialString(vm, "AKP"_s));
     jwk->putDirect(vm, Identifier::fromString(vm, "alg"_s),
-        jsNontrivialString(vm, WTF::String(name).convertToASCIIUppercase()));
+        jsNontrivialString(vm, WTF::String(name).convertToASCIIUppercase().releaseImpl()));
 
     ncrypto::DataPointer publicData = pkey.rawPublicKey();
     if (!publicData) {
@@ -161,15 +161,15 @@ JSC::JSValue KeyObject::exportJwkEdKey(JSC::JSGlobalObject* lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(
         vm,
-        Identifier::fromString(vm, ktyKey),
+        Identifier::fromString(vm, String { ktyKey->get() }),
         commonStrings.jwkOkpString());
 
     auto crvKey = commonStrings.jwkCrvString()->value(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(
         vm,
-        Identifier::fromString(vm, crvKey),
-        jsString(vm, makeString(curve)));
+        Identifier::fromString(vm, String { crvKey->get() }),
+        jsString(vm, makeString(curve).releaseImpl()));
 
     ncrypto::DataPointer publicData = pkey.rawPublicKey();
     JSValue encoded = JSValue::decode(StringBytes::encode(lexicalGlobalObject, scope, publicData.span(), BufferEncodingType::base64url));
@@ -178,7 +178,7 @@ JSC::JSValue KeyObject::exportJwkEdKey(JSC::JSGlobalObject* lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(
         vm,
-        Identifier::fromString(vm, xKey),
+        Identifier::fromString(vm, String { xKey->get() }),
         encoded);
 
     if (exportType == CryptoKeyType::Private) {
@@ -190,7 +190,7 @@ JSC::JSValue KeyObject::exportJwkEdKey(JSC::JSGlobalObject* lexicalGlobalObject,
         RETURN_IF_EXCEPTION(scope, {});
         jwk->putDirect(
             vm,
-            Identifier::fromString(vm, dKey),
+            Identifier::fromString(vm, String { dKey->get() }),
             encoded);
     }
 
@@ -229,7 +229,7 @@ JSC::JSValue KeyObject::exportJwkEcKey(JSC::JSGlobalObject* lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(
         vm,
-        Identifier::fromString(vm, ktyKey),
+        Identifier::fromString(vm, String { ktyKey->get() }),
         commonStrings.jwkEcString());
 
     setEncodedValue(lexicalGlobalObject, scope, jwk, commonStrings.jwkXString(), x.get(), degree_bytes);
@@ -262,8 +262,8 @@ JSC::JSValue KeyObject::exportJwkEcKey(JSC::JSGlobalObject* lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(
         vm,
-        Identifier::fromString(vm, crvKey),
-        jsString(vm, makeString(crvName)));
+        Identifier::fromString(vm, String { crvKey->get() }),
+        jsString(vm, makeString(crvName).releaseImpl()));
 
     if (exportType == CryptoKeyType::Private) {
         auto pvt = ncrypto::ECKeyPointer::GetPrivateKey(ec);
@@ -289,7 +289,7 @@ JSC::JSValue KeyObject::exportJwkRsaKey(JSC::JSGlobalObject* lexicalGlobalObject
     auto ktyKey = commonStrings.jwkKtyString()->value(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(vm,
-        Identifier::fromString(vm, ktyKey),
+        Identifier::fromString(vm, String { ktyKey->get() }),
         commonStrings.jwkRsaString());
 
     setEncodedValue(lexicalGlobalObject, scope, jwk, commonStrings.jwkNString(), publicKey.n);
@@ -329,11 +329,11 @@ JSC::JSValue KeyObject::exportJwkSecretKey(JSC::JSGlobalObject* lexicalGlobalObj
     auto ktyKey = commonStrings.jwkKtyString()->value(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
     jwk->putDirect(vm,
-        Identifier::fromString(vm, ktyKey),
+        Identifier::fromString(vm, String { ktyKey->get() }),
         commonStrings.jwkOctString());
 
     jwk->putDirect(vm,
-        Identifier::fromString(vm, commonStrings.jwkKString()->value(lexicalGlobalObject)),
+        Identifier::fromString(vm, String { commonStrings.jwkKString()->value(lexicalGlobalObject)->get() }),
         encoded);
 
     return jwk;
@@ -505,7 +505,7 @@ JSValue toJS(JSGlobalObject* lexicalGlobalObject, ThrowScope& scope, const ncryp
 
     if (encodingConfig.format == ncrypto::EVPKeyPointer::PKFormatType::PEM) {
         WTF::String pem = String::fromUTF8({ bptr->data, bptr->length });
-        return jsString(vm, pem);
+        return jsString(vm, pem.impl());
     }
 
     ASSERT(encodingConfig.format == ncrypto::EVPKeyPointer::PKFormatType::DER);
@@ -692,7 +692,7 @@ JSValue KeyObject::exportSecret(JSGlobalObject* lexicalGlobalObject, ThrowScope&
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
 
     auto exportBuffer = [this, lexicalGlobalObject, globalObject, &scope]() -> JSValue {
-        auto key = symmetricKey();
+        const auto& key = symmetricKey();
         auto buf = ArrayBuffer::tryCreateUninitialized(key.size(), 1);
         if (!buf) {
             throwOutOfMemoryError(lexicalGlobalObject, scope);
@@ -762,7 +762,7 @@ JSValue KeyObject::asymmetricKeyType(JSGlobalObject* globalObject)
         return jsNontrivialString(vm, "x448"_s);
     default:
         if (ASCIILiteral pqcName = pqcNidToKeyTypeName(m_data->asymmetricKey.id()))
-            return jsNontrivialString(vm, WTF::String(pqcName));
+            return jsNontrivialString(vm, pqcName);
         return jsUndefined();
     }
 }
@@ -841,7 +841,7 @@ void KeyObject::getEcKeyDetails(JSC::JSGlobalObject* globalObject, JSC::ThrowSco
 
     String namedCurve = String::fromUTF8(OBJ_nid2sn(nid));
 
-    Bun::putDirectNamed(vm, result, "namedCurve"_s, jsString(vm, namedCurve));
+    Bun::putDirectNamed(vm, result, "namedCurve"_s, jsString(vm, namedCurve.impl()));
 }
 
 JSObject* KeyObject::asymmetricKeyDetails(JSGlobalObject* globalObject, ThrowScope& scope)
@@ -962,7 +962,7 @@ KeyObject KeyObject::create(CryptoKeyType type, ncrypto::EVPKeyPointer&& asymmet
     return KeyObject(type, WTF::move(data));
 }
 
-JSArrayBufferView* decodeJwkString(JSGlobalObject* globalObject, ThrowScope& scope, GCOwnedDataScope<WTF::StringView> strView, ASCIILiteral keyName)
+DecodedKey decodeJwkString(JSGlobalObject* globalObject, ThrowScope& scope, GCOwnedDataScope<WTF::StringView> strView, ASCIILiteral keyName)
 {
     JSValue decoded = JSValue::decode(constructFromEncoding(globalObject, strView, BufferEncodingType::base64));
     RETURN_IF_EXCEPTION(scope, {});
@@ -971,7 +971,7 @@ JSArrayBufferView* decodeJwkString(JSGlobalObject* globalObject, ThrowScope& sco
         ERR::INVALID_ARG_TYPE(scope, globalObject, keyName, "string"_s, decoded);
         return {};
     }
-    return decodedBuf;
+    return DecodedKey { decodedBuf };
 }
 
 JSValue getJwkString(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* jwk, ASCIILiteral propName, ASCIILiteral keyName)
@@ -1003,9 +1003,9 @@ static BignumPointer jwkStringToBn(JSGlobalObject* globalObject, ThrowScope& sco
 {
     auto strView = asString(string)->view(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* dataBuf = decodeJwkString(globalObject, scope, strView, keyName);
+    auto dataBuf = decodeJwkString(globalObject, scope, strView, keyName);
     RETURN_IF_EXCEPTION(scope, {});
-    return jwkBufToBn(dataBuf);
+    return jwkBufToBn(dataBuf.get());
 }
 
 static bool hasRawPublicKey(const EVPKeyPointer& key, std::span<const uint8_t> expected)
@@ -1094,10 +1094,10 @@ __attribute__((minsize)) KeyObject KeyObject::getKeyObjectHandleFromJwk(JSGlobal
         // them directly so each JWK property is observed exactly once.
         auto pubView = asString(pubValue)->view(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        auto* pubBuf = decodeJwkString(globalObject, scope, pubView, "key.pub"_s);
+        auto pubBuf = decodeJwkString(globalObject, scope, pubView, "key.pub"_s);
         RETURN_IF_EXCEPTION(scope, {});
 
-        JSArrayBufferView* privBuf = nullptr;
+        DecodedKey privBuf;
         if (jwkType == CryptoKeyType::Private) {
             auto privView = asString(privValue)->view(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
@@ -1124,8 +1124,6 @@ __attribute__((minsize)) KeyObject KeyObject::getKeyObjectHandleFromJwk(JSGlobal
             return {};
         }
 
-        JSC::ensureStillAliveHere(pubBuf);
-        JSC::ensureStillAliveHere(privBuf);
         return create(keyType, WTF::move(key));
     }
     case Kty::Ec: {
@@ -1674,6 +1672,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             return {
                 .keyDataView = { decodedBuf, decodedBuf->span() },
                 .formatType = EVPKeyPointer::PKFormatType::PEM,
+                .decodedKey = DecodedKey { decodedBuf },
             };
         }
 
@@ -1759,7 +1758,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
                 ERR::INVALID_ARG_TYPE(scope, globalObject, makeString(name, ".asymmetricKeyType"_s), "string"_s, typeValue);
                 return {};
             }
-            auto typeStr = typeValue.toWTFString(globalObject);
+            WTF::String typeStr = typeValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
 
             JSValue namedCurveValue = jsUndefined();
@@ -1808,17 +1807,18 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 
             JSValue decoded = JSValue::decode(constructFromEncoding(globalObject, dataView, *encoding));
             RETURN_IF_EXCEPTION(scope, {});
-            if (auto* decodedView = dynamicDowncast<JSArrayBufferView>(decoded)) {
+            if (DecodedKey decodedView { dynamicDowncast<JSArrayBufferView>(decoded) }) {
                 EVPKeyPointer::PrivateKeyEncodingConfig config;
                 parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, WTF::nullStringView(), config);
                 RETURN_IF_EXCEPTION(scope, {});
 
                 return {
-                    .keyDataView = { decodedView, decodedView->span() },
+                    .keyDataView = { decodedView.get(), decodedView->span() },
                     .formatType = config.format,
                     .encodingType = config.type,
                     .cipher = config.cipher,
                     .passphrase = WTF::move(config.passphrase),
+                    .decodedKey = WTF::move(decodedView),
                 };
             }
         }
@@ -1924,7 +1924,7 @@ KeyObject KeyObject::prepareSecretKey(JSGlobalObject* globalObject, ThrowScope& 
             return {};
         }
 
-        auto* view = dynamicDowncast<JSArrayBufferView>(buffer);
+        DecodedKey view { dynamicDowncast<JSArrayBufferView>(buffer) };
         if (!view) {
             ERR::INVALID_ARG_VALUE(scope, globalObject, "encoding"_s, keyValue, "must be a valid encoding"_s);
             return {};

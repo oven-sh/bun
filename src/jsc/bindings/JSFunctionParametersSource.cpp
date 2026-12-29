@@ -48,7 +48,7 @@ extern "C" BunString Bun__JSFunction__compiledSource(JSC::EncodedJSValue encoded
         *isTextLeftOut = true;
         return { BunStringTag::Dead };
     }
-    WTF::String string = text->value(globalObject);
+    WTF::String string { text->value(globalObject)->get() };
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return { BunStringTag::Dead };

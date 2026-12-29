@@ -27,7 +27,7 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 #if LAZY_LOAD_SQLITE
     WTF::String message;
     if (lazyLoadSQLite(&message) < 0) [[unlikely]] {
-        scope.throwException(globalObject, JSC::createError(globalObject, message));
+        scope.throwException(globalObject, JSC::createError(globalObject, message.impl()));
         return false;
     }
 #endif
@@ -196,11 +196,19 @@ JSC::JSValue callSqliteCallback(const Module& module, JSC::JSObject* callback, J
 template<typename Module>
 bool appendSqliteArguments(const Module& module, JSC::TopExceptionScope& scope, JSC::MarkedArgumentBuffer& arguments, int argc, sqlite3_value** argv)
 {
+    arguments.ensureCapacity(arguments.size() + argc);
     for (int i = 0; i < argc; i++) {
         JSC::JSValue value = module.toJS(argv[i]);
-        if (scope.exception()) [[unlikely]]
+        if (scope.exception()) [[unlikely]] {
+            arguments.overflowCheckNotNeeded();
             return false;
+        }
         arguments.append(value);
+    }
+    if (arguments.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(module.globalObject));
+        JSC::throwOutOfMemoryError(module.globalObject, throwScope);
+        return false;
     }
     return true;
 }
@@ -226,7 +234,6 @@ private:
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(self->module.globalObject));
 
         JSC::MarkedArgumentBuffer arguments;
-        arguments.ensureCapacity(argc);
         if (!scope.exception() && appendSqliteArguments(self->module, scope, arguments, argc, argv)) [[likely]] {
             JSC::JSValue result = callSqliteCallback(self->module, self->callback, JSC::jsUndefined(), arguments);
             if (!scope.exception()) [[likely]]
@@ -314,7 +321,6 @@ private:
             return;
 
         JSC::MarkedArgumentBuffer arguments;
-        arguments.ensureCapacity(argc + 1);
         arguments.append(accumulator->value.get());
         if (appendSqliteArguments(module, scope, arguments, argc, argv)) [[likely]] {
             JSC::JSValue next = callSqliteCallback(module, callback, JSC::jsUndefined(), arguments);

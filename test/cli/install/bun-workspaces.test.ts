@@ -1882,6 +1882,77 @@ describe("relative tarballs", async () => {
     });
   }
 
+  // pkg2 depends on pkg1, so it provides the peer. pkg1 sorts first, so the linker asks for the tarball through it.
+  for (const linker of ["hoisted", "isolated"]) {
+    test.concurrent(`from a workspace, as the peer dependency of another workspace (${linker})`, async () => {
+      using ctx = await setupTest();
+      const { packageDir, env } = ctx;
+      await Promise.all([
+        write(join(packageDir, "package.json"), JSON.stringify({ name: "foo", workspaces: ["pkgs/*"] })),
+        write(
+          join(packageDir, "pkgs", "pkg1", "package.json"),
+          JSON.stringify({ name: "pkg1", peerDependencies: { bar: "*" } }),
+        ),
+        write(
+          join(packageDir, "pkgs", "pkg2", "package.json"),
+          JSON.stringify({ name: "pkg2", dependencies: { bar: "file:./bar.tgz", pkg1: "workspace:*" } }),
+        ),
+        write(join(packageDir, "pkgs", "pkg2", "bar.tgz"), file(join(import.meta.dir, "bar-0.0.2.tgz"))),
+      ]);
+
+      for (const frozenLockfile of [false, true]) {
+        await Promise.all([
+          rm(join(packageDir, "node_modules"), { recursive: true, force: true }),
+          rm(env.BUN_INSTALL_CACHE_DIR, { recursive: true, force: true }),
+        ]);
+
+        await runBunInstall(env, packageDir, { frozenLockfile, packages: ["--linker", linker] });
+
+        const dir = linker === "hoisted" ? packageDir : join(packageDir, "pkgs", "pkg2");
+        expect(await file(join(dir, "node_modules", "bar", "package.json")).json()).toEqual({
+          name: "bar",
+          version: "0.0.2",
+        });
+      }
+    });
+  }
+
+  // Only the root has the file.
+  for (const linker of ["hoisted", "isolated"]) {
+    test.concurrent(`from the root's catalog, when a workspace names the same path (${linker})`, async () => {
+      using ctx = await setupTest();
+      const { packageDir, env } = ctx;
+      await Promise.all([
+        write(
+          join(packageDir, "package.json"),
+          JSON.stringify({ name: "foo", workspaces: { packages: ["pkgs/*"], catalog: { bar: "file:./bar.tgz" } } }),
+        ),
+        write(
+          join(packageDir, "pkgs", "pkg1", "package.json"),
+          JSON.stringify({ name: "pkg1", peerDependencies: { bar: "*" } }),
+        ),
+        write(
+          join(packageDir, "pkgs", "pkg2", "package.json"),
+          JSON.stringify({ name: "pkg2", dependencies: { bar: "catalog:" } }),
+        ),
+        write(
+          join(packageDir, "pkgs", "pkg3", "package.json"),
+          JSON.stringify({ name: "pkg3", dependencies: { bar: "file:./bar.tgz", pkg1: "workspace:*" } }),
+        ),
+        write(join(packageDir, "bar.tgz"), file(join(import.meta.dir, "bar-0.0.2.tgz"))),
+      ]);
+
+      for (const frozenLockfile of [false, true]) {
+        await Promise.all([
+          rm(join(packageDir, "node_modules"), { recursive: true, force: true }),
+          rm(env.BUN_INSTALL_CACHE_DIR, { recursive: true, force: true }),
+        ]);
+
+        await runBunInstall(env, packageDir, { frozenLockfile, packages: ["--linker", linker] });
+      }
+    });
+  }
+
   // Regression test for a data race where the `.local_tarball` task callback
   // (running on a ThreadPool worker) read `lockfile.packages` and
   // `lockfile.buffers.string_bytes` to resolve the workspace-relative tarball

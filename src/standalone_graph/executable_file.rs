@@ -25,9 +25,6 @@ pub(crate) struct ImageRange {
     pub(crate) length: u32,
 }
 
-/// `ImageHeader::address`, whose offset AOTImageFormat.h asserts.
-const OFFSET_OF_ADDRESS: usize = 56;
-
 /// The payload of an executable: the graph, and in it the image of the compiled program.
 /// The image can lie outside the graph, where the engine left it. Its range of `graph` holds nothing then.
 pub(crate) struct PayloadParts<'a> {
@@ -50,10 +47,6 @@ impl<'a> PayloadParts<'a> {
             image,
             image_outside_graph,
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.graph.len()
     }
 
     pub(crate) fn image_range(&self) -> Option<ImageRange> {
@@ -86,28 +79,6 @@ impl<'a> PayloadParts<'a> {
             Some(image) => image,
             None => &self.graph[range.offset as usize..][..range.length as usize],
         })
-    }
-
-    fn image_bytes_mut(&mut self) -> Option<&mut [u8]> {
-        let range = self.image?;
-        Some(match self.image_outside_graph.as_deref_mut() {
-            Some(image) => image,
-            None => &mut self.graph[range.offset as usize..][..range.length as usize],
-        })
-    }
-
-    /// Makes the addresses in the image those of an image whose first byte the loader puts at `address`.
-    fn relocate_image(&mut self, address: u64) {
-        if let Some(image) = self.image_bytes_mut() {
-            relocate_image(image, address);
-        }
-    }
-
-    /// The address that the image outside the graph is made for.
-    fn address_of_image_outside_graph(&self) -> Option<u64> {
-        let image = self.image_outside_graph.as_deref()?;
-        let word = image.get(OFFSET_OF_ADDRESS..)?.first_chunk::<8>()?;
-        Some(u64::from_le_bytes(*word))
     }
 }
 
@@ -460,34 +431,13 @@ pub(crate) fn write_elf(
     }
     let mut elf = ElfFile::over(template).map_err(Template)?;
     elf.normalize_interpreter();
-    let made_for = payload.address_of_image_outside_graph();
-    if let Some(image) = payload.image_range() {
-        // An image that is written for its address shares its pages with the file: nothing is written to them at start.
-        if let Some(address) = elf.payload_address(payload.len() as u64).map_err(Elf)? {
-            payload.relocate_image(address + u64::from(image.offset));
-        }
-        log_part_outside_stages("behind the engine: addresses in the image");
-    }
     let code = find_code_range(payload);
-    let written = elf
+    let (size, _) = elf
         .bun_section_in_pieces(&payload.slices(), code)
         .map_err(Elf)
-        .and_then(|pieces| write_pieces(file, pieces, original));
-    // Whoever lent the image has it back as the compiler made it: the next executable is named after the same bytes.
-    if let Some(address) = made_for {
-        payload.relocate_image(address);
-    }
-    let (size, _) = written?;
+        .and_then(|pieces| write_pieces(file, pieces, original))?;
     let has_symbols = symbols.is_some_and(|symbols| append_elf_symbols(file, size, symbols));
     Ok(ElfWritten { has_symbols })
-}
-
-/// The loader puts the first byte of `image` at `address`. Bytes whose header says another size than they have are no image.
-pub(crate) fn relocate_image(image: &mut [u8], address: u64) {
-    let size = image.get(32..).and_then(|rest| rest.first_chunk::<8>());
-    if size.is_some_and(|word| u64::from_le_bytes(*word) as usize == image.len()) {
-        bun_aot::engine::relocate_image(image, address);
-    }
 }
 
 pub fn with_executable_image<R>(
@@ -587,7 +537,6 @@ mod tests {
         let mut graph = joined.clone();
         graph[start..end].fill(0xEE);
         let payload = PayloadParts::new(&mut graph, Some(range), Some(&mut image[..]));
-        assert_eq!(payload.len(), joined.len());
         let slices = payload.slices();
         assert_eq!(slices.len(), 3);
         assert!(slices.concat() == joined);
@@ -613,14 +562,13 @@ mod tests {
         assert_eq!(payload.slices(), [&b"front image behind"[..]]);
         assert_eq!(payload.joined(), b"front image behind");
         assert_eq!(payload.image_bytes(), Some(&b"image"[..]));
-        assert_eq!(payload.address_of_image_outside_graph(), None);
     }
 
     #[test]
     fn header_is_read_out_of_the_image_wherever_it_lies() {
         const PAGE: u64 = 4096;
         let mut image = vec![0u8; 4 * PAGE as usize];
-        for (offset, word) in [(32, 4 * PAGE), (40, 2 * PAGE), (56, 7), (64, PAGE)] {
+        for (offset, word) in [(32, 4 * PAGE), (40, 2 * PAGE), (64, PAGE)] {
             image[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
         }
         let range = ImageRange {
@@ -636,7 +584,6 @@ mod tests {
         assert_eq!(find_code_range(&inside), code);
         let outside = PayloadParts::new(&mut with_room, Some(range), Some(&mut image[..]));
         assert_eq!(find_code_range(&outside), code);
-        assert_eq!(outside.address_of_image_outside_graph(), Some(7));
     }
 
     #[cfg(target_os = "linux")]

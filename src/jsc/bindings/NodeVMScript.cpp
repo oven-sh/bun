@@ -281,7 +281,7 @@ NodeVMScriptConstructor* NodeVMScriptConstructor::create(VM& vm, JSGlobalObject*
 void NodeVMScriptConstructor::finishCreation(VM& vm, JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "Script"_s, PropertyAdditionMode::WithStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 
@@ -354,6 +354,12 @@ static EncodedJSValue throwThisIsNotAScript(JSGlobalObject* globalObject, ThrowS
     return ERR::INVALID_ARG_VALUE(scope, globalObject, "this"_s, thisValue.toThis(globalObject, ECMAMode::strict()), "must be a Script"_s);
 }
 
+// Printing a receiver reads its getters, so a getter must not print the receiver it refuses.
+static EncodedJSValue throwGetterReceiverIsNotAScript(JSGlobalObject* globalObject, ThrowScope& scope)
+{
+    return ERR::INVALID_THIS(scope, globalObject, "Script"_s);
+}
+
 JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = JSC::getVM(globalObject);
@@ -403,7 +409,7 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetSourceMapURL, (JSGlobalObject * globalObject, 
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
     if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
+        return throwGetterReceiverIsNotAScript(globalObject, scope);
     }
 
     // Populated by the compile in the constructor (a CodeCache hit copies it over too).
@@ -412,7 +418,7 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetSourceMapURL, (JSGlobalObject * globalObject, 
         return encodedJSUndefined();
     }
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, url)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, url.impl())));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedData, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValueEncoded, PropertyName))
@@ -422,7 +428,7 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedData, (JSGlobalObject * globalObject, JS
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
     if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
+        return throwGetterReceiverIsNotAScript(globalObject, scope);
     }
 
     scope.assertNoExceptionExceptTermination();
@@ -439,7 +445,7 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataProduced, (JSGlobalObject * globalOb
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
     if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
+        return throwGetterReceiverIsNotAScript(globalObject, scope);
     }
 
     scope.assertNoExceptionExceptTermination();
@@ -453,7 +459,7 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataRejected, (JSGlobalObject * globalOb
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
     if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
+        return throwGetterReceiverIsNotAScript(globalObject, scope);
     }
 
     switch (script->cachedDataRejected()) {

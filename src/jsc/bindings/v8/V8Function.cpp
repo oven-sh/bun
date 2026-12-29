@@ -72,6 +72,11 @@ MaybeLocal<Value> Function::Call(Local<Context> context, Local<Value> recv, int 
     for (int i = 0; i < argc; i++) {
         args.append(argv[i]->localToJSValue());
     }
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return MaybeLocal<Value>();
+    }
 
     JSC::JSValue result = JSC::call(globalObject, callee, thisValue, args, "v8::Function::Call"_s);
     RETURN_IF_EXCEPTION(scope, MaybeLocal<Value>());
@@ -89,6 +94,11 @@ MaybeLocal<Object> Function::NewInstance(Local<Context> context, int argc, Local
     argBuffer.ensureCapacity(argc);
     for (int i = 0; i < argc; i++) {
         argBuffer.append(argv[i]->localToJSValue());
+    }
+    if (argBuffer.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return MaybeLocal<Object>();
     }
     JSC::ArgList args(argBuffer);
 
@@ -129,7 +139,7 @@ Local<Value> Function::GetName() const
 
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(localToObjectPointer<JSC::JSNonFinalObject>()->globalObject());
     auto* handleScope = globalObject->V8GlobalInternals()->currentHandleScope();
-    auto* jsString = JSC::jsString(globalObject->vm(), wtfString);
+    auto* jsString = JSC::jsString(globalObject->vm(), wtfString.impl());
     return handleScope->createLocal<Value>(globalObject->vm(), jsString);
 }
 
@@ -144,7 +154,7 @@ ScriptOrigin Function::GetScriptOrigin() const
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(localToObjectPointer<JSC::JSNonFinalObject>()->globalObject());
     auto& vm = globalObject->vm();
     auto* handleScope = globalObject->V8GlobalInternals()->currentHandleScope();
-    Local<Value> resourceName = handleScope->createLocal<Value>(vm, JSC::jsString(vm, url));
+    Local<Value> resourceName = handleScope->createLocal<Value>(vm, JSC::jsString(vm, url.impl()));
     Local<Value> sourceMapUrl = handleScope->createLocal<Value>(vm, JSC::jsUndefined());
     return ScriptOrigin(resourceName, 0, 0, false, -1, sourceMapUrl);
 }

@@ -66,7 +66,7 @@ EncodedJSValue customInspect(JSGlobalObject* lexicalGlobalObject, CallFrame* cal
     auto view = inspectedString->view(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    return JSValue::encode(jsString(vm, makeString(name, " "_s, view.data)));
+    return JSValue::encode(jsString(vm, makeString(name, " "_s, view.data).releaseImpl()));
 }
 
 void installInspectCustom(VM& vm, JSObject* prototype, NativeFunction nativeFunction)

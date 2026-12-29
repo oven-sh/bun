@@ -1,11 +1,11 @@
 //! RFC 7517.
 
 use bun_core::strings::CodeUnits;
-use bun_core::{WTFString, WTFStringImplExt as _};
+use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
 
 use crate::ErrorKind::Data;
 use crate::error::invalid_key_data;
-use crate::{Algorithm, Attributes, Hash, KeyType, Result, Secret, Usages};
+use crate::{Algorithm, Attributes, Hash, JsonString, KeyType, Result, Secret, Usages};
 
 #[derive(Clone, Copy)]
 pub struct KeyOps {
@@ -37,8 +37,25 @@ pub struct Jwk<Text, Bytes> {
     pub y: Option<Bytes>,
 }
 
+pub enum JwkString {
+    FromScript(WTFString),
+    Unwrapped(JsonString),
+}
+
+impl JwkString {
+    pub(crate) fn equals(&self, other: EncodedSlice<'_>) -> bool {
+        match self {
+            Self::FromScript(it) => it.to_encoded_slice().cmp_code_units(other).is_eq(),
+            Self::Unwrapped(it) => match other.code_units() {
+                CodeUnits::U8(latin1) => it.code_units().eq(latin1.iter().copied().map(u16::from)),
+                CodeUnits::U16(utf16) => it.code_units().eq(utf16.iter().copied()),
+            },
+        }
+    }
+}
+
 /// Its bytes are not decoded yet.
-pub type ImportedJwk = Jwk<WTFString, WTFString>;
+pub type ImportedJwk = Jwk<JwkString, JwkString>;
 /// Its bytes are not encoded yet.
 pub type ExportedJwk = Jwk<&'static str, Secret>;
 
@@ -91,9 +108,9 @@ pub(crate) trait Member {
     fn decode_leniently(&self) -> Option<Secret>;
 }
 
-impl Member for Option<WTFString> {
+impl Member for Option<JwkString> {
     fn is(&self, ascii: &str) -> bool {
-        (self.as_ref()).is_some_and(|it| it.to_encoded_slice().eq_ascii(ascii.as_bytes()))
+        (self.as_ref()).is_some_and(|it| it.equals(EncodedSlice::latin1(ascii.as_bytes())))
     }
 
     fn is_absent_or(&self, ascii: &str) -> bool {
@@ -119,17 +136,24 @@ impl Member for Option<WTFString> {
 }
 
 fn with_bytes(
-    text: &WTFString,
+    text: &JwkString,
     narrow: fn(u16) -> u8,
     f: impl FnOnce(&[u8]) -> Option<Secret>,
 ) -> Option<Secret> {
-    match text.to_encoded_slice().code_units() {
-        CodeUnits::U8(latin1) => f(latin1),
-        CodeUnits::U16(utf16) => {
-            let mut bytes = Secret::try_zeroed(utf16.len())?;
-            (bytes.iter_mut().zip(utf16)).for_each(|(byte, &unit)| *byte = narrow(unit));
-            f(&bytes)
-        }
+    let narrowed = |len, units: &mut dyn Iterator<Item = u16>| {
+        let mut bytes = Secret::try_zeroed(len)?;
+        (bytes.iter_mut().zip(units)).for_each(|(byte, unit)| *byte = narrow(unit));
+        Some(bytes)
+    };
+    match text {
+        JwkString::FromScript(it) => match it.to_encoded_slice().code_units() {
+            CodeUnits::U8(latin1) => f(latin1),
+            CodeUnits::U16(utf16) => f(&narrowed(utf16.len(), &mut utf16.iter().copied())?),
+        },
+        JwkString::Unwrapped(it) => match it.latin1() {
+            Some(latin1) => f(latin1),
+            None => f(&narrowed(it.code_units().count(), &mut it.code_units())?),
+        },
     }
 }
 
@@ -168,7 +192,7 @@ fn decode_base64url(padded: &[u8]) -> Option<Secret> {
 }
 
 /// If not, the member is left out.
-pub fn is_encodable(bytes: &[u8]) -> bool {
+pub(crate) fn is_encodable(bytes: &[u8]) -> bool {
     !bytes.is_empty() && (bytes.len() * 4).div_ceil(3) <= crate::max_output_len()
 }
 
@@ -240,7 +264,7 @@ impl ImportedJwk {
     pub(crate) fn check(
         &self,
         kty: &str,
-        required: &[&Option<WTFString>],
+        required: &[&Option<JwkString>],
         attributes: Attributes,
     ) -> Result<()> {
         Data.unless(self.kty.is_absent_or(kty), "Invalid JWK \"kty\" Parameter")?;

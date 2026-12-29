@@ -193,7 +193,7 @@ impl JobContext for Pending {
             let Some(cx) = promise.and_then(|it| cx.in_realm_of(it)) else {
                 return Ok(());
             };
-            // The import of a JWK can call getters. The caller may be disposed, or `bun test --isolate` done with the realm.
+            // The conversion of a JWK can throw. The caller may be disposed, or `bun test --isolate` done with the realm.
             if this.caller.is_stopped()
                 || WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden()
             {

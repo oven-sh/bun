@@ -218,14 +218,28 @@ impl<'a> Dictionary<'a> {
             .ok_or_else(|| self.missing(&cx.heap, member, T::NAME))
     }
 
-    #[cold]
     pub(super) fn missing(self, heap: &JsHeap<'a>, member: Member, expected: &str) -> Error<'a> {
-        let (name, (_, [member])) = (self.name, Member::SPELLINGS[member as usize]);
-        let message = format_args!(
-            "Member {name}.{member} is required and must be an instance of {expected}"
-        );
-        heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
+        missing_member(heap, self.name, member, expected)
     }
+}
+
+pub(super) fn name_of(member: Member) -> &'static str {
+    let (_, [name]) = Member::SPELLINGS[member as usize];
+    name
+}
+
+#[cold]
+pub(super) fn missing_member<'a>(
+    heap: &JsHeap<'a>,
+    dictionary: &str,
+    member: Member,
+    expected: &str,
+) -> Error<'a> {
+    let member = name_of(member);
+    let message = format_args!(
+        "Member {dictionary}.{member} is required and must be an instance of {expected}"
+    );
+    heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
 }
 
 fn bit_of(usage: KeyUsage) -> Usages {

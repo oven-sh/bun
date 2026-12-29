@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f31620d52db027641a05865e1ec4c842322e3d5612c0b069dd9cdf1e53b4b40f.
+// Written against that file with the SHA-256 f31b7d1f26c62260f4ed49d0464617d01f5ff9ba586a59044f2f421e5389da2e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -418,7 +418,8 @@ const kStaticNet = Symbol.for("::bunStaticNet::");
 const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
 // As in net.ts.
 function staticNetOf(stream: any) {
-  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  const found = isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  return found?.key === kStaticNet ? found : undefined;
 }
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 let addAbortListener: typeof import("internal/abort_listener").default.addAbortListener | undefined; // lazy internal/abort_listener

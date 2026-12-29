@@ -500,9 +500,12 @@ function isWrappableStream(stream) {
 function isNotConnected(socket) {
   return socket.pending || socket.destroyed;
 }
-// Other programs are not asked: a Proxy around a stream may have an answer for every key.
+let knownStaticNet;
+// A Proxy around a stream may have an answer for every key. So other programs are not asked, and the real answer names its key.
 function staticNetOf(stream) {
-  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  const found = isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  if (found === undefined || found === knownStaticNet) return found;
+  return found?.key === kStaticNet ? (knownStaticNet = found) : staticNetOf(Object.getPrototypeOf(stream));
 }
 // Of this module or of the static tier.
 function isNetSocket(stream) {

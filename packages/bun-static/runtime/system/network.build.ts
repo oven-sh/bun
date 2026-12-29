@@ -96,6 +96,7 @@ const notesErrorsOfHttp2: Patch[] = [
 ];
 /** See kStaticNet in net.ts and http2.ts. */
 const FOR_TLS = `{
+  key: Symbol.for("::bunStaticNet::"),
   kclosed,
   kReadError,
   kSessionAccepted,

@@ -17,13 +17,20 @@ test.concurrent.each(names)("%s", async name => {
 test.concurrent("the names of an anonymous default export are not its private symbol", async () => {
   using dir = tempDir("threads-default-export", {
     "anonymous.mjs": `export default () => [new Error().stack];`,
+    "tail-call.mjs": `export default f => f();`,
     "main.mjs": `
       import { describe } from "bun:jsc";
       import { mock } from "bun:test";
       import anonymous from "./anonymous.mjs";
+      import tailCall from "./tail-call.mjs";
       Error.prepareStackTrace = (_, frames) => frames[0].getFunctionName();
-      for (const name of [anonymous()[0], mock(anonymous).name])
-        console.log(typeof name, describe(name).includes("(symbol)"));`,
+      const names = [anonymous()[0], mock(anonymous).name];
+      try {
+        tailCall(1);
+      } catch (error) {
+        names.push(error.stack);
+      }
+      for (const name of names) console.log(typeof name, name.length > 0 && name === names[1], describe(name).includes("(symbol)"));`,
   });
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--useJSThreads", "main.mjs"],
@@ -32,5 +39,5 @@ test.concurrent("the names of an anonymous default export are not its private sy
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "string false\nstring false\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "string true false\n".repeat(3), stderr: "", exitCode: 0 });
 });

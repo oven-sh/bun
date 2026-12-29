@@ -394,6 +394,7 @@ impl Pool {
         if let Some(index) = self.find::<AS>(writer, hash, |it, writer| it.is(writer, text)) {
             return index;
         }
+        writer.has_failed |= !format::is_inline(format::text_header(text));
         if let Some(units) = narrow() {
             let (index, header) =
                 self.add::<AS>(writer, units.len() as u32 | format::IS_8BIT, hash);

@@ -725,7 +725,7 @@ impl Writer {
 #[inline]
 pub(super) fn text_header(text: Text<'_>) -> u32 {
     let byte_length = text.bytes.len();
-    // No string is longer than `i32::MAX` characters, and none whose length looks like a marker fits.
+    // No string is longer than `i32::MAX` characters. The reader takes no header that is not `is_inline`.
     match text.encoding {
         TextEncoding::Latin1 => byte_length as u32 | IS_8BIT,
         TextEncoding::Utf16 => (byte_length / 2) as u32,

@@ -17,6 +17,12 @@ function side() {
     bytes: () => new Uint8Array(2e6),
     json: n => JSON.stringify([String(n).padEnd(60_000)]),
     work: () => JSON.stringify(Array.from({ length: 5000 }, (_, n) => ({ n, key: "k" + n }))).length,
+    sum(count) {
+      let sum = "";
+      for (const piece = text(1); count--;) sum += piece;
+      return sum;
+    },
+    pair: n => n + text(10, n) + text(10, n + 1),
     keep: text => kept.push(text),
     at: n => kept[n],
     isUniform: () => !/[^a]/.test(kept[0]),
@@ -91,6 +97,14 @@ const cases = {
     const full = timeOf(3, () => Bun.gc(true)) / 3;
     const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
     return [texts < 100 * full];
+  },
+  sumFitsOnce: () => [program.read(engine.sum(600))],
+  tooManySums() {
+    try {
+      for (let n = 0; ; n++) program.keep(engine.pair(n));
+    } catch (error) {
+      return (program.drop(), [error.name]);
+    }
   },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),

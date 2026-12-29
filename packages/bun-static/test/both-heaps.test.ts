@@ -59,6 +59,8 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("the first long text in a small heap is only copied once", "sameText", [true]);
     check("short-lived texts need few full collections of a full heap", "youngTexts", [true]);
     check("a slice crosses although its copy would not fit", "sliceFitsOnce", [96]);
+    check("and so does a sum", "sumFitsOnce", [96]);
+    check("a sum that does not even fit once throws", "tooManySums", ["RangeError"]);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
   });

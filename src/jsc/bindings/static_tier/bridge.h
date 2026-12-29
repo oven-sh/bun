@@ -1032,8 +1032,8 @@ INLINE B takes_address(JSValue x) {
 
 // From the program
 
-// Whether a limit leaves no room for a copy of a long string.
-INLINE B fits_only_once(u64 bytes) { return UNLIKELY(lean.is_on) && bytes >= (STRESSING ? 2 : 256) << 10 && would_exhaust_limit(bytes); }
+// Whether a limit leaves no room for so many more copies of a long string.
+INLINE B fits_only_once(u64 bytes, u64 copies = 1) { return UNLIKELY(lean.is_on) && bytes >= (STRESSING ? 2 : 256) << 10 && would_exhaust_limit(copies * bytes); }
 struct Message {
   u64 from { BRIDGE.start }, at { from }, end { BRIDGE.start = BRIDGE.outgoing.size() };
   ~Message() {
@@ -1328,27 +1328,34 @@ static P known_key(const String& text) {
   return nullptr;
 }
 // The same text may cross any number of times, and be kept each time. See "shared_text" in json_tokens.h.
-static P shared_long_text(const String& text) {
+// It is either a whole string of the engine, or a copy that has just been made of some pieces.
+static P shared_long_text(StringView text, StringImpl* whole, P copy) {
   NO_ROOT u64 misses;
-  if (!is_worth_a_look(misses)) return nullptr;
-  u32 hash = hash_of_samples(characters_of(text), text.sizeInBytes());
+  if (!is_worth_a_look(misses)) return copy;
+  u32 hash = hash_of_samples((P)text.rawCharacters(), text.sizeInBytes());
   // Two that take turns must not evict each other.
   auto pair = [&] { return std::span(recent_texts + (hash % std::size(recent_texts) & -2), 2); };
   auto find = [&]() -> P {
     for (auto& recent : pair())
-      if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit() && !is_rope(s) && !memcmp(DATA(s), characters_of(text), text.sizeInBytes())) return s;
+      if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit() && !is_rope(s) && !memcmp(DATA(s), text.rawCharacters(), text.sizeInBytes())) return s;
     return nullptr;
   };
   P s = find();
   // Many have the same samples.
-  if (!s && pair()[0].hash == hash && pair()[1].hash == hash && text.length() <= HUGE_TEXT) hash = text.impl()->hash(), s = find();
+  if (!s && pair()[0].hash == hash && pair()[1].hash == hash && text.length() <= HUGE_TEXT) hash = whole ? whole->hash() : text.hash(), s = find();
   if (s) return misses = 0, s;
-  s = str_of(text);
+  s = copy ?: str_of(text);
   return pair()[1] = pair()[0], pair()[0] = { P_R(s), hash }, has_recent_texts = true, s;
 }
-// Or null. The collections of a small heap are too short to look at the recent texts.
+// The collections of a small heap are too short to look at the recent texts.
+INLINE B shares_long_texts(u64 coming) { return STRESSING || program.inspects || state.used_pages * PAGE + coming > 8 << 20; }
+static P shared_copy(P s) {
+  if (LEN(s) <= MAX_COPIED || !shares_long_texts(0)) return s;
+  return shared_long_text(IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)), nullptr, s);
+}
+// Or null.
 OUTLINE P long_without_copy(const String& text, JSC::JSString* cell) {
-  auto shared = [&] { return STRESSING || program.inspects || state.used_pages * PAGE + text.sizeInBytes() > 8 << 20 ? shared_long_text(text) : nullptr; };
+  auto shared = [&] { return shares_long_texts(text.sizeInBytes()) ? shared_long_text(text, text.impl(), nullptr) : nullptr; };
   if (text.length() < 1024) return shared();
   if (P s = original_of_long(text.impl())) return s;
   // Nothing keeps the result yet, so malloc must not collect.
@@ -1445,12 +1452,30 @@ static B is_tree(JSValue);
 static JSValue text_of_data(JSObject*, JSValue ancestor, JSValue gap, const String& indent), text_of_elements(JSObject*, JSValue ancestor, JSValue gap, const String& indent, u32 from, u32 to);
 // Otherwise the program may have an object of its own for it.
 INLINE B crosses_as_handle(JSObject* o) { return !static_id(o).isNumber() && BRIDGE.hosts.id_of(o) >= 0 && !may_be_unnamed(o); }
+// Where a limit leaves no room for a flat copy in the engine too. Otherwise it makes that room, and returns false.
+RARE B puts_pieces(JSC::JSRopeString* rope) {
+  u64 wide = !rope->is8Bit(), bytes = (u64)rope->length() << wide, at = 0, count = 0;
+  if (!fits_only_once(bytes, 2)) {
+    if (rope->length() >= 1 << 18) makes_room_beside_heap(bytes);
+    return false;
+  }
+  P s = str_new(rope->length(), wide);
+  for (JSC::JSRopeString::LeafIterator leaves(rope); !leaves.isAtEnd(); count++) {
+    StringView leaf = leaves.next();
+    wide ? leaf.getCharacters(std::span((char16_t*)DATA(s) + at, leaf.length())) : leaf.getCharacters(std::span((Latin1Character*)DATA(s) + at, leaf.length()));
+    at += leaf.length();
+  }
+  put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, shared_copy(s) });
+  // With so many pieces it would pay the next time, if it fits after all.
+  if (count > at / 256 && makes_room_beside_heap(bytes)) (void)rope->tryGetValue();
+  return true;
+}
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
   if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && may_be_common(s->length(), !s->is8Bit())) {
     flatten_in_common(s->asRope());
-    if (UNLIKELY(lean.is_on) && s->isNonSubstringRope() && s->length() >= 1 << 18) makes_room_beside_heap((u64)s->length() << !s->is8Bit());
+    if (UNLIKELY(lean.is_on) && s->isNonSubstringRope() && puts_pieces(s->asRope())) return;
   }
   if (JSObject* o = x.getObject()) {
     if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x);

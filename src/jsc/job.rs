@@ -385,6 +385,7 @@ struct Pooled<S, R> {
     /// Moved out when the pool picks the job up, and back in by
     /// [`Running::suspend`]. `None` when the job returns to the JS thread.
     next_turn: Option<(Ticket, Option<R>)>,
+    of_thread_vm: Option<std::sync::Arc<crate::js_threads::runner::JobsOfThreadVm>>,
     task: WorkPoolTask,
 }
 
@@ -434,6 +435,10 @@ impl<C: OwnedJob> Job<C> {
             pooled: Pooled {
                 shared: Default::default(),
                 next_turn: Some((cx.vm().ticket(), None)),
+                // Only teardown ends one that is cancellable.
+                of_thread_vm: (cx.vm().jobs_of_thread_vm.get())
+                    .filter(|_| !C::Shared::CANCELLABLE)
+                    .cloned(),
                 task: WorkPoolTask {
                     node: Default::default(),
                     callback: Self::run_on_pool,
@@ -467,7 +472,7 @@ impl<C: OwnedJob> Job<C> {
             ticket,
         };
         match resume {
-            None if !C::SHOULD_RUN_DURING_TEARDOWN && job.ticket.cancelled() => job.finish(),
+            None if !C::SHOULD_RUN_DURING_TEARDOWN && job.is_unwanted() => job.finish(),
             None => C::run(job),
             Some(with) => C::resume(job, with),
         }
@@ -532,6 +537,16 @@ impl<C: OwnedJob> Running<C> {
         // SAFETY: see `Unfinished`. No thread borrows `shared` mutably.
         unsafe { &(*self.job.0).pooled.shared }
     }
+    /// If so, its completion does not run either.
+    #[inline]
+    fn is_unwanted(&self) -> bool {
+        // SAFETY: see `Unfinished`.
+        let jobs = unsafe { (*self.job.0).pooled.of_thread_vm.as_ref() };
+        self.ticket.cancelled()
+            || (!C::OUTLIVES_SCRIPT
+                && jobs
+                    .is_some_and(|it| it.are_unwanted.load(core::sync::atomic::Ordering::Acquire)))
+    }
     /// The ticket stays in the job, so the VM waits for it.
     #[inline]
     pub fn suspend(self, with: C::Resume) -> Suspended<C::Shared, C::Resume> {
@@ -549,6 +564,8 @@ impl<C: OwnedJob> Running<C> {
     /// thread may free the job the moment it is queued) and is dropped here.
     pub fn finish(self) {
         let job = self.job.hand_on();
+        // SAFETY: see `Unfinished`.
+        unsafe { (*job).pooled.of_thread_vm = None };
         let task = Task::new::<FinishedJob>(FinishedJob(job.cast()));
         // SAFETY: nothing else touches the node of a job that is not finished, and `task` owns the job.
         let node = unsafe { ConcurrentTask::in_place(&raw mut (*job).concurrent_task, task) };

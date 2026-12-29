@@ -8,7 +8,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use bun_collections::HiveArrayFallback;
@@ -93,6 +93,7 @@ unsafe extern "C" {
 pub struct Group {
     root: Root,
     root_handle: VmHandle,
+    thread_vms: Guarded<Vec<(VmHandle, Weak<JobsOfThreadVm>)>>,
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
     root_outlives_errors: bool,
@@ -128,6 +129,13 @@ pub struct Group {
     unrefd_waits_begun: AtomicU64,
     unrefd_waits_ended: AtomicU64,
     wakers_of_heirs: Arc<()>,
+}
+
+/// The VM has one reference, and each job that an exit has to wait for another.
+#[derive(Default)]
+pub(crate) struct JobsOfThreadVm {
+    /// Released after the VM is stopped.
+    pub(crate) are_unwanted: AtomicBool,
 }
 
 struct SharedError {
@@ -172,6 +180,7 @@ impl Group {
         Self {
             root: Root(NonNull::from(root)),
             root_handle: root.handle(),
+            thread_vms: Guarded::new(Vec::new()),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
             root_runs_no_compiled_program: bun_core::runs_no_compiled_program(),
@@ -394,6 +403,28 @@ impl VirtualMachine {
             Bun__JSThreads__terminate(self.jsc_vm());
             self.send_last_messages_of_threads();
         }
+    }
+
+    /// After that. False if one is still busy after a second: it may be blocked on something that only teardown closes.
+    pub(crate) fn try_wait_for_js_threads(&self) -> bool {
+        let Some(group) = self.js_thread_group() else {
+            return true;
+        };
+        for (handle, jobs) in group.thread_vms.lock().iter() {
+            // A task for an idle VM starts another Thread.
+            handle.stop();
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.are_unwanted.store(true, Ordering::Release);
+            }
+        }
+        Bun__JSThreads__terminate(self.jsc_vm());
+        let are_done = wait_until(Duration::from_secs(1), &|| {
+            !Bun__JSThreads__areTerminating(self.jsc_vm())
+                && (group.thread_vms.lock().iter()).all(|(_, jobs)| jobs.strong_count() <= 1)
+        });
+        // `strong_count` is relaxed.
+        fence(Ordering::Acquire);
+        are_done
     }
 
     /// Before an exit, where no task would get to them. See `JSC::DeferredErrors`.
@@ -979,6 +1010,10 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
 pub fn did_create_vm(vm: &VirtualMachine) {
+    if let Some(group) = vm.js_thread_group() {
+        let jobs = Arc::downgrade(vm.jobs_of_thread_vm.get_or_init(Arc::default));
+        group.thread_vms.lock().push((vm.handle(), jobs));
+    }
     // Outside of its event loop the VM counts as entered, so that a Thread's function needs no scope.
     vm.event_loop().enter();
     vm.is_idle_js_thread.store(true, Ordering::Release);

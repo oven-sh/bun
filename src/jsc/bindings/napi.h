@@ -34,6 +34,7 @@
 extern "C" bool Bun__thisThreadHasVM();
 extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
+extern "C" void Bun__napi_threadsafe_function_stall(void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
 extern "C" void Bun__crashHandler(FfiSlice<char> message);
@@ -320,6 +321,14 @@ public:
     {
         WTF::Locker locker { m_threadSafeFunctionsLock };
         m_threadSafeFunctions.remove(tsfn);
+    }
+
+    void stallThreadSafeFunctions()
+    {
+        WTF::Locker locker { m_threadSafeFunctionsLock };
+        for (void* tsfn : m_threadSafeFunctions) {
+            Bun__napi_threadsafe_function_stall(tsfn);
+        }
     }
 
     void abortThreadSafeFunctions()

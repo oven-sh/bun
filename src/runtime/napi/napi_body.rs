@@ -2505,12 +2505,18 @@ unsafe extern "C" {
 unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
     unsafe extern "C" {
         fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
+        fn NapiEnv__stallThreadSafeFunctions(env: *mut c_void);
     }
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
+    if bun_core::js_threads::enabled() {
+        let env = env.as_mut_ptr().cast::<c_void>();
+        // SAFETY: fn contract.
+        unsafe { rare_data.push_hook_before_late_cleanup(env, NapiEnv__stallThreadSafeFunctions) };
+    }
 }
 
 /// # Safety
@@ -2663,6 +2669,8 @@ struct TsfnShared {
     queue: TsfnQueue,
     thread_count: usize,
     closing: ClosingState,
+    /// The VM is exiting and waits for its Threads, so a full queue stays full.
+    is_stalled: bool,
     /// The reference that a dispatch runs on. `None` while one is queued or running.
     dispatch_ref: Option<Arc<ThreadSafeFunction>>,
     /// The reference that the addon's `thread_count` references stand for.
@@ -2976,10 +2984,10 @@ impl ThreadSafeFunction {
         block: bool,
     ) -> NapiStatus {
         if block {
-            while self.is_blocked(shared) && !shared.is_closing() {
+            while self.is_blocked(shared) && !shared.is_closing() && !shared.is_stalled {
                 self.blocking_condvar.wait_guarded(shared);
             }
-        } else if self.is_blocked(shared) && !shared.is_closing() {
+        } else if self.is_blocked(shared) && !shared.is_closing() && !shared.is_stalled {
             // A closing threadsafe function reports napi_closing even with a full
             // queue (node's `Push` skips the queue-full check unless it is open),
             // so the caller's reference is still consumed and it can finalize.
@@ -2987,7 +2995,7 @@ impl ThreadSafeFunction {
             return NapiStatus::queue_full;
         }
 
-        if shared.is_closing() {
+        if shared.is_closing() || (shared.is_stalled && self.is_blocked(shared)) {
             // `env_teardown` sets `closing` under this same lock, so an env that
             // dies while we wait above lands here, never below.
             if shared.thread_count == 0 {
@@ -3181,6 +3189,13 @@ unsafe extern "C" fn Bun__napi_threadsafe_function_env_teardown(
     unsafe { Arc::from_raw(tsfn) }.env_teardown(env);
 }
 
+/// Ahead of `env_teardown`, without calling the addon. A Thread can be waiting for what a blocked producer holds.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__napi_threadsafe_function_stall(tsfn: &ThreadSafeFunction) {
+    tsfn.shared.lock().is_stalled = true;
+    tsfn.blocking_condvar.broadcast();
+}
+
 /// # Safety
 /// On this thread, `call_js_cb` takes `context` and each item that the addon queues,
 /// and `thread_finalize_cb` takes `thread_finalize_data` and `context`.
@@ -3228,6 +3243,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
             queue: TsfnQueue::init(),
             thread_count: initial_thread_count,
             closing: ClosingState::NotClosing,
+            is_stalled: false,
             dispatch_ref: None,
             threads_ref: None,
             requested_ref: None,

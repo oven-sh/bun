@@ -164,6 +164,7 @@ pub struct RareData {
     pub(crate) cleanup_hooks: JsCell<Vec<CleanupHook>>,
     /// Joins `cleanup_hooks` once `VirtualMachine::teardown` has everything back from other threads.
     pub(crate) cleanup_hooks_after_teardown_wait: Cell<Vec<CleanupHook>>,
+    pub(crate) hooks_before_late_cleanup: Cell<Vec<CleanupHook>>,
 
     #[cfg(not(windows))]
     pub(crate) file_polls: OnceCell<Box<FilePollStore>>,
@@ -241,6 +242,7 @@ impl RareData {
             hot_map: OnceCell::new(),
             cleanup_hooks: JsCell::new(Vec::new()),
             cleanup_hooks_after_teardown_wait: Cell::new(Vec::new()),
+            hooks_before_late_cleanup: Cell::new(Vec::new()),
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
             spawn_ipc_group: SocketGroup::default(),
@@ -787,6 +789,19 @@ impl RareData {
         func: CleanupHookFunction,
     ) {
         self.cleanup_hooks_after_teardown_wait
+            .extend_from_slice(&[CleanupHook { ctx, func }]);
+    }
+
+    /// Runs only if the cleanup hooks have to wait for busy Threads, before that wait.
+    ///
+    /// # Safety
+    /// `func` takes `ctx` until the cleanup hooks run.
+    pub unsafe fn push_hook_before_late_cleanup(
+        &self,
+        ctx: *mut c_void,
+        func: CleanupHookFunction,
+    ) {
+        self.hooks_before_late_cleanup
             .extend_from_slice(&[CleanupHook { ctx, func }]);
     }
 

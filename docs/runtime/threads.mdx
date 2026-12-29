@@ -1042,6 +1042,8 @@ On macOS, once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extensi
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
+Threads can use a buffer whose memory an addon owns, so an addon's cleanup hooks and finalizers don't run at an exit until every thread has stopped. A `Worker` waits for as long as that takes, so don't rely on a hook to end a thread's native call. The process waits for one second, then exits without running them, as `process.exit()` does.
+
 The main thread can still load an addon that another thread was refused. But a module that fails during an `import` keeps its error for every thread, so import a package that loads an addon on the main thread first.
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores. There are two exceptions: a call that takes or returns a JavaScript value can run on another native thread, with another `errno`, and it holds up other threads. So can a call that is given a `WebAssembly.Memory` that isn't shared, typically once more than 8 memories exist.

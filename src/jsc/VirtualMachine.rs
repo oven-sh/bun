@@ -120,7 +120,7 @@ pub struct InitOptions {
 enum Lifecycle {
     Running,
     ShuttingDown,
-    /// `on_exit()` is past `RareData::cleanup_hooks`, run or not
+    /// `on_exit()`, or with a busy Thread `teardown()`, is past `RareData::cleanup_hooks`, run or not
     /// (`exit_tears_down_napi_envs`). The list is never walked again, so a hook
     /// pushed after this (a finalizer deferred from the final collection) would only leak.
     CleanedUp,
@@ -404,6 +404,8 @@ pub struct VirtualMachine {
     pub(crate) abort_backlogs: crate::webcore::AbortBacklogs,
     pub(crate) followed_signals: crate::webcore::FollowedSignals,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
+    pub(crate) jobs_of_thread_vm:
+        OnceCell<std::sync::Arc<crate::js_threads::runner::JobsOfThreadVm>>,
     pub(crate) realm_settings_version: Cell<u32>,
     pub(crate) loader_settings_version: Cell<u32>,
     /// Workers created on this thread and not yet released by it. Parent-thread
@@ -2109,10 +2111,14 @@ impl VirtualMachine {
             uws::Loop::get().drain_quic_if_necessary();
         }
 
-        if self.exit_tears_down_napi_envs() {
+        // Any hook or finalizer can free a buffer that a Thread is using. If one stays busy they are left to
+        // `teardown`, so an ordinary exit of the main thread never runs them.
+        if !self.exit_tears_down_napi_envs() || !self.has_cleanup_hooks() {
+            self.lifecycle.set(Lifecycle::CleanedUp);
+        } else if self.try_wait_for_js_threads() {
             self.run_cleanup_hooks();
+            self.lifecycle.set(Lifecycle::CleanedUp);
         }
-        self.lifecycle.set(Lifecycle::CleanedUp);
 
         // Persist the Node compile cache (NODE_COMPILE_CACHE /
         // module.enableCompileCache()) after user exit handlers ran.
@@ -2132,6 +2138,10 @@ impl VirtualMachine {
         !self.is_main_thread()
             || !self.exit_handler.requested.get()
             || self.should_destruct_main_thread_on_exit()
+    }
+
+    fn has_cleanup_hooks(&self) -> bool {
+        (self.rare_data.get()).is_some_and(|rare| !rare.cleanup_hooks.get().is_empty())
     }
 
     /// Drains `RareData::cleanup_hooks`, repeating while the hooks push more (an env's
@@ -2231,7 +2241,8 @@ impl VirtualMachine {
     ///     everything registered as stoppable closed natively (servers,
     ///     listeners, sockets, watchers, subprocess/pipe/tty handles, in-flight
     ///     fetch/S3/Bun.build aborted or cancelled), socket groups and the DNS
-    ///     channel closed; the realm's `Thread`s go through A and B.
+    ///     channel closed; the realm's `Thread`s go through A and B. If one was
+    ///     busy at `on_exit`, the addons' envs are only cleaned up after that.
     ///  B. release — OS-level cron calls, memory pressure watch,
     ///     user and GC-controller timers cancelled; child
     ///     workers joined; this VM's sqlite connections closed; **the wait**:
@@ -2277,7 +2288,15 @@ impl VirtualMachine {
         }
         // After the sweeps, since a thread can be blocked on something that they close.
         if kind != Teardown::JsThread && self.js_thread_group().is_some() {
+            if !self.has_run_cleanup_hooks() {
+                for hook in self.rare_data().hooks_before_late_cleanup.take() {
+                    // SAFETY: `push_hook_before_late_cleanup`'s contract.
+                    unsafe { (hook.func)(hook.ctx) };
+                }
+            }
             self.shut_down_js_threads();
+            self.run_cleanup_hooks();
+            self.lifecycle.set(Lifecycle::CleanedUp);
             // Again, for the modules that they loaded meanwhile.
             self.forbid_script();
         }
@@ -3129,6 +3148,7 @@ impl VirtualMachine {
             abort_backlogs: Default::default(),
             followed_signals: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
+            jobs_of_thread_vm: OnceCell::new(),
             realm_settings_version: Cell::new(0),
             loader_settings_version: Cell::new(0),
             child_workers: JsCell::default(),

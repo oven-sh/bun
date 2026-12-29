@@ -1411,6 +1411,149 @@ describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name
   },
 );
 
+describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "an addon's buffer that a Thread uses during an exit",
+  () => {
+    let addon: string;
+    beforeAll(() => {
+      using dir = tempDir("threads-host-buffer", {
+        "buffer.c": String.raw`
+          #define NAPI_EXPERIMENTAL
+          #include <errno.h>
+          #include <netinet/in.h>
+          #include <node_api.h>
+          #include <stdatomic.h>
+          #include <stdio.h>
+          #include <sys/socket.h>
+          #include <unistd.h>
+          static char bytes[64];
+          static atomic_int in_use;
+          static napi_threadsafe_function function;
+          static void say(void* what) { dprintf(1, "%s%s\n", (char*)what, in_use ? " while in use" : ""); }
+          // Byte 1 tells that it has begun. Byte 2 keeps it going, for something that must not happen meanwhile.
+          static void hook(void* what) { say(what); bytes[1] = 1; usleep(bytes[2] * 1000); }
+          static void async_hook(napi_async_cleanup_hook_handle handle, void* what) { say(what); napi_remove_async_cleanup_hook(handle); }
+          static void finalize(napi_env env, void* data, void* what) { say(what); }
+          static void finalize_basic(node_api_basic_env env, void* data, void* what) { say(what); }
+          static void finalize_buffer(node_api_basic_env env, void* data, void* what) {
+            say(what);
+            node_api_post_finalizer(env, finalize, 0, "posted");
+          }
+          static void call(napi_env env, napi_value function, void* context, void* data) {}
+          int is_in_use(void) { return in_use; }
+          void use_until_refused(void* buffer, int port) {
+            for (in_use = 1; napi_call_threadsafe_function(function, 0, napi_tsfn_blocking) == napi_ok;) {}
+            in_use = 0;
+          }
+          // Nothing tells that the exit has begun to wait. It is called again until the Thread is terminated.
+          void use_briefly(void* buffer, int port) { in_use = 1; usleep(50000); in_use = 0; }
+          // Until the peer closes, which only the teardown of its VM does.
+          void use_until_closed(void* buffer, int port) {
+            struct sockaddr_in peer = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = { htonl(INADDR_LOOPBACK) } };
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            connect(fd, (struct sockaddr*)&peer, sizeof peer);
+            in_use = 1;
+            while (read(fd, buffer, 1) < 0 && errno == EINTR) {}
+            in_use = 0;
+            close(fd);
+          }
+          NAPI_MODULE_INIT() {
+            napi_value name;
+            napi_add_async_cleanup_hook(env, async_hook, "async hook", 0);
+            napi_add_env_cleanup_hook(env, hook, "hook");
+            napi_set_instance_data(env, bytes, finalize, "instance data");
+            napi_create_string_utf8(env, "name", NAPI_AUTO_LENGTH, &name);
+            napi_create_threadsafe_function(env, 0, 0, name, 1, 1, 0, finalize, "function", call, &function);
+            napi_unref_threadsafe_function(env, function);
+            napi_create_external_buffer(env, sizeof bytes, bytes, finalize_buffer, "buffer", &exports);
+            napi_wrap(env, exports, bytes, finalize_basic, "wrap", 0);
+            return exports;
+          }`,
+      });
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      addon = compileFixture(join(String(dir), "buffer.c"), { flags });
+    });
+
+    const prelude = (use: string) => `
+      const path = ${JSON.stringify(addon)}, { dlopen } = require("bun:ffi"), { promise, resolve } = Promise.withResolvers();
+      process.dlopen(globalThis.addon = { exports: {} }, path);
+      const { is_in_use } = dlopen(path, { is_in_use: { returns: "int" } }).symbols;
+      const { port } = globalThis.server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      server.unref();
+      new Thread(async () => {
+        await promise;
+        for (const { symbols } = dlopen(path, { ${use}: { args: ["ptr", "int"] } }); ; ) symbols.${use}(addon.exports, port);
+      });
+      function start() {
+        for (resolve(); !is_in_use(); ) Bun.sleepSync(1);
+      }`;
+    const all = ["hook", "async hook", "function", "wrap", "buffer", "instance data", "posted"];
+
+    describe.each(["use_briefly", "use_until_closed", "use_until_refused"])("%s", use => {
+      test.each(["parentPort.postMessage(0)", "process.exit()", "throw 0"])(
+        "in a Worker that ends with %s",
+        async end => {
+          const main = `
+          const worker = new (require("worker_threads").Worker)("./worker.js");
+          worker.on("message", () => worker.terminate()).on("error", error => error === 0 || console.error(error));`;
+          const files = {
+            "worker.js": `const { parentPort } = require("worker_threads"); ${prelude(use)} start(); ${end}`,
+          };
+          expect(await run(main, { files })).toEqual({ stdout: all, stderr: "", exitCode: 0 });
+        },
+      );
+    });
+
+    test("a listener that an ended Thread has left does not run during the hooks", async () => {
+      const main = `
+        process.dlopen(globalThis.addon = { exports: {} }, ${JSON.stringify(addon)});
+        addon.exports[2] = 120;
+        await new Thread(() => {
+          (globalThis.signal = AbortSignal.timeout(60)).onabort = () => addon.exports[1] && console.log("too late");
+        }).asyncJoin();`;
+      expect(await run(main)).toEqual({ stdout: all, stderr: "", exitCode: 0 });
+    });
+
+    test("in the REPL, which ends while Threads run", async () => {
+      const args = ["--useJSThreads", "repl", "-e", `require("./main.js"); throw 0`];
+      expect(await run(`${prelude("use_briefly")} start();`, { args })).toMatchObject({ stdout: all, exitCode: 1 });
+    });
+
+    test("what a waiting Thread has open does not keep the hooks from running", async () => {
+      using endless = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ pull: stream => stream.enqueue(new Uint8Array(65536)) })),
+      });
+      const main = `${prelude("use_briefly")}
+        new Thread(async () => {
+          new Worker("./worker.js").unref();
+          globalThis.unread = await fetch("${endless.url}");
+          await promise;
+        });`;
+      const options = {
+        files: { "worker.js": "setInterval(() => {}, 1000)" },
+        env: { BUN_DESTRUCT_VM_ON_EXIT: "0" },
+        exitsWithLiveVM: true,
+      };
+      expect(await run(main, options)).toEqual({ stdout: all, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["use_briefly", "0", all],
+      ["use_until_closed", "0", [""]],
+      ["use_until_closed", "1", all],
+    ])("%s on the main thread, with BUN_DESTRUCT_VM_ON_EXIT=%s", async (use, destructs, stdout) => {
+      const options = { env: { BUN_DESTRUCT_VM_ON_EXIT: destructs }, exitsWithLiveVM: destructs === "0" };
+      expect(await run(`${prelude(use)} process.on("exit", start);`, options)).toEqual({
+        stdout,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  },
+);
+
 test.concurrent(
   "a test environment's process that a thread used first works in the next file of --isolate",
   async () => {

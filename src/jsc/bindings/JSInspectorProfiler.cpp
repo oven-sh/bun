@@ -1,10 +1,8 @@
 #include "root.h"
 #include "helpers.h"
 #include "BunCPUProfiler.h"
-#include "JSDOMOperation.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/VM.h>
-#include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ControlFlowProfiler.h>
 #include <JavaScriptCore/FunctionHasExecutedCache.h>
 #include <JavaScriptCore/HeapIterationScope.h>

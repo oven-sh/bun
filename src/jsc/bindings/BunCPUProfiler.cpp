@@ -5,10 +5,16 @@
 #include "helpers.h"
 #include "BunString.h"
 #include <JavaScriptCore/FrameTracers.h>
+#include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSFunctionWithFields.h>
+#include <JavaScriptCore/JSGlobalObjectFunctions.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSRemoteFunction.h>
+#include <JavaScriptCore/NullGetterFunction.h>
+#include <JavaScriptCore/NullSetterFunction.h>
 #include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/SamplingProfiler.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/JSGlobalObject.h>
@@ -27,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <ranges>
 #include <utility>
 
 extern "C" void Bun__warnThatCPUProfileEndsEarly(uint64_t nanoseconds);
@@ -82,15 +89,27 @@ SampleTimeline RunningCPUProfile::stop()
     return { WTF::move(samples), end };
 }
 
+static bool passesCallsOn(JSC::JSObject* callee)
+{
+    return is<JSC::ProxyObject>(callee) || is<JSC::JSRemoteFunction>(callee);
+}
+
 // V8 shows none of its built-in functions. One that was made with a name is worth a frame.
 static bool isBuiltInWithoutName(JSC::JSObject* callee)
 {
+    // Not what is bound to one: that has a name, and is all there is of a sample whose stack was read too late.
+    if (passesCallsOn(callee))
+        return true;
     while (auto* bound = dynamicDowncast<JSC::JSBoundFunction>(callee))
         callee = bound->targetFunction();
+    if (is<JSC::FunctionPrototype>(callee) || is<JSC::NullGetterFunction>(callee) || is<JSC::NullSetterFunction>(callee))
+        return true;
     auto* function = dynamicDowncast<JSC::JSFunction>(callee);
     if (!function || !function->isHostFunction() || function->isCompiledClosure())
         return false;
     auto* executable = uncheckedDowncast<JSC::NativeExecutable>(function->executable());
+    if (executable->function() == toTagged(JSC::globalFuncThrowTypeErrorArgumentsCalleeAndCaller))
+        return true;
     return executable->name().isEmpty() && (executable->implementationVisibility() != JSC::ImplementationVisibility::Public || function->inherits<JSC::JSFunctionWithFields>());
 }
 
@@ -100,9 +119,23 @@ SampleTimeline::Frames SampleTimeline::framesToShow(const Run& run)
     if (!run.stackTrace)
         return shown;
 
-    for (auto& frame : run.stackTrace->frames) {
+    auto show = [&](JSC::SamplingProfiler::StackFrame& frame) {
         if (!isBuiltInWithoutName(frame.callee))
             shown.append(&frame);
+    };
+    for (auto& frame : run.stackTrace->frames)
+        show(frame);
+    if (auto* frame = run.stackTrace->frameThatLedHere(); frame && shown.isEmpty())
+        show(*frame);
+    if (!shown.isEmpty())
+        return shown;
+
+    // It may be running JavaScript whose stack was read too late, so this is not (program).
+    for (auto& frame : run.stackTrace->frames | std::views::reverse) {
+        if (passesCallsOn(frame.callee)) {
+            shown.append(&frame);
+            break;
+        }
     }
     return shown;
 }
@@ -133,6 +166,15 @@ int SampleTimeline::scriptIdOfCompiledFrame(JSC::SamplingProfiler::StackFrame& f
 {
     JSC::SourceID sourceID = std::get<1>(frame.sourceProviderAndID());
     return sourceID == JSC::internalSourceID ? 0 : static_cast<int>(sourceID);
+}
+
+std::optional<JSC::LineColumn> SampleTimeline::functionStart(JSC::SamplingProfiler::StackFrame& frame)
+{
+    int line = frame.functionStartLine();
+    unsigned column = frame.functionStartColumn();
+    if (line <= 0 || column == std::numeric_limits<unsigned>::max())
+        return std::nullopt;
+    return JSC::LineColumn { static_cast<unsigned>(line), column };
 }
 
 SampleTimeline::SampleTimeline(JSC::SamplingProfiler::Samples&& samples, MonotonicTime end)
@@ -513,13 +555,8 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                     // The definition (not the sample position) is remapped
                     // through the sourcemap callback so callFrame.url and
                     // callFrame.line/column agree on the function's source.
-                    int rawFunctionStartLine = frame.functionStartLine();
-                    unsigned rawFunctionStartColumn = frame.functionStartColumn();
-                    if (rawFunctionStartLine > 0 && rawFunctionStartColumn != std::numeric_limits<unsigned>::max()) {
-                        JSC::LineColumn functionStartLineColumn {
-                            static_cast<unsigned>(rawFunctionStartLine),
-                            rawFunctionStartColumn,
-                        };
+                    if (auto start = SampleTimeline::functionStart(frame)) {
+                        JSC::LineColumn functionStartLineColumn = *start;
                         if (provider) {
 #if USE(BUN_JSC_ADDITIONS)
                             auto& fn = vm.computeLineColumnWithSourcemap();
@@ -579,11 +616,9 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                     url = frame.url();
                     normalizeURL(url);
                     scriptId = SampleTimeline::scriptIdOfCompiledFrame(frame);
-                    int definitionLine = frame.functionStartLine();
-                    unsigned definitionColumn = frame.functionStartColumn();
-                    if (definitionLine > 0 && definitionColumn != std::numeric_limits<unsigned>::max()) {
-                        functionDefLine = definitionLine - 1;
-                        functionDefColumn = definitionColumn > 0 ? static_cast<int>(definitionColumn) - 1 : 0;
+                    if (auto start = SampleTimeline::functionStart(frame)) {
+                        functionDefLine = static_cast<int>(start->line) - 1;
+                        functionDefColumn = start->column > 0 ? static_cast<int>(start->column) - 1 : 0;
                     }
                     if (frame.hasExpressionInfo())
                         sampleLine = static_cast<int>(frame.semanticLocation.lineColumn.line);
@@ -752,8 +787,8 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
                             url = WTF::URL::fileURLWithFileSystemPath(url).string();
                     }
 
-                    if (frame.hasExpressionInfo()) {
-                        JSC::LineColumn sourceMappedLineColumn = frame.semanticLocation.lineColumn;
+                    if (auto position = frame.hasExpressionInfo() ? frame.semanticLocation.lineColumn : SampleTimeline::functionStart(frame)) {
+                        JSC::LineColumn sourceMappedLineColumn = *position;
                         if (provider) {
 #if USE(BUN_JSC_ADDITIONS)
                             auto& fn = vm.computeLineColumnWithSourcemap();
@@ -1063,7 +1098,7 @@ JSC::JSObject* startInspectorCPUProfile(JSC::JSGlobalObject* globalObject, uint3
     });
     auto* stop = add("stop"_s, [profile](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
         auto& vm = JSC::getVM(globalObject);
-        return JSC::JSValue::encode(JSC::jsString(vm, stopCPUProfileAsJSON(vm, WTF::move(*profile))));
+        return JSC::JSValue::encode(JSC::jsString(vm, stopCPUProfileAsJSON(vm, WTF::move(*profile)).releaseImpl()));
     });
     // A function that is sampled may lead to the session. The collection that finds `stop` dead clears the pointer and the samples.
     (*profile)->setOwner(stop);

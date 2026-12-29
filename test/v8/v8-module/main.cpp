@@ -2447,7 +2447,7 @@ static bool log_node_and_callers(const CpuProfileNode *node,
 void stop_cpu_profile_and_log_callers(const FunctionCallbackInfo<Value> &info) {
   Isolate *isolate = info.GetIsolate();
   CpuProfile *profile = idle_test_profiler->Stop(last_profile_id);
-  char name[64] = {0};
+  char name[2048] = {0};
   info[0].As<String>()->WriteUtf8V2(isolate, name, sizeof(name) - 1);
   info.GetReturnValue().Set(Boolean::New(
       isolate, log_node_and_callers(profile->GetTopDownRoot(), name)));
@@ -2465,6 +2465,39 @@ void create_object_with_slow_accessor(const FunctionCallbackInfo<Value> &info) {
       });
   info.GetReturnValue().Set(
       obj_t->NewInstance(isolate->GetCurrentContext()).ToLocalChecked());
+}
+
+// Two instances, a function and its prototype. Without a value, the property
+// is a native accessor that returns its key.
+void create_from_templates_with_property(
+    const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  Local<Context> context = isolate->GetCurrentContext();
+  auto attributes = static_cast<PropertyAttribute>(
+      static_cast<int>(info[1].As<Number>()->Value()));
+  Local<ObjectTemplate> obj_t = ObjectTemplate::New(isolate);
+  Local<FunctionTemplate> fn_t = FunctionTemplate::New(isolate);
+  for (Local<Template> t : {Local<Template>(obj_t), Local<Template>(fn_t),
+                            Local<Template>(fn_t->PrototypeTemplate())}) {
+    if (!info[2]->IsUndefined()) {
+      t->Set(info[0].As<Name>(), info[2], attributes);
+      continue;
+    }
+    t->SetNativeDataProperty(
+        info[0].As<Name>(),
+        [](Local<Name> key, const PropertyCallbackInfo<Value> &info) {
+          info.GetReturnValue().Set(key);
+        },
+        [](Local<Name>, Local<Value>, const PropertyCallbackInfo<void> &) {},
+        Local<Value>(), attributes);
+  }
+  Local<Function> fn = fn_t->GetFunction(context).ToLocalChecked();
+  Local<Value> all[] = {
+      obj_t->NewInstance(context).ToLocalChecked(),
+      obj_t->NewInstance(context).ToLocalChecked(), fn,
+      fn->Get(context, String::NewFromUtf8Literal(isolate, "prototype"))
+          .FromMaybe(Local<Value>(fn))};
+  info.GetReturnValue().Set(Array::New(isolate, all, 4));
 }
 
 void finish_cpu_profile_in_uv_after_work(
@@ -2611,6 +2644,8 @@ void initialize(Local<Object> exports, Local<Value> module,
                   stop_cpu_profile_and_log_callers);
   NODE_SET_METHOD(exports, "create_object_with_slow_accessor",
                   create_object_with_slow_accessor);
+  NODE_SET_METHOD(exports, "create_from_templates_with_property",
+                  create_from_templates_with_property);
   NODE_SET_METHOD(exports, "finish_cpu_profile_in_uv_after_work",
                   finish_cpu_profile_in_uv_after_work);
 

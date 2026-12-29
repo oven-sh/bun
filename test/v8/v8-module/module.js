@@ -345,6 +345,53 @@ module.exports = debugMode => {
       console.log("nothing was made twice:", get === other.get && set === other.set);
     },
 
+    template_property_with_index_as_key() {
+      for (const [name, attributes] of Object.entries({ None: 0, ReadOnly: 1, DontEnum: 2, DontDelete: 4 })) {
+        const results = new Set();
+        for (const key of [5, 2 ** 32 - 2, 2 ** 32 - 1, "key"]) {
+          for (const value of [`${key}`, undefined]) {
+            for (const target of nativeModule.create_from_templates_with_property(`${key}`, attributes, value)) {
+              const read = target[key] === `${key}`;
+              const listed = Object.keys(target).includes(`${key}`);
+              const written = Reflect.set(target, key, "other");
+              const deleted = Reflect.deleteProperty(target, key);
+              results.add(JSON.stringify({ read, listed, written, deleted }));
+            }
+          }
+        }
+        console.log(name, ...results);
+      }
+    },
+
+    template_property_with_key_of_another_type() {
+      const symbol = Symbol("key");
+      for (const isAccessor of [false, true]) {
+        for (const [key, name] of [
+          [5, "5"],
+          [undefined, "undefined"],
+          [{ toString: () => "object" }, "object"],
+          [{ toString: () => symbol }, symbol],
+        ]) {
+          const targets = nativeModule.create_from_templates_with_property(key, 0, isAccessor ? undefined : name);
+          console.log(...targets.map(target => target[name] === name));
+        }
+      }
+    },
+
+    template_property_converts_its_key_once() {
+      for (const value of ["value", undefined]) {
+        let conversions = 0;
+        const counts = { toString: () => ++conversions };
+        const [first, second] = nativeModule.create_from_templates_with_property(counts, 0, value);
+        console.log(Object.keys(first).join(), Object.keys(second).join());
+        try {
+          nativeModule.create_from_templates_with_property(Object.create(null), 0, value);
+        } catch (error) {
+          console.log(error.name);
+        }
+      }
+    },
+
     // Bun only: V8 itself installs a native data property as a data property, so Bun is the one
     // runtime where its getter and setter exist as functions that can be called with any receiver.
     native_accessor_holder_for_weird_receivers() {

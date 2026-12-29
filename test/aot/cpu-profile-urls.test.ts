@@ -3,7 +3,7 @@
 // Runs alone: it counts the samples that a timer takes.
 import { expect } from "bun:test";
 import { readFileSync, rmSync } from "fs";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { cCompiler, without } from "./harness/capabilities";
 import { built, spawned } from "./harness/commands";
@@ -467,7 +467,8 @@ test("what the runtime does for a function without a frame of its own belongs to
         let sum = 0;
         for (let i = 0; i < 10; i++) {
           table.add = function add() { return i + sum; };
-          for (let calls = 0; calls < 300; calls++) sum += table[key("add")]() & 1;
+          // A debug build would spend half of this step in the one collection of its 20,000 closures.
+          for (let calls = 0; calls < ${isDebug ? 3000 : 300}; calls++) sum += table[key("add")]() & 1;
         }
         return sum;
       }
@@ -624,6 +625,91 @@ test("an interpreted function has a frame of its own", async () => {
     const inSteps = between.reduce((sum, count) => sum + count);
     expect(allHits).toSatisfy(() => between.every(count => count > inSteps / 10) && inCallers < inSteps / 40);
   });
+});
+
+test("a call that fails before it begins belongs to the function that makes it", async () => {
+  using dir = tempDir("aot-cpu-profile-failed-call", {
+    "main.ts": `
+      const key = (name: string) => (process.argv.length > 50 ? "" : name);
+      // It takes a while to write it into the message of an error.
+      const number: any = 10n ** BigInt(2000 + process.argv.length);
+      const accessors: any = { get x() { return number; }, set y(value: number) {} };
+      const interpreted = (globalThis as any)[key("Function")]("number", \`
+        return {
+          calls() { for (let i = 0; i < 50; i++) try { number(); } catch {} },
+          makesTailCall() { "use strict"; return number(); },
+        }\`)(number);
+      class Orphan extends (null as any) { constructor() { super(); } }
+      class Subclass extends Promise<void> {}
+      const queues = (queue: () => Promise<unknown>) => async function awaits() {
+        for (let i = 0; i < 50; i++) try { await queue(); } catch {}
+      };
+      const steps = [
+        interpreted.calls,
+        function callsCompiled() { for (let i = 0; i < 50; i++) try { number(); } catch {} },
+        function sets() { for (let i = 0; i < 50; i++) try { accessors.x = i; } catch {} },
+        function gets() { for (let i = 0; i < 5000; i++) accessors.y; },
+        function readsCallee() { for (let i = 0; i < 50; i++) try { arguments.callee; } catch {} },
+        function constructs() { for (let i = 0; i < 50; i++) try { new Orphan(); } catch {} },
+        queues(function plain() { return Promise.resolve().then(function job() { return interpreted.makesTailCall(); }); }),
+        queues(function proxy() { return Promise.resolve().then(new Proxy(function target() { return interpreted.makesTailCall(); }, {})); }),
+        queues(function subclass() { return Subclass.resolve().finally(function cleanup() { return interpreted.makesTailCall(); }); }),
+      ];
+      for (const step of steps) for (const end = Date.now() + 100; Date.now() < end; ) await step();
+      console.log(true);`,
+  });
+  const cwd = String(dir);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
+
+  await checkSamples(cwd, bunEnv, hits => {
+    const hitsIn = (...names: string[]) =>
+      Object.entries(hits).reduce((sum, [call, count]) => sum + (names.includes(call.split(" > ")[1]) ? count : 0), 0);
+    const names = ["calls", "callsCompiled", "sets", "gets", "readsCallee", "Orphan", "job", "target", "cleanup"];
+    const expected = names.map(name => hitsIn(name));
+    expect(hits).toSatisfy(
+      () =>
+        Math.min(...expected) > Math.max(...expected) / 5 &&
+        Math.min(...expected) > 3 * hitsIn("(unknown)", "(host)", ""),
+    );
+  });
+});
+
+test("a built-in function without a frame belongs to the function that returns its result", async () => {
+  using dir = tempDir("aot-cpu-profile-tail-calls", {
+    "main.ts": `
+      const big = 10n ** BigInt(2000 + process.argv.length);
+      const text = Buffer.alloc(200_000, "a").toString("latin1");
+      const list = Array.from({ length: 1000 }, (_, i) => i);
+      const getter = (function () { return Object.getOwnPropertyDescriptor(arguments, "callee")!.get!; })();
+      const table: any = { nested() { return String(big); } };
+      const jobs = [
+        function converts() { return String(big); },
+        function upper() { return text.toUpperCase(); },
+        function joins() { return list.join(); },
+        function keys() { return Object.keys(list); },
+        function calls() { return table[process.argv.length > 50 ? "" : "nested"]().length; },
+        new Proxy(function target() { return getter(); }, {}),
+      ];
+      for (const job of jobs)
+        for (const end = Date.now() + 150; Date.now() < end; )
+          for (let i = 0; i < 5; i++) try { await Promise.resolve().then(job); } catch {}
+      console.log(true);`,
+  });
+  const cwd = String(dir);
+  await buildProgramThatProfilesItself(cwd, "main.ts");
+
+  await checkSamples(
+    cwd,
+    bunEnv,
+    areMostlyIn(
+      ["(root) > converts"],
+      ["(root) > upper"],
+      ["(root) > joins"],
+      ["(root) > keys"],
+      ["calls > nested"],
+      ["(root) > target"],
+    ),
+  );
 });
 
 test("a function of WebAssembly has a frame of its own", async () => {

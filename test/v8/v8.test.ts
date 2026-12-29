@@ -444,6 +444,30 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
       expect(output).toBe(["each is its own holder: true", "nothing was made twice: true"].join("\n"));
     });
 
+    it("a key may be an index", async () => {
+      const output = await checkSameOutput("template_property_with_index_as_key");
+      expect(output.split(/\r?\n/)).toEqual([
+        `None {"read":true,"listed":true,"written":true,"deleted":true}`,
+        `ReadOnly {"read":true,"listed":true,"written":false,"deleted":true}`,
+        `DontEnum {"read":true,"listed":false,"written":true,"deleted":true}`,
+        `DontDelete {"read":true,"listed":true,"written":true,"deleted":false}`,
+      ]);
+    });
+
+    // Node crashes.
+    it.each([
+      ["template_property_with_key_of_another_type", Array(8).fill("true true true true")],
+      ["template_property_converts_its_key_once", ["1 1", "TypeError", "1 1", "TypeError"]],
+    ])("a key may be neither a string nor a symbol: %s", async (testName, expected) => {
+      const output = await runOn(Runtime.bun, BuildMode.release, testName);
+      expect(
+        output
+          .replaceAll(/^\[\w+\].+$/gm, "")
+          .trim()
+          .split(/\r?\n/),
+      ).toEqual(expected);
+    });
+
     // Only Bun exposes a native data property's getter and setter as callable functions, so this
     // cannot be compared against Node: the receiver has to be converted the way a sloppy-mode
     // function would, in particular a bare call through a closure must not hand the accessor the
@@ -607,6 +631,26 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
       ["<symbol>", `Symbol()`],
     ])("has a node for %s, and none for what finally() calls back with", async (name, key) => {
       const output = await checkSameOutput("test_v8_cpu_profiler_callers", `["${name}", ${key}]`);
+      expect(output.match(/(?<=^node->GetFunctionNameStr\(\) = ).*?(?=\r?$)/gm)).toEqual([name, "cleanup", "(root)"]);
+    });
+
+    const fill = (length: number) => Buffer.alloc(length, "x").toString();
+    it.each([
+      ["get", 1024, `get ${fill(1024)}`, `"${fill(1024)}"`],
+      ["get", 1025, `get ${fill(1024)}`, `"${fill(1025)}"`],
+      ["set", 1025, `set ${fill(1024)}`, `"${fill(1025)}"`],
+      ["symbol", 1025, `<symbol ${fill(1024)}>`, `Symbol("${fill(1025)}")`],
+    ])("has 1024 characters in the name of an accessor: %s, %d", async (_, __, name, key) => {
+      const output = await checkSameOutput("test_v8_cpu_profiler_callers", `["${name}", ${key}]`);
+      expect(output.match(/(?<=^node->GetFunctionNameStr\(\) = ).*?(?=\r?$)/gm)).toEqual([name, "cleanup", "(root)"]);
+    });
+    it.each([
+      // Node crashes.
+      ["is a number", "get 5", `5`],
+      // Node cuts it in half.
+      ["has a surrogate pair at the limit", `get ${fill(1023)}`, `"${fill(1023)}\\u{1F600}"`],
+    ])("has a node for an accessor whose key %s", async (_, name, key) => {
+      const output = await runOn(Runtime.bun, BuildMode.release, "test_v8_cpu_profiler_callers", `["${name}", ${key}]`);
       expect(output.match(/(?<=^node->GetFunctionNameStr\(\) = ).*?(?=\r?$)/gm)).toEqual([name, "cleanup", "(root)"]);
     });
 

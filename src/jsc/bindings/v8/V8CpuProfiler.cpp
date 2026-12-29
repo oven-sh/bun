@@ -107,11 +107,9 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
                     url = provider->sourceURL();
                     scriptId = static_cast<int>(provider->asID());
                 }
-                int rawLine = frame.functionStartLine();
-                unsigned rawColumn = frame.functionStartColumn();
                 bool definitionRemapped = false;
-                if (rawLine > 0 && rawColumn != std::numeric_limits<unsigned>::max()) {
-                    JSC::LineColumn lc { static_cast<unsigned>(rawLine), rawColumn };
+                if (auto start = Bun::SampleTimeline::functionStart(frame)) {
+                    JSC::LineColumn lc = *start;
 #if USE(BUN_JSC_ADDITIONS)
                     if (provider) {
                         auto& remap = vm.computeLineColumnWithSourcemap();
@@ -125,11 +123,6 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
                     column = lc.column != std::numeric_limits<unsigned>::max()
                         ? static_cast<int>(lc.column)
                         : CpuProfileNode::kNoColumnNumberInfo;
-                } else {
-                    if (rawLine > 0)
-                        line = rawLine;
-                    if (rawColumn != std::numeric_limits<unsigned>::max())
-                        column = static_cast<int>(rawColumn);
                 }
                 if (frame.hasExpressionInfo()) {
                     JSC::LineColumn sampleLc = frame.semanticLocation.lineColumn;
@@ -151,11 +144,9 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, Bun::RunningC
             } else if (frame.isCompiledFrame()) {
                 url = frame.url();
                 scriptId = Bun::SampleTimeline::scriptIdOfCompiledFrame(frame);
-                int definitionLine = frame.functionStartLine();
-                unsigned definitionColumn = frame.functionStartColumn();
-                if (definitionLine > 0 && definitionColumn != std::numeric_limits<unsigned>::max()) {
-                    line = definitionLine;
-                    column = static_cast<int>(definitionColumn);
+                if (auto start = Bun::SampleTimeline::functionStart(frame)) {
+                    line = static_cast<int>(start->line);
+                    column = static_cast<int>(start->column);
                 }
                 if (frame.hasExpressionInfo())
                     sampleLine = static_cast<int>(frame.semanticLocation.lineColumn.line);

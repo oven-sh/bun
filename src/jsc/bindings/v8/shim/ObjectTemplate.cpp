@@ -86,6 +86,7 @@ void ObjectTemplate::addProperty(JSC::VM& vm, JSC::JSValue name, JSC::JSValue va
     prop.attributes = attributes;
     WTF::Locker locker { cellLock() };
     m_properties.append(WTF::move(prop));
+    vm.writeBarrier(this);
 }
 
 void ObjectTemplate::addAccessor(JSC::VM& vm, JSC::JSValue name, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter, JSC::JSValue data, unsigned attributes)

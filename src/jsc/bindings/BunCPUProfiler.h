@@ -49,6 +49,7 @@ public:
     static ASCIILiteral functionName(ThreadState);
     static WTF::String functionName(JSC::VM&, JSC::SamplingProfiler::StackFrame&);
     static int scriptIdOfCompiledFrame(JSC::SamplingProfiler::StackFrame&);
+    static std::optional<JSC::LineColumn> functionStart(JSC::SamplingProfiler::StackFrame&);
 
     SampleTimeline(JSC::SamplingProfiler::Samples&&, MonotonicTime end);
 

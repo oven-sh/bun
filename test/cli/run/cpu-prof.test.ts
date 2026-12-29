@@ -1,7 +1,18 @@
 // Runs alone: it compares what a timer samples with a clock.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isASAN,
+  isDebug,
+  isGlibc,
+  isLinux,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import { join } from "path";
 
 // Every workload below is time-bounded for 500ms. The sampler is a thread of its own, which on a busy machine runs a few
@@ -807,6 +818,39 @@ describe.concurrent("--cpu-prof", () => {
         `module._compile = function compile() { work(); };
          setImmediate(require.extensions[".js"], module, __filename);`,
       ],
+      [
+        "a Proxy that is called has no frame",
+        ["(root)", "apply"],
+        `setImmediate(new Proxy(function target() {}, { apply() { work(); } }));`,
+      ],
+      [
+        "what is bound to a Proxy has one",
+        ["(root)", "bound target", "apply"],
+        `setImmediate(new Proxy(function target() {}, { apply() { work(); } }).bind().bind());`,
+      ],
+      [
+        "a Proxy that constructs has none",
+        ["(root)", "callback", "construct"],
+        `const proxy = new Proxy(class {}, { construct() { work(); return {}; } });
+         setImmediate(function callback() { new proxy(); });`,
+      ],
+      [
+        "a function that a ShadowRealm wraps has only its own",
+        ["(root)", "callback", "wrapped", "works"],
+        `const wrapped = new ShadowRealm().evaluate("(function wrapped(works) { works(); })");
+         setImmediate(function callback() { wrapped(function works() { work(); }); });`,
+      ],
+      [
+        "a mock without a name has one",
+        ["(root)", "(host)", ""],
+        `import { mock } from "bun:test";
+         setImmediate(mock(() => { work(); }));`,
+      ],
+      [
+        "a built-in constructor has one",
+        ["(root)", "callback", "Date", "valueOf"],
+        `setImmediate(function callback() { new Date({ valueOf() { work(); } }); });`,
+      ],
       // A fourth parameter would be done() for the rows that have three columns.
     ])("%s", async (...[, callers, script, stderr]) => {
       const names = await againIfNotSampled(
@@ -895,6 +939,161 @@ describe.concurrent("--cpu-prof", () => {
         besideSines: samplesIn([...callers, ...callees], "repeatSines", "now"),
         integers: samplesIn(nodes, "integers"),
       }).toSatisfy(hits => hits.sines > hits.integers / 4 && hits.sines > 4 * hits.besideSines);
+    });
+
+    async function expectMostOfLoopIn(name: string, prepare: string, round: string, env: Record<string, string>) {
+      const isMost = ({ hits, nameless, program, of }: Record<string, number>) =>
+        of >= 60 && hits > of / 3 && hits > program && hits > 10 * nameless;
+      const { stdout, stderr, exitCode } = await bunRun(
+        [
+          "-e",
+          `import { Session } from "node:inspector/promises";
+           // It takes a while to write it into the message of an error.
+           const big = 10n ** 2000n;
+           ${prepare}
+           const session = new Session();
+           session.connect();
+           await session.post("Profiler.enable");
+           let share;
+           // A thread that is kept from running gets many in a row, wherever it happens to be.
+           const isKeptWaiting = (name, i, all) => name === "(program)" && all[i - 1] === name && all[i - 2] === name;
+           const counts = (name, i, all) => name !== "(garbage collector)" && !isKeptWaiting(name, i, all);
+           const deadline = performance.now() + 20_000;
+           for (let attempts = 0; attempts < 5 && !(share && (${isMost})(share)); attempts++) {
+             const names = [];
+             do {
+               await session.post("Profiler.start");
+               for (const end = performance.now() + 40; performance.now() < end; ) ${round}
+               const { nodes, samples } = (await session.post("Profiler.stop")).profile;
+               names.push(...samples.map(id => nodes[id - 1].callFrame.functionName).filter(counts));
+             } while (names.length < 60 && performance.now() < deadline);
+             share = {
+               hits: names.filter(name => name === ${JSON.stringify(name)}).length,
+               nameless: names.filter((name, i) => /^(\\(unknown\\)|\\(host\\)|)$/.test(name) && name !== names[i - 1]).length,
+               program: names.filter(name => name === "(program)").length,
+               of: names.length,
+             };
+           }
+           console.log(JSON.stringify(share));`,
+        ],
+        // -e compiles on the main thread, where this loop can take a whole round.
+        { BUN_JSC_useConcurrentJIT: "1", ...env },
+      );
+
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0 });
+      expect(JSON.parse(stdout)).toSatisfy(isMost);
+    }
+
+    describe.each([
+      ["the default options", {}],
+      ["no optimizations", { BUN_JSC_useDFGJIT: "0" }],
+    ])("with %s", (_, env) => {
+      // Where the clock is a system call, it gets most of the samples of a short round.
+      const manyTimes = "for (let i = 0; i < 20; i++)";
+
+      test.each([
+        ["a call of what is not a function", "fails", `function fails() { big(); }`],
+        ["a read of arguments.callee in strict code", "fails", `function fails() { arguments.callee; }`],
+        [
+          "a construction of an arrow function",
+          "fails",
+          `const arrow = () => {};
+           function fails() { new arrow(); }`,
+        ],
+        [
+          "a read of an accessor without a getter",
+          "fails",
+          `const object = { set x(value) {} };
+           function fails() { for (let i = 0; i < 1000; i++) object.x; }`,
+        ],
+        [
+          "a write to an accessor without a setter",
+          "fails",
+          `const sloppy = "return function fails() { for (let i = 0; i < 1000; i++) object.x = i; }";
+           const fails = new Function("object", sloppy)({ get x() {} });`,
+        ],
+        [
+          "such a write by strict code that has met a setter",
+          "write",
+          `const make = set => Object.defineProperty({}, "x", { get() {}, set });
+           const [withSetter, without] = [make(function set() {}), make()];
+           function write(object) { object.x = 1; }
+           function fails() { write(withSetter); write(without); }`,
+        ],
+        [
+          "super() without a parent",
+          "Orphan",
+          `class Orphan extends null { constructor() { super(); } }
+           function fails() { new Orphan(); }`,
+        ],
+        [
+          "a result that cannot leave a ShadowRealm",
+          "fails",
+          `const wrapped = new ShadowRealm().evaluate("const object = {}; () => object");
+           function fails() { wrapped(); }`,
+        ],
+      ])("%s belongs to %s", (...[, name, prepare]) =>
+        expectMostOfLoopIn(name, prepare, `${manyTimes} try { fails(); } catch {}`, env),
+      );
+
+      test("a stack overflow in WebAssembly belongs to the function", () =>
+        expectMostOfLoopIn(
+          ".wasm-function[0]",
+          `// (module (func $fails (export "fails") (call $fails)))
+           const bytes = Uint8Array.fromBase64("AGFzbQEAAAABBAFgAAADAgEABwkBBWZhaWxzAAAKBgEEABAACw==");
+           const { fails } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;`,
+          `try { fails(); } catch {}`,
+          // A debug build takes seconds to unwind all of the stack.
+          { ...env, BUN_JSC_maxPerThreadStackUsage: "450000" },
+        ));
+
+      test.each([
+        ["of what is not a function", `big`, `Promise.resolve().then(job)`],
+        ["of that below a Proxy", `big`, `Promise.resolve().then(new Proxy(job, {}))`],
+        ["of that in a trap", `big`, `Promise.resolve().then(new Proxy(job, { apply: job }))`],
+        ["of that below finally() of a subclass", `big`, `Subclass.resolve().finally(job)`],
+        ["of a revoked Proxy", `revoked.proxy`, `Promise.resolve().then(job)`],
+        ["of the getter of arguments.callee", `getter`, `Promise.resolve().then(job)`],
+      ])("a tail call %s belongs to the job that makes it", (...[, callee, promise]) =>
+        expectMostOfLoopIn(
+          "job",
+          `class Subclass extends Promise {}
+           const revoked = Proxy.revocable(function target() {}, {});
+           revoked.revoke();
+           const getter = (function () { return Object.getOwnPropertyDescriptor(arguments, "callee").get; })();
+           function job() { return ${callee}(); }`,
+          `${manyTimes} try { await ${promise}; } catch {}`,
+          env,
+        ),
+      );
+
+      test("of two wrappers that are all there is, the one that was called has the frame", () =>
+        expectMostOfLoopIn(
+          "named",
+          `const realm = new ShadowRealm();
+           const wrapped = realm.evaluate("var revoked = Proxy.revocable(function named() {}, {}); revoked.proxy");
+           realm.evaluate("revoked.revoke()");`,
+          `${manyTimes} try { await Promise.resolve().then(wrapped); } catch {}`,
+          env,
+        ));
+    });
+
+    test("a built-in function has the same caller with and without a callback above it", async () => {
+      const { nodes } = await againIfNotSampled(
+        [200, 1000],
+        ms =>
+          runWithBothFormats(
+            [],
+            `const list = Array.from({ length: 5000 }, (_, i) => ({ i }));
+             const job = () => JSON.stringify([list, { toJSON: () => busy(1) }]);
+             for (const end = performance.now() + ${ms}; performance.now() < end; ) await Promise.resolve().then(job);`,
+          ),
+        ({ nodes }) => hitCount(nodes, "stringify") > 0 && hitCount(nodes, "busy", "now") > 0,
+      );
+
+      expect(hitCount(nodes, "stringify")).toBeGreaterThan(0);
+      expect(hitCount(nodes, "busy", "now")).toBeGreaterThan(0);
+      expect(nodes.filter(node => node.callFrame.functionName === "stringify")).toHaveLength(1);
     });
 
     test("a function keeps its time if code is compiled right after it", async () => {
@@ -1023,21 +1222,65 @@ describe.concurrent("--cpu-prof", () => {
       expect(fewestHits(nodes)).toBeGreaterThan(25);
     });
 
-    test("a call that returns before its stack is read belongs to the function that was called", async () => {
-      const profile = await run(
-        ["--cpu-prof"],
-        `function outermost() {
+    test.each([
+      ["directly", `setImmediate(outermost);`],
+      ["as the target of a Proxy", `setImmediate(new Proxy(outermost, {}));`],
+      ["as the trap of a Proxy", `setImmediate(new Proxy(() => {}, { apply: outermost }));`],
+      ["by finally() of a subclass", `(class extends Promise {}).resolve().finally(outermost);`],
+    ])(
+      "a call that returns before its stack is read belongs to the function that was called %s",
+      async (...[, call]) => {
+        const profile = await run(
+          ["--cpu-prof"],
+          `function outermost() {
            JSON.stringify({ toJSON: () => busy(500) });
          }
-         setImmediate(outermost);`,
+         ${call}`,
+          { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
+        );
+        const { nodes, timeIn } = readJSON(profile.json);
+        const byId = new Map(nodes.map(node => [node.id, node]));
+
+        expect(nodes[0].children.flatMap(id => byId.get(id).children ?? [])).toEqual([]);
+        expect(hitCount(nodes, "busy", "toJSON", "stringify")).toBe(0);
+        expect(timeIn("outermost")).toBeGreaterThan(250);
+      },
+    );
+
+    test.each([
+      ["gets the trap of a Proxy", "(host)", -1, `new Proxy(() => {}, { get apply() { busy(500); } })`],
+      [
+        "goes to a ShadowRealm",
+        "wrapped",
+        0,
+        `new ShadowRealm().evaluate("(function wrapped() { (" + busy + ")(500); })")`,
+      ],
+    ])("such a call is not (program) if it %s", async (...[, name, lineNumber, callback]) => {
+      const { json } = await run(["--cpu-prof"], `setImmediate(${callback});`, {
+        ...bunEnv,
+        BUN_JSC_forceSamplingProfilerToMissStacks: "1",
+      });
+      const { nodes, timeIn } = readJSON(json);
+
+      expect(timeIn(name)).toBeGreaterThan(250);
+      // The wrapper has the same name, and can get a sample before it makes its call.
+      const [most] = nodes.filter(node => node.callFrame.functionName === name).sort((a, b) => b.hitCount - a.hitCount);
+      expect(most.callFrame.lineNumber).toBe(lineNumber);
+    });
+
+    test("such a call has the line of its function in the markdown", async () => {
+      const { stdout, markdown } = await run(
+        ["--cpu-prof-md"],
+        // Only the source map knows of the empty lines.
+        `${Buffer.alloc(20, "\n")}setImmediate(function outermost() {
+           busy(500);
+         });
+         const lines = require("fs").readFileSync(__filename, "utf8").split("\\n");
+         console.log(lines.findIndex(line => line.includes("outermost")) + 1);`,
         { ...bunEnv, BUN_JSC_forceSamplingProfilerToMissStacks: "1" },
       );
-      const { nodes, timeIn } = readJSON(profile.json);
-      const byId = new Map(nodes.map(node => [node.id, node]));
 
-      expect(nodes[0].children.flatMap(id => byId.get(id).children ?? [])).toEqual([]);
-      expect(hitCount(nodes, "busy", "toJSON", "stringify")).toBe(0);
-      expect(timeIn("outermost")).toBeGreaterThan(250);
+      expect(markdown.match(/^\|.* `outermost` \| `.*:(\d+)` \|$/m)?.[1]).toBe(stdout.trim());
     });
 
     test("a profile that is full ends there", async () => {

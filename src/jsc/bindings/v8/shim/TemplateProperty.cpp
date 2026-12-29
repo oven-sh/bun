@@ -119,16 +119,17 @@ static JSC::JSValue invokeAccessor(
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/src/profiler/strings-storage.cc#L80-L133
-static WTF::String nameInCPUProfile(JSC::JSGlobalObject* globalObject, ASCIILiteral prefix, JSC::JSValue name)
+static WTF::String nameInCPUProfile(ASCIILiteral prefix, JSC::JSValue name)
 {
+    auto shortened = [](StringView text) {
+        constexpr unsigned maximumLength = 1024;
+        return text.left(maximumLength - (text.length() > maximumLength && U16_IS_LEAD(text[maximumLength - 1])));
+    };
     if (name.isSymbol()) {
         auto& symbol = JSC::asSymbol(name)->uid();
-        return symbol.isNullSymbol() ? "<symbol>"_s : makeString("<symbol "_s, StringView(symbol), '>');
+        return symbol.isNullSymbol() ? "<symbol>"_s : makeString("<symbol "_s, shortened(symbol), '>');
     }
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
-    WTF::String string = JSC::asString(name)->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    return makeString(prefix, string);
+    return makeString(prefix, shortened(JSC::asString(name)->tryGetView()));
 }
 
 JSC::GetterSetter* createTemplateGetterSetter(JSC::JSGlobalObject* globalObject, JSC::JSValue nameValue, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter, JSC::JSValue dataValue)
@@ -143,7 +144,7 @@ JSC::GetterSetter* createTemplateGetterSetter(JSC::JSGlobalObject* globalObject,
     // closure copies remain valid as long as m_captures keeps the cells alive.
     if (getter) {
         getterFn = JSC::JSNativeStdFunction::create(
-            vm, globalObject, 0, nameInCPUProfile(globalObject, "get "_s, nameValue),
+            vm, globalObject, 0, nameInCPUProfile("get "_s, nameValue),
             [nameValue, dataValue, getter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
                 JSC::JSValue result = invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, getter, nullptr, JSC::JSValue());
                 return JSC::JSValue::encode(result);
@@ -152,7 +153,7 @@ JSC::GetterSetter* createTemplateGetterSetter(JSC::JSGlobalObject* globalObject,
     }
     if (setter) {
         setterFn = JSC::JSNativeStdFunction::create(
-            vm, globalObject, 1, nameInCPUProfile(globalObject, "set "_s, nameValue),
+            vm, globalObject, 1, nameInCPUProfile("set "_s, nameValue),
             [nameValue, dataValue, setter](JSC::JSGlobalObject* global, JSC::CallFrame* callFrame) -> JSC::EncodedJSValue {
                 invokeAccessor(global, callFrame->thisValue(), nameValue, dataValue, nullptr, setter, callFrame->argument(0));
                 return JSC::JSValue::encode(JSC::jsUndefined());
@@ -177,7 +178,11 @@ void applyTemplateProperties(
         RETURN_IF_EXCEPTION(scope, void());
         JSC::JSValue value = materializePropertyValue(globalObject, prop.value.get());
         RETURN_IF_EXCEPTION(scope, void());
-        target->putDirect(vm, identifier, value, toJSCAttributes(prop.attributes));
+        if (auto index = JSC::parseIndex(identifier))
+            target->putDirectIndex(globalObject, *index, value, toJSCAttributes(prop.attributes), JSC::PutDirectIndexLikePutDirect);
+        else
+            target->putDirect(vm, identifier, value, toJSCAttributes(prop.attributes));
+        RETURN_IF_EXCEPTION(scope, void());
     }
 
     for (const auto& acc : accessors) {

@@ -61,3 +61,6 @@ var Latch = class {
         Atomics.wait(this, "isOpen", false);
     }
 };
+
+// Then a plain flag can pass the accesses around it, so a test has to use Atomics. Set by the options of a test that asks.
+globalThis.hasWeakMemoryOrder ??= false;

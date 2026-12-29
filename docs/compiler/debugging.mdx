@@ -190,7 +190,7 @@ bun test --aot ./iterator.test.ts
 | Throws a `TypeError`                                                                                           | Works, as in `bun test`                                                  |
 | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `Symbol.iterator` of arrays, strings and typed arrays. `next` of generators and of the iterators of built-ins. | `Symbol.iterator` of `Map` and `Set`. `values`, `keys` and `entries`.    |
-| `constructor` and `Symbol.species` of built-ins.                                                               | `map`, `slice`, `Array.from`, `then`.                                    |
+| `constructor` and `Symbol.species` of built-ins.                                                               | `map`, `slice`, `Array.from`, `then`. `Date.prototype.constructor`.      |
 | `Symbol.match`, `Symbol.replace` and `Symbol.split` of `RegExp.prototype`.                                     | `exec` and `test`. `match`, `replace` and `split` of `String.prototype`. |
 | `Symbol.toPrimitive`, `Symbol.hasInstance` and an existing `Symbol.toStringTag`.                               | `toString`, `valueOf` and `toJSON`.                                      |
 | An index on a built-in prototype, like `Array.prototype[0]`. A symbol or a `then` on `Object.prototype`.       | A property with a name on `Object.prototype`.                            |

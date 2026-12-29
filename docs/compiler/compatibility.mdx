@@ -274,6 +274,7 @@ You can:
 - Replace what tests usually mock: `Date.now`, `Math.random`, `JSON.parse`, `JSON.stringify`, `fetch`, timers, `console.*`, `process.exit`, `process.emit`
 - Patch most exports of `node:` modules: `fs.readFileSync`, `http.request`
 - Replace other globals: `globalThis.Promise = Bluebird`
+- Replace `Date` with a class of your own, and point `Date.prototype.constructor` at it
 - Freeze a prototype: `Object.freeze(Object.prototype)`
 
 You can't:

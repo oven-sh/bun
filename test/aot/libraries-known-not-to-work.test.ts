@@ -299,18 +299,6 @@ const programs: Record<string, Program> = {
     plain: "5\n",
     stopsBuild: true,
   },
-  "next": {
-    files: {
-      "main.js": `
-        const builtIn = Date;
-        class Clock extends Date {}
-        function wind(kind, clock) { kind.prototype.constructor = clock; return clock; }
-        try { Date = wind(Date, Clock); } catch { console.log("no clock of its own"); }
-        console.log(Date === builtIn, new Date(0).constructor === Date, new Date(0).toISOString());`,
-    },
-    plain: "false true 1970-01-01T00:00:00.000Z\n",
-    compiled: "no clock of its own\ntrue true 1970-01-01T00:00:00.000Z\n",
-  },
 };
 
 const env = { ...bunEnv, NO_COLOR: "1" };

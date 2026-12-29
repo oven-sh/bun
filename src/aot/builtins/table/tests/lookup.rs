@@ -378,10 +378,11 @@ fn members_of_locked_object_are_locked() {
     assert_mutability(&[BuiltinId::ErrorCaptureStackTrace], ConstantUnlessWritten);
 }
 
-const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
+const MEMBERS_LEFT_WRITABLE: [BuiltinId; 68] = [
     BuiltinId::BufferPoolSize,
     BuiltinId::DateNow,
     BuiltinId::DateParse,
+    BuiltinId::DatePrototypeConstructor,
     BuiltinId::DatePrototypeToString,
     BuiltinId::DatePrototypeToLocaleString,
     BuiltinId::DatePrototypeToLocaleDateString,

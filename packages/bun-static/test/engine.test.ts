@@ -178,6 +178,31 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     },
   );
 
+  test.each(["parts", "inference"])("a plugin's constructor uses super on a static class, without %s", async mode => {
+    using cwd = tempDir("bun-static-engine", {
+      "main.js": `class Base { tell() { return "base"; } }
+        Object.freeze(Base);
+        (await import(process.cwd() + "/plugin" + process.argv.slice(2) + ".mjs")).default(Base);`,
+    });
+    const flags = ["-o", "main", "--allow-code-from-disk", "--without", mode];
+    expect(await run(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags)).toMatchObject({
+      exitCode: 0,
+    });
+    await Bun.write(
+      `${cwd}/plugin.mjs`,
+      `const extend = Base => class extends Base {
+        constructor() { super(); super.told = super.tell() + " " + (() => super.tell())(); }
+        tell() { return "heir"; }
+      };
+      export default Base => {
+        for (const Parent of [Base, class extends Base {}, extend(Base)]) console.log(new (extend(Parent))().told);
+        try { new (class extends Base { constructor() { super.tell; } })(); } catch (error) { console.log(error.name); }
+      };`,
+    );
+    const stdout = "base base\nbase base\nheir heir\nReferenceError\n";
+    expect(await run(`${cwd}`, `${cwd}/main`)).toMatchObject({ stdout, exitCode: 0 });
+  });
+
   test("an import of a member that may be replaced, without the system library", async () => {
     using cwd = tempDir("bun-static-engine", {
       "main.js": `import { constants } from "node:fs";

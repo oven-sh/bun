@@ -513,6 +513,13 @@ RARE JSC::Structure* new_function_structure(JSC::Structure* usual) {
     if (LIKELY(!uncheckedDowncast<JSC::ProxyObject>(cell)->isRevoked() && (!BRIDGE.is_tracing || BRIDGE.expects_handler))) data.native.function = Binding::call_wrapper;
     return data;
   };
+  info->methodTable.put = [](JSC::JSCell* cell, JSC::JSGlobalObject* realm, JSC::PropertyName key, JSC::JSValue value, JSC::PutPropertySlot& slot) {
+    // What "super" needs is assigned to a constructor that already inherits from this one.
+    auto* heir = key == JSC::Identifiers::homeObjectPrivateName() ? dynamicDowncast<JSC::JSFunction>(slot.thisValue()) : nullptr;
+    if (LIKELY(!heir)) return JSC::ProxyObject::info()->methodTable.put(cell, realm, key, value, slot);
+    slot.disableCaching();
+    return heir->putDirect(realm->vm(), key, value);
+  };
   BRIDGE.function_structure = JSC::Structure::create(usual->vm(), BRIDGE.realm, usual->storedPrototype(), usual->typeInfo(), BRIDGE.function_info = info, usual->indexingModeIncludingHistory());
   return JSC::gcProtect(BRIDGE.function_structure), BRIDGE.function_structure;
 }

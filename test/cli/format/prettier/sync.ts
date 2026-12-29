@@ -127,6 +127,7 @@ async function addCases(source: string, files: Map<string, Uint8Array>) {
       const lines = [`title\t${title}${plugins ? " (without its plugins)" : ""}`, `input\t${input}`];
       if (filepath && !filepath.endsWith(".unset-filepath")) lines.push(`filepath\t${filepath}`);
       lines.push(...Object.entries(options).map(([name, value]) => `option\t${name}\t${value}`));
+      lines.push(...((plugins ?? []) as any[]).map(it => `plugin\t${it.languages[0].name}`));
       lines.push(...checks.map(it => `check\t${it.kind}\t${it.testCase.parser ?? ""}`));
       if (kind === "snapshot" && filepath && testCase.parser) {
         // In a directory that doesn't exist, so that only the name counts.

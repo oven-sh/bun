@@ -217,7 +217,8 @@ pub(crate) enum EmbeddedParser {
 }
 
 /// Prettier's `inferParser(options, { language })`: the parser for code in `language`.
-pub(crate) fn infer_parser(language: &[u8]) -> Option<EmbeddedParser> {
+pub(crate) fn infer_parser(language: &[u8], options: &FormatOptions) -> Option<EmbeddedParser> {
+    options.note_language(language);
     Some(match language {
         // Language names, then their aliases, then file extensions.
         b"json.stringify" | b"geojson" | b"jsonl" | b"sarif" | b"topojson" | b"importmap" => {
@@ -331,7 +332,7 @@ fn format_embedded(
         _ if is_oxfmt => oxfmt_parser_for(language)?,
         b"angular-ts" => EmbeddedParser::Script(ScriptLanguage::TypeScript),
         b"angular-html" => EmbeddedParser::Html(html::Parser::Angular),
-        _ => infer_parser(language)?,
+        _ => infer_parser(language, options)?,
     };
     let in_fragment;
     let code = match mdx {

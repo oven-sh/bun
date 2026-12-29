@@ -1441,7 +1441,8 @@ function warnOnce(name) {
   }[name];
 }
 
-function start() {
+function start(kind) {
+  if (kind >= FORMAT_WITH_PRETTIER) printToStderr();
   ["log", "warn", "error"].forEach(warnOnce);
   const { cwd: directory, measures } = askForJson(START);
   cwd = directory;
@@ -1468,7 +1469,7 @@ const lacksSomething =
 
 // What the other side calls, with what the message is. Returns the result, or a promise of it.
 function handle(kind) {
-  if (!hasStarted) start();
+  if (!hasStarted) start(kind);
   const again = it => (it[0] === FAILED && lacksSomething.test(it) && lazy?.loadAll() ? respond(kind) : it);
   let returned = respond(kind);
   returned = typeof returned === "string" ? again(returned) : returned.then(again);

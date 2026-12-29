@@ -17,7 +17,7 @@ check	second format	babel
 <the expected output>
 ```
 
-`filepath` is missing where Prettier passes none. An input that is not a file of Prettier is in `<directory>/snippets`. One check is our own: `inferred parser` formats the input without `parser`, where Prettier would infer the snapshot's. One of Prettier's is left out: `ast compare` reads the input and the output with Prettier's parsers, so it passes whenever the output is Prettier's.
+`filepath` is missing where Prettier passes none. `plugin` names the language of a plugin that the test loads: the runner goes without it, and `format.test.ts` runs these cases with it. An input that is not a file of Prettier is in `<directory>/snippets`. One check is our own: `inferred parser` formats the input without `parser`, where Prettier would infer the snapshot's. One of Prettier's is left out: `ast compare` reads the input and the output with Prettier's parsers, so it passes whenever the output is Prettier's.
 
 ```sh
 # The files, to look at them or to run them from a directory

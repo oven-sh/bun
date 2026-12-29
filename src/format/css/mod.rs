@@ -282,7 +282,7 @@ fn parse_and_print<'o>(
         let last_line_start =
             bun_core::strings::last_index_of_char(front_matter, b'\n').map_or(0, |at| at + 1);
         let language = bun_core::strings::trim_js_whitespace(&front_matter[3..first_line_end]);
-        let kind = Language::of(language, front_matter);
+        let kind = Language::of(language, front_matter, options);
         let value = crate::front_matter::trim_end_to_last_line(
             bun_core::strings::trim_js_whitespace_start(
                 front_matter

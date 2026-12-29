@@ -762,6 +762,15 @@ fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
     )
 }
 
+/// True if `member` has one of `names` in quotes that aren't printed.
+fn is_named_once_unquoted<'a>(member: Member<'a>, names: &[&[u8]], f: &Formatter<'a>) -> bool {
+    member.key().is_some_and(|key| {
+        matches!(key.kind(), KeyKind::String(name) if names.contains(&name.bytes()))
+            && key_loses_quotes(key, member.as_ast_nodes(), f)
+            && !f.comments().is_ignored(member.as_ast_nodes())
+    })
+}
+
 impl<'a> FormatClassElementWithSemicolon<'a> {
     /// Prettier prints `a = 1; "in"() {}` as `a = 1⏎in() {}`. For flow-parser `a = 1⏎as` is a cast, and `a(): B⏎is`
     /// and `a: B⏎extends` go on with the type. To `a⏎in() {}` it adds the `;` the next time.
@@ -795,13 +804,14 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
                     && !f.comments().is_ignored(next.as_ast_nodes()))
     }
 
-    /// Prettier prints Flow's `declare; a` as `declare⏎a`.
+    /// Prettier prints `"get"; a() {}` as `get⏎a() {}`, which is a getter, and Flow's `declare; a` as `declare⏎a`.
     fn name_would_modify_next(&self, f: &Formatter<'a>) -> bool {
-        self.next_element.is_some()
-            && self.element.init().is_none()
+        self.element.init().is_none()
             && self.element.ty().is_none()
-            && f.file().is_flow()
-            && super::flow::is_named_like_modifier(self.element, f)
+            && (is_named_once_unquoted(self.element, &[b"static", b"get", b"set"], f)
+                || self.next_element.is_some()
+                    && f.file().is_flow()
+                    && super::flow::is_named_like_modifier(self.element, f))
     }
 
     /// Prettier's `shouldPrintSemicolonAfterClassProperty`: true if the property `element` still needs a `;` with

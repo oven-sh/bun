@@ -7,7 +7,7 @@ use super::preprocess::{
     self, Token, TokenKind, is_indented_code, is_punctuation, is_punctuation_unit,
     ordered_item_info,
 };
-use super::strings::{character_reference, named_reference_len};
+use super::strings::{character_reference, named_reference_len, unescape};
 use crate::css::doc::{
     self, Alignment, Doc, Line, align_with_spaces, docs, fill, group, hardline, indent,
 };
@@ -180,6 +180,21 @@ fn has_balanced_parentheses(url: &[u8]) -> bool {
         }
     }
     depth == 0
+}
+
+/// Prettier prints the line break of a `&#10;` itself, which ends the link or the line that it's in.
+fn push_without_line_break(byte: u8, out: &mut Vec<u8>) {
+    match byte {
+        b'\n' => out.extend_from_slice(b"&#10;"),
+        b'\r' => out.extend_from_slice(b"&#13;"),
+        _ => out.push(byte),
+    }
+}
+
+fn has_reference_to_line_break(source: &[u8]) -> bool {
+    let mut decoded = Vec::with_capacity(source.len());
+    unescape(source, &mut decoded);
+    bun_core::strings::count_char(&decoded, b'\n') > bun_core::strings::count_char(source, b'\n')
 }
 
 /// `&foo;` in a URL or a title is `\&foo;` for Prettier. oxfmt only escapes what is a character reference.
@@ -1485,12 +1500,7 @@ impl<'a> Printer<'a, '_> {
             if is_escaped {
                 printed.push(b'\\');
             }
-            // Prettier prints the line break itself, which ends the link.
-            match byte {
-                b'\n' => printed.extend_from_slice(b"&#10;"),
-                b'\r' => printed.extend_from_slice(b"&#13;"),
-                _ => printed.push(byte),
-            }
+            push_without_line_break(byte, &mut printed);
         }
         if needs_brackets {
             printed.push(b'>');
@@ -1499,8 +1509,8 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// Prettier's `printTitle`
-    fn print_title(&self, title: Str, has_space: bool) -> Doc<'a> {
-        let mut title = Cow::Borrowed(self.str(title));
+    fn print_title(&self, node: &Node, has_space: bool) -> Doc<'a> {
+        let mut title = Cow::Borrowed(self.str(node.second));
         if title.is_empty() {
             return Doc::EMPTY;
         }
@@ -1535,6 +1545,7 @@ impl<'a> Printer<'a, '_> {
             true => (alternate, alternate),
             false => (preferred, preferred),
         };
+        let has_lines = has(b'\n') && !has_reference_to_line_break(self.source(node));
         printed.push(open);
         for (index, &byte) in title.iter().enumerate() {
             let is_escaped = match byte {
@@ -1545,11 +1556,14 @@ impl<'a> Printer<'a, '_> {
             if is_escaped {
                 printed.push(b'\\');
             }
-            printed.push(byte);
+            match byte {
+                b'\n' if has_lines => printed.push(byte),
+                _ => push_without_line_break(byte, &mut printed),
+            }
         }
         printed.push(close);
         // oxfmt indents the lines of a title, except in a definition.
-        if !self.options.flavor.is_oxfmt() || !has_space || !has(b'\n') {
+        if !self.options.flavor.is_oxfmt() || !has_space || !has_lines {
             return Doc::from(printed);
         }
         let mut lines = Vec::new();
@@ -1779,7 +1793,7 @@ impl<'a> Printer<'a, '_> {
                     self.print_children(id),
                     "](",
                     self.print_url(self.str(node.value), Destination::Inline),
-                    self.print_title(node.second, true),
+                    self.print_title(node, true),
                     ")"
                 ],
                 _ => Doc::from(self.source(node)),
@@ -1789,7 +1803,7 @@ impl<'a> Printer<'a, '_> {
                 self.print_image_alt(node),
                 "](",
                 self.print_url(self.str(node.value), Destination::Inline),
-                self.print_title(node.second, true),
+                self.print_title(node, true),
                 ")"
             ],
             Kind::Blockquote => {
@@ -1909,7 +1923,7 @@ impl<'a> Printer<'a, '_> {
                 };
                 let title = match node.second.is_null() {
                     true => Doc::EMPTY,
-                    false => docs![line_or_space(), self.print_title(node.second, false)],
+                    false => docs![line_or_space(), self.print_title(node, false)],
                 };
                 group(docs![
                     self.print_label(node.third),
@@ -2058,16 +2072,16 @@ impl<'a> Printer<'a, '_> {
     fn print_info(&self, node: &Node) -> Doc<'a> {
         let part = |text: Str| -> Doc<'a> {
             let text = self.str(text);
-            if !self.options.flavor.is_oxfmt() || !bun_core::strings::contains_char(text, b'\\') {
+            if bun_core::strings::index_of_any(text, b"\\\n\r").is_none() {
                 return Doc::from(text);
             }
-            // oxfmt: otherwise it would escape what follows it when the output is parsed again.
             let mut escaped = Vec::with_capacity(text.len() + 2);
             for &byte in text {
-                if byte == b'\\' {
+                // oxfmt: otherwise it would escape what follows it when the output is parsed again.
+                if byte == b'\\' && self.options.flavor.is_oxfmt() {
                     escaped.push(b'\\');
                 }
-                escaped.push(byte);
+                push_without_line_break(byte, &mut escaped);
             }
             Doc::from(escaped)
         };

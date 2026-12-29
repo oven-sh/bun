@@ -2110,13 +2110,41 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
-  test("a closed program warns of a change to the copy of a URL", async () => {
-    const source = `const change = [String, Function][process.argv.length - 1]("url", "/* bun:jsc */ url.protocol = 'https:'");
-      change(new URL("http://localhost/"));`;
+  test("the setter of a URL can be called by itself", async () => {
+    const source = `const url = new URL("http://localhost/");
+      Object.getOwnPropertyDescriptor(URL.prototype, "pathname").set.call(url, "/a");
+      console.log(url.href);`;
+    using program = await built(source, []);
+    expect(await program.compare([])).toBe("http://localhost/a\n");
+  });
+
+  test("a closed program and the engine take turns to change a URL and a query", async () => {
+    const source = `const text = "/* bun:jsc */ return n => (url.hash = n, query.append('a', n), url + ' ' + query)";
+      for (const isOfURL of [true, false]) {
+        const url = new URL("http://localhost/");
+        const query = isOfURL ? url.searchParams : new URLSearchParams();
+        const change = [String, Function][process.argv.length - 1]("url", "query", text)(url, query);
+        for (let n = 0; n < 3; n++) {
+          url.pathname = "/" + n;
+          query.set("b", "" + n);
+          console.log(change(n), url.href, query.toString());
+        }
+      }`;
     using program = await built(source, ["--without=parts"]);
-    expect((await run(program.cwd, ["sh", "-c", "./main 2>&1"], { NODE_NO_WARNINGS: undefined })).stdout).toContain(
-      "copy of a URL",
-    );
+    expect(await program.compare([])).toContain("http://localhost/2?b=2&a=0&a=1&a=2#2");
+  });
+
+  test("a closed program follows a URL of which the engine only keeps the query", async () => {
+    const source = `const take = [String, Function][process.argv.length - 1]("url", "/* bun:jsc */ return url.searchParams");
+      const urls = Array.from({ length: 100 }, () => new URL("http://localhost/?a"));
+      const queries = urls.map(url => take(url));
+      for (let n = 0; n < 4; n++) (Bun.gc(true), await new Promise(resolve => setImmediate(resolve)));
+      for (const query of queries) query.delete("a");
+      console.log(urls.every(url => !url.search));
+      for (const url of urls) url.search = "b";
+      console.log(queries.every(query => query.has("b")));`;
+    using program = await built(source, ["--without=parts"]);
+    expect(await program.compare([])).toBe("true\ntrue\n");
   });
 
   test.each(TWO_TIERS)("a URL and a query with members of their own, %s", async (flags, other) => {

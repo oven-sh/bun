@@ -845,12 +845,15 @@ static std::pair<void*, void*> payloads_of_text(JSValue copy) {
   auto* query = !url ? dynamicDowncast<JSURLSearchParams>(copy) : url->m_searchParams ? dynamicDowncast<JSURLSearchParams>(url->m_searchParams.get()) : nullptr;
   return { url ? url->payload() : nullptr, query ? query->payload() : nullptr };
 }
+static JSValue follow_text(JSValue copy, u32 id);
 static void note_changed_text(const void* payload, u32 id, u32 kind, StringImpl* name, StringImpl* text, u32 pairs) {
   JSObject* o = peek_at_wrapper(id);
   if (!o) return;
   // A query may outlive its URL, whose id is then used again.
   auto [url, query] = payloads_of_text(o);
   if (payload != url && payload != query) return;
+  // NEW_QUERY of DOMURL.rs, which is no change and may allocate.
+  if (kind == 8) return (void)follow_text(o, id);
   auto* change = changed_text(id);
   change->added += !kind ? UINT32_MAX : text ? 64ul + name->length() + text->length() : 0;
   // The whole text is quicker than many steps.
@@ -867,7 +870,7 @@ static void weigh_text(JSObject* copy, u32 id, u64 added) {
 }
 INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
 static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
-  // A closed program has no observer, and takes no changes.
+  // A closed program has no observer, and only takes the whole text.
   if (change.is_whole || !observer) return false;
   // For steps, static code parses the query of a URL. That only pays if it changes again and again.
   return !is_url || std::exchange(told_url(id), id) == id;
@@ -907,6 +910,9 @@ OUTLINE void tell_changed_texts(void) {
 static JSValue follow_text(JSValue copy, u32 id) {
   auto [url, query] = payloads_of_text(copy);
   if (id) noteChangedText = note_changed_text, BRIDGE.follows_texts = true;
+  // The changes of a query are told as those of its URL. A closed program has no ties that would keep the copy of that, so the query does.
+  if (id && url && query && !observer)
+    uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(BRIDGE.realm->vm(), JSC::asObject(uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(copy)->m_searchParams.get()), copy);
   return Bun__StaticTier__markURL(url, query, id), copy;
 }
 // It calls no script, so a full stack cannot stop it. After a step of a query, "times" has true in place of the text, which nobody has made.

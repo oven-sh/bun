@@ -329,42 +329,6 @@ function syncTime(date, hasChanged) {
   const id = exposedIds.get(date);
   if (id !== undefined) date.$$time = $c_host_sync_time(id | 0, numberOnly(date.$$time), +hasChanged);
 }
-/** The URLs and queries whose copies need their whole text, if any. The engine tells of its own changes, in `tell_changed_texts`. */
-let changedTexts;
-/** The one that is given what its copy has. */
-let renewedText;
-function noteChangedText(o) {
-  "use reserve";
-  "use shared";
-  if (o === renewedText) return;
-  if (exposedIds.has(o)) ($push((changedTexts ??= []), o), (o.$$isCopied = TextCopy.BEHIND));
-  else o.$$isCopied = TextCopy.NONE;
-}
-/** The copies repeat the change before the engine next runs. If too many are waiting, they get the whole text. */
-function noteChangedQuery(query, change, name, text) {
-  "use reserve";
-  "use shared";
-  if (query.$$isCopied === TextCopy.CURRENT) repeatChange(query, exposedIds.get(query), change, name, text);
-  const id = query.$$idOfURL;
-  if (!(id > 0)) return;
-  const url = ownerOfQuery(query, id);
-  if (url && url.$$isCopied === TextCopy.CURRENT) repeatChange(url, id, change, name, text);
-  // It is negative until the copy has got the whole text.
-  else query.$$idOfURL = url ? -id : 0;
-}
-/** The id may have been used again. */
-function ownerOfQuery(query, id) {
-  "use inline";
-  const url = exposed.get(id);
-  return url && $hasOwn(url, "$$query") && url.$$query === query && url;
-}
-/** That of the exposed URL whose query it is, or 0. */
-function idOfURL(query) {
-  "use reserve";
-  "use shared";
-  const id = query.$$idOfURL < 0 ? -query.$$idOfURL : query.$$idOfURL;
-  return id && ownerOfQuery(query, id) ? id : 0;
-}
 /** If its query is exposed and may have properties, that crosses with it. */
 function sendWithQuery(url, href) {
   "use reserve";
@@ -373,57 +337,6 @@ function sendWithQuery(url, href) {
   const id = exposedIds.get(url.$$query);
   if (!id || !mayBeDecorated(url.$$query)) return sendCopy("url", href, true, id);
   ($c_host_text("url"), sendPrimitive(href), sendPrimitive(true), send(url.$$query), $c_host_number(Tag.END));
-}
-function repeatChange(o, id, change, name, text) {
-  "use reserve";
-  "use shared";
-  if (o === renewedText) return;
-  const isStep = change !== TextChange.WHOLE && change !== TextChange.SORT;
-  if (!id || !isStep || !$c_host_change_text(id | 0, change | 0, textOnly(name), textOnly(text))) noteChangedText(o);
-}
-/** If it does not, the copy of the query needs no text. */
-function changesQuery(url, href) {
-  "use shared";
-  if (url.$$query.$$isChanged && url !== renewedText) return true;
-  return $c_url_part(hrefOf(url), SEARCH, 0, "") !== $c_url_part(textOnly(href), SEARCH, 0, "");
-}
-/** The query keeps the URL, since only the copy of that leads to the query that a script may have taken from it. */
-function linkQuery(url) {
-  "use reserve";
-  "use shared";
-  const id = url.$$query && exposedIds.get(url);
-  if (id) [url.$$query.$$idOfURL, url.$$query.$$keptURL] = [id, url];
-}
-function sendChangedTexts(all) {
-  "use reserve";
-  "use shared";
-  changedTexts = undefined;
-  for (let n = 0; n < all.length; n++) {
-    const o = $at(all, n);
-    const id = exposedIds.get(o);
-    o.$$isCopied = id ? TextCopy.CURRENT : TextCopy.NONE;
-    if (!id) continue;
-    const query = o.$$query;
-    if (query) query.$$idOfURL = id;
-    const href = o.$$href;
-    const pairs = href === undefined ? pairsOf(o) : query?.$$isChanged ? pairsOf(query) : undefined;
-    if (!pairs || isShortURL(href ?? "", pairs)) {
-      $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href === undefined ? textOfQuery(o) : hrefOf(o)), "");
-      continue;
-    }
-    // This is in the middle of a message, and making a long text may throw.
-    $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href ?? ""), "");
-    $c_host_change_text(id | 0, TextChange.NO_PAIRS, "", "");
-    for (let i = 0; i + 1 < pairs.length; i += 2)
-      $c_host_change_text(id | 0, TextChange.PAIR, textOnly($at(pairs, i)), textOnly($at(pairs, i + 1)));
-  }
-}
-function isShortURL(href, pairs) {
-  "use reserve";
-  "use shared";
-  let length = textOnly(href).length;
-  for (let n = 0; n < pairs.length && length < 16384; n++) length += textOnly($at(pairs, n)).length + 1;
-  return length < 16384;
 }
 /** A loop that fills a query reads a property in each turn. Only a getter, a trap or a copy could show that the query is behind. */
 function catchUpFor(given, name) {
@@ -486,7 +399,7 @@ function renew(o, kind, state) {
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
   else if (kind === "url") changeURL(o, validURL(wellFormed(state)));
   else if (kind !== "query") o.lastIndex = state;
-  else (replaceQuery(o, textOnly(state)), (o.$$isChanged = true), afterChangeOfQuery(o, TextChange.WHOLE, "", ""));
+  else changeQuery(o, textOnly(state));
 }
 const stateOfOriginal = (o, kind) =>
   kind === "date" ? o.$$time : kind === "query" ? textOfQuery(o) : kind === "url" ? hrefOf(o) : o.lastIndex;

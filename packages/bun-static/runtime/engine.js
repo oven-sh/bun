@@ -434,24 +434,24 @@ function bridge(roots, units, open) {
         if (!Object.is(times.get((o ??= new Date())), a)) times.set(o, setTime.call(o, a));
         return o;
       case "url":
-        if (open && o && times.get(o) !== a && binding.isUntold(o)) return o;
+        if (o && times.get(o) !== a && binding.isUntold(o)) return o;
         if (o && times.get(o) !== a) Reflect.set(URL.prototype, "href", a, binding.followText(o, 0));
         // The last operand of each is the other, or its id. See `url_of_query`.
-        if (open && !o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
+        if (!o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
         times.set((o ??= new URL(a)), a);
-        return open ? followed(o, id, b) : withProperties(followed(o, id, true), [...arguments].slice(4));
+        return open ? followed(o, id, b) : withProperties(followed(o, id, b), [...arguments].slice(6));
       case "query":
-        if (open && c && id > 0) o ??= binding.queryOfCopy(c);
+        if (c && id > 0) o ??= binding.queryOfCopy(c);
         if (o && typeof times.get(o) === "object") return o;
         if (o && times.get(o) !== a) {
-          if (open && binding.isUntold(o)) return o;
+          if (binding.isUntold(o)) return o;
           const { keys, delete: remove, append } = URLSearchParams.prototype;
           const now = stateOf(binding.followText(o, 0), kind);
           const same = a === now || a.startsWith(`${now}&`) ? now.length : 0;
           if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
           for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
-        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b || !open));
+        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b));
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
@@ -541,7 +541,7 @@ function bridge(roots, units, open) {
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
     return binding.resume();
   }
-  /** The copy of a URL or a query only tells of its changes if the original does, or for the warning of a closed program. */
+  /** The copy of a URL or a query only tells of its changes if the original does. */
   function followed(o, id, tells) {
     return tells && id > 0 ? binding.followText(o, id) : o;
   }
@@ -552,8 +552,6 @@ function bridge(roots, units, open) {
   }
   /** If the program has changed the original too, that may have been later. */
   function update(o, kind) {
-    if (!open && (kind === "url" || kind === "query"))
-      return isQuiet() || warnOfUnseen("a change to the engine's copy of a URL");
     const [now, sent] = [stateOf(o, kind), times.get(o)];
     // The reply may renew the copy.
     if (request(Op.RENEW, o, kind, now, sent) && Object.is(times.get(o), sent)) times.set(o, now);

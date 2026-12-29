@@ -648,7 +648,7 @@ function awaitEngine() {
   // Nothing may leave this loop while the engine waits for a reply, or it would take that of another request.
   for (let owesReply = false; ;)
     try {
-      if (__open && changedTexts) sendChangedTexts(changedTexts);
+      if (changedTexts) sendChangedTexts(changedTexts);
       beforeSwitch();
       $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
       announcedJobs = jobs.length;
@@ -1012,6 +1012,7 @@ function serve(given, values) {
     return serveThen(o, name, value, values.length > 3);
   if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value, values.length > 3);
   if (!__open && __mentions.byteStreams && request === Op.DETACH) return giveUpBytes(o);
+  if (!__open && sharesURLs && request === Op.RENEW) return renewText(o, textOnly(value));
   const result = serveObject(request, o, values);
   if (given !== Op.HANDLE || !$is(result, "object") || $is(result, "host")) return result;
   if (__open && $hasOwn(result, "$$handled")) return keepResult(result);

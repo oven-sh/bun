@@ -394,16 +394,20 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
     expect(result.exitCode).toBe(0);
   });
 
-  test("a string that gets to a `+` another way keeps its space too", async () => {
+  test.each<[string[], Record<string, string>]>([
+    [["--sort-tailwindcss"], {}],
+    [[], { ".prettierrc": '{ "plugins": ["prettier-plugin-tailwindcss"] }' }],
+  ])("a string that gets to a `+` another way keeps its space too: %j %j", async (flags, config) => {
     const around = (classes: string) => ({
       "do.jsx": `<a\n  className={\n    "a" +\n    do {\n      if (b) {\n        ("${classes}");\n      }\n    }\n  }\n/>;\n`,
       "pipeline.jsx": `<a className={"a" + (b |> % ?? "${classes}")} />;\n`,
       "topic.jsx": `<a className={"${classes}" |> "a" + %} />;\n`,
+      "topic.vue": `<template>\n  <a :class="'${classes}' |> 'a' + %" />\n</template>\n`,
       "object.jsx": `<a className={"a" + { b: "${classes}" }[c]} />;\n`,
       "cast.js.flow": `<a className={"a" + ("${classes}": string)} />;\n`,
     });
     const files = around(" p-4 flex");
-    const result = await format({ ...version4, ...files }, Object.keys(files), ["--sort-tailwindcss"]);
+    const result = await format({ ...version4, ...config, ...files }, Object.keys(files), flags);
     expect(result).toMatchObject({ stderr: "", files: Object.values(around(" flex p-4")), exitCode: 0 });
   });
 

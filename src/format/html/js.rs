@@ -363,7 +363,7 @@ pub(crate) enum Host {
 struct ClassSorter<'t, 'a> {
     tailwind: &'t Tailwind,
     host: Host,
-    /// Every `+` and template around the current node, outermost first.
+    /// Every `+`, `|>` and template around the current node, outermost first.
     enclosing: Vec<Expr<'a>>,
     /// Replacements, as a span and its new text, in source order.
     changes: Vec<(Span, Vec<u8>)>,
@@ -413,7 +413,7 @@ fn is_concatenation(e: Expr<'_>) -> bool {
     matches!(
         e.kind(),
         ExprKind::Template(_) | ExprKind::Binary { op: BinOp::Add, .. }
-    )
+    ) || e.is_pipeline()
 }
 
 impl<'a> Visitor<'a> for ClassSorter<'_, 'a> {

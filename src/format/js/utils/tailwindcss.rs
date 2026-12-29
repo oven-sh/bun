@@ -51,6 +51,10 @@ impl Collapse {
         start: true,
         end: true,
     };
+    const NONE: Collapse = Collapse {
+        start: false,
+        end: false,
+    };
 
     /// Intersects with `start` and `end`.
     fn and(self, start: bool, end: bool) -> Collapse {
@@ -362,6 +366,10 @@ pub(crate) fn collapse_among(
                 collapse = outer.and(!is_in(right.span()), !is_in(left.span()));
                 continue;
             }
+            // `" b" |> a + %`
+            ExprKind::Binary { left, .. } if e.is_pipeline() && is_in(left.span()) => {
+                return Collapse::NONE;
+            }
             ExprKind::Template(template) => template,
             _ => continue,
         };
@@ -431,10 +439,7 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
             AstNodes::BinaryExpression(it)
                 if it.is_pipeline() && it.left().is_some_and(contains) =>
             {
-                return Collapse {
-                    start: false,
-                    end: false,
-                };
+                return Collapse::NONE;
             }
             AstNodes::BinaryExpression(binary) => {
                 let ExprKind::Binary {

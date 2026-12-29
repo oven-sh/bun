@@ -2364,6 +2364,15 @@ describe("env: SHARE_ENV shares the spawning thread's env, not a process-wide on
     });
   });
 
+  it("lists the names in the order they were added", async () => {
+    expect(await run("order")).toEqual({
+      worker: "ZAMBCQDXEF",
+      main: "ZAMBCQDXEF",
+      worker_after_writes: "ZABCDXEFNM",
+      main_after_writes: "ZABCDXEFNM",
+    });
+  });
+
   // Two SHARE_ENV children of one thread alias a single store: writes, deletes and
   // enumeration cross between them, and a default-env grandchild snapshots it.
   it("aliases one store across siblings, deletes and enumeration", async () => {

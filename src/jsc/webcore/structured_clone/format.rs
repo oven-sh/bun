@@ -98,7 +98,7 @@ pub(super) mod tag {
     pub(in super::super) const DENSE_ARRAY: u8 = 105;
     /// `count:u8 String* (Value | ABSENT)*`. The names are not pooled.
     pub(in super::super) const NEW_SHAPE: u8 = 106;
-    /// `index:u32 (Value | ABSENT)*`, with the names of that `NEW_SHAPE`.
+    /// `index:u32 (Value | ABSENT)*`, with the names of that `NEW_SHAPE` or `ATTACHED_SHAPE`.
     pub(in super::super) const OLD_SHAPE: u8 = 107;
     pub(in super::super) const ABSENT: u8 = 108;
     /// `byte_length:u8 u8*`
@@ -113,6 +113,8 @@ pub(super) mod tag {
     pub(in super::super) const ATTACHED_TEXT: u8 = 113;
     /// As `ARRAY`. The sender has the memory for all of its length.
     pub(in super::super) const ALLOCATED_ARRAY: u8 = 114;
+    /// `index:u32 (Value | ABSENT)*`. A `NEW_SHAPE` for more than `MAX_NAMES_OF_SHAPE` names, which are that attachment.
+    pub(in super::super) const ATTACHED_SHAPE: u8 = 115;
 }
 
 /// By subtag.

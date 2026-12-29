@@ -15,7 +15,7 @@ use crate::crypto_key::KeyType;
 use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
-use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
+use crate::js_final_object::{DictionaryNames, InlineSlots, Shape, SharedNames};
 use crate::js_object::Identifier;
 use crate::js_string::{RacyText, TextEncoding};
 use crate::webcore::DOMException;
@@ -206,13 +206,19 @@ struct Prediction {
     values: u32,
 }
 
-/// What follows `NEW_SHAPE`.
+/// What follows `NEW_SHAPE` or `ATTACHED_SHAPE`.
 #[derive(Clone, Copy)]
 struct NewShape {
-    start_of_names: u32,
+    names: NamesOfShape,
     count: u32,
     /// In `shapes`.
     shape: u32,
+}
+
+#[derive(Clone, Copy)]
+enum NamesOfShape {
+    StartAt(u32),
+    Attachment(u32),
 }
 
 /// The names of the objects so far.
@@ -700,6 +706,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             tag::SAME_TEXT => self.same_text(payload as u32),
             tag::ATTACHED_TEXT => self.attached_text(payload as u32),
             tag::OLD_SHAPE => self.old_shape(payload as u32),
+            tag::ATTACHED_SHAPE => self.attached_shape(payload as u32),
             tag::ABSENT => self.input.skip(1).and(Err(Failure::Absent)),
             tag::LATIN1 | tag::UTF16 if self.is_message() => self.short_string(tag, payload as u8),
             tag::NEW_SHAPE | tag::FLAT_OBJECT if self.is_message() => self.new_shape(payload as u8),
@@ -1140,7 +1147,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input.skip(2)?;
         let start_of_names = self.message.len() - self.input.rest.len();
         let mut new = NewShape {
-            start_of_names: start_of_names as u32,
+            names: NamesOfShape::StartAt(start_of_names as u32),
             count: count.into(),
             shape: NO_SHAPE,
         };
@@ -1149,17 +1156,49 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             return Err(Failure::Invalid);
         }
         self.input.rest = rest.into();
-        let names = self.names_of(new).map_while(Result::ok);
+        let names = self
+            .names_at(start_of_names as u32, new.count)
+            .map_while(Result::ok);
         let existing = existing_shape(self.heap, count.into(), names);
         let object = match existing {
             Some(shape) => shape.create_blank_object(self.heap),
-            None => self.create_blank_object_slowly(new)?,
+            None => self.create_blank_object_slowly(start_of_names as u32, new.count)?,
         };
         let shape = existing.or_else(|| shape_with(object, count.into()));
         if let Some(shape) = shape {
             new.shape = self.shapes.len() as u32;
             self.shapes.push(shape);
         }
+        self.first_with_shape(object, new)
+    }
+
+    #[inline(never)]
+    fn attached_shape(&mut self, index: u32) -> Result<JsLocal<'a>> {
+        self.check_before_container()?;
+        self.input.skip(5)?;
+        let names = self.attached_names(index)?;
+        let new = NewShape {
+            names: NamesOfShape::Attachment(index),
+            count: names.as_slice().len() as u32,
+            shape: NO_SHAPE,
+        };
+        self.first_with_shape(names.create_blank_object(self.heap), new)
+    }
+
+    fn attached_names(&self, index: u32) -> Result<&SharedNames> {
+        let envelope = self.envelope.as_ref().ok_or(Failure::Invalid)?;
+        match envelope.attached.all().get(index as usize) {
+            Some(Attachment::Names(names)) => Ok(names),
+            _ => Err(Failure::Invalid),
+        }
+    }
+
+    #[inline]
+    fn first_with_shape(
+        &mut self,
+        object: NewObject<'h, 'a>,
+        new: NewShape,
+    ) -> Result<JsLocal<'a>> {
         self.scratch.new_shapes.push(new);
         self.objects.push(object.upcast());
         let shape = self.scratch.new_shapes.len() as u32 - 1;
@@ -1174,16 +1213,30 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input.skip(5)?;
         let object = match self.shapes.get(new.shape as usize) {
             Some(shape) => shape.create_blank_object(self.heap),
-            None => self.create_blank_object_slowly(new)?,
+            None => self.create_blank_object_without_shape(shape)?,
         };
         self.objects.push(object.upcast());
         let number = self.descend(Expects::Slot { shape, slot: 0 })?;
         self.slots(object, number, shape, 0)
     }
 
-    fn names_of(&self, shape: NewShape) -> impl Iterator<Item = Result<Text<'i>>> + use<'i> {
-        let mut rest = &self.message[shape.start_of_names as usize..];
-        (0..shape.count).map(move |_| {
+    #[cold]
+    fn create_blank_object_without_shape(&mut self, number: u32) -> Result<NewObject<'h, 'a>> {
+        let new = self.scratch.new_shapes[number as usize];
+        match new.names {
+            NamesOfShape::StartAt(start) => self.create_blank_object_slowly(start, new.count),
+            NamesOfShape::Attachment(index) => {
+                let shape = self.attached_names(index)?.to_shape(self.heap);
+                self.scratch.new_shapes[number as usize].shape = self.shapes.len() as u32;
+                self.shapes.push(shape);
+                Ok(shape.create_blank_object(self.heap))
+            }
+        }
+    }
+
+    fn names_at(&self, start: u32, count: u32) -> impl Iterator<Item = Result<Text<'i>>> + use<'i> {
+        let mut rest = &self.message[start as usize..];
+        (0..count).map(move |_| {
             let name;
             (name, rest) = format::split_text(rest).ok_or(Failure::Invalid)?;
             Ok(name)
@@ -1191,15 +1244,15 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     #[cold]
-    fn create_blank_object_slowly(&mut self, shape: NewShape) -> Result<NewObject<'h, 'a>> {
-        let object = (self.heap).create_object_with_room_for(shape.count as usize);
-        for name in self.names_of(shape) {
+    fn create_blank_object_slowly(&self, start: u32, count: u32) -> Result<NewObject<'h, 'a>> {
+        let object = (self.heap).create_object_with_room_for(count as usize);
+        for name in self.names_at(start, count) {
             let (object, mut room) = (object.upcast::<Fresh<'h, Fillable>>(), Aligned::new());
             let name = name?.aligned_in(&mut room);
             object.put(self.heap, name, JsLocal::UNDEFINED)?;
         }
         let inline = InlineSlots::of(object.as_seen()).range();
-        if inline.len() + object.as_seen().out_of_line_slots().len() != shape.count as usize {
+        if inline.len() + object.as_seen().out_of_line_slots().len() != count as usize {
             return Err(Failure::Invalid);
         }
         Ok(object)
@@ -1227,8 +1280,12 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
 
     #[cold]
     fn delete_slot(&self, object: NewObject<'h, 'a>, shape: u32, slot: u32) -> Result<()> {
-        let mut names = self.names_of(self.scratch.new_shapes[shape as usize]);
-        let name = names.nth(slot as usize).unwrap()?;
+        let name = match self.scratch.new_shapes[shape as usize].names {
+            NamesOfShape::StartAt(start) => self.names_at(start, slot + 1).last().unwrap()?,
+            NamesOfShape::Attachment(index) => {
+                Text::of(&self.attached_names(index)?.as_slice()[slot as usize])
+            }
+        };
         Ok(object.delete(self.heap, name.aligned_in(&mut Aligned::new()))?)
     }
 

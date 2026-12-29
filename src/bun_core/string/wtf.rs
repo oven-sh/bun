@@ -307,6 +307,11 @@ impl SharedString {
     pub fn try_copy(string: &WTFStringImplStruct) -> Option<Self> {
         WTFStringImpl__tryCopyToShare(string)
     }
+
+    #[inline]
+    pub fn from_atom(string: &WTFStringImplStruct) -> Option<Self> {
+        string.is_atom().then(|| Self(string.into()))
+    }
 }
 
 impl core::ops::Deref for SharedString {

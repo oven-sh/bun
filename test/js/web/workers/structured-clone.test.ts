@@ -2591,6 +2591,116 @@ describe("deserialize() of objects that no serializer writes", () => {
     });
   });
 
+  describe("a message with an object that has many names", () => {
+    const names = (prefix: string, length = 140) => Array.from({ length }, (_, i) => prefix + i);
+    const receive = (): any => receiveMessageOnPort(port2 as any)!.message;
+    const clone = (value: unknown) => (port1.postMessage(value), receive());
+    // Names that are in the source leave an object a structure that it shares.
+    const literal = (names: string[]) => new Function(`return { ${names.map((it, i) => `${it}: ${i}`)} }`)();
+
+    describe.each([
+      ["a dictionary", withNames],
+      ["a literal", literal],
+    ])("%s", (_, make: (names: string[]) => any) => {
+      test.each([129, 130, 131, 600])("of %d names", count => {
+        const rows = [make(names("n", count)), { small: 1 }, make(names("n", count)), { small: 2 }];
+        rows.push(make(names("n", count)), make(names("n", count + 1)), make(names("n", count).reverse()));
+        rows[0].n100 = rows[2].n101 = rows[4].n102 = rows[0];
+        const result = clone(rows);
+        expect(result.map(Object.keys)).toEqual(rows.map(Object.keys));
+        expect(result).toEqual(rows);
+        expect(result.every(isPlain)).toBe(true);
+        expect([result[0].n100, result[2].n101, result[4].n102].every(it => it === result[0])).toBe(true);
+      });
+
+      test.each<[string, (it: any) => unknown]>([
+        ["deletes some", it => (delete it.n1, delete it.n100, delete it.n139)],
+        ["deletes all", it => (names("n").forEach((name, i) => i && delete it[name]), Bun.gc(true))],
+        ["reuses a slot", it => (delete it.n100, (it.added = 1), (it.n100 = "again"))],
+        ["adds a getter", it => lazy("n100", () => "got", it)],
+        ["hides one", it => Object.defineProperty(it, "n100", { enumerable: false })],
+        ["moves one to the prototype", it => (delete it.n100, Object.setPrototypeOf(it, { n100: 1 }))],
+      ])("with a getter that %s", (_, change) => {
+        const rows = [true, true, false].map(isChanged => {
+          const row = make(names("n"));
+          row.n0 = lazy("g", () => (isChanged && change(row), (isChanged = false)));
+          return row;
+        });
+        const result = clone(rows);
+        expect(result.map(Object.entries)).toEqual(
+          rows.map(row => names("n").flatMap(name => (Object.hasOwn(row, name) ? [[name, row[name]]] : []))),
+        );
+        expect(result.every(isPlain)).toBe(true);
+      });
+
+      test("inside of each other", () => {
+        let value: unknown = "end";
+        for (let i = 0; i < 40; i++) value = Object.assign(make(names("n", 140 + (i % 2))), { n100: value });
+        expect(JSON.stringify(clone(value))).toBe(JSON.stringify(value));
+      });
+
+      test("that cannot be cloned", () => {
+        const [marked, good] = [make(names("n")), make(names("n"))];
+        markAsUncloneable(marked);
+        for (const bad of [marked, Object.assign(make(names("n")), { n100: () => {} })]) {
+          expect(() => clone([good, bad])).toThrow("The object can not be cloned.");
+          expect(clone([good, { ...good }])).toEqual([good, good]);
+        }
+      });
+    });
+
+    test("of every kind", () => {
+      const unusual = ["", "é", "中", "\ud800", "__proto__", "01", "4294967295", Buffer.alloc(300, "l").toString()];
+      const object = withNames([...names("n"), ...unusual]);
+      delete object.n3;
+      Object.defineProperty(object, "n4", { enumerable: false });
+      Object.assign(object, { [Symbol("n5")]: 1, last: 1 });
+      lazy("n6", () => "got", object);
+      for (const hasElement of [false, true]) {
+        if (hasElement) object[7] = 1;
+        const result = clone(object);
+        expect(Reflect.ownKeys(result).map(key => [key, result[key]])).toEqual(Object.entries(object));
+        expect(isPlain(result)).toBe(true);
+      }
+      const emptied = withNames([...names("n"), ...unusual]);
+      lazy("n0", () => unusual.forEach(name => delete emptied[name]), emptied);
+      expect(Reflect.ownKeys(clone(emptied))).toEqual(names("n"));
+    });
+
+    test("that earlier messages in the queue have, or nearly", () => {
+      const kinds = Array.from({ length: 6 }, (_, i) => withNames([...names("n"), "own" + i], i));
+      const expected = Array.from({ length: 8 }, (_, round) => {
+        const rows = Array.from({ length: 8 }, (_, i) => ({ ...kinds[(round + i * i + (i >> 2)) % kinds.length] }));
+        const message = [...rows, kinds[0]];
+        if (round % 2) message.unshift({ small: 1 });
+        port1.postMessage(message);
+        const text = JSON.stringify(message);
+        delete kinds[0]["n" + round];
+        kinds[0]["added" + round] = round;
+        return text;
+      });
+      expect(expected.map(() => JSON.stringify(receive()))).toEqual(expected);
+    });
+
+    test("for several receivers", async () => {
+      const [sender, ...receivers] = [0, 1, 2].map(() => new BroadcastChannel("many names"));
+      try {
+        const rows = [withNames(names("n")), withNames(names("n"), 1)];
+        const received = receivers.map(
+          it =>
+            new Promise((resolve, reject) => {
+              it.onmessage = event => resolve(event.data);
+              it.onmessageerror = reject;
+            }),
+        );
+        sender.postMessage(rows);
+        expect(await Promise.all(received)).toEqual([rows, rows]);
+      } finally {
+        for (const channel of [sender, ...receivers]) channel.close();
+      }
+    });
+  });
+
   describe.each(ways.slice(0, 2))("%s", (_, clone) => {
     test.each<[string, (value: unknown, i: number) => unknown, (outer: any) => unknown]>([
       ["objects", value => ({ value }), it => it.value],
@@ -3032,3 +3142,71 @@ test.concurrent.each([
   expect(await proc.stdout.text()).toBe("true\n");
   expect(await proc.exited).toBe(0);
 });
+
+test.concurrent("the names of a large object outlive the thread that has sent it", async () => {
+  using dir = tempDir("names-outlive-sender", {
+    "index.js": `
+      const { Worker, MessageChannel, isMainThread, receiveMessageOnPort, workerData } = require("worker_threads");
+      const names = () => Array.from({ length: 200 }, (_, i) => "only in the worker " + i);
+      if (isMainThread) {
+        const { port1, port2 } = new MessageChannel();
+        new Worker(__filename, { workerData: port2, transferList: [port2] }).on("exit", () => {
+          Bun.gc(true);
+          const { message } = receiveMessageOnPort(port1);
+          console.log(Object.keys(message).join() === names().join(), names().every((it, i) => message[it] === i));
+          port1.close();
+        });
+      } else {
+        workerData.postMessage(Object.fromEntries(names().map((it, i) => [it, i])));
+        workerData.postMessage(Object.fromEntries(names().map((it, i) => [it + " is never read", i])));
+      }`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("true true\n");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent("queued messages do not copy the names of a large object", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const long = Buffer.alloc(40_000, "n").toString();
+       const object = Object.fromEntries(Array.from({ length: 130 }, (_, i) => [long + i, i]));
+       const { port1, port2 } = new MessageChannel();
+       const before = process.memoryUsage.rss();
+       for (let i = 0; i < 50; i++) port1.postMessage(object);
+       // Copies take 260 MB.
+       console.log(process.memoryUsage.rss() - before < 50_000_000);
+       port2.close();`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
+// Too slow in a debug build, and ASan keeps what each call has freed.
+test.concurrent.skipIf(isDebug || isASAN).each([2000, 5000])(
+  "queued messages share a list of %d names",
+  async count => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const object = Object.fromEntries(Array.from({ length: ${count} }, (_, i) => ["n" + i, true]));
+       const { port1, port2 } = new MessageChannel();
+       const before = process.memoryUsage.rss();
+       for (let i = 0; i < 10_000_000 / ${count}; i++) port1.postMessage(object);
+       // The values take 10 MB. A list for each message adds 80 MB.
+       console.log(process.memoryUsage.rss() - before < 60_000_000);
+       port2.close();`,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    expect(await proc.stdout.text()).toBe("true\n");
+    expect(await proc.exited).toBe(0);
+  },
+);

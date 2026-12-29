@@ -306,6 +306,11 @@ extern "C" EncodedJSValue JSC__JSFinalObject__createDictionary(JSGlobalObject* g
     return JSValue::encode(createObjectWithButterfly(globalObject->vm(), createDictionary(globalObject, names.span()), values.span()));
 }
 
+extern "C" EncodedJSValue JSC__JSFinalObject__createBlankDictionary(JSGlobalObject* globalObject, const FfiSlice<UniquedStringImpl*>& names)
+{
+    return JSValue::encode(createBlankObjectWithButterfly(globalObject->vm(), createDictionary(globalObject, names.span())));
+}
+
 extern "C" UniquedStringImpl* JSC__Identifier__createUnlessIndex(JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     Identifier identifier = toIdentifier(globalObject->vm(), name, NameIs::Rare);

@@ -457,7 +457,7 @@ pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
     .into_js(&cx.heap);
     let binding = wrapper.payload_guard();
     let path = &binding.node_fs.get().sync_error_buf;
-    // LSAN does not scan the JS heap, and the VM that runs macros is never torn down.
+    // LSAN does not scan a JS heap in libpas (`WebKitMallocForceEnabled=1`), and the VM may be alive at exit.
     bun_core::asan::register_root_region((&raw const *path).cast(), size_of_val(path));
     wrapper
 }

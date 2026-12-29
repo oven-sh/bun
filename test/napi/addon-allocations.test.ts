@@ -221,16 +221,11 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
     );
 
     // The thread that lent is a Worker, which has ended when the compiler thread lets go: no thread is left that may
-    // run the finalizer, and what it would read of the Worker is gone. AddressSanitizer sees the allocations of the
-    // engine if Malloc is set.
+    // run the finalizer, and what it would read of the Worker is gone.
     test.concurrent(
       "a compiler thread runs no finalizer of an external string when the thread that lent it has ended",
       async () => {
-        const result = await runBesideCompilerThreads([rounds, reads, "worker"], {
-          ...env,
-          ADDON: addon,
-          ...(isASAN && { Malloc: "1" }),
-        });
+        const result = await runBesideCompilerThreads([rounds, reads, "worker"], { ...env, ADDON: addon });
         expect(result).toEqual({ stdout: expect.any(String), stderr: [], exitCode: 0, signalCode: null });
         const report = JSON.parse(result.stdout);
         expect(report.insideB3).toBe(rounds);

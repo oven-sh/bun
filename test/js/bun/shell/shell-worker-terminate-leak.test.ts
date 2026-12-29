@@ -228,25 +228,7 @@ test.skipIf(!isASAN || isWindows)(
 );
 
 test.skipIf(!isASAN || isWindows)(
-  "worker.terminate() with a live Bun.$ arraybuffer redirect does not leak the pinned buffer",
-  async () => {
-    await runTerminateScenario(`
-      const out = new Uint8Array(1 << 16);
-      const running = Bun.$\`sh -c "echo ok > flag.txt && exec sleep 100" > \${out}\`.nothrow();
-      (async () => {
-        await running;
-      })();
-      while (!(await Bun.file("flag.txt").exists())) {
-        await Bun.sleep(5);
-      }
-      postMessage("ok");
-    `);
-  },
-  LEAK_TEST_TIMEOUT,
-);
-
-test.skipIf(!isASAN || isWindows)(
-  "worker.terminate() with a live Bun.$ arraybuffer redirect does not unpin a finalized ArrayBuffer",
+  "worker.terminate() with a live Bun.$ arraybuffer redirect does not leak the pinned buffer or unpin a finalized ArrayBuffer",
   async () => {
     // During lastChanceToFinalize the JSC::ArrayBuffer impls are already
     // deleted, so the teardown must not unpin through them.

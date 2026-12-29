@@ -217,6 +217,8 @@ pub(crate) type Queue = UnboundedQueue<Box<AsyncHttp<'static>>>;
 pub struct InitOpts {
     pub ca: &'static [bun_core::SensitiveCString],
     pub abs_ca_file_name: &'static bun_core::ZStr,
+    /// Don't warn about skipped certificates.
+    pub silent: bool,
 
     pub on_init_error: fn(err: InitError, opts: &InitOpts) -> !,
 }
@@ -226,6 +228,7 @@ impl Default for InitOpts {
         Self {
             ca: &[],
             abs_ca_file_name: bun_core::ZStr::EMPTY,
+            silent: false,
             on_init_error: on_init_error_noop,
         }
     }

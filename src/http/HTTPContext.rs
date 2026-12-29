@@ -4,6 +4,7 @@ use core::ops::ControlFlow::{self, Break, Continue};
 use core::ptr::NonNull;
 use std::sync::Arc;
 
+use crate::ca_file::CaFile;
 use crate::http_thread::InitOpts as HTTPThreadInitOpts;
 use crate::internal_state::TransportEnd;
 use crate::request_trace::Endpoints;
@@ -586,7 +587,26 @@ impl<const SSL: bool> HTTPContext<SSL> {
             request_cert: 1,
             ..Default::default()
         };
-        self.init_with_opts(&opts)
+        let err = match self.init_with_opts(&opts) {
+            Err(err @ (InitError::LoadCAFile | InitError::InvalidCAFile)) => err,
+            result => return result,
+        };
+
+        let file = CaFile::read(init_opts.abs_ca_file_name).ok_or(err)?;
+        if !init_opts.silent {
+            for line in &file.skipped_lines {
+                bun_core::warn!(
+                    "skipping the certificate on line {} of the CA file '{}': it can't be parsed",
+                    line,
+                    bun_core::fmt::escape_control_chars(init_opts.abs_ca_file_name),
+                );
+            }
+        }
+        self.init_with_opts(&uws::SocketContext::BunSocketContextOptions {
+            ca: Some(file.certificates.as_slice()).into(),
+            ca_file_name: None,
+            ..opts
+        })
     }
 
     pub(crate) fn init(&mut self) {

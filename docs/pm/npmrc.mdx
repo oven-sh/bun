@@ -243,6 +243,8 @@ cafile=/path/to/ca-bundle.crt
 
 If both are set, only `cafile` is used. A `ca` or `cafile` in a later `.npmrc` or in `bunfig.toml`, or `--ca` / `--cafile` on the command line, replaces both.
 
+If Bun can't parse a certificate in `cafile`, it prints a warning and trusts the other certificates. The install fails instead if there are no others, or if the file also has a `TRUSTED CERTIFICATE` block.
+
 ### `omit` and `include`: Control dependency types
 
 Control which dependency types Bun installs:

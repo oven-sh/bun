@@ -21,10 +21,11 @@ async function compare(name: string, flags: string, args: string[] = [], variabl
   expect(await run(cwd, ["sh", "-c", 'ulimit -t 100; exec ./main "$@"', "sh", ...args], variables)).toEqual(expected);
 }
 
+const MODES = ["--without=inference", "--without=inference,system", "--without=parts"];
+// The heap is much smaller with ASan.
+const length = isASAN ? 2 ** 19 : 2 ** 22;
+
 describe.concurrent.skipIf(!hasTier)("a string that grows", () => {
-  const MODES = ["--without=inference", "--without=inference,system", "--without=parts"];
-  // The heap is much smaller with ASan.
-  const length = isASAN ? 2 ** 19 : 2 ** 22;
   test.each(MODES)("is not copied each time, %s", flags => compare("growth.cjs", flags, [String(length)]));
   test("nor in a closed program", () => compare("socket.cjs", "--without=parts"));
   // With --check, cells become common almost at once.
@@ -32,4 +33,14 @@ describe.concurrent.skipIf(!hasTier)("a string that grows", () => {
   test.each(MODES)("keeps its characters, %s", flags => compare("steps.cjs", `${flags} --check`, ["6000"]));
   test("also under stress", () =>
     compare("steps.cjs", "--without=inference --check", ["1000"], { BUN_STATIC_STRESS: "5" }));
+});
+
+describe.concurrent.skipIf(!hasTier)("a long key", () => {
+  const sizes = isASAN ? [String(length), "8000"] : [String(2 ** 24), "400000"];
+  test.each(["argument", "kept"])("is not read each time that it comes from the engine, %s", kind =>
+    compare("keys.cjs", "--without=inference", [kind, ...sizes]),
+  );
+  test.each(MODES)("keeps its characters, %s", flags => compare("many-keys.cjs", `${flags} --check`, ["1", "40"]));
+  test("also under stress", () =>
+    compare("many-keys.cjs", "--without=inference --check", ["1", "10"], { BUN_STATIC_STRESS: "5" }));
 });

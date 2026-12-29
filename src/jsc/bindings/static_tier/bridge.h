@@ -154,6 +154,16 @@ struct Bridge {
     B has_returned { false };
     B is_used_by_engine(void) const { return !text.isNull() && !text.impl()->hasOneRef(); }
   } long_strings[4];
+  // The last few long atoms that have crossed. An entry keeps neither side's string. See "known_key".
+  struct LongKey {
+    P string { nullptr };
+    // Those of the atom. Once the cell has died, anything may be there.
+    P characters { nullptr };
+    JSC::Weak<JSC::JSString> cell {};
+    u32 hash { 0 }, copies { 0 };
+    B is_wide { false };
+    B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
+  } long_keys[4];
   // The second is about what the latest literal takes.
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   HashMap<u64, JSC::Symbol*> symbols;
@@ -654,6 +664,16 @@ static String share_text(P s, B counts = true) {
   return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
+// The cell may be null.
+static Bridge::LongKey& remember_key(P s, const String& atom, JSC::JSString* cell) {
+  auto& all = BRIDGE.long_keys;
+  auto* found = std::find_if(all, std::end(all) - 1, [&](auto& key) { return key.characters == characters_of(atom); });
+  std::rotate(all, found, found + 1);
+  if (all->characters != characters_of(atom) || all->hash != atom.impl()->hash()) *all = { .characters = characters_of(atom), .hash = atom.impl()->hash() };
+  all->string = s, all->is_wide = !atom.is8Bit();
+  if (!all->cell && cell && cell->tryGetValueImpl() == atom.impl()) all->cell = JSC::Weak(cell);
+  return *all;
+}
 static Ref<JSC::ArrayBuffer> buffer_around(P bytes) {
   note_shared(bytes);
   return JSC::ArrayBuffer::createFromBytes({ (const u8*)BYTES_OF(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) { release_later(bytes); }));
@@ -1266,6 +1286,18 @@ INLINE P original_of_long(StringImpl* text) {
   for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
   return nullptr;
 }
+// An atom may come once for each object of the program's in which the engine looks it up.
+static P known_key(const String& text) {
+  for (auto& key : BRIDGE.long_keys) {
+    P s = key.string;
+    if (!s || key.is_wide == text.is8Bit()) continue;
+    if (key.characters != characters_of(text) || LEN(s) != text.length()) continue;
+    auto units = [&] { return IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)); };
+    if (key.cell || (!is_rope(s) && units() == text)) return s;
+    key = {};
+  }
+  return nullptr;
+}
 // The same text may cross any number of times, and be kept each time. See "shared_text" in json_tokens.h.
 static P shared_long_text(const String& text) {
   NO_ROOT u64 misses;
@@ -1286,20 +1318,31 @@ static P shared_long_text(const String& text) {
   return pair()[1] = pair()[0], pair()[0] = { P_R(s), hash }, has_recent_texts = true, s;
 }
 // Or null. The collections of a small heap are too short to look at the recent texts.
-OUTLINE P long_without_copy(const String& text) {
-  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: str_without_copy(*text.impl()) ?: take_back_long(text);
-  return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
+OUTLINE P long_without_copy(const String& text, JSC::JSString* cell) {
+  auto shared = [&] { return STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr; };
+  if (text.length() < 1024) return shared();
+  if (P s = original_of_long(text.impl())) return s;
+  // Nothing keeps the result yet, so malloc must not collect.
+  waiting_frame = 0;
+  if (P s = known_key(text)) return text.impl()->isAtom() ? remember_key(s, text, cell).string : s;
+  if (P s = str_without_copy(*text.impl()) ?: take_back_long(text)) return s;
+  if (!text.impl()->isAtom()) return shared();
+  // Each copy may lead to a collection that frees it. That only matters if the program allocates far less than that itself.
+  B counts = 2 * pages_since_key * PAGE < text.sizeInBytes();
+  auto& key = remember_key(shared() ?: str_of(text), text, cell);
+  if (counts) key.copies++, do_keys_stay |= key.is_copied_often();
+  return pages_since_key = 0, key.string;
 }
 OUTLINE P big_of_magnitude(std::span<const uintptr_t>, B is_negative);
-static void put_text(StringImpl& text, B may_recur = is_frugal) {
+static void put_text(StringImpl& text, B may_recur = is_frugal, JSC::JSString* cell = nullptr) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.isAtom();
-  P s = is_key ? R_P(BRIDGE.atoms.get(&text)) : text.length() > MAX_COPIED ? long_without_copy(text) : nullptr;
+  P s = is_key ? R_P(BRIDGE.atoms.get(&text)) : text.length() > MAX_COPIED ? long_without_copy(text, cell) : nullptr;
   if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });
 }
-INLINE void put_text(const String& text, B may_recur = is_frugal) { put_text(*(text.impl() ?: StringImpl::empty()), may_recur); }
+INLINE void put_text(const String& text, B may_recur = is_frugal, JSC::JSString* cell = nullptr) { put_text(*(text.impl() ?: StringImpl::empty()), may_recur, cell); }
 // This runs code, so it comes before the message is started.
 static void prepare_symbol(JSC::Symbol* symbol) {
   if (BRIDGE.symbol_ids.contains(symbol)) return;
@@ -1398,7 +1441,7 @@ static void put_value(JSValue x) {
       if (!BRIDGE.realm->vm().hasPendingTerminationException()) die("out of memory: a string from the engine");
       if (text.isEmpty()) text = "0"_s;
     }
-    return put(Tag::String), put_text(text);
+    return put(Tag::String), put_text(text, is_frugal, JSC::asString(x));
   }
   auto* symbol = JSC::asSymbol(x);
   B is_new = !BRIDGE.symbol_ids.contains(symbol);
@@ -1699,7 +1742,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
     JSValue x = value_at(n);
     // It is usually the receiver too.
     if (id.isInt32() && x == value_at(0) && !BRIDGE.gift) put(Tag::Static), put_id(Tag::Static, id.asInt32());
-    else if (x.isString() && !JSC::asString(x)->isRope()) put(Tag::String), put_text(*JSC::asString(x)->tryGetValue(false).data);
+    else if (x.isString() && !JSC::asString(x)->isRope()) put(Tag::String), put_text(*JSC::asString(x)->tryGetValue(false).data, is_frugal, JSC::asString(x));
     else put_value(x);
   }
   scope.release();

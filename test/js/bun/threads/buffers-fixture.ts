@@ -1,4 +1,4 @@
-import { cc, dlopen, JSCallback, read, type Pointer } from "bun:ffi";
+import { cc, dlopen, JSCallback, ptr, read, type Pointer } from "bun:ffi";
 import assert from "node:assert/strict";
 import { randomFill } from "node:crypto";
 import { once } from "node:events";
@@ -246,6 +246,67 @@ export const cases: Record<string, () => unknown> = {
     const hasPointer = has_pointer(bytes, step, 3n);
     thread.join();
     assert.equal(hasPointer, !buffer.detached);
+  },
+
+  "ffi: a cstring that compiled C returns is read before another thread can free the argument that it points into"() {
+    writeFileSync(
+      "same.c",
+      `char* same(char* p, volatile int* step) {
+         if (step) *step = 2;
+         for (volatile int i = 0; i < 100000; i++) {}
+         return p;
+       }
+       char* with_env(void* env, char* p, int* step) { return same(p, step); }`,
+    );
+    const { same, with_env } = cc({
+      source: "same.c",
+      symbols: {
+        same: { args: ["ptr", "ptr"], returns: "cstring" },
+        with_env: { args: ["napi_env", "ptr", "ptr"], returns: "cstring" },
+      },
+    }).symbols as any;
+    const results = [null, Buffer.from("\0"), Buffer.from("é\0")].map(it => same(it, null));
+    assert.deepEqual(results, [null, "", "é"]);
+    assert.deepEqual([same.name, same.native(1234, null), same.ptr], ["same (same.c)", 1234, same.native.ptr]);
+    assert.throws(() => same({}, null), TypeError);
+
+    for (let i = 0; i < 60; i++) {
+      const view = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 4 })).fill(65, 0, 3);
+      const step = new Int32Array(1);
+      const thread = new Thread(() => {
+        for (Atomics.store(step, 0, 1); Atomics.load(step, 0) === 1;) {}
+        // Shrinking unmaps the bytes unless they are pinned.
+        while (Atomics.load(step, 0) === 2) view.buffer.resize(view.length ? 0 : 4);
+      });
+      while (!Atomics.load(step, 0)) {}
+      const result = i % 4 ? same(view, step) : with_env(null, view, step);
+      Atomics.store(step, 0, 3);
+      assert.match(result, /^(AAA)?$/);
+      thread.join();
+    }
+  },
+
+  "ffi: a cstring that compiled C returns outlasts the WebAssembly.Memory that it points into"() {
+    writeFileSync("wait.c", "char* same(char* p, volatile int* step) { for (*step = 2; *step == 2;) {} return p; }");
+    const { same } = cc({ source: "wait.c", symbols: { same: { args: ["ptr", "ptr"], returns: "cstring" } } }).symbols;
+    const step = new Int32Array(1);
+    let view: Uint8Array | undefined;
+    function growDuringCall() {
+      const memory = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+      const address = ptr(memory.buffer);
+      memory.grow(1);
+      // It does not stay in place in every build.
+      if (ptr(memory.buffer) !== address) return;
+      view = new Uint8Array(memory.buffer).fill(65, 0, 3);
+      for (Atomics.store(step, 0, 1); Atomics.load(step, 0) === 1;) {}
+      memory.grow(1);
+    }
+    const owner = new Thread(
+      () => (growDuringCall(), void setImmediate(() => (Bun.gc(true), Atomics.store(step, 0, 3)))),
+    );
+    while (!Atomics.load(step, 0)) {}
+    if (view) assert.equal(same(view, step), "AAA");
+    owner.join();
   },
 
   "ffi: compiled C does not get the ptr property of an object that is restricted to another thread"() {

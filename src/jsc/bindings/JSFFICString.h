@@ -29,4 +29,7 @@ private:
     void finishCreation(JSC::VM&);
 };
 
+// With threads. Wraps a function of cc() that returns a pointer, so that it returns the string there, or null.
+JSC_DECLARE_HOST_FUNCTION(jsReturningCString);
+
 }

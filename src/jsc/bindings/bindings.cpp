@@ -192,6 +192,7 @@
 #include "ErrorStackFrame.h"
 #include "AsyncStackTrace.h"
 #include "ErrorStackTrace.h"
+#include "ExistingArrayBuffer.h"
 #include "ObjectBindings.h"
 #include "NodeVM.h"
 
@@ -3799,16 +3800,6 @@ CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
             buf->unpin();
     } else if (type == JSC::DataViewType || JSC::isTypedArrayType(type))
         static_cast<JSC::JSArrayBufferView*>(cell)->unpinStorage();
-}
-
-// Returns the ArrayBuffer that `value` already has, or null. Never materializes one.
-static ALWAYS_INLINE JSC::ArrayBuffer* existingArrayBuffer(JSC::JSValue value)
-{
-    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
-        return view->hasArrayBuffer() ? view->possiblySharedBuffer() : nullptr;
-    if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value))
-        return jb->impl();
-    return nullptr;
 }
 
 CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)

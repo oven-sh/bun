@@ -2,10 +2,12 @@
 
 #include "JSFFICString.h"
 
+#include "ExistingArrayBuffer.h"
 #include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <cmath>
 
 extern "C" JSC::EncodedJSValue Bun__FFI__CString__transcode(JSC::JSGlobalObject*, JSC::EncodedJSValue ptr, JSC::EncodedJSValue byteOffset, JSC::EncodedJSValue byteLength);
@@ -75,6 +77,32 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructFFICString, NEVER_INLINE, (JSG
     JSValue transcoded = JSValue::decode(Bun__FFI__CString__transcode(globalObject, JSValue::encode(ptrValue), JSValue::encode(offsetArgument), JSValue::encode(lengthArgument)));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(transcoded);
+}
+
+// The result can point into an argument, which another thread can free as soon as this one runs any JavaScript.
+static EncodedJSValue callAndReadCString(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue function)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    ArgList arguments { callFrame };
+    // Growing detaches their buffers even during the call.
+    Vector<ArrayBuffer::OwnersOfWasmMemory, 1> wasmMemories;
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        if (auto* buffer = existingArrayBuffer(arguments.at(i)); buffer && buffer->isWasmMemory())
+            wasmMemories.append(buffer->ownersOfWasmMemory());
+    }
+
+    JSValue pointer = JSC::call(globalObject, function, JSC::getCallData(function), jsUndefined(), arguments);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (pointer.isNull())
+        return JSValue::encode(pointer);
+    RELEASE_AND_RETURN(scope, Bun__FFI__CString__transcode(globalObject, JSValue::encode(pointer), encodedJSUndefined(), encodedJSUndefined()));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsReturningCString, (JSGlobalObject * realm, CallFrame* callFrame))
+{
+    JSValue function = callFrame->argument(0);
+    auto call = [function](JSGlobalObject* globalObject, CallFrame* frame) { return callAndReadCString(globalObject, frame, function); };
+    return JSValue::encode(JSNativeStdFunction::create(getVM(realm), realm, 0, emptyString(), WTF::move(call), function));
 }
 
 }

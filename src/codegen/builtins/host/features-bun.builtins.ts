@@ -225,7 +225,13 @@ export default b.declarations(
       "printSource",
     ),
   ),
-  extendAll(["Ffi"], "bun:ffi", "%FFI%", "%FFICallback%"),
+  extendAll(
+    ["Ffi"],
+    "bun:ffi",
+    "%FFI%",
+    "%FFICallback%",
+    ...nativeBindings("NewCppFunction", "JSFFICString.cpp", "jsReturningCString"),
+  ),
 
   extendAll(["Plugin", ...runtimeTranspilerFeatures], "Bun.plugin"),
 

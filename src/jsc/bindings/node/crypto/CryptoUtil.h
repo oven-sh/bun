@@ -10,6 +10,18 @@ namespace Bun {
 
 using namespace JSC;
 
+struct WipeBuffer {
+    void operator()(JSC::JSArrayBufferView*) const;
+};
+
+// Zeroes the buffer that a key was decoded into from a string. Never for a buffer that a script has passed.
+class DecodedKey : public std::unique_ptr<JSC::JSArrayBufferView, WipeBuffer> {
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    using unique_ptr::unique_ptr;
+};
+
 enum class DSASigEnc {
     DER,
     P1363,

@@ -736,6 +736,12 @@ std::optional<Vector<uint8_t>> copyArgumentBytes(JSGlobalObject* globalObject, T
     return Vector<uint8_t>(bytes);
 }
 
+void WipeBuffer::operator()(JSArrayBufferView* buffer) const
+{
+    OPENSSL_cleanse(buffer->vector(), buffer->byteLength());
+    ensureStillAliveHere(buffer);
+}
+
 bool isStringOrBuffer(JSValue value)
 {
     if (value.isString()) {
@@ -945,6 +951,7 @@ void parseKeyEncoding(JSGlobalObject* globalObject, ThrowScope& scope, JSObject*
     if (!passphraseValue.isUndefined()) {
         JSArrayBufferView* passphraseView = getArrayBufferOrView(globalObject, scope, passphraseValue, "key.passphrase"_s, encodingValue);
         RETURN_IF_EXCEPTION(scope, );
+        DecodedKey decoded { passphraseValue.isString() ? passphraseView : nullptr };
         // BoringSSL's length parameter is an `int`.
         if (passphraseView->byteLength() > INT_MAX) {
             ERR::OUT_OF_RANGE(scope, globalObject, "passphrase is too big"_s);

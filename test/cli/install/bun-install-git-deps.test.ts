@@ -4041,6 +4041,26 @@ test.concurrent.skipIf(!`${gitKnowsSha256.stdout}${gitKnowsSha256.stderr}`.inclu
   expect(unlocked.exitCode).toBe(1);
 });
 
+test.concurrent.each([
+  ["dep", [], 'Run "bun update dep" to pin it again'],
+  ["my dep", [], 'Run "bun update <name>" to pin it again'],
+  ["dep", ["--offline"], `--offline: git commit "${Buffer.alloc(40, "a")}" for "dep" is not in the cache`],
+])("the error for a missing locked commit of %j with %j", async (name, flags, message) => {
+  using dir = tempDir("git-dep-missing-commit", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "dep", branch: "main" }]);
+  const project = writeProject(root, { [name]: `git+${pathToFileURL(bare)}#main` });
+  expect((await runInstall(project, join(root, "cache"), {})).exitCode).toBe(0);
+
+  const lockfile = Bun.file(join(project, "bun.lock"));
+  await lockfile.write((await lockfile.text()).replaceAll(branchCommits(bare).main, Buffer.alloc(40, "a").toString()));
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {}, ...flags);
+  expect(stderr).toContain(message);
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent("a git dependency with a submodule, under the user's own settings for submodules", async () => {
   using dir = tempDir("git-dep-submodule-settings", { gitconfig: "[submodule]\n\trecurse = true\n\tactive = .\n" });
   const root = String(dir);

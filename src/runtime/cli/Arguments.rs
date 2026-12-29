@@ -905,7 +905,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
         ),
         parse_param!(
-            "--deprecated-namespace-object-setters  Give bundled module namespace objects a setter per export, so assigning to them does not throw. Deprecated"
+            "--deprecated-namespace-object-setters  Give bundled module namespace objects a configurable property with a setter per export, so assigning to, deleting or redefining one does not throw. Deprecated"
         ),
         parse_param!("--no-deprecated-namespace-object-setters"),
         parse_param!("--minify                         Minify syntax, whitespace and identifiers"),

@@ -196,8 +196,9 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--deprecated-namespace-object-setters" type="boolean">
-  Give module namespace objects a setter per export, so assigning to a property doesn't throw. This was the default
-  before Bun 1.5 and is removed in a future release
+  Give module namespace objects a setter per export, so assigning to a property doesn't throw, and keep each property
+  configurable, so deleting or redefining it doesn't throw. This was the default before Bun 1.5 and is removed in a
+  future release
 </ParamField>
 
 <ParamField path="--minify" type="boolean">

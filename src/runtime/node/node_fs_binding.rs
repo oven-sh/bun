@@ -538,7 +538,13 @@ pub(crate) fn lseek(cx: &mut JsScope<'_>, fd: i32, offset: u64, whence: i32) -> 
     #[cfg(not(windows))]
     let result = bun_standalone_graph::read_descriptor(fd, seek);
     #[cfg(windows)]
-    let result = seek();
+    let result = match bun_sys::windows::guess_handle(fd) {
+        // Windows makes up an offset for these.
+        bun_sys::windows::HandleKind::Pipe | bun_sys::windows::HandleKind::Tty => Err(
+            bun_sys::Error::from_code(bun_sys::E::ESPIPE, bun_sys::Tag::lseek),
+        ),
+        bun_sys::windows::HandleKind::File | bun_sys::windows::HandleKind::Unknown => seek(),
+    };
     let global = cx.global();
     result
         .map(i64::cast_unsigned)

@@ -1140,7 +1140,7 @@ impl Tag {
     pub const lchmod: Tag = Tag(23);
     pub const lchown: Tag = Tag(24);
     pub const link: Tag = Tag(25);
-    pub(crate) const lseek: Tag = Tag(26);
+    pub const lseek: Tag = Tag(26);
     pub const lstat: Tag = Tag(27);
     pub const lutime: Tag = Tag(28);
     pub const mkdir: Tag = Tag(29);

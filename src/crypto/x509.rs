@@ -27,7 +27,6 @@ const SIGNATURE_ALGORITHM_OID_BUFFER_SIZE: usize = 128;
 /// DER or PEM. Exact DER skips the PEM reader, and reports the error that the reader would have left.
 pub fn parse(data: RacyBytes<'_>) -> Result<OwnedX509, CryptoErrorStore> {
     let _clear = ClearErrorOnReturn::new();
-    let data = crate::skip_byte_order_mark(data);
     let der = crate::der::leading_sequence(data);
     let cert = match der.filter(|it| it.len() == data.len()) {
         Some(der) => OwnedX509::from_der(der).ok_or(ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE)),

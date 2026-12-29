@@ -55,7 +55,7 @@ private:
     void finishCreation(VM& vm, JSObject* prototype)
     {
         Base::finishCreation(vm, 1, "WebView"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype,
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype,
             PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         putDirectNativeFunction(vm, globalObject(), Identifier::fromString(vm, "closeAll"_s),
             0, jsWebViewConstructorCloseAll, ImplementationVisibility::Public, NoIntrinsic,

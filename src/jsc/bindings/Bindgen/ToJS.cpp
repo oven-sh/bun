@@ -176,7 +176,7 @@ extern "C" EncodedJSValue Bun__Bindgen__tryCopyString(JSGlobalObject* globalObje
     auto copy = Zig::toStringCopy(*text);
     if (copy.isNull() && text->len) [[unlikely]]
         return {};
-    return JSValue::encode(jsString(getVM(globalObject), WTF::move(copy)));
+    return JSValue::encode(jsString(getVM(globalObject), copy.releaseImpl()));
 }
 
 extern "C" EncodedJSValue Bun__Bindgen__enumerationValueToJS(JSGlobalObject* globalObject, unsigned index)

@@ -159,6 +159,6 @@ extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* 
     auto parsedFlags = JSC::Yarr::parseFlags(flags->tryGetValue().data);
     if (!parsedFlags)
         return nullptr;
-    auto* regExp = JSC::RegExp::create(vm, pattern->tryGetValue().data, *parsedFlags);
+    auto* regExp = JSC::RegExp::create(vm, pattern->tryGetValue()->get(), *parsedFlags);
     return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp) : nullptr;
 }

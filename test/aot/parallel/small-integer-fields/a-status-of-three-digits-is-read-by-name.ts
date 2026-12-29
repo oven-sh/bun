@@ -1,5 +1,6 @@
 // Code that runs seldom reads a field by name from a value of unknown type. The table of fields answers for a field that holds 200 or 404 as it does for any integer of 32 bits, so the run time is not asked.
-// COUNT: operation:operationAOTGetByIdAndCache = 0
+// The run time is asked once at the first read of a name, and never again under that name: here for SHELF and for log, and not for the field.
+// COUNT: operation:operationAOTGetByIdAndCache <= 2
 const key = process.env.SHELF || "shelf";
 const few = process.argv.length;
 const anything: any = few > 50 ? { shelf: 0 } : globalThis;

@@ -486,6 +486,42 @@ describe.concurrent.each(["ws", "wss"] as const)("%s: close()", scheme => {
 // The socket polls for writable after the upgrade (TLS), after pause() and after resume().
 // None of those writable events should call drain().
 describe.concurrent.each(["ws", "wss"] as const)("%s: drain()", scheme => {
+  it.skipIf(isWindows)("fires after publish() returned -1 and the next flush emptied the buffer", async () => {
+    const opened = Promise.withResolvers<Bun.ServerWebSocket<undefined>>();
+    const drained = Promise.withResolvers<number>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      ...(scheme === "wss" ? { tls: cert } : {}),
+      fetch(req, s) {
+        if (s.upgrade(req)) return;
+        return new Response("no", { status: 500 });
+      },
+      websocket: {
+        open(ws) {
+          ws.subscribe("t");
+          opened.resolve(ws);
+        },
+        message() {},
+        drain(ws) {
+          drained.resolve(ws.getBufferedAmount());
+        },
+      },
+    });
+    const { sock } = await pausedClient(server.port, scheme === "wss");
+    try {
+      const ws = await opened.promise;
+      setSocketOptions(ws, 1, 4096);
+      const payload = Buffer.alloc(1000);
+      while (server.publish("t", payload, false) !== -1);
+      // The kernel now has room for everything that is buffered, so the end-of-tick flush succeeds.
+      setSocketOptions(ws, 1, 1024 * 1024);
+      expect(await drained.promise).toBe(0);
+    } finally {
+      sock.destroy();
+    }
+  });
+
   it("doesn't fire without backpressure", async () => {
     let drains = 0;
     await using server = Bun.serve({

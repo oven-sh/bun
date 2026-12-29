@@ -111,7 +111,6 @@ fn parse_check_flags<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> Result<'
     let mut get_own = |name: &str| -> Result<'a, _> {
         let name = Identifier::new(&cx.heap, EncodedSlice::latin1(name.as_bytes()));
         let value = options.get_if_own_enumerable(cx, &name)?;
-        cx.heap.release(name)?;
         Ok(value.unwrap_or(JsLocal::UNDEFINED))
     };
     let subject = get_own("subject")?;

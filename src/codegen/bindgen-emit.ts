@@ -1670,7 +1670,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const cppSymbol = (key: string) =>
     key === "@@inspectCustom"
       ? "WebCore::builtinNames(vm).inspectCustomPublicName()"
-      : `vm.propertyNames->${wellKnownSymbol(key)}Symbol`;
+      : `JSC::Identifiers::${wellKnownSymbol(key)}Symbol()`;
   const builtinRow = (builtin: Builtin) =>
     row(
       builtin.name,
@@ -1766,7 +1766,7 @@ ${privateFunctions
     )
     .join("")}${
     type.prototypeBase === "Error" && !type.webIDL
-      ? `    prototype->putDirectWithoutTransition(vm, vm.propertyNames->name, JSC::jsString(vm, WTF::String(${asciiLiteral(name)})), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
+      ? `    prototype->putDirectWithoutTransition(vm, JSC::Identifiers::nameAtom(), JSC::jsString(vm, WTF::String(${asciiLiteral(name)}).releaseImpl()), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
       : ""
   }${type.inheritsToStringTag ? "" : `    Bun::putToStringTagWithoutTransition(vm, prototype, ${type.cpp}::info());`}`;
   return `${cppSourceForCell(type, guards)}

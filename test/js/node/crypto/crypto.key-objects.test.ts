@@ -832,6 +832,9 @@ describe("crypto.KeyObjects", () => {
     expect(createPrivateKey("\ufeff" + privatePem).equals(createPrivateKey(privatePem))).toBe(true);
     expect(createPublicKey("\ufeff" + publicPem).equals(createPublicKey(publicPem))).toBe(true);
     expect(createPublicKey("\ufeff" + privatePem).equals(createPublicKey(publicPem))).toBe(true);
+    const noStartLine = expect.objectContaining({ name: "Error", code: "ERR_OSSL_PEM_NO_START_LINE" });
+    expect(() => createPrivateKey("\ufeff\ufeff" + privatePem)).toThrow(noStartLine);
+    expect(() => createPublicKey("\ufeff\ufeff" + publicPem)).toThrow(noStartLine);
   });
 
   test.each([

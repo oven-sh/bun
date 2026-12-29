@@ -269,9 +269,7 @@ pub fn parse_private(
 ) -> Result<PKey, ParseKeyError> {
     let _clear = ClearErrorOnReturn::new();
     let key = match format {
-        KeyInputFormat::Pem => {
-            OwnedEvpPkey::from_private_key_pem(crate::skip_byte_order_mark(data.into()), passphrase)
-        }
+        KeyInputFormat::Pem => OwnedEvpPkey::from_private_key_pem(data.into(), passphrase),
         KeyInputFormat::Der(PkEncodingType::Pkcs1) => {
             OwnedEvpPkey::from_private_key_der(data.into())
         }
@@ -309,7 +307,6 @@ fn parse_pkcs1_public_key(der: &[u8]) -> Option<PKey> {
 }
 
 fn parse_public_pem(pem: RacyBytes<'_>) -> Option<PKey> {
-    let pem = crate::skip_byte_order_mark(pem);
     parse_pem(pem, c"PUBLIC KEY".into(), parse_spki)
         .or_else(|| parse_pem(pem, c"RSA PUBLIC KEY".into(), parse_pkcs1_public_key))
         .or_else(|| {

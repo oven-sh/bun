@@ -701,6 +701,36 @@ describe.each(implementations)("ws client send ($name)", ({ ws: implementation, 
       expect(ws.bufferedAmount).toBe(0);
     });
 
+    // Skipped on Windows because Winsock accepts everything on loopback, so nothing is ever buffered.
+    test.concurrent.skipIf(!builtin || isWindows)(
+      "over TLS, is 0 only if the process can exit without losing a message",
+      async () => {
+        await using peer = await createPeer({
+          secure: true,
+          respond: conn => (conn.socket.pause(), withSmallReceiveBuffer(conn)),
+        });
+        const script = `
+          const ws = new WebSocket(process.env.PEER_URL, { rejectUnauthorized: false, perMessageDeflate: false });
+          ws.on("open", () => {
+            shrinkBuffers({ sender: ws });
+            let written = -1;
+            do ws.send(Buffer.alloc(20000)), written++;
+            while (ws.bufferedAmount === 0);
+            console.log(written);
+            process.exit(0);
+          });
+        `;
+        // A VM that is torn down at exit resets its sockets.
+        const env = { PEER_URL: peer.url, BUN_DESTRUCT_VM_ON_EXIT: "0" };
+        const { lines, exitCode } = await runScript({ specifier }, script, env);
+        const conn = await peer.connection();
+        conn.socket.resume();
+        expect((await conn.remainingFrames()).length).toBeGreaterThanOrEqual(Number(lines[0]));
+        expect(exitCode).toBe(0);
+      },
+      scriptTimeout,
+    );
+
     test("callbacks of buffered sends don't fire until the peer reads", async () => {
       await using client = await openClient(implementation, { perMessageDeflate: false });
       const { ws, conn } = client;

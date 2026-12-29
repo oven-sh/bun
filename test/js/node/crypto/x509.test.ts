@@ -136,6 +136,10 @@ describe("new X509Certificate()", () => {
   test("with a PEM that starts with a byte order mark", () => {
     const pem = readFileSync(path.join(import.meta.dir, "..", "test", "fixtures", "keys", "agent1-cert.pem"), "utf8");
     expect(new X509Certificate("\ufeff" + pem).fingerprint256).toBe(new X509Certificate(pem).fingerprint256);
+    const noStartLine = expect.objectContaining({ name: "Error", code: "ERR_OSSL_PEM_NO_START_LINE" });
+    expect(() => new X509Certificate("\ufeff\ufeff" + pem)).toThrow(noStartLine);
+    const der = new X509Certificate(pem).raw;
+    expect(() => new X509Certificate(Buffer.concat([Buffer.from("\ufeff"), der]))).toThrow(noStartLine);
   });
 
   test("with a detached view, which is empty", () => {

@@ -94,19 +94,19 @@ static String tryCreateErrorEvent(ZigException& exception, unsigned maxStringLen
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString().left(maxStringLength));
+        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString().left(maxStringLength).releaseImpl());
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(frame->source_url.toWTFString().left(maxStringLength));
+        urls->addItem(frame->source_url.toWTFString().left(maxStringLength).releaseImpl());
     }
 
     auto params = JSON::Object::create();
-    params->setString("message"_s, exception.message.toWTFString().left(maxStringLength));
-    params->setString("name"_s, exception.name.toWTFString().left(maxStringLength));
+    params->setString("message"_s, exception.message.toWTFString().left(maxStringLength).releaseImpl());
+    params->setString("name"_s, exception.name.toWTFString().left(maxStringLength).releaseImpl());
     params->setArray("urls"_s, WTF::move(urls));
     params->setArray("lineColumns"_s, WTF::move(lineColumns));
     params->setArray("sourceLines"_s, WTF::move(sourceLines));
@@ -172,7 +172,7 @@ Protocol::ErrorStringOr<ModuleGraph> InspectorLifecycleAgent::getModuleGraph()
         // ModuleMap is hash-ordered; sort so the inspector output is stable.
         std::sort(keys.begin(), keys.end(), WTF::codePointCompareLessThan);
         for (auto& k : keys)
-            esm->addItem(k);
+            esm->addItem(k.impl());
     }
 
     Ref<JSON::ArrayOf<String>> cjs = JSON::ArrayOf<String>::create();

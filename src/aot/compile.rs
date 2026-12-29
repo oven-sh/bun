@@ -415,7 +415,6 @@ pub fn compile(
     let request = EngineRequest {
         options: options.aot,
         identity: options.executable_identity,
-        image_form: options.image_form,
         thread_count: options.thread_count(),
         lists_inlined_strings: options.lists_modules,
     };

@@ -53,14 +53,14 @@ function passWaiter(promise, inner) {
 
 function settleGathering(gathering, other, fails, value) {
   "use shared";
-  if (other) return void $call(fails ? other.reject : other.resolve, undefined, value);
+  if (other) return $call(fails ? other.reject : other.resolve, undefined, value);
   const promise = $c_dyn_end_gathering(gathering);
   if (promise) fails ? rejectPromise(promise, value) : resolvePromise(promise, value);
 }
 function countArrival(gathering, other, results) {
   if ($c_dyn_count_items(gathering, -1)) return;
   const fails = $c_dyn_job_marks(gathering) === GATHERS_ERRORS;
-  settleGathering(gathering, other, fails, fails ? new AggregateError(results) : results);
+  return settleGathering(gathering, other, fails, fails ? new AggregateError(results) : results);
 }
 const settledResult = (fails, value) =>
   fails ? { status: "rejected", reason: value } : { status: "fulfilled", value };

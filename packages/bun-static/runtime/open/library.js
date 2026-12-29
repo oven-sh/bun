@@ -384,7 +384,7 @@ function combine(C, items, kind) {
         (0,
         result => {
           if (isDone || !results || !promise) return;
-          ((isDone = true), (results[at] = result), countArrival(gathering, other, results));
+          return ((isDone = true), (results[at] = result), countArrival(gathering, other, results));
         });
       const onValue =
         kind === GATHERS_OUTCOMES

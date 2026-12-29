@@ -10,6 +10,7 @@ use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_core::text_for_json_parse::is_taken_by_json_parse;
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -96,7 +97,6 @@ use crate::load::sources::{
 };
 use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
-use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};

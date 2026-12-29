@@ -1,4 +1,4 @@
-pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
+pub fn is_taken_by_json_parse(text: &[u8]) -> bool {
     let mut reader = Reader { text, at: 0 };
     let mut open = Vec::new();
     loop {
@@ -139,7 +139,8 @@ mod tests {
 
     #[test]
     fn takes_what_json_parse_takes() {
-        let deep = [vec![b'['; 100_000], vec![b']'; 100_000]].concat();
+        let depth = if cfg!(miri) { 100 } else { 100_000 };
+        let deep = [vec![b'['; depth], vec![b']'; depth]].concat();
         let taken: &[&[u8]] = &[
             b"{}",
             b"[]",

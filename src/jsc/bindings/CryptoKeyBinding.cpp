@@ -10,7 +10,6 @@
 #include "headers-handwritten.h"
 #include "ncrypto.h"
 #include <JavaScriptCore/JSCInlines.h>
-#include <JavaScriptCore/JSONObject.h>
 #include <openssl/aes.h>
 #include <openssl/bytestring.h>
 
@@ -126,11 +125,6 @@ extern "C" EncodedJSValue Bun__createCryptoError(JSGlobalObject* globalObject, u
     JSValue error = createCryptoError(globalObject, scope, code, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(error);
-}
-
-extern "C" EncodedJSValue Bun__tryParseSecretJSON(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& latin1)
-{
-    return JSValue::encode(JSONParse(globalObject, StringView(byteCast<Latin1Character>(latin1.span()))));
 }
 
 }

@@ -2027,6 +2027,33 @@ const cases = {
     assert.strictEqual(new Set(all.flat()).size, 6000);
   },
 
+  async "vm modules of one context get distinct default identifiers"() {
+    const { createContext, SyntheticModule } = require("node:vm");
+    const identifierIn = context => new SyntheticModule([], () => {}, { context }).identifier;
+    const upTo = length => Array.from({ length }, (_, id) => `vm:module(${id})`).sort();
+
+    const context = createContext({});
+    const all = await race(() => Array.from({ length: 1500 }, () => identifierIn(context)));
+    assert.deepStrictEqual(all.flat().sort(), upTo(6000));
+
+    // No thread goes on until all have found that the context has no counter yet.
+    const gate = { waiting: 4 };
+    function defineProperty(...args) {
+      if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+      for (let waiting; (waiting = Atomics.load(gate, "waiting")) > 0;) Atomics.wait(gate, "waiting", waiting);
+      return Reflect.defineProperty(...args);
+    }
+    const fresh = createContext(new Proxy({}, { defineProperty }));
+    const first = await race(() => identifierIn(fresh));
+    assert.deepStrictEqual([...first.sort(), identifierIn(fresh)], upTo(5));
+
+    // As without threads, the counter can be inherited, or not be a number.
+    const parent = createContext({});
+    assert.deepStrictEqual([parent, createContext({ __proto__: parent })].map(identifierIn), upTo(2));
+    const answersText = createContext(new Proxy({}, { get: () => "7" }));
+    assert.deepStrictEqual([answersText, answersText].map(identifierIn), ["vm:module(7)", "vm:module(7)"]);
+  },
+
   async "url.parse() warns once"() {
     const { parse } = require("node:url");
     const counts = { DEP0169: 0, ready: 0 };

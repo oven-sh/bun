@@ -323,11 +323,18 @@ class Module {
     } else if (context === undefined) {
       identifier = `${defaultModuleName}(${globalModuleId++})`;
     } else if (context[kPerContextModuleId] !== undefined) {
-      const curId = context[kPerContextModuleId];
+      const curId = USES_THREADS
+        ? require("internal/threads").claimNumber(context, context[kPerContextModuleId])
+        : context[kPerContextModuleId];
       identifier = `${defaultModuleName}(${curId})`;
       context[kPerContextModuleId] += 1;
     } else {
-      identifier = `${defaultModuleName}(0)`;
+      if (USES_THREADS) {
+        const id = require("internal/threads").claimNumber(context, 0);
+        identifier = `${defaultModuleName}(${id})`;
+      } else {
+        identifier = `${defaultModuleName}(0)`;
+      }
       ObjectDefineProperty(context, kPerContextModuleId, {
         __proto__: null,
         value: 1,

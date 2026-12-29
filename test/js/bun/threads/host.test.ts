@@ -1411,6 +1411,281 @@ describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name
   },
 );
 
+describe.concurrent.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "an addon's cleanup at an exit",
+  () => {
+    let helpers: string, load: string;
+    beforeAll(() => {
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      helpers = `
+        const path = ${JSON.stringify(compileFixture(join(import.meta.dir, "exit-addon-fixture.c"), { flags }))};
+        const fs = require("fs"), { dlopen } = require("bun:ffi"), { parentPort } = require("worker_threads");
+        const native = (name, ...args) => dlopen(path, { [name]: { args, returns: "int" } }).symbols[name];`;
+      load = `${helpers} process.dlopen(globalThis.addon = { exports: {} }, path);`;
+    });
+
+    /** After `start()`, a Thread is in the native `call`. */
+    const prelude = (call: string, buffer = "addon.exports") => `${load}
+      const { promise, resolve } = Promise.withResolvers(), isStarted = native("is_started");
+      const { port } = globalThis.server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      server.unref();
+      new Thread(async () => {
+        await promise;
+        for (const call = native("${call}", "ptr", "int"), buffer = ${buffer}; ; ) call(buffer, port);
+      });
+      function start() {
+        for (resolve(); !isStarted(); ) Bun.sleepSync(1);
+      }`;
+    const all = ["hook", "async hook", "function", "wrap", "buffer", "instance data", "posted"];
+    const cleanedUp = { stdout: all, stderr: "", exitCode: 0 };
+    const withoutTeardown = { env: { BUN_DESTRUCT_VM_ON_EXIT: "0" }, exitsWithLiveVM: true };
+
+    function inWorker(worker: string, options?: Options) {
+      const main = `
+        const worker = new (require("worker_threads").Worker)("./worker.js");
+        worker.on("message", () => worker.terminate()).on("error", error => error === 0 || console.error(error));`;
+      return run(main, { ...options, files: { "worker.js": worker } });
+    }
+
+    describe("waits for a call that has its buffer", () => {
+      describe.each(["briefly", "until_closed"])("%s", call => {
+        test.each(["parentPort.postMessage(0)", "process.exit()", "throw 0"])(
+          "in a Worker that ends with %s",
+          async end => {
+            expect(await inWorker(`${prelude(call)} start(); ${end}`)).toEqual(cleanedUp);
+          },
+        );
+      });
+
+      test("after transfer()", async () => {
+        expect(
+          await inWorker(`${prelude("briefly", "addon.exports.buffer.transfer()")} start(); process.exit()`),
+        ).toEqual(cleanedUp);
+      });
+
+      test.each(["0", "63", "64", "65"])("from a callback, after %s other buffers", async EARLIER_RESULTS => {
+        const callback = `(globalThis.callback = new (require("bun:ffi").JSCallback)(isWanted => (isWanted ? addon.exports : (others[others.length] = Bun.mmap(path, { shared: false }))), { args: ["int"], returns: "ptr" })).ptr`;
+        expect(
+          await inWorker(`const others = []; ${prelude("with_result", callback)} start(); process.exit()`, {
+            env: { EARLIER_RESULTS },
+          }),
+        ).toEqual(cleanedUp);
+      });
+
+      test("without closing its thread-safe functions early", async () => {
+        expect(
+          await inWorker(`${prelude("until_closed")} start(); process.exit()`, { env: { PRODUCES: "1" } }),
+        ).toEqual(cleanedUp);
+      });
+
+      test("from another load of the library", async () => {
+        const worker = `${prelude("until_closed")} process.dlopen(addon, path); start(); process.exit()`;
+        expect(await inWorker(worker, { env: { FIRST_LOAD_IS_EMPTY: "1" } })).toEqual({
+          ...cleanedUp,
+          stdout: ["empty", ...all],
+        });
+      });
+
+      test("but another library's does not", async () => {
+        const main = `${prelude("until_closed")}
+          fs.copyFileSync(path, "other.node");
+          process.dlopen(globalThis.other = { exports: {} }, fs.realpathSync("other.node"));
+          process.on("exit", start);`;
+        expect(await run(main, withoutTeardown)).toEqual(cleanedUp);
+      });
+
+      test.each([
+        ["briefly", withoutTeardown, all],
+        ["until_closed", withoutTeardown, [""]],
+        ["until_closed", { env: { BUN_DESTRUCT_VM_ON_EXIT: "1" } }, all],
+      ])("%s on the main thread, with %j", async (call, options, stdout) => {
+        expect(await run(`${prelude(call)} process.on("exit", start);`, options)).toEqual({ ...cleanedUp, stdout });
+      });
+
+      test("in the REPL, which ends while Threads run", async () => {
+        const args = ["--useJSThreads", "repl", "-e", `require("./main.js"); throw 0`];
+        expect(await run(`${prelude("briefly")} start();`, { args })).toMatchObject({ stdout: all, exitCode: 1 });
+      });
+    });
+
+    describe("does not wait for anything else", () => {
+      test.each([
+        ["until_hook", "PRODUCES"],
+        ["until_closed", "PRODUCES"],
+        ["until_refused", "UNBOUNDED"],
+        ["until_called", "UNBOUNDED"],
+      ])("a call %s, with %s", async (call, variable) => {
+        expect(
+          await inWorker(`${prelude(call, "null")} start(); process.exit()`, { env: { [variable]: "1" } }),
+        ).toEqual(cleanedUp);
+      });
+
+      test("a call that never returns, on the main thread", async () => {
+        expect(await run(`${prelude("until_closed", "null")} process.on("exit", start);`, withoutTeardown)).toEqual(
+          cleanedUp,
+        );
+      });
+
+      test.each(["Buffer.alloc(1)", "addon.exports"])("a read into %s that a finalizer ends", async buffer => {
+        const worker = `${load}
+          const { promise, resolve } = Promise.withResolvers();
+          new Thread(() => resolve(fs.read(native("end_of_pipe")(), ${buffer}, 0, 1, null, () => {})));
+          promise.then(() => parentPort.postMessage(0));`;
+        expect(await inWorker(worker)).toEqual(cleanedUp);
+      });
+
+      test("a finished write of its buffer whose callback has not run", async () => {
+        const worker = `${prelude("until_hook", `(fs.writeFile("a", addon.exports, () => {}), null)`)}
+          fs.writeFile("b", addon.exports, () => {});
+          for (start(); !["a", "b"].every(name => fs.statSync(name, { throwIfNoEntry: false })?.size); ) Bun.sleepSync(1);
+          process.exit();`;
+        expect(await inWorker(worker, { env: { PRODUCES: "1" } })).toEqual(cleanedUp);
+      });
+
+      test("writes that are queued behind async work that a hook ends", async () => {
+        const worker = `${prelude("until_appended", "null")}
+          const queued = Promise.withResolvers();
+          new Thread(() => queued.resolve(Array.from({ length: 20 }, () => fs.appendFile("appended", "a", () => {}))));
+          queued.promise.then(() => (start(), process.exit()));`;
+        const { stdout, ...rest } = await inWorker(worker, { env: { FILLS_POOL: "1" } });
+        expect({ stdout: stdout.filter(line => line !== "posted"), ...rest }).toEqual({
+          ...cleanedUp,
+          stdout: all.slice(0, -1),
+        });
+      });
+
+      test("a Worker and a response that a waiting Thread has open", async () => {
+        using endless = Bun.serve({
+          port: 0,
+          fetch: () => new Response(new ReadableStream({ pull: stream => stream.enqueue(new Uint8Array(65536)) })),
+        });
+        const main = `${load}
+          new Thread(async () => {
+            new Worker("./worker.js").unref();
+            globalThis.unread = await fetch("${endless.url}");
+            await new Promise(() => {});
+          });`;
+        expect(await run(main, { ...withoutTeardown, files: { "worker.js": "setInterval(() => {}, 1000)" } })).toEqual(
+          cleanedUp,
+        );
+      });
+    });
+
+    test("is left out by the main thread while a Thread keeps running", async () => {
+      const main = `${load}
+        const { promise, resolve } = Promise.withResolvers(), isStarted = native("is_started");
+        const movable = new WebAssembly.Memory({ initial: 1 }).buffer;
+        new Thread(async () => (await promise, native("until_hook", "ptr", "int")(new Uint8Array(movable), 0)));
+        process.on("exit", () => { for (resolve(); !isStarted(); ) Bun.sleepSync(1); });`;
+      const env = { ...withoutTeardown.env, BUN_JSC_useWasmFastMemory: "0" };
+      expect(await run(main, { ...withoutTeardown, env })).toEqual({ ...cleanedUp, stdout: [""] });
+    });
+
+    describe.each([{}, { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }])("with %j", env => {
+      test.each([
+        ["readSync()", `fs.readSync.bind(null, native("end_of_pipe")(), buffer, 0, 1)`],
+        ["readvSync()", `fs.readvSync.bind(null, native("end_of_pipe")(), [buffer])`],
+        ["a writeSync() that fails", `fs.writeSync.bind(null, native("full_pipe")(), "x")`],
+        ["a Bun.write() that fails", `Bun.write.bind(null, Bun.file(native("full_pipe")()), "x")`],
+        [
+          "spawnSync()",
+          `Bun.spawnSync.bind(null, ["head", "-c1"], { stdio: [native("end_of_pipe")(), "ignore", "ignore"] })`,
+        ],
+        [
+          "a call through cc()",
+          `cc({ source: "wait.c", symbols: { wait_for: { args: ["int"] } } }).symbols.wait_for.bind(null, native("end_of_pipe")())`,
+        ],
+      ])("is the end of a Thread that is blocked in %s", async (_, wait) => {
+        const files = {
+          "wait.c": "long read(int, void *, unsigned long); void wait_for(int fd) { read(fd, &fd, 1); }",
+          "worker.js": `${load}
+            const { cc } = require("bun:ffi"), buffer = addon.exports, state = { ready: 0 };
+            new Thread(() => (Atomics.add(state, "ready", 1), Bun.sleepSync(1e6)));
+            new Thread(() => {
+              const wait = ${wait};
+              Atomics.add(state, "ready", 1);
+              try { wait(); } finally { buffer[0] = 1; }
+            });
+            do Bun.sleepSync(10); while (Atomics.load(state, "ready") < 2);
+            process.exit();`,
+        };
+        const main = `${helpers}
+          const firstByte = native("first_byte");
+          new (require("worker_threads").Worker)("./worker.js").on("exit", () => console.log(firstByte()));`;
+        expect(await run(main, { files, env })).toEqual({ ...cleanedUp, stdout: [...all, "0"] });
+      });
+    });
+
+    test.each([
+      ["a typed array", "new Int32Array(new SharedArrayBuffer(4)), key = 0"],
+      ["a property", `{ key: 0 }, key = "key"`],
+    ])("is the end of a Thread that has been notified on %s, but has not run yet", async (_, place) => {
+      const worker = `${load}
+        const HAS_HOOK_BEGUN = 1, buffer = addon.exports, state = { ready: 0 }, place = ${place};
+        const { pbkdf2Sync } = require("crypto");
+        new Thread(() => {
+          Atomics.wait(place, key, 0);
+          buffer[0] = buffer[HAS_HOOK_BEGUN];
+        });
+        new Thread(() => {
+          do Bun.sleepSync(1); while (!Atomics.notify(place, key));
+          Atomics.store(state, "ready", 1);
+          for (;;) pbkdf2Sync("", "", 1e5, 64, "sha512");
+        });
+        while (!Atomics.load(state, "ready")) Bun.sleepSync(1);
+        process.exit();`;
+      const main = `${helpers}
+        const firstByte = native("first_byte");
+        new (require("worker_threads").Worker)("./worker.js").on("exit", () => console.log(firstByte()));`;
+      const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+      expect(await run(main, { files: { "worker.js": worker }, env })).toEqual({ ...cleanedUp, stdout: [...all, "0"] });
+    });
+
+    test("a Thread reads and writes its buffer before that", async () => {
+      const main = `${load}
+        console.log(await new Thread(async () => {
+          const view = addon.exports.subarray(8, 16);
+          view.write("abcdefgh");
+          await fs.promises.writeFile("file", view);
+          await using file = await fs.promises.open("file");
+          fs.readSync(file.fd, view, 1, 1, 7);
+          await file.read(view, 3, 1, 6);
+          await file.readv([view.subarray(6)], 0);
+          return String(view);
+        }).asyncJoin());`;
+      expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["ahcgefab", ...all] });
+    });
+
+    test("keeps a listener that an ended Thread has left from its buffer", async () => {
+      // Whenever the hook begins, several come due while it waits for one.
+      const main = `${load}
+        const [HAS_HOOK_BEGUN, HOOK_WAITS] = [1, 2];
+        function listener() {
+          if (!addon.exports[HAS_HOOK_BEGUN]) return;
+          console.log("too late");
+          addon.exports[HOOK_WAITS] = 0;
+        }
+        addon.exports[HOOK_WAITS] = 1;
+        await new Thread(() => {
+          globalThis.signals = Array.from({ length: 200 }, (_, i) => AbortSignal.timeout(30 * ++i));
+          for (const signal of signals) signal.onabort = listener;
+        }).asyncJoin();`;
+      expect(await run(main)).toEqual(cleanedUp);
+    });
+
+    test("may free the characters of its external strings", async () => {
+      const main = `${load}
+        const strings = [addon.exports.makeString()], count = native("count_finalized_strings");
+        native("overwrite_characters")();
+        console.log(await new Thread(() => strings.pop().toUpperCase()).asyncJoin());
+        while (!count()) Bun.gc(true), await Bun.sleep(1);
+        console.log(count());`;
+      expect(await run(main)).toEqual({ ...cleanedUp, stdout: ["EXTERNAL", "1", ...all] });
+    });
+  },
+);
+
 test.concurrent(
   "a test environment's process that a thread used first works in the next file of --isolate",
   async () => {

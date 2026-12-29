@@ -3946,7 +3946,7 @@ pub(crate) mod args {
             };
 
             if let ReadBuffer::PinnedBuffer(pinned) = &mut buffer
-                && pinned.write_to_scratch_if_wasm(offset as usize, length as usize)
+                && pinned.write_to_scratch_if_needed(offset as usize, length as usize)
             {
                 offset = 0;
             }

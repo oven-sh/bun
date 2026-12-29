@@ -602,6 +602,8 @@ public:
     void* instanceData = nullptr;
     Bun::NapiFinalizer instanceDataFinalizer;
     std::unique_ptr<char[]> filename;
+    // Its function that registers the module, the same for each load. Null for all of bun:ffi.
+    const void* library { nullptr };
     // Running total reported via napi_adjust_external_memory. JSC's
     // deprecatedReportExtraMemory has no decrement path, so we keep a signed
     // accumulator and only forward positive growth to the JSC heap. Tracked

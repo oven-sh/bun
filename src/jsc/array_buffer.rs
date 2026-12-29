@@ -123,8 +123,9 @@ unsafe extern "C" {
     // safe: by-value `JSValue`; no-op for non-buffer values.
     safe fn JSC__JSValue__unpinArrayBuffer(v: JSValue);
     // safe: by-value `JSValue`; false for non-buffer values.
-    safe fn JSC__JSValue__isNonSharedWasmMemory(v: JSValue) -> bool;
+    safe fn JSC__JSValue__needsScratchForWriting(v: JSValue) -> bool;
     safe fn JSC__JSValue__canBeFreedWhilePinned(v: JSValue) -> bool;
+    safe fn Bun__JSThreads__isCutOffFromAddons() -> bool;
     // safe: by-value `JSValue`; empty for non-buffer values.
     safe fn JSC__JSValue__findWasmMemory(v: JSValue, out_offset: &mut usize) -> JSValue;
     // safe: by-value `JSValue`; the callee always fills both out-params.
@@ -192,6 +193,7 @@ impl ArrayBuffer {
     /// True if a pin doesn't keep these bytes mapped. `resize()` unmaps the pages it trims, and
     /// `grow()` detaches a non-shared `WebAssembly.Memory`'s buffer regardless of the pin count,
     /// which frees the old block immediately or when the memory is collected.
+    /// On a Thread, an addon's cleanup can free its external buffers.
     /// Copy these bytes if the borrow outlives the call.
     ///
     /// A call instead of a field, so that `as_array_buffer` callers that never ask don't pay for the answer.
@@ -445,7 +447,7 @@ pub struct PinnedArrayBuffer {
     buffer: ArrayBuffer,
     rooted: bool,
     /// Set when [`copy_if_freeable_while_pinned`](Self::copy_if_freeable_while_pinned) or
-    /// [`write_to_scratch_if_wasm`](Self::write_to_scratch_if_wasm) replaced the JS storage.
+    /// [`write_to_scratch_if_needed`](Self::write_to_scratch_if_needed) replaced the JS storage.
     /// Boxed because it is rare and this struct is moved by value on hot paths.
     copy: Option<Box<NativeCopy>>,
 }
@@ -453,7 +455,7 @@ pub struct PinnedArrayBuffer {
 /// Native bytes that `buffer.ptr` points to instead of the JS storage.
 struct NativeCopy {
     bytes: Vec<u8>,
-    /// The `WebAssembly.Memory` and the offset in it where [`write_back`](PinnedArrayBuffer::write_back) copies `bytes`.
+    /// The `WebAssembly.Memory`, or the view of an addon's memory, and the offset in it where [`write_back`](PinnedArrayBuffer::write_back) copies `bytes`.
     /// `grow()` detaches the view but keeps the offset valid. `None` for a read-only snapshot.
     write_back_to: Option<(ProtectedJSValue, usize)>,
 }
@@ -464,6 +466,9 @@ impl NativeCopy {
         let Some((memory, offset)) = &self.write_back_to else {
             return;
         };
+        if crate::js_threads::enabled() && Bun__JSThreads__isCutOffFromAddons() {
+            return;
+        }
         let n = len.min(self.bytes.len());
         ArrayBuffer::write_to_live(memory.value(), *offset, &self.bytes[..n]);
     }
@@ -556,10 +561,10 @@ impl PinnedArrayBuffer {
 
     /// Swaps in `len` bytes of scratch space if `grow()` could free the block while a job writes to
     /// it. If this returns true, the job writes from index 0 and [`write_back`](Self::write_back)
-    /// copies the bytes to `offset`, even if `grow()` detached the view.
+    /// copies the bytes to `offset`, even if `grow()` detached the view. On a Thread, likewise for an addon's memory.
     #[inline]
-    pub fn write_to_scratch_if_wasm(&mut self, offset: usize, len: usize) -> bool {
-        if len == 0 || !JSC__JSValue__isNonSharedWasmMemory(self.buffer.value) {
+    pub fn write_to_scratch_if_needed(&mut self, offset: usize, len: usize) -> bool {
+        if len == 0 || !JSC__JSValue__needsScratchForWriting(self.buffer.value) {
             return false;
         }
         // Nothing can detach the view of a collected memory.
@@ -579,7 +584,7 @@ impl PinnedArrayBuffer {
     }
 
     /// Call on the JS thread after the job is done. Copies the `len` bytes it wrote into the memory.
-    /// No-op unless [`write_to_scratch_if_wasm`](Self::write_to_scratch_if_wasm) returned true.
+    /// No-op unless [`write_to_scratch_if_needed`](Self::write_to_scratch_if_needed) returned true.
     #[inline]
     pub fn write_back(&mut self, len: usize) {
         if let Some(scratch) = self.copy.take_if(|copy| copy.write_back_to.is_some()) {
@@ -606,6 +611,9 @@ impl PinnedArrayBuffer {
     /// change while pinned (see [`ArrayBuffer::can_be_freed_while_pinned`]).
     fn live_range(&self) -> (*mut u8, usize) {
         debug_assert!(self.copy.is_none());
+        if crate::js_threads::enabled() && Bun__JSThreads__isCutOffFromAddons() {
+            return (ptr::null_mut(), 0);
+        }
         let mut ptr = ptr::null_mut();
         let mut byte_len = 0usize;
         JSC__JSValue__arrayBufferExtent(self.buffer.value, &mut ptr, &mut byte_len);

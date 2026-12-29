@@ -65,7 +65,7 @@ extern "C" NEVER_INLINE void Bun__JSThreads__leaveBlocking(uint64_t token)
 
 extern "C" void Bun__JSThreads__runBlocking(void* function, void (*call)(void*))
 {
-    BlockingScope::run(WhileBlocked::ChangeAnything, [&] { call(function); });
+    BlockingScope::runCall([&] { call(function); });
 }
 
 extern "C" NEVER_INLINE ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSValue encodedValue, bool shared)
@@ -730,6 +730,22 @@ extern "C" void Bun__JSThreads__waitWithLocksSetAside(VM* vm, void (*wait)())
 extern "C" void Bun__JSThreads__terminate(VM* vm)
 {
     vm->group()->scheduler().terminateThreads();
+}
+
+extern "C" void Bun__JSThreads__endScriptAfterCalls(VM* vm)
+{
+    vm->group()->endScriptAfterCalls();
+}
+
+extern "C" void Bun__JSThreads__didCall(VM* vm)
+{
+    BlockingScope::didCall(*vm);
+}
+
+extern "C" bool Bun__JSThreads__isCutOffFromAddons()
+{
+    VM& vm = *VMGroup::currentVM();
+    return vm.isThreadVM() && vm.group()->endsScriptAfterCalls();
 }
 
 extern "C" bool Bun__JSThreads__areTerminating(VM* vm)

@@ -839,6 +839,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 
     auto env = globalObject->makeNapiEnv(nmodule);
     env->filename = WTF::move(filename_cstr);
+    env->library = reinterpret_cast<const void*>(napi_register_module_v1);
 
     auto encoded = reinterpret_cast<EncodedJSValue>(napi_register_module_v1(env.ptr(), reinterpret_cast<napi_value>(exportsValue)));
     env->throwPendingException();

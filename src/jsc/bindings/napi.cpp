@@ -16,6 +16,7 @@
 #include "napi_macros.h"
 #include "napi_finalizer.h"
 #include "napi_type_tag.h"
+#include "AddonBuffers.h"
 
 #include "helpers.h"
 #include <JavaScriptCore/FrameTracers.h>
@@ -744,6 +745,7 @@ void Napi::executePendingNapiModule(Zig::GlobalObject* globalObject, const napi_
     }
 
     Ref<NapiEnv> env = globalObject->makeNapiEnv(mod);
+    env->library = reinterpret_cast<const void*>(mod.nm_register_func);
     auto keyStr = WTF::String::fromUTF8(mod.nm_modname);
 
     JSValue exportsObject = object->get(globalObject, WebCore::builtinNames(vm).exportsPublicName());
@@ -1510,11 +1512,24 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
     bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString && !JSC::threadsEnabled();
     if (isLong)
         env->charactersOfAddons->add(str);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
-        finalizeExternalString(WTF::move(env), finalize_callback, str, hint, isLong);
-    });
+    std::span<const ExternalChar> characters { reinterpret_cast<const ExternalChar*>(str), length };
+    RefPtr<WTF::ExternalStringImpl> impl;
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // A cleanup hook can free the addon's characters while a Thread still reads the string.
+        std::span<ExternalChar> own;
+        RefPtr copy = WTF::StringImpl::tryCreateUninitialized(length, own);
+        NAPI_RETURN_EARLY_IF_FALSE(env, copy, napi_generic_failure);
+        memcpySpan(own, characters);
+        impl = WTF::ExternalStringImpl::create(std::span<const ExternalChar> { own }, finalize_hint, [finalize_callback, env = Ref { *env }, str, copy = WTF::move(copy)](void* hint, void*, unsigned) mutable {
+            finalizeExternalString(WTF::move(env), finalize_callback, str, hint, false);
+        });
+    } else {
+        impl = WTF::ExternalStringImpl::create(characters, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) mutable {
+            finalizeExternalString(WTF::move(env), finalize_callback, str, hint, isLong);
+        });
+    }
 
-    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)).releaseImpl());
+    JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(impl.releaseNonNull()).releaseImpl());
     ensureStillAliveHere(out);
     *result = toNapi(out, globalObject);
     ensureStillAliveHere(out);
@@ -2398,6 +2413,12 @@ public:
     {
     }
 
+    ~NapiExternalBufferDestructor()
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            Bun::AddonBuffers::remove(static_cast<SharedTask*>(this));
+    }
+
     // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
@@ -2422,6 +2443,8 @@ public:
         m_armed = true;
         if (m_cb)
             m_bound = &m_env->addFinalizer(finalizeAtEnvCleanup, this, data);
+        if (JSC::threadsEnabled()) [[unlikely]]
+            Bun::AddonBuffers::add(static_cast<SharedTask*>(this), { &m_env->vm(), m_env->library });
     }
 
 private:
@@ -3458,6 +3481,16 @@ extern "C" void NapiEnv__asyncWorkEnteredThreadPool(napi_env env)
 extern "C" void NapiEnv__asyncWorkLeftThreadPool(napi_env env)
 {
     env->asyncWorkLeftThreadPool();
+}
+
+extern "C" bool NapiEnv__hasExternalBuffers(napi_env env)
+{
+    return Bun::AddonBuffers::hasAny({ &env->vm(), env->library });
+}
+
+extern "C" bool NapiEnv__mayThreadUseExternalBuffer(napi_env env)
+{
+    return Bun::AddonBuffers::mayThreadUse({ &env->vm(), env->library });
 }
 
 extern "C" void NapiEnv__runFinalizers(void* env)

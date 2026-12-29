@@ -2503,14 +2503,61 @@ unsafe extern "C" {
 /// `env` lives until its VM has run its cleanup hooks.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
-    unsafe extern "C" {
-        fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
-    }
     let rare_data = env.to_js().bun_vm().rare_data();
+    let clean_up = if bun_core::js_threads::enabled() {
+        clean_up_env_with_threads
+    } else {
+        Bun__napi_cleanup_env_cpp
+    };
+    // SAFETY: fn contract.
+    unsafe { rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), clean_up) };
+}
+
+unsafe extern "C" {
+    fn Bun__napi_cleanup_env_cpp(env: *mut c_void);
+    fn NapiEnv__hasExternalBuffers(env: *mut c_void) -> bool;
+    fn NapiEnv__mayThreadUseExternalBuffer(env: *mut c_void) -> bool;
+}
+
+/// See `AddonBuffers.h`.
+///
+/// # Safety
+/// `env` is a `NapiEnv` of this thread, which lives until it is cleaned up.
+unsafe extern "C" fn clean_up_env_with_threads(env: *mut c_void) {
+    use core::time::Duration;
+
+    unsafe fn try_clean_up(env: *mut c_void, patience: Duration) -> bool {
+        // SAFETY: as the caller's.
+        unsafe {
+            let is_unused = || !NapiEnv__mayThreadUseExternalBuffer(env);
+            let may = !NapiEnv__hasExternalBuffers(env)
+                || VirtualMachine::get().end_script_of_js_threads_and_wait(patience, &is_unused);
+            if may {
+                Bun__napi_cleanup_env_cpp(env);
+            }
+            may
+        }
+    }
+    unsafe extern "C" fn after_other_envs(env: *mut c_void) {
+        // SAFETY: as the caller's.
+        unsafe {
+            if !try_clean_up(env, Duration::from_secs(1)) {
+                // The call may be blocked on something that those close.
+                (VirtualMachine::get().rare_data())
+                    .push_cleanup_hook_after_sweeps(env, after_sweeps);
+            }
+        }
+    }
+    unsafe extern "C" fn after_sweeps(env: *mut c_void) {
+        // SAFETY: as the caller's.
+        unsafe { try_clean_up(env, Duration::MAX) };
+    }
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
-    };
+        if !try_clean_up(env, Duration::ZERO) {
+            (VirtualMachine::get().rare_data()).push_cleanup_hook(env, after_other_envs);
+        }
+    }
 }
 
 /// # Safety

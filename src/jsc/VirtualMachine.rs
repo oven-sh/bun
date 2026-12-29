@@ -115,7 +115,7 @@ pub struct InitOptions {
     pub mini_mode: bool,
 }
 
-/// It only moves forward.
+/// It only moves forward, but for `RareData::cleanup_hooks_after_sweeps`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lifecycle {
     Running,
@@ -2231,7 +2231,8 @@ impl VirtualMachine {
     ///     everything registered as stoppable closed natively (servers,
     ///     listeners, sockets, watchers, subprocess/pipe/tty handles, in-flight
     ///     fetch/S3/Bun.build aborted or cancelled), socket groups and the DNS
-    ///     channel closed; the realm's `Thread`s go through A and B.
+    ///     channel closed; addons whose buffers a `Thread` was using cleaned up;
+    ///     the realm's `Thread`s go through A and B.
     ///  B. release — OS-level cron calls, memory pressure watch,
     ///     user and GC-controller timers cancelled; child
     ///     workers joined; this VM's sqlite connections closed; **the wait**:
@@ -2277,6 +2278,14 @@ impl VirtualMachine {
         }
         // After the sweeps, since a thread can be blocked on something that they close.
         if kind != Teardown::JsThread && self.js_thread_group().is_some() {
+            if let Some(rare) = self.rare_data.get() {
+                let late = rare.cleanup_hooks_after_sweeps.take();
+                rare.cleanup_hooks.with_mut(|hooks| hooks.extend(late));
+                // Or the finalizers that they post would be dropped.
+                let lifecycle = self.lifecycle.replace(Lifecycle::ShuttingDown);
+                self.run_cleanup_hooks();
+                self.lifecycle.set(lifecycle);
+            }
             self.shut_down_js_threads();
             // Again, for the modules that they loaded meanwhile.
             self.forbid_script();

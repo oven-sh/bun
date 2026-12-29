@@ -33,6 +33,8 @@ unsafe extern "C" {
     safe fn WTF__numberOfProcessorCores() -> c_int;
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__endScriptAfterCalls(vm: &VM);
+    safe fn Bun__JSThreads__didCall(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__terminateAndWait(vm: &VM);
     fn Bun__JSThreads__abandonLocks();
@@ -93,6 +95,8 @@ unsafe extern "C" {
 pub struct Group {
     root: Root,
     root_handle: VmHandle,
+    thread_handles: Guarded<Vec<VmHandle>>,
+    end_of_script: std::sync::OnceLock<Instant>,
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
     root_outlives_errors: bool,
@@ -172,6 +176,8 @@ impl Group {
         Self {
             root: Root(NonNull::from(root)),
             root_handle: root.handle(),
+            thread_handles: Guarded::new(Vec::new()),
+            end_of_script: std::sync::OnceLock::new(),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
             root_runs_no_compiled_program: bun_core::runs_no_compiled_program(),
@@ -393,6 +399,36 @@ impl VirtualMachine {
             }
             Bun__JSThreads__terminate(self.jsc_vm());
             self.send_last_messages_of_threads();
+        }
+    }
+
+    /// After that. A Thread that is blocked or has not started runs no more script. `patience` counts from the first call.
+    pub fn end_script_of_js_threads_and_wait(
+        &self,
+        patience: Duration,
+        is_done: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(group) = self.js_thread_group() else {
+            return true;
+        };
+        let start = group.end_of_script.get_or_init(|| {
+            // A task for an idle VM starts another Thread.
+            group.thread_handles.lock().iter().for_each(VmHandle::stop);
+            Bun__JSThreads__terminate(self.jsc_vm());
+            Bun__JSThreads__endScriptAfterCalls(self.jsc_vm());
+            Instant::now()
+        });
+        // A hook may just have let one go on.
+        const TIME_TO_UNWIND: Duration = Duration::from_millis(50);
+        let patience = patience.saturating_sub(start.elapsed());
+        wait_until(patience.max(TIME_TO_UNWIND), is_done)
+    }
+
+    /// For a host function that has waited in an event loop. See `JSC::BlockingScope::didCall`.
+    #[inline]
+    pub fn did_block_in_call(&self) {
+        if crate::js_threads::enabled() {
+            Bun__JSThreads__didCall(self.jsc_vm());
         }
     }
 
@@ -979,6 +1015,9 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
 
 // HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
 pub fn did_create_vm(vm: &VirtualMachine) {
+    if let Some(group) = vm.js_thread_group() {
+        group.thread_handles.lock().push(vm.handle());
+    }
     // Outside of its event loop the VM counts as entered, so that a Thread's function needs no scope.
     vm.event_loop().enter();
     vm.is_idle_js_thread.store(true, Ordering::Release);

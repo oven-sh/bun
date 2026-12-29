@@ -8,6 +8,7 @@
  *      can be disabled if necessary. Consult cppbind.ts for details.
  */
 #include "root.h"
+#include "AddonBuffers.h"
 #include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
@@ -2878,7 +2879,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
     if (err.code.tag != BunStringTag::Empty) {
         JSC::JSValue code = Bun::toJS(globalObject, err.code);
         if (scope.exception()) {
-            scope.clearException();
+            scope.clearExceptionExceptTermination();
         } else {
             result->putDirect(vm, clientData->builtinNames().codePublicName(), code, JSC::PropertyAttribute::DontDelete | 0);
         }
@@ -2887,7 +2888,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
     if (err.path.tag != BunStringTag::Empty) {
         JSC::JSValue path = Bun::toJS(globalObject, err.path);
         if (scope.exception()) {
-            scope.clearException();
+            scope.clearExceptionExceptTermination();
         } else {
             result->putDirect(vm, clientData->builtinNames().pathPublicName(), path, JSC::PropertyAttribute::DontDelete | 0);
         }
@@ -2896,7 +2897,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
     if (err.dest.tag != BunStringTag::Empty) {
         JSC::JSValue dest = Bun::toJS(globalObject, err.dest);
         if (scope.exception()) {
-            scope.clearException();
+            scope.clearExceptionExceptTermination();
         } else {
             result->putDirect(vm, clientData->builtinNames().destPublicName(), dest, JSC::PropertyAttribute::DontDelete | 0);
         }
@@ -2920,7 +2921,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
         else
             syscall = Bun::toJS(globalObject, err.syscall);
         if (scope.exception()) {
-            scope.clearException();
+            scope.clearExceptionExceptTermination();
         } else {
             result->putDirect(vm, names.syscallPublicName(), syscall, JSC::PropertyAttribute::DontDelete | 0);
         }
@@ -2929,7 +2930,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
     if (err.hostname.tag != BunStringTag::Empty) {
         JSC::JSValue hostname = Bun::toJS(globalObject, err.hostname);
         if (scope.exception()) {
-            scope.clearException();
+            scope.clearExceptionExceptTermination();
         } else {
             result->putDirect(vm, names.hostnamePublicName(), hostname, JSC::PropertyAttribute::DontDelete | 0);
         }
@@ -3811,17 +3812,17 @@ static ALWAYS_INLINE JSC::ArrayBuffer* existingArrayBuffer(JSC::JSValue value)
     return nullptr;
 }
 
-CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)
+CPP_DECL bool JSC__JSValue__needsScratchForWriting(JSC::EncodedJSValue v)
 {
     auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
-    return buf && buf->isWasmMemory() && !buf->isShared();
+    return buf && (buf->isWasmMemory() || Bun::AddonBuffers::isForeignToThread(*buf)) && !buf->isShared();
 }
 
 // See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.
 CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 {
     auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
-    return buf && !buf->isShared() && (buf->isResizableOrGrowableShared() || buf->isWasmMemory());
+    return buf && !buf->isShared() && (buf->isResizableOrGrowableShared() || buf->isWasmMemory() || Bun::AddonBuffers::isForeignToThread(*buf));
 }
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
@@ -6951,7 +6952,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     JSC::EncodedJSValue encodedValue,
     bool pinBuffers,
     void* ctx,
-    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory))
+    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool needsCopy))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6978,7 +6979,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(values.at(i));
         if (!view)
             return 1;
-        bool isWasmMemory = false;
+        bool needsCopy = false;
         if (pinBuffers) {
             // possiblySharedBuffer() converts a FastTypedArray (GC-movable
             // storage, no ArrayBuffer yet) into a malloc-backed one and can
@@ -6988,10 +6989,10 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
                 return 2;
             if (!buf->isShared()) {
                 buf->pin();
-                isWasmMemory = buf->isWasmMemory();
+                needsCopy = buf->isWasmMemory() || Bun::AddonBuffers::isForeignToThread(*buf);
             }
         }
-        append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), isWasmMemory);
+        append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), needsCopy);
     }
     return 0;
 }

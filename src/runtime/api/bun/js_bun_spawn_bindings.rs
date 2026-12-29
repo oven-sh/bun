@@ -1602,6 +1602,7 @@ fn spawn_maybe_sync(
             }
         }
     }
+    cx.global().bun_vm().did_block_in_call();
     if cx.global().has_exception() {
         // e.g. a termination exception.
         return Ok(JSValue::ZERO);

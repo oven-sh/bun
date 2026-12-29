@@ -1125,12 +1125,12 @@ pub(crate) struct VectorArrayBuffer {
     /// pinned), along with `value`, from `from_js(.., pin: true)` until drop.
     pub(crate) views: Vec<JSValue>,
     /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
-    /// from freeing the memory's block.
-    wasm: Vec<WasmElement>,
+    /// from freeing the memory's block. On a Thread, likewise those over an addon's memory.
+    copied: Vec<CopiedElement>,
     pinned: bool,
 }
 
-struct WasmElement {
+struct CopiedElement {
     /// Its position in `buffers`.
     index: usize,
     view: JSValue,
@@ -1163,7 +1163,7 @@ unsafe extern "C" {
             element: JSValue,
             data: *mut u8,
             byte_len: usize,
-            is_wasm_memory: bool,
+            needs_copy: bool,
         ),
     ) -> i32;
 }
@@ -1173,7 +1173,7 @@ unsafe extern "C" fn append_buffer_span(
     element: JSValue,
     data: *mut u8,
     byte_len: usize,
-    is_wasm_memory: bool,
+    needs_copy: bool,
 ) {
     // SAFETY: `ctx` is the `&mut VectorArrayBuffer` passed to
     // `Bun__JSArray__collectBufferSpans` by `from_js` below, alive for the
@@ -1184,8 +1184,8 @@ unsafe extern "C" fn append_buffer_span(
     } else {
         (data, byte_len)
     };
-    if is_wasm_memory {
-        out.wasm.push(WasmElement {
+    if needs_copy {
+        out.copied.push(CopiedElement {
             index: out.buffers.len(),
             view: element,
             native: None,
@@ -1217,7 +1217,7 @@ impl VectorArrayBuffer {
             value: val,
             buffers: Vec::new(),
             views: Vec::new(),
-            wasm: Vec::new(),
+            copied: Vec::new(),
             pinned: false,
         };
         bun_jsc::validation_scope!(scope, global_object);
@@ -1246,11 +1246,11 @@ impl VectorArrayBuffer {
         }
         match status {
             0 => {
-                for element in &mut out.wasm {
+                for element in &mut out.copied {
                     let pinned = if read {
                         PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {
                             let len = pinned.byte_len;
-                            pinned.write_to_scratch_if_wasm(0, len);
+                            pinned.write_to_scratch_if_needed(0, len);
                             pinned
                         })
                     } else {
@@ -1290,7 +1290,7 @@ impl VectorArrayBuffer {
     /// See [`PinnedArrayBuffer::write_back`].
     pub(crate) fn write_back(&mut self, bytes_read: usize) {
         let (mut start, mut counted) = (0, 0);
-        for mut element in self.wasm.drain(..) {
+        for mut element in self.copied.drain(..) {
             start += self.buffers[counted..element.index]
                 .iter()
                 .map(IoVecMut::size)

@@ -6304,6 +6304,51 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       );
     });
 
+    it("a Thread connects to a busy pipe that a blocked Thread of its VM is waiting for", async () => {
+      const script = `
+        createPipe(PIPE_ACCESS_DUPLEX);
+        require("fs").openSync(name, "r+");
+        const state = { mayEnd: 0 };
+        // The only instance is taken, so a client that is still connecting has found the pipe busy.
+        async function connectOnThread(meanwhile) {
+          const started = Promise.withResolvers();
+          const thread = new Thread(async () => {
+            const client = net.connect(name);
+            const connected = new Promise(resolve => client.once("connect", resolve));
+            await new Promise(setImmediate);
+            started.resolve(client.connecting);
+            try {
+              if (meanwhile) meanwhile();
+              else await connected;
+            } finally {
+              client.destroy();
+            }
+          });
+          console.log("waits", await started.promise);
+          return { thread };
+        }
+        (async () => {
+          const first = await connectOnThread(() => Atomics.wait(state, "mayEnd", 0));
+          const second = await connectOnThread();
+          createPipe(PIPE_ACCESS_DUPLEX);
+          await second.thread.asyncJoin();
+          console.log("connected");
+          Atomics.store(state, "mayEnd", 1);
+          Atomics.notify(state, "mayEnd");
+          await first.thread.asyncJoin();
+        })();
+      `;
+      const env = {
+        ...bunEnv,
+        BUN_OPTIONS: "--useJSThreads",
+        BUN_JSC_jsThreadCarriers: "1",
+        BUN_JSC_jsThreadSpareCarriers: "0",
+      };
+      expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(
+        successResult("waits true\nwaits true\nconnected\n"),
+      );
+    });
+
     it("connect() stops retrying once a recreated pipe can be waited on", async () => {
       const script = `
         const countOtherOperations = () => {

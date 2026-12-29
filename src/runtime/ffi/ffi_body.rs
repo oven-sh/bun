@@ -87,6 +87,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// `BunSignalActions.cpp`.
     safe fn Bun__FFI__replaceSignalFunction(function: *mut c_void) -> *mut c_void;
+    /// `JSCFFIBridge.cpp`.
+    safe fn Bun__FFI__ensureContext(global: &JSGlobalObject);
     /// `host_fn::NewRuntimeFunction` — `Bun__CreateFFIFunctionValue`.
     fn Bun__CreateFFIFunctionValue(
         global: *const JSGlobalObject,
@@ -1116,6 +1118,10 @@ impl FFI {
                 global_this,
                 "Node-API can only be used on the main thread",
             ));
+        }
+
+        if bun_jsc::js_threads::enabled() {
+            Bun__FFI__ensureContext(global_this);
         }
 
         // Now we compile the code with tinycc.

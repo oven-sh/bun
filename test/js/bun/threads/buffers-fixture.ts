@@ -220,6 +220,42 @@ export const cases: Record<string, () => unknown> = {
     Atomics.store(flag, 0, 2);
     assert.equal(thread.join(), 5);
   },
+
+  "ffi: compiled C gets no pointer into a buffer that is detached while its first BigInt is converted"() {
+    writeFileSync(
+      "wait.c",
+      "_Bool has_pointer(void* p, volatile int* step, long long n) { while (*step != n) {} return p; }",
+    );
+    const symbols = { has_pointer: { args: ["ptr", "ptr", "i64"], returns: "bool" } } as const;
+    const { has_pointer } = cc({ source: "wait.c", symbols }).symbols;
+    const buffer = new ArrayBuffer(4096);
+    const [bytes, large] = [new Uint8Array(buffer), new Uint8Array(1 << 26)];
+    const step = new Int32Array(new SharedArrayBuffer(4));
+    const fill = large.fill.bind(large, 1);
+    const thread = new Thread(() => {
+      new ArrayBuffer(1).transfer(0);
+      Atomics.store(step, 0, 1);
+      while (Atomics.load(step, 0) !== 2) {}
+      buffer.transfer(0);
+      Atomics.store(step, 0, 3);
+    });
+    while (Atomics.load(step, 0) !== 1) {}
+    Atomics.store(step, 0, 2);
+    // Nothing polls from here to the conversion, so transfer() is waiting for this thread by then.
+    fill();
+    const hasPointer = has_pointer(bytes, step, 3n);
+    thread.join();
+    assert.equal(hasPointer, !buffer.detached);
+  },
+
+  "ffi: compiled C does not get the ptr property of an object that is restricted to another thread"() {
+    writeFileSync("same.c", "void* same(void* p) { return p; }");
+    const { same } = cc({ source: "same.c", symbols: { same: { args: ["ptr"], returns: "ptr" } } }).symbols;
+    const handle: any = Thread.restrict({ ptr: 1234 });
+    assert.equal(same(handle), 1234);
+    assert.throws(() => new Thread(same, handle).join(), { name: "ConcurrentAccessError" });
+    assert.equal(new Thread(same, { ptr: 1234 } as any).join(), 1234);
+  },
 };
 
 if (import.meta.main) {

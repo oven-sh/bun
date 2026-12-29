@@ -142,6 +142,9 @@ const SECOND_FAMILY_EXTRA_MS: i64 = 2000;
 /// Twice the timeout of the daemon itself.
 const STALLED_DAEMON_MS: i64 = 60_000;
 
+/// How often a lookup that waits for replies checks whether it is still wanted.
+const POLL_SLICE_MS: i64 = 100;
+
 /// The suppressed query always asked for both families.
 fn protocol_for_pending(_q: &QueryState) -> DNSServiceProtocol {
     PROTOCOL_IPV4 | PROTOCOL_IPV6
@@ -495,37 +498,49 @@ impl PrimaryRef {
     }
 }
 
-/// With threads, the pool runs this: getaddrinfo() lacks the unsuppressed retry. `None` if mDNSResponder failed.
+/// With threads, the pool runs this: getaddrinfo() lacks the unsuppressed retry. `None` if mDNSResponder failed, or once it is not wanted.
 pub(crate) fn lookup_blocking(
     protocol: DNSServiceProtocol,
     hostname: &[u8],
+    is_wanted: &dyn Fn() -> bool,
 ) -> Option<bun_dns::ResultList> {
+    if !is_wanted() {
+        return None;
+    }
     let (primary, fd) = PrimaryRef::open()?;
     let mut query = primary.start(protocol, bun::ZBox::from_bytes(hostname))?;
-    loop {
-        let last_deadline = now_ms() + STALLED_DAEMON_MS;
-        while !query.is_ready() {
-            let early_out = query.early_out_deadline_ms();
-            let timeout = (early_out.unwrap_or(last_deadline) - now_ms()).max(0) as c_int;
-            let socket = sys::posix::PollFd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if sys::posix::poll(&mut [socket], timeout).ok()? == 0 {
-                query.saw_timeout |= early_out.is_none();
-                break;
-            }
+    // Not from the clock, which goes on while the machine sleeps.
+    let mut silence_ms = 0;
+    while silence_ms < STALLED_DAEMON_MS {
+        let early_out = query.early_out_deadline_ms();
+        let timeout = early_out.map_or(POLL_SLICE_MS, |at| (at - now_ms()).clamp(0, POLL_SLICE_MS));
+        let socket = sys::posix::PollFd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let is_done = if sys::posix::poll(&mut [socket], timeout as c_int).ok()? == 0 {
+            silence_ms += timeout;
+            timeout == 0
+        } else {
+            silence_ms = 0;
             // SAFETY: FFI; the only callback is `on_reply`, and nothing borrows `query`.
             if unsafe { DNSServiceProcessResult(primary.as_ptr()) } != ERR_NO_ERROR {
                 return None;
             }
+            query.is_ready()
+        };
+        if !is_wanted() {
+            return None;
         }
-        query.sd_refs = FamilyRefs::default();
-        if !query.should_retry_unsuppressed() || !primary.retry_unsuppressed(&mut query) {
-            return Some(query.take_results());
+        if is_done {
+            query.sd_refs = FamilyRefs::default();
+            if !query.should_retry_unsuppressed() || !primary.retry_unsuppressed(&mut query) {
+                break;
+            }
         }
     }
+    Some(query.take_results())
 }
 
 /// One per event loop: owns the primary `DNSServiceRef` + `FilePoll`; lookups are ShareConnection subordinates.

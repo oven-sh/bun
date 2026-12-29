@@ -743,21 +743,77 @@ describe("dns", () => {
         });
       });
 
-      test("lookup() on a Thread does not wait for a silent family for long", async () => {
-        const answers = { ...loopback, "first.test 28": [aaaa(0xfd00, 1, { after: "never" })] };
-        expect(await withThreads(answers, onThread(lookup("first.test")))).toEqual({
-          printed: [{ address: "127.0.0.1", family: 4, ttl: 60 }],
-          requests: queries("first.test", baseFlags | suppressUnusable),
+      test.each([
+        ["lookup() on a Thread", onThread(lookup("vpn.test")), [{ address: "127.0.0.1", family: 4, ttl: 60 }]],
+        ["a connect", `${defineConnect} console.log(JSON.stringify(await connect("vpn.test")))`, "reached"],
+      ])("%s finds a host that only the second query answers", async (_, script, printed) => {
+        expect(await withThreads({ "vpn.test 1": [{ ...a(127, 0, 0, 1), unusable: true }] }, script)).toEqual({
+          printed,
+          requests: [...queries("vpn.test", baseFlags | suppressUnusable), ...queries("vpn.test", baseFlags)],
           exitCode: 0,
         });
       });
 
-      test("an address is not sent as a name", async () => {
-        const script = onThread(`Bun.dns.prefetch("127.0.0.2"); ${lookup("127.0.0.1", { family: 4 })}`);
-        const { printed, requests, exitCode } = await withThreads({}, script);
-        expect(printed).toMatchObject([{ address: "127.0.0.1" }]);
-        expect(requests.filter(({ name }) => name?.startsWith("127."))).toEqual([]);
+      test("lookup() on a Thread does not ask again after kDNSServiceErr_Timeout", async () => {
+        const answers = { "slow.test 1": [{ rrtype: A, error: -65568 }] };
+        expect(await withThreads(answers, onThread(lookup("slow.test")))).toEqual({
+          printed: "DNS_ENOTFOUND",
+          requests: queries("slow.test", baseFlags | suppressUnusable),
+          exitCode: 0,
+        });
+      });
+
+      test("the libc backend on a Thread gives what it does without threads", async () => {
+        const script = lookup("host.corp.example", { backend: "libc", family: 4 });
+        const [actual, { printed }] = await Promise.all([withThreads(both, onThread(script)), exchange(both, script)]);
+        expect(actual).toMatchObject({ printed, exitCode: 0 });
+      });
+
+      // After 60 s without a reply a lookup ends anyway, with the same result.
+      async function beforeStallLimit(answers: Answers, script: string) {
+        const start = performance.now();
+        const result = await withThreads(answers, script);
+        expect(performance.now() - start).toBeLessThan(60_000);
+        return result;
+      }
+
+      test("lookup() on a Thread waits only briefly for a silent family, and an address is not sent as a name", async () => {
+        const answers = { ...loopback, "first.test 28": [aaaa(0xfd00, 1, { after: "never" })] };
+        // One test for both: a prefetch cannot be awaited, and that wait gives it the time to send anything.
+        const script = `
+          Bun.dns.prefetch("127.0.0.2");
+          require("node:assert").equal((await Bun.dns.lookup("127.0.0.1", { family: 4 }))[0].address, "127.0.0.1");
+          ${lookup("first.test")}
+        `;
+        const { printed, requests, exitCode } = await beforeStallLimit(answers, onThread(script));
+        expect(printed).toEqual([{ address: "127.0.0.1", family: 4, ttl: 60 }]);
+        expect(requests.filter(({ name }) => /^(127|first)\./.test(name))).toEqual(
+          queries("first.test", baseFlags | suppressUnusable),
+        );
         expect(exitCode).toBe(0);
+      });
+
+      test("terminating a Worker does not wait for the lookup of its Thread", async () => {
+        const answers = {
+          "signal.test 1": [{ ...a(127, 0, 0, 1), after: "silent.test" }],
+          "silent.test 1": [{ ...a(127, 0, 0, 1), after: "never" }],
+        };
+        const script = `
+          import { Worker } from "node:worker_threads";
+          const hasAsked = Bun.dns.lookup("signal.test", { family: 4 });
+          const worker = new Worker('new Thread(() => Bun.dns.lookup("silent.test", { family: 4 })).asyncJoin()', { eval: true });
+          await new Promise((resolve, reject) => {
+            hasAsked.then(resolve, reject);
+            worker.on("error", reject).on("exit", reject);
+          });
+          await worker.terminate();
+          console.log(JSON.stringify("terminated"));
+        `;
+        expect(await beforeStallLimit(answers, script)).toMatchObject({
+          printed: "terminated",
+          requests: [{ name: "signal.test" }, { name: "silent.test" }],
+          exitCode: 0,
+        });
       });
 
       test("Threads connect one after another", async () => {

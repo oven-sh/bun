@@ -15,8 +15,6 @@ mod spans;
 mod strings;
 mod unicode_tables;
 
-pub(crate) use strings::unescape;
-
 use crate::css::doc;
 use crate::front_matter;
 use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock, ScriptLanguage};

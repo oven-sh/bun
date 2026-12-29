@@ -57,12 +57,8 @@ pub fn is_yaml_path(path: &[u8]) -> bool {
 /// Returns the doc for `text`, whose line breaks are `\n`, as a tree.
 pub(crate) fn document(text: &[u8], options: &FormatOptions) -> Result<Doc<'static>, FormatError> {
     let mut elements = Elements::default();
-    match write_document(text, options, &mut elements)? {
-        true => Ok(doc::replace_end_of_line_with_literal_lines(Cow::Owned(
-            text.to_vec(),
-        ))),
-        false => elements.to_tree(),
-    }
+    write_document(text, options, &mut elements)?;
+    elements.to_tree()
 }
 
 /// Converts an error that Bun's parser reports at byte `at`.
@@ -88,13 +84,12 @@ fn to_format_error(error: ParseError, at: usize) -> FormatError {
     FormatError::SyntaxErrorAt(SyntaxError(message, at as u32))
 }
 
-/// Writes the doc for `text`, whose line breaks are `\n`, to `out`, which must be empty. Returns true if `text` is a
-/// template.
+/// Writes the doc for `text`, whose line breaks are `\n`, to `out`, which must be empty.
 fn write_document(
     text: &[u8],
     options: &FormatOptions,
     out: &mut Elements,
-) -> Result<bool, FormatError> {
+) -> Result<(), FormatError> {
     // Running out of stack overrides whatever other error was reported.
     let to_error = |stack: &Stack, error: SyntaxError| match stack.ran_out() {
         true => FormatError::NestedTooDeeply,
@@ -122,12 +117,10 @@ fn write_document(
         tab_width: (options.indent_width.value()).max(u32::from(options.flavor.is_oxfmt())),
         flavor: options.flavor,
         is_last_document: true,
-        after_kept_scalar: usize::MAX,
         comment_in_brackets: None,
         printed_empty_lines: vec![false; text.len() + 1],
         last_group_id: 0,
         key_depth: 0,
-        has_placeholder: false,
         start_of_content: (text.len() - text.trim_ascii_start().len()) as u32,
         out,
         stack: &stack,
@@ -135,7 +128,7 @@ fn write_document(
     printer.print(tree.root, true);
     match stack.ran_out() {
         true => Err(FormatError::NestedTooDeeply),
-        false => Ok(printer.has_placeholder),
+        false => Ok(()),
     }
 }
 
@@ -189,15 +182,9 @@ pub fn format(
     // It has to parse as YAML in any case.
     let document = &mut scratch.elements;
     document.clear();
-    let is_template = write_document(&text, options, document)
+    write_document(&text, options, document)
         .inspect_err(|_| out.truncate(start))
         .map_err(in_original)?;
-    // A placeholder can stand for several lines that are indented to a certain column: `{{ a | nindent 4 }}`.
-    if is_template {
-        out.truncate(start);
-        out.extend_from_slice(original);
-        return Ok(());
-    }
     if is_range {
         return doc::print(
             doc::replace_end_of_line_with_literal_lines(Cow::Borrowed(&text)),

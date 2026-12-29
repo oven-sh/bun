@@ -782,11 +782,6 @@ fn format(
                 .collect();
             return finish(done, out, "Svelte");
         }
-        Some(Kind::Handlebars)
-            if options.parser.is_none() && files::is_template_of_other_language(name, text) =>
-        {
-            return Ok((text.to_vec(), options.cursor_offset));
-        }
         Some(Kind::Handlebars) => {
             let done =
                 bun_format::handlebars::format(text, options, &mut scratch.handlebars, &mut out);
@@ -800,14 +795,6 @@ fn format(
                 }
             }
             return finish(done, out, "Handlebars");
-        }
-        // C, assembly, Pascal and PHP have `.inc` files too, and their line breaks matter.
-        Some(Kind::Html(_))
-            if options.parser.is_none()
-                && (name.last_chunk::<4>()).is_some_and(|it| it.eq_ignore_ascii_case(b".inc"))
-                && (!bun_format::html::starts_with_tag(text) || strings::contains(text, b"<?")) =>
-        {
-            return Ok((text.to_vec(), options.cursor_offset));
         }
         Some(Kind::Html(parser)) => {
             let plain = Resolved::default();

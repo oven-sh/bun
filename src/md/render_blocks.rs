@@ -77,8 +77,7 @@ impl Parser<'_> {
             return Ok(());
         };
 
-        // The list holds what was analyzed last, and in MDX a header can have more cells than the delimiter row.
-        self.table_alignments = [types::Align::Default; types::TABLE_MAXCOLCOUNT as usize];
+        // The alignments are those of the table that was analyzed last.
         let _ = self.match_table_underline(underline.beg);
 
         // First line is header, second is underline, rest are body

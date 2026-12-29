@@ -1,7 +1,7 @@
 //! `angular-html-parser` 10.12: `ml_parser/parser.ts`.
 
 use super::Parser;
-use super::ast::{Attribute, Flags, Id, Kind, Node, Span, StartTagComment, Tree};
+use super::ast::{Attribute, Id, Kind, Node, Span, StartTagComment, Tree};
 use super::data::{self, TagDefinition};
 use super::error::{ErrorKind, SyntaxError};
 use super::lexer::{self, ContentType, GetTagContentType, LexedAttribute, Parts, Token, TokenType};
@@ -161,26 +161,6 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 );
             }
         }
-        // In a `<pre>`, the line break at the end of the output would be text.
-        let open = || self.container_stack.iter();
-        if open().any(|&it| self.is_called(it, b"body"))
-            && open().any(|&it| self.needs_end_tag(it))
-            && !open().any(|&it| data::is_pre_tag(&self.tree[it].name.to_ascii_lowercase()))
-        {
-            for &container in &self.container_stack {
-                self.tree[container].flags |= Flags::IS_LEFT_OPEN;
-            }
-        }
-    }
-
-    fn is_called(&self, id: Id, name: &[u8]) -> bool {
-        self.full_name_of(id).name.eq_ignore_ascii_case(name)
-    }
-
-    /// True if HTML doesn't let the element `id` end with the text.
-    fn needs_end_tag(&self, id: Id) -> bool {
-        !(["html", "head", "body"].iter()).any(|name| self.is_called(id, name.as_bytes()))
-            && (self.definition_of_node(id)).is_some_and(|it| !it.is_void && !it.closed_by_parent)
     }
 
     fn container(&self) -> Option<Id> {

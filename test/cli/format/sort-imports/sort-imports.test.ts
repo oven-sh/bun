@@ -39,10 +39,7 @@ for (const [tool, config] of Object.entries(tools)) {
   const recorded: Case[] = JSON.parse(readFileSync(join(import.meta.dir, `${tool}.json`), "utf8"));
   // Where @trivago's plugin puts a module whose name is a hexadecimal number depends on its original position, and a
   // second run moves it again. `bun fmt` always puts it in the same position.
-  // prettier-plugin-organize-imports removes the import of what `@jsx` names. `bun fmt` keeps it.
-  const cases = recorded.filter(
-    it => (tool !== "trivago" || !/from (["']) *0x[0-9a-f]+ *\1/i.test(it.input)) && !it.input.includes("@jsx h"),
-  );
+  const cases = recorded.filter(it => tool !== "trivago" || !/from (["']) *0x[0-9a-f]+ *\1/i.test(it.input));
   // One run for all the cases with the same options.
   const groups = Map.groupBy(cases, it => JSON.stringify(it.options));
 
@@ -55,8 +52,6 @@ for (const [tool, config] of Object.entries(tools)) {
         const result = await format({ [name]: JSON.stringify(contents), ...files }, names);
         expect(result.stderr).toBe("");
         for (const [index, it] of group.entries()) {
-          // The plugin makes one statement of the two around an import that moves. `bun fmt` keeps them apart.
-          if (it.name === "organize-between/710" || it.name === "organize-inner3/2340") continue;
           expect({ name: it.name, output: result.files[index] }).toEqual({ name: it.name, output: it.output });
         }
         expect(result.exitCode).toBe(0);

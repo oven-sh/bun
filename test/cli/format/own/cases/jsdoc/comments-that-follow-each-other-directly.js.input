@@ -1,7 +1,7 @@
 class A {
     /**
-     * @overload
      * @constructor
+     * @overload
      * @param {string}   a
      *//**
      * @constructor

@@ -1,7 +1,6 @@
 //! The arguments of a call. Prettier's `printCallArguments`.
 
 use super::{FormatArgumentsOnOneLine, is_template_on_its_own_line_only_argument};
-use crate::html::in_js::{Label, has_label};
 use crate::js::format::{ExprOptions, FormatExpr};
 use crate::js::print::array_element_list::can_concisely_print_array_list;
 use crate::js::print::arrow_function_expression::{
@@ -331,7 +330,7 @@ fn as_expression(argument: Expr<'_>) -> Option<Expr<'_>> {
 
 /// True if `e` is a template that's formatted as its embedded language.
 pub(super) fn has_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    has_non_html_embed_label(e, f) || has_label(e, &[Label::Embed, Label::EmbedWithoutHug], f)
+    has_non_html_embed_label(e, f) || crate::html::in_js::label(e, f).is_some()
 }
 
 fn has_non_html_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
@@ -342,7 +341,8 @@ fn has_non_html_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
 
 /// `label?.embed && label?.hug !== false`
 fn has_embed_label_with_hug<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    has_non_html_embed_label(e, f) || has_label(e, &[Label::Embed], f)
+    has_non_html_embed_label(e, f)
+        || crate::html::in_js::label(e, f) == Some(crate::html::in_js::Label::Embed)
 }
 
 /// Prettier's `shouldGroupFirst` and `shouldGroupLast`.

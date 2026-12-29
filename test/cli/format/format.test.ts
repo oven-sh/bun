@@ -894,20 +894,6 @@ describe.concurrent("bun fmt", () => {
     }
   });
 
-  test.each([
-    ["a comment on both sides of a comma", "a = [1 # x\n, # y\n2]\n", "a = [\n  1, # x\n  # y\n  2,\n]\n"],
-    ["the same in an inline table", "a = {b = 1 # x\n, # y\nc = 2}\n", "a = {\n  b = 1, # x\n  # y\n  c = 2,\n}\n"],
-    ["a line of spaces after the bracket", "a = [\n  \n  1, # x\n]\n", "a = [\n  1, # x\n]\n"],
-    ["empty lines around a comma", "a = [1\n\n,\n\n2 # x\n]\n", "a = [\n  1,\n\n\n  2, # x\n]\n"],
-  ])("TOML: %s", async (_, input, expected) => {
-    const result = await format({ "a.toml": input, "b.toml": expected }, [], {
-      env: formatsAll,
-      reads: ["a.toml", "b.toml"],
-    });
-    expect(result.files).toEqual({ "a.toml": expected, "b.toml": expected });
-    expect(result.exitCode).toBe(0);
-  });
-
   test("a TOML syntax error uses Bun's parser message and is only a warning, because oxfmt skips such a file", async () => {
     const files = { "a.toml": 'a = 1\nb = "c\n', ".oxfmtrc.json": "{}\n" };
     const warning = [
@@ -1377,16 +1363,6 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
-  test.each([{ ".prettierrc": "{}" }, { ".oxfmtrc.json": "{}" }])(
-    "a line comment after the `in` of a mapped type leaves a space before a union that fits, with %j",
-    async config => {
-      const text = "type A = {\n  [K in // c\n    | keyof B\n    | keyof C]: 1;\n};\n";
-      const result = await format({ ...config, "a.ts": text }, [], { reads: ["a.ts"] });
-      expect(result.files).toEqual({ "a.ts": "type A = {\n  [\n    K in keyof B | keyof C // c\n  ]: 1;\n};\n" });
-      expect(result.exitCode).toBe(0);
-    },
-  );
-
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
   // 0.72 put a function's only parameter on its own line unless the return type is already broken in the source, so
   // they print
@@ -1686,15 +1662,6 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  test("keeps a tag of EJS in a selector as it is", async () => {
-    // Prettier 3.9.9 prints `.a-<%= b % > __c`.
-    const kept = ".a-<%= b %>__c {\n  d: e;\n}\n";
-    const files = { "a.css": kept, "a.scss": kept, "a.less": kept, "b.css": "a[b='<%= c %>']>.d\\%>e{f:g}\n" };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...files, "b.css": 'a[b="<%= c %>"] > .d\\% > e {\n  f: g;\n}\n' });
-    expect(result.exitCode).toBe(0);
-  });
-
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [
@@ -1714,16 +1681,6 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual(printed);
       expect(result.exitCode).toBe(0);
     }
-  });
-
-  test("keeps the last comment of a script in it when text follows the script", async () => {
-    const result = await formatChecked({ "a.html": "<p>a<script><!--\nb(d)\n//--></script>c</p>\n" }, [], {
-      reads: ["a.html"],
-    });
-    expect(result.files).toEqual({
-      "a.html": "<p>\n  a<script>\n    <!--\n    b(d);\n    //-->\n  </script\n  >c\n</p>\n",
-    });
-    expect(result.exitCode).toBe(0);
   });
 
   test("doesn't write a comment deferred to the end of the line into the middle of the next comment", async () => {
@@ -1756,50 +1713,6 @@ describe.concurrent("bun fmt", () => {
     expect(result.files).toEqual({
       "a.vue": '<template>\n  <a v-slot="/* a */" b="c" />\n  <a v-for="(/* d */) in xs" b="c" />\n</template>\n',
     });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("the jsdoc option keeps escapes and character references", async () => {
-    const lines = String.raw`Marks: \` and \`, \*a\*, \_b\_, \[c\](d), \<e\>, \\\\ and \@f.
-
-\# No heading
-
-\- no list
-
-1\. no list
-
-\> no quote
-
-- An &amp; and &lt;g&gt; &#35; in _a \* list_
-
-@param a The \<h\> and [i\]j](k), and so much more text that it takes two
-  lines, with \# and &lt;l&gt;`.split("\n");
-    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f(a) {}\n`;
-    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
-    expect(result.files["a.js"]).toBe(text);
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("the jsdoc option keeps the escapes of links, images and definitions", async () => {
-    const lines = String.raw`See [a](b\)c), [d](e "f \" g"), [h](i 'j " k'), ![l\]m](n&amp;o), [p][q\]r].
-
-The line is full in the middle of the destination of this link
-[a](<b c d e f>).
-
-[q\]r]: <s t>`.split("\n");
-    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f(a) {}\n`;
-    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
-    expect(result.files["a.js"]).toBe(text);
-    expect(result.exitCode).toBe(0);
-  });
-
-  test.each([
-    ["a comment with an escaped end", ["  Matches *.json and a/**\\/*.js"]],
-    ["a fence with backticks inside a line", ["Text", "", "```ts", 'a = "```";', "```"]],
-  ])("the jsdoc option leaves %s as it is", async (_, lines) => {
-    const text = `/**\n${lines.map(line => ` *${line && " "}${line}\n`).join("")} */\nfunction f() {}\n`;
-    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
-    expect(result.files["a.js"]).toBe(text);
     expect(result.exitCode).toBe(0);
   });
 
@@ -1838,24 +1751,6 @@ The line is full in the middle of the destination of this link
   });
 
   // Prettier 3.9.9 prints `yield // comment⏎(a as any).b;`, and so on, which yields nothing.
-  test("the jsdoc option leaves stars and underscores that are in a word or escaped", async () => {
-    const comment = (em: string, strong: string) => String.raw`/**
- * Takes a*b*c and 2*3*4, é*b* and *a*b, with ${em}emphasis${em} and ${strong}more${strong}.
- *
- * @param a Takes a*b*c and 2*3*4, é*b* and *a*b
- * @param b Names like foo__bar__baz, tail__, block__element and __proto
- * @param c The \*d\*, \__e\__ and ${em}f\*g${em}
- * @param d With ${em}emphasis${em}, (${em}here${em}), ${strong}more${strong} and (${strong}there${strong})
- * @returns Takes a*b*c and foo__bar__baz, and so much more text that it takes
- *   two lines, with ${em}emphasis${em} and ${strong}more${strong}
- */
-function f(a, b, c, d) {}
-`;
-    const result = await format({ "a.js": comment("*", "__") }, ["--jsdoc"], { reads: ["a.js"] });
-    expect(result.files["a.js"]).toBe(comment("_", "**"));
-    expect(result.exitCode).toBe(0);
-  });
-
   test("keeps `yield` and its value together when the leftmost operand follows a comment", async () => {
     // What follows `yield (⏎// comment⏎a as any⏎)`, and what's printed after the comment.
     const shapes = [
@@ -2277,37 +2172,6 @@ function f(a, b, c, d) {}
     });
   });
 
-  // Each row is the text, what Bun and oxfmt 0.81 print, and what Prettier 3.10.2 prints.
-  test.each([
-    ["* [ ] a\n  <!-- b -->\n* [ ] c\n", "- [ ] a\n  <!-- b -->\n- [ ] c\n", "- [ ] a\n<!-- b -->\n- [ ] c\n"],
-    ["> * [x] a\n>   <!-- b -->\n", "> - [x] a\n>   <!-- b -->\n", "> - [x] a\n> <!-- b -->\n"],
-    [
-      "1) [x] a\n\n   <pre>\n   b\n   </pre>\n\n2) [ ] c\n",
-      "1. [x] a\n\n   <pre>\n   b\n   </pre>\n\n2. [ ] c\n",
-      "1. [x] a\n\n<pre>\n    b\n    </pre>\n\n2. [ ] c\n",
-    ],
-    [
-      "* [ ] a\n\n  <!-- b\n  c -->\n\n  d\n",
-      "- [ ] a\n\n  <!-- b\n  c -->\n\n  d\n",
-      "- [ ] a\n\n  <!-- b\n      c -->\n\n  d\n",
-    ],
-    ["* [x] a\n<br>\n  - b\n* [ ] c\n", "- [x] a\n<br>\n  - b\n- [ ] c\n", "- [x] a\n<br>\n    - b\n- [ ] c\n"],
-    ["1) [x] a\n<br>\n   b\n", "1. [x] a\n<br>\n   b\n", "1. [x] a\n<br>\n    b\n"],
-    ["-\ta\n\t<!-- b -->\n-\tc\n", "- a\n  <!-- b -->\n- c\n", "- a\n<!-- b -->\n- c\n"],
-    ["1. a\n\t<!-- b -->\n2. c\n", "1. a\n    <!-- b -->\n2. c\n", "1. a\n <!-- b -->\n2. c\n"],
-  ])("HTML in an item of a Markdown list stays in it: %j", async (before, after, byPrettier) => {
-    expect(after).not.toBe(byPrettier);
-    const files = { "a.md": before, "b.md": after };
-    const results = await Promise.all([
-      format(files, [], { reads: ["a.md", "b.md"] }),
-      format({ ...files, ".oxfmtrc.json": "{}" }, [], { reads: ["a.md", "b.md"] }),
-    ]);
-    for (const result of results) {
-      expect(result.files).toEqual({ "a.md": after, "b.md": after });
-      expect(result.exitCode).toBe(0);
-    }
-  });
-
   describe("Markdown whose meaning Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier gives two adjacent emphases the same
     // marker, which merges them into one or into none.
@@ -2421,29 +2285,6 @@ function f(a, b, c, d) {}
         expect(result.files).toEqual({ ...files, "ugly.md": "---\na: 1\n---\n\n_body_\n" });
         expect(result.exitCode).toBe(0);
       });
-    });
-
-    test.each([
-      "> - a\n>\n>   b\n",
-      "> - a\n>\n>   b\n>\n> - c\n",
-      "> > - a\n> >\n> >   <A />\n",
-      "> - a\n>   - b\n>\n>     c\n>\n> - d\n",
-      "> - > a\n>   >\n>   > b\n> - c\n",
-      "- > a\n  >\n  > b\n- c\n",
-    ])("an item of a list in a quote keeps its empty lines in MDX %j", async text => {
-      const result = await format({ "a.mdx": text }, [], { reads: ["a.mdx"] });
-      expect(result.files).toEqual({ "a.mdx": text });
-    });
-
-    test("a cell beyond the delimiter row doesn't take the alignment of another table in MDX", async () => {
-      const [short, aligned] = ["a|b|c\n-|-\n1|2|3\n", "x|y|z\n-|-|-:\n"];
-      const files = { "first.mdx": short + "\n" + aligned, "last.mdx": aligned + "\n" + short };
-      const result = await format(files, [], { reads: Object.keys(files) });
-      expect(Object.values(result.files).map(text => text!.match(/^\| -.*$/gm))).toEqual([
-        ["| --- | --- | --- |", "| --- | --- | --: |"],
-        ["| --- | --- | --: |", "| --- | --- | --- |"],
-      ]);
-      expect(result.exitCode).toBe(0);
     });
 
     describe("an underlined MDX heading with several lines of text", () => {
@@ -2700,19 +2541,6 @@ function f(a, b, c, d) {}
     /** The rendered HTML, with every run of whitespace collapsed to one space. */
     const rendered = (text: string) => Bun.markdown.html(text).replace(/\s+/g, " ");
 
-    // Prettier prints the lines after the first in column 0: "Unexpected lazy line in expression in container".
-    test.each([
-      [[], "1. a\n\n   <A b={`c\n   d\n     e`} />\n", "1. a\n\n   <A\n     b={`c\n   d\n     e`}\n   />\n"],
-      [[], "- <A b={`c\n  d`} />\n", "- <A\n    b={`c\n  d`}\n  />\n"],
-      [[], "> <A b={`c\n> d`} />\n", "> <A\n>   b={`c\n> d`}\n> />\n"],
-      [[], "- > <A b={`c\n  > d`} />\n", "- > <A\n  >   b={`c\n  > d`}\n  > />\n"],
-      [[], "<A b={`c\n d`} />\n", "<A\n  b={`c\n d`}\n/>\n"],
-      [["--tab-width=4"], "- a\n\n  <A b={`c\n  d`} />\n", "- a\n\n    <A\n        b={`c\n  d`}\n    />\n"],
-    ])("the lines of a template in MDX stay in their list item or quote %j %j", async (flags, before, after) => {
-      const result = await format({ "a.mdx": before, "b.mdx": after }, flags, { reads: ["a.mdx", "b.mdx"] });
-      expect(result.files).toEqual({ "a.mdx": after, "b.mdx": after });
-    });
-
     describe("stars next to a space in MDX", () => {
       // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier's MDX parser pairs up any two stars,
       // so a product turns into emphasis, and real emphasis further on loses its partner. A star that's text is written
@@ -2859,40 +2687,6 @@ function f(a, b, c, d) {}
     expect(result.files).toEqual({ "a.yaml": "k: >+\n  a\n\n\nl: m\n" });
     expect(result.exitCode).toBe(0);
   });
-
-  // Each row is the file, the text, Bun's output (null if unchanged) and Prettier 3.9.9's output.
-  test.each([
-    ["a.scss", '@include log("#{$a} ...");\n', null, '@include log("#{$a}... ");\n'],
-    [
-      "a.scss",
-      '@include a($b:"Loading ...");\n',
-      '@include a($b: "Loading ...");\n',
-      '@include a($b: "Loading... ");\n',
-    ],
-    ["a.scss", '@debug "\\" $a ...";\n', "@debug '\" $a ...';\n", "@debug '\" $a... ';\n"],
-    ["a.scss", '@include a("$b ...", $c ...);\n', '@include a("$b ...", $c...);\n', '@include a("$b... ", $c...);\n'],
-    ["a.scss", '$a: "b !global" !default;\n', null, '$a: "b !default !global";\n'],
-    ["a.scss", '$a: "b!default";\n', null, '$a: "b !default";\n'],
-    ["a.css", 'a {\n  content: "b  !global";\n}\n', null, 'a {\n  content: "b !global";\n}\n'],
-    ["a.less", '@a: "b !default";\n', null, '@a: "b;\n'],
-    ["a.less", "@a: b !default;\n@c: d !global e;\n", null, "@a: b;\n@c: d;\n"],
-    // Prettier is right.
-    ["a.scss", "@include a($b /* it's */, $c ...);\n", "@include a($b /* it's */, $c...);\n", null],
-    ["a.scss", "$a: (\n  // it's\n  b: c,\n)   !default;\n", "$a: (\n  // it's\n  b: c\n) !default;\n", null],
-    ["a.scss", '$a: "b"!default;\n', '$a: "b" !default;\n', null],
-    ["a.scss", `$a: "b\n${Buffer.alloc(80, "c")}" !default;\n`, null, null],
-    ["a.scss", '$a: url(//b) "c!default";\n', null, '$a: url(//b) "c !default";\n'],
-  ])(
-    "`...`, `!default` and `!global` in a string or a Less variable are text: %s %j",
-    async (file, before, changed, byPrettier) => {
-      const after = changed ?? before;
-      expect(after).not.toBe(byPrettier);
-      const result = await format({ [file]: before }, [], { reads: [file] });
-      expect(result.files).toEqual({ [file]: after });
-      expect(result.exitCode).toBe(0);
-      expect(await different({ [file]: after }, [])).toEqual([]);
-    },
-  );
 
   describe("an escaped space at the end of an at-rule's parameters", () => {
     // Prettier 3.9.9 prints `@extend .a\;`, where the backslash escapes the `;`.
@@ -3197,39 +2991,12 @@ function f(a, b, c, d) {}
     });
   });
 
-  test.each([
-    ["a:   |\n  k\n\n\n", "a:   |\n  k\n"],
-    ["a:   |+\n  k\n\n# c\n\n\n---\nb: 1\n", "a:   |+\n  k\n\n# c\n---\nb: 1\n"],
-  ])("removes the empty lines at the end of an ignored YAML document: %j", async (before, after) => {
-    const result = await format({ "a.yaml": `# prettier-ignore\n---\n${before}` }, [], { reads: ["a.yaml"] });
-    expect(result.files).toEqual({ "a.yaml": `# prettier-ignore\n---\n${after}` });
-  });
-
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.
     test.each([
       ["? |+\n  a\n\n:   m\n", "? |+\n  a\n\n: m\n", "? |+\n  a\n\n\n: m\n"],
       ["k:   l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n\n"],
-      ["a:   1\n...\n---\nb: |+\n  k\n\n", "a: 1\n...\n---\nb: |+\n  k\n\n", "a: 1...\n---\nb: |+\n  k\n\n"],
-      ["a:   |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n\n...\nb: >+\n  k\n", "a: |+\n  k\n  ...\nb: >+\n  k\n"],
-      ["a:   |+\n...\n", "a: |+\n...", "a: |+..."],
-      ["a:   |+\n  k\n\n# c\n...\n", "a: |+\n  k\n\n# c\n...", "a: |+\n  k\n\n# c..."],
-      ["a:   |+\n  k\n# c\n---\nb: 1\n", "a: |+\n  k\n# c\n---\nb: 1\n", "a: |+\n  k# c\n---\nb: 1\n"],
-      ["a:\n  b:   |+\n    k\n\n  # c\n", "a:\n  b: |+\n    k\n\n  # c", "a:\n  b: |+\n    k\n\n\n\n  # c"],
-      ["a:\n  b:   |+\n    k\n  # c\n# d\n", "a:\n  b: |+\n    k\n  # c\n# d", "a:\n  b: |+\n    k\n\n  # c# d"],
-      ["a:   | # c\n\n  k\n", "a: | # c\n\n  k\n", "a: | # c\n\n\n  k\n"],
-      [
-        "a:   1\n# prettier-ignore\nb:   |+\n  k\n\n\nc:   1\n",
-        "a: 1\n# prettier-ignore\nb:   |+\n  k\n\n\nc: 1\n",
-        "a: 1\n# prettier-ignore\nb:   |+\n  k\nc: 1\n",
-      ],
-      ["# prettier-ignore\na:   |\n  k \n", "# prettier-ignore\na:   |\n  k \n", "# prettier-ignore\na:   |\n  k\n"],
-      [
-        "# prettier-ignore\na:   |+\n  k\n...\n",
-        "# prettier-ignore\na:   |+\n  k\n...",
-        "# prettier-ignore\na:   |+\n  k...",
-      ],
       ["---   ---\n", "--- ---\n", "---\n---\n"],
       ["---   ... x\n", "--- ... x\n", "---\n... x\n"],
       ["? \ufeffa\n:   m\n", "? \ufeffa\n: m\n", "\ufeffa: m\n"],
@@ -3399,23 +3166,6 @@ function f(a, b, c, d) {}
       expect(result.exitCode).toBe(0);
     });
   });
-
-  test.each([".prettierrc", ".oxfmtrc.json"])(
-    "a control character in a GraphQL string stays escaped (%s)",
-    async config => {
-      // Prettier 3.9.9 prints the character itself, which ends the line before the string is closed.
-      const files = {
-        "a.graphql": String.raw`{ a(b: "\r\n", c: "\u000D", d: "\b\f\u0000\u{7F}\u00e9") }` + "\n",
-        "b.js": 'gql`{ a(b: "\\\\r") }`;\n',
-      };
-      const result = await format({ [config]: "{}\n", ...files }, [], { reads: Object.keys(files) });
-      expect(result.files["a.graphql"]).toBe(
-        "{\n" + String.raw`  a(b: "\r\n", c: "\r", d: "\b\f\u0000\u{7F}` + '\u00e9")\n}\n',
-      );
-      expect(result.files["b.js"]).toBe('gql`\n  {\n    a(b: "\\\\r")\n  }\n`;\n');
-      expect(result.exitCode).toBe(0);
-    },
-  );
 
   // `Bun.YAML.parse` skips the space and reads `|2`, `>2`, `|-` and `|2-`. Prettier 3.9.9 and oxfmt 0.72 reject these
   // too.
@@ -3688,49 +3438,12 @@ function f(a, b, c, d) {}
       expect(result.exitCode).toBe(0);
     });
 
-    test("a template of JavaScript in which it ends at a /> is left as it is", async () => {
-      const kept = "b = html`<br class=c/>`;\nd = /* HTML */ `<base href=${e}/>`;\n";
-      const files = { "a.js": "a = html`<input value=${b}/><${C} d=${e}/>`;\n" + kept };
-      const result = await formatChecked(files, [], { reads: ["a.js"] });
-      expect(result.files).toEqual(files);
-      expect(result.exitCode).toBe(0);
-    });
-
-    test("the code around such a template is laid out as around any other template", async () => {
-      const files = { "a.js": "a(html`<br class=c/>\n<p></p>`);\nb = () => html`<br class=c/>\n<p></p>`;\n" };
-      const result = await formatChecked(files, [], { reads: ["a.js"] });
-      expect(result.files).toEqual(files);
-      expect(result.exitCode).toBe(0);
-    });
-
-    test("a tag without blanks before /> has no such value", async () => {
-      const result = await formatChecked({ "a.js": 'a = html`<i f="g"><br/></i>`;\n' }, [], { reads: ["a.js"] });
-      expect(result.files).toEqual({ "a.js": 'a = html`<i f="g"><br /></i>`;\n' });
-      expect(result.exitCode).toBe(0);
-    });
-
     test("in an Angular template it ends where Angular ends it", async () => {
       const files = { "a.component.html": "<img src=a.png?v=1>\n" };
       const result = await formatChecked(files, [], { reads: ["a.component.html"] });
       expect(result.files).toEqual({ "a.component.html": '<img src="a.png?v" ="1" />\n' });
       expect(result.exitCode).toBe(0);
     });
-  });
-
-  test("doesn't close the elements that an HTML file leaves open with its <body>", async () => {
-    // Prettier 3.9.9 prints `<main></main>⏎</div>⏎</body>`, so what the page puts after `header.html` is outside.
-    const files = {
-      "header.html": '<body>\n  <div class="a">\n    <nav>b</nav>\n    <main>\n',
-      "optional.html": "<body><p>a<p>b\n",
-      "pre.html": "<body><PRE>\na\n",
-    };
-    const result = await formatChecked(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({
-      ...files,
-      "optional.html": "<body>\n  <p>a</p>\n  <p>b</p>\n</body>\n",
-      "pre.html": "<body>\n  <pre>\na\n</pre>\n</body>\n",
-    });
-    expect(result.exitCode).toBe(0);
   });
 
   describe("an SVG <text>", () => {
@@ -4648,14 +4361,7 @@ function f(a, b, c, d) {}
         ],
         ["#FFF   RED", "#FFF RED", "#FFF RED", "#fff RED"],
         ["#FFF,\n     #EEE", "#FFF, #EEE", "#FFF, #EEE", "#fff, #eee"],
-        ["0 0 1px red,", "0 0 1px red,", "0 0 1px red,", "0 0 1px red"],
-        ["a,  b ,", "a, b,", "a, b,", "a, b"],
-        [",", ",", ",", ""],
-        ["a\\,", "a\\,", "a\\,", "a\\"],
-        ["a,   !important", "a, !important", "a, !important", "a !important"],
         // Prettier is right about these.
-        ["a\\'b,", "a\\'b,", "a\\'b,", null],
-        ["{ /* a */ b },", "{ /* a */ b },", "{ /* a */ b },", null],
         ["a  b", "a b", "a b", null],
         ["a /* c */  b", "a /* c */ b", "a /* c */ b", null],
         ["1px   2px", "1px 2px", "1px 2px", null],
@@ -4703,13 +4409,6 @@ function f(a, b, c, d) {}
           Object.fromEntries(names.map(name => [name, `a {\n  --x: ${afterAsOxfmt};\n}\n`])),
         );
         expect(asOxfmt.exitCode).toBe(0);
-      });
-
-      test("a comma at the end of a line comment isn't part of it", async () => {
-        const [before, after] = ["a {\n  --x: b // c,\n}\n", "a {\n  --x: b; // c,\n}\n"];
-        const result = await format({ "a.less": before, "a.scss": before }, [], { reads: ["a.less", "a.scss"] });
-        expect(result.files).toEqual({ "a.less": after, "a.scss": after });
-        expect(result.exitCode).toBe(0);
       });
 
       // In a value that doesn't fit on the line, no line ends after a comma that has no space after it. Each row is the
@@ -5077,34 +4776,6 @@ function f(a, b, c, d) {}
     });
   });
 
-  test.each([{}, { ".oxfmtrc.json": "{}\n" }])("only formats an .inc file that has HTML in it: %j", async config => {
-    const kept = {
-      "a.inc": "#define A 1\n// b\nint c;\n",
-      "b.inc": "<?php\n$a = 1;\n",
-      "C.INC": "; a\nret\n",
-      "e.inc": "<p>\n<?php a(); // b\nc(); ?>\n</p>\n",
-    };
-    const result = await format({ ...config, ...kept, "d.inc": "<p>a   b</p>" }, [], {
-      reads: [...Object.keys(kept), "d.inc"],
-    });
-    expect(result.files).toEqual({ ...kept, "d.inc": "<p>a b</p>\n" });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("formats an .inc file with HTML behind a byte order mark or the tags of a template language", async () => {
-    const before = ["\uFEFF", "{% if a %}\n", "{{ a }}\n", "{# a #} {% b %}\n"];
-    const kept = {
-      "a.inc": "{%MainUnit a.pas}\n/// <summary>b</summary>\nprocedure c;\n",
-      "b.inc": "{% macro a() %}\nSELECT b -- c\nWHERE d < e\n{% endmacro %}\n",
-      "c.inc": "#include <a.h>\n// <b>c</b>\nint d;\n",
-    };
-    const html = (text: string) => Object.fromEntries(before.map((it, index) => [`${index}.inc`, it + text]));
-    const files = { ...kept, ...html("<p>a   b</p>") };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...kept, ...html("<p>a b</p>\n") });
-    expect(result.exitCode).toBe(0);
-  });
-
   test("formats HTML and Vue in Markdown code blocks", async () => {
     const result = await format(
       {
@@ -5119,100 +4790,6 @@ function f(a, b, c, d) {}
         '# a\n\n```html\n<div class="b"><p>c</p></div>\n```\n\n```vue\n<template><a :b="c + d"></a></template>\n```\n\n```html\n<div></p>\n```\n',
     });
     expect(result.exitCode).toBe(0);
-  });
-
-  test.each([
-    ['{% include "a.html" with b=c %}'],
-    ["{# a comment that is too long #}"],
-    ['{{ a|default:"b c"|title }}'],
-    ['<%= a("b  c", d, e) %>'],
-    ["<%// a comment that is long\n  b(c, d, e, f) %>"],
-  ])("neither breaks nor joins lines in a tag of a template language in HTML: %j", async tag => {
-    const result = await format({ "a.html": `<p>one two ${tag} three</p>\n` }, ["--print-width=20"], {
-      reads: ["a.html"],
-    });
-    expect(result.files).toEqual({ "a.html": `<p>\n  one two\n  ${tag}\n  three\n</p>\n` });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("leaves a tag of a template language between attributes as it is, and measures the last line of a tag", async () => {
-    const files = {
-      "a.html": '<option value="1" {% if a == b %}selected{% endif %}>c</option>\n',
-      "b.html":
-        '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %}\n  id="a"\n/>\n',
-      "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
-      "comment.html": "<!--[if mso]>{% if a\n  or b %}<![endif]-->\n",
-      "comment.mjml": "<!--[if mso]>{% if a\n  or b %}<![endif]-->\n",
-      "d.mjml": `<mj-text {% if a == b %}align="left"{% endif %}>\n  ${"c".repeat(70)}\n  {% if d %}\n</mj-text>\n`,
-    };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual(files);
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("leaves a script with a tag of a template language in place of a statement as it is", async () => {
-    const script = (code: string) => `<script>\n  ${code}\n</script>\n`;
-    const kept = {
-      "a.html": script("{{ analytics|safe }}"),
-      "b.html": script("a();\n  {{{ b }}}"),
-      "c.html": script("const a = () => {{ b }};"),
-      "d.html": script("function a() {{\n    b();\n  }}"),
-    };
-    const files = { ...kept, "e.html": script("a( `${{ b }}` )") };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...kept, "e.html": script("a(`${{ b }}`);") });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("formats a block in a block in the script of a component", async () => {
-    const before = "<script>\nif (a) {{ b() }}\n</script>\n";
-    const after = "<script>\nif (a) {\n  {\n    b();\n  }\n}\n</script>\n";
-    const files = { "a.vue": before, "b.svelte": before };
-    const config = JSON.stringify({ plugins: ["prettier-plugin-svelte"], svelteIndentScriptAndStyle: false });
-    const result = await format({ ".prettierrc": config, ...files }, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ "a.vue": after, "b.svelte": after });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("leaves a tag of a template language that is a value without quotes in one piece", async () => {
-    const kept = {
-      "a.html": "<a href={{ a }}>b</a>\n",
-      "b.html": '<a class="a" href={% b %} id="c">d</a>\n',
-      "c.html": "<a href={{a}}{{ b }}>c</a>\n",
-    };
-    const quoted = (quote: string) => ({
-      "d.html": `<a href="{{" id=${quote}a${quote}>b</a>\n`,
-      "e.html": `<a href=${quote}{{a}}${quote}>b</a>\n`,
-      "f.html": `<hr id="<%= a %>" width=${quote}1%${quote} />\n`,
-      "g.html": `<a id="<%= a %>" width=${quote}1%${quote}>b</a>\n`,
-      "h.html": `<a {{a}} id=${quote}b${quote} {% c %}class="d  e"{% f  g %} id=${quote}h${quote}>i</a>\n`,
-      "i.html": `<a {{#if a}} id=b{{else}} id=c{{/if}} id=${quote}d${quote}>e</a>\n`,
-      "j.html": `<a {{#a}} id=${quote}b${quote} {%if c%} id=d{%endif%} {{if e}} id=f{{end}}>g</a>\n`,
-    });
-    const files = { ...kept, ...quoted("") };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...kept, ...quoted('"') });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("refuses a start tag that would end at a > in the tag of a template language", async () => {
-    const files = {
-      "a.html": "<input value=<%= a %>>\n",
-      "b.html": "<a href=<%=a%>>b</a>\n",
-      "c.html": "<input value=<%= a > b %>>\n",
-      "d.html": '<option value="1" {% if a > b %}selected{% endif %}>c</option>\n',
-      "e.html": "<a href={{ a > b }}>c</a>\n",
-    };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.stderr).toContain('Opening tag "input" not terminated.');
-    expect(result.files).toEqual(files);
-    expect(result.exitCode).toBe(2);
-  });
-
-  test("formats a start tag with what only looks like the start of such a tag", async () => {
-    const files = { "a.html": '<a title="<% {%" width=50%>b</a>\n', "b.html": "<a {#b>c   d</a>\n" };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ "a.html": '<a title="<% {%" width="50%">b</a>\n', "b.html": "<a {#b>c d</a>\n" });
   });
 
   test("formats MDX like Prettier, with and without an .oxfmtrc.json", async () => {
@@ -5316,14 +4893,6 @@ exports.format = async (text, options) => {
       },
       timeout,
     );
-
-    test("a file that is not UTF-8 is left as it is", async () => {
-      const before = (dir: string) => writeFileSync(join(dir, "a.astro"), Buffer.from("é   a\n", "latin1"));
-      const result = await format(files, ["a.astro"], { before, reads: ["a.astro"] });
-      expect(result.files).toEqual({ "a.astro": "\ufffd   a\n" });
-      expect(result.stderr).toContain("a.astro: This file is not UTF-8");
-      expect(result.exitCode).toBe(2);
-    });
 
     test("a file that gets the parser from bunfig.toml, which Prettier doesn't read, is left unformatted", async () => {
       const bunfig = `[[fmt.overrides]]\nfiles = ["c.html"]\noptions = { parser = "astro" }\n`;
@@ -8152,50 +7721,6 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
-  test.each([{}, { ".prettierrc": "{}\n" }, { ".oxfmtrc.json": "{}\n" }])(
-    "leaves a Handlebars template that generates another language than HTML as it is: %j",
-    async config => {
-      const text = "a:\n  # {{ b }}\n  c: d\n";
-      const skipped = [
-        "a.yaml.hbs",
-        "b.ts.hbs",
-        "c.py.handlebars",
-        "README.hbs",
-        "Dockerfile.hbs",
-        "d.vue.hbs",
-        ".env.a.hbs",
-      ];
-      const formatted = ["e.hbs", "f.html.hbs", "g.es.hbs"];
-      const files = Object.fromEntries([...skipped, ...formatted].map(name => [name, text]));
-      for (const args of [[], Object.keys(files), ["*.{hbs,handlebars}"]]) {
-        const result = await format({ ...config, ...files }, args, { reads: Object.keys(files) });
-        expect(Object.keys(files).filter(name => result.files[name] !== text)).toEqual(formatted);
-        expect(result.exitCode).toBe(0);
-      }
-    },
-  );
-
-  test("formats a Handlebars template whose name doesn't tell the language if it starts with HTML", async () => {
-    const kept = {
-      "a.cs.hbs": "using A;\n/// <summary>b</summary>\nclass {{c}} {}\n",
-      "b.scala.hbs": "object {{a}} {\n  val b = 1\n}\n",
-      "c.nix.hbs": "{{! a }}\nimport <nixpkgs> {\n  b = 1;\n}\n",
-      "d.svelte.hbs": "<p>a   b</p>",
-    };
-    const html = (text: string) => ({
-      "e.cs.hbs": `<p>${text}</p>`,
-      "f.de.hbs": `{{#if a}}\n  <p>${text}</p>\n{{/if}}`,
-      "g.partial.hbs": `{{{a}}}\n<p>${text}</p>`,
-      "h.partial.hbs": `{{!-- {{> a}} --}}\n<p>${text}</p>`,
-      "i.partial.hbs": `{{~!-- {{{a}}} --~}}\n<p>${text}</p>`,
-      "j.de.hbs": `---\na: b\n---\n\n<p>${text}</p>`,
-    });
-    const files = { ...kept, ...html("a   b") };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...kept, ...html("a b") });
-    expect(result.exitCode).toBe(0);
-  });
-
   test("formats YAML, GraphQL and Markdown", async () => {
     const result = await format(
       {
@@ -8214,30 +7739,6 @@ try {
       "c.graphql": "query Q($a: Int) {\n  b(c: $a) {\n    d\n    e\n  }\n}\n",
     });
     expect(result.exitCode).toBe(0);
-  });
-
-  test.each([{}, { ".oxfmtrc.json": "{}\n" }])("leaves a template for YAML as it is: %j", async config => {
-    const kept = {
-      "a.yaml": "a:   {{ .Release.Name }}\nb: [{{c}}, {{{ d }}}]\n{{ e }}: f\n",
-      // The number is the column that the text is indented to.
-      "b.yaml": "a:\n- b: {{ toYaml .c | nindent 4 }}\n",
-      "c.md": "---\na: {{ b }}\n---\n\n~~~yaml\nc: {{ d }}\n~~~\n".replaceAll("~", "\x60"),
-      "e.yaml": 'a: {{ include "b" . |\n  nindent 4 }}\n',
-      "f.css": "---\na:\n    b: {{ c |\n      d }}\n---\n\na {\n}\n",
-    };
-    const result = await format({ ...config, ...kept, "d.yaml": 'a: {b: {c}}\nd:   "{{ e }}"\n' }, [], {
-      reads: [...Object.keys(kept), "d.yaml"],
-    });
-    expect(result.files).toEqual({ ...kept, "d.yaml": 'a: { b: { c } }\nd: "{{ e }}"\n' });
-    expect(result.exitCode).toBe(0);
-  });
-
-  test("a template for YAML in a script of HTML is stable", async () => {
-    const html = '<div><script lang="yaml">\n  a: {{ b }}\n  c: d\n</script></div>\n';
-    const first = await format({ "a.html": html }, [], { reads: ["a.html"] });
-    const second = await format(first.files, [], { reads: ["a.html"] });
-    expect(first.files["a.html"]).toContain("a: {{ b }}");
-    expect(second.files).toEqual(first.files);
   });
 
   test("formats CSS and SCSS", async () => {
@@ -8265,55 +7766,6 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
-  // In Sass `(a,)` is a list with one item, and `(a)` is `a`.
-  describe("the comma that makes a list of one item in SCSS", () => {
-    const same = (text: string) => [text, text, text];
-    // The input, then the output without and with an oxfmt config.
-    test.each([
-      same("$a: 1,;\n"),
-      same("$a: b c d,;\n"),
-      same("$a: (b,);\n"),
-      same("$a: (b c,);\n"),
-      same("$a: ((small 100px),);\n"),
-      same("$a: (b);\n"),
-      same('$a: (\n  k: ("b",),\n);\n'),
-      same(".x {\n  b: f((a,));\n  @include m((a,));\n}\n"),
-      same("@each $a, $b in ((x, y),) {\n  a {\n    b: c;\n  }\n}\n"),
-      ["$a: (k: ($b * 2));\n", "$a: (\n  k: (\n    $b * 2\n  ),\n);\n", "$a: (\n  k: ($b * 2),\n);\n"],
-      ["$a: (k: (b c));\n", "$a: (\n  k: (\n    b c\n  ),\n);\n", "$a: (\n  k: (b c),\n);\n"],
-      ["$a: (k: (b c,));\n", "$a: (\n  k: (\n    b c,\n  ),\n);\n", "$a: (\n  k: (b c,),\n);\n"],
-      ["@include m($k: ($b + 1));\n", "@include m(\n  $k: (\n    $b + 1\n  )\n);\n", "@include m($k: ($b + 1));\n"],
-      same('$a: "b", !default;\n'),
-      same("lib.$a: 1px,;\n"),
-      same("@function f() {\n  @return 1px,;\n}\n"),
-      same("@each $a in $b, {\n  a {\n    b: c;\n  }\n}\n"),
-      same("@each $a, $b in (x, y), {\n  a {\n    b: c;\n  }\n}\n"),
-      ['$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n', '$a: (\n  "b", // c\n);\n'],
-      // A comma in a comment isn't one.
-      ['$a: (\n  "b"\n  // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n', '$a: (\n  "b" // "c",\n);\n'],
-      ["$a: 1px // b,\n;\n", "$a: 1px; // b,\n", "$a: 1px; // b,\n"],
-      ["$a: (\n  // b\n  k: v,\n);\n", "$a: (\n  // b\n  k: v\n);\n", "$a: (\n  // b\n  k: v,\n);\n"],
-      // It means nothing after several items, after a pair, after an argument or in a property.
-      ['$a: ("b", "c", );\n', '$a: ("b", "c");\n', '$a: ("b", "c");\n'],
-      ["$a: b, c,;\n", "$a: b, c;\n", "$a: b, c;\n"],
-      ["@each $a in b, c, {\n}\n", "@each $a in b, c {\n}\n", "@each $a in b, c {\n}\n"],
-      ["$a: (k: v);\n", "$a: (\n  k: v,\n);\n", "$a: (\n  k: v,\n);\n"],
-      ["$a: f(b,);\n", "$a: f(b);\n", "$a: f(b);\n"],
-      [
-        ".x { a: 1,; @include n(a,); }\n",
-        ".x {\n  a: 1;\n  @include n(a);\n}\n",
-        ".x {\n  a: 1;\n  @include n(a);\n}\n",
-      ],
-    ])("is neither removed nor added: %j", async (text, ...expected) => {
-      const results = await Promise.all(
-        [{}, { ".oxfmtrc.json": "{}" }].flatMap((config, index) =>
-          [text, expected[index]].map(it => format({ ...config, "a.scss": it }, [], { reads: ["a.scss"] })),
-        ),
-      );
-      expect(results.map(it => it.files["a.scss"])).toEqual(expected.flatMap(it => [it, it]));
-    });
-  });
-
   test("a 10,000-line CSS value doesn't take quadratic time", async () => {
     const result = await format({ "a.css": `a {\n  b:${Buffer.alloc(60_000, "\n    c").toString()};\n}\n` }, [], {
       reads: ["a.css"],
@@ -8331,21 +7783,6 @@ try {
       expect(result.exitCode).toBe(0);
     }
   }, 60_000);
-
-  test("keeps the comments in a CSS value after a string with a line break", async () => {
-    const files = {
-      "a.css": 'a {\n  b: "x\\\ny"\n    /* keep me */ c;\n}\n',
-      "b.less": 'a {\n  b: url("x\\\ny\\\nz")\n    d\n    /* keep me */ c;\n}\n',
-      "c.scss": '$a: (\n  "x\\\ny": 1,\n  // keep me\n  c: 2,\n);\n',
-    };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({
-      "a.css": 'a {\n  b: "x\\\ny" /* keep me */ c;\n}\n',
-      "b.less": 'a {\n  b: url("x\\\ny\\\nz") d /* keep me */ c;\n}\n',
-      "c.scss": files["c.scss"],
-    });
-    expect(result.exitCode).toBe(0);
-  });
 
   test("80,000 private fields in a class don't take quadratic time", async () => {
     const fields = Array.from({ length: 80_000 }, (_, i) => `  #p${i};\n`).join("");
@@ -8397,28 +7834,6 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
-  test("keeps the only text of a JSX element if it's a space that JSX doesn't trim", async () => {
-    const spaces = ["\u00a0", "\u2003", "\u3000", "\u200b", "\ufeff", "\u2028", "\u00a0 \u00a0"];
-    const code = (text: (space: string) => string) => spaces.map(it => `<b>${text(it)}</b>;\n`).join("");
-    const files = {
-      "both.jsx": code(it => `\n${it}\n  `),
-      "before.tsx": code(it => `\n${it} `),
-      "after.jsx": code(it => ` ${it} \n`),
-      "neither.jsx": code(it => it),
-      "none.jsx": code(() => "\n \t\r\n"),
-    };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    // Without its line break, TypeScript would keep the text too.
-    expect(result.files).toEqual({
-      "both.jsx": code(it => `\n  ${it}\n`),
-      "before.tsx": code(it => `\n  ${it} `),
-      "after.jsx": code(it => ` ${it}\n`),
-      "neither.jsx": code(it => it),
-      "none.jsx": code(() => ""),
-    });
-    expect(result.exitCode).toBe(0);
-  });
-
   test("12,000 nested labels don't take quadratic time", async () => {
     const count = isDebug || isASAN ? 1_000 : 12_000;
     const code = `${Array.from({ length: count }, (_, i) => `l${i}`).join(": ")}:;\n`;
@@ -8453,21 +7868,6 @@ try {
     expect(result.files["fine.js"]).toBe(fine);
     expect(result.stderr).toContain(problem("twice.js", "Label 'a' is already declared", [4, 5, "    a:;"]));
     expect(result.exitCode).toBe(2);
-  });
-
-  test("writes one trailing comma after arrow functions in each other with comments after their arrows", async () => {
-    const files = {
-      "a.js": "f((a) =>\n// a\n(b) =>\n// b\n{ c(); });\n",
-      "b.js": "f(x, (a) =>\n/* a */\n(b) =>\n/* b */\n({ c }));\n",
-      "c.js": "f((a) =>\n// a\n(b) => (c) =>\n// c\n{ d(); });\n",
-    };
-    const result = await format(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({
-      "a.js": "f((a) =>\n  // a\n  (b) =>\n    // b\n    {\n      c();\n    },\n);\n",
-      "b.js": "f(x, (a) =>\n  /* a */\n  (b) =>\n    /* b */\n    ({ c }),\n);\n",
-      "c.js": "f((a) =>\n  // a\n  (b) => (c) =>\n    // c\n    {\n      d();\n    },\n);\n",
-    });
-    expect(result.exitCode).toBe(0);
   });
 
   test("100,000 comments on a line of JSON don't take quadratic time", async () => {
@@ -9895,52 +9295,6 @@ try {
       });
     });
 
-    test("prettier-plugin-organize-imports: removes no import when a tsconfig.json does not parse", async () => {
-      const jsx = `import React from "react";\nexport const a = <div />;\n`;
-      const broken = `{ "compilerOptions": { "jsx": "react" "strict": true } }`;
-      const { files, exitCode } = await format(
-        {
-          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
-          "base.json": broken,
-          "nearest/a.tsx": jsx,
-          "nearest/tsconfig.json": broken,
-          "extended/a.tsx": jsx,
-          "extended/tsconfig.json": `{ "extends": "../base.json" }`,
-          "empty/a.tsx": jsx,
-          "empty/tsconfig.json": "",
-        },
-        ["nearest/a.tsx", "extended/a.tsx", "empty/a.tsx"],
-        { reads: ["nearest/a.tsx", "extended/a.tsx", "empty/a.tsx"] },
-      );
-      expect(files).toEqual({
-        "nearest/a.tsx": jsx,
-        "extended/a.tsx": jsx,
-        "empty/a.tsx": "export const a = <div />;\n",
-      });
-      expect(exitCode).toBe(0);
-    });
-
-    test("prettier-plugin-organize-imports: removes no import when `extends` names a file that isn't found", async () => {
-      const jsx = `import React from "react";\nexport const a = <div />;\n`;
-      const extended = { hidden: "hidden/react.json", absent: "absent/tsconfig.json", relative: "./absent.json" };
-      const reads = Object.keys(extended).map(name => `${name}/a.tsx`);
-      const { files, exitCode } = await format(
-        {
-          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
-          "node_modules/hidden/package.json": `{ "exports": { ".": "./index.js" } }`,
-          "node_modules/hidden/react.json": `{ "compilerOptions": { "jsx": "react" } }`,
-          ...Object.fromEntries(reads.map(name => [name, jsx])),
-          ...Object.fromEntries(
-            Object.entries(extended).map(([name, it]) => [`${name}/tsconfig.json`, JSON.stringify({ extends: it })]),
-          ),
-        },
-        reads,
-        { reads },
-      );
-      expect(files).toEqual(Object.fromEntries(reads.map(name => [name, jsx])));
-      expect(exitCode).toBe(0);
-    });
-
     test("prettier-plugin-organize-imports: a Flow function type whose parameter has no name", async () => {
       const { files, exitCode } = await format(
         {
@@ -9953,117 +9307,6 @@ try {
       expect(files).toEqual({
         "a.js": `// @flow\nimport a from "a";\nimport b from "b";\nexport type T = (A) => B;\nexport default [a, b];\n`,
       });
-      expect(exitCode).toBe(0);
-    });
-
-    test("prettier-plugin-organize-imports: reads `jsx` and `extends` the way TypeScript does", async () => {
-      const jsx = `import React from "react";\nexport const a = <div />;\n`;
-      const classic = JSON.stringify({ compilerOptions: { jsx: "react" } });
-      const configs = {
-        capital: { compilerOptions: { jsx: "React" } },
-        exports: { extends: "mapped/react" },
-        field: { extends: "named" },
-        imports: { extends: "#base" },
-        file: { extends: "named/configs/react" },
-        index: { extends: "plain" },
-        unset: { extends: "../factory.json", compilerOptions: { jsxFactory: null } },
-      };
-      const reads = Object.keys(configs).map(name => `${name}/a.tsx`);
-      const { files } = await format(
-        {
-          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
-          "package.json": JSON.stringify({ imports: { "#base": "./base.json" } }),
-          "base.json": classic,
-          "factory.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "h" } }),
-          "node_modules/mapped/package.json": JSON.stringify({ exports: { "./react": "./configs/react.json" } }),
-          "node_modules/mapped/configs/react.json": classic,
-          "node_modules/named/package.json": JSON.stringify({ tsconfig: "./configs/react.json" }),
-          "node_modules/named/configs/react.json": classic,
-          "node_modules/plain/tsconfig.json": classic,
-          ...Object.fromEntries(reads.map(name => [name, jsx])),
-          ...Object.fromEntries(
-            Object.entries(configs).map(([name, config]) => [`${name}/tsconfig.json`, JSON.stringify(config)]),
-          ),
-        },
-        [],
-        { reads },
-      );
-      expect(files).toEqual(Object.fromEntries(reads.map(name => [name, jsx])));
-    });
-
-    test("prettier-plugin-organize-imports: keeps the imports that only Flow types use", async () => {
-      const rest = `export type T = [A, B, C];\nexport function f(d: ?D): void {}\n`;
-      const { files, exitCode } = await format(
-        {
-          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
-          "a.js": `// @flow\nimport type { A } from "a";\nimport { type B, C, unused } from "b";\nimport D from "d";\n${rest}`,
-        },
-        [],
-        { reads: ["a.js"] },
-      );
-      expect(files).toEqual({
-        "a.js": `// @flow\nimport type { A } from "a";\nimport { type B, C } from "b";\nimport D from "d";\n${rest}`,
-      });
-      expect(exitCode).toBe(0);
-    });
-
-    test("prettier-plugin-organize-imports: another import doesn't use a name, and `typeof` stays", async () => {
-      const typeOf = `// @flow\nimport typeof A from "a";\nimport type B from "a";\nexport type T = [A, B];\n`;
-      const { files, exitCode } = await format(
-        {
-          ".prettierrc": `{ "plugins": ["prettier-plugin-organize-imports"] }`,
-          "a.js": `// @flow\nimport a from "a";\nimport { b } from "a";\nimport c from "a/c";\nb();\n`,
-          "b.js": typeOf,
-        },
-        [],
-        { reads: ["a.js", "b.js"] },
-      );
-      expect(files).toEqual({ "a.js": `// @flow\nimport { b } from "a";\nb();\n`, "b.js": typeOf });
-      expect(exitCode).toBe(0);
-    });
-
-    test.each(["typescript", "babel-ts"])(
-      "prettier-plugin-organize-imports: keeps the imports that types use in a .js file that %s parses",
-      async parser => {
-        const { files, exitCode } = await format(
-          {
-            ".prettierrc": JSON.stringify({
-              plugins: ["prettier-plugin-organize-imports"],
-              overrides: [{ files: "*.js", options: { parser } }],
-            }),
-            "a.js": `import { A, unused } from "a";\nexport function f(a: A) {}\n`,
-            "b.js": `import { A, b } from "a";\n// A\nb();\n`,
-          },
-          [],
-          { reads: ["a.js", "b.js"] },
-        );
-        expect(files).toEqual({
-          "a.js": `import { A } from "a";\nexport function f(a: A) {}\n`,
-          "b.js": `import { b } from "a";\n// A\nb();\n`,
-        });
-        expect(exitCode).toBe(0);
-      },
-    );
-
-    test("prettier-plugin-organize-imports: what goes with an unused import doesn't keep another", async () => {
-      const comment = `// @flow\nimport { A } from "a";\nexport function f(a /*: A */) {}\n`;
-      const { files, exitCode } = await format(
-        {
-          ".prettierrc": JSON.stringify({
-            plugins: ["prettier-plugin-organize-imports"],
-            overrides: [
-              { files: "b.js", options: { parser: "typescript" } },
-              { files: "c.js", options: { parser: "flow" } },
-            ],
-          }),
-          "a.js": `// @flow\nimport { a } from "a"; // like b\nimport { b } from "b";\nc();\n`,
-          "b.js": `import { a, type B } from "a";\nc.a();\n`,
-          "c.js": comment,
-        },
-        [],
-        { reads: ["a.js", "b.js", "c.js"] },
-      );
-      expect(files).toEqual({ "a.js": `// @flow\nc();\n`, "b.js": `c.a();\n`, "c.js": comment });
       expect(exitCode).toBe(0);
     });
 

@@ -1387,15 +1387,12 @@ impl Builder<'_> {
         self.tree.owned(|out| push_without_nul(&bytes, nul, out))
     }
 
-    /// `bytes` with backslash escapes and character references decoded, for a printer that writes them again.
+    /// `bytes` with backslash escapes and character references decoded.
     fn decoded(&mut self, bytes: &[u8]) -> Str {
-        let (nul, syntax) = (self.nul, self.syntax);
+        let nul = self.nul;
         self.tree.owned(|out| {
             let mut decoded = Vec::new();
-            match syntax {
-                Syntax::Plain => decoded.extend_from_slice(bytes),
-                _ => unescape(bytes, &mut decoded),
-            }
+            unescape(bytes, &mut decoded);
             push_without_nul(&decoded, nul, out);
         })
     }
@@ -1991,10 +1988,7 @@ impl RendererImpl for Builder<'_> {
         if matches!(kind, Kind::Image | Kind::ImageReference) {
             let mut alt = std::mem::take(&mut self.alt);
             // remark-parse 8 uses the source text between the brackets, whatever it is. oxfmt prints that.
-            if matches!(
-                self.syntax,
-                Syntax::Mdx | Syntax::WithDirectives | Syntax::Plain
-            ) {
+            if matches!(self.syntax, Syntax::Mdx | Syntax::WithDirectives) {
                 let mut raw_alt = Vec::new();
                 self.push_content_between(marker_end, closing_start, &mut raw_alt);
                 alt.clear();
@@ -2015,18 +2009,6 @@ impl RendererImpl for Builder<'_> {
                 let value = self.code_value(marker_end, closing_start);
                 if let Some(node) = self.tree.get_mut(node) {
                     (node.value, node.number) = (value, self.lone_backticks);
-                }
-            }
-            // `](<a b> "c \" d")`: the printer of JSDoc comments escapes nothing.
-            Kind::Link | Kind::Image if self.syntax == Syntax::Plain => {
-                let closing = &self.text[closing_start as usize..end as usize];
-                if closing.starts_with(b"](")
-                    && bun_core::strings::index_of_any(closing, b"<\\&\"").is_some()
-                {
-                    let written = self.raw(closing_start + 2, end - 1);
-                    if let Some(node) = self.tree.get_mut(node) {
-                        (node.value, node.second) = (written, Str::NO);
-                    }
                 }
             }
             Kind::LinkReference | Kind::ImageReference => {
@@ -2079,17 +2061,7 @@ impl RendererImpl for Builder<'_> {
             TextType::Html => Follower::Verbatim,
             _ => Follower::Other,
         });
-        let (start, end) = self.inline_range;
         match text_type {
-            // The printer of JSDoc comments escapes nothing, so `\*` and `&lt;` stay.
-            TextType::Normal | TextType::Entity
-                if self.syntax == Syntax::Plain
-                    && (text_type == TextType::Entity
-                        || (content.len() == 1 && end == start + 2)) =>
-            {
-                let text = self.text;
-                self.add_text(&text[start as usize..end as usize], true);
-            }
             // In an autolink.
             TextType::Normal if self.has_nul && bun_core::strings::contains_char(content, 0) => {
                 let mut value = Vec::new();

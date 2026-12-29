@@ -111,7 +111,6 @@ using namespace JSC;
     macro(internalModuleRegistry) \
     macro(internalRequire) \
     macro(isAbsolute) \
-    macro(isEqualNode) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(isUncloneable) \

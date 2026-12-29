@@ -773,6 +773,13 @@ static ALWAYS_INLINE bool mayBeDOMNode(JSGlobalObject* globalObject, JSObject* o
     return type == ProxyObjectType || (type == FinalObjectType && object->getPrototypeDirect() != globalObject->objectPrototype());
 }
 
+// Not a builtin name: domNodesDequal() needs a counted atom that Bun refs once, however many VMs there are.
+static const Identifier& isEqualNodeIdentifier()
+{
+    static NeverDestroyed<const Identifier> identifier = Identifier::fromString("isEqualNode"_s);
+    return identifier;
+}
+
 // Jest's and vitest's `isDomNode`, but no getter or Proxy trap runs unless the value has an `isEqualNode`.
 static bool isDOMNode(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* object, JSValue& isEqualNode)
 {
@@ -790,7 +797,7 @@ static bool isDOMNode(JSGlobalObject* globalObject, ThrowScope& scope, JSObject*
     {
         // Scoped, because a VMInquiry slot forbids entering the VM while it's alive.
         PropertySlot inquiry(target, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool hasIsEqualNode = target->getPropertySlot(globalObject, names.isEqualNodePublicName(), inquiry);
+        bool hasIsEqualNode = target->getPropertySlot(globalObject, isEqualNodeIdentifier(), inquiry);
         RETURN_IF_EXCEPTION(scope, false);
         if (!hasIsEqualNode)
             return false;
@@ -804,7 +811,7 @@ static bool isDOMNode(JSGlobalObject* globalObject, ThrowScope& scope, JSObject*
     RETURN_IF_EXCEPTION(scope, false);
     if (!nodeName.isString())
         return false;
-    isEqualNode = object->get(globalObject, names.isEqualNodePublicName());
+    isEqualNode = object->get(globalObject, isEqualNodeIdentifier());
     RETURN_IF_EXCEPTION(scope, false);
     return isEqualNode.isCallable();
 }
@@ -826,7 +833,7 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
     VM& vm = globalObject->vm();
     // Any property or script that names `isEqualNode` refs this atom, so a single ref means no object has one.
     // A compiled object names its fields by number and refs no atom.
-    if (WebCore::builtinNames(vm).isEqualNodePublicName().impl()->hasOneRef() && !vm.hasCompiledCode())
+    if (isEqualNodeIdentifier().impl()->hasOneRef() && !vm.hasCompiledCode())
         return std::nullopt;
     JSValue isEqualNode;
     JSValue isEqualNodeOfOther;

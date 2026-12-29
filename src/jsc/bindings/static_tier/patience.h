@@ -8,6 +8,8 @@ NO_ROOT struct Patience {
   // The same for the last one that could find old handles, and the least that has survived in the engine since.
   MonotonicTime settled_until;
   u64 engine_bytes;
+  // The number of the last joint one that was full in both heaps.
+  u64 whole_at;
 } patience;
 // About a tenth of a second.
 INLINE B is_marking_long(void) { return UNLIKELY(full_work > 128 << 20) && !is_prebuilding && !has_finished; }
@@ -16,11 +18,15 @@ RARE B has_time_to_wait(void) {
   return !is_pressed_hard && (!level.reserve || level.left > level.reserve / 4) && !lean.is_on && heap.left > heap.reserve;
 }
 INLINE u64 engine_survivors(void) { return is_connected() ? BRIDGE.realm->vm().heap.sizeAfterLastCollection() : 0; }
+static i64 size_of_pairs(void);
+// Whether this collection has freed the dead handles, and the others hold next to nothing.
+// In parts, "settle" also finds the files and requests that were dropped, which a joint collection does not.
+INLINE B has_settled_jointly(void) { return patience.whole_at == collections && !HAS_PARTS && size_of_pairs() < marked_bytes / 64; }
 // Takes the bytes that a young one would have left, and the reason. That one frees little right after another says nothing about the next.
 RARE void note_long_collection(i64 before, u32 reason, MonotonicTime start, B is_repeated) {
   auto now = MonotonicTime::now();
   if (!is_repeated || patience.vain_until) patience.vain_until = marked_bytes > before - before / 64 ? now + 4 * (now - start) : MonotonicTime();
-  if (reason & FOR_OWNERS) patience.settled_until = now + 16 * (now - start), patience.engine_bytes = engine_survivors();
+  if (reason & FOR_OWNERS || has_settled_jointly()) patience.settled_until = now + 16 * (now - start), patience.engine_bytes = engine_survivors();
 }
 // Otherwise each other full collection would be followed by one for the handles.
 RARE B may_settle_later(void) {

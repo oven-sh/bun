@@ -239,7 +239,9 @@ struct Joint final : JSC::HeapAnalyzer {
     put_back(m, false), mark_storage(m);
     if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) != OLD_IN_ENGINE) return;
     weight_after_full = BRIDGE.weight, owes_full = false;
-    if (!m.is_young()) least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
+    if (m.is_young()) return;
+    least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
+    if (tables[HANDLES].list) patience.whole_at = collections;
   }
   void keep_all(Marker& m) {
     put_back(m, true), mark_heirs(m), is_joint = false;

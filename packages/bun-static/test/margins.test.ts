@@ -149,6 +149,12 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
       expect(isWhole).toBe("true");
       expect(+ratio).toBeLessThan(1.7);
     }, 300_000);
+    test("a large heap is not marked for its handles right after a joint collection", async () => {
+      await build("settled", "settled");
+      const [isWhole, ratio] = await run(["./settled"]);
+      expect(isWhole).toBe("true");
+      expect(+ratio).toBeLessThan(0.5);
+    }, 300_000);
     test("the search for cycles takes no memory for each object of a tree", async () => {
       await build("held", "held");
       const [isWhole, peak] = await run(["./held"], { BUN_STATIC_MEMORY_MB: "1000" });

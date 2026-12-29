@@ -1739,6 +1739,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
   if (the_bridge) sweep_long_strings(m);
+  if (has_crossed_sums()) sweep_crossed_sums(m);
   if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};
@@ -1845,6 +1846,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
     collection_stage = AFTER_COLLECTION;
     if (!may_repeat || !has_cleared_pieces) break;
   }
+  if (has_crossed_sums()) release_crossed_sums();
   if (STRESSING && was_pressed && !was_full && !is_marking_long()) die("memory is short, and a young collection is all that is done about it");
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
   if (UNLIKELY(was_pressed) && is_pressed) {

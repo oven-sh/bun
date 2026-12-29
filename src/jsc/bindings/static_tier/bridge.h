@@ -171,6 +171,8 @@ struct Bridge {
   } long_keys[4];
   // The second is about what the latest literal takes.
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
+  // See common_ropes.h.
+  struct CrossedSums* crossed_sums { nullptr };
   HashMap<u64, JSC::Symbol*> symbols;
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
@@ -317,12 +319,17 @@ INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.m
 RARE P twin_of(const String&);
 // See common_text.h.
 static B crosses_in_common(P, B is_shared_anyway);
-static String common_text(P);
+static String common_text(P, u64 length);
 static P string_in_common(StringView);
 static void release_common(P owner);
 RARE void purge_common_room(void);
 static u64 pages_of_program(void);
-RARE void flatten_in_common(JSC::JSRopeString*);
+// See common_ropes.h. These are null if it has to cross as a flat string.
+RARE JSC::JSString* sum_for_engine(P);
+OUTLINE P sum_from_engine(JSC::JSString*);
+INLINE B has_crossed_sums(void) { return the_bridge && UNLIKELY(BRIDGE.crossed_sums); }
+RARE void sweep_crossed_sums(struct Marker&);
+RARE void release_crossed_sums(void), make_room_for_sums(void), make_room_for_flat(i64 coming);
 // A string with the same memory, or null.
 INLINE P str_without_copy(StringImpl& text) {
   return (may_be_common(text.length(), !text.is8Bit()) ? string_in_common(text) : nullptr) ?: is_much(text.length() << !text.is8Bit()) ? twin_of(&text) : nullptr;
@@ -664,12 +671,13 @@ static void release_later(P owner) {
   BRIDGE.has_released_bytes = true;
 }
 INLINE void note_shared(P owner) { BRIDGE.shared.add(owner); }
-static String share_text(P s, B counts = true) {
+// Of its first characters.
+static String share_text(P s, u64 length) {
   P owner = EXTRA(unowned(s)) & VIEW ? R_P(OWNER(s)) : s;
-  auto share = [&](auto* units) -> String { return WTF::ExternalStringImpl::create(std::span(units, LEN(s)), owner, [](void* owner, void*, unsigned) { release_later((P)owner); }); };
-  if (counts) BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s);
+  auto share = [&](auto* units) -> String { return WTF::ExternalStringImpl::create(std::span(units, length), owner, [](void* owner, void*, unsigned) { release_later((P)owner); }); };
   return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
+static String share_text(P s) { return BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s), share_text(s, LEN(s)); }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
 // The cell may be null.
 static Bridge::LongKey& remember_key(P s, const String& atom, JSC::JSString* cell) {
@@ -1044,6 +1052,7 @@ struct Message {
   JSC::JSString* string() { return string(pointer()); }
   static JSC::JSString* string(P s) {
     if ((u64)s < HEAP) return constant(s).string.get();
+    if (auto* sum = UNLIKELY(is_rope(s)) && may_be_common(LEN(s), IS_WIDE(s)) ? sum_for_engine(s) : nullptr) return sum;
     if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
     // The engine has the last few lengths only as ropes.
     if (std::span units((const char16_t*)DATA(s), LEN(s)); IS_WIDE(s) && !StringImpl::isValidLength<char16_t>(units.size()))
@@ -1057,7 +1066,7 @@ struct Message {
       B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && (is_much(LEN(s) << IS_WIDE(s)) || fits_only_once((u64)LEN(s) << IS_WIDE(s))));
       SetForScope is_copying(BRIDGE.is_copying_string, true);
-      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
+      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
     return all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
@@ -1437,6 +1446,7 @@ RARE B cannot_return_room(void);
 RARE B program_has_room(u64 bytes) {
   if (bytes >= UPPER_END || (BRIDGE.has_borrowed_room && !has_finished && cannot_return_room())) return false;
   BRIDGE.asked_room = bytes;
+  if (UNLIKELY(has_little_memory) && has_crossed_sums()) make_room_for_flat(bytes);
   if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
   void* waiting = engineStack;
   InHeap in_heap;
@@ -1473,8 +1483,8 @@ RARE B puts_pieces(JSC::JSRopeString* rope) {
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
-  if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && may_be_common(s->length(), !s->is8Bit())) {
-    flatten_in_common(s->asRope());
+  if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && s->length() > MAX_COPIED) {
+    if (P sum = sum_from_engine(s)) return put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, sum });
     if (UNLIKELY(lean.is_on) && s->isNonSubstringRope() && puts_pieces(s->asRope())) return;
   }
   if (JSObject* o = x.getObject()) {
@@ -2430,6 +2440,7 @@ OUTLINE void forget_released_bytes(void) {
 // Its frame must have no variables. The previous string of the engine would show through them while room is made for the next.
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(lean.is_on)) make_room_for_message();
+  if (UNLIKELY(has_little_memory) && has_crossed_sums()) make_room_for_sums();
   if (UNLIKELY(STRESSING || program.inspects)) take_census(false);
   if (STRESSING && stress.drops) drop_wrappers();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++, BRIDGE.is_program_waiting = true;

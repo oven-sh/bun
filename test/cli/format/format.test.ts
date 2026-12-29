@@ -2566,7 +2566,7 @@ describe.concurrent("bun fmt", () => {
       ],
       "blank-block-in-a-selector": ["<style>a{{#b}} {{/b}}c {}</style>", "<style>a{{#b}}{{/b}}c {}</style>"],
       "line-break-behind-a-block": [
-        `<script>{{#a\n  }}b = c{{else}}${"d; ".repeat(21)}{{/a}}\ne;</script>`,
+        `<script>{{#a\n  }}b = c{{else}}${"d; ".repeat(30)}{{/a}}\ne;</script>`,
         `<script>{{#a}}b = c{{else}}${"d; ".repeat(17)}d;\n    d; d; d;\n  {{/a}}\n  e;</script>`,
       ],
       "blanks-in-single-quotes": [

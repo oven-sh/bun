@@ -9,6 +9,6 @@
     "module": "preserve",
     "types": ["../bun-types"]
   },
-  "include": ["*.ts", "src", "bench/*.ts", "test"],
+  "include": ["*.ts", "src", "bench/*.ts", "bench/memory", "test"],
   "exclude": ["test/*.test.ts", "test/comparing.ts", "test/traces"]
 }

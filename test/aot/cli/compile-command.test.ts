@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
-import { bunEnv, bunExe, isMusl, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isGlibc, isMusl, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
 import { isHardened } from "../hardened";
@@ -97,8 +97,11 @@ const needsRuntime = (option: string, noRuntime = "--no-compile-runtime") =>
 const needsOtherPlatform = (options: string, target: string) =>
   `${options} requires ${target} to name another platform. For this platform, the file is made for the Bun that compiles it`;
 const thisPlatform = `bun-${isWindows ? "windows" : process.platform}-${process.arch}${isMusl ? "-musl" : ""}`;
-const namesOfThisBun =
-  process.arch === "x64" ? ["", "-baseline", "-modern"].map(it => thisPlatform + it) : [thisPlatform];
+const namesOfThisBun = [
+  "",
+  ...(process.arch === "x64" ? ["-baseline", "-modern"] : []),
+  ...(isGlibc ? ["-glibc"] : []),
+].map(it => thisPlatform + it);
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -139,6 +142,10 @@ const rejected: [string[], string][] = [
   [
     ["compile", "--aot-type-errors=warn"],
     "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
+  ],
+  [
+    ["compile", "--target=bun-linux-x64-glibc-nonsense"],
+    `Unsupported target "nonsense" in "bun-linux-x64-glibc-nonsense"\nTo see the supported targets:\n  https://bun.com/docs/compiler/executables`,
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],

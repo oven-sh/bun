@@ -1428,6 +1428,7 @@ dependencies = [
  "bun_install_types",
  "bun_paths",
  "bun_removable_features",
+ "bun_sema_standalone",
  "bun_semver",
  "bun_sys",
  "bun_url",

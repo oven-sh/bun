@@ -63,6 +63,15 @@ pub enum Libc {
 }
 
 impl Libc {
+    fn from_word_of_target(word: &[u8]) -> Option<Libc> {
+        match word {
+            b"glibc" => Some(Libc::Default),
+            b"musl" => Some(Libc::Musl),
+            b"android" => Some(Libc::Android),
+            _ => None,
+        }
+    }
+
     /// npm package name, `@oven-sh/bun-{os}-{arch}`
     const fn npm_name(self) -> &'static str {
         match self {
@@ -279,7 +288,11 @@ impl CompileTarget {
     }
 
     pub fn try_from(input_: &[u8]) -> Result<CompileTarget, ParseError> {
-        let mut this = CompileTarget::default();
+        Self::parse_on(CompileTarget::default(), input_)
+    }
+
+    fn parse_on(host: CompileTarget, input_: &[u8]) -> Result<CompileTarget, ParseError> {
+        let mut this = host;
         let input = strings::trim(input_, b" \t\r");
         if input.is_empty() {
             return Ok(this);
@@ -340,12 +353,11 @@ impl CompileTarget {
                     _found_version = true;
                     continue;
                 }
-            } else if token == b"musl" {
-                this.libc = Libc::Musl;
-                found_libc = true;
-                continue;
-            } else if token == b"android" {
-                this.libc = Libc::Android;
+            } else if let Some(libc) = Libc::from_word_of_target(token) {
+                if found_libc && this.libc != libc {
+                    return Err(ParseError::InvalidTarget);
+                }
+                this.libc = libc;
                 found_libc = true;
                 continue;
             } else {
@@ -371,7 +383,7 @@ impl CompileTarget {
             this.baseline = false;
         }
 
-        if this.libc != Libc::Default && this.os != OperatingSystem::Linux {
+        if found_libc && this.os != OperatingSystem::Linux {
             return Err(ParseError::InvalidTarget);
         }
 
@@ -397,8 +409,7 @@ impl CompileTarget {
                         && OPERATING_SYSTEM_NAMES.get(token).is_none()
                         && token != b"modern"
                         && token != b"baseline"
-                        && token != b"musl"
-                        && token != b"android"
+                        && Libc::from_word_of_target(token).is_none()
                         && !(strings::has_prefix(token, b"v1.")
                             || strings::has_prefix(token, b"v0."))
                     {
@@ -425,6 +436,12 @@ impl CompileTarget {
                 if strings::contains(input, b"musl") && !strings::contains(input, b"linux") {
                     bun_core::err_generic!(
                         "Invalid target {}: musl only exists on Linux, as in \"bun-linux-x64-musl\"",
+                        bun_fmt::quote(input),
+                    );
+                } else if strings::contains(input, b"glibc") && !strings::contains(input, b"linux")
+                {
+                    bun_core::err_generic!(
+                        "Invalid target {}: glibc only exists on Linux, as in \"bun-linux-x64-glibc\"",
                         bun_fmt::quote(input),
                     );
                 } else if strings::contains(input, b"android")
@@ -504,6 +521,57 @@ impl fmt::Display for CompileTarget {
             self.version.minor,
             self.version.patch,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bun_sema_standalone as _;
+
+    fn download_on(libc: Libc, target: &str) -> Option<String> {
+        let host = CompileTarget {
+            os: OperatingSystem::Linux,
+            arch: Architecture::X64,
+            libc,
+            ..Default::default()
+        };
+        let parsed = CompileTarget::parse_on(host, target.as_bytes()).ok()?;
+        let mut buffer = [0; 256];
+        let url = parsed.to_npm_registry_url_with_url(&mut buffer, b"").ok()?;
+        let package = strings::split(url, b"/").nth(2)?;
+        Some(bstr::BStr::new(package).to_string())
+    }
+
+    #[test]
+    fn c_library_is_the_named_one_or_that_of_the_host() {
+        for (host, suffix) in [
+            (Libc::Default, ""),
+            (Libc::Musl, "-musl"),
+            (Libc::Android, "-android"),
+        ] {
+            let expected = [
+                ("-linux-x64", format!("bun-linux-x64{suffix}")),
+                ("-linux-x64-glibc", "bun-linux-x64".into()),
+                ("-glibc-arm64-linux", "bun-linux-aarch64".into()),
+                ("-linux-x64-musl", "bun-linux-x64-musl".into()),
+                ("-linux-x64-android", "bun-linux-x64-android".into()),
+                ("-windows-x64", "bun-windows-x64".into()),
+            ];
+            for (target, package) in expected {
+                assert_eq!(download_on(host, target), Some(package), "{target}");
+            }
+            for target in [
+                "-windows-x64-glibc",
+                "-darwin-arm64-musl",
+                "-freebsd-x64-android",
+                "-linux-x64-glibc-musl",
+                "-linux-x64-musl-glibc",
+                "-linux-x64-android-glibc",
+            ] {
+                assert_eq!(download_on(host, target), None, "{target}");
+            }
+        }
     }
 }
 

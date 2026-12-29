@@ -6,7 +6,8 @@
 struct Touch {
   u32 first;
   u16 count;
-  enum : u16 { READ, MAP, WRITE } how;
+  // With --whole-runs, a list of reads ends in those for the time after the start.
+  enum : u16 { READ, MAP, WRITE, READ_LATER } how;
 };
 // The first is Bun's own start. The program then has the second or the third.
 enum Stage { LOADING, AT_TERMINAL, ELSEWHERE, WITH_ENGINE, STAGES };
@@ -25,7 +26,7 @@ static struct {
 
 static void touch_pages(Touch touch) {
   u64 at = touch.first * 4096ull, size = touch.count * 4096, code = CODE + at - ahead.offset_of_code;
-  if (touch.how != Touch::READ) advise_pages(at, at + size, touch.how == Touch::MAP ? POPULATE_READ : POPULATE_WRITE);
+  if (touch.how != Touch::READ && touch.how != Touch::READ_LATER) advise_pages(at, at + size, touch.how == Touch::MAP ? POPULATE_READ : POPULATE_WRITE);
   // Only a fault reads a huge page as one.
   else if (code >= ahead.huge_code.first && code < ahead.huge_code.second) advise_pages(code, code + size, POPULATE_READ);
   else advise_pages(ahead.file + at, ahead.file + at + size, MADV_WILLNEED);
@@ -42,15 +43,18 @@ static void fill_heap(void) {
 // Without a rehearsal, the program waits for this. If the end of those cells is not known yet, "start_parts" is still to read them.
 static void plan_for_disk(void) { paging.is_cold = true, plan_segments(), plan_reads(), read_soon(HEAP, ahead.end_of_common_cells); }
 static void run_ahead(Stage stage, B maps) {
+  auto reads = ahead.reads[stage];
+  auto later = std::ranges::find(reads, Touch::READ_LATER, &Touch::how);
   // If a part of the file is cached, the lack of the rest only shows on the way.
   B has_read = false;
   auto read_if_cold = [&, usual = faults(true) + 8] {
-    if (!has_read && (has_read = paging.began_cold || faults(true) > usual)) std::ranges::for_each(ahead.reads[stage], touch_pages);
+    if (!has_read && (has_read = paging.began_cold || faults(true) > usual)) std::for_each(reads.begin(), later, touch_pages);
   };
   read_if_cold();
   // Without a processor of its own, the thread only takes samples.
   for (u64 n = 0, size = ahead.maps[stage].size(); n < size; n += maps ? 1 : size / 24 + 1)
     if (touch_pages(ahead.maps[stage][n]); !maps || n % 16 == 0) read_if_cold();
+  if (has_read && later != reads.end()) paging.knows_whole_runs = true, std::for_each(later, reads.end(), touch_pages);
   if (stage == WITH_ENGINE) return;
   if (has_read && !paging.folio) plan_for_disk();
   if (maps) fill_heap();

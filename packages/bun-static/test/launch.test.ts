@@ -26,7 +26,7 @@ function main(steps) {
     if (step === "engine") result.engine = runInNewContext(steps.length + " + 1");
     if (step === "linger") Bun.sleepSync(300);
     if (step === "wait") for (const end = Date.now() + 5000; threads() > 1 && Date.now() < end; ) Bun.sleepSync(1);
-    if (step === "look") Object.assign(result, { threads: threads(), resident: status("VmRSS"), anonymous: status("RssAnon"), faults: process.resourceUsage().majorPageFault });
+    if (step === "look") Object.assign(result, { threads: threads(), resident: status("VmRSS"), anonymous: status("RssAnon"), faults: process.resourceUsage().majorPageFault, blocks: process.resourceUsage().fsRead });
     if (step === "fds") result.fds = readdirSync("/proc/self/fd").join();
     if (step === "churn") {
       const first = process.memoryUsage().heapUsed, sizes = [];
@@ -127,6 +127,34 @@ describe.skipIf(!hasTier || isASAN)("the launch of a large program", () => {
       expect((await resultOf("./later wait read look")).faults, kind).toBeLessThan(1000);
     }
   });
+
+  test("reads ahead just what whole runs have touched, however late", async () => {
+    for (let n = 0; n < 9; n++) await resultOf("./recording grow read");
+    await outputOf(...CLI, "main.mjs", "--no-bundle", "--sealed", "-o", "whole", "--profile", "profile");
+    async function fromDisk(...flags: string[]) {
+      await outputOf(
+        ...CLI,
+        "--rehearse",
+        "whole",
+        ...flags,
+        "--",
+        "./whole",
+        ...Array(8).fill("linger"),
+        "write",
+        "linger",
+      );
+      await uncache("whole");
+      const { blocks, faults } = await resultOf("./whole wait look");
+      await uncache("whole");
+      const waits = (await resultOf("./whole wait write look")).faults - faults;
+      expect(await resultOf("./whole write engine read")).toEqual(await resultOf("./plain write engine read"));
+      return { megabytes: blocks / 2048, waits };
+    }
+    // It touches a quarter of the 16 MB of the table.
+    const [start, whole] = [await fromDisk(), await fromDisk("--whole-runs")];
+    expect(whole.megabytes).toBeLessThanOrEqual(start.megabytes && start.megabytes - 8);
+    expect(whole.waits).toBeLessThan(100);
+  }, 120_000);
 
   test("is not harmed by a wrong list", async () => {
     const { IMAGE, CODE, CARDS, STATE, STACK_BOTTOM, HEAP, SEGMENT } = RUNTIME;

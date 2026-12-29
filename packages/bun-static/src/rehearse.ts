@@ -1,11 +1,12 @@
 // Watches a finished executable start, and appends to it which pages that touches. static_tier/ahead.h is the other side.
+// With --whole-runs it watches each run to its end, and nothing is read ahead but what those have touched.
 
 import * as fs from "node:fs";
 import { RUNTIME } from "./runtime";
 import { keepUpTo } from "./segments";
 
 const { STACK_BOTTOM, SEGMENT } = RUNTIME;
-const [READ, MAP, WRITE] = [0, 1, 2];
+const [READ, MAP, WRITE, READ_LATER] = [0, 1, 2, 3];
 const [AT_TERMINAL, ELSEWHERE, WITH_ENGINE] = [1, 2, 3];
 /** The unit of the lists. */
 const PAGE = 4096;
@@ -14,8 +15,8 @@ const [SLOWED, WATCHED, PAUSE] = [500, 2000, 60];
 
 /** By page, how many others a run had touched before. */
 type Turns = Map<number, number>;
-/** With the turn at which each stage began. `pages` is by how they are touched. */
-type Run = { stages: number[]; pages: Turns[] };
+/** With the turn at which each stage began, and of a whole run the first after its start. `pages` is by how they are touched. */
+type Run = { stages: number[]; pages: Turns[]; started?: number };
 
 /** A process may be gone at any time. */
 function attempt<T>(action: () => T) {
@@ -41,7 +42,8 @@ function clockOf(pid: string) {
 }
 
 /** Takes a look for each `next`. */
-function* watch(pid: string, { stages, pages }: Run) {
+function* watch(pid: string, run: Run, isWhole: boolean) {
+  const { stages, pages } = run;
   const path = fs.readlinkSync(`/proc/${pid}/exe`);
   const size = 1024 * +/KernelPageSize: *(\d+)/.exec(fs.readFileSync("/proc/self/smaps", "latin1"))![1];
   const entries = new Uint32Array((2 * 2 ** 31) / size);
@@ -52,7 +54,7 @@ function* watch(pid: string, { stages, pages }: Run) {
   const note = (how: number, at: number) => {
     for (let n = at / PAGE; n < (at + size) / PAGE; n++) pages[how].getOrInsert(n, turn);
   };
-  for (const start = lastNews; now() < start + WATCHED; yield) {
+  for (const start = lastNews; isWhole || now() < start + WATCHED; yield) {
     const maps = fs.readFileSync(`/proc/${pid}/maps`, "utf8");
     for (const [, first, last, rights, at, name] of maps.matchAll(/^(\w+)-(\w+) (...). (\w+) \S+ \d+ *(.*)/gm)) {
       let [from, to, offset] = [first, last, at].map(digits => parseInt(digits, 16));
@@ -75,11 +77,12 @@ function* watch(pid: string, { stages, pages }: Run) {
     }
     if (pages[READ].size > turn) [turn, lastNews] = [pages[READ].size, now()];
     else isStarting &&= now() < Math.max(lastNews, start + SLOWED) + PAUSE;
+    if (isWhole && !(isStarting &&= now() < start + WATCHED)) run.started ??= turn;
   }
 }
 
 /** The command may start the executable any number of times, and copies of it too. */
-async function runsOf(size: number, cmd: string[]) {
+async function runsOf(size: number, cmd: string[], areWhole: boolean) {
   const [runs, known, watchers] = [[] as Run[], new Set(fs.readdirSync("/proc")), new Set<Generator>()];
   // The executable is slow until it has been put back.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => proc.kill(signal));
@@ -91,7 +94,7 @@ async function runsOf(size: number, cmd: string[]) {
       const flags = attempt(() => statusOf(pid)[6]);
       if (+flags! & 0x40) continue;
       runs.push({ stages: [], pages: [READ, MAP, WRITE].map(() => new Map()) });
-      (known.add(pid), watchers.add(watch(pid, runs.at(-1)!)));
+      (known.add(pid), watchers.add(watch(pid, runs.at(-1)!, areWhole)));
     }
     for (const watcher of watchers) if (attempt(() => watcher.next().done) !== false) watchers.delete(watcher);
     await new Promise(setImmediate);
@@ -124,9 +127,14 @@ function touchesOf(pages: Turns, how: number) {
 }
 
 /** A page that is read in vain takes little time, but one that is mapped in vain counts as memory. */
-function listsOfStage(runs: Run[], skipped: Turns[], share: number) {
+function listsOfStage(runs: Run[], skipped: Turns[], share: number, areWhole: boolean) {
   const [read, mapped, written] = [share, 0.75, 0.75].map((share, how) =>
-    votesOf(runs, how, share, page => !skipped[how]?.has(page)),
+    votesOf(
+      runs,
+      how,
+      share,
+      (page, turn, { started = Infinity }) => !skipped[how]?.has(page) && (how !== READ || turn < started),
+    ),
   );
   // A run that is unlike these gets the copies too.
   for (const [page] of [...written].sort((a, b) => a[1] - b[1]).slice((4 << 20) / PAGE)) written.delete(page);
@@ -138,10 +146,17 @@ function listsOfStage(runs: Run[], skipped: Turns[], share: number) {
   // To copy a page that is mapped already, the kernel interrupts the program.
   const writes = touchesOf(written, WRITE);
   for (const write of writes) write.turn = Math.min(write.turn, maps.get(write.first >> 4)?.turn ?? Infinity);
-  return [touchesOf(read, READ), [...writes, ...maps.values()]];
+  const reads = touchesOf(read, READ);
+  if (areWhole && runs.length) {
+    const later = votesOf(runs, READ, share, page => !skipped[READ].has(page));
+    for (const { first, count } of reads) for (let n = 0; n < count; n++) later.delete(first + n);
+    // There has to be one, and the first page is read anyway.
+    reads.push(...touchesOf(later.size ? later : later.set(0, 0), READ_LATER));
+  }
+  return [reads, [...writes, ...maps.values()]];
 }
 
-function listsOf(all: Run[]) {
+function listsOf(all: Run[], areWhole: boolean) {
   // A run that does little, such as one that prints its usage, has no say.
   const most = Math.max(...all.map(run => run.pages[READ].size));
   const runs = all.filter(run => run.pages[READ].size > most / 5);
@@ -153,14 +168,14 @@ function listsOf(all: Run[]) {
   return [
     ...[touchesOf(loaded, READ), []],
     ...[AT_TERMINAL, ELSEWHERE].flatMap(stage =>
-      listsOfStage(plain(having(stage).length ? having(stage) : runs), [loaded], 0.25),
+      listsOfStage(plain(having(stage).length ? having(stage) : runs), [loaded], 0.25, areWhole),
     ),
-    ...listsOfStage(having(WITH_ENGINE), usual, 0.5),
-  ].map(list => list.sort((a, b) => a.turn - b.turn));
+    ...listsOfStage(having(WITH_ENGINE), usual, 0.5, areWhole),
+  ].map(list => list.sort((a, b) => +(a.how === READ_LATER) - +(b.how === READ_LATER) || a.turn - b.turn));
 }
 
 /** Returns what it has found, in words. */
-export async function rehearse(link: string, cmd: string[]) {
+export async function rehearse(link: string, cmd: string[], areWhole = false) {
   const path = fs.realpathSync(link);
   const [bytes, name, { mode }] = [fs.readFileSync(path), "bun static tier image:\0\0", fs.statSync(path)];
   const at = bytes.indexOf(name) + name.length;
@@ -184,9 +199,9 @@ export async function rehearse(link: string, cmd: string[]) {
   let runs: Run[], lists: Touch[][];
   try {
     replace(end + 1, end);
-    runs = await runsOf(end, cmd);
+    runs = await runsOf(end, cmd, areWhole);
     if (!runs.length) throw new Error("the command was not seen to start the program");
-    lists = listsOf(runs);
+    lists = listsOf(runs, areWhole);
   } catch (error) {
     replace(listed, bytes.length);
     throw error;

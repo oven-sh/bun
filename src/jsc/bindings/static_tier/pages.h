@@ -18,7 +18,7 @@ static u64 faults(B are_major) {
   rusage usage {};
   return getrusage(RUSAGE_SELF, &usage), usage.ru_majflt + (are_major ? 0 : usage.ru_minflt);
 }
-static struct { std::atomic<bool> is_cold; B began_cold; u64 folio; std::pair<u64, u64> huge_code; int watcher = -1; MonotonicTime review_at; } paging;
+static struct { std::atomic<bool> is_cold, knows_whole_runs; B began_cold; u64 folio; std::pair<u64, u64> huge_code; int watcher = -1; MonotonicTime review_at; } paging;
 
 // A fault also maps what is cached around its page: 64 KB, and from Linux 6.18 on all of its folio, which is 2 MB in a file that was written in large pieces.
 // Those pages take no more memory for that, but count as the process's. This tries how many they are.
@@ -79,8 +79,9 @@ static void plan_reads_of_bun(const char* path, u64 offset, B maps_by_page, B is
   plan_segments();
 }
 // Nothing waits for it. One call is only sure to read 128 KB.
+// The profile only tells which data the code of its runs names. Much of that is never touched, which a rehearsal of whole runs knows.
 static void read_soon(u64 from, u64 to) {
-  for (; paging.is_cold && from < to; from += 64 << 10) advise_pages(from, std::min(to, from + (64 << 10)), MADV_WILLNEED);
+  for (; paging.is_cold && !paging.knows_whole_runs && from < to; from += 64 << 10) advise_pages(from, std::min(to, from + (64 << 10)), MADV_WILLNEED);
 }
 // Huge pages of code are much cheaper to map, if the file system has them. Without MADV_RANDOM, the kernel reads one more than it needs.
 // Returns what those cover.

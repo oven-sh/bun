@@ -557,6 +557,7 @@ provideClass(
     abort(reason = undefined) {
       const signal = this.$$signal;
       if (!isStaticSignal(signal)) return $unsupported("this controller");
+      if (__mentions.vm) stopIfAsked();
       abortSignal(signal, reason);
       if (__mentions.vm) stopIfAsked();
     },

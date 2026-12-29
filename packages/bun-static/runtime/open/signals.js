@@ -40,12 +40,15 @@ function listenersChanged(target) {
     if (source.$$deadline) awaitDeadline(source);
   }
 }
-function abortSignal(signal, reason) {
+/** As in Bun, a timeout of node:vm that falls due before the first listener of an abort ends that one. */
+let isBeforeListeners = false;
+function abortSignal(signal, reason, hasTimedOut) {
   "use shared";
   if (signal.$$aborted) return;
-  if (signal.$$listeners.length || signal.$$isSource) $needStack();
+  if (signal.$$listeners.length || signal.$$isSource) ($needStack(), (isBeforeListeners = !hasTimedOut));
   (markAborted(signal, reason), announceAbort(signal));
   if (signal.$$isSource) announceDependents(signal);
+  isBeforeListeners = false;
 }
 function markAborted(signal, reason) {
   [signal.$$aborted, signal.$$abortReason, signal.$$abortedAt] = [true, reason, ++signalClock];
@@ -77,13 +80,15 @@ function announceAbort(signal, some) {
   const entries = listOnly(some ?? signal.$$listeners);
   let n = 0;
   while (n < entries.length && !$at(entries, n).follows) n++;
+  if (n < entries.length) isBeforeListeners = false;
   if (n < entries.length)
     for (const entry of entries.slice(n))
       if (entry.follows && !entry.isRemoved && (entry.follows === "natively" || !isStopping()))
         (removeEntry(signal, entry), runFollower(entry.callback));
   removeDependents(signal);
-  if (!entries.length && !signal.$$real) return;
-  if (isStopping()) announceLater(signal, signal.$$real ? some : entries.slice());
+  if (signal.$$real) isBeforeListeners = false;
+  else if (!entries.length) return;
+  if (!isBeforeListeners && isStopping()) announceLater(signal, signal.$$real ? some : entries.slice());
   else fireEvent(signal, new Event("abort"), some);
 }
 /** Dispatches a new event as a trusted one. */
@@ -112,6 +117,7 @@ function runFollower(f) {
 const announceLater = (signal, entries) => SYSTEM.post(() => announceAbort(signal, entries));
 /** After a timeout of node:vm, the remaining listeners of an abort are called in a task, and those of other events not at all. */
 function waitsForScript(target, state, entry) {
+  if (isBeforeListeners) return (isBeforeListeners = false);
   if (!$c_host_is_stopping()) return false;
   if (!state.isTrusted || !signalOnly(target)) return true;
   if (!state.remaining) announceLater(target, (state.remaining = []));

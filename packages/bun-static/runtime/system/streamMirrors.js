@@ -244,7 +244,7 @@ class SinkMirror {
     this.catchUp();
     this.#isAborting = true;
     react(DONE, () => this.catchUp());
-    this.#sink.aborter.abort(reason);
+    $prelude.abortDespiteTimeout(this.#sink.aborter, reason, false);
   }
   fail(error) {
     this.#controller.error(error);

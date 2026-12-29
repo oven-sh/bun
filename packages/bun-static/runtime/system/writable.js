@@ -134,7 +134,7 @@ class Sink {
   }
   abort(reason) {
     return $prelude.despiteTimeout(
-      () => this.hasEnded() || this.aborter.abort(reason),
+      () => this.hasEnded() || $prelude.abortDespiteTimeout(this.aborter, reason, false),
       () => this.finishAbort(reason),
     );
   }
@@ -340,6 +340,7 @@ class WritableStream {
     return !!this.#sink.pen;
   }
   abort(reason = undefined) {
+    $prelude.stopIfTimedOut();
     return this.#sink.pen ? refusal("Cannot abort a locked WritableStream") : this.#sink.abort(reason);
   }
   close() {
@@ -408,6 +409,7 @@ class WritableStreamDefaultWriter {
   }
   abort(reason = undefined) {
     if (!penOf(this)) return callInEngine(WRITER, "abort", this, [reason]);
+    $prelude.stopIfTimedOut();
     return this.#pen.sink?.abort(reason) ?? refusal(UNBOUND);
   }
   close() {

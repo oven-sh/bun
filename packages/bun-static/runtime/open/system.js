@@ -1721,10 +1721,16 @@ const SYSTEM = {
   outlastTimeout(f) {
     const wasStopping = $c_host_is_stopping();
     try {
-      f();
+      f(wasStopping);
     } catch (error) {
       if (wasStopping || !$c_host_cancel_stop()) throw error;
     }
+  },
+  stopIfTimedOut: () => void (__mentions.vm && stopIfAsked()),
+  /** Unlike the program's abort, it takes place even if such a timeout is due. */
+  abortDespiteTimeout(controller, reason, hasTimedOut) {
+    if (!__mentions.vm || !isStaticSignal(controller.$$signal)) return void controller.abort(reason);
+    (abortSignal(controller.$$signal, reason, hasTimedOut), stopIfAsked());
   },
   /** Calls both, even if such a timeout ends the first. */
   despiteTimeout(first, second) {

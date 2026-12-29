@@ -793,6 +793,7 @@ export class Linker {
         ...HEAP_FIELDS,
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
+        stows: +!!this.front.options.withStowing,
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,

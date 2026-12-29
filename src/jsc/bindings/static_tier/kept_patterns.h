@@ -16,7 +16,7 @@ INLINE void refresh_pattern(V re) {
 INLINE void excuse_miss(V re) {
   if (traits_of(re) & (IS_FOREIGN | IS_UNPREPARED)) return;
   auto* p = (YarrProgram*)BYTES_OF(FIELD(re, PATTERN_CODE));
-  if (p->mark == YARR_MARK && p->serial && yarr_entries[p->serial & (yarr_room - 1)].serial != p->serial) p->serial = 0;
+  if (p->mark == YARR_MARK && p->serial && !yarr_entries[p->serial & (yarr_room - 1)].is_of(p)) p->serial = 0;
 }
 OUTLINE V note_pattern(u32 set, u16 tag) {
   auto& kept = kept_patterns;

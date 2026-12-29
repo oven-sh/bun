@@ -16,13 +16,14 @@ static void trim_allocator(f64 now) {
   f64 work = thread_time();
   if (state.used_pages < due_pages && work < due_work) return (void)(due_time = now + 200);
   due_work = work + 2;
+  stow_patterns_if_paid();
   auto start = MonotonicTime::now();
   if (std::exchange(due_pages, state.used_pages + state.used_pages / 8 + (512 << 10) / PAGE) || collections) Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   due_time = now + std::max(200.0, 500 * (MonotonicTime::now() - start).milliseconds());
 }
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
-static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(); }
+static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(), note_key_for_patterns(); }
 static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;
   NO_ROOT f64 since, spent, waited;
@@ -108,6 +109,7 @@ static void sys_rest(void) {
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
   rest_tracing();
   forget_source();
+  rest_patterns();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0;

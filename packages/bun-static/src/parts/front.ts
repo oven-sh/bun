@@ -62,6 +62,8 @@ export interface PartOptions {
   withTours?: boolean;
   /** See static_tier/unmapping.h. */
   withUnmapping?: boolean;
+  /** Compress the compiled patterns that are seldom used. The next search with each takes a few microseconds longer. See static_tier/stowed_patterns.h. */
+  withStowing?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

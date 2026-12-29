@@ -9,16 +9,30 @@ constexpr u32 SOURCE_APART = ~0u;
 // Null if it is behind the program.
 static StringView source_apart(YarrProgram* p, P code) { return p->length == SOURCE_APART ? view_of(V_P(SLOT(body_of(code), 0))) : StringView(); }
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
-struct YarrEntry { u64 serial; JSC::Yarr::BytecodePattern* forms[2]; };
+struct YarrEntry {
+  // These are bits of the serial, so that a search need not ask: with any of them, it goes to "yarr_form". See stowed_patterns.h.
+  static constexpr u64 STOWED = 1ul << 63, UNUSED_SINCE_REVIEW = STOWED / 2, UNUSED_SINCE_KEYS = STOWED / 4, UNUSED = UNUSED_SINCE_REVIEW | UNUSED_SINCE_KEYS;
+  u64 serial;
+  union { JSC::Yarr::BytecodePattern* forms[2]; u64 offset; };
+
+  B is_stowed(void) { return serial & STOWED; }
+  B is_loose(void) { return serial && !is_stowed(); }
+  B is_of(YarrProgram* p) { return p->serial && (serial & ~(STOWED | UNUSED)) == p->serial; }
+};
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
+// A lasting pattern keeps its number, so none may come again.
+static u64 yarr_serials;
+// See "share_ranges".
+constexpr u32 MIN_SHARED_RANGES = 64;
+#include "stowed_patterns.h"
 
 // A class such as \p{L} takes kilobytes, and many patterns have the same ones. Yarr only reads these, so they can share a list.
 using WideRanges = WTF::Vector<JSC::Yarr::CharacterRange>;
 struct SharedRanges { WideRanges ranges; u32 users = 0; };
 static struct YarrAllocator { WTF::BumpPointerAllocator frames; SharedRanges shared[64]; }* yarr_allocator;
 static WideRanges* long_ranges_of(JSC::Yarr::BytecodePattern* form) {
-  return form && form->m_flatProgram && form->m_flatProgram->wideRanges.size() >= 64 ? &form->m_flatProgram->wideRanges : nullptr;
+  return form && form->m_flatProgram && form->m_flatProgram->wideRanges.size() >= MIN_SHARED_RANGES ? &form->m_flatProgram->wideRanges : nullptr;
 }
 static JSC::Yarr::BytecodePattern* share_ranges(JSC::Yarr::BytecodePattern* form) {
   WideRanges* own = long_ranges_of(form);
@@ -34,7 +48,12 @@ static void delete_form(JSC::Yarr::BytecodePattern* form) {
   if (WideRanges* own = long_ranges_of(form))
     for (SharedRanges& s : yarr_allocator->shared)
       if (s.users && s.ranges.begin() == own->begin() && (std::construct_at(own), !--s.users)) s.ranges.clear();
+  if (form) hold_of_patterns.loose -= form->m_extraMemorySize;
   delete form;
+}
+INLINE void reset_entry(YarrEntry& entry, u64 serial) {
+  if (entry.is_stowed()) unstow(entry, {});
+  for (auto* form : std::exchange(entry, { serial, {} }).forms) delete_form(form);
 }
 // They are compiled again when they are next used.
 static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), std::ranges::fill(re_handed, Handed {}), yarr_allocator = nullptr; }
@@ -64,21 +83,22 @@ static B has_only_plain_classes(StringView source) {
 }
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringView apart = {}) {
   using namespace JSC::Yarr;
-  // A lasting pattern keeps its number, so none may come again.
-  static u64 serials;
   if (!yarr_allocator) yarr_allocator = new YarrAllocator;
   YarrEntry* entry = yarr_entries + (p->serial & (yarr_room - 1));
-  if (!p->serial || entry->serial != p->serial) {
+  if (!entry->is_of(p)) {
     // More patterns are in use than there is room for.
     if (p->serial && ++yarr_misses > yarr_room && yarr_room < std::size(yarr_entries)) yarr_room *= 2, yarr_misses = 0;
-    entry = yarr_entries + ((p->serial = ++serials) & (yarr_room - 1));
-    for (auto* form : std::exchange(*entry, { p->serial, {} }).forms) delete_form(form);
+    entry = yarr_entries + ((p->serial = ++yarr_serials) & (yarr_room - 1));
+    reset_entry(*entry, p->serial);
   }
-  if (entry->forms[sticky]) return entry->forms[sticky];
+  entry->serial &= ~YarrEntry::UNUSED;
+  if (!entry->is_stowed() && entry->forms[sticky]) return entry->forms[sticky];
+  make_room_for_form();
   auto flags = OptionSet<Flags>::fromRaw(p->flags);
   auto error = JSC::Yarr::ErrorCode::NoError;
   flags.set(Flags::Sticky, sticky);
   String source = apart.isNull() ? String(StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length))) : apart.toStringWithoutCopying();
+  if (entry->is_stowed() && (unstow(*entry, apart.isNull() ? source : String()), entry->forms[sticky])) return entry->forms[sticky];
   if (flags.contains(Flags::UnicodeSets) && !flags.contains(Flags::IgnoreCase) && has_only_plain_classes(source) && !hasError(checkSyntax(source, "u"_s)))
     flags = (flags - Flags::UnicodeSets) | Flags::Unicode;
   YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
@@ -87,7 +107,7 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringVie
   auto* form = byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release();
   // Those characters may move or be freed. "yarr_interpret" lends them again.
   if (form && !apart.isNull()) form->m_source = {};
-  return entry->forms[sticky] = share_ranges(form);
+  return entry->forms[sticky] = share_ranges(count_form(form));
 }
 // A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.
 constexpr u64 LONG_SOURCE = 8192;
@@ -181,6 +201,7 @@ OUTLINE i32 yarr_interpret(YarrProgram* p, P s, i64 from, B sticky, P code) {
 INLINE i32 yarr_match(YarrProgram* p, P s, i64 from, B sticky, P code) {
   using enum JSC::Yarr::JSRegExpResult;
   YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)];
+  if (STRESSING) stow_by_turns(entry);
   auto* flat = entry.serial == p->serial && entry.forms[sticky] ? entry.forms[sticky]->m_flatProgram.get() : nullptr;
   auto may_split_pair = [&](u32 n) __attribute__((always_inline)) { return IS_WIDE(s) && flat->isInUnicodeMode && n < LEN(s) && U16_IS_TRAIL(((u16*)DATA(s))[n]); };
   if (UNLIKELY(!flat || may_split_pair(from))) return yarr_interpret(p, s, from, sticky, code);
@@ -255,8 +276,7 @@ static std::optional<i64> yarr_quick_start(JSC::Yarr::FlatProgram* flat, P s, i6
   return result == JSRegExpResult::Match ? std::optional<i64>(state.re_registers[0]) : std::nullopt;
 }
 static void delete_program(YarrProgram* p) {
-  if (YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)]; p->serial && entry.serial == p->serial)
-    for (auto* form : std::exchange(entry, {}).forms) delete_form(form);
+  if (YarrEntry& entry = yarr_entries[p->serial & (yarr_room - 1)]; entry.is_of(p)) reset_entry(entry, 0);
   fastFree(p);
 }
 // The rest of a search that has spent its budget. Yarr remembers what has failed, and gives up only where the engine does.

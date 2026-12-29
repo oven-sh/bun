@@ -4850,6 +4850,25 @@ JSC_DEFINE_HOST_FUNCTION(functionIsWasmSupported, (JSGlobalObject*, CallFrame*))
     return JSValue::encode(jsBoolean(Wasm::isSupported()));
 }
 
+#if ENABLE(WEBASSEMBLY_BBQJIT) || ENABLE(WEBASSEMBLY_OMGJIT)
+// Bun: not the address, which a new callee can reuse (wasm/stress/ipint-prologue-osr-retired-bbq-callee.js).
+static uintptr_t wasmCalleeID(Wasm::Callee& callee)
+{
+    DollarVMAssertScope assertScope;
+    static Lock lock;
+    static uintptr_t lastID;
+    static NeverDestroyed<HashMap<const void*, std::pair<ThreadSafeWeakPtr<Wasm::Callee>, uintptr_t>>> ids;
+
+    Locker locker { lock };
+    auto& [owner, id] = ids->add(&callee, std::pair<ThreadSafeWeakPtr<Wasm::Callee>, uintptr_t> { }).iterator->value;
+    if (!owner.get()) {
+        owner = callee;
+        id = ++lastID;
+    }
+    return id;
+}
+#endif
+
 // Returns the BBQ and OMG callees currently installed for an exported wasm function, as opaque
 // IDs, with 0 meaning "that tier is not installed". Only equality is meaningful: comparing IDs
 // tells you whether a tier has been published, and whether it is still the same callee as
@@ -4884,7 +4903,7 @@ JSC_DEFINE_HOST_FUNCTION(functionWasmCalleeIDs, (JSGlobalObject* globalObject, C
         Locker locker { calleeGroup->m_lock };
 #if ENABLE(WEBASSEMBLY_BBQJIT)
         if (RefPtr bbqCallee = calleeGroup->bbqCallee(locker, functionIndex)) {
-            bbqID = std::bit_cast<uintptr_t>(bbqCallee.get());
+            bbqID = wasmCalleeID(*bbqCallee);
             // Indeterminate means the callee group only holds a weak reference to it, i.e. it has
             // been retired but has not been destroyed yet.
             bbqIsRetired = calleeGroup->calleeIsReferenced(locker, bbqCallee.get()) == TriState::Indeterminate;
@@ -4892,7 +4911,7 @@ JSC_DEFINE_HOST_FUNCTION(functionWasmCalleeIDs, (JSGlobalObject* globalObject, C
 #endif
 #if ENABLE(WEBASSEMBLY_OMGJIT)
         if (RefPtr omgCallee = calleeGroup->tryGetOMGCalleeConcurrently(functionIndex))
-            omgID = std::bit_cast<uintptr_t>(omgCallee.get());
+            omgID = wasmCalleeID(*omgCallee);
 #endif
     }
 

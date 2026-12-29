@@ -7,6 +7,7 @@ export const timerClockMs = b.fn({ returns: b.f64 });
 /** `timerClockMs()` if `timer` still waits and its `_idleTimeout` is `idleTimeout`, -1 if not. */
 export const timerClockMsIfArmed = b.fn({ args: { timer: b.any, idleTimeout: b.f64 }, returns: b.f64 });
 export const monotonicNowMs = b.fn({ returns: b.f64 });
+export const setCronClock = b.fn({ args: { ms: b.f64.optional }, length: 1, returns: b.f64 });
 export const setNextTimerId = b.fn({ args: { id: b.u64.optional }, length: 1, capability: "heap", throws: true });
 
 // These change the state of the native timer and its place among the timers that wait. None of them keeps the wrapper or hands it to anybody but the caller.

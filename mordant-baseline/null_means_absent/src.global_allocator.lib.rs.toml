@@ -1,2 +1,0 @@
-[bun_global_allocator]
-"null_means_absent:src/global_allocator/lib.rs" = 1

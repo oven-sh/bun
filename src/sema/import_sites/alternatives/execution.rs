@@ -15,7 +15,7 @@ use crate::import_sites::call_sites::is_free_name;
 use crate::import_sites::is_process;
 use crate::util::{FxBuild, FxHashMap, FxHashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 const MOST_STEPS: u32 = 1 << 15;
@@ -133,7 +133,7 @@ pub(super) struct Execution<'f, 'i, 'a, 's> {
     ends: Vec<State>,
     unreachable: FxHashSet<FnId>,
     calls: Vec<FnId>,
-    loops: Vec<Range<u32>>,
+    loops: Vec<StmtId>,
     functions_running: Vec<FnId>,
     constructions_running: usize,
     receivers: Vec<Value>,
@@ -653,10 +653,32 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         matches!(self.find_use(e), Use::MayRun)
     }
 
-    fn find_use(&self, e: ExprId) -> Use {
+    fn is_in_unfinished_loop(&self, e: ExprId) -> bool {
         let &ScanInputs { hir, bound, .. } = self.follower.inputs;
-        let place = hir[e].pos;
-        if self.loops.iter().any(|it| it.contains(&place)) {
+        self.loops.iter().any(|&statement| {
+            let range = hir[statement].start..hir[statement].loc.end;
+            if !range.is_empty() {
+                return range.contains(&hir[e].pos);
+            }
+            // A loop that the React Compiler has written has no range.
+            let mut parent = bound.parent_of_expr(e);
+            loop {
+                parent = match parent {
+                    Parent::Stmt(above) if above == statement => return true,
+                    Parent::Stmt(above) => bound.parent_of_stmt(above),
+                    Parent::Expr(above) => bound.parent_of_expr(above),
+                    Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                    Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+                    Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                    _ => return false,
+                };
+            }
+        })
+    }
+
+    fn find_use(&self, e: ExprId) -> Use {
+        let &ScanInputs { bound, .. } = self.follower.inputs;
+        if self.is_in_unfinished_loop(e) {
             return Use::MayRun;
         }
         let mut around = self.find_around(bound.parent_of_expr(e));
@@ -1211,15 +1233,13 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
     }
 
     fn run_loop(&mut self, state: State, statement: StmtId, around: Loop) -> Ways<Flow> {
-        let hir = self.follower.inputs.hir;
         let first_call = self.calls.len();
         let mut met = Distinct::new();
         let mut pending = vec![state];
         let mut ends = Vec::new();
         for round in 0.. {
             if round == MOST_ROUNDS {
-                self.loops
-                    .push(hir[statement].start..hir[statement].loc.end);
+                self.loops.push(statement);
                 self.escaped.extend(&self.calls[first_call..]);
                 ends.extend(pending.into_iter().map(|it| (it, Flow::Next)));
                 break;

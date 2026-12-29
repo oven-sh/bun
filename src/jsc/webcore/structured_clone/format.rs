@@ -329,7 +329,7 @@ pub(super) struct Writer {
     bytes: Vec<u8>,
     position: u32,
     pub(super) has_failed: bool,
-    /// The next `Writer` must not get it with the allocation.
+    /// Neither the next `Writer` nor the allocator must get it with an allocation.
     pub(super) holds_secret: bool,
     /// Of the copies that are not in `bytes`, but count as if they were.
     attached: usize,
@@ -347,6 +347,21 @@ pub(super) struct Allocation {
     bytes: Vec<u8>,
     /// What the last long message took, if nothing could tell in time.
     expected: usize,
+}
+
+fn try_grow(bytes: &mut Vec<u8>, capacity: usize, holds_secret: bool) -> bool {
+    if !holds_secret || capacity <= bytes.capacity() {
+        return bytes.try_reserve_exact(capacity - bytes.len()).is_ok();
+    }
+    // `realloc` would free the old bytes as they are.
+    let mut larger = Vec::new();
+    if larger.try_reserve_exact(capacity).is_err() {
+        return false;
+    }
+    larger.extend_from_slice(bytes);
+    bun_alloc::secure_zero(bytes);
+    *bytes = larger;
+    true
 }
 
 impl Writer {
@@ -429,13 +444,15 @@ impl Writer {
 
     #[inline]
     pub(super) fn finish(mut self, allocation: &mut Allocation) {
-        let (kept, used) = match self.outgrown.len() {
-            0 => (&mut self.bytes, self.position as usize),
-            all => (&mut self.outgrown, all),
-        };
         if self.holds_secret {
-            bun_alloc::secure_zero(&mut kept[..used]);
+            let length = self.len();
+            bun_alloc::secure_zero(&mut self.bytes[..length]);
+            bun_alloc::secure_zero(&mut self.outgrown);
         }
+        let kept = match self.outgrown.is_empty() {
+            true => &mut self.bytes,
+            false => &mut self.outgrown,
+        };
         allocation.bytes = core::mem::take(kept);
         allocation.expected = self.expected;
     }
@@ -459,7 +476,7 @@ impl Writer {
                 true => Self::FIRST_ROOM,
                 false => Self::ROOM_STEP,
             };
-            if self.bytes.try_reserve(room - self.bytes.len()).is_err() {
+            if !try_grow(&mut self.bytes, room, self.holds_secret) {
                 return false;
             }
             self.bytes.resize(room, 0);
@@ -477,8 +494,7 @@ impl Writer {
             .max(self.expected.min(needed * 16));
         let mut totals = [generous, needed + needed / 16, needed].into_iter();
         let mut reserve = |bytes: &mut Vec<u8>| {
-            let used = bytes.len();
-            totals.any(|it| bytes.try_reserve_exact(it.min(MAX_LENGTH) - used).is_ok())
+            totals.any(|it| try_grow(bytes, it.min(MAX_LENGTH), self.holds_secret))
         };
         if !self.outgrown.is_empty() {
             self.bytes.truncate(length);

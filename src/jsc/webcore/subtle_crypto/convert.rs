@@ -215,14 +215,28 @@ impl<'a> Dictionary<'a> {
             .ok_or_else(|| self.missing(&cx.heap, member, T::NAME))
     }
 
-    #[cold]
     pub(super) fn missing(self, heap: &JsHeap<'a>, member: Member, expected: &str) -> Error<'a> {
-        let (name, (_, [member])) = (self.name, Member::SPELLINGS[member as usize]);
-        let message = format_args!(
-            "Member {name}.{member} is required and must be an instance of {expected}"
-        );
-        heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
+        missing_member(heap, self.name, member, expected)
     }
+}
+
+pub(super) fn name_of(member: Member) -> &'static str {
+    let (_, [name]) = Member::SPELLINGS[member as usize];
+    name
+}
+
+#[cold]
+pub(super) fn missing_member<'a>(
+    heap: &JsHeap<'a>,
+    dictionary: &str,
+    member: Member,
+    expected: &str,
+) -> Error<'a> {
+    let member = name_of(member);
+    let message = format_args!(
+        "Member {dictionary}.{member} is required and must be an instance of {expected}"
+    );
+    heap.error_with_code(ErrorCode::ERR_MISSING_OPTION, message)
 }
 
 fn bit_of(usage: KeyUsage) -> Usages {
@@ -248,6 +262,10 @@ fn each_usage() -> impl Iterator<Item = (Usages, KeyUsage, &'static str)> {
 
 pub(super) fn usage_named(name: EncodedSlice<'_>) -> Option<Usages> {
     each_usage().find_map(|(bit, _, it)| name.eq_ascii(it.as_bytes()).then_some(bit))
+}
+
+pub(super) fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> {
+    each_usage().filter_map(move |(bit, _, name)| usages.contains(bit).then_some(name))
 }
 
 /// `sequence<KeyUsage>`.

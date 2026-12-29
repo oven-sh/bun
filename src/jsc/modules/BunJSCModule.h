@@ -317,6 +317,8 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
     object->putDirect(vm,
         Identifier::fromString(vm, "protectedGlobalObjectCount"_s),
         jsNumber(vm.heap.protectedGlobalObjectCount()));
+    object->putDirect(vm, Identifier::fromString(vm, "immortalStringSize"_s),
+        jsNumber(WTF::StringImpl::sizeOfImmortalNames()));
 
 #if IS_MALLOC_DEBUGGING_ENABLED
 #if OS(DARWIN)

@@ -1348,7 +1348,7 @@ static P shared_long_text(const String& text) {
 }
 // Or null. The collections of a small heap are too short to look at the recent texts.
 OUTLINE P long_without_copy(const String& text, JSC::JSString* cell) {
-  auto shared = [&] { return STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr; };
+  auto shared = [&] { return STRESSING || program.inspects || state.used_pages * PAGE + text.sizeInBytes() > 8 << 20 ? shared_long_text(text) : nullptr; };
   if (text.length() < 1024) return shared();
   if (P s = original_of_long(text.impl())) return s;
   // Nothing keeps the result yet, so malloc must not collect.

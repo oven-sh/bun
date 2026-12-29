@@ -69,6 +69,13 @@ const cases = {
     for (let n = 0; n < back.length; n++) back[n] = engine.at(n);
     return [program.drop(), back.findIndex((array, n) => array[0] !== n)];
   },
+  sameText() {
+    const peak = () => process.resourceUsage().maxRSS;
+    engine.fill(1, 40);
+    const before = peak();
+    for (let n = 0; n < 3; n++) program.keep(engine.at(0));
+    return [peak() - before < 60_000];
+  },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

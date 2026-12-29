@@ -278,7 +278,7 @@ impl SpanStub {
         self.ctx.flags.0 & (Flags::SAMPLED | Flags::NON_RECORDING | Flags::ENDED) == Flags::SAMPLED
     }
 
-    /// A child of `parent`, or a new root when it is `None` or invalid.
+    /// A child of `parent`, or a new root when it is `None` or invalid. A `start_ns` of 0 is now.
     #[inline]
     #[optimize(speed)]
     pub fn start(
@@ -287,7 +287,7 @@ impl SpanStub {
         sampler: &crate::Sampler,
         scope: ScopeId,
         kind: SpanKind,
-        now_ns: u64,
+        start_ns: u64,
     ) -> SpanStub {
         let parent = parent.filter(|p| p.is_valid());
         let (trace_id, parent_id, parent_remote) = match parent {
@@ -299,9 +299,12 @@ impl SpanStub {
                 (TraceId(t), SpanId::INVALID, false)
             }
         };
-        if parent.is_none() || parent_remote {
-            crate::clock::reanchor(now_ns);
-        }
+        let start_ns = if parent.is_none() || parent_remote {
+            let now_ns = crate::clock::now_for_new_trace();
+            if start_ns == 0 { now_ns } else { start_ns }
+        } else {
+            crate::clock::or_now(start_ns)
+        };
         let sampled = Flags::sampled_only(sampler.should_sample(parent, &trace_id));
         SpanStub {
             ctx: SpanContext {
@@ -314,7 +317,7 @@ impl SpanStub {
                 },
             },
             parent: parent_id,
-            start_ns: now_ns,
+            start_ns,
             kind,
             scope,
         }

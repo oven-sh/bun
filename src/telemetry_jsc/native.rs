@@ -30,7 +30,7 @@ pub(crate) fn start_under(
         &bun_telemetry::sampler(),
         instrument.into(),
         kind,
-        clock::now_unix_nanos(),
+        0,
     );
     Some(SpanData::new(stub, parent.carried))
 }

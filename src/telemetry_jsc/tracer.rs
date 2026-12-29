@@ -1,6 +1,6 @@
 use bun_jsc::bindgen::{JsLocal, JsPayload, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
-use bun_telemetry::{Carried, Instrument, ScopeId, SpanData, SpanKind, SpanStub, clock, processor};
+use bun_telemetry::{Carried, Instrument, ScopeId, SpanData, SpanKind, SpanStub, processor};
 
 use crate::context::{self, Binding, Context, native_span_for};
 use crate::engine::Entered;
@@ -37,7 +37,7 @@ fn start(global: &JSGlobalObject, name: JSValue, under: &Option<JSValue>, how: S
             &bun_telemetry::sampler(),
             how.scope,
             how.kind,
-            clock::or_now(how.start_ns),
+            how.start_ns,
         ),
         // As the no-op tracer of @opentelemetry/api: it passes on the ids of its parent.
         None => {

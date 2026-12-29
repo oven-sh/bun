@@ -81,20 +81,53 @@ pub fn now_unix_nanos() -> u64 {
     mono.wrapping_add(off).max(1)
 }
 
-/// Called when a new trace starts in this process: re-measure the epoch
-/// offset (rate-limited), so one trace is internally consistent while a
-/// long-running process still tracks the wall clock.
-/// `now_ns` is a value from [`now_unix_nanos`] (used to skip a clock read).
+/// [`now_unix_nanos`] for a trace that starts in this process: re-measures the
+/// epoch offset first (rate-limited), so one trace is internally consistent
+/// while a long-running process still tracks the wall clock.
 #[inline]
-pub fn reanchor(now_ns: u64) {
-    let mono = now_ns.wrapping_sub(OFFSET.load(Ordering::Relaxed));
-    if mono.wrapping_sub(ANCHORED_AT.load(Ordering::Relaxed)) >= REANCHOR_INTERVAL_NS {
-        measure(mono_ns());
+pub fn now_for_new_trace() -> u64 {
+    let mono = mono_ns();
+    let mut off = OFFSET.load(Ordering::Relaxed);
+    // Saturating: another thread may have measured since `mono` was read.
+    let age = mono.saturating_sub(ANCHORED_AT.load(Ordering::Relaxed));
+    if off == 0 || age >= REANCHOR_INTERVAL_NS {
+        off = measure(mono);
     }
+    mono.wrapping_add(off).max(1)
 }
 
 /// `ns`, or now when it is 0 (the ABI's "unspecified" timestamp).
 #[inline]
 pub fn or_now(ns: u64) -> u64 {
     if ns == 0 { now_unix_nanos() } else { ns }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::span::IdRng;
+    use crate::{RootSampler, Sampler, ScopeId, SpanKind, SpanStub};
+
+    #[test]
+    fn a_new_trace_starts_behind_a_step_of_the_wall_clock() {
+        const HOUR: u64 = 3600 * 1_000_000_000;
+        let before = now_unix_nanos();
+        for given in [0, 5] {
+            OFFSET.fetch_sub(HOUR, Ordering::Relaxed);
+            ANCHORED_AT.store(1, Ordering::Relaxed);
+            let stub = SpanStub::start(
+                &mut IdRng::new([1, 2, 3, 4]),
+                None,
+                &Sampler::ParentBased(RootSampler::AlwaysOn),
+                ScopeId::USER,
+                SpanKind::Internal,
+                given,
+            );
+            match given {
+                0 => assert!(stub.start_ns.abs_diff(before) < HOUR / 2),
+                _ => assert_eq!(stub.start_ns, given),
+            }
+            assert!(now_unix_nanos().abs_diff(before) < HOUR / 2);
+        }
+    }
 }

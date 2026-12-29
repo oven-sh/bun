@@ -293,7 +293,8 @@ declare module "bun" {
      * called on the batch interval (and on `forceFlush()` / at exit) with
      * every span recorded since the previous call. It may return a promise:
      * the batch counts as exported when it resolves (a rejection or throw is
-     * a failed export and a warning, and `forceFlush()` / exit wait for it).
+     * a failed export and a warning). `forceFlush()` and `shutdown()` wait for
+     * it. Exit does not, so `await Bun.otel.shutdown()` first.
      */
     type FunctionExporterOptions =
       | {

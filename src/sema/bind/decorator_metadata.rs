@@ -1,6 +1,6 @@
 use smallvec::{SmallVec, smallvec};
 
-use super::{Binding, ImplicitReference, ImplicitReferenceKind};
+use super::{Binding, Bound, Decl, ImplicitReference, ImplicitReferenceKind, ScopeKind};
 use crate::atom::{Atom, known};
 use crate::hir::*;
 
@@ -176,6 +176,58 @@ pub fn find_metadata_reference(
         | ImplicitReferenceKind::DefinedPath => None,
     });
     found.ok().map(|index| references[index])
+}
+
+/// Whether `node`, whose name is free in `class`, is a type of the file and not the global. `bun_js_parser` has the same rule in `erased_names.rs`.
+pub fn has_no_value(hir: &File<'_>, bound: &Bound<'_>, class: ClassId, node: TypeNodeId) -> bool {
+    let Some(name) = first_name(hir, node) else {
+        return false;
+    };
+    let is_qualified = entity_names(hir, node).len() > 1;
+    // tsc passes these globals for a type like `type String = string`.
+    let may_be_alias_of_global = matches!(
+        name,
+        known::String
+            | known::Number
+            | known::Boolean
+            | known::BigInt
+            | known::Symbol
+            | known::Array
+            | known::Function
+    );
+    if may_be_alias_of_global && !is_qualified {
+        return false;
+    }
+    let is_module = hir.has_module_syntax && !hir.is_forced_module;
+    let mut at = bound.class_scope[class.idx()];
+    while at.is_some() {
+        let scope = &bound.scopes[at.idx()];
+        at = scope.parent;
+        // At the top level of a script, an interface adds to the global one.
+        if !is_module && matches!(scope.kind, ScopeKind::File) {
+            break;
+        }
+        let Some(local) = bound.lookup(scope.locals, name) else {
+            continue;
+        };
+        let (mut is_type, mut is_ambient_value) = (false, false);
+        for decl in bound.symbol(local).decls {
+            match decl {
+                Decl::ImportDefault(_)
+                | Decl::ImportNamespace(_)
+                | Decl::ImportSpec(_)
+                | Decl::ImportEquals(_) => return true,
+                Decl::Interface(_) | Decl::Alias(_) => is_type = true,
+                Decl::TypeParam(_) => is_type |= matches!(scope.kind, ScopeKind::Class(_)),
+                Decl::Var(_) | Decl::Class(_) => is_ambient_value = true,
+                _ => {}
+            }
+        }
+        if is_type || is_ambient_value {
+            return !is_ambient_value && !is_qualified;
+        }
+    }
+    false
 }
 
 pub fn is_legacy_decorated_member(hir: &File<'_>, member: MemberId) -> bool {

@@ -20,6 +20,7 @@ pub use parser::*;
 pub mod lexer;
 
 pub(crate) mod commonjs_variables;
+mod erased_names;
 pub(crate) mod fold;
 pub mod lower;
 pub mod p;

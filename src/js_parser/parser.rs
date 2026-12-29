@@ -506,6 +506,11 @@ bitflags::bitflags! {
         const ALLOW_CONST_MODIFIER = 1 << 1;
         /// Allow "<>" without any type parameters
         const ALLOW_EMPTY_TYPE_PARAMETERS = 1 << 2;
+        /// The type parameters belong to the current scope
+        const DECLARE_NAMES = 1 << 3;
+        const CLASS = Self::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS.bits()
+            | Self::ALLOW_CONST_MODIFIER.bits()
+            | Self::DECLARE_NAMES.bits();
     }
 }
 

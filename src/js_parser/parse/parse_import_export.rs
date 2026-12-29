@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::erased_names::ErasedName;
 use crate::lexer::{self as js_lexer, T};
 use crate::p::P;
 use crate::parser::{ExportClauseResult, ImportClause, is_eval_or_arguments};
@@ -24,6 +25,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
                 p.lexer.next()?;
                 p.has_import_meta = true;
+                p.has_own_import = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
             } else if p.lexer.is_contextual_keyword(b"defer") {
                 phase = bun_ast::ImportPhase::Defer;
@@ -163,6 +165,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // "import { type as as as } from 'mod'"
                             // "import { type as as foo } from 'mod'"
                             had_type_only_imports = true;
+                            p.declare_erased_name(p.lexer.identifier, ErasedName::Import);
                             p.lexer.next()?;
                         } else {
                             // "import { type as as } from 'mod'"
@@ -204,6 +207,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     } else {
                         // "import { type as } from 'mod'"
                         had_type_only_imports = true;
+                        p.declare_erased_name(b"as", ErasedName::Import);
                     }
                 } else {
                     let is_identifier_inner = p.lexer.token == T::TIdentifier;
@@ -212,18 +216,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // "import { type xx as yy } from 'mod'"
                     // "import { type if as yy } from 'mod'"
                     // "import { type 'xx' as yy } from 'mod'"
-                    let _ = p.parse_clause_alias(b"import")?;
+                    original_name = p.parse_clause_alias(b"import")?;
                     p.lexer.next()?;
 
                     if p.lexer.is_contextual_keyword(b"as") {
                         p.lexer.next()?;
 
+                        original_name = p.lexer.identifier;
                         p.lexer.expect(T::TIdentifier)?;
                     } else if !is_identifier_inner {
                         // An import where the name is a keyword must have an alias
                         p.lexer.expected_string(b"\"as\"")?;
                     }
                     had_type_only_imports = true;
+                    p.declare_erased_name(original_name, ErasedName::Import);
                 }
             } else {
                 if p.lexer.is_contextual_keyword(b"as") {

@@ -1369,6 +1369,109 @@ describe("bundler", () => {
     });
   }
 
+  // https://github.com/oven-sh/bun/issues/51822
+  describe("a type with the name of a global", () => {
+    const use = (type: string) => `class C { @dec m(a: ${type}) {} }`;
+    // The code, and the type that the output of tsc passes.
+    const cases = [
+      [`import type { Request } from "./types"; ${use("Request")}`, "Object"],
+      [`import type { Request } from "./types"; ${use("Request | null")}`, "Object"],
+      [`import type { Request as Response } from "./types"; ${use("Response")}`, "Object"],
+      [`import type { Request as Other } from "./types"; ${use("Request")}`, "Request"],
+      [`import { type Request } from "./types"; ${use("Request")}`, "Object"],
+      [`import { type Request, value } from "./types"; value(); ${use("Request")}`, "Object"],
+      [`import { type Request as Response } from "./types"; ${use("Response")}`, "Object"],
+      [`import { type Request as Other } from "./types"; ${use("Request")}`, "Request"],
+      [`import { type as } from "./types"; ${use("as")}`, "Object"],
+      [`import { type as as Request } from "./types"; ${use("Request")}`, "Object"],
+      [`import type Request from "./types"; ${use("Request")}`, "Object"],
+      [`import type * as Intl from "./types"; ${use("Intl.Locale")}`, "Object"],
+      [`import type Intl = require("./types"); ${use("Intl.Locale")}`, "Object"],
+      [`${use("Request")} import type { Request } from "./types";`, "Object"],
+      [`import type { Request } from "./types"; { class Request {} ${use("Request")} }`, "local Request"],
+
+      [`export interface Request {} ${use("Request")}`, "Object"],
+      [`export default interface Request {} ${use("Request")}`, "Object"],
+      [`export type Request = { a: 1 }; ${use("Request")}`, "Object"],
+      [`export type String = string; ${use("String")}`, "String"],
+      [`export type Array<T> = T[]; ${use("Array<1>")}`, "Array"],
+      [`import type { BigInt } from "./types"; ${use("BigInt")}`, "BigInt"],
+      [`export ${use("Request")} interface Request {}`, "Object"],
+      [`export interface Intl {} ${use("Intl.Locale")}`, "Locale"],
+      [`export interface Request {} export class Request {} ${use("Request")}`, "local Request"],
+      [`function f() { ${use("Request")} } export interface Request {} export class Request {} f();`, "local Request"],
+      [`interface Request {} declare var Request: new () => Request; export ${use("Request")}`, "Request"],
+      [`declare class Request {} interface Request {} export ${use("Request")}`, "Request"],
+      [`declare global { interface Request {} } export ${use("Request")}`, "Request"],
+      [`interface Request {} declare global { var Request: any } export ${use("Request")}`, "Object"],
+      [`declare module "./types" { interface Request {} } export ${use("Request")}`, "Request"],
+
+      // A variable that is hoisted out of a block is the value of the type.
+      [`export {}; interface A {} try { var A = Map; } catch {} ${use("A")}`, "Map"],
+      [`export {}; type A = Map<1, 1>; if (seen) { var A = Map; } ${use("A")}`, "Map"],
+      [`export {}; interface A {} for (var [A] of [[Map]]); ${use("A")}`, "Map"],
+      [`export {}; interface A {} switch (0) { default: var A = Map; } ${use("A")}`, "Map"],
+      [`export {}; interface A {} { { var A = Map; } ${use("A")} }`, "Map"],
+      [`export {}; interface A {} function f() { ${use("A")} } { var A = Map; } f();`, "Map"],
+      [`export {}; interface A {} function f() { ${use("A")} } var A = Map; f();`, "Map"],
+      [`(() => { interface A {} { var A = Map; } ${use("A")} })();`, "Map"],
+      [`export interface Request {} { let Request = Map; } ${use("Request")}`, "Object"],
+      [`export interface Request {} { function Request() {} } ${use("Request")}`, "Object"],
+      [`export interface Request {} function f() { { var Request = Map; } } ${use("Request")}`, "Object"],
+
+      // Only a module has top-level types of its own.
+      [`interface Request {} ${use("Request")}`, "Request"],
+      [`interface Request {} ${use("Request")} export = C;`, "Object"],
+      [`interface Request {} ${use("Request")} import.meta;`, "Object"],
+      [`interface Request {} ${use("Request")} import "./types";`, "Object"],
+      [`interface Request {} ${use("Request")} import("./types");`, "Request"],
+      [`interface Request {} ${use("Request")} import Locale = Intl.Locale;`, "Request"],
+      [`interface Request {} ${use("Request")} declare module "a" { import type { B } from "b"; }`, "Request"],
+
+      [`{ interface Request {} ${use("Request")} }`, "Object"],
+      [`{ interface Request {} } ${use("Request")}`, "Request"],
+      [`(() => { type Request = { a: 1 }; ${use("Request")} })();`, "Object"],
+      [`namespace N { interface Request {} ${use("Request")} }`, "Object"],
+      [`class C<Request> { @dec m(a: Request) {} }`, "Object"],
+      [`(class<Request> { f() { ${use("Request")} } }).prototype.f();`, "Object"],
+      [`class Other<Request> {} export ${use("Request")}`, "Request"],
+      [`class C<T extends <Request>() => void> { @dec m(a: Request) {} }`, "Request"],
+    ];
+    const files = {
+      "/entry.js": /* js */ `
+        import "./dec.js";
+        ${cases.map((_, i) => `await import("./${i}.ts");`).join("\n")}
+        ${JSON.stringify(cases)}.forEach(([code], i) => console.log(code, seen[i]));
+      `,
+      "/dec.js": /* js */ `
+        Object.assign(globalThis, { seen: [], dec() {}, as: class {} });
+        Reflect.metadata = (key, value) => () => {
+          if (key !== "design:paramtypes") return;
+          const [type] = value;
+          seen.push(type.name === "Request" && type !== Request ? "local Request" : type.name);
+        };
+      `,
+      "/types.ts": /* ts */ `
+        export interface Request {}
+        export interface Locale {}
+        export type BigInt = bigint;
+        export type { Request as as, Request as default };
+        export function value() {}
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+      ...Object.fromEntries(cases.map(([code], i) => [`/${i}.ts`, code])),
+    };
+    const stdout = cases.map(it => it.join(" ")).join("\n");
+
+    itBundled("decorator_metadata/TypeWithNameOfGlobal", { files, keepNames: true, run: { stdout } });
+
+    test("without bundling", async () => {
+      using dir = tempDir("type-with-name-of-global", files);
+      await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+      expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([stdout + "\n", "", 0]);
+    });
+  });
+
   describe("dotted types", () => {
     const entry = (code: string) => ({
       "/entry.ts": `import { dec } from "./dec.js"; ${code}`,

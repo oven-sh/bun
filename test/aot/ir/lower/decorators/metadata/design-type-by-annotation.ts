@@ -28,9 +28,9 @@
 // CHECK: = PropGet {{*}}key="Object" [isFreeName]
 // CHECK-NOT: TypeTest
 // CHECK: = String string="either"
-// CHECK: = PropGet {{*}}key="Shape" [isFreeName, isForTypeOf]
-// CHECK: = TypeTest {{*}}testedType=undefined
+// CHECK-NOT: key="Shape"
 // CHECK: = PropGet {{*}}key="Object" [isFreeName]
+// CHECK-NOT: key="Shape"
 // CHECK: = String string="shape"
 
 declare const d: any;

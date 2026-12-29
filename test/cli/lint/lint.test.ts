@@ -7073,6 +7073,108 @@ maybe(() => { return f; });
       });
       expect(await outcomes(String(dir))).toEqual(["real/skills/a.js real/skills/b.js"]);
     });
+
+    // https://github.com/oven-sh/bun/issues/51828
+    describe("import/no-cycle", () => {
+      const bunfig = { "bunfig.toml": `[lint.rules]\n"import/no-cycle" = "error"\n` };
+      const cycle = {
+        "files/a.ts": `import { b } from "./b"; export const a = () => b();\n`,
+        "files/b.ts": `import { a } from "./a"; export const b = () => a();\n`,
+        "files/main.ts": `import { a } from "./a"; a();\n`,
+      };
+      /** `links` maps the path of each link to its target. */
+      const withLinks = (files: Record<string, string>, links: Record<string, string>) => {
+        const dir = tempDir("bun-lint-links", files);
+        for (const [path, target] of Object.entries(links)) {
+          mkdirSync(join(String(dir), path, ".."), { recursive: true });
+          symlinkSync(join(String(dir), target), join(String(dir), path), target in files ? "file" : "junction");
+        }
+        return dir;
+      };
+      const linksTo = (...names: string[]) => Object.fromEntries(names.map(it => [`linked/${it}`, `files/${it}`]));
+      const expectCycles = async (cwd: string, path: string, expected: string[]) => {
+        await using proc = spawn({ cmd: [...command, "-f", "unix", path], env, cwd, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        const reports = stdout.replaceAll("\\", "/").matchAll(/(\w+\/\w+\.ts):\d+:\d+: Dependency cycle/g);
+        expect({ cycles: Array.from(reports, it => it[1]).sort(), stderr, exitCode }).toEqual({
+          cycles: expected,
+          stderr: expect.stringMatching(/^Linted \d+ file/),
+          exitCode: 1,
+        });
+      };
+      // On Windows, not every user is allowed to create a symlink to a file.
+      const testWithFileLinks = test.skipIf(isWindows);
+
+      testWithFileLinks("finds a cycle between symlinked files", async () => {
+        using dir = withLinks({ ...bunfig, ...cycle }, linksTo("a.ts", "b.ts", "main.ts"));
+        await expectCycles(String(dir), "linked", ["linked/a.ts", "linked/b.ts"]);
+        await expectCycles(String(dir), ".", ["files/a.ts", "files/b.ts", "linked/a.ts", "linked/b.ts"]);
+      });
+
+      testWithFileLinks("finds a cycle of which one file is linked, and doesn't count a self-import", async () => {
+        const a = `export * as self from "./a";\n${cycle["files/a.ts"]}`;
+        using dir = withLinks({ ...bunfig, ...cycle, "files/a.ts": a }, linksTo("a.ts", "main.ts"));
+        await expectCycles(String(dir), "linked", ["linked/a.ts"]);
+      });
+
+      // From a link, `@/b` resolves to another link and `./a` to a link's target.
+      testWithFileLinks("finds the cycles that go through a linked tsconfig.json's `paths`", async () => {
+        const files = {
+          "files/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }`,
+          "files/a.ts": `import { b } from "@/b";\nimport { c } from "@/c";\nexport const a = () => b(c);\n`,
+          "files/c.ts": `export { a as c } from "@/a";\n`,
+        };
+        using dir = withLinks({ ...bunfig, ...cycle, ...files }, linksTo("tsconfig.json", "a.ts", "b.ts", "c.ts"));
+        await expectCycles(String(dir), "linked", ["linked/a.ts", "linked/a.ts", "linked/b.ts", "linked/c.ts"]);
+        await expectCycles(String(dir), "linked/a.ts", ["linked/a.ts", "linked/a.ts"]);
+      });
+
+      testWithFileLinks("finds a cycle next to an import() with allowUnsafeDynamicCyclicDependency", async () => {
+        const files = {
+          "bunfig.toml": `[lint.rules]\n"import/no-cycle" = ["error", { allowUnsafeDynamicCyclicDependency = true }]\n`,
+          "files/b.ts": `${cycle["files/b.ts"]}await import("./lazy");\n`,
+          "files/lazy.ts": `export const lazy = 1;\n`,
+        };
+        using dir = withLinks({ ...cycle, ...files }, linksTo("a.ts", "b.ts"));
+        await expectCycles(String(dir), "linked", ["linked/a.ts", "linked/b.ts"]);
+      });
+
+      test("finds a cycle in a symlinked directory", async () => {
+        using dir = withLinks({ ...bunfig, ...cycle }, { linked: "files" });
+        await expectCycles(String(dir), "linked", ["linked/a.ts", "linked/b.ts"]);
+      });
+
+      test("finds a cycle that leads back to a link to the file", async () => {
+        const b = `import { a } from "../linked/a"; export const b = () => a();\n`;
+        using dir = withLinks({ ...bunfig, ...cycle, "files/b.ts": b }, { linked: "files" });
+        await expectCycles(String(dir), "files", ["files/a.ts", "files/b.ts"]);
+      });
+
+      testWithFileLinks("doesn't report a link whose imports resolve to other files than the cycle's", async () => {
+        const files = {
+          "shared/log.ts": `export { level } from "./config";\n`,
+          "web/config.ts": `export { level } from "../api/log";\n`,
+          "api/config.ts": `export * as log from "./log";\nexport const level = 1;\n`,
+        };
+        using dir = withLinks(
+          { ...bunfig, ...files },
+          { "web/log.ts": "shared/log.ts", "api/log.ts": "shared/log.ts" },
+        );
+        await expectCycles(String(dir), ".", ["api/config.ts", "api/log.ts"]);
+      });
+
+      // Same as eslint-plugin-import 2.32.0 with eslint-import-resolver-typescript 4.4.5.
+      testWithFileLinks("only reports the links' targets with an eslint.config.js", async () => {
+        const config = `export default [{
+          files: ["**/*.ts"],
+          plugins: { import: { meta: { name: "eslint-plugin-import" }, rules: {} } },
+          settings: { "import/resolver": "typescript", "import/extensions": [".ts"] },
+          rules: { "import/no-cycle": "error" },
+        }];`;
+        using dir = withLinks({ "eslint.config.mjs": config, ...cycle }, linksTo("a.ts", "b.ts"));
+        await expectCycles(String(dir), ".", ["files/a.ts", "files/b.ts"]);
+      });
+    });
   });
 
   // The defaults, report locations and messages of ESLint's rules follow the major version of the `eslint` package

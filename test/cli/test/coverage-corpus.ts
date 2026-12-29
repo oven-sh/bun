@@ -108,6 +108,7 @@ function f(v: any, g: any) {
   r = v ? «1»(r) satisfies any : «1»(1) as const;
   r = v ? «1»(g)<any> : «1»(g)\`\`;
   r = [v, («2»v || «1»g) as any];
+  r = v ? «1»(g) : any => (g) : «1»g => g;
 }
 f(1, Object);
 f(null, Object);

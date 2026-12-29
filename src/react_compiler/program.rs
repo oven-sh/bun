@@ -725,7 +725,7 @@ fn expr_is_hook(host: &dyn Host, expr: &Expr) -> bool {
 
 fn is_non_node(expr: &Expr) -> bool {
     matches!(
-        &expr.data,
+        &expr.without_counters().data,
         ExprData::EObject(_)
             | ExprData::EArrow(_)
             | ExprData::EFunction(_)

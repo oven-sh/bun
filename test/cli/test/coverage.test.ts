@@ -2259,6 +2259,12 @@ describe.concurrent("what is counted", () => {
           «4»if (!globalThis.isCompiled) «0»throw new Error(it.name + " is not compiled");
         }
       `,
+      "statements/helpers.jsx": `
+        const Slots = «1»() => («1»{ a: <br /> }), Items = «1»() => «1»new Set([<br />]);
+        «1»globalThis.isCompiled = false;
+        «1»Slots(), Items();
+        «1»if (globalThis.isCompiled) «0»throw new Error("It is compiled");
+      `,
     };
     const others = {
       "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0" }`,

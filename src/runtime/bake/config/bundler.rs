@@ -51,9 +51,7 @@ impl SplitBundlerOptions {
     ) -> JsResult<()> {
         // Create the Plugin and assign it to `opts.plugin` BEFORE iterating,
         // so `plugins: []` still leaves `self.plugin = Some(_)`.
-        let plugin = self.plugin.get_or_insert_with(|| {
-            OwnedPlugin::new(global, crate::api::js_bundler::BunPluginTarget::Bun)
-        });
+        let plugin = self.plugin.get_or_insert_with(|| OwnedPlugin::new(global));
         let empty_object = JSValue::create_empty_object(global, 0);
 
         let mut iter = plugin_array.array_iterator(global)?;

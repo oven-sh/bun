@@ -45,6 +45,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["arguments-getters", "--without closed,parts --check"],
     ["arguments-getters", "--without inference,system"],
     ["timer-functions", "--without parts"],
+    ["long-lists", "--without inference"],
     ["thenables-closed", "--without parts --check"],
     ["thenables", "--without closed --check"],
     ["thenables", "--without inference"],

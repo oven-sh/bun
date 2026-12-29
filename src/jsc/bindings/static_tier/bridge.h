@@ -770,7 +770,7 @@ OUTLINE void adopt_changes(void) {
     if (!group || !take_firing(group->set)) continue;
     for (auto& watch : group->by_id) {
       if (!watch || watch->of_all.isOnList()) continue;
-      if (watch->object) changed.append(watch->object.get());
+      if (watch->object) changed.appendWithCrashOnOverflow(watch->object.get());
       watch = nullptr;
     }
   }
@@ -2055,7 +2055,7 @@ BINDING(shareTimers) {
     }
     JSC::MarkedArgumentBuffer values;
     values.append(JSC::jsNumber(PASS_TIMER_OP)), values.append(BRIDGE.realm->globalThis()), values.append(JSC::jsString(BRIDGE.realm->vm(), String(name).releaseImpl()));
-    for (u32 n = 0; n < frame->argumentCount(); n++) values.append(frame->uncheckedArgument(n));
+    for (u32 n = 0; n < frame->argumentCount(); n++) values.appendWithCrashOnOverflow(frame->uncheckedArgument(n));
     return *result = JSValue::encode(call_part(PART(Request), values)), true;
   };
   return JSC::jsUndefined();

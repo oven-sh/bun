@@ -559,11 +559,12 @@ pub mod dir_iterator {
             let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
             let next_entry_offset = field(offset_of!(Layout, NextEntryOffset)) as usize;
             let attributes = field(offset_of!(Layout, FileAttributes));
+            let name_units = field(offset_of!(Layout, FileNameLength)) as usize / 2;
+            if name_units <= MAX_NAME_UNITS && name_units > name.len() / 2 {
+                return None;
+            }
             // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
-            let name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
-                .min(MAX_NAME_UNITS)
-                .min(name.len() / 2)
-                * 2;
+            let name_len = name_units.min(MAX_NAME_UNITS).min(name.len() / 2) * 2;
             let mut name_offset = offset + header.len();
             if !name_offset.is_multiple_of(2) {
                 // The next record must not move.
@@ -670,8 +671,8 @@ pub mod dir_iterator {
                         return self.end();
                     }
                     self.index = 0;
-                    // Some drivers report more bytes than the buffer holds.
-                    self.end_index = filled.min(BUF_SIZE);
+                    // Can exceed the buffer, and a record beyond it counts as skipped.
+                    self.end_index = filled;
                 }
 
                 let entry_offset = self.index;
@@ -682,13 +683,13 @@ pub mod dir_iterator {
                 let buf = unsafe { self.buf.0.assume_init_mut() };
                 let Some(record) = Record::at(buf, entry_offset) else {
                     self.has_skipped_record = true;
-                    self.index = BUF_SIZE;
+                    self.index = self.end_index;
                     continue;
                 };
                 self.index = if record.next_entry_offset != 0 {
                     entry_offset + record.next_entry_offset
                 } else {
-                    BUF_SIZE
+                    self.end_index
                 };
 
                 const DOT: u16 = b'.' as u16;
@@ -803,6 +804,15 @@ pub mod dir_iterator {
                 [63, 64, 65, 127, 128, 129, usize::MAX].map(has_room),
                 [true, true, false, false, false, false, false]
             );
+        }
+
+        #[test]
+        fn needs_room_for_a_name_within_the_limit() {
+            for (name_len, is_read) in [(64, true), (66, false), (512, false), (514, true)] {
+                let mut buf = [0; 64];
+                let buf = buffer_with_record(&mut buf, 0, 0, name_len);
+                assert_eq!(Record::at(buf, 0).is_some(), is_read);
+            }
         }
 
         #[test]

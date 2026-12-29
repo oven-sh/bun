@@ -623,6 +623,12 @@ RARE i64 find_in_pieces(P s, P part, i64 from, i64 to, B is_last) {
       add(sides[!is_last]), add({ piece, start, i64_max(from, split - reach), i64_min(to, split + reach), true }), add(sides[is_last]);
       continue;
     }
+    // A repetition stays unwritten. Its nearest match starts within one unit, which goes through the window bit by bit.
+    if (is_rope(piece) && is_repeat(piece)) {
+      i64 reach = LEN(part) - 1, length = i64_min(to - from, ROPE(piece)->split + reach), step = i64_min(length, MAX_COPIED);
+      if (is_seam = true; is_last) add({ piece, start, to - length, to - step + reach }), from = to - step;
+      else add({ piece, start, from + step - reach, from + length }), to = from + step;
+    }
     Sequence seam { {}, to - from, P_R(DESK.window), IS_WIDE(piece) };
     if (is_seam) copy_range(DESK.window, IS_WIDE(piece), piece, from - start, to - from), piece = (P)&seam, start = from;
     if (i64 at = (flatten(piece), str_find_between(piece, part, from - start, to - start, is_last)); at >= 0) return start + at;

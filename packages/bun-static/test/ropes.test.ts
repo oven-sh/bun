@@ -494,6 +494,27 @@ describe.concurrent.skipIf(!hasTier)("a search goes through the pieces of a rope
     );
 });
 
+describe.concurrent.skipIf(!hasTier)("and through its repetitions, which stay unwritten", () => {
+  for (const [mode, flags] of Object.entries(MODES))
+    test(mode, () =>
+      agrees(
+        `const word = n => Array.from({ length: n }, () => "abaé€"[below(below(99) ? 3 : 5)]).join("");
+        function leaf() {
+          const unit = below(4) ? word(2 + below([3, 30, 900][below(3)])) : lazy(word(2), 600) + word(9), length = 1100 + below(6000);
+          return ["".padEnd(length, unit), flat(unit, Math.ceil(length / unit.length)).slice(0, length)];
+        }
+        for (let n = 0; n < 2000; n++) {
+          const leaves = Array.from({ length: 2 + below(4) }, leaf), text = leaves.map(x => x[1]).join("");
+          const start = below(text.length), part = text.slice(start, start + 1 + below(below(2) ? 20 : 130)) + word(below(2));
+          const sum = () => leaves.reduce((s, x) => s + x[0], "");
+          for (const at of [0, start - 1, start, start + 1, below(text.length), text.length]) console.log(sum().indexOf(part, at), sum().lastIndexOf(part, at));
+        }`,
+        [...flags, "--check"],
+        ["2", "3"].map(seed => ({ BUN_STATIC_STRESS: seed })),
+      ),
+    );
+});
+
 test.skipIf(!hasTier)("the engine shares the text of a long repetition, as it does any other", async () => {
   using directory = scratch();
   const [source, exe] = ["main.mjs", "exe"].map(directory.file);

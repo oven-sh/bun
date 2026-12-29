@@ -293,6 +293,7 @@ describe.skipIf(!hasTier || isASAN).each([MODES.open, MODES["in parts"]])("so do
     fromEntries: "Object.keys(Object.fromEntries(pairs)).length === texts.length",
     groupBy: "Map.groupBy(texts, s => s).size === texts.length",
     stringify: "JSON.stringify(texts).length > 4e7",
+    lastIndexOf: "texts.reduce((a, b) => a + b).lastIndexOf('#') < 0",
   };
   const source = `
     const [name, size] = process.argv.slice(2), make = n => (1e8 + n + "-").repeat(size / 10), absent = make(9e7), ballast = [];

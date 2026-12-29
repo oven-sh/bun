@@ -47,6 +47,7 @@ describe.concurrent.skipIf(!hasTier).each(NAMES)("%s", name => {
 test.concurrent.skipIf(!hasTier).each([
   ["a pattern does not call what the program has replaced", "changed"],
   ["a typed array goes by what the program has replaced", "changed-views"],
+  ["a sorted copy of numbers is as in Bun", "sorted"],
 ])(
   "%s",
   async (_, name) => {
@@ -54,6 +55,30 @@ test.concurrent.skipIf(!hasTier).each([
     const [source, exe] = [sourceOf(name), directory.file("exe")];
     expect(await build(source, exe, [])).toBe("");
     expect(await linesOf([exe])).toEqual(await linesOf([process.execPath, source]));
+  },
+  900_000,
+);
+
+test.concurrent.skipIf(!hasTier)(
+  "toSorted sorts numbers about as fast as sort",
+  async () => {
+    using directory = scratch();
+    const [source, exe] = ["main.mjs", "exe"].map(directory.file);
+    await Bun.write(
+      source,
+      `const list = Array.from({ length: 20_000 }, Math.random);
+      const ways = [() => list.toSorted((a, b) => a - b), () => list.slice().sort((a, b) => a - b)];
+      const least = [Infinity, Infinity];
+      for (let n = 0; n < 200; n++) {
+        const start = performance.now();
+        list[n] = ways[n % 2]()[n];
+        least[n % 2] = Math.min(least[n % 2], performance.now() - start);
+      }
+      console.log(least[0] / least[1]);`,
+    );
+    expect(await build(source, exe, [])).toBe("");
+    // With a call for each comparison, it takes about ten times as long.
+    expect(Number((await linesOf([exe]))[0])).toBeLessThan(3);
   },
   900_000,
 );

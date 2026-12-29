@@ -2818,11 +2818,11 @@ describe.concurrent("bun fmt", () => {
 
   describe("a comment in the parameters of an at-rule", () => {
     // Each row is the language, the text and Bun's output, both without the rule that follows, and Prettier 3.9.9's
-    // output, or `null` if it rejects the text.
+    // output, or `null` if it rejects the text. Where it keeps the rest of the file, it adds a `;` on every run.
     type Row = [language: string, before: string, after: string, byPrettier?: string | null];
     const check = async (...[language, before, after, byPrettier]: Row) => {
       const [a, b, written] = [`a.${language}`, `b.${language}`, after + ".a:hover {\n  b: c;\n}\n"];
-      if (byPrettier) expect(written).not.toBe(byPrettier);
+      expect(written).not.toBe(byPrettier);
       const files = { [a]: before + ".a:hover{b:c}\n", [b]: written };
       for (const result of await Promise.all([
         format(files, ["--log-level=warn"], { reads: [a, b] }),
@@ -2900,6 +2900,13 @@ describe.concurrent("bun fmt", () => {
         "@a: f(\n    1: //b (c\n    d\n  )\n  ; .a: hover{b: c};\n",
       ],
       ["less", "@a-1b://c (d\n  e;\n", "@a-1b://c (d\n  e;\n", "@a-1b: //c (d\n  e; .a: hover{b: c};\n"],
+      ["less", "@a_b://c (d\n  e;\n", "@a_b://c (d\n  e;\n", "@a_b: //c (d\n  e; .a: hover{b: c};\n"],
+      ...["http://", "//a", "s3://a"].map((url): Row => [
+        "less",
+        `@-moz-document url-prefix(${url}) {a{b:c}}\n@d: e // (f\n;\n`,
+        `@-moz-document url-prefix(${url})\n{\n  a {\n    b: c;\n  }\n}\n@d: e // (f\n;\n`,
+        `@-moz-document url-prefix(${url})\n{\n  a {\n    b: c;\n  }\n}\n@d: e // (f\n  ; .a: hover{b: c};\n`,
+      ]),
       [
         "less",
         "@keyframes   a // (b\n{to{c:d}}\n",
@@ -3221,6 +3228,11 @@ describe.concurrent("bun fmt", () => {
         "@layer a // (b\n;\n// c)\n@layer d;\n@foo (e) // (f\n; g);\n",
       ],
       ["less", "@foo (a) // [b\n; c];\n", "@foo (a) // [b\n; c];\n"],
+      [
+        "less",
+        "@foo (a) // (b\n; c);\n@bar (//d) {e{f:g}}\n@foo (h) // (i\n; j);\n",
+        "@foo (a) // (b\n; c);\n@bar (//d)\n{\n  e {\n    f: g;\n  }\n}\n@foo (h) // (i\n; j);\n",
+      ],
       ["less", "@foo (a) // b; c\n{d{e:f}}\n", "@foo (a) // b;\nc {\n  d {\n    e: f;\n  }\n}\n"],
       [
         "less",
@@ -3259,6 +3271,21 @@ describe.concurrent("bun fmt", () => {
       ["scss", "@media   #{$a}   and (b:c) {d{e:f}}\n", "@media #{$a}   and (b:c) {\n  d {\n    e: f;\n  }\n}\n"],
     ])("as Prettier prints it: %s %j", check);
 
+    test("stays in an embedded style sheet", async () => {
+      const less = "@a: b // (c\n  d;\n@media e // f; g\n{\n  .h:hover {\n    i: j;\n  }\n}\n";
+      const scss = "@media #{$a} // b\n  and (c) {\n  .d:hover {\n    e: f;\n  }\n}\n";
+      const written = {
+        "a.vue": `<style lang="less">\n${less}</style>\n<style lang="scss">\n${scss}</style>\n`,
+        "b.md": `\`\`\`less\n${less}\`\`\`\n\n\`\`\`scss\n${scss}\`\`\`\n`,
+      };
+      const files = Object.fromEntries(
+        Object.entries(written).map(([name, text]) => [name, text.replaceAll(":hover {", ":hover{")]),
+      );
+      const result = await format(files, [], { reads: Object.keys(files) });
+      expect(result.files).toEqual(written);
+      expect(result.exitCode).toBe(0);
+    });
+
     test("stays before an escaped space at the end of the file", async () => {
       // Prettier 3.9.9 prints `@custom-media --a #{$b}  d\;`.
       const result = await format({ "a.scss": "@custom-media --a #{$b} /* c */ d\\ " }, [], { reads: ["a.scss"] });
@@ -3280,7 +3307,8 @@ describe.concurrent("bun fmt", () => {
       ],
       ["@a: b // (c\n;\n@media (d {e{f:g}}\n", "Unclosed bracket", 3, 8, "@a: b // (c\n;\n@media (d {e{f:g}};\n"],
       ["@a: b // (c\n;\nx{d e}\n", "Expected a declaration or a rule", 3, 3, "@a: b // (c\n  ; x{d e};\n"],
-    ])("doesn't hide a syntax error: %j", async (text, message, line, column) => {
+    ])("doesn't hide a syntax error: %j", async (text, message, line, column, byPrettier) => {
+      expect(text).not.toBe(byPrettier);
       const files = { "a.less": text };
       for (const flags of [[], ["--flavor=oxfmt"]]) {
         const result = await format(files, ["--log-level=error", ...flags], { reads: ["a.less"] });

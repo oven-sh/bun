@@ -235,6 +235,7 @@ export const inputs: Record<string, string> = {
   "k-scss-control.scss":
     "@if $a {\n  b: c;\n}\n@else if $d {\n  e: f;\n}\n\n@else {\n  g: h;\n}\n@while $i > 0 {\n  .j { k: l }\n}\n",
   "k-scss-interp.scss": ".a-#{$b\n}-c { d: #{$e\n + 1}; }\n@media #{$f}\n and (g: h) { i { j: k } }\n",
+  "k-scss-interp-comment.scss": "@media #{$a} // b\n  and (c) /* d\n e */\n{ f { g: h } }\n",
   "k-scss-doc.scss": "/// a\n/// b\n@mixin c { d: e }\n//f\n//  g   \n",
   "k-css-at.css":
     "@font-face{font-family:a;src:url(a.woff)\n format(\"woff\"),\n url(b.woff)}\n@page :first{margin:1in}\n@namespace a\n url(b);\n@layer a,\n b;\n@container c\n (min-width:1px){d{e:f}}\n@property --g{syntax:'<length>';\ninherits:false}\n",
@@ -247,6 +248,7 @@ export const inputs: Record<string, string> = {
     '.a(@b: 1;\n @c: 2) when (@b > 0) {\n  d: e;\n}\n.f {\n  .a(1;\n  2) !important;\n  @g: {\n    h: i;\n  }\n  @g();\n  j: ~`k\n l`;\n  m: e("n\\\no");\n}\n@import (css,\n less) url("p");\n',
   "k-less-detached.less":
     "@a: {\n  b: c;\n\n  d: e;\n};\n.f when (default()) {\n  @a();\n}\n@media @g\n and @h { i { j: k } }\n",
+  "k-less-at-comment.less": "@a: b // (c\n  d;\n@media e // f; g\n  and (h) // i {\n{ j { k: l } }\n",
   "k-gql-desc.graphql":
     '"a\\nb"\ntype A {\n  """\n  b\n\n\n  c   \n  """\n  d(\n    "e"\n    f: Int\n\n    """g"""\n    h: Int\n  ): Int\n}\n',
   "gql-k-comments.graphql":

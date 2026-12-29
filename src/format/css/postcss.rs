@@ -623,7 +623,7 @@ fn text_before(css: &[u8], offset: u32) -> &[u8] {
     css.get(..offset as usize).unwrap_or_default()
 }
 
-/// True if `token` has a `//` that isn't in a `url()`. `brackets` are the open ones.
+/// True if `token` has a `//` that isn't in a `url()` or a `url-prefix()`. `brackets` are the open ones.
 fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool {
     let is_name = |it: &u8| {
         it.is_ascii_alphanumeric()
@@ -633,7 +633,8 @@ fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) 
     token.kind == TokenKind::Word
         && bun_core::strings::contains(token.range.of(css), b"//")
         && !(brackets.last())
-            .and_then(|&(_, at)| text_before(css, at).split_last_chunk::<3>())
+            .map(|&(_, at)| text_before(css, at))
+            .and_then(|it| (it.strip_suffix(b"-prefix").unwrap_or(it)).split_last_chunk::<3>())
             .is_some_and(|(before, name)| {
                 name.eq_ignore_ascii_case(b"url") && !before.last().is_some_and(is_name)
             })
@@ -646,7 +647,7 @@ fn starts_less_comment(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool
         it.last().is_some_and(u8::is_ascii_alphabetic)
             && it
                 .iter()
-                .rfind(|it| !it.is_ascii_alphanumeric() && **it != b'-')
+                .rfind(|it| !it.is_ascii_alphanumeric() && !matches!(it, b'-' | b'_'))
                 != Some(&b'@')
     };
     has_slashes_outside_of_url(css, token, brackets)
@@ -691,20 +692,17 @@ fn punctuation(
 /// True if the text between `semicolon`, which is in a `//` comment, and the `{` of a query, which `css` ends with, can
 /// be read as comments and a selector without harm.
 fn is_followed_by_selector(css: &[u8], semicolon: Token) -> bool {
-    use bun_core::strings::{index_of, index_of_char_usize};
-    let line_len = |text: &[u8]| index_of_char_usize(text, b'\n').unwrap_or(text.len());
     let mut rest = css.get(semicolon.range.end as usize..).unwrap_or_default();
-    if !matches!(rest[..line_len(rest)].trim_ascii(), [] | [b'/', b'/', ..]) {
+    let line_len = bun_core::strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len());
+    if !matches!(rest[..line_len].trim_ascii(), [] | [b'/', b'/', ..]) {
         return false;
     }
     loop {
         rest = rest.trim_ascii_start();
-        let len = match rest {
-            [b'/', b'/', ..] => line_len(rest),
-            [b'/', b'*', after @ ..] => index_of(after, b"*/").map_or(rest.len(), |it| it + 4),
-            _ => break,
-        };
-        rest = &rest[len..];
+        match text::skip_trailing_comment(rest, 0).max(text::skip_inline_comment(rest, 0)) {
+            0 => break,
+            len => rest = &rest[len..],
+        }
     }
     let tokenizer = Tokenizer::new(css, Syntax::Less, css.len() - rest.len(), 0);
     // `@aB` and `@a[b]` would be printed like at-rules: `@ab`, `@a [b]`.

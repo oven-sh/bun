@@ -2185,6 +2185,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
         ...standaloneExeLinkFlags(cfg),
         ...(cfg.darwin ? (name === "jsc" ? ["-ledit"] : []) : cfg.windows ? [] : ["-Wl,--strip-debug"]),
         ...(hasCompressedData ? [icuHook] : []),
+        ...(cfg.windows ? [`/map:${resolve(cfg.buildDir, `${name}.map`)}`] : []),
       ],
       libs: [programObjects(cfg, name), ...prebuiltIcuLibs(cfg).code].map(lib => resolve(prebuiltDestDir(cfg), lib)),
     }));

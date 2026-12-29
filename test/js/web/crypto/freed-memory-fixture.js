@@ -1,6 +1,7 @@
 // Uses a key in one way, then prints uninitialized buffers for the test to search.
 // The key arrives encrypted or in another encoding, so any copy in them was made by Bun.
 import node from "node:crypto";
+import { promisify } from "node:util";
 
 const { subtle } = crypto;
 const { operation, algorithm, format, wrapped, hex } = JSON.parse(process.argv[2]);
@@ -12,9 +13,11 @@ const load = (extractable = false) =>
 
 globalThis.kept = [];
 const keep = it => (kept.push(it), it);
-const text = () => keep(keep(Buffer.from(hex, "hex")).toString("latin1"));
-const base64 = () => keep(keep(Buffer.from(hex, "hex")).toString("base64url"));
-const filler = bytes => new Array(bytes / 8).fill(0.5);
+const bytes = () => keep(Buffer.from(hex, "hex"));
+const text = () => keep(bytes().toString("latin1"));
+const base64 = () => keep(bytes().toString("base64url"));
+const wide = string => Buffer.from(string, "utf16le").toString("utf16le");
+const filler = length => new Array(length / 8).fill(0.5);
 const keyObject = async () => keep(node.KeyObject.from(await load(true)));
 
 function fails(code, f) {
@@ -36,7 +39,74 @@ async function post(sender, receiver, value) {
   receiver.close();
 }
 
+let peer, answer;
+function send(message) {
+  peer ??= Bun.spawn({
+    cmd: [process.execPath, `${import.meta.dir}/ipc-peer-fixture.js`, hex],
+    serialization: "advanced",
+    ipc: it => answer(keep(it)),
+    onDisconnect: () => answer?.("closed"),
+  });
+  peer.send(message);
+}
+const next = () => new Promise(resolve => ((answer = resolve), send("next")));
+
+function once(f) {
+  let promise;
+  return () => (promise ??= f());
+}
+
+// Each has another length, so that it does not overwrite what the one before has left.
+let spaces = 0;
+const withWideBase64 = f => () => f(wide(base64()) + wide(Buffer.alloc((spaces += 256), " ").toString()));
+
+const cheap = { algorithm: "argon2id", memoryCost: 8, timeCost: 1 };
+const pbkdf2 = password => [password, "", 1, 16, "sha256"];
+const scrypt = password => [password, "", 16, { N: 2, r: 1 }];
+const argon2 = message => [
+  "argon2id",
+  { message, secret: message, nonce: "12345678", parallelism: 1, tagLength: 16, memory: 8, passes: 1 },
+];
+
 const operations = {
+  "sending over IPC": async () => send(await keyObject()),
+  "queueing for IPC": once(async () => {
+    const key = await keyObject();
+    // The socket is full, so the others are appended to one buffer.
+    for (const it of [new Uint8Array(4 << 20), null, key, key, filler(4000), filler(4000)]) send(it);
+    allocate();
+    if ((await next()) !== null) throw new Error("the peer did not answer");
+  }),
+  "receiving over IPC": once(async () => {
+    await next();
+    const [key] = await next();
+    allocate();
+    if (!keep(key.export()).equals(bytes()) || (await next()) !== "closed") throw new Error("unexpected message");
+  }),
+  "createSecretKey of a 16-bit string": withWideBase64(key => keep(node.createSecretKey(key, "base64url"))),
+  "createPrivateKey of a 16-bit string": withWideBase64(key =>
+    fails("ERR_OSSL_PEM_NO_START_LINE", () => node.createPrivateKey({ key, encoding: "base64" })),
+  ),
+  "createPrivateKey of a JWK with a 16-bit string": withWideBase64(d =>
+    fails("ERR_CRYPTO_INVALID_JWK", () =>
+      node.createPrivateKey({ key: { kty: "OKP", crv: "Ed25519", x: "", d }, format: "jwk" }),
+    ),
+  ),
+  "setPrivateKey of a 16-bit string": withWideBase64(key =>
+    node.createDiffieHellman(Buffer.from([23])).setPrivateKey(key, "base64"),
+  ),
+  "pbkdf2 of bytes": () => promisify(node.pbkdf2)(...pbkdf2(bytes())),
+  "pbkdf2Sync of a 16-bit string": () => node.pbkdf2Sync(...pbkdf2(wide(text()))),
+  "scrypt of a 16-bit string": () => promisify(node.scrypt)(...scrypt(wide(text()))),
+  "scryptSync of a 16-bit string": () => node.scryptSync(...scrypt(wide(text()))),
+  "argon2 of bytes": () => promisify(node.argon2)(...argon2(bytes())),
+  "argon2 of a string": () => promisify(node.argon2)(...argon2(text())),
+  "argon2Sync of a 16-bit string": () => node.argon2Sync(...argon2(wide(text()))),
+  "Bun.password.hash": () => Bun.password.hash(wide(text()), cheap),
+  "Bun.password.hashSync": () => Bun.password.hashSync(wide(text()), cheap),
+  "Bun.password.verify": () => Bun.password.verify(wide(text()), Bun.password.hashSync("a", cheap)),
+  "Bun.password.verifySync": () => Bun.password.verifySync(wide(text()), Bun.password.hashSync("a", cheap)),
+  "transformSync": async () => new Bun.Transpiler().transformSync("", { key: await keyObject(), more: filler(4000) }),
   "exportKey": async () => subtle.exportKey("raw", await load(true)),
   "structuredClone": async () => structuredClone(await load()),
   "structuredClone that grows": async () => structuredClone([filler(5000), await load(), filler(50_000)]),
@@ -89,4 +159,5 @@ for (let round = 0; round < 3; round++) {
   Bun.gc(true);
   allocate();
 }
+peer?.kill();
 await Bun.write(Bun.stdout, Buffer.concat(buffers));

@@ -13,7 +13,6 @@ use bun_collections::VecExt;
 use bun_core::Output;
 use bun_core::{String as BunString, StringView, strings};
 use bun_io::KeepAlive;
-use bun_io::StreamBuffer;
 #[cfg(windows)]
 use bun_io::pipe_reader::{ReadEvent, ReaderFlags};
 #[cfg(windows)]
@@ -85,11 +84,96 @@ impl InternalMsgHolder {
 
 bun_core::define_scoped_log!(log, IPC, visible);
 
-/// Union type that switches between StreamBuffer (for advanced mode)
+#[derive(Default)]
+pub(crate) struct MessageBuffer {
+    list: Vec<u8>,
+    cursor: usize,
+    /// If so, an allocation is zeroed before it is freed.
+    may_hold_secret: bool,
+    /// The longest that `list` was when bytes were taken out. They stay in its allocation.
+    used: usize,
+}
+
+impl MessageBuffer {
+    /// What is in a message is not known until all of it has arrived.
+    fn for_incoming() -> Self {
+        Self {
+            list: Vec::new(),
+            cursor: 0,
+            may_hold_secret: true,
+            used: 0,
+        }
+    }
+
+    fn slice(&self) -> &[u8] {
+        &self.list[self.cursor..]
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let (needed, capacity) = (self.list.len() + additional, self.list.capacity());
+        if !self.may_hold_secret || needed <= capacity {
+            return self.list.reserve(additional);
+        }
+        let mut larger = Vec::with_capacity(needed.max(2 * capacity));
+        larger.extend_from_slice(&self.list);
+        self.zero();
+        self.list = larger;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.reserve(bytes.len());
+        self.list.extend_from_slice(bytes);
+    }
+
+    /// Grows in few steps, because each is a copy. The length in the header is only a hint.
+    fn write_incoming(&mut self, bytes: &[u8]) {
+        const MAX_GROWTH: usize = 16;
+        let needed = self.list.len() + bytes.len();
+        if let Some((_, len)) = advanced::read_header(self.slice())
+            && len as usize > self.list.capacity()
+        {
+            // With room for the start of the next message.
+            let mut capacity = len as usize + len as usize / 8;
+            while capacity / MAX_GROWTH >= needed {
+                capacity /= MAX_GROWTH;
+            }
+            self.reserve(capacity.max(needed) - self.list.len());
+        }
+        self.write(bytes);
+    }
+
+    fn append(&mut self, other: &Self) {
+        self.may_hold_secret |= other.may_hold_secret;
+        self.write(&other.list);
+    }
+
+    /// Moves what is left to the start.
+    fn compact(&mut self) {
+        self.used = self.used.max(self.list.len());
+        self.list.drain_front(core::mem::take(&mut self.cursor));
+    }
+
+    fn zero(&mut self) {
+        let used = core::mem::take(&mut self.used).max(self.list.len());
+        self.list.clear();
+        self.list.resize(used, 0);
+        core::hint::black_box(self.list.as_mut_ptr());
+    }
+}
+
+impl Drop for MessageBuffer {
+    fn drop(&mut self) {
+        if self.may_hold_secret {
+            self.zero();
+        }
+    }
+}
+
+/// Union type that switches between MessageBuffer (for advanced mode)
 /// and JSONLineBuffer (for JSON mode with optimized newline tracking).
 enum IncomingBuffer {
     /// For advanced mode - uses length-prefix, no scanning needed.
-    Advanced(StreamBuffer),
+    Advanced(MessageBuffer),
     /// For JSON mode - tracks newline positions to avoid O(n²) scanning
     Json(JSONLineBuffer),
 }
@@ -97,13 +181,13 @@ enum IncomingBuffer {
 impl IncomingBuffer {
     fn init(mode: Mode) -> IncomingBuffer {
         match mode {
-            Mode::Advanced => IncomingBuffer::Advanced(StreamBuffer::default()),
+            Mode::Advanced => IncomingBuffer::Advanced(MessageBuffer::for_incoming()),
             Mode::Json => IncomingBuffer::Json(JSONLineBuffer::new(json::max_line_len())),
         }
     }
 }
 
-// deinit: StreamBuffer/JSONLineBuffer own their storage and Drop frees it.
+// deinit: MessageBuffer/JSONLineBuffer own their storage and Drop frees it.
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum IsInternal {
@@ -222,7 +306,6 @@ mod advanced {
         /// messages keep the version-1 wire format.
         SerializedMessageWithBuffers = 4,
     }
-    bun_core::impl_no_uninit!(IPCMessageType);
 
     impl IPCMessageType {
         fn tag_name(raw: u8) -> &'static str {
@@ -251,19 +334,23 @@ mod advanced {
         Ok(())
     }
 
+    /// The type, and the length of the body.
+    pub(super) fn read_header(data: &[u8]) -> Option<(u8, u32)> {
+        let &[message_type, len @ ..] = data.first_chunk::<HEADER_LENGTH>()?;
+        Some((message_type, u32::from_le_bytes(len)))
+    }
+
     pub(super) fn decode_ipc_message(
         data: &[u8],
         global: &JSGlobalObject,
     ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
-        let Some(&[message_type_raw, message_len @ ..]) = data.first_chunk::<HEADER_LENGTH>()
-        else {
+        let Some((message_type_raw, message_len)) = read_header(data) else {
             log!(
                 "Not enough bytes to decode IPC message header, have {} bytes",
                 data.len()
             );
             return Err(IPCDecodeError::NotEnoughBytes);
         };
-        let message_len = u32::from_le_bytes(message_len);
 
         log!(
             "Received IPC message type {} ({}) len {}",
@@ -332,7 +419,7 @@ mod advanced {
     }
 
     pub(super) fn serialize(
-        writer: &mut StreamBuffer,
+        writer: &mut MessageBuffer,
         global: &JSGlobalObject,
         value: JSValue,
         is_internal: IsInternal,
@@ -356,15 +443,16 @@ mod advanced {
             value.serialize(global, SerializeFor::AnotherProcess)
         })?;
 
-        let size: u32 = u32::try_from(serialized.len()).expect("int cast");
+        let size: u32 = u32::try_from(serialized.bytes().len()).expect("int cast");
 
         let payload_length: usize = size_of::<IPCMessageType>() + size_of::<u32>() + size as usize;
 
-        writer.ensure_unused_capacity(payload_length);
+        writer.may_hold_secret |= serialized.holds_secret();
+        writer.reserve(payload_length);
 
-        writer.write_type_as_bytes_assume_capacity(message_type);
-        writer.write_type_as_bytes_assume_capacity(size);
-        writer.write_assume_capacity(&serialized);
+        writer.write(&[message_type as u8]);
+        writer.write(&size.to_le_bytes());
+        writer.write(serialized.bytes());
 
         Ok(payload_length)
     }
@@ -478,7 +566,7 @@ mod json {
     }
 
     pub(super) fn serialize(
-        writer: &mut StreamBuffer,
+        writer: &mut MessageBuffer,
         global: &JSGlobalObject,
         value: JSValue,
         is_internal: IsInternal,
@@ -500,13 +588,13 @@ mod json {
             result_len += 1;
         }
 
-        writer.ensure_unused_capacity(result_len);
+        writer.reserve(result_len);
 
         if is_internal == IsInternal::Internal {
-            writer.write_assume_capacity(&[2]);
+            writer.write(&[2]);
         }
-        writer.write_assume_capacity(slice);
-        writer.write_assume_capacity(b"\n");
+        writer.write(slice);
+        writer.write(b"\n");
 
         Ok(result_len)
     }
@@ -548,7 +636,7 @@ pub(crate) fn get_version_packet(mode: Mode) -> &'static [u8] {
 /// Returns true if the value was written, false if it was not.
 pub(crate) fn serialize(
     mode: Mode,
-    writer: &mut StreamBuffer,
+    writer: &mut MessageBuffer,
     global: &JSGlobalObject,
     value: JSValue,
     is_internal: IsInternal,
@@ -783,7 +871,7 @@ fn broken_pipe_error(global: &JSGlobalObject) -> JSValue {
 pub(crate) struct SendHandle {
     // when a message has a handle, make sure it has a new SendHandle - so that if we retry sending it,
     // we only retry sending the message with the handle, not the original message.
-    pub(crate) data: StreamBuffer,
+    pub(crate) data: MessageBuffer,
     /// keep sending the handle until data is drained (assume it hasn't sent until data is fully drained)
     pub(crate) handle: Option<Handle>,
     pub(crate) callbacks: CallbackList,
@@ -1295,7 +1383,7 @@ impl SendQueue {
         global: &JSGlobalObject,
         callback: JSValue,
         handle: Option<Handle>,
-        payload: StreamBuffer,
+        payload: MessageBuffer,
     ) -> JsResult<()> {
         log!("SendQueue#startMessage");
         #[cfg(debug_assertions)]
@@ -1321,7 +1409,7 @@ impl SendQueue {
                 if callback.is_callable() {
                     last.callbacks.push(callback, global)?;
                 }
-                last.data.write(&payload.list);
+                last.data.append(&payload);
             } else {
                 queue.push_back(SendHandle {
                     data: payload,
@@ -1632,7 +1720,7 @@ impl SendQueue {
         if !bytes.is_empty() {
             self.queue.with_mut(|queue| {
                 queue.push_back(SendHandle {
-                    data: StreamBuffer::default(),
+                    data: MessageBuffer::default(),
                     handle: None,
                     callbacks: CallbackList::None,
                 });
@@ -1659,7 +1747,7 @@ impl SendQueue {
         log!("SendQueue#serializeAndSend");
         let indicate_backoff = self.waiting_for_ack.is_some() && !self.queue.get().is_empty();
         let mode = self.mode;
-        let mut payload = StreamBuffer::default();
+        let mut payload = MessageBuffer::default();
         let payload_length = match serialize(mode, &mut payload, global, value, is_internal) {
             Ok(n) => n,
             Err(_) => return SerializeAndSendResult::Failure,
@@ -2068,7 +2156,7 @@ fn handle_ipc_message(
                     get_nack_packet(send_queue.mode)
                 };
                 let mut handle = SendHandle {
-                    data: StreamBuffer::default(),
+                    data: MessageBuffer::default(),
                     handle: None,
                     callbacks: CallbackList::AckNack,
                 };
@@ -2139,7 +2227,7 @@ fn handle_ipc_message(
                         get_nack_packet(send_queue.mode)
                     };
                     let mut reply = SendHandle {
-                        data: StreamBuffer::default(),
+                        data: MessageBuffer::default(),
                         handle: None,
                         callbacks: CallbackList::AckNack,
                     };
@@ -2226,17 +2314,14 @@ fn decode_next_json(json_buf: &mut JSONLineBuffer, global: &JSGlobalObject) -> D
     }
 }
 
-fn decode_next_advanced(adv_buf: &mut StreamBuffer, global: &JSGlobalObject) -> DecodeStep {
+fn decode_next_advanced(adv_buf: &mut MessageBuffer, global: &JSGlobalObject) -> DecodeStep {
     match decode_ipc_message(Framing::Advanced, adv_buf.slice(), global) {
         Ok(r) => {
             adv_buf.cursor += r.bytes_consumed as usize;
             DecodeStep::Message(r)
         }
         Err(IPCDecodeError::NotEnoughBytes) => {
-            // copy the remaining bytes to the start of the buffer
-            adv_buf
-                .list
-                .drain_front(core::mem::take(&mut adv_buf.cursor));
+            adv_buf.compact();
             DecodeStep::Wait
         }
         Err(e) => DecodeStep::Fail(e),
@@ -2252,7 +2337,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
 
     // Advanced mode: uses length-prefix, no newline scanning needed.
     // Decode directly from the incoming chunk. Only a message that is split over reads is buffered.
-    if matches!(send_queue.incoming.get(), IncomingBuffer::Advanced(adv_buf) if adv_buf.is_empty())
+    if matches!(send_queue.incoming.get(), IncomingBuffer::Advanced(adv_buf) if adv_buf.slice().is_empty())
     {
         loop {
             match decode_ipc_message(Framing::Advanced, data, &global_this) {
@@ -2271,7 +2356,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     send_queue.incoming.with_mut(|inc| match inc {
         // Scans only the new data for a newline.
         IncomingBuffer::Json(json_buf) => json_buf.append(data),
-        IncomingBuffer::Advanced(adv_buf) => adv_buf.write(data),
+        IncomingBuffer::Advanced(adv_buf) => adv_buf.write_incoming(data),
     });
     loop {
         let step = send_queue.incoming.with_mut(|inc| match inc {

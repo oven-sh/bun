@@ -925,16 +925,6 @@ pub fn secure_zero(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Memory is typically not decommitted immediately when freed. Sensitive
-/// information kept in memory can be read until the OS decommits it or the
-/// allocator reuses it. Zero it before dropping.
-///
-/// Uses [`secure_zero`] so the zeroing cannot be elided by the optimizer.
-pub fn free_sensitive(mut slice: Box<[u8]>) {
-    secure_zero(&mut slice);
-    drop(slice);
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // IndexType — `packed struct(u32) { index: u31, is_overflow: bool = false }`
 // Bits 0..=30 = index, bit 31 = is_overflow.

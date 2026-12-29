@@ -147,6 +147,11 @@ struct CrossedSums final : JSC::WeakHandleOwner {
   }
 };
 INLINE CrossedSums& crossed_sums(void) { return *(BRIDGE.crossed_sums = BRIDGE.crossed_sums ?: new CrossedSums); }
+// Empty unless the engine still has what it has crossed as.
+OUTLINE JSValue crossed_sum_of(P rope) {
+  auto* known = has_crossed_sums() ? crossed_sums().find(rope) : nullptr;
+  return known && known->handle ? known->handle.get() : JSValue();
+}
 // Once all is marked.
 RARE void sweep_crossed_sums(Marker& m) {
   auto& sums = *BRIDGE.crossed_sums;

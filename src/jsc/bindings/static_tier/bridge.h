@@ -329,6 +329,7 @@ static u64 pages_of_program(void);
 RARE JSC::JSString* sum_for_engine(P);
 OUTLINE P sum_from_engine(JSC::JSString*);
 RARE void prepare_for_engine(P rope);
+OUTLINE JSValue crossed_sum_of(P rope);
 INLINE B has_crossed_sums(void) { return the_bridge && UNLIKELY(BRIDGE.crossed_sums); }
 RARE void sweep_crossed_sums(struct Marker&);
 RARE void release_crossed_sums(void), make_room_for_sums(void), make_room_for_flat(i64 coming);

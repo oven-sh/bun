@@ -80,6 +80,10 @@ describe.concurrent.skipIf(!hasTier)("a string of the program that crosses again
   );
 });
 
+test.concurrent.skipIf(!hasTier || isASAN)("the engine reads a sum again as fast as a flat string", () =>
+  compare("reads.cjs", "--without=inference"),
+);
+
 test.concurrent.skipIf(!hasTier)("a call with many long sums can collect between them", () =>
   compare("many-sums.cjs", "--without=inference --check", [], { BUN_STATIC_READS: "1", BUN_STATIC_STRESS: "0" }),
 );

@@ -323,6 +323,12 @@ pub mod api {
                     .map_or(0, |config| config.reject_unauthorized)
             }
 
+            pub(crate) fn has_ca(&self) -> bool {
+                self.0
+                    .as_ref()
+                    .is_some_and(|config| config.ca.is_some() || config.ca_file_name.is_some())
+            }
+
             /// `server_name` as SNI. `None` when unset or an IP literal, bracketed or not (RFC 6066 section 3).
             pub(crate) fn sni(&self) -> Option<&core::ffi::CStr> {
                 let name = self.server_name()?;

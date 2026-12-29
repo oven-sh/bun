@@ -13,7 +13,9 @@ use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
 use crate::shared::server_identity;
 use crate::shared::sql_data_cell::{RowShape, SQLDataCell};
-use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate, verifies_hostname};
+use crate::shared::start_tls::{
+    StartTlsError, handshake_error_to_js, start_tls, verifies_certificate, verifies_hostname,
+};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::OffsetByteList;
 use bun_core::fmt::ConnTimeoutKind;
@@ -866,7 +868,7 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             || (ssl_error.error_no != 0 && self.verifies_certificate())
             || !self.native_identity_hostname().is_none_or(name_matches)
         {
-            let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
+            let v = handshake_error_to_js(&ssl_error, &self.tls_config, &self.global_object);
             return self.fail_with_js_value(v);
         }
         if let Some(callback) = self.check_server_identity_callback() {

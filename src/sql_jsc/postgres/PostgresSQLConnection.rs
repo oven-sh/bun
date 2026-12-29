@@ -38,7 +38,9 @@ use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{self, ConnectionTimers, TimedConnection};
 use crate::shared::server_identity;
 use crate::shared::sql_data_cell::RowShape;
-use crate::shared::start_tls::{start_tls, verifies_certificate, verifies_hostname};
+use crate::shared::start_tls::{
+    handshake_error_to_js, start_tls, verifies_certificate, verifies_hostname,
+};
 use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::PostgresErrorOptions;
 use bun_sql::postgres::frontend;
@@ -533,7 +535,7 @@ impl PostgresSQLConnection {
         debug!("onHandshake: {} {}", success, ssl_error.error_no);
         // The server rejected us, whatever `rejectUnauthorized` says, or its chain does not verify.
         if success != 1 || (ssl_error.error_no != 0 && verifies_certificate(&self.tls_config)) {
-            let v = verify_error_to_js(&ssl_error, self.global());
+            let v = handshake_error_to_js(&ssl_error, &self.tls_config, self.global());
             self.fail_with_js_value(v);
             return;
         }

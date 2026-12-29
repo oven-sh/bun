@@ -471,7 +471,8 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
 describe.concurrent("a type that is stored as UTF-16", () => {
   test.each([
     ["import()", `(await import("./config.txt", { with: { type } })).default`],
-    ["require()", `require("./config.txt", { type })`],
+    // The AOT suites run this compiled too, where a literal path gets its loader at the build.
+    ["require()", `require(process.cwd() + "/config.txt", { type })`],
     // The statement gets the atom of its type, which is 8-bit although the property key has made it of the UTF-16 string.
     ["an import statement", `((globalThis.names = { [type]: 1 }), await import("./statement.js")).default`],
   ])("%s", async (_, expression) => {

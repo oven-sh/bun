@@ -18,8 +18,9 @@ use bun_threading::Guarded;
 use bun_webcrypto::{
     Algorithm, Attributes, Cipher, CipherParams, Curve, Derivation, DeriveParams, Details,
     Direction, Error, ErrorKind, Exported, ExportedJwk, Family, Format, GenerateParams, Generated,
-    Hash, ImportParams, ImportedJwk, Key, KeyData, KeyOps, KeyType, LengthParams, Result, Secret,
-    SignParams, Signing, Source, Stored, Usages, Verification, encode_base64url, key_wrap,
+    Hash, ImportParams, ImportedJwk, JwkString, Key, KeyData, KeyOps, KeyType, LengthParams,
+    Result, Secret, SignParams, Signing, Source, Stored, Usages, Verification, encode_base64url,
+    key_wrap,
 };
 
 // Arguments
@@ -178,7 +179,8 @@ fn web_key_of<T: Copy + Into<u16>>(
                 .into_iter()
                 .find(|it| spells(name, it.0))
                 .ok_or(ErrorKind::Type)?;
-            *member = Some(string(text.split_off(..number).ok_or(ErrorKind::Type)?)?);
+            let units = text.split_off(..number).ok_or(ErrorKind::Type)?;
+            *member = Some(JwkString::FromScript(string(units)?));
         }
     }
     Ok(key)

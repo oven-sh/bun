@@ -1624,27 +1624,29 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "recursion.h"
 #include "stops.h"
 INLINE B keeps_no_spare(u32 reason) { return reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST; }
-// So much of the latest stays resident. It grows by what was given back in vain: if its views soon die, the next buffer has to fault it in again.
+// So much of the latest stays resident. It grows by what was given back in vain: once its views die, the next buffer has to fault it in again.
 NO_ROOT u64 spared_spent_bytes;
 // After marking, the system takes back the pages of those that a view still keeps. Their addresses stay.
 RARE void sweep_spent_bytes(Marker& m) {
   SetForScope error(errno, errno);
-  auto now = MonotonicTime::now();
   u64 resident = 0, page = getpagesize();
   B spares = !keeps_no_spare(m.reason);
+  auto cell_of = [](SpentBytes& it) -> Address { return is_outside(it.start) ? outside->keeper_at(it.start) : P_R(it.start); };
   auto stays_listed = [&](SpentBytes& it) {
-    if (m.is_dead(is_outside(it.start) ? outside->keeper_at(it.start) : P_R(it.start))) return spared_spent_bytes += it.given_back_at ? it.size : 0, false;
-    if (it.given_back_at) return m.is_young() || now < it.given_back_at + 2_s;
+    if (m.is_dead(cell_of(it))) return spared_spent_bytes += it.is_given_back ? it.size : 0, false;
+    if (it.is_given_back) return true;
     if ((resident += it.size) <= spared_spent_bytes && spares) return true;
     // Within malloc, this thread may have the lock of the jobs.
     if (is_in_malloc || some_native_may_have({ (u8*)it.start, it.size })) return true;
     u64 from = ((u64)it.start + page - 1) & -page, to = ((u64)it.start + it.size) & -page;
     if (from < to) madvise((P)from, to - from, MADV_DONTNEED);
-    return it.given_back_at = now, spares;
+    return it.is_given_back = true, spares;
   };
-  for (SpentBytes** link = &spent_bytes; *link;)
-    if (stays_listed(**link)) link = &(*link)->next;
-    else delete std::exchange(*link, (*link)->next);
+  for (u32 n = 1 + !m.is_young(); n--;)
+    for (SpentBytes** link = &spent_bytes[n]; SpentBytes* it = *link;)
+      if (!stays_listed(*it)) *link = it->next, delete it;
+      else if (n || !it->is_given_back || !is_old(cell_of(*it))) link = &it->next;
+      else *link = it->next, it->next = std::exchange(spent_bytes[1], it);
 }
 RARE void sweep_patterns(Marker& m) {
   auto sweep = [&](auto& entry) {
@@ -1759,7 +1761,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
-  if (spent_bytes) sweep_spent_bytes(m);
+  if (spent_bytes[0] || spent_bytes[1]) sweep_spent_bytes(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
   if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();

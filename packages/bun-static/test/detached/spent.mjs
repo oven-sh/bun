@@ -2,7 +2,10 @@
 import { createHash, pbkdf2, scrypt } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { gzip } from "node:zlib";
+import { gunzipSync, gzip } from "node:zlib";
+
+// Or else Bun.gc would only collect the engine's objects in an open program.
+if (process.argv[9]) console.log(new WeakRef({}).deref());
 
 const [kept, live] = [[], []];
 let damaged = 0;
@@ -17,6 +20,20 @@ for (let n = 0; n < 300; n++) {
   for (const [bytes] of live) if (Buffer.from(bytes.buffer).includes(0)) damaged++;
 }
 console.log(damaged, kept.length);
+
+// Unlike the calls below, a stream neither copies its chunk nor keeps it attached.
+for (const offset of [0, 10_000]) {
+  const view = new Uint8Array(8 << 20).subarray(offset);
+  for (let n = 0, x = 1; n < view.length; n++) view[n] = ((x = (Math.imul(x, 1103515245) + 12345) | 0) >> 24) | 1;
+  const { readable, writable } = new CompressionStream("gzip");
+  const [writer, chunks] = [writable.getWriter(), Array.fromAsync(readable)];
+  await new Promise(setImmediate);
+  writer.write(view);
+  (view.buffer.transfer(0), Bun.gc(true), kept.push(view));
+  writer.close();
+  const bytes = gunzipSync(Buffer.concat(await chunks));
+  console.log(bytes.length, bytes.includes(0));
+}
 
 const path = `written-${process.pid}`;
 const CALLS = {

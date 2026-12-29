@@ -344,12 +344,41 @@ test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
   600_000,
 );
 
-test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
-  "transfer(0) gives back no memory that is in use, %s",
-  async flags => {
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) also leaves the pages to the next buffer if its views die after seconds, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `const latest = [];
+        let faults;
+        for (let round = 0; round < 4; round++) {
+          faults = process.resourceUsage().minorPageFault;
+          for (let n = 0; n < 500; n++) {
+            (latest[n] = new Uint8Array(1 << 18).fill(1)).buffer.transfer(0);
+            // A program that waits in the event loop is idle, and gives them all back.
+            Bun.sleepSync(8);
+          }
+        }
+        console.log(process.resourceUsage().minorPageFault - faults, latest.length);`,
+    });
+    await build(cwd, "main.mjs", flag);
+    // A round fills 32,000 pages.
+    expect(parseInt(await run(cwd, "./main"))).toBeLessThan(10_000);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier).each([
+  [PARTS, []],
+  [OPEN, []],
+  [`${PARTS} --check`, []],
+  // Only buffers outside the heap share their first and last pages.
+  [PARTS, ["BUN_STATIC_ACT_LARGE=1"]],
+] as [string, string[]][])(
+  "transfer(0) gives back no memory that is in use, %s %j",
+  async (flags, variables) => {
     using cwd = tempDir("bun-static-release", {});
-    const entry = join(import.meta.dir, "detached/spent.mjs");
-    await build(cwd, entry, ...flags.split(" "));
+    const [cli, entry] = ["../cli.ts", "detached/spent.mjs"].map(path => join(import.meta.dir, path));
+    await run(cwd, "env", ...variables, bunExe(), cli, entry, "-o", "main", ...flags.split(" "));
     expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), entry));
   },
   600_000,

@@ -46,9 +46,10 @@ struct Argument {
     std::string utf8() const;
 };
 using Arguments = std::span<const Argument>;
+// Whether one of them begins among those bytes.
 inline bool has(Arguments given, Bytes bytes)
 {
-    return std::ranges::any_of(given, [&](auto& x) { return x.bytes.data() == bytes.data(); });
+    return std::ranges::any_of(given, [&](auto& x) { return reinterpret_cast<uintptr_t>(x.bytes.data()) - reinterpret_cast<uintptr_t>(bytes.data()) < bytes.size(); });
 }
 
 // Bytes from another allocator, which would take long to copy. Nothing else has them.
@@ -250,6 +251,9 @@ inline bool isNearLimit(const Level& level) { return level.left < 2 * level.rese
 // See budget.h.
 extern "C" void mi_grant_credit(size_t) noexcept;
 extern "C" void mi_set_gate(void (*const*)(size_t)) noexcept;
+// See addresses.h.
+extern "C" void mi_set_on_failure(bool (*const*)(size_t, unsigned)) noexcept;
+extern "C" size_t mi_unmap_free_groups(bool onlyCounts) noexcept;
 inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
 // Other threads may let the process grow to this many bytes without asking.

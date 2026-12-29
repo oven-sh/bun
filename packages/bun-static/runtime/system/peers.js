@@ -317,5 +317,6 @@ class ServerWebSocket {
   }
 }
 asNativeClass(ServerWebSocket);
+$prelude.addUnexported("ServerWebSocket", ServerWebSocket.prototype);
 
 module.exports = { publish, readWebSocketOptions, upgrade };

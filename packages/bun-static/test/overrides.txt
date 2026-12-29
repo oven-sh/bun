@@ -306,6 +306,7 @@ unusualView open/parts.js prelude.js
 valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js
 warnOfLeak node.js open/events.js open/system.js
+warnOfPreloads loop.js open/system.js
 watchLeads open/parts.js prelude.js
 watchOf open/targets.js open/weak.js
 watchedEnvironment library.js open/host.js open/parts.js

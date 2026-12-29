@@ -136,7 +136,7 @@ function $checkOriginal(users, key) {
   const mayBeSentry = key === "Bun.serve" && "__SENTRY__" in globalThis;
   if (mayBeSentry && (isHost ? $prelude.engine("isProxy", f) : $prelude.partsOfProxy(f))) return;
   $prelude.printError(
-    `warn: the statically compiled ${users} do not call what has replaced ${key}. Build with "--without system" to make it apply\n`,
+    `warn: the statically compiled ${users} do not call what has replaced ${key}. Build with "--without system,inference" to make it apply\n`,
   );
 }
 /** See sharing.js. */

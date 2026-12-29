@@ -1286,7 +1286,7 @@ export class Lowering {
       if (v.captured || !v.refs.some(r => r.node.start >= this.snapshot.rest[0]?.start)) continue;
       this.move(this.reg(v), this.const(this.snapshot.global(v, this.snapshot.env).value));
     }
-    if (!this.snapshot.parts && this.snapshot.realm.__mentions.preloads) this.helper("warnOfPreloads");
+    if (!this.snapshot.parts) this.helper("warnOfPreloads");
     for (const f of this.snapshot.postponed.keys()) this.call(this.const(f), this.const(undefined), this.args([]));
     const ends = Array.from(this.snapshot.deadZones, ([v, flag]) => ({ type: "Declared", start: v.ready - 1, flag }));
     const statements = [...this.snapshot.rest, ...ends];

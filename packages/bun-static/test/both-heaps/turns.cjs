@@ -1,0 +1,194 @@
+// Takes a case. Nearly all that it makes is garbage, or has been dropped before the next step.
+function side() {
+  const kept = [];
+  const text = (megabytes, n = 0) => {
+    const made = String.fromCharCode(97 + (n % 26)).repeat(megabytes << 20);
+    return (made.indexOf("#"), made);
+  };
+  return {
+    text,
+    read: text => text.indexOf("#") + text.charCodeAt(text.length >> 1),
+    measure: text => text.length,
+    fill(count, megabytes) {
+      for (let n = 0; n < count; n++) kept.push(text(megabytes, n));
+      return kept.length;
+    },
+    list: n => new Array(6000).fill(n + 0.5),
+    bytes: () => new Uint8Array(2e6),
+    huge: () => new Uint8Array(2e9),
+    json: n => JSON.stringify([String(n).padEnd(60_000)]),
+    work: () => JSON.stringify(Array.from({ length: 5000 }, (_, n) => ({ n, key: "k" + n }))).length,
+    sum(count) {
+      let sum = "";
+      for (const piece = text(1); count--;) sum += piece;
+      return sum;
+    },
+    pair: n => n + text(10, n) + text(10, n + 1),
+    keep: text => kept.push(text),
+    at: n => kept[n],
+    isUniform: () => !/[^a]/.test(kept[0]),
+    drop: () => (kept.length = 0),
+  };
+}
+// The comment leaves the text to the engine.
+const [program, engine] = [side(), require("node:vm").runInThisContext("/* bun:jsc */ (" + side + ")()")];
+
+function timeOf(count, step) {
+  const start = process.cpuUsage();
+  for (let n = 0; n < count; n++) step(n);
+  return process.cpuUsage(start).user;
+}
+
+function overfill(kind) {
+  const results = [];
+  for (let round = 0; round < 2; round++) {
+    try {
+      for (let n = 0; ; n++) engine.keep(engine[kind](n));
+    } catch (error) {
+      engine.drop();
+      results.push(error.name, program.work() === engine.work());
+    }
+  }
+  return results;
+}
+
+// Fills the heap, and then drops a few texts.
+function fillHeap(bytes, dropped = 0) {
+  const texts = [];
+  program.keep(texts);
+  try {
+    for (;;) texts.push(bytes.latin1Slice());
+  } catch {}
+  texts.length -= dropped;
+}
+
+const cases = {
+  engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
+  programAfterEngine: () => [engine.fill(600, 1), engine.drop(), program.fill(1, 600)],
+  // With so much room, malloc reserves arenas.
+  arenas: () => [engine.fill(2000, 1), engine.drop(), program.fill(3, 600)],
+  sharedCells() {
+    for (let n = 0; n < 30; n++) engine.keep(program.text(20, n));
+    return [engine.drop(), program.fill(1, 600)];
+  },
+  garbage() {
+    let sum = program.fill(300, 1) + engine.fill(400, 1);
+    for (let n = 0; n < 200; n++) sum += engine.read(program.text(8, n).slice(1));
+    return [sum, program.drop(), engine.drop()];
+  },
+  // The tables for these grow where the heap has no pages left, while the new view has no root.
+  views() {
+    const back = new Array(20_000).fill(null);
+    for (let n = 0; n < back.length; n++) {
+      const array = new Uint32Array(4);
+      array[0] = n;
+      if (engine.keep(array) % 2000 === 0) (Bun.gc(true), Bun.gc(true));
+    }
+    const bytes = Buffer.alloc(2e6, "-");
+    try {
+      for (;;) program.keep(bytes.latin1Slice());
+    } catch {}
+    for (let n = 0; n < 16; n++) program.keep(bytes.latin1Slice(0, 100_000));
+    for (let n = 0; n < back.length; n++) back[n] = engine.at(n);
+    return [program.drop(), back.findIndex((array, n) => array[0] !== n)];
+  },
+  sameText() {
+    const peak = () => process.resourceUsage().maxRSS;
+    engine.fill(1, 40);
+    const before = peak();
+    for (let n = 0; n < 3; n++) program.keep(engine.at(0));
+    return [peak() - before < 60_000];
+  },
+  // These take about as long as ten full collections.
+  youngTexts(dropped) {
+    for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
+    const bytes = Buffer.alloc(2e6, "-");
+    fillHeap(bytes, dropped);
+    const full = timeOf(3, () => Bun.gc(true)) / 3;
+    const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
+    return [texts < 100 * full];
+  },
+  youngTextsWithRoom: () => cases.youngTexts(2),
+  engineAfterError: () => (fillHeap(Buffer.alloc(2e6, "-")), [engine.fill(18, 1)]),
+  refusedSizes() {
+    for (let n = 0; n < 3000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
+    let errors = 0;
+    const full = timeOf(3, () => Bun.gc(true)) / 3;
+    const refusals = timeOf(300, () => {
+      try {
+        engine.huge();
+      } catch {
+        errors++;
+      }
+    });
+    return [errors, refusals < 50 * full];
+  },
+  sumFitsOnce: () => [program.read(engine.sum(600))],
+  tooManySums() {
+    try {
+      for (let n = 0; ; n++) program.keep(engine.pair(n));
+    } catch (error) {
+      return (program.drop(), [error.name]);
+    }
+  },
+  ownSum() {
+    const sum = program.text(300, 0) + program.text(300, 1);
+    return [engine.measure(sum), sum.slice(0, 1) + sum.slice(-1)];
+  },
+  callAfterError() {
+    try {
+      for (;;) engine.fill(1, 1);
+    } catch {}
+    return [engine.drop(), engine.fill(20, 1)];
+  },
+  tooManyLists: () => overfill("list"),
+  tooManyBytes: () => overfill("bytes"),
+  tooManyTexts: () => overfill("json"),
+  sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
+  textFitsTwice: () => [program.read(engine.text(400))],
+  // The engine needs its own pages back, and there are no addresses for a third copy.
+  async textOutlivesTwin() {
+    const results = [engine.fill(1, 400), program.read(engine.at(0))];
+    for (let n = 0; n < 3; n++) (await new Promise(setImmediate), Bun.gc(true));
+    const isShared = / rw-s .*\/dev\/zero/.test(require("node:fs").readFileSync("/proc/self/maps", "latin1"));
+    return [...results, isShared, engine.isUniform()];
+  },
+  threads() {
+    const mapped = () => /VmData:\s*(\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "latin1"))[1];
+    const before = mapped();
+    for (let n = 0; n < 5; n++) Bun.gc(true);
+    return new Promise(resolve => setTimeout(() => resolve([mapped() - before < 8000]), 100));
+  },
+  // The strings are shelved between two jobs. The last one has the others evicted, and may not fit all the same.
+  async shelved() {
+    try {
+      for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve, program.fill(1, 300)));
+    } catch {}
+    return [program.drop(), program.fill(1, 10)];
+  },
+  objectsAfterEngine() {
+    const results = [engine.fill(600, 1), engine.drop()];
+    const lists = Array.from({ length: 80_000 }, (_, n) => new Array(1000).fill(n + 0.5));
+    return [...results, lists.every((list, n) => list[999] === n + 0.5)];
+  },
+  // Its copy takes half of what is left.
+  sameSlice() {
+    let sum = engine.read("a");
+    const slice = program.text(300).slice(1);
+    for (let n = 0; n < 100_000; n++) sum += engine.measure(slice);
+    return [sum];
+  },
+  tooMuch() {
+    const results = [];
+    for (const each of [program, engine, program, engine]) {
+      try {
+        each.fill(3, 400);
+      } catch (error) {
+        results.push(error.name);
+      }
+      results.push(each.drop(), program.fill(1, 10), engine.fill(1, 10));
+    }
+    return results;
+  },
+};
+Promise.resolve(cases[process.argv[2]]()).then(results => console.log(results.join()));

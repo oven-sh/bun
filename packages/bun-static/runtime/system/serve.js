@@ -489,6 +489,7 @@ function newClass(name) {
   Object.defineProperty(Server.prototype.publish, "length", { value: 3 });
   Object.defineProperty(Server.prototype[Symbol.dispose], "displayName", { value: "[Symbol.dispose]" });
   delete asNativeClass(Object.defineProperty(Server, "name", { value: name })).prototype.constructor;
+  $prelude.addUnexported(name, Server.prototype);
   return Server;
 }
 

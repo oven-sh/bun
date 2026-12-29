@@ -596,7 +596,7 @@ function serveObject(request, o, values) {
     case Op.ACCEPT:
       return acceptClasses(textOnly(name), textOnly(value));
     case Op.PAIR:
-      return name ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
+      return name || value ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
     case Op.IMPORTED:
       return values[3] ? settleImports(textOnly(name), textOnly(values[3])) : importedMembers(textOnly(name), value);
     case Op.IS_POLYFILL:

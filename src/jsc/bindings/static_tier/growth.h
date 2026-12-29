@@ -12,10 +12,14 @@ NO_ROOT struct {
 } growth;
 
 INLINE u64 last_heap_end(void) { return UNLIKELY(lean.is_on) ? growth.last_end : HEAP_END; }
+// No collection can do without its stack and a table of bits.
+static i64 needed_for_bits(void) { return (page_top - FIRST_PAGE - pages_in_gap) * PAGE / 64; }
+static i64 needed_to_collect(void) { return i64_max(needed_mark_stack() / 16 * 17 - mark_stack_size, 0) + needed_for_bits(); }
+// For the small allocations of the rest of the process, which cannot fail.
+constexpr i64 LEAST_LEFT = 8 << 20;
 // Each look leaves a part to the rest of the process, so the heap only takes all if it has to.
 RARE void look_at_limits(void) {
-  // No collection can do without its stack and a table of bits.
-  i64 needed = i64_max(needed_mark_stack() / 16 * 17 - mark_stack_size, 0) + (page_top - FIRST_PAGE - pages_in_gap) * PAGE / 64 + (8 << 20);
+  i64 needed = needed_to_collect() + LEAST_LEFT;
   i64 left = i64_max((growth.left = still_allowed().least()) - needed, 0);
   left -= i64_min(left / 2, 16 << 20);
   growth.share = (left - left / 16) & -HUGE_PAGE, growth.looked_at = MonotonicTime::now();
@@ -64,9 +68,20 @@ RARE void vacate_surplus(void) {
   i64 surplus = idle_bytes() - i64_max(allowance, 0) - (state.heap_end - vacant_bytes - HEAP) / 16;
   if (surplus > 4 << 20 && (look_unless_recent(10_ms), surplus > (i64)growth.left / 8)) vacate(surplus, false, surplus > (i64)growth.left);
 }
+using Natives::Memory::mi_unmap_free_groups;
+NO_ROOT i64 taken_from_malloc;
+// Those of malloc. It returns whether there were any.
+RARE B unmap_free_groups(void) {
+  u64 bytes = mi_unmap_free_groups(false);
+  return bytes && (taken_from_malloc += bytes, look_at_limits(), true);
+}
+// See addresses.h.
+RARE B gives_spare_piece(void);
 // For any other mapping. It does not collect.
 RARE B makes_room_beside_heap(u64 bytes) {
   if (bytes += 2 * HUGE_PAGE; 4 * bytes > growth.left ? look_at_limits() : look_unless_recent(10_ms), growth.left < bytes) vacate(bytes - growth.left, false);
+  if (growth.left < bytes) unmap_free_groups();
+  while (is_collecting && growth.left + 2 * HUGE_PAGE < bytes && gives_spare_piece()) look_at_limits();
   // The caller is about to take it, so the next one has to look again.
   if (bytes > 2 * HUGE_PAGE + growth.left / 16) growth.looked_at = {};
   return growth.left >= bytes;
@@ -77,6 +92,8 @@ RARE B suits_outside(u64 size, u64 step) {
   B is_needed = find_pages(size / PAGE + 1) * PAGE + size + (256 << 20) > HEAP_END;
   return (is_needed || state.heap_end - vacant_bytes + growth.share > HEAP_END + step) && makes_room_beside_heap(step + step / 64 + (16 << 20));
 }
+
+#include "addresses.h"
 
 static B fit_tables(u64 end) {
   NO_ROOT u64 fitted;
@@ -136,7 +153,7 @@ RARE B is_beyond_limit(u64 bytes, u64 margin) {
   if (!missing) return false;
   // Free pieces can make way, but not those that the cell takes itself.
   u64 wanted = missing + margin, gained = vacate(wanted, true, true, from, to);
-  return wanted > gained && wanted - gained > still_allowed().least();
+  return wanted > gained && wanted - gained > still_allowed().least() + mi_unmap_free_groups(true) + spare_room();
 }
 RARE B map_pages(u64 from, u64 to) {
   if (!may_grow_to(to)) return false;
@@ -152,9 +169,11 @@ RARE B map_pages(u64 from, u64 to) {
     }
     return grow_heap(to * PAGE);
   };
+  if (missing + LEAST_LEFT > growth.share) unmap_free_groups();
   if (2 * missing > growth.share) vacate(2 * missing - growth.share, false, true, from, to);
-  B is_mapped = map() || (vacate(UNLIMITED, false, true, from, to) && map());
-  look_at_limits();
+  B is_mapped = map() || (vacate(UNLIMITED, false, true, from, to) && map()) || (unmap_free_groups() && map());
+  while (!is_mapped && missing < still_allowed().least() + spare_room() && lends_spare_piece()) is_mapped = map();
+  look_at_limits(), review_room_of_heap();
   // The last collection may have counted on more.
   if (i64 excess = until_collection - ((i64)(growth.last_end - HEAP) - (i64)(state.used_pages * PAGE)) / 2; excess > 0) until_collection -= excess, allowance -= excess;
   return is_mapped;
@@ -174,5 +193,5 @@ RARE void start_growth(void) {
   for (u64* bits : { live_bits, older_bits, lone_bits }) add(bits, 8 * GRANULE);
   if (add(earlier_cards, CARD); HAS_PARTS) add(ripe_bits, 8 * GRANULE);
   if (!fit_tables(state.heap_end)) die("out of memory");
-  look_at_limits();
+  look_at_limits(), start_making_way();
 }

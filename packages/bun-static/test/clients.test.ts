@@ -1656,7 +1656,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
             const messages = stdout.match(/^.*(does not see|has replaced|was replaced).*$/gm);
             expect(messages, `${name} ${indices}`).not.toBeNull();
             for (const message of messages!)
-              expect(message).toEndWith('Build with "--without system" to make it apply');
+              expect(message).toEndWith('Build with "--without system,inference" to make it apply');
             expect(await remedied.compare(args)).toBe("stopped\n");
           }
       });
@@ -2391,7 +2391,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       for (const file of ["", "/loaded.cjs"])
         for (const form of ["function", "proxy", "sentry", "restored"]) {
           const isQuiet = form === "restored" || (form === "sentry" && key === "serve");
-          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system" to make it apply\n`;
+          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system,inference" to make it apply\n`;
           expect(await withWarnings(program, [file, key, form]), `${file} ${key} ${form}`).toBe(isQuiet ? "" : warning);
         }
   });
@@ -2500,6 +2500,80 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(["--without=inference", "--sealed --allow-code-from-disk"])(
+    "a hook of an unexported class warns, %s",
+    async flags => {
+      const isFromDisk = flags.includes("disk");
+      const uses = `const address = { hostname: "127.0.0.1", port: 0, socket: { data() {} } };
+      const pair = () => require("node:crypto").generateKeyPairSync("ed25519");
+      const makers = {
+        FileHandle: () => require("node:fs").promises.open("ca.pem"),
+        Subprocess: () => Bun.spawn(["true"]),
+        Listener: () => Bun.listen(address),
+        TCPSocket: () => Bun.connect({ ...address, port: Bun.listen(address).port }),
+        UDPSocket: () => Bun.udpSocket(address),
+        ServerWebSocket: () => new Promise(open => new WebSocket("ws://127.0.0.1:" +
+          Bun.serve({ ...address, fetch: (request, server) => void server.upgrade(request), websocket: { open, message() {} } }).port)),
+        SecretKeyObject: () => require("node:crypto").createSecretKey("a"),
+        PublicKeyObject: () => pair().publicKey,
+        PrivateKeyObject: () => pair().privateKey,
+      };
+      const steps = {
+        use: async (name, key) => (await makers[name]())[key](key === "export" ? { format: "jwk" } : undefined),
+        async hook(name, key) {
+          const prototype = Object.getPrototypeOf(steps.kept = await makers[name]()), method = prototype[key];
+          prototype[key] = function (x) { return method.call(this, x); };
+        },
+      };`;
+      const source = `${uses} const [, , , name, key, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? (${isFromDisk ? required : evaluated})[step.toLowerCase()])(name, key);
+      process.nextTick(process.exit);`;
+      using program = await built(source, flags.split(" "), {
+        "loaded.cjs": uses + "module.exports = steps;",
+      });
+      const members = `FileHandle.close Subprocess.kill Listener.stop TCPSocket.end UDPSocket.close ServerWebSocket.close
+      SecretKeyObject.export PublicKeyObject.export PrivateKeyObject.export`;
+      for (const [name, key] of members.split(/\s+/).map(member => member.split("."))) {
+        // Such a program only has the engine's.
+        if (isFromDisk && name === "UDPSocket") continue;
+        // The other code takes the steps in capitals.
+        const output = (order: string) =>
+          withWarnings(program, ["/loaded.cjs", name, key, ...order.split(" ")], { NODE_ENV: "production" });
+        expect(await output("use USE use")).toBe("");
+        expect(await output("hook use")).toBe("");
+        for (const order of ["hook USE", "USE hook USE"])
+          expect(await output(order)).toContain(`what the program has done to "${key}" of ${name}.prototype`);
+        for (const order of ["HOOK use", "use HOOK use"])
+          expect(await output(order)).toContain(`warn: ${name}.prototype.${key} was replaced by code outside`);
+      }
+    },
+  );
+
+  test("each tier can run its own copy of a patch of an unexported class", async () => {
+    const uses = `const open = () => require("node:fs").promises.open("data.txt"), handles = [];
+      const wrap = (p, first) => (p.readFile = async function (x) { return (await first(this).call(this, x)).toUpperCase(); });
+      const patches = {
+        mark: (p, f) => p.isPatched || ((p.isPatched = true), wrap(p, () => f)),
+        fixed: (p, f) => p[Symbol.for("mark")] || wrap(Object.defineProperty(p, Symbol.for("mark"), { value: 1 }), () => f),
+        alias: (p, f) => ((p[Symbol.for("first")] ??= f), wrap(p, o => o[Symbol.for("first")])),
+      };
+      const steps = {
+        open: async () => handles.unshift(await open()),
+        hook: async name => (await steps.open(), patches[name](Object.getPrototypeOf(handles[0]), handles[0].readFile)),
+        use: async () => (await steps.open(), console.log(await handles[0].readFile("utf8"))),
+      };`;
+    const source = `${uses} const [, , , name, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? ${required}[step.toLowerCase()])(name);
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], {
+      "loaded.cjs": uses + "module.exports = steps;",
+      "data.txt": "text",
+    });
+    for (const name of ["mark", "fixed", "alias"])
+      for (const order of ["hook HOOK", "HOOK hook", "OPEN hook HOOK", "open HOOK hook"])
+        expect(await program.compare(["/loaded.cjs", name, ...order.split(" "), "use", "USE"])).toBe("TEXT\nTEXT\n");
+  });
+
   test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
     const source = `const { spawnSync } = Bun;
       if (process.argv[2]) Bun.spawnSync = (...args) => spawnSync(...args);
@@ -2507,7 +2581,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     using program = await built(source, ["--without", "inference"]);
     expect(await withWarnings(program, [])).toBe("a\nb\n");
     expect(await withWarnings(program, ["1"])).toBe(
-      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system" to make it apply\na\nb\n',
+      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system,inference" to make it apply\na\nb\n',
     );
   });
 
@@ -2543,6 +2617,26 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
   });
 
+  test.each(["inference", "inference,system"])("a preload hooks the coders of text, without %s", async without => {
+    const source = `const { port1 } = new (require("node:worker_threads").MessageChannel)();
+      const [encoder, decoder] = [new TextEncoder(), new TextDecoder()];
+      console.log(decoder.decode(encoder.encode("text")));
+      port1.close(() => console.log("closed"));`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+      "preload.cjs": `for (const [{ prototype }, key] of [[TextEncoder, "encode"], [TextDecoder, "decode"]]) {
+        const method = prototype[key];
+        prototype[key] = function (x) { return console.log(key), method.call(this, x); };
+      }
+      // This one takes no callback yet.
+      const { close } = MessagePort.prototype;
+      MessagePort.prototype.close = function (...args) { return close.apply(this, args); };
+      require("node:fs");`,
+    });
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+      "encode\ndecode\ntext\nclosed\n",
+    );
+  });
+
   test("a server refuses an object of the engine that only inherits from Response", async () => {
     const source = `const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: ${required} });
       console.log((await fetch(server.url)).status);
@@ -2553,6 +2647,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, ["/loaded.cjs"])).toBe(
       "error: Expected a Response object, but received 'other'\n204\n",
     );
+  });
+
+  test.each(["system", "system,inference"])("hooks of headers and bodies apply without %s", async without => {
+    const source = `const [{ get }, { text }] = [Headers.prototype, Response.prototype];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => new Response(request.headers.get("user")) });
+      const ask = async () => console.log(await (await fetch(server.url, { headers: { user: "name" } })).text());
+      await ask();
+      Headers.prototype.get = function (name) { return get.call(this, name).toUpperCase(); };
+      Response.prototype.text = async function () { return await text.call(this) + "!"; };
+      await ask();
+      [Headers.prototype.get, Response.prototype.text] = [get, text];
+      await ask();
+      const { entries } = Headers.prototype;
+      Headers.prototype.entries = Headers.prototype[Symbol.iterator] = () => "hooked";
+      Headers.prototype[Symbol.iterator] = entries;
+      console.log(new Headers().entries());
+      server.stop(true);`;
+    using program = await built(source, ["--without", without]);
+    expect(await program.compare([])).toBe("name\nNAME!\nname\nhooked\n");
   });
 
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
@@ -2697,6 +2810,30 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
   });
 
+  test("the flag that a warning names makes a hook and a preload apply", async () => {
+    const source = `const { spawnSync } = Bun;
+      Bun.spawnSync = (...args) => (console.log("hook"), spawnSync(...args));
+      console.log(process.env.REMOVED);
+      require("node:child_process").spawnSync("true");`;
+    const [disk, files] = ["--allow-code-from-disk", { "preload.cjs": "delete process.env.REMOVED;" }];
+    using first = await built(source, [disk, "--without=inference"], files);
+    const [, flag] = (await withWarnings(first, [])).match(/Build with "(.*?)"/)!;
+    using second = await built(source, [disk, ...flag.split(" ")], files);
+    const variables = { REMOVED: "1", BUN_OPTIONS: "--preload ./preload.cjs" };
+    expect(await withWarnings(second, [], variables)).toBe("undefined\nhook\n");
+  });
+
+  test.each(["parts", "closed,parts", "system,inference"])(
+    "a program that takes no code from the disk warns of a preload, without %s",
+    async without => {
+      using program = await built(`console.log("main");`, ["--without", without], { "preload.cjs": "" });
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--allow-code-from-disk --without system,inference" to make it apply\nmain\n',
+      );
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--smol" })).toBe("main\n");
+    },
+  );
+
   test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
     using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
       "preload.cjs": "",
@@ -2704,7 +2841,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
     for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
       expect(await outputWith(option + "./preload.cjs")).toBe(
-        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without inference" to make it apply\nmain\n',
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without system,inference" to make it apply\nmain\n',
       );
     for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
       expect(await outputWith(options)).toBe("main\n");

@@ -241,7 +241,13 @@ fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mu
     // Memory for blocks was already waited for, but not memory for records.
     let outlast =
         || (meta::REFUSALS.get() != refusals).then(|| os::outlast_refusal(size, attempt))?;
-    (attempt().or_else(outlast)).map_or_else(|| out_of_memory(size), NonNull::as_ptr)
+    let with_help = || {
+        let helper = gate::ON_FAILURE.get()?;
+        let mut calls = (0..).take_while(|&earlier| helper(size, earlier));
+        calls.find_map(|_| attempt())
+    };
+    (attempt().or_else(outlast).or_else(with_help))
+        .map_or_else(|| out_of_memory(size), NonNull::as_ptr)
 }
 
 #[cold]

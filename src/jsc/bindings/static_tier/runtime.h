@@ -558,6 +558,7 @@ END_UNSANITIZED
 #include "twins.h"
 #include "targets.h"
 #include "common_text.h"
+#include "common_ropes.h"
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"

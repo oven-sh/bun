@@ -58,6 +58,9 @@ bool mi_on_thread_idle_start(void) BUN_MALLOC_NOEXCEPT;
 void mi_on_thread_idle_end(void) BUN_MALLOC_NOEXCEPT;
 void mi_grant_credit(size_t bytes) BUN_MALLOC_NOEXCEPT;
 void mi_set_gate(void (*const* keeper)(size_t)) BUN_MALLOC_NOEXCEPT;
+void mi_set_on_failure(bool (*const* helper)(size_t, unsigned)) BUN_MALLOC_NOEXCEPT;
+// Only on Linux.
+size_t mi_unmap_free_groups(bool only_counts) BUN_MALLOC_NOEXCEPT;
 bool mi_os_has_overcommit(void) BUN_MALLOC_NOEXCEPT;
 void mi_let_exclusive_arenas_fail(bool (*const* on_low_memory)(void)) BUN_MALLOC_NOEXCEPT;
 

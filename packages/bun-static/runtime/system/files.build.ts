@@ -38,7 +38,8 @@ export const patches: Area["patches"] = {
     ],
     [
       /private_symbols\.FileHandle = FileHandle;/,
-      `$& $prelude.showToEngine(FileHandle.prototype, "kFd", o => o[kFd]);`,
+      `$& $prelude.showToEngine(FileHandle.prototype, "kFd", o => o[kFd]);
+      $prelude.addUnexported("FileHandle", FileHandle.prototype);`,
     ],
     ["Bun.file(fd).writer()", `require("./files").appenderTo(fd)`],
     [/\$data: private_symbols\s*\};/, `};\nObject.defineProperty(exports, "$$data", { value: private_symbols });`],

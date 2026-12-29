@@ -141,8 +141,14 @@ function bridge(roots, units, open) {
    */
   const GLOBALS = "*";
   const isOfGlobals = ([root, ...steps]) =>
-    /^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) &&
+    (/^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) || isAlsoGlobal(root, steps)) &&
     steps.every(([how, key]) => how === "value" && (key === "prototype" || isCapital(key[0])));
+  /**
+   * The paths of these classes start at a module, but a preload has them without that.
+   * MessagePort cannot be among them, since its module wraps "close" when it loads.
+   */
+  const isAlsoGlobal = (root, [[, key] = []]) =>
+    root.startsWith("node:") && ["TextDecoder", "TextEncoder"].includes(key);
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
     const left = unnamed.get(mark);
@@ -310,7 +316,8 @@ function bridge(roots, units, open) {
     if (shared.has(path)) return shared.get(path);
     const [root, ...steps] = parse(path);
     // By now, a global may be the system library's version, which is asking for this one.
-    let o = firstValues.get(globalThis)?.get(root) ?? loaded(root, roots.get(root)());
+    let o = isInPreload && isAlsoGlobal(root, steps) ? globalThis : firstValues.get(globalThis)?.get(root);
+    o ??= loaded(root, roots.get(root)());
     // `process` only inherits from EventEmitter once that has been loaded.
     if (open && root === "process" && steps[0]?.[0] === "prototype" && steps[1]?.[0] === "prototype")
       require("node:events");
@@ -379,10 +386,19 @@ function bridge(roots, units, open) {
   /** The library has no use for the original of this method, so it is replaced in a built-in too. */
   function replaceToJSON(method, given) {
     if (typeof method !== "function") return;
-    const isBack = ownValue(replaceForStatic(method, "toJSON", given), "toJSON") === method;
-    if (isBack) replacements.delete(method);
+    const isBack = replaceLocked(method, "toJSON", given);
     if (method === dateToJSON) DATE_METHODS[0] = isBack ? method : null;
   }
+  /** Returns whether that puts back the original. */
+  function replaceLocked(method, key, given) {
+    const members = replaceForStatic(method, key, given);
+    const isBack = key => ownValue(members, key) === method;
+    // It may have two keys, as "entries" does.
+    if (Reflect.ownKeys(members).every(isBack)) replacements.delete(method);
+    return isBack(key);
+  }
+  /** The tags of locked prototypes whose instances are all the engine's, unless there is the system library. */
+  const LOCKED_INTERFACES = ["Blob", "CookieMap", "Headers", "Request", "Response"];
   const firstPrototypeOf = o =>
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
@@ -1585,22 +1601,43 @@ function bridge(roots, units, open) {
     if (Object(o) !== o || isProxy(o) || isWrapper(o) || (typeof o === "function" && !isOwnFunction(o))) return;
     // Its prototype stands for the library's.
     if (isInterface) return addPair(o, name, key, root);
-    for (const holder of [o, typeof o === "function" && ownValue(o, "prototype")]) {
-      if (!holder || places.has(holder)) continue;
-      // Other code has changed these before.
-      const changed = Reflect.ownKeys(holder).filter(key => {
-        const d = Reflect.getOwnPropertyDescriptor(holder, key);
-        const f = ownValue(d, "value") ?? ownValue(d, "get");
-        // Sealing alone has every member count as overwritten.
-        if (overwritten.get(holder)?.delete(key) && !Object.isSealed(holder)) return true;
-        return typeof f === "function" && !isOwnFunction(f) && !isStatic(f);
-      });
-      followPlace(holder, name, holder === o ? key : key + ".prototype", root);
-      const own = changed.length && request(Op.OWN_VERSION, process, ...places.get(holder));
-      for (const key of own && own !== holder ? changed : [])
-        tellChange(holder, key, Object.hasOwn(own, key) ? Former.DATA : Former.ABSENT, undefined);
-    }
+    followLate(o, name, key, root);
+    if (typeof o === "function") followLate(ownValue(o, "prototype"), name, key + ".prototype", root);
   }
+  function followLate(holder, ...place) {
+    if (!holder || places.has(holder)) return;
+    // Other code has changed these before.
+    const changed = Reflect.ownKeys(holder).filter(key => {
+      const d = Reflect.getOwnPropertyDescriptor(holder, key);
+      const f = ownValue(d, "value") ?? ownValue(d, "get");
+      // Sealing alone has every member count as overwritten.
+      if (overwritten.get(holder)?.delete(key) && !Object.isSealed(holder)) return true;
+      if (typeof f !== "function" || isOwnFunction(f) || isStatic(f)) return false;
+      return !/^(async|class) [^{]*\{ \[native code\] \}$/.test(textOfFunction(f));
+    });
+    followPlace(holder, ...place);
+    const own = changed.length && request(Op.OWN_VERSION, process, ...place);
+    for (const key of own && own !== holder ? changed : [])
+      tellChange(holder, key, Object.hasOwn(own, key) ? Former.DATA : Former.ABSENT, undefined);
+  }
+  /** The engine's node:fs/promises once other code has it, and whether the system library has loaded its own. */
+  let filePromises, hasFileHandles;
+  /**
+   * For a class of UNEXPORTED in open/system.js. Its place has no name, and only leads to warnings.
+   * No member is passed on, since each tier may run its own copy of a patch.
+   */
+  function followUnexported(name) {
+    if (name === "FileHandle" && ((hasFileHandles = true), !filePromises)) return;
+    followLate(binding.unexportedPrototype(name, filePromises), "", name + ".prototype", undefined);
+  }
+  function warnOfUnexported(o, key, former) {
+    if (former === Former.ABSENT && !(key in Object(Reflect.getPrototypeOf(o))))
+      entryOf(additions, o, new Set()).add(key);
+    const name = `${places.get(o)[1]}.${String(key)}`;
+    if (!additions.get(o)?.has(key) && (!isQuiet() || remedyFor(name))) warnOnce(textOfReplaced(name));
+  }
+  const textOfReplaced = name =>
+    `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
   /** It saves static code two requests for each of them. */
   function listOfMembers(id) {
     const [o] = pairs[id];
@@ -1618,9 +1655,11 @@ function bridge(roots, units, open) {
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
   const isQuiet = () => ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings");
-  /** Without the system library, there is only one copy of the network's modules. */
+  /** Without the system library, there is only one copy of the network's modules. With inference, a preload would still be missed. */
   const remedyFor = owner =>
-    /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
+    /^(node:(net|tls|https?|_http_agent)|Listener|(TCP|UDP|ServerWeb)Socket)\b/.test(owner)
+      ? '. Build with "--without system,inference" to make it apply'
+      : "";
   function warnOfMissed(key, owner) {
     // Warnings are mostly turned off for the sake of deprecations, and a missed hook of the network may be a check of access.
     if (isQuiet() && (!remedyFor(owner) || /STATUS_CODES|METHODS/.test(owner + String(key)))) return;
@@ -1693,6 +1732,7 @@ function bridge(roots, units, open) {
     const held = d?.[field];
     const [own, isInherited] = unpatched.get(held) ?? [held, holder !== o];
     const value = given && ownValue(given, "value");
+    if (!name && (typeof own !== "function" || additions.get(o)?.has(key))) return;
     if (!d || additions.get(o)?.has(key)) {
       // Such a function takes the library's instances only.
       const isLacked = !!given && kind !== Member.CHANGED && path.endsWith(".prototype");
@@ -1735,6 +1775,7 @@ function bridge(roots, units, open) {
       /^(_|(open|write|assignSocket|addRequest|createConnection|createSocket)$)/.test(String(key))
     )
       return missChange(o, key, given, owner, IMPLICIT_SIGNS);
+    if (!name && isInherited) return missChange(o, key, given, owner, IMPLICIT_SIGNS);
     if (path === "Assert.prototype") return missChange(o, key, given, owner);
     // These are compared by identity.
     if (typeof own !== "function" || isClassName(String(key)) || key === "constructor")
@@ -1935,6 +1976,7 @@ function bridge(roots, units, open) {
     }
     follow(module, "");
     if (name === "node:vm") expectScripts();
+    if (name === "node:fs/promises" && ((filePromises ??= module), hasFileHandles)) followUnexported("FileHandle");
     if (name === "node:os") for (const key of ["signals", "errno"]) follow(module.constants?.[key], "constants." + key);
     if (name === "node:util")
       for (const key of ["defaultOptions", "styles", "colors"]) follow(module.inspect?.[key], "inspect." + key);
@@ -2187,6 +2229,7 @@ function bridge(roots, units, open) {
       if (former !== Former.ABSENT || !isAlias(o, key, d?.value)) return;
       how |= Change.IS_ALIAS;
     }
+    if (places.get(o)?.[0] === "") return warnOfUnexported(o, key, former);
     const earlier = entryOf(overwritten, o, new Map());
     const first = earlier.get(key);
     if (former === Former.DATA && isOwnFunction(old)) entryOf(entryOf(firstValues, o, new Map()), key, old);
@@ -2231,7 +2274,7 @@ function bridge(roots, units, open) {
       ((first ?? former) !== Former.ABSENT || inheritsOwnMethod(o, key))
     ) {
       const name = [place[0], place[1], String(key)].join(".");
-      const text = `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
+      const text = textOfReplaced(name);
       if (first === undefined) isQuiet() && remedyFor(name) ? warnOnce(text) : process.emitWarning(text);
       return void entryOf(earlier, key, former);
     }
@@ -3587,6 +3630,7 @@ function bridge(roots, units, open) {
       takeMember: withoutSearch(takeMember),
       listOfMembers,
       followVersion: withoutSearch(followVersion),
+      followUnexported: withoutSearch(followUnexported),
       isInPair: withoutSearch((id, key) => key in pairs[id][0]),
       hasInPair(id, key, value) {
         const [o, , path] = pairs[id];
@@ -3910,7 +3954,11 @@ function bridge(roots, units, open) {
         return (Reflect.set(o, key, orDefaultHook(o, key, value)), forgetChange(o, key), true);
       },
       change(o, key, given, old, isOfInterface) {
+        const method =
+          !isOfInterface && LOCKED_INTERFACES.includes(ownValue(o, Symbol.toStringTag)) && ownValue(o, key);
         withoutSearch(isOfInterface ? OPERATIONS.changeInterface : OPERATIONS.changeMember)(o, key, given, old);
+        if (typeof method === "function" && key !== "constructor" && ownValue(o, key) === method)
+          replaceLocked(method, key, given);
       },
       changeMember(o, key, given, old, isOfLibrary) {
         if (key === "constructor") changeConstructor(o, given);

@@ -604,6 +604,7 @@ public:
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
     for (auto& entry : BRIDGE.long_strings) need(!entry.string || cell_with((V)entry.string), "the bridge remembers a free cell", (V)entry.string);
+    for (auto& key : BRIDGE.long_keys) need(!key.string || cell_with((V)key.string), "the bridge remembers a free key", (V)key.string);
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }

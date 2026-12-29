@@ -531,7 +531,7 @@ OUTLINE B collect_jointly(u32 extent, u32 reason) {
   // No cache keeps anything through a full one.
   if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) {
     for (auto& member : BRIDGE.members) member = {};
-    if (extent & SWEEPING) for (auto& entry : BRIDGE.long_strings) forget_long(entry);
+    if (extent & SWEEPING && !BRIDGE.keeps_long_strings) for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   }
   // In a small heap, most entries would be old before they are looked at.
   B is_full = extent & OLD_IN_PROGRAM || (STRESSING || program.inspects ? !(collections % 5) : full_work < 2 << 20 && state.used_pages < (8 << 20) / PAGE);

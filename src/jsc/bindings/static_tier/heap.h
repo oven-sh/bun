@@ -470,6 +470,8 @@ OUTLINE void shorten_first_credit(void);
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale() || feigns_pressure)) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
+// Since a long key was last copied. See "long_without_copy" in bridge.h.
+NO_ROOT u64 pages_since_key;
 // Under a limit, there is no telling whether the heap can be extended.
 INLINE u64 sure_page_limit(void) { return lean.is_on ? page_limit() : last_page_limit(); }
 // It only counts on what is behind all that has been in use.
@@ -497,7 +499,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
   }
   state.pages[head].count = to - head;
-  state.used_pages += to - from, pages_since_rest += to - from;
+  state.used_pages += to - from, pages_since_rest += to - from, pages_since_key += to - from;
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak(fresh / PAGE);
   if (to <= page_top) return note_room();
@@ -540,10 +542,19 @@ INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !cou
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B extends_instead(u64 bytes);
+// The next collection is of that kind once this many bytes are marked.
+static i64 full_at = -1, complete_at = 64 << 20;
+// See addresses.h.
+RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes);
+OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
+// Whether the long keys that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
+NO_ROOT B do_keys_stay;
 RARE B makes_room(u64 bytes) {
   if (lean.is_on) look_at_limits();
+  if (do_keys_stay && lacks_pages_for(bytes + ROOM_FOR_ERROR)) do_keys_stay = false;
   auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits());
+  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits()) ||
+    (lean.is_on && (gets_pages_from_malloc(bytes) || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }

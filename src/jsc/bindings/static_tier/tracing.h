@@ -1278,14 +1278,21 @@ static void mark_bridge(auto& m) {
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
   for (auto& member : BRIDGE.members) m.mark(member.handle);
   for (auto& entry : BRIDGE.long_strings) if (entry.has_returned && entry.is_used_by_engine()) m.mark(P_V(entry.string));
+  if (do_keys_stay && !is_pressed) for (auto& key : BRIDGE.long_keys) if (key.is_copied_often()) m.mark(P_V(key.string));
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }
 // An entry has a string twice, of any size, so each lasts no longer than its own side uses it.
 // Foreign code that calls malloc may be in the middle of changing the table of atoms, and then the engine's text has to wait.
 static void sweep_long_strings(Marker& m) {
+  do_keys_stay = false;
+  for (auto& key : BRIDGE.long_keys) {
+    if (key.string && (m.reason & SHELVING || m.is_dead(P_V(key.string)))) key.string = nullptr;
+    if (key.string) m.pin(P_V(key.string));
+  }
   for (auto& entry : BRIDGE.long_strings) {
-    auto& [string, text, has_returned] = entry;
+    P& string = entry.string;
+    String& text = entry.text;
     // A text that shares the characters keeps the string. There is none amid "forget_long", which may call malloc.
     if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && text.impl()->hasOneRef()))) string = nullptr;
     if (string) m.pin(P_V(string));
@@ -1602,8 +1609,6 @@ RARE void count_outside(Usage& usage, i64 newcomers) {
   usage.live += marked_outside, usage.used += marked_outside, usage.newcomers += newcomers;
 }
 
-// The next collection is of that kind once this many bytes are marked.
-static i64 full_at = -1, complete_at = 64 << 20;
 // Of the last full collection, and what may still be spent on those for "settle" before one of them is full.
 static i64 full_work, settling_work;
 // What a large program makes while it starts mostly stays. The collections of the build are not timed.
@@ -1616,6 +1621,31 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "upper.h"
 #include "recursion.h"
 #include "stops.h"
+INLINE B keeps_no_spare(u32 reason) { return reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST; }
+// So much of the latest stays resident. It grows by what was given back in vain: once its views die, the next buffer has to fault it in again.
+NO_ROOT u64 spared_spent_bytes;
+// After marking, the system takes back the pages of those that a view still keeps. Their addresses stay.
+RARE void sweep_spent_bytes(Marker& m) {
+  SetForScope error(errno, errno);
+  u64 resident = 0, page = getpagesize();
+  B spares = !keeps_no_spare(m.reason);
+  auto cell_of = [](SpentBytes& it) -> Address { return is_outside(it.start) ? outside->keeper_at(it.start) : P_R(it.start); };
+  auto stays_listed = [&](SpentBytes& it) {
+    if (m.is_dead(cell_of(it))) return spared_spent_bytes += it.is_given_back ? it.size : 0, false;
+    if (it.is_given_back) return true;
+    if ((resident += it.size) <= spared_spent_bytes && spares) return true;
+    // Within malloc, this thread may have the lock of the jobs.
+    if (is_in_malloc || some_native_may_have({ (u8*)it.start, it.size })) return true;
+    u64 from = ((u64)it.start + page - 1) & -page, to = ((u64)it.start + it.size) & -page;
+    if (from < to) madvise((P)from, to - from, MADV_DONTNEED);
+    return it.is_given_back = true, spares;
+  };
+  for (u32 n = 1 + !m.is_young(); n--;)
+    for (SpentBytes** link = &spent_bytes[n]; SpentBytes* it = *link;)
+      if (!stays_listed(*it)) *link = it->next, delete it;
+      else if (n || !it->is_given_back || !is_old(cell_of(*it))) link = &it->next;
+      else *link = it->next, it->next = std::exchange(spent_bytes[1], it);
+}
 RARE void sweep_patterns(Marker& m) {
   auto sweep = [&](auto& entry) {
     if (!entry.pattern) return;
@@ -1707,6 +1737,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
   if (the_bridge) sweep_long_strings(m);
+  if (has_crossed_sums()) sweep_crossed_sums(m);
   if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};
@@ -1729,6 +1760,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
+  if (spent_bytes[0] || spent_bytes[1]) sweep_spent_bytes(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
   if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
@@ -1756,7 +1788,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release(!(reason & (TIGHTLY | MOVING | ON_REQUEST)));
-  if (reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST) stop_refilling();
+  if (keeps_no_spare(reason)) stop_refilling();
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();
@@ -1812,6 +1844,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
     collection_stage = AFTER_COLLECTION;
     if (!may_repeat || !has_cleared_pieces) break;
   }
+  if (has_crossed_sums()) release_crossed_sums();
   if (STRESSING && was_pressed && !was_full && !is_marking_long()) die("memory is short, and a young collection is all that is done about it");
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
   if (UNLIKELY(was_pressed) && is_pressed) {
@@ -1897,13 +1930,18 @@ static void collect_for_bulk(i64 bytes) {
   if (young_bulk + marked_bulk > bulk_budget() || until_collection < 0 || (old_bytes() > full_at && bytes > headroom / 4 && !grace))
     collect(AMID_OBJECT), runs_after_bulk = 0;
 }
+RARE void collect_for_lack_of(i64 bytes) {
+  if (lean.is_on && gets_pages_from_young(bytes)) return;
+  if (collect(AMID_OBJECT | FULLY); lean.is_on && lacks_pages_for(bytes)) gets_pages_from_malloc(bytes);
+}
 // Before a large allocation. Next to filling a very large one, a full collection costs little.
 OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
   if (may_be_unmapped(page_top * PAGE + bytes) && bytes >= 1 << 20 && lean.is_on) look_at_limits();
+  if (UNLIKELY(lean.is_on)) review_room_before_cell(bytes);
   large_since_shortage += bytes;
-  UNLIKELY(lacks_pages_for(bytes)) && !extends_instead(bytes) ? collect(AMID_OBJECT | FULLY) : pace_large_cell(bytes);
+  UNLIKELY(lacks_pages_for(bytes)) && !extends_instead(bytes) ? collect_for_lack_of(bytes) : pace_large_cell(bytes);
 }
 OUTLINE void pace_large_cell(i64 bytes) {
   if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);

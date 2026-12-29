@@ -629,3 +629,86 @@ fn the_keeper_of_the_gate_is_called_before_the_credit_is_exceeded() {
         }
     });
 }
+
+#[cfg(not(bun_hardened_malloc))]
+mod unmapping {
+    use core::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    const GROUP: usize = 4 * MIB;
+
+    unsafe extern "C" {
+        safe fn mi_set_on_failure(helper: &'static extern "C" fn(usize, u32) -> bool);
+        safe fn mi_unmap_free_groups(only_counts: bool) -> usize;
+    }
+
+    /// Returns whether the page was free.
+    fn map_page_at(address: usize) -> bool {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED_NOREPLACE;
+        // SAFETY: it replaces nothing.
+        unsafe { libc::mmap(at(address), 1, libc::PROT_NONE, flags, -1, 0).addr() == address }
+    }
+
+    #[test]
+    fn free_groups_are_unmapped_and_mapped_again() {
+        in_own_process(|| {
+            let blocks = allocate(200, MIB);
+            let address = blocks[100].next_multiple_of(GROUP);
+            free(&blocks[1..]);
+            let bytes = mi_unmap_free_groups(true);
+            assert!(bytes > 100 * MIB && !map_page_at(address));
+            assert!(mi_unmap_free_groups(false) > 100 * MIB);
+            assert_eq!(mi_unmap_free_groups(true), 0);
+            assert!(map_page_at(address));
+            assert!(mi_is_in_heap_region(at(blocks[0])) && !mi_is_in_heap_region(at(address)));
+
+            let again = allocate(200, MIB);
+            assert!(again.iter().any(|it| it / GROUP == blocks[50] / GROUP));
+            assert!(again.iter().all(|it| it / GROUP != address / GROUP));
+            assert!(!mi_is_in_heap_region(at(address)));
+            free(&again);
+        });
+    }
+
+    #[test]
+    fn blocks_of_other_threads_are_left_alone() {
+        in_own_process(|| {
+            let work = |seed: usize| {
+                for round in 0..500 {
+                    let size = (seed + round * 7919) % 400 * 50_000 + 64;
+                    let p = mi_zalloc(size).cast::<u8>();
+                    let bytes = || (0..size).step_by(64 * KIB).map(|it| p.wrapping_add(it));
+                    // SAFETY: these bytes are in the block.
+                    assert!(bytes().all(|it| unsafe { it.replace(seed as u8) } == 0));
+                    mi_unmap_free_groups(false);
+                    assert!(mi_is_in_heap_region(p.cast()));
+                    // SAFETY: as above.
+                    assert!(bytes().all(|it| unsafe { it.read() } == seed as u8));
+                    free(&[p.expose_provenance()]);
+                }
+            };
+            thread::scope(|scope| (1..=8).for_each(|seed| _ = scope.spawn(move || work(seed))));
+        });
+    }
+
+    #[test]
+    fn a_failed_allocation_is_tried_for_as_long_as_the_helper_wants() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn helper(size: usize, earlier: u32) -> bool {
+            CALLS.fetch_add(1, Relaxed);
+            if earlier == 1 && size == 4096 * MIB {
+                set_data_limit(8 << 30);
+            }
+            earlier < 4
+        }
+        in_own_process(|| {
+            mi_set_on_failure(&(helper as extern "C" fn(usize, u32) -> bool));
+            set_data_limit(3 << 30);
+            assert!(!mi_malloc(MIB).is_null() && mi_malloc(5000 * MIB).is_null());
+            assert_eq!(CALLS.swap(0, Relaxed), 5);
+            assert!(!mi_malloc(4096 * MIB).is_null());
+            assert_eq!(CALLS.load(Relaxed), 2);
+        });
+    }
+}

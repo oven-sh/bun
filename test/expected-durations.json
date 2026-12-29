@@ -6399,6 +6399,10 @@
     "windows": 1300,
     "windows-aarch64": 1200
   },
+  "aot/named-imports-of-native-modules.test.ts": {
+    "default": 18000,
+    "asan": 72000
+  },
   "aot/names-from-run-time-in-a-trimmed-executable.test.ts": {
     "default": 2500,
     "asan": 330,

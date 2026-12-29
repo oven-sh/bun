@@ -420,9 +420,9 @@ inline std::pair<JSC::JSValue, JSC::JSValue> JSStreamsRuntime::readManyResult(JS
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue done = result->get(globalObject, vm.propertyNames->done);
+    JSC::JSValue done = result->get(globalObject, JSC::Identifiers::doneAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    JSC::JSValue value = result->get(globalObject, vm.propertyNames->value);
+    JSC::JSValue value = result->get(globalObject, JSC::Identifiers::valueAtom());
     RETURN_IF_EXCEPTION(scope, {});
     return { done, value };
 }

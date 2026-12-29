@@ -2936,7 +2936,12 @@ impl<'a> HTTPClient<'a> {
             return self.close_and_fail::<IS_SSL>(crate::Error::RequestBodyLengthMismatch, socket);
         }
         stream.ended = message == http_thread::WriteMessageType::End;
-        self.flush_stream::<IS_SSL>(socket, None)
+        let sent_len = self.state.request_sent_len;
+        self.flush_stream::<IS_SSL>(socket, None)?;
+        if self.state.request_sent_len != sent_len && !self.state.flags.receive_paused {
+            self.set_timeout(&socket);
+        }
+        Continue(())
     }
 
     /// [`Self::write_to_stream_using_buffer`] through a tunnel.
@@ -3114,10 +3119,13 @@ impl<'a> HTTPClient<'a> {
             }
         }
 
-        if let Some(proxy) = &self.proxy_tunnel
-            && let Err(TunnelClosed) = proxy.on_writable(socket.into(), lent_wrapper)
-        {
-            return self.on_proxy_tunnel_close(TransportEnd::Failed, socket);
+        if let Some(proxy) = &self.proxy_tunnel {
+            let Ok(sent_more) = proxy.on_writable(socket.into(), lent_wrapper) else {
+                return self.on_proxy_tunnel_close(TransportEnd::Failed, socket);
+            };
+            if sent_more && !self.state.flags.receive_paused {
+                self.set_timeout(&socket);
+            }
         }
 
         // Parked until the JS `checkServerIdentity` callback approves the peer

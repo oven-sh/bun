@@ -2114,8 +2114,10 @@ impl<'a, 's> Evaluator<'a, 's> {
     }
 
     fn call_static_of_object(&mut self, name: &[u8], args: &[Value]) -> Value {
-        if name == b"create" && args.len() == 1 {
-            let parent = match &args[0] {
+        if name == b"create"
+            && let [prototype] = args
+        {
+            let parent = match prototype {
                 Value::Object(id) => Some(*id),
                 Value::Null => None,
                 _ => return Value::Unknown,
@@ -2154,8 +2156,8 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn call_string_method(&mut self, text: &Rc<[u8]>, name: &[u8], args: &[Value]) -> Value {
         match name {
             b"replace" | b"replaceAll" => self.replace(text, name == b"replaceAll", args),
-            b"split" if args.len() == 1 => {
-                let parts = match &args[0] {
+            b"split" if let [argument] = args => {
+                let parts = match argument {
                     Value::String(separator) => strings::split(text, separator),
                     Value::Pattern(pattern) => strings::split(text, &pattern.literal),
                     Value::Matcher(it) if **it == Matcher::Blanks => strings::split_at_blanks(text),
@@ -2332,11 +2334,11 @@ impl<'a, 's> Evaluator<'a, 's> {
                     _ => Value::Unknown,
                 }
             }
-            b"reduce" if args.len() == 2 => {
-                let Value::Function(function, around) = args[0] else {
+            b"reduce" if let [reducer, initial] = args => {
+                let Value::Function(function, around) = *reducer else {
                     return Value::Unknown;
                 };
-                let mut sum = args[1].clone();
+                let mut sum = initial.clone();
                 for (index, element) in elements.iter().enumerate() {
                     let args = [
                         sum,

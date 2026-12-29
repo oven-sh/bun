@@ -764,6 +764,23 @@ describe("bundler", () => {
     ],
   });
 
+  itBundled("splitting/CrossChunkNameIsNotThen", {
+    files: {
+      "/entry.js": `import('./page.js').then(() => more()).then(() => console.log('done'))`,
+      "/page.js": /* js */ `
+        import { andThen } from './util.js'
+        andThen(Promise.resolve('page'), console.log)
+        globalThis.more = () => import('./inner.js')
+      `,
+      "/inner.js": `import { andThen } from './util.js'; andThen(Promise.resolve('inner'), console.log)`,
+      "/util.js": `function then(p, f) { return p.then(f) }; export { then as andThen }`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "page\ninner\ndone" },
+  });
+
   // Direct eval keeps every name in its scope chain as written — including a
   // CommonJS-wrapped file's top level — so the bundle-wide namer must route
   // around those names, and the shared bindings such a file declares fall
@@ -1799,6 +1816,24 @@ describe("bundler", () => {
     outdir: "/out",
     format: "esm",
     run: { file: "/out/entry.js", stdout: "2 22\n22" },
+  });
+
+  itBundled("splitting/EntryChunksWithoutPartsGetTheirOwnHash", {
+    files: {
+      "/entry.js": /* js */ `
+        import './p1.js'; import './p2.js'; import './p3.js'
+        export const reload = () => [import('./p1.js'), import('./p2.js'), import('./p3.js')]
+        Promise.all(reload()).then(all => console.log(all.length))
+      `,
+      "/p1.js": `console.log('p1'); export {}`,
+      "/p2.js": `console.log('p2'); export {}`,
+      "/p3.js": `console.log('p3'); export {}`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    chunkNaming: "chunk-[hash].[ext]",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "p1\np2\np3\n3" },
   });
 
   // Ported from Rolldown's tree_shaking/unused_dynamic_imported_chunk.
@@ -3965,6 +4000,38 @@ describe("bundler", () => {
     run: { file: "/out/main.js", stdout: "side effect\n19.0.0 rendered" },
   });
 
+  for (const [name, load, rest, stdout] of [
+    ["Namespace", "require", `export default "default";`, "true default c"],
+    [
+      "ModuleExports",
+      "require",
+      `const own = { default: "own" }; export { own as "module.exports" };`,
+      "undefined own undefined",
+    ],
+    ["Cycle", "require", `import back from "./back.cjs"; export default back;`, "true object c"],
+    ["CycleBehindImport", "await import", `import back from "./back.cjs"; export default back;`, "undefined object c"],
+    ["CycleBeforeItRuns", "await import", `export { own as default } from "./early.mjs";`, "undefined object c"],
+  ]) {
+    itBundled(`splitting/SplitRequireOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/main.js": /* js */ `
+          const m = ${load}("./module.mjs");
+          console.log(m.__esModule, m.default, m.c);
+        `,
+        "/module.mjs": `export * from "./c.cjs"; ${rest}`,
+        "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+        "/back.cjs": `module.exports = typeof require("./module.mjs");`,
+        "/early.mjs": `export const own = typeof require("./module.mjs");`,
+      },
+      entryPoints: ["/main.js"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      format: "esm",
+      run: { file: "/out/main.js", stdout },
+    });
+  }
+
   // A top-level require() in a module that the required chunk imports back
   // (the registry ↔ tool shape): the chunk is evaluated while the entry is
   // still evaluating and sees the entry's hoisted functions through live
@@ -5183,4 +5250,21 @@ describe("an import()ed module with the exports of a CommonJS module", () => {
       run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
     });
   }
+
+  itBundled("splitting/ImportOfExportStarFromCommonJSAndExternal", {
+    files: {
+      "/entry.js": `
+        const m = await import("./module.mjs");
+        console.log(m.c, typeof m.join);
+      `,
+      "/module.mjs": `export * from "./c.cjs"; export * from "node:path";`,
+      "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    target: "bun",
+    format: "esm",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "c function" },
+  });
 });

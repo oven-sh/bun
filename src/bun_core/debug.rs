@@ -691,10 +691,10 @@ pub fn capture_from_context(
     context: Option<&bun_windows_sys::CONTEXT>,
     out: &mut [usize],
 ) -> usize {
-    if out.is_empty() {
+    let Some(first) = out.first_mut() else {
         return 0;
-    }
-    out[0] = pc;
+    };
+    *first = pc;
     let mut n = 1usize;
     if let Some(context) = context {
         use bun_windows_sys::{UNW_FLAG_NHANDLER, ntdll};

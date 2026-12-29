@@ -249,15 +249,12 @@ impl RemovedFileRanges {
     }
 
     pub(crate) fn compact(&self, bytes: &mut dyn ImageBytes) {
-        let Some(&(first_start, _)) = self.ranges.first() else {
+        let Some((&(first_start, _), rest)) = self.ranges.split_first() else {
             return;
         };
         let len = bytes.len();
         let clamp = |offset: u64| offset.min(len as u64) as usize;
-        let retained_ends = self.ranges[1..]
-            .iter()
-            .map(|&(start, _)| clamp(start))
-            .chain([len]);
+        let retained_ends = rest.iter().map(|&(start, _)| clamp(start)).chain([len]);
         let mut write_offset = clamp(first_start);
         for (&(_, end), retained_end) in self.ranges.iter().zip(retained_ends) {
             let retained = clamp(end)..retained_end;

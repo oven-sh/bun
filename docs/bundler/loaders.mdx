@@ -430,6 +430,8 @@ With a standalone executable, Bun embeds the database into the single-file execu
 
 Otherwise, the database to embed is copied into the `outdir` with a hashed filename.
 
+Either way, if the database is in WAL mode, the copy includes the commits that are still in its `-wal` file.
+
 </Info>
 
 ---

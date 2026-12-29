@@ -1207,8 +1207,7 @@ fn parse_override_value(
     let name = ctx.builder.append::<SemverString>(key);
 
     // https://docs.npmjs.com/cli/v9/configuring-npm/package-json#overrides
-    let literal: SemverString = if value[0] == b'$' {
-        let ref_name = &value[1..];
+    let literal: SemverString = if let [b'$', ref_name @ ..] = value {
         let ref_name_str = SemverString::init(ref_name, ref_name);
         // The spec the root declares for `ref_name`, as written: a range `Package::parse` linked
         // to a workspace is still that range here (and in bun.lock), and the root's `workspaces`

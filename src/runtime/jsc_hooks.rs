@@ -69,12 +69,8 @@ use crate::webcore::blob::BlobExt as _;
 pub(crate) struct RuntimeState {
     /// setTimeout/setInterval heap.
     pub(crate) timer: timer::All,
-    /// `RareData.{mysql,postgresql}_context` — concrete SQL state. The
-    /// `bun_jsc::rare_data::RareData` slots for these are opaque ZSTs (cycle
-    /// break); `bun_sql_jsc` reads them via [`sql_rare`].
-    pub(crate) sql_rare: bun_sql_jsc::jsc::RareData,
     /// `RareData.ssl_ctx_cache` — concrete digest-keyed weak `SSL_CTX*` cache.
-    /// Same cycle-break story as `sql_rare`.
+    /// Here because `bun_jsc::rare_data::RareData` cannot name the type (cycle break).
     pub(crate) ssl_ctx_cache: SSLContextCache,
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
@@ -187,11 +183,6 @@ pub(crate) fn ssl_ctx_cache() -> &'static crate::api::SSLContextCache::SSLContex
     &runtime_state().ssl_ctx_cache
 }
 
-/// [`RuntimeState::sql_rare`] of `vm`.
-pub(crate) fn sql_rare(vm: &VirtualMachine) -> &bun_sql_jsc::jsc::RareData {
-    &runtime_state_of(vm).sql_rare
-}
-
 /// [`RuntimeState::request_pools`] of `vm`.
 pub(crate) fn request_pools(vm: &VirtualMachine) -> &crate::server::RequestPools {
     &runtime_state_of(vm).request_pools
@@ -288,7 +279,6 @@ fn init_runtime_state(
 
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
         timer: timer::All::init(),
-        sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
         stop_dns: core::cell::Cell::new(None),
@@ -1360,9 +1350,6 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // `cancel_all_timeout_objects` so the scheduler's `EventLoopTimer` is still
         // linked when `set_timer(0)` removes it.
         StatWatcherScheduler::shutdown_for_exit(vm);
-        // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
-        // connections are closed.
-        sql_rare(vm).forget_callbacks();
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.
@@ -2343,6 +2330,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2350,6 +2342,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2363,11 +2356,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2467,7 +2455,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -3904,6 +3892,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -4161,7 +4158,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4482,7 +4484,9 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
     let extension = bun_paths::extension(path);

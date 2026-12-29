@@ -88,6 +88,7 @@ using namespace JSC;
     macro(fd) \
     macro(fdIsWriteOnly) \
     macro(filename) \
+    macro(filesThatThrew) \
     macro(flush) \
     macro(format) \
     macro(globScan) \

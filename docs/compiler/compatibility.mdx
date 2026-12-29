@@ -433,6 +433,7 @@ These differences are rare, and most of them come without a warning.
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |
+| An expression that `bun run` reads differently (`TS100310`)     | Put the expression in parentheses, or write it differently                                 |
 | A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                                            |
 
 ## Build warnings
@@ -445,7 +446,7 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100064`                         | An import path isn't a constant                                                                      | [Check that the file is included](#dynamic-imports)                                                                                          |
 | `TS100080`                         | Code hooks the module loader                                                                         | [Remove the hook](#loader-hooks-and-the-module-cache)                                                                                        |
 | `TS100082`                         | The build can't tell which file a Worker starts from                                                 | Pass the file as another entry point                                                                                                         |
-| `TS100087`                         | A path from `import.meta` goes too far above the root                                                | Start the path from `__dirname`                                                                                                              |
+| `TS100087`                         | A path from `import.meta` goes too far above the root                                                | Pass the `--root` that the warning names                                                                                                     |
 | `TS100089`                         | A dynamic path may name data files that aren't included                                              | Add the folder or the extension to the path                                                                                                  |
 | `TS100091`, `TS100092`, `TS100093` | Code changes `require.cache`, or passes it along                                                     | [Remove the change](#loader-hooks-and-the-module-cache)                                                                                      |
 | `TS100098`, `TS100172`             | Code reads a file that isn't embedded, or passes its path along                                      | Embed it with `--asset`                                                                                                                      |

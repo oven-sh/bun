@@ -73,7 +73,7 @@ enum Step {
     /// `git ls-tree -r -z <resolved>` in the bare repository (checkout task). Holds the
     /// `--git-dir=<path>` argument that names that repository.
     ListTree(Vec<u8>),
-    /// `git restore --source=<resolved>` from the bare repository into `<tmp>` (checkout task).
+    /// `git restore --source=<resolved>~0` from the bare repository into `<tmp>` (checkout task).
     /// Holds the output of the `ListTree` step.
     Checkout(Vec<u8>),
 }
@@ -550,6 +550,14 @@ fn clone_urls(url: &[u8]) -> Vec<Vec<u8>> {
     urls
 }
 
+/// The line of a clone's `config` that selects SHA-256 hashes. Without it they are SHA-1.
+const SHA256_FORMAT: &[u8] = b"\tobjectformat = sha256\n";
+
+/// Returns true for text that looks like a full SHA-1 or SHA-256 hash.
+fn is_full_hash(text: &[u8]) -> bool {
+    matches!(text.len(), 40 | 64) && text.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Builds the whole `config` file of a cached clone. From `old`, the previous `config`, it keeps
 /// only the object and ref storage formats, which git needs to read the repository.
 fn clone_config(url: &[u8], old: &[u8]) -> Vec<u8> {
@@ -562,10 +570,7 @@ fn clone_config(url: &[u8], old: &[u8]) -> Vec<u8> {
         }
     }
     let mut extensions: Vec<u8> = Vec::new();
-    for line in [
-        b"\tobjectformat = sha256\n".as_slice(),
-        b"\trefstorage = reftable\n",
-    ] {
+    for line in [SHA256_FORMAT, b"\trefstorage = reftable\n"] {
         if strings::contains(old, line) {
             extensions.extend_from_slice(line);
         }
@@ -1003,21 +1008,25 @@ impl GitSubprocess {
             &[
                 &git_dir,
                 b"log",
+                b"--no-show-signature",
                 b"--format=%H",
                 b"-1",
                 b"--no-walk=unsorted",
                 b"--ignore-missing",
                 b"refs/remotes/origin/HEAD",
                 b"HEAD",
+                b"--",
             ]
         } else {
             &[
                 &git_dir,
                 b"log",
+                b"--no-show-signature",
                 b"--format=%H",
                 b"-1",
                 b"--end-of-options",
                 committish,
+                b"--",
             ]
         };
         Ok(Next::Watch(self.spawn(task, args)?, Step::Log))
@@ -1058,6 +1067,24 @@ impl GitSubprocess {
             Err(err) => return Err(err.into()),
         }
 
+        // git looks a hash of the other format up among the branches and tags.
+        if is_full_hash(resolved) {
+            let repo = (self.cache_dir.handle).open_at(&bare_repo_folder_name(clone_id))?;
+            let is_sha256 = strings::contains(&read_clone_config(&repo)?, SHA256_FORMAT);
+            if is_sha256 != (resolved.len() == 64) {
+                let format = if is_sha256 { "SHA-256" } else { "SHA-1" };
+                self.log_failure(
+                    task,
+                    format_args!(
+                        "git commit \"{}\" for \"{}\" is not a {format} hash, but its repository uses {format}",
+                        BStr::new(resolved),
+                        for_terminal(BStr::new(Self::name(task))),
+                    ),
+                );
+                return Err(Error::InstallFailed);
+            }
+        }
+
         let git_dir = self.git_dir_arg(clone_id);
         // `is_safe_resolved_tag` rejects a leading `-`, so git cannot read `resolved` as an option.
         let process = self.spawn(task, &[&git_dir, b"ls-tree", b"-r", b"-z", resolved])?;
@@ -1088,7 +1115,9 @@ impl GitSubprocess {
         self.staging.set(Some(staging));
         let index = CString::new(index).map_err(|_| Error::InvalidCharacter)?;
         let resolved = task.request_git_checkout().resolved.slice();
-        let source = [b"--source=".as_slice(), resolved].concat();
+        // Given a plain hash, `git restore` prefers a branch of that name. It never reads
+        // `<hash>~0` as a branch.
+        let source = [b"--source=".as_slice(), resolved, b"~0"].concat();
         let process = self.spawn_with(
             task,
             self.git_env(),
@@ -1348,10 +1377,17 @@ impl GitSubprocess {
             }
             Step::Log => {
                 let commit = strings::trim(stdout, b" \t\r\n");
+                let Job::GitCommit { request, .. } = &task.job else {
+                    unreachable!("not a commit task");
+                };
+                let committish = request.committish.slice();
+                // git found a hash of the other format among the branches and tags.
+                let is_a_name = is_full_hash(committish)
+                    && committish.len() != commit.len()
+                    && !strings::starts_with_case_insensitive_ascii(commit, committish);
                 // With `--ignore-missing`, git prints nothing and exits with 0 if no HEAD resolves.
-                Ok(Next::FinishCommit(
-                    (ok && !commit.is_empty()).then(|| commit.to_vec()),
-                ))
+                let found = ok && !commit.is_empty() && !is_a_name;
+                Ok(Next::FinishCommit(found.then(|| commit.to_vec())))
             }
             Step::ListTree(git_dir) => {
                 if ok {

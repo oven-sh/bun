@@ -36,6 +36,7 @@ use bun_sema_driver::host::{
 };
 use bun_sema_parser::{
     CompileParseOptions, JsDocComments, appears_to_be_binary, parse_for_compile,
+    parse_for_compile_with_literals,
 };
 use bun_threading::Guarded;
 
@@ -46,7 +47,7 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
-use crate::load::bun_run_parser::parses_in_bun_run;
+use crate::load::bun_run_parser::{ReadText, find_text_read_differently, parses_in_bun_run};
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
 };
@@ -93,6 +94,7 @@ use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
 };
+use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
@@ -208,6 +210,9 @@ impl FileTakenByType {
 /// The paths of files with the sizes that they had then, by the path of the module.
 pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
 
+/// By the path of a file: the paths of the files that it has values from. See `CodeHost::note_value_source`.
+pub(crate) type ValueSources = FxHashMap<Vec<u8>, Vec<Vec<u8>>>;
+
 /// See `CodeHost::note_unreached_file`.
 #[derive(Clone)]
 pub(crate) struct UnreachedFile {
@@ -236,6 +241,8 @@ pub(crate) struct LoadHost<'a> {
     files_read_by_modules: Guarded<FilesReadByModules>,
     /// For a metafile.
     unreached_files: Guarded<Vec<UnreachedFile>>,
+    /// For a metafile.
+    value_sources: Guarded<ValueSources>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -518,6 +525,7 @@ impl<'a> LoadHost<'a> {
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
             files_read_by_modules: Guarded::new(FilesReadByModules::default()),
             unreached_files: Guarded::new(Vec::new()),
+            value_sources: Guarded::new(ValueSources::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -583,6 +591,21 @@ impl<'a> LoadHost<'a> {
 
     pub(crate) fn unreached_files(&self) -> Vec<UnreachedFile> {
         self.unreached_files.lock().clone()
+    }
+
+    pub(crate) fn value_sources(&self) -> ValueSources {
+        self.value_sources.lock().clone()
+    }
+
+    fn note_file_read(&self, module: &[u8], file: &[u8], size: usize) {
+        // As the paths of modules.
+        let file = match self.input.options.code.preserves_symlinks {
+            true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
+            false => to_native(&self.disk.realpath(file)).to_vec(),
+        };
+        let mut of_modules = self.files_read_by_modules.lock();
+        let of_module = of_modules.entry(module.to_vec()).or_default();
+        of_module.insert(file, size as u64);
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -1257,16 +1280,7 @@ impl LoadHost<'_> {
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let note_file_read = |file: &[u8], size: usize| {
-            // As the paths of modules.
-            let file = match self.input.options.code.preserves_symlinks {
-                true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
-                false => to_native(&self.disk.realpath(file)).to_vec(),
-            };
-            let mut of_modules = self.files_read_by_modules.lock();
-            let of_module = of_modules.entry(path.to_vec()).or_default();
-            of_module.insert(file, size as u64);
-        };
+        let note_file_read = |file: &[u8], size: usize| self.note_file_read(path, file, size);
         // A coverage report has no lines for what a string holds.
         match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
@@ -1618,6 +1632,14 @@ impl CodeHost for LoadHost<'_> {
             loads: loads.map(<[u8]>::to_vec).collect(),
             asked_for_by: asked_for_by.map(<[u8]>::to_vec).collect(),
         });
+    }
+
+    fn note_value_source(&self, user: &[u8], source: &[u8]) {
+        let mut sources = self.value_sources.lock();
+        sources
+            .entry(user.to_vec())
+            .or_default()
+            .push(source.to_vec());
     }
 
     fn note_file_left_out(
@@ -2083,7 +2105,13 @@ impl CodeHost for LoadHost<'_> {
             }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
-            let parsed = parse_data_module(provider, messages, &source, arena, atoms);
+            let note_file_read = |file: &[u8], size: usize| {
+                if self.input.options.lists_modules {
+                    self.note_file_read(path, &from_native(file), size);
+                }
+            };
+            let parsed =
+                parse_data_module(provider, messages, &source, arena, atoms, &note_file_read);
             let is_refused_under_type =
                 parsed.failure.is_some() && !is_from_plugin && loader != self.default_loader(path);
             if !is_refused_under_type && (!is_named_as_code || parsed.failure.is_none()) {
@@ -2207,14 +2235,16 @@ impl CodeHost for LoadHost<'_> {
             false => None,
         };
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
-        let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
+        let (mut hir, mut literals) =
+            parse_for_compile_with_literals(arena, &compile_options, parsed_text, atoms);
         // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
         if is_bundled_commonjs
             && (body_of_bundle.is_none() || syntax_errors_of(&hir).next().is_some())
             && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
             && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
         {
-            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            (hir, literals) =
+                parse_for_compile_with_literals(arena, &compile_options, &body, atoms);
             body_of_bundle = Some(body);
         }
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
@@ -2245,6 +2275,22 @@ impl CodeHost for LoadHost<'_> {
             let what = b"a file that begins with \"// @bun @bun-cjs\" and does not go on with the function that bun build --format=cjs --target=bun writes";
             self.refuse_file(what, path);
         }
+        // A file that is nested too deeply for the stack is read up to there.
+        let is_compiled = !is_declaration_file_name(path)
+            && parse_failure.is_none()
+            && !hir.ran_out_of_stack
+            && syntax_errors_of(&hir).next().is_none();
+        let read_differently = is_compiled.then(|| {
+            let read = ReadText {
+                parsed: parsed_text,
+                literals: &literals,
+                comments: &hir.comments,
+            };
+            find_text_read_differently(path, text, loader, request.settings, read)
+        });
+        let diagnostics = (read_differently.flatten().into_iter())
+            .map(|range| FileDiagnostic::new(Code::TextIsReadDifferently, range, &[]))
+            .collect();
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()
@@ -2266,6 +2312,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2378,6 +2425,26 @@ impl CodeHost for LoadHost<'_> {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
+    }
+
+    fn export_stored_names<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        // `bun run` and `bun test` leave `exports` undefined in an ES module.
+        let options = self.input.options;
+        if options.load.runs_tests()
+            || options.aot.runs_in_place
+            || parsed_source_mut(payload).kind != SourceKind::Program
+        {
+            return TreeChange::Unchanged;
+        }
+        stores_to_exports::export_stored_names(arena, atoms, hir, bound, decisions)
     }
 
     fn copy_factories<'s>(

@@ -278,6 +278,7 @@ export default b.declarations(
     ...nativeBindings("Cpp", "JSSQLStatement.cpp", "createJSSQLStatementConstructor"),
   ),
   extendAll(["Sqlite"], "bun:sqlite"),
+  extendAll(["Sqlite", "Buffer"], ...nativeBindings("Bindgen", "node_fs_binding.bind.ts", "findEmbeddedFile")),
 
   extendAll(
     ["Sql", "X509", ...tlsSocketFeatures, "Int32Array", "Float32Array"],
@@ -606,7 +607,7 @@ export default b.declarations(
     },
   ]),
 
-  extendAll(["FileSink"], "%FileSink%"),
+  extendAll(["FileSink"], "%FileSink%", ...nativeBindings("Bindgen", "FileSink.bind.ts", "reportClosedReader")),
 
   extendAll(["WebAssembly"], "node:wasi"),
   // The loader makes the module of a WebAssembly file as it makes that of a data file.

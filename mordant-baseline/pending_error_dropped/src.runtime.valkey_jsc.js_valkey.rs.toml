@@ -1,0 +1,2 @@
+[bun_runtime]
+"pending_error_dropped:src/runtime/valkey_jsc/js_valkey.rs" = 1

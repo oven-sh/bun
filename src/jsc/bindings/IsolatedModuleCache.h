@@ -80,8 +80,9 @@ public:
     static void insertIfAbsent(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr);
 
     // The module registry no longer has the module, so the program expects its next load to read the file as it is then.
-    // That lookup() compares the file's times and size, whichever test file it is for. No other lookup() reads the disk:
-    // a program that keeps its modules gets the source that it has loaded, also when the file has changed.
+    // That lookup() compares the file's times and size with those from before it was read, whichever test file it is for
+    // (`SourceFiles` in ModuleLoader.rs). No other lookup() reads the disk: a program that keeps its modules gets the source
+    // that it has loaded, also when the file has changed.
     static void didUnloadModule(JSC::VM&, const WTF::String& key);
 
     // The same for every cached module, including those that only an earlier test file has loaded, whose registry is gone.

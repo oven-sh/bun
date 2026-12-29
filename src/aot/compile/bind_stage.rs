@@ -374,6 +374,21 @@ fn is_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, file: FileId, 
     }
 }
 
+/// What to give `--root` so that a path built from `import.meta` in `module` leads to `path`, if it doesn't now.
+fn find_root_option(
+    provider: &dyn SourceProvider,
+    project_root: &[u8],
+    module: &[u8],
+    path: &[u8],
+) -> Option<Box<[u8]>> {
+    let root = provider.find_root_that_reaches(module, to_native(path))?;
+    let root = compute_display_path(project_root, &root);
+    Some(match root.is_empty() {
+        true => b".".as_slice().into(),
+        false => root,
+    })
+}
+
 /// Without --obfuscate, `__dirname` and `__filename` are paths of the build machine, in an ES module too. Those lead to every
 /// embedded file.
 fn may_name_build_machine_paths(
@@ -912,12 +927,17 @@ fn warn_about_unembedded_reads(
                 continue;
             }
             let module = path_of(file);
+            let is_left_out_folder = !is_code
+                && read.is_listing
+                && is_excluded_folder(files, sources, provider, path, None);
+            let is_undecided = match is_left_out_folder {
+                true => provider.holds_undecided_files(to_native(path)),
+                false => provider.is_embedding_undecided(module, to_native(path)),
+            };
             let is_not_embedded = !is_code
                 && (provider.is_embeddable_only_by_asset(module, to_native(path))
-                    || read.is_listing && is_excluded_folder(files, sources, provider, path, None));
-            let may_not_be_embedded = !is_code
-                && !is_not_embedded
-                && provider.is_embedding_undecided(module, to_native(path));
+                    || is_left_out_folder && !is_undecided);
+            let may_not_be_embedded = !is_code && !is_not_embedded && is_undecided;
             if !is_not_embedded && !may_not_be_embedded {
                 let module = to_native(files.module(file).file_name());
                 let is_unreachable_asset = !is_code
@@ -930,7 +950,11 @@ fn warn_about_unembedded_reads(
                     let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
                     let name = compute_display_path(project_root, to_native(path));
                     let code = Code::EmbeddedFileUnreachable;
-                    diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[&name]));
+                    let root = find_root_option(provider, project_root, module, path);
+                    let advice = root.map(|root| [b". Build with --root ", &root[..]].concat());
+                    let arguments: [&[u8]; 2] = [&name, &advice.unwrap_or_default()];
+                    let warning = Diagnostic::new(code, Some(span), &arguments);
+                    diagnostics.add(Some(view), warning);
                 }
                 continue;
             }
@@ -952,7 +976,13 @@ fn warn_about_unembedded_reads(
                 Some(link) => {
                     Diagnostic::new(Code::FileBehindAssetSymlink, Some(span), &[&name, link])
                 }
-                None => Diagnostic::new(Code::UnembeddedFileRead, Some(span), &[&name]),
+                None => {
+                    let root = find_root_option(provider, project_root, module, path)
+                        .filter(|_| !may_name_build_machine_paths(files, sources, graph, file));
+                    let root = root.map(|root| [b" --root ", &root[..]].concat());
+                    let arguments: [&[u8]; 2] = [&name, &root.unwrap_or_default()];
+                    Diagnostic::new(Code::UnembeddedFileRead, Some(span), &arguments)
+                }
             };
             match is_not_embedded {
                 true => diagnostics.add(Some(view), warning),
@@ -992,7 +1022,12 @@ fn warn_about_unembedded_reads(
                 name => name,
             };
             let warning = Diagnostic::new(code, Some(span), &[name, way_to_ship]);
-            diagnostics.add(Some(view), warning);
+            match code {
+                Code::NamedPathNotEmbedded => {
+                    warn_unless_found_later(diagnostics, view, provider, &path, warning);
+                }
+                _ => diagnostics.add(Some(view), warning),
+            }
         }
         for &(operand, prefix, suffix) in analysis.module_relative_patterns {
             let (prefix, suffix) = (files.atoms.bytes(prefix), files.atoms.bytes(suffix));
@@ -1015,8 +1050,12 @@ fn warn_about_unembedded_reads(
             for path in paths {
                 let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
                 let name = compute_display_path(project_root, to_native(&path));
-                let warning = Diagnostic::new(Code::UnembeddedFileRead, Some(span), &[&name]);
-                diagnostics.add(Some(view), warning);
+                let root = find_root_option(provider, project_root, path_of(file), &path)
+                    .filter(|_| !may_name_build_machine_paths(files, sources, graph, file));
+                let root = root.map(|root| [b" --root ", &root[..]].concat());
+                let arguments: [&[u8]; 2] = [&name, &root.unwrap_or_default()];
+                let warning = Diagnostic::new(Code::UnembeddedFileRead, Some(span), &arguments);
+                warn_unless_found_later(diagnostics, view, provider, &path, warning);
             }
         }
     }
@@ -1033,6 +1072,21 @@ fn warn_about_unembedded_reads(
     );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
+}
+
+/// A `require()` of a path made at run time can bring all files of the folder `path` into the executable.
+fn warn_unless_found_later(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    provider: &dyn SourceProvider,
+    path: &[u8],
+    warning: Diagnostic,
+) {
+    if !provider.holds_undecided_files(to_native(path)) {
+        diagnostics.add(Some(view), warning);
+    } else if let Some(warning) = Diagnostics::render(view, warning) {
+        provider.warn_if_not_embedded(to_native(path), warning);
     }
 }
 

@@ -1,6 +1,18 @@
+import { dlopen } from "bun:ffi";
 import { createSocketPair, fileSinkInternals } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, getMaxFD, isLinux, isMacOS, isPosix, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  getMaxFD,
+  isLinux,
+  isMacOS,
+  isPosix,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "node:path";
 import { fill, openFifo } from "../io/fifo-helpers";
@@ -189,6 +201,7 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import tty from "node:tty";
 import util from "node:util";
 
 it("end doesn't close when backed by a file descriptor", async () => {
@@ -1472,6 +1485,36 @@ describe("a stream piped into a FileSink on a pipe is pumped to its end", () => 
   });
 });
 
+// Linux only: the first chunk is more than the 64 KiB the pipe holds, and one read makes room for the rest.
+it.skipIf(!isLinux)("the flush at the end of a tick covers what a resumed pull() writes to another file", async () => {
+  using dir = tempDir("filesink-write-in-pull", {});
+  const fifo = join(String(dir), "fifo");
+  mkfifo(fifo, 0o666);
+  const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const log = Bun.file(join(String(dir), "log")).writer();
+  let pulls = 0;
+  const stream = new ReadableStream(
+    {
+      pull(controller) {
+        if (pulls++ === 0) return controller.enqueue(new Uint8Array(70000));
+        log.write("done");
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  try {
+    const written = Bun.write(Bun.file(fifo), stream);
+    setImmediate(() => fs.readSync(readFd, Buffer.alloc(65536)));
+    await written;
+    await new Promise(setImmediate);
+    expect(fs.readFileSync(join(String(dir), "log"), "utf8")).toBe("done");
+  } finally {
+    fs.closeSync(readFd);
+    await log.end();
+  }
+});
+
 // FileSink::on_close tells the owner of the sink that it closed, and a Subprocess then drops its ref
 // on its stdin sink. That is the only ref when script never read `proc.stdin`, and on_close used the
 // sink after it (ASAN: heap-use-after-free in settle_stream_done). Outside tests only the stop phase
@@ -1529,6 +1572,102 @@ it("fs.promises.writeFile with iterables under GC pressure does not crash", asyn
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
+});
+
+it.skipIf(!isLinux)("Bun.write() of a stream rejects when a write fails right after the pipe drained", async () => {
+  const { socketpair } = dlopen(libcPathForDlopen(), {
+    socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
+  }).symbols;
+  // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK: a packet that is larger than the send buffer fails with EMSGSIZE.
+  const fds = new Int32Array(2);
+  expect(socketpair(1, 5 | 2048, 0, fds)).toBe(0);
+  const untilEAGAIN = (io: (fd: number, buffer: Buffer) => number, fd: number) => {
+    let packets = 0;
+    try {
+      for (const buffer = Buffer.alloc(50000); ; packets++) io(fd, buffer);
+    } catch (error: any) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+    return packets;
+  };
+  try {
+    expect(untilEAGAIN(fs.writeSync, fds[1])).toBeGreaterThan(0);
+    const cancelled = Promise.withResolvers<string>();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(50000));
+        controller.enqueue(new Uint8Array(16 * 1024 * 1024));
+      },
+      cancel: reason => cancelled.resolve(reason.code),
+    });
+    const written = Bun.write(Bun.file(fds[1]), stream).catch(e => e.code);
+    await new Promise(setImmediate);
+    untilEAGAIN(fs.readSync, fds[0]);
+    expect(await written).toBe("EMSGSIZE");
+    expect(await cancelled.promise).toBe("EMSGSIZE");
+  } finally {
+    fs.closeSync(fds[0]);
+    fs.closeSync(fds[1]);
+  }
+});
+
+describe.skipIf(!isLinux)("when the flush at the end of a tick fails", () => {
+  it.each(["flush", "end", "close"])("the next %s() throws its error", async method => {
+    const sink = Bun.file("/dev/full").writer() as any;
+    expect(sink.write("x")).toBe(1);
+    await new Promise(setImmediate);
+    expect(() => sink[method]()).toThrow(expect.objectContaining({ code: "ENOSPC", syscall: "write" }));
+    expect(() => sink[method]()).not.toThrow();
+  });
+
+  it("fs.promises.writeFile() of an async iterable rejects", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      yield "b";
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
+  it("fs.promises.writeFile() reports it even if the iterable throws afterwards", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      throw new Error("iterable");
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
+  it.each([
+    ["ENOSPC", undefined],
+    ["ERR_REASON", Object.assign(new Error("destroyed"), { code: "ERR_REASON" })],
+  ])("destroy() of a stream on the sink emits %s and releases the fd", async (code, reason) => {
+    const fd = fs.openSync("/dev/full", "w");
+    try {
+      const stream = new tty.WriteStream(fd);
+      stream.write("x");
+      await new Promise(setImmediate);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      stream.on("error", resolve).on("close", () => reject(new Error("closed without an error")));
+      stream.destroy(reason);
+      expect(await promise).toHaveProperty("code", code);
+      expect(stream).toHaveProperty("fd", null);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it("end() does not throw for a pipe whose reader has left", async () => {
+    using dir = tempDir("filesink-reader-left", {});
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo, 0o666);
+    const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const sink = Bun.file(fifo).writer();
+    sink.write("x");
+    fs.closeSync(readFd);
+    await new Promise(setImmediate);
+    expect(await sink.end()).toBeNumber();
+  });
 });
 
 it("end() reports the error if a write() could not flush what was buffered", async () => {
@@ -1639,7 +1778,7 @@ describe("a buffered write that fails after write() has returned", () => {
   });
 
   // Not concurrent: the poll finds out only if this process is idle. The flush that follows every script would be first.
-  it.skipIf(!isPosix).each(["flush", "end", "close"])("is thrown by %s() if a full pipe delayed it", async method => {
+  it.skipIf(!isPosix)("rejects fs.promises.writeFile() if a full pipe delayed it", async () => {
     using dir = tempDir("filesink-deferred-poll-error", {});
     using fifo = openFifo(String(dir));
     await using reader = spawnScript(
@@ -1651,15 +1790,14 @@ describe("a buffered write that fails after write() has returned", () => {
     await reader.says("ready");
     fifo.close(fifo.reader);
     fill(fifo.writer);
-    const writer: any = Bun.file(fifo.writer).writer();
-    expect(writer.write("buffered")).toBe(8);
-    await nextTurn();
-    reader.kill("SIGHUP");
-    await reader.says("closed");
-    await nextTurn();
-    expect(writer.write("more")).toBe(true);
-    expect(await outcomeOf(() => writer[method]())).toBe("EPIPE");
-    expect(await outcomeOf(() => writer[method]())).toBe("ok");
+    async function* source() {
+      yield "buffered";
+      await nextTurn();
+      reader.kill("SIGHUP");
+      await reader.says("closed");
+      await nextTurn();
+    }
+    expect(await outcomeOf(() => fs.promises.writeFile(fifo.path, source()))).toBe("EPIPE");
   });
 
   it.concurrent("cancels a stream that Bun.write() pipes in, and is reported only by Bun.write()", async () => {
@@ -1741,6 +1879,29 @@ describe("a buffered write that fails after write() has returned", () => {
       expect(result).toEqual({ stdout: "ENOENT next\n", stderr: "", exitCode: 0 });
     });
 
+    it("is reported by the Bun.write() of a stream that a flush has resumed", async () => {
+      const result = await runWithFifos(
+        `const { liveCount } = require("bun:internal-for-testing").fileSinkInternals;
+         const before = liveCount();
+         const cancelled = Promise.withResolvers();
+         const source = new ReadableStream({
+           start(controller) {
+             controller.enqueue(new Uint8Array(70000));
+             controller.enqueue(new Uint8Array(1024 * 1024));
+           },
+           cancel: reason => cancelled.resolve(reason.code),
+         });
+         const written = outcomeOf(() => Bun.write(Bun.file(fd), source));
+         await new Promise(resolve => setImmediate(resolve));
+         // The second FIFO has room for the rest of the first chunk.
+         replaceDescriptor();
+         const outcomes = [await written, await cancelled.promise];
+         await new Promise(resolve => setImmediate(resolve));
+         console.log(...outcomes, "leaked", liveCount() - before);`,
+      );
+      expect(result).toEqual({ stdout: "ENOENT ENOENT leaked 0\n", stderr: "", exitCode: 0 });
+    });
+
     // `send()` makes the source deliver more than a FIFO holds.
     it.each([
       [
@@ -1808,22 +1969,6 @@ describe("a buffered write that fails after write() has returned", () => {
       });
     }
 
-    it("is thrown once", async () => {
-      await using server = spawnServer();
-      const writer = await server.connect();
-      const size = 1024 * 1024;
-      expect(writer.write(Buffer.alloc(size))).toBe(size);
-      server.kill();
-      await server.exited;
-      // flush() returns 0 for as long as the write is in flight.
-      const deadline = Date.now() + 3000;
-      let outcome;
-      do await nextTurn();
-      while ((outcome = await outcomeOf(() => writer.flush())) === "ok" && Date.now() < deadline);
-      expect(outcome).toBe("EPIPE");
-      expect(await outcomeOf(() => writer.end())).toBe("ok");
-    });
-
     it("does not leave the end() that follows a rejected write() pending", async () => {
       await using server = spawnServer();
       const writer = await server.connect();
@@ -1835,10 +1980,26 @@ describe("a buffered write that fails after write() has returned", () => {
       expect(await outcomes).toEqual(["EPIPE", "ok"]);
     });
 
+    it("does not send a rejected chunk to the file that start() opens", async () => {
+      using dir = tempDir("filesink-pipe-restart", {});
+      const path = join(String(dir), "next.txt");
+      await using server = spawnServer();
+      const writer: any = await server.connect();
+      writer.write(Buffer.alloc(1024 * 1024));
+      const queued = outcomeOf(() => writer.write("queued"));
+      server.kill();
+      expect(await queued).toBe("EPIPE");
+      writer.start({ path });
+      writer.write("next");
+      await writer.end();
+      expect(fs.readFileSync(path, "utf8")).toBe("next");
+    });
+
     // An overlapped write to a pipe with no reader fails before it is queued.
     it.each([
       [
         "start()",
+        "has left",
         `const writer = Bun.file("first.txt").writer();
          writer.write("buffered");
          console.log(await outcomeOf(() => writer.start({ fd })), await outcomeOf(() => writer.end()));`,
@@ -1846,19 +2007,29 @@ describe("a buffered write that fails after write() has returned", () => {
       ],
       [
         "write()",
+        "has left",
         `const writer = Bun.file(fd).writer();
          console.log(await outcomeOf(() => writer.write("refused")), await outcomeOf(() => writer.end()));`,
         "EPIPE ok",
       ],
       [
+        "write()",
+        "has yet to connect",
+        `const writer = Bun.file(fd).writer();
+         const write = await outcomeOf(() => writer.write("refused"));
+         console.log(["ok", "EPIPE"].includes(write) ? write : "failed", await outcomeOf(() => writer.end()));`,
+        "failed ok",
+      ],
+      [
         "Bun.write()",
+        "has left",
         `await using child = Bun.spawn([process.execPath, "-e", "process.stdin.pipe(process.stdout)"], { stdin: "pipe" });
          const written = outcomeOf(() => Bun.write(Bun.file(fd), new Response(child.stdout)));
          child.stdin.write("refused");
          console.log(await written);`,
         "EPIPE",
       ],
-    ])("is reported once, by the %s that finds no reader", async (_, script, expected) => {
+    ])("is reported once, by %s, if the reader %s", async (_, reader, script, expected) => {
       using dir = tempDir("filesink-broken-pipe", {});
       const result = await run(
         String(dir),
@@ -1871,7 +2042,7 @@ describe("a buffered write that fails after write() has returned", () => {
           const path = "\\\\.\\pipe\\filesink-" + crypto.randomUUID();
           const name = Buffer.from(path + "\0", "utf16le");
           const windowsHandle = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, null);
-          fs.closeSync(fs.openSync(path, "r"));
+          if (${reader === "has left"}) fs.closeSync(fs.openSync(path, "r"));
           const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
           ${script}
         `,
@@ -2334,4 +2505,65 @@ it.skipIf(!isWindows)("start() works on a writer that was closed with queued dat
   await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
   expect(await proc.stdout.text()).toBe("true\n");
   expect(await proc.exited).toBe(0);
+});
+
+it("a writer that is collected still writes what it has buffered", async () => {
+  using dir = tempDir("filesink-collected", {});
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (let i = 0; i < 20; i++) Bun.file("out" + i).writer().write("data");
+       Bun.gc(true);
+       await new Promise(setImmediate);
+       let missing = 0;
+       for (let i = 0; i < 20; i++) missing += (await Bun.file("out" + i).text()) !== "data";
+       console.log(missing);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+it.skipIf(!isPosix)("a writer that is collected waits for room in a pipe", async () => {
+  using dir = tempDir("filesink-collected-fifo", {});
+  mkfifo(join(String(dir), "fifo"), 0o666);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { openSync, readSync, writeSync, constants } = require("node:fs");
+       const untilItWouldBlock = io => {
+         let total = 0;
+         try {
+           for (let n; (n = io()) > 0; ) total += n;
+         } catch (e) {
+           if (e.code !== "EAGAIN") throw e;
+         }
+         return total;
+       };
+       const page = Buffer.alloc(512);
+       const reader = openSync("fifo", constants.O_RDONLY | constants.O_NONBLOCK);
+       const filler = openSync("fifo", constants.O_WRONLY | constants.O_NONBLOCK);
+       let left = untilItWouldBlock(() => writeSync(filler, page)) + untilItWouldBlock(() => writeSync(filler, "x"));
+       for (let i = 0; i < 20; i++) left += Bun.file("fifo").writer().write("data");
+       Bun.gc(true);
+       for (let i = 0; i < 2; i++) await new Promise(setImmediate);
+       while (left > 0) {
+         left -= untilItWouldBlock(() => readSync(reader, page));
+         await new Promise(setImmediate);
+       }
+       console.log(left);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

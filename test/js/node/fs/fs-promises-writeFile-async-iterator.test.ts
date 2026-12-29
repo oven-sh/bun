@@ -241,6 +241,31 @@ describe.concurrent("fs.promises.writeFile of an iterable writes the chunks and 
     await expectFile(path, Buffer.concat(chunks));
   });
 
+  test("if the program has wrapped Blob.prototype.writer", async () => {
+    await using dir = tempDir("fs-promises-writeFile-wrapped-writer", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { writer } = Blob.prototype;
+          Blob.prototype.writer = function () {
+            const sink = writer.call(this);
+            console.log("wrapped");
+            return { write: chunk => sink.write(chunk), flush: () => sink.flush(), end: () => sink.end() };
+          };
+          await require("fs").promises.writeFile("out.bin", ["a", "b"]);
+          console.log(require("fs").readFileSync("out.bin", "utf8"));
+        `,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "wrapped\nab\n", stderr: "", exitCode: 0 });
+  });
+
   // A small chunk is buffered, and written while the source is being waited for.
   describe("and rejects if a chunk fails between two turns of the event loop", () => {
     const nextTurn = () => new Promise(resolve => setImmediate(resolve));
@@ -289,10 +314,6 @@ describe.concurrent("fs.promises.writeFile of an iterable writes the chunks and 
         code: "EBADF",
       });
       expect(events).toEqual(["fails", "finds out", "closed"]);
-    });
-
-    test.skipIf(!isLinux)("to a full device", async () => {
-      await expect(writeFile("/dev/full", slowly(1))).rejects.toMatchObject({ code: "ENOSPC" });
     });
 
     // In a process of its own: the children of the other tests hold a copy of the reader until they exec.

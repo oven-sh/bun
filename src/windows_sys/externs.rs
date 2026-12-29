@@ -329,6 +329,7 @@ impl FS_INFORMATION_CLASS {
     pub const FileFsVolumeInformation: Self = Self(1);
     pub const FileFsSizeInformation: Self = Self(3);
     pub const FileFsDeviceInformation: Self = Self(4);
+    pub const FileFsAttributeInformation: Self = Self(5);
 }
 
 /// `FILE_STANDARD_INFORMATION` (`wdm.h`).
@@ -457,6 +458,19 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
+/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length, like `VolumeLabel` above. Here it has room
+/// for the names of NTFS and ReFS.
+#[repr(C)]
+pub struct FILE_FS_ATTRIBUTE_INFORMATION {
+    pub FileSystemAttributes: ULONG,
+    pub MaximumComponentNameLength: i32,
+    pub FileSystemNameLength: ULONG,
+    pub FileSystemName: [WCHAR; 4],
+}
+
+/// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
+pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
+
 // Layout asserts against the C headers (checked via clang on Windows). Gated on
 // `windows` because this crate is also compiled on LP64 targets where
 // `c_ulong` is 64-bit, which perturbs these offsets.
@@ -474,6 +488,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
+    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 20);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 
@@ -1081,6 +1096,7 @@ impl NTSTATUS {
     pub const ACCESS_DENIED: NTSTATUS = NTSTATUS(0xC000_0022);
     pub const INVALID_HANDLE: NTSTATUS = NTSTATUS(0xC000_0008);
     pub const INVALID_PARAMETER: NTSTATUS = NTSTATUS(0xC000_000D);
+    pub const OBJECT_TYPE_MISMATCH: NTSTATUS = NTSTATUS(0xC000_0024);
     pub const OBJECT_NAME_COLLISION: NTSTATUS = NTSTATUS(0xC000_0035);
     pub const FILE_IS_A_DIRECTORY: NTSTATUS = NTSTATUS(0xC000_00BA);
     pub const OBJECT_PATH_NOT_FOUND: NTSTATUS = NTSTATUS(0xC000_003A);

@@ -27,4 +27,3 @@ bun_paths.workspace = true
 bun_removable_features.workspace = true
 bun_sys.workspace = true
 bun_threading.workspace = true
-bun_zlib.workspace = true

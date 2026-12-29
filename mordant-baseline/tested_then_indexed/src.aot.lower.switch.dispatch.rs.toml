@@ -1,2 +1,0 @@
-[bun_aot]
-"tested_then_indexed:src/aot/lower/switch/dispatch.rs" = 1

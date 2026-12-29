@@ -156,11 +156,11 @@ pub(crate) mod argon2 {
         let bytes = encoded.as_bytes();
 
         // Error `NoSpaceLeft` if the encoded hash overflows the caller buffer.
-        if bytes.len() > out.len() {
+        let Some(out) = out.get_mut(..bytes.len()) else {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOSPC));
-        }
-        out[..bytes.len()].copy_from_slice(bytes);
-        Ok(&out[..bytes.len()])
+        };
+        out.copy_from_slice(bytes);
+        Ok(out)
     }
 
     /// Verify a PHC-encoded argon2 hash.

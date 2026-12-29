@@ -199,6 +199,24 @@ describe("advanceTimersByTime", () => {
     expect(performance.now()).toBe(0);
   });
 });
+describe("after a fractional advance", () => {
+  test.each<[string, () => unknown]>([
+    ["advanceTimersByTime", () => vi.advanceTimersByTime(33)],
+    ["advanceTimersByTimeAsync", () => vi.advanceTimersByTimeAsync(33)],
+    ["runOnlyPendingTimers", () => vi.runOnlyPendingTimers()],
+    ["runOnlyPendingTimersAsync", () => vi.runOnlyPendingTimersAsync()],
+  ])("%s runs the timers that are due in the same millisecond", async (_, run) => {
+    vi.useFakeTimers({ now: 0 });
+    const ran: string[] = [];
+    vi.advanceTimersByTime(16.75);
+    setTimeout(() => ran.push("a"), 50);
+    vi.advanceTimersByTime(16.5);
+    setTimeout(() => ran.push("b"), 33);
+    await run();
+    expect(ran).toEqual(["a", "b"]);
+    expect(performance.now()).toBe(66.25);
+  });
+});
 describe("runOnlyPendingTimers", () => {
   test("two setIntervals", () => {
     vi.useFakeTimers();
@@ -353,6 +371,28 @@ describe("AbortSignal.timeout", () => {
     bunVi.useFakeTimers();
     leakObservedTimeouts();
     vi.useRealTimers();
+    expect(liveAbortSignals() - before).toBeLessThan(N * 0.1);
+  });
+
+  test("useRealTimers() releases the signals that depend on the timers it dropped", () => {
+    const before = liveAbortSignals();
+    bunVi.useFakeTimers();
+    for (let i = 0; i < N; i++) {
+      AbortSignal.any([AbortSignal.timeout(1_000_000)]).addEventListener("abort", () => {});
+    }
+    vi.useRealTimers();
+    expect(liveAbortSignals() - before).toBeLessThan(N * 0.1);
+  });
+
+  test("a dropped timer does not keep the signals that come to depend on it", () => {
+    const before = liveAbortSignals();
+    bunVi.useFakeTimers();
+    const dependent = AbortSignal.any([AbortSignal.timeout(1_000_000)]);
+    vi.useRealTimers();
+    liveAbortSignals();
+    for (let i = 0; i < N; i++) {
+      AbortSignal.any([dependent]).addEventListener("abort", () => dependent.reason);
+    }
     expect(liveAbortSignals() - before).toBeLessThan(N * 0.1);
   });
 

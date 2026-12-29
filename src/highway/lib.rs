@@ -790,12 +790,11 @@ impl ScannerStopsBuffer {
     pub fn find_again(&mut self, text: &[u8]) -> ScannerStops<'_> {
         if self.filled_for != Some((text.as_ptr().addr(), text.len())) {
             self.fill(text);
-        }
-        #[cfg(debug_assertions)]
-        {
-            let found = self.planes.clone();
+        } else if cfg!(debug_assertions) {
+            let len = 3 * Self::plane_len(text);
+            let found = self.planes[..len].to_vec();
             self.fill(text);
-            assert!(found == self.planes, "the text has changed");
+            assert!(found == self.planes[..len], "the text has changed");
         }
         self.filled(text)
     }
@@ -1223,13 +1222,13 @@ pub fn copy_ascii_prefix(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
 
 /// Lowercase hex encode: writes exactly `2 * src.len()` bytes to `dst`.
 #[inline(always)]
-pub fn encode_hex_lower(src: &[u8], dst: &mut [u8]) {
+pub fn encode_hex_lower(src: &[u8], mut dst: BorrowedCursor<'_, u8>) {
     // Runtime check (not just debug): this is a safe wrapper around an FFI
     // write, so a too-small `dst` must panic instead of corrupting memory.
     assert!(
-        dst.len() / 2 >= src.len(),
+        dst.capacity() / 2 >= src.len(),
         "encode_hex_lower: destination too small ({} bytes for {} source bytes)",
-        dst.len(),
+        dst.capacity(),
         src.len()
     );
     if src.is_empty() {
@@ -1239,7 +1238,10 @@ pub fn encode_hex_lower(src: &[u8], dst: &mut [u8]) {
     // SAFETY: `src` is readable for `src.len()` bytes and `dst` is writable
     // for `2 * src.len()` bytes (asserted above); the kernel writes exactly
     // that many bytes and the slices cannot overlap (`&`/`&mut`).
-    unsafe { highway_encode_hex_lower(src.as_ptr(), src.len(), dst.as_mut_ptr()) }
+    unsafe {
+        highway_encode_hex_lower(src.as_ptr(), src.len(), dst.as_mut().as_mut_ptr().cast());
+        dst.advance(2 * src.len());
+    }
 }
 
 /// Decode pairs of ASCII hex digits from `src` into bytes in `dst`, stopping at

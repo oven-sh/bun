@@ -760,3 +760,49 @@ describe("no more of a long string is read than fits", () => {
     expect([...Buffer.alloc(4).fill("abc\u{1f600}\u4e2d")]).toEqual([0x61, 0x62, 0x63, 0xf0]);
   });
 });
+
+describe("encodeInto of Latin-1 text", () => {
+  const encoder = new TextEncoder();
+  const textWith = (length, places) =>
+    Array.from({ length }, (_, i) =>
+      places(i) ? String.fromCharCode(0xc0 + (i % 64)) : String.fromCharCode(32 + (i % 90)),
+    ).join("");
+  const kinds = {
+    "ASCII": () => false,
+    "an accent at the end": (i, length) => i === length - 1,
+    "an accent behind 70 characters": i => i === 70,
+    "an accent in ten characters": i => i % 10 === 9,
+    "accents only": () => true,
+  };
+
+  it.each(Object.entries(kinds))("%s", (_, isAccent) => {
+    for (const length of [1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 134, 135, 1024, 5000]) {
+      const text = textWith(length, i => isAccent(i, length));
+      const expected = Buffer.from(text, "utf8");
+      for (const size of [
+        0,
+        1,
+        length - 1,
+        length,
+        length + 1,
+        expected.length - 1,
+        expected.length,
+        length * 2 - 1,
+        length * 2,
+        length * 3,
+      ]) {
+        let written = Math.min(Math.max(size, 0), expected.length);
+        while (written < expected.length && (expected[written] & 0xc0) === 0x80) written--;
+        const read = expected.subarray(0, written).toString("utf8").length;
+        const bytes = new Uint8Array(size + 2).fill(0xff);
+        expect(encoder.encodeInto(text, bytes.subarray(1, size + 1))).toEqual({ read, written });
+        expect(Buffer.compare(bytes.subarray(1, written + 1), expected.subarray(0, written))).toBe(0);
+        expect([bytes[0], bytes[size + 1]]).toEqual([0xff, 0xff]);
+
+        const buffer = Buffer.alloc(size);
+        expect(buffer.write(text, "utf8")).toBe(written);
+        expect(Buffer.compare(buffer.subarray(0, written), expected.subarray(0, written))).toBe(0);
+      }
+    }
+  });
+});

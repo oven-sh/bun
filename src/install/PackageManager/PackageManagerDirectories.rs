@@ -394,11 +394,11 @@ impl CacheEntryKind {
         if kind != sys::EntryKind::Directory || matches!(name.first(), None | Some(b'.')) {
             return CacheEntryKind::Other;
         }
-        if name[0] == b'@' {
+        if let [b'@', rest @ ..] = name {
             if in_scope || name.starts_with(b"@t@") {
                 return CacheEntryKind::Other;
             }
-            return if bun_core::strings::contains_char(&name[1..], b'@') {
+            return if bun_core::strings::contains_char(rest, b'@') {
                 CacheEntryKind::Package
             } else {
                 CacheEntryKind::Scope

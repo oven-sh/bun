@@ -275,6 +275,54 @@ error: Hello World`,
         },
       },
     });
+    for (const target of ["bun", "node"] as const) {
+      itBundled(`bun/BareImportOfUnknownBuiltinIsKept-${target}-${format}`, {
+        target,
+        format,
+        files: {
+          "/entry.js": /* js */ `
+            import "node:typo";
+            import "node:fs/typo";
+            import "bun:typo";
+
+            import "node:fs";
+            import "node:test";
+            import "bun:fs";
+            import "bun:sqlite";
+            import "node:sea";
+            import "node:test/reporters";
+            import { a } from "node:unused";
+            import { b } from "bun:unused";
+          `,
+        },
+        onAfterBundle(api) {
+          expect(api.readFile("/out.js").match(/".*?"/g)).toEqual([`"node:typo"`, `"node:fs/typo"`, `"bun:typo"`]);
+        },
+      });
+      itBundled(`bun/UnknownBuiltinFromBuildResolveIsKept-${target}-${format}`, {
+        target,
+        format,
+        files: {
+          "/entry.js": /* js */ `
+            import "node:typo";
+            import "bun:typo";
+
+            import "node:fs";
+            import "node:pure";
+            import { isSea } from "node:sea";
+          `,
+        },
+        plugins(build) {
+          build.onResolve({ filter: /pure/ }, ({ path }) => ({ path, external: true, sideEffects: false }));
+          build.onResolve({ filter: /^(node|bun):/ }, ({ path, kind, resolveDir, pluginData }) =>
+            pluginData ? undefined : build.resolve(path, { kind, resolveDir, pluginData: true }),
+          );
+        },
+        onAfterBundle(api) {
+          expect(api.readFile("/out.js").match(/".*?"/g)).toEqual([`"node:typo"`, `"bun:typo"`]);
+        },
+      });
+    }
     // "bun:fs" is not a module, but it has always loaded "fs", and programs import it.
     itBundled(`bun/BunPrefixedBuiltinLoadsTheBuiltin-${format}`, {
       target: "bun",

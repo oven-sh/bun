@@ -50,6 +50,10 @@ pub(crate) struct FileSink {
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
+    /// Why bytes were lost with no promise or stream to tell. The next `flush()`, `end()`, `close()` or `start()` throws it.
+    unreported_error: Cell<Option<sys::Error>>,
+    /// Whether they throw it if it is that the reader has left.
+    reports_closed_reader: Cell<bool>,
     run_pending_armed: Cell<bool>,
 
     /// While `assign_to_stream` (spawn stdin) or `pipe_stream` (`Bun.write`) pipes a stream in: the controller cell that holds the stream, `pipe_stream`'s done-promise and a JS failure value.
@@ -61,9 +65,6 @@ pub(crate) struct FileSink {
     reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: Cell<Option<streams::StreamError>>,
-    /// A write failed with no promise waiting for it. The next `flush`, `end`, `close` or `start` throws it.
-    unreported_error: Cell<Option<sys::Error>>,
-    is_child_stdin: Cell<bool>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
     pub(crate) stream_bytes: Cell<Option<u64>>,
     /// For the pump promise's reactions, which take it.
@@ -93,6 +94,12 @@ pub(crate) static LIVE_COUNT: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn live_count() -> i32 {
     LIVE_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn report_closed_reader(sink: Option<&JSSink>) {
+    if let Some(sink) = sink {
+        sink.with_taken_sink(|sink| sink.reports_closed_reader.set(true));
+    }
 }
 
 /// `bun_sys` does not yet export
@@ -207,10 +214,14 @@ impl FileSink {
             }
         }
 
+        // A flush that wrote the last byte has set the result, which only waits for its task.
+        let is_decided = self.run_pending_armed.get() && !self.writer.has_pending_data();
         self.writer.close(self);
 
-        let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
-        self.pending.set_result(Err(err));
+        if !is_decided {
+            let err = sys::Error::from_code(sys::Errno::EPIPE, sys::Tag::write);
+            self.pending.set_result(Err(err));
+        }
         self.run_pending();
 
         // `on_close` isn't reached if the writer was closed already.
@@ -251,9 +262,7 @@ impl WriteHandler for FileSink {
 
         if has_pending_data {
             if let Some(vm) = self.js_vm() {
-                if !vm.is_inside_deferred_task_queue.get() {
-                    AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
-                }
+                AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
             }
         }
 
@@ -491,7 +500,6 @@ impl FileSink {
         pipe: sys::File,
     ) -> sys::Result<RefPtr<FileSink>> {
         let this = Self::init(pipe.fd(), event_loop);
-        this.is_child_stdin.set(true);
         this.writer
             .start_exclusive_pipe(&*this, event_loop.as_event_loop_ctx(), pipe)?;
         #[cfg(not(windows))]
@@ -661,7 +669,7 @@ impl FileSink {
         stream_start: &streams::Start,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()> {
-        self.unreported_error_or(())?;
+        self.take_unreported_error()?;
         // Or the writes that follow would replace its result. Promise reactions run after `start()` returns.
         if self.run_pending_armed.replace(false) {
             self.pending.run();
@@ -685,7 +693,9 @@ impl FileSink {
         }
         // The Windows writer sends what was queued as it starts.
         #[cfg(windows)]
-        self.unreported_error_or(())?;
+        if let Some(err) = self.unreported_error.take() {
+            return sys::Result::Err(err);
+        }
 
         self.done.set(false);
         self.source.get().start();
@@ -751,6 +761,12 @@ impl FileSink {
         is_registered
     }
 
+    fn take_unreported_error(&self) -> sys::Result<()> {
+        (self.unreported_error.take())
+            .filter(|err| self.reports_closed_reader.get() || !is_reader_closed(err))
+            .map_or(Ok(()), Err)
+    }
+
     pub(crate) fn flush_from_js(
         &self,
         cx: &bun_jsc::JsThread<'_>,
@@ -763,7 +779,8 @@ impl FileSink {
         }
 
         if self.done.get() {
-            return self.unreported_error_or(JSValue::UNDEFINED);
+            self.take_unreported_error()?;
+            return sys::Result::Ok(JSValue::UNDEFINED);
         }
 
         let had_buffered_data = self.writer.has_pending_data();
@@ -880,24 +897,16 @@ impl FileSink {
     fn fail(&self, err: sys::Error) {
         self.record_write_error(&err);
         self.done.set(true);
+        #[cfg(windows)]
+        self.writer.discard_queued();
         // `on_close` can drop the last other ref, and a native source calls `end` after the `write` that failed.
         self.run_pending_later();
         if self.pending.is_pending() {
             return self.pending.set_result(Err(err));
         }
-        // A piped stream gets it from `stream_error`.
-        if self.pipe.cell().is_some() {
-            return;
+        if self.pipe.cell().is_none() {
+            self.unreported_error.set(Some(err));
         }
-        // The child may have exited, which `stop` does not report once the exit is noticed.
-        if self.is_child_stdin.get() && is_reader_closed(&err) {
-            return;
-        }
-        self.unreported_error.set(Some(err));
-    }
-
-    fn unreported_error_or<T>(&self, value: T) -> sys::Result<T> {
-        self.unreported_error.take().map_or(Ok(value), Err)
     }
 
     fn note_write_error(&self, err: &sys::Error) {
@@ -993,7 +1002,7 @@ impl FileSink {
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
         if self.done.get() {
-            return self.unreported_error_or(());
+            return self.take_unreported_error();
         }
 
         // A backpressured `write()` may have left its promise in `self.pending`;
@@ -1052,7 +1061,8 @@ impl FileSink {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
             }
-            return self.unreported_error_or(JSValue::js_number(self.written.get() as f64));
+            self.take_unreported_error()?;
+            return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
 
         let flush_result = self.writer.flush(self);
@@ -1145,6 +1155,15 @@ impl crate::webcore::sink::WrappedSink for FileSink {
     fn wrapper_detached(this: &RefPtr<Self>) {
         this.release_ref_stranded_by_shutdown();
         this.js_sink_ref.clear();
+        // See `run_pending_if_armed`. On Windows `inflight_write_ref` keeps the sink alive.
+        #[cfg(not(windows))]
+        if this.writer.has_pending_data()
+            && !this.done.get()
+            && !this.pending.is_pending()
+            && this.js_vm().is_some_and(|vm| !vm.is_shutting_down())
+        {
+            this.run_pending_later();
+        }
     }
     fn ref_guard(this: &RefPtr<Self>) -> Option<RefPtr<Self>> {
         Some(this.clone())
@@ -1238,7 +1257,9 @@ impl FileSink {
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
                 // the outstanding promise gets the error and the caller gets that promise.
-                if self.pending.is_pending() {
+                // Not for a piped stream that was resumed already: its pump would wait for a `ready` that never comes.
+                let was_resumed = !self.source_pending_pull.get() && self.pipe.cell().is_some();
+                if self.pending.is_pending() && !was_resumed {
                     self.pending.set_result(Err(err));
                     self.run_pending_later();
                     return streams::Writable::Pending(&self.pending);
@@ -1249,7 +1270,8 @@ impl FileSink {
             }
             // No poll could be registered for the rest, so `on_error` and `on_close` have run.
             WriteResult::Pending(_) if self.done.get() => {
-                if self.pending.is_pending() {
+                // A pump would wait for `ready`, as above.
+                if self.pending.is_pending() && self.pump_promise_ref.is_none() {
                     return streams::Writable::Pending(&self.pending);
                 }
                 (self.unreported_error.take())
@@ -1305,14 +1327,14 @@ impl FileSink {
             force_sync: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
+            unreported_error: Cell::new(None),
+            reports_closed_reader: Cell::new(false),
             run_pending_armed: Cell::new(false),
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
             reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
-            unreported_error: Cell::new(None),
-            is_child_stdin: Cell::new(false),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: bun_jsc::strong::Optional::empty(),
@@ -1358,6 +1380,11 @@ impl FileSink {
     pub(crate) fn run_pending_if_armed(&self) {
         if self.run_pending_armed.get() {
             self.run_pending();
+        }
+        // Only the task holds the sink: what is buffered would go with it.
+        #[cfg(not(windows))]
+        if self.ref_count.get() == 1 && self.writer.has_pending_data() {
+            let _ = self.end(None);
         }
     }
 }

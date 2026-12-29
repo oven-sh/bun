@@ -1,6 +1,6 @@
 // compile-flags: --crate-type=lib --edition=2024
 // Each module but the first two reaches the state that its plain methods rule out, so nothing is flagged in it.
-#![allow(unused)]
+#![allow(unused, leaked_on_exit)]
 
 // Keeps a function from being inlined.
 macro_rules! pad {

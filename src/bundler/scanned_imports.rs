@@ -84,6 +84,12 @@ fn report_unsupported_attributes(log: &Log, source: &Source, record: &ImportReco
     }
 }
 
+/// Source indices.
+pub(crate) struct ImportOfCopy {
+    pub(crate) importer: usize,
+    pub(crate) copied: usize,
+}
+
 impl BundleV2<'_> {
     /// The imports of a file share one `onLoad` call, so they have to agree on what it read.
     #[optimize(size)]
@@ -196,6 +202,8 @@ impl BundleV2<'_> {
                 if loaders.get(copied) != Some(&Loader::Copy) || record.kind == ImportKind::Url {
                     continue;
                 }
+                self.imports_of_copies
+                    .push(ImportOfCopy { importer, copied });
                 self.dynamic_import_entry_points
                     .swap_remove(&record.source_index.get());
                 let url = [&unique_keys[copied], sources[copied].path.ignored_suffix()].concat();

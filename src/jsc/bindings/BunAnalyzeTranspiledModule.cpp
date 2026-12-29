@@ -259,6 +259,7 @@ extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObj
     }
 
     auto provider = static_cast<Zig::SourceProvider*>(sourceCode.provider());
+    Zig::willRunModuleText(uncheckedDowncast<Zig::GlobalObject>(globalObject), *provider);
 
     if (provider->m_moduleInfo == nullptr) {
         // A module of the executable's pre-resolved graph carries no module_info of its own: the graph is its record.

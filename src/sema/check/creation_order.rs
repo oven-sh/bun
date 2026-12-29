@@ -13,6 +13,7 @@
 //! itself (`may_be_nested_by_earlier_use`).
 
 use super::infer::Inference;
+use super::relate::OnStack;
 use super::*;
 use smallvec::SmallVec;
 
@@ -115,13 +116,17 @@ impl Checker<'_, '_> {
 
     /// True if the last type on `stack` is at least as new as its `previous_occurrence`. `None` if that isn't known.
     #[inline]
-    pub(super) fn is_last_newer_for_certain(&mut self, stack: &[(TypeId, u32)]) -> Option<bool> {
+    pub(super) fn is_last_newer_for_certain(
+        &mut self,
+        stack: &[(TypeId, u32)],
+        known: &[OnStack],
+    ) -> Option<bool> {
         let (&(t, _), below) = stack.split_last()?;
         let may_be_known = self.visited_file_without_exports.is_some() || self.has_creation(t);
         if !may_be_known || self.knows_order_of_creation() || self.is_asked_in_any_order() {
             return None;
         }
-        self.is_newer_by_part(t, t, below)
+        self.is_newer_by_part(t, t, below, known)
     }
 
     /// `part` is `t`, or a member of the intersection that `t` has its recursion identities from.
@@ -131,6 +136,7 @@ impl Checker<'_, '_> {
         t: TypeId,
         part: TypeId,
         below: &[(TypeId, u32)],
+        known: &[OnStack],
     ) -> Option<bool> {
         match self.recursion_identity_target(part).1 {
             // Some of tsgo's requests for these aren't made here. See `is_asked_no_earlier`.
@@ -138,7 +144,7 @@ impl Checker<'_, '_> {
             TypeData::Intersection(members) => {
                 let mut is_newer = Some(false);
                 for &member in members.iter() {
-                    match self.is_newer_by_part(t, member, below) {
+                    match self.is_newer_by_part(t, member, below, known) {
                         Some(true) => return Some(true),
                         Some(false) => {}
                         None => is_newer = None,
@@ -146,11 +152,17 @@ impl Checker<'_, '_> {
                 }
                 is_newer
             }
-            _ => match self.previous_occurrence(part, below) {
-                Some(last) => (self.is_created_after_in_file(t, last))
-                    .or_else(|| self.is_created_after_in_call(t, last)),
-                None => Some(false),
-            },
+            _ => {
+                let identity = self.recursion_identity(part);
+                let previous = below.iter().zip(known).rfind(|(it, known)| {
+                    known.may_have(identity) && self.has_matching_recursion_identity(it.0, identity)
+                });
+                match previous {
+                    Some((&(last, _), _)) => (self.is_created_after_in_file(t, last))
+                        .or_else(|| self.is_created_after_in_call(t, last)),
+                    None => Some(false),
+                }
+            }
         }
     }
 

@@ -1664,6 +1664,7 @@ function throwEBADFIfNecessary(fn: string, fd) {
 
 async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: AbortSignal | null) {
   const writer = Bun.file(fd).writer() as $Node.FileSink;
+  $bindgen("FileSink.bind.ts", "reportClosedReader")(writer);
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
 

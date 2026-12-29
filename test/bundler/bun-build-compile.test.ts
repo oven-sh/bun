@@ -2291,14 +2291,8 @@ export function inOther() {
         // The module prefix should be set to the target's base path 
         // not the user-configured public_path
         import { readFileSync } from 'fs';
-        
-        // Try to read a file that would be embedded in the standalone executable
-        try {
-          const embedded = readFileSync('embedded.txt', 'utf8');
-          console.log('Embedded file:', embedded);
-        } catch (e) {
-          console.log('Reading embedded file');
-        }
+        import embedded from './embedded.txt' with { type: 'file' };
+        console.log(embedded, readFileSync(embedded, 'utf8'));
       `,
       "embedded.txt": "This is an embedded resource",
     });
@@ -2307,6 +2301,8 @@ export function inOther() {
     const result = await Bun.build({
       entrypoints: [join(dir + "", "app.js")],
       outdir: String(dir),
+      publicPath: "https://example.com/",
+      naming: { asset: "[name].[ext]" },
       compile: {
         outfile: "app-with-resources",
       },
@@ -2316,8 +2312,13 @@ export function inOther() {
     expect(result.outputs.length).toBe(1);
     expect(result.outputs[0].path).toBe(join(String(dir), isWindows ? "app-with-resources.exe" : "app-with-resources"));
 
-    // The test passes if compilation succeeds - the actual embedded resource
-    // path handling is verified by the successful compilation
+    await using proc = Bun.spawn({ cmd: [result.outputs[0].path], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: `${isWindows ? "B:/~BUN/root" : "/$bunfs/root"}/embedded.txt This is an embedded resource\n`,
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });
 

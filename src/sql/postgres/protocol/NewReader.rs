@@ -155,10 +155,10 @@ impl<'a> NewReader<'a> {
     /// the frame boundary is `remaining - length`.
     pub fn peek_length(&self) -> Result<(usize, usize), AnyPostgresError> {
         let view = self.wrapped.peek();
-        if view.len() < 4 {
+        let Some(raw) = view.get(..4) else {
             return Err(AnyPostgresError::ShortRead);
-        }
-        let raw = PostgresInt32::from_be_slice(&view[..4]);
+        };
+        let raw = PostgresInt32::from_be_slice(raw);
         let length = Self::validate_length(raw)? as usize;
         if view.len() < length {
             return Err(AnyPostgresError::ShortRead);

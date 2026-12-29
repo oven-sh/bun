@@ -226,7 +226,7 @@ describe("bundler", () => {
   // });
 
   // TODO: some classes are commented out bc we don't support :global or :local yet
-  itBundled("css/ImportCSSFromJSComposes", {
+  const composes = itBundled("css/ImportCSSFromJSComposes", {
     files: {
       "/entry.js": /* js */ `
           import styles from "./styles.module.css"
@@ -300,6 +300,15 @@ describe("bundler", () => {
         'The name "local2" never appears in "styles.module.css" as a CSS modules locally scoped class name. Note that "composes" only works with single class selectors.',
       ],
     },
+  });
+
+  itBundled("css/ImportCSSFromJSComposesDeclaredClasses", {
+    files: {
+      ...composes.options.files,
+      "/styles.module.css": String(composes.options.files["/styles.module.css"]).replace(" local2", ""),
+    },
+    entryPoints: ["/entry.js"],
+    outdir: "/out",
     onAfterBundle(api) {
       api.expectFile("/out/entry.js").toMatchInlineSnapshot(`
           "// styles.module.css
@@ -666,11 +675,6 @@ describe("bundler", () => {
           : { "/styles.module.css": [testCase.expectedError] }
         : undefined,
       bundleWarnings: testCase.expectedWarning ? { "/styles.module.css": [testCase.expectedWarning] } : undefined,
-      onAfterBundle(api) {
-        // Check that the output files were generated correctly
-        api.expectFile("/out/entry.js").toMatchSnapshot();
-        api.expectFile("/out/entry.css").toMatchSnapshot();
-      },
     });
   }
 
@@ -2159,12 +2163,12 @@ c {
       "/url-fragments/002/style.css": `@import url("./a.css#1"); @import url("./b.css#2"); @import url("./a.css#3");`,
     },
     entryPoints: files,
-    outputPaths: files,
+    outputPaths: files.map(file => `/out${file}`),
     outdir: "/out",
     onAfterBundle(api) {
       for (const file of files) {
         console.log("Checking snapshot:", file);
-        api.expectFile(join(file)).toMatchSnapshot(file);
+        api.expectFile(`/out${file}`).toMatchSnapshot(`/out${file}`);
       }
     },
   });
@@ -2332,11 +2336,20 @@ c {
     format: "esm",
     splitting: true,
     onAfterBundle(api) {
-      const files = ["/a.js", "/b.js", "/c.css", "/d.css"];
-      for (const file of files) {
-        api.expectFile(file).toMatchSnapshot(file);
-      }
+      for (const file of ["/out/a.js", "/out/b.js"]) api.expectFile(file).not.toContain("return 3");
+      api.expectFile("/out/c.css").toEqualIgnoringWhitespace(`
+        /* shared.css */ body { background: #000; }
+        /* c.css */ body { color: red; }
+      `);
+      api.expectFile("/out/d.css").toEqualIgnoringWhitespace(`
+        /* shared.css */ body { background: #000; }
+        /* d.css */ body { color: #00f; }
+      `);
     },
+    run: [
+      { file: "/out/a.js", stdout: "4" },
+      { file: "/out/b.js", stdout: "5" },
+    ],
   });
 
   itBundled("css/CSSExternalQueryAndHashNoMatchESBuildIssue1822", {

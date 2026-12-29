@@ -369,6 +369,61 @@ impl User {
         }
     }
 
+    /// Makes a new folder in `shared`, which others can write to as well. It takes the place of one that no process uses anymore,
+    /// so that there are no more of them than processes at once.
+    fn make_new_in(&self, shared: &Folder) -> Option<Folder> {
+        const NUMBERED: usize = 256;
+        let prefix = format!(".bun-{}-temp-", super::user_unique_id());
+        for number in 0..NUMBERED {
+            let path = join(&shared.path, &format!("{prefix}{number}"));
+            let make = || self.make_private(&path, win32::FILE_CREATE);
+            let folder = make().or_else(|| self.remove_unused(&path).then(make)?);
+            if folder.is_some() {
+                return folder;
+            }
+        }
+        let name = format!("{prefix}{:x}", bun_core::fast_random());
+        self.make_private(&join(&shared.path, &name), win32::FILE_CREATE)
+    }
+
+    /// Removes the folder at `path` if only this user can access it, and neither it nor anything in it is open.
+    fn remove_unused(&self, path: &[u8]) -> bool {
+        let Ok(nt_path) = crate::nt_path(path, Tag::rmdir) else {
+            return false;
+        };
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::FILE_LIST_DIRECTORY
+                | win32::FILE_READ_ATTRIBUTES
+                | win32::READ_CONTROL
+                | win32::DELETE
+                | win32::SYNCHRONIZE,
+            disposition: win32::FILE_OPEN,
+            options: win32::FILE_DIRECTORY_FILE
+                | win32::FILE_OPEN_REPARSE_POINT
+                | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+            attributes: 0,
+            sharing_mode: SHARE_ALL_BUT_DELETION,
+        };
+        let Ok(handle) = super::NtCreateFile(None, &nt_path, options) else {
+            return false;
+        };
+        if !is_plain_folder(&handle) || !self.alone_has(ANY_RIGHT, handle.as_raw_handle()) {
+            return false;
+        }
+        if !is_content_unused(path) {
+            return false;
+        }
+        let fd = crate::Fd::from_system(handle.as_raw_handle());
+        let folder = crate::Dir::borrow(&fd);
+        let mut names = Vec::new();
+        let mut entries = crate::iterate_dir(fd);
+        while let Ok(Some(entry)) = entries.next() {
+            names.push(entry.name.slice_u8().to_vec());
+        }
+        names.iter().all(|name| folder.delete_tree(name).is_ok())
+            && super::fs::delete_by_handle(&handle).is_ok()
+    }
+
     fn alone_can_change(&self, folder: &Folder) -> bool {
         self.alone_has(RIGHTS_TO_CHANGE, folder.handle.as_raw_handle())
     }
@@ -399,20 +454,59 @@ impl User {
         true
     }
 
+    /// Whether only trusted accounts can change where `path` leads: it and the folders that it names, and the same for each link
+    /// among them. Links after `links_left` others aren't followed.
+    fn alone_can_redirect(&self, path: &[u8], links_left: u32) -> bool {
+        let path = bun_paths::Path::resolve(&[path]);
+        let ancestors: Vec<&[u8]> = bun_paths::ancestors(&path[..]).collect();
+        // From the root on, so that there is no link in front of the first one that is found.
+        for &entry in ancestors.iter().rev() {
+            let Some(handle) = Folder::open_entry(entry) else {
+                return false;
+            };
+            if is_plain_folder(&handle) {
+                let rights = match bun_paths::dirname(entry) {
+                    None => RIGHTS_TO_REPLACE_ENTRIES,
+                    Some(_) => RIGHTS_TO_REPLACE,
+                };
+                if !self.alone_has(rights, handle.as_raw_handle()) {
+                    return false;
+                }
+                continue;
+            }
+            if !self.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
+                return false;
+            }
+            let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+            let root = Folder::open_for(win32::READ_CONTROL, sharing, entry)
+                .filter(|target| is_root_of_volume(target));
+            if let Some(root) = root {
+                // What is below it can be opened by this path too.
+                if !self.alone_has(RIGHTS_TO_REPLACE_ENTRIES, root.as_raw_handle()) {
+                    return false;
+                }
+                continue;
+            }
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let Ok(len) = crate::readlink(&bun_core::ZBox::from_bytes(entry), &mut buf[..]) else {
+                return false;
+            };
+            let parent = bun_paths::dirname(entry).unwrap_or(entry);
+            let rest = bun_paths::strip_prefix(&path[..], entry).unwrap_or(b"");
+            let target = bun_paths::Path::resolve(&[parent, &buf[..len], rest]);
+            return links_left > 0 && self.alone_can_redirect(&target, links_left - 1);
+        }
+        true
+    }
+
     /// If `path` is a folder that a volume is mounted at, whether only trusted accounts can change that folder. `handle` is open for
     /// what `path` leads to.
     fn alone_can_unmount(&self, path: &[u8], handle: &OwnedHandle) -> bool {
         if bun_paths::dirname(path).is_none() || !is_root_of_volume(handle) {
             return true;
         }
-        let Ok(path) = crate::long_path(path, Tag::open) else {
-            return false;
-        };
-        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
-        let flags = win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT;
-        let existing = win32::OPEN_EXISTING;
-        super::CreateFileW(&path, win32::READ_CONTROL, sharing, existing, flags)
-            .is_ok_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
+        Folder::open_entry(path)
+            .is_some_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
     }
 }
 
@@ -426,6 +520,44 @@ struct Folder {
 
 fn join(parent: &[u8], name: &str) -> Vec<u8> {
     bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec()
+}
+
+/// Whether nothing below the folder at `path` is open, and no program from there runs.
+fn is_content_unused(path: &[u8]) -> bool {
+    let mut folders = vec![path.to_vec()];
+    while let Some(folder) = folders.pop() {
+        let Ok(dir) = crate::Dir::open(&folder) else {
+            return false;
+        };
+        let mut entries = crate::iterate_dir(dir.fd());
+        loop {
+            let name = match entries.next() {
+                Ok(Some(entry)) => entry.name.slice_u8().to_vec(),
+                Ok(None) => break,
+                Err(_) => return false,
+            };
+            let path = bun_paths::Path::from_parts(&[&folder, &name]).to_vec();
+            let options = crate::NtCreateFileOptions {
+                access_mask: win32::DELETE | win32::FILE_READ_ATTRIBUTES | win32::SYNCHRONIZE,
+                disposition: win32::FILE_OPEN,
+                options: win32::FILE_OPEN_REPARSE_POINT | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+                attributes: 0,
+                // This fails if it is open already.
+                sharing_mode: 0,
+            };
+            let opened = (crate::nt_path(&path, Tag::unlink).ok())
+                .and_then(|path| super::NtCreateFile(None, &path, options).ok());
+            let Some(handle) = opened else {
+                return false;
+            };
+            if is_plain_folder(&handle) {
+                folders.push(path);
+            } else if !super::fs::can_be_deleted(&handle) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether it's a folder and not a link to one.
@@ -473,10 +605,37 @@ impl Folder {
         .ok()
     }
 
+    /// What lies at `path`, which can be a link or a folder that a volume is mounted at.
+    fn open_entry(path: &[u8]) -> Option<OwnedHandle> {
+        super::CreateFileW(
+            &crate::long_path(path, Tag::open).ok()?,
+            win32::READ_CONTROL,
+            SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE,
+            win32::OPEN_EXISTING,
+            win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT,
+        )
+        .ok()
+    }
+
     /// The folder that `path` leads to, if this user can make files and folders in it.
     fn open(path: &[u8]) -> Option<Folder> {
         let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
         Folder::new(Folder::open_for(access, SHARE_ALL_BUT_DELETION, path)?)
+    }
+
+    /// The folder that `path` leads to, if this user can make folders in it. More isn't needed for one of its own in there.
+    fn open_for_folders(path: &[u8]) -> Option<Folder> {
+        Folder::new(Folder::open_for(
+            FILE_ADD_SUBDIRECTORY,
+            SHARE_ALL_BUT_DELETION,
+            path,
+        )?)
+    }
+
+    /// Whether `path` names this folder without a link. Case makes no difference, nor do short names.
+    fn is_named_by(&self, path: &[u8]) -> bool {
+        self.path.eq_ignore_ascii_case(path)
+            || expand_short_names(path).is_some_and(|long| self.path.eq_ignore_ascii_case(&long))
     }
 
     /// The path, without links, of the folder that `path` leads to.
@@ -501,6 +660,46 @@ impl Folder {
     fn hold(self) -> Vec<u8> {
         let _ = self.handle.into_raw_handle();
         self.path
+    }
+
+    /// The same until the programs have ended too that this process starts, and those that they start. They can outlive it.
+    fn hold_with_children(self) -> Vec<u8> {
+        let _ = super::make_inheritable(self.handle.as_raw_handle());
+        lock_held_with_children().push(self.handle);
+        self.path
+    }
+}
+
+/// What [`Folder::hold_with_children`] holds.
+static HELD_WITH_CHILDREN: std::sync::Mutex<Vec<OwnedHandle>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_held_with_children() -> std::sync::MutexGuard<'static, Vec<OwnedHandle>> {
+    let held = HELD_WITH_CHILDREN.lock();
+    held.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For the list of handles that a child inherits.
+pub(super) fn handles_for_children() -> Vec<HANDLE> {
+    let held = lock_held_with_children();
+    held.iter().map(OwnedHandle::as_raw_handle).collect()
+}
+
+/// For a child that inherits nothing.
+pub(super) fn duplicate_handles_for_child(child: HANDLE) {
+    for handle in handles_for_children() {
+        let mut target = null_mut();
+        // SAFETY: the handles are open; `target` is a valid out-param, for a handle of the child.
+        unsafe {
+            super::kernel32::DuplicateHandle(
+                super::GetCurrentProcess(),
+                handle,
+                child,
+                &raw mut target,
+                0,
+                1,
+                super::DUPLICATE_SAME_ACCESS,
+            )
+        };
     }
 }
 
@@ -544,7 +743,13 @@ pub struct TemporaryFolder {
     preferred: Vec<u8>,
     /// `preferred` without links, if it belongs to this user.
     found: Option<Vec<u8>>,
-    own: std::sync::OnceLock<Option<Vec<u8>>>,
+    own: std::sync::OnceLock<Option<OwnFolder>>,
+}
+
+struct OwnFolder {
+    path: Vec<u8>,
+    /// Whether later processes of this user find the same one.
+    is_lasting: bool,
 }
 
 impl TemporaryFolder {
@@ -570,13 +775,25 @@ impl TemporaryFolder {
         self.found.as_deref()
     }
 
-    /// `preferred()`, or else the one that Windows has for this user, whatever the environment says.
+    /// The one that Windows has for this user, whatever the environment says.
+    fn own(&self) -> Option<&OwnFolder> {
+        self.own
+            .get_or_init(|| find_or_make_own_folder(&self.preferred))
+            .as_ref()
+    }
+
+    /// `preferred()`, or else the user's own.
     fn of_user(&self) -> Option<&[u8]> {
-        let own = || {
-            self.own
-                .get_or_init(|| find_or_make_own_folder(&self.preferred))
-        };
-        self.preferred().or_else(|| own().as_deref())
+        self.preferred()
+            .or_else(|| self.own().map(|own| &own.path[..]))
+    }
+
+    /// `path()`, if no other user can put anything in it and later processes of this user find it again.
+    pub fn lasting_path(&self) -> Option<&[u8]> {
+        self.preferred().or_else(|| {
+            let own = self.own().filter(|own| own.is_lasting)?;
+            Some(&own.path[..])
+        })
     }
 
     /// Whether no other user can put anything in `path()`.
@@ -589,35 +806,39 @@ impl TemporaryFolder {
     }
 }
 
-/// The folder that `preferred` names in the environment, if no other user can write to it or replace it. One that is missing is
-/// made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on where Bun was started.
+/// As many as Windows follows.
+const MAX_LINKS: u32 = 63;
+
+/// The folder that `preferred` names in the environment, if no other user can write to it or replace it, or a link that leads to
+/// it. One that is missing is made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on
+/// where Bun was started.
 fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     let user = User::current()?;
     if !bun_paths::is_fully_qualified(preferred) {
         return None;
     }
-    let belongs_to_user = |folder: &Folder| {
-        user.alone_can_change(folder) && user.alone_can_replace_parents_of(folder)
+    let open = |path: &[u8]| {
+        Folder::open(path).filter(|folder| {
+            user.alone_can_change(folder)
+                && user.alone_can_replace_parents_of(folder)
+                && (folder.is_named_by(path) || user.alone_can_redirect(path, MAX_LINKS))
+        })
     };
-    let found = Folder::open(preferred).or_else(|| {
+    let folder = open(preferred).or_else(|| {
         let preferred = bun_paths::without_trailing_sep(preferred);
-        Folder::open(bun_paths::dirname(preferred)?).filter(belongs_to_user)?;
+        open(bun_paths::dirname(preferred)?)?;
         // Another process may be making it too.
         let _ = crate::mkdir(&bun_core::ZBox::from_bytes(preferred), 0o700);
-        Folder::open(preferred)
-    });
-    let folder = found.filter(belongs_to_user)?;
+        open(preferred)
+    })?;
     // Only a link makes a difference. The spelling stays.
-    let is_same = folder.path.eq_ignore_ascii_case(preferred)
-        || expand_short_names(preferred)
-            .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
-    Some(match is_same {
+    Some(match folder.is_named_by(preferred) {
         true => preferred.to_vec(),
         false => folder.path,
     })
 }
 
-fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
     let user = User::current()?;
     let own = match &user.container {
         Some(_) => find_folder_of_container(&user),
@@ -625,18 +846,31 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         None if is_token_restricted() => return None,
         None => find_own_folder(&user),
     };
-    if own.is_some() {
-        return own;
+    if let Some(path) = own {
+        return Some(OwnFolder {
+            path,
+            is_lasting: true,
+        });
     }
     // An account without a profile.
-    let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
-    let name = format!(
-        ".bun-{}-{:x}",
-        super::user_unique_id(),
-        bun_core::fast_random()
-    );
-    let folder = user.make_private(&join(&shared.path, &name), win32::FILE_CREATE)?;
-    Some(folder.hold())
+    let shared = find_parent_for_own_folder(&user, preferred)?;
+    Some(OwnFolder {
+        path: user.make_new_in(&shared)?.hold_with_children(),
+        is_lasting: false,
+    })
+}
+
+/// `preferred`, or the folder that every account of this Windows can make folders in.
+fn find_parent_for_own_folder(user: &User, preferred: &[u8]) -> Option<Folder> {
+    if bun_paths::is_fully_qualified(preferred)
+        && let Some(folder) = Folder::open_for_folders(preferred)
+        && (folder.is_named_by(preferred) || user.alone_can_redirect(preferred, MAX_LINKS))
+    {
+        return Some(folder);
+    }
+    let windows =
+        bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("SystemRoot"))?);
+    Folder::open_for_folders(&join(&windows, "Temp"))
 }
 
 /// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.
@@ -709,4 +943,215 @@ fn is_token_restricted() -> bool {
     // SAFETY: the token is open.
     super::process_token()
         .is_some_and(|token| unsafe { IsTokenRestricted(token.as_raw_handle()) != 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::super::process::{
+        self, Command, Console, Descriptor, InheritedHandles, Invocation, Options, StreamDirection,
+    };
+    use super::super::{PipeDirection, PipeMode, create_pipe_pair};
+    use super::*;
+
+    fn create_parent(name: &str) -> (PathBuf, Folder) {
+        // On the drive of this program, so that a hard link can lead to it.
+        let program = std::env::current_exe().unwrap();
+        let parent = program.with_file_name(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir(&parent).unwrap();
+        let folder = Folder::open(parent.to_str().unwrap().as_bytes()).unwrap();
+        (parent, folder)
+    }
+
+    fn path_of(folder: &Folder) -> PathBuf {
+        PathBuf::from(str::from_utf8(&folder.path).unwrap())
+    }
+
+    #[test]
+    fn a_new_folder_takes_the_place_of_one_that_no_process_uses() {
+        let (parent, shared) = create_parent("numbered-folders");
+        let user = User::current().unwrap();
+        let make = || user.make_new_in(&shared).unwrap();
+        let is_empty = |path: &Path| std::fs::read_dir(path).unwrap().next().is_none();
+
+        let first = make();
+        let path = path_of(&first);
+        std::fs::write(path.join("a"), "a").unwrap();
+        std::fs::create_dir(path.join("b")).unwrap();
+        std::fs::write(path.join("b").join("c"), "c").unwrap();
+        std::fs::hard_link(std::env::current_exe().unwrap(), path.join("node.exe")).unwrap();
+        let second = make();
+        assert_ne!(path_of(&second), path);
+        assert!(path.join("b").join("c").exists());
+
+        drop(first);
+        let third = make();
+        assert_eq!(path_of(&third), path);
+        assert!(is_empty(&path));
+
+        // It stays, with all that is in it, while a file is open or a program from there runs.
+        std::fs::write(path.join("a"), "a").unwrap();
+        std::fs::write(path.join("z"), "z").unwrap();
+        let open = std::fs::File::open(path.join("z")).unwrap();
+        drop(third);
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists());
+        drop(open);
+        let tool = path.join("tool.exe");
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &tool).unwrap();
+        let mut program = std::process::Command::new(&tool)
+            .args(["/d", "/q", "/k", "echo ready"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = [0; 5];
+        std::io::Read::read_exact(program.stdout.as_mut().unwrap(), &mut output).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists() && path.join("z").exists());
+        program.wait().unwrap();
+        while path_of(&make()) != path {
+            std::thread::yield_now();
+        }
+        assert!(is_empty(&path));
+
+        // A folder that others can access stays.
+        std::fs::write(path.join("a"), "a").unwrap();
+        let is_shared = std::process::Command::new("icacls")
+            .args([
+                path.as_os_str(),
+                "/grant".as_ref(),
+                "*S-1-1-0:(OI)(CI)F".as_ref(),
+            ])
+            .output()
+            .unwrap();
+        assert!(is_shared.status.success());
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists());
+
+        // So does a link.
+        std::fs::remove_dir_all(&path).unwrap();
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("a"), "a").unwrap();
+        let [target_name, link] =
+            [&target, &path].map(|it| bun_core::ZBox::from_bytes(it.to_str().unwrap().as_bytes()));
+        super::super::create_junction(&target_name, &link).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        assert!(target.join("a").exists());
+
+        drop((second, shared));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_the_name_of_the_preferred_folder() {
+        let user = User::current().unwrap();
+        let own = String::from_utf8(find_own_folder(&user).unwrap()).unwrap();
+        let parent = Path::new(&own).join(format!("preferred-folders-{}", std::process::id()));
+        std::fs::create_dir(&parent).unwrap();
+        let closed = Folder::open(parent.to_str().unwrap().as_bytes()).unwrap();
+        assert!(user.alone_can_change(&closed) && user.alone_can_replace_parents_of(&closed));
+        drop(closed);
+
+        let make = |name: &str| {
+            let path = parent.join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        let link = |target: &Path, name: PathBuf| {
+            let [target, link] = [target, &name]
+                .map(|it| bun_core::ZBox::from_bytes(it.to_str().unwrap().as_bytes()));
+            super::super::create_junction(&target, &link).unwrap();
+            name
+        };
+        let find = |path: &Path| {
+            find_preferred_folder(path.to_str().unwrap().as_bytes())
+                .map(|it| PathBuf::from(String::from_utf8(it).unwrap()))
+        };
+        let target = make("target");
+
+        assert_eq!(find(&target), Some(target.clone()));
+        let own_link = link(&target, parent.join("link"));
+        assert_eq!(find(&own_link), Some(target.clone()));
+        assert_eq!(
+            find(&link(&own_link, parent.join("link-to-link"))),
+            Some(target.clone())
+        );
+
+        // A missing folder is made where the link leads.
+        assert_eq!(
+            find(&own_link.join("missing")),
+            Some(target.join("missing"))
+        );
+
+        let loops = parent.join("loop");
+        link(&loops, loops.clone());
+        assert_eq!(find(&loops), None);
+
+        for name in ["link", "link-to-link", "loop"] {
+            std::fs::remove_dir(parent.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_folder_stays_while_a_program_runs_that_a_child_has_started() {
+        let (parent, shared) = create_parent("folders-of-children");
+        let user = User::current().unwrap();
+        let make = || user.make_new_in(&shared).unwrap();
+        let folder = make();
+        let path = path_of(&folder);
+        folder.hold_with_children();
+
+        let mode = PipeMode::Synchronous;
+        let stdin = create_pipe_pair(mode, mode, PipeDirection::Outbound).unwrap();
+        let stdout = create_pipe_pair(mode, mode, PipeDirection::Inbound).unwrap();
+        let encode = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        // The second one says that it runs, and then waits for the end of its input.
+        let arguments = "cmd.exe /d /c cmd.exe /d /q /k echo ready".split(' ');
+        let command = Command::resolve(Invocation {
+            file: encode("cmd.exe"),
+            arguments: arguments.map(encode).collect(),
+            has_verbatim_arguments: false,
+            environment: std::env::vars()
+                .map(|(name, value)| encode(&format!("{name}={value}")))
+                .collect(),
+            cwd: None,
+        });
+        let options = Options {
+            descriptors: &[
+                Some(Descriptor::from_pipe(stdin.theirs).unwrap()),
+                Some(Descriptor::from_pipe(stdout.theirs).unwrap()),
+                Some(Descriptor::open_null_device(StreamDirection::Output).unwrap()),
+            ],
+            inherited_handles: InheritedHandles::Explicit(None),
+            console: Console::Hidden,
+            hide_window: true,
+            is_detached: false,
+            job: None,
+        };
+        let child = process::spawn(command.unwrap(), &options).unwrap();
+        let mut output = [0; 5];
+        let stdout = crate::File::from(stdout.ours);
+        stdout.read_all(&mut output).unwrap();
+        assert_eq!(&output, b"ready");
+
+        // As if this process had ended.
+        lock_held_with_children().clear();
+        process::kill(child.handle.as_raw_handle(), 9).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.exists());
+
+        drop(stdin.ours);
+        while path_of(&make()) != path {
+            std::thread::yield_now();
+        }
+        drop((shared, stdout));
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
 }

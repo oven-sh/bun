@@ -2191,6 +2191,21 @@ describe("TypeScript extension rewrite matrix", () => {
   );
 });
 
+test.concurrent("an absolute path into node_modules prefers .js to .ts, like a relative one", async () => {
+  using dir = tempDir("resolve-absolute-node-modules", {
+    "node_modules/dep/index.js": `
+      const { join } = require("path");
+      console.log(require(join(__dirname, "a")), require(join(__dirname, "dir")));
+    `,
+    "node_modules/dep/a.js": `module.exports = "js";`,
+    "node_modules/dep/a.ts": `module.exports = "ts";`,
+    "node_modules/dep/dir/index.js": `module.exports = "js";`,
+    "node_modules/dep/dir/index.ts": `module.exports = "ts";`,
+    "index.cjs": `require("dep");`,
+  });
+  expect(await runWildcardScript(String(dir), "index.cjs")).toEqual({ stdout: "js js", stderr: "", exitCode: 0 });
+});
+
 // A tsconfig `paths` substitution that names a declaration file (`.d.ts`,
 // `.d.mts`, `.d.cts`, any case) is there for type checking only. The resolver
 // skips it, like esbuild does for `.d.ts`, and falls through to the next
@@ -3267,6 +3282,47 @@ test("workers concurrently resolve the same files through a symlinked directory"
     symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
   }
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});
+
+test("workers import the files that each of them has just written to the same folder", async () => {
+  // The listing of a small folder is read quickly, so the lookups of the workers overlap more often.
+  const folderCount = isDebug || isASAN ? 2 : 20;
+  const fileCount = 100;
+  using dir = tempDir("resolve-workers-write", {
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData, threadId } = require("node:worker_threads");
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const { join } = require("node:path");
+      const workerCount = 4;
+      if (isMainThread) {
+        const counts = new SharedArrayBuffer(12);
+        for (let i = 0; i < workerCount; i++) new Worker(__filename, { workerData: counts });
+        process.on("exit", () => {
+          const [, imported, rejected] = new Int32Array(counts);
+          console.log("imported:", imported, "rejected:", rejected);
+        });
+      } else {
+        const counts = new Int32Array(workerData);
+        const writeAndImport = async () => {
+          for (let folder = 0; folder < ${folderCount}; folder++) {
+            mkdirSync(join(__dirname, "" + folder), { recursive: true });
+            for (let file = 0; file < ${fileCount}; file++) {
+              const path = join(__dirname, "" + folder, threadId + "-" + file + ".mjs");
+              writeFileSync(path, "export default 1;");
+              await import(path).then(
+                () => Atomics.add(counts, 1, 1),
+                () => Atomics.add(counts, 2, 1),
+              );
+            }
+          }
+        };
+        if (Atomics.add(counts, 0, 1) + 1 === workerCount) Atomics.notify(counts, 0);
+        for (let started; (started = Atomics.load(counts, 0)) < workerCount; ) Atomics.wait(counts, 0, started);
+        writeAndImport();
+      }
+    `,
+  });
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(`imported: ${4 * folderCount * fileCount} rejected: 0`);
 });
 
 test("each of several tsconfig.json files of one size has its warning on its own line", async () => {

@@ -264,12 +264,12 @@ impl SelectedPackages {
     /// `... in 3 workspace packages`, then exit 1. `scripts` is already quoted.
     pub(crate) fn error_script_not_found(&self, ctx: &Command::ContextData, scripts: &[u8]) -> ! {
         let n = self.packages.len();
-        if n == 1 {
+        if let [only] = &self.packages[..] {
             Output::err_generic(
                 "Script {} not found in package \"{}\"",
                 (
                     BStr::new(scripts),
-                    BStr::new(&self.packages[0].display_name(&self.root_dir)),
+                    BStr::new(&only.display_name(&self.root_dir)),
                 ),
             );
         } else if ctx.workspaces {

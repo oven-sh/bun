@@ -1,5 +1,7 @@
-import { afterAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+// Runs alone: it judges by the processor seconds of a check.
+import { afterAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
 import { endChildren, longLimit, spawn } from "../children";
 
 afterAll(endChildren);
@@ -45,6 +47,67 @@ test.each([
   ],
 ])("beside a class, %s", async (_, source, expected) => {
   expect(await typeOfList(source)).toBe(expected);
+});
+
+async function errorsOf(source: string) {
+  const output = await check("export {};\n" + source);
+  const errors = Array.from(output.matchAll(/^a\.ts.*?: error (.*)/gm), match => match[1]);
+  expect(output).toContain(errors.length ? `Found ${errors.length} error` : "No type errors");
+  return errors;
+}
+
+test.concurrent("a mapped type filters the keys of objects whose properties have the same types", async () => {
+  expect(
+    await errorsOf(`declare function fields<const F>(fields: F): F;
+      declare const optional: { isOptional: true; a: 1 }, required: { isOptional: false };
+      type Optional<F> = { [K in keyof F]: F[K] extends { isOptional: true } ? K : never }[keyof F];
+      type Marked<F> = { [K in keyof F]: F[K] extends { isOptional: true } ? "?" : K }[keyof F];
+      const first = fields({ a: optional, b: required }), second = fields({ a: required, b: optional, c: optional });
+      type Is<A, B> = [A, B] extends [B, A] ? true : false;
+      const answers: number = null! as [
+        Is<Optional<typeof first>, "a">,
+        Is<Optional<typeof second>, "b" | "c">,
+        Is<Marked<typeof first>, "?" | "b">,
+        Is<Marked<typeof second>, "?" | "a">,
+      ];`),
+  ).toEqual([`TS2322: Type '[true, true, true, true]' is not assignable to type 'number'.`]);
+});
+
+test.concurrent("mapped types over the keys of one type have their own modifiers and templates", async () => {
+  expect(
+    await errorsOf(`interface Source { z: 1; readonly a?: 2 }
+      const same: number = null! as { [K in keyof Source]: Source[K] };
+      const keys: number = null! as { [K in keyof Source]: K };
+      const required: number = null! as { [K in keyof Source]-?: Source[K] };
+      const mutable: number = null! as { -readonly [K in keyof Source]: K };`),
+  ).toEqual(
+    [
+      `{ z: 1; readonly a?: 2 | undefined; }`,
+      `{ z: "z"; readonly a?: "a" | undefined; }`,
+      `{ z: 1; readonly a: 2; }`,
+      `{ z: "z"; a?: "a" | undefined; }`,
+    ].map(type => `TS2322: Type '${type}' is not assignable to type 'number'.`),
+  );
+});
+
+test.concurrent.each([
+  ["m(t: T[]): T", true],
+  ["m(t: T[]): U", false],
+  ["m(u: U[]): T", false],
+  ["m(t: T): { u: U }", false],
+  ["m(each: (u: U) => T): T", false],
+  ["m(this: U, t: T): T", false],
+  ["m(t: unknown): t is U", false],
+  ["m(t: T): T; m(): U", false],
+])("two instantiations of the method %s of a merged interface, which differ in U", async (method, areRelated) => {
+  expect(
+    await errorsOf(`interface Base<T, U> { ${method} }
+      interface Base<T, U> {}
+      interface Derived<T> extends Base<T, 1> { own: T }
+      declare const derived: Derived<"t">;
+      const wider: Base<string, 1> = derived;
+      const other: Base<"t", 2> = derived;`),
+  ).toEqual(areRelated ? [] : [`TS2322: Type 'Derived<"t">' is not assignable to type 'Base<"t", 2>'.`]);
 });
 
 const rows = (count: number, from: number) =>
@@ -261,4 +324,280 @@ test.concurrent.each([
 ])("a type argument is a unit type behind a method, and %s", async (_, declared, expected) => {
   const tagged = "interface Tagged<T> { get(): T; tag: T }\n";
   expect(await typeOfList(`${tagged}declare const p: ${declared};\nconst n: number = [p, q];`)).toBe(expected);
+});
+
+test.concurrent.each<[string, string, number[]]>([
+  [
+    "type parameters from its context",
+    "const f = (x => x) satisfies <T>(x: T) => T;\nconst n: number = f(1), s: string = f(1);",
+    [2322],
+  ],
+  [
+    "a this parameter from its context",
+    "const f = (function (x) {}) satisfies (this: Date, x: 1) => void;\nf(1);",
+    [2684],
+  ],
+  [
+    "a type predicate from its body",
+    "function f(x: 1 | 2) { return x === 1; }\ndeclare const v: 1 | 2;\nif (f(v)) { const one: 1 = v; }",
+    [],
+  ],
+])("a signature has what its declaration doesn't spell out: %s", async (_, source, expected) => {
+  expect(await codesOf(source)).toEqual(expected);
+});
+
+test.concurrent("a decorator that is accepted hides no error of the ones around it", async () => {
+  const declared =
+    "declare function good(value: undefined, context: {}): void;\ndeclare function bad(value: 1, context: {}): void;\n";
+  expect(await codesOf(`${declared}class C { @bad @good @bad a = 1; @good b = 1; @good m() {} }`)).toEqual([
+    1240, 1240, 1241,
+  ]);
+});
+
+describe("types with hundreds of members", () => {
+  const project = (source: string) => ({
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, jsx: "preserve", lib: ["es5"], types: [], skipLibCheck: true },
+    }),
+    "a.tsx": `declare namespace JSX { interface Element {} interface ElementChildrenAttribute { children: {} } }\n${source}`,
+  });
+  const command = [bunExe(), "check", "--no-pretty", "--all", "--threads=1"];
+  const repeat = (count: number, item: (index: number) => string, separator = " ") =>
+    Array.from({ length: count }, (_, index) => item(index)).join(separator);
+  const optional = (count: number, type: string, name = "o") => repeat(count, i => `${name}${i}?: ${type};`);
+
+  /** The type of each value that is assigned to `never`, and the code of every other error. */
+  async function answers(source: string, otherFiles: Record<string, string> = {}) {
+    using dir = tempDir("check-hundreds-of-members", { ...project(source), ...otherFiles });
+    await using proc = spawn({ cmd: command, cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const errors = stdout.matchAll(/error (TS\d+): (?:Type '(.*)' is not assignable to type 'never')?/g);
+    const found = Array.from(errors, match => match[2] ?? match[1]);
+    expect(exitCode, stdout + stderr).toBe(found.length === 0 ? 0 : 1);
+    return found;
+  }
+
+  describe("a constraint that's distributed while one of its members is being reduced to never", () => {
+    const cycle = `
+type Pick1<P> = P extends Other ? string : string[];
+interface Other { other: number }
+type Conflict = { kind: "a" } & { kind: typeof kind };
+const kind = inner(null!);
+function inner<P extends Conflict | Other>(it: Pick1<P>) { return it.length; }`;
+    const use = "function outer<P extends Conflict | Other>(it: Pick1<P>) { it.toUpperCase(); }";
+
+    test.concurrent("isn't the answer for the use that began the reduction", async () => {
+      expect(await answers(use + cycle)).toEqual([]);
+    });
+
+    test.concurrent("isn't the answer for a later use", async () => {
+      const reduce = "declare const conflict: Conflict; conflict.kind;";
+      expect(await answers(reduce, { "b.ts": use, "c.ts": cycle })).toEqual(["TS2339"]);
+    });
+  });
+
+  describe("a contextual property that's too complex is reported at every use", () => {
+    const types = `
+type Digit = ${repeat(10, String, " | ")};
+type Objects<K> = K extends string ? { [P in K]: 1 } : never;
+type Many<Prefix extends string> = Objects<\`\${Prefix}\${Digit}\${Digit}\${0 | 1 | 2 | 3}\`>;
+type Context = ({ [key: string]: Many<"a"> } & { [key: \`p\${string}\`]: Many<"b"> }) | { p: 1 };
+declare function one(): 1;
+`;
+    const use = (index: number) => `const use${index}: Context = { p: one() };`;
+
+    test.concurrent("in one file", async () => {
+      expect(await answers(types + repeat(3, use, "\n"))).toEqual(["TS2590", "TS2590", "TS2590"]);
+    });
+
+    test.concurrent("in several files", async () => {
+      const uses = { "b.ts": use(0), "c.ts": use(1), "d.ts": use(2) };
+      expect(await answers(types, uses)).toEqual(["TS2590", "TS2590", "TS2590"]);
+    });
+  });
+
+  const props = (count: number) => `
+type Props =
+  | { ${optional(count, "string")} link?: string; mode?: "a"; flag?: never; children?: never; on(it: 1): void }
+  | { ${optional(count, "never")} link?: never; mode?: "b"; flag?: true; children?: never; on(it: 2): void }
+  | { ${optional(count, "never")} link?: never; mode?: "c"; flag?: never; children: string; on(it: 3): void };
+declare function Box(props: Props): JSX.Element;
+declare let seen: never;
+`;
+
+  describe.each([2, 100])("with %d more members", count => {
+    test.concurrent("each element is discriminated by its own attributes", async () => {
+      const elements = `
+<Box link="x" on={it => { seen = it }} />;
+<Box mode="b" on={it => { seen = it }} />;
+<Box mode="a" on={it => { seen = it }} />;
+<Box flag on={it => { seen = it }} />;
+<Box o1="x" on={it => { seen = it }} />;
+<Box mode="c" on={it => { seen = it }}>text</Box>;
+<Box on={it => {}} />;
+Box({ mode: "b", on(it) { seen = it } });`;
+      const once = ["1", "2", "1", "2", "1", "3", "TS7006", "2"];
+      expect(await answers(props(count) + elements + elements)).toEqual([...once, ...once]);
+    });
+
+    test.concurrent.each([
+      ["given", "given", "omitted", "given", "omitted"],
+      ["omitted", "omitted", "given", "omitted", "given"],
+    ])("a discriminant is only undefined where it's omitted, if it's %s at first", async (...uses) => {
+      const source = `
+declare function take(props:
+  | { ${optional(count, "string")} key: string; on(it: 1): void }
+  | { ${optional(count, "never")} key?: never; on(it: 2): void }): void;
+declare let seen: never;
+${uses.map(use => (use === "given" ? "take({ key: String(), on(it) {} });" : "take({ on(it) { seen = it } });")).join("\n")}`;
+      expect(await answers(source)).toEqual(uses.map(use => (use === "given" ? "TS7006" : "2")));
+    });
+
+    test.concurrent("required and inherited properties are found among optional ones", async () => {
+      const source = `
+interface Wide<T> {
+  ${optional(count, "string", "before")}
+  first: number; between?: number; toString?: () => T; length?: T; last: number;
+  ${optional(count, "string", "after")}
+}
+declare function infer<T>(wide: Wide<T>): T;
+declare let seen: never, strings: Wide<string>, numbers: Wide<number>;
+declare const callable: { (): void; first: 1; last: 1 };
+strings = { first: 1, last: 1 };
+strings = { first: 1 };
+strings = { last: 1 };
+strings = { first: 1, last: 1, after1: 1 };
+numbers = { first: 1, last: 1 };
+strings = callable;
+seen = infer({ first: 1, last: 1 });`;
+      expect(await answers(source)).toEqual(["TS2741", "TS2741", "TS2322", "TS2322", "TS2322", "string"]);
+    });
+
+    test.concurrent("a key finds every index signature that applies to it", async () => {
+      const source = `
+type Table = Record<${repeat(count, i => `\`o${i}(\${string})\``, " | ")}, 0> &
+  { [key: \`ab\${string}\`]: 1 | 2 | 3 } & { [key: \`a\${string}\`]: 2 | 3 | 4 | 5 } &
+  { [key: \`\${string}z\`]: 3 | 5 | 6 } & { [key: number]: 7 } & { [key: string]: 8 };
+declare const table: Table;
+declare let seen: never;
+seen = table.abc;
+seen = table.a;
+seen = table.abz;
+seen = table.xz;
+seen = table["1"];
+seen = table.x;
+seen = table["o1(x)"];
+seen = table[null! as \`abc\${number}\`];
+seen = table[null! as \`a\${number}z\`];`;
+      expect(await answers(source)).toEqual([
+        "2 | 3",
+        "2 | 3 | 4 | 5",
+        "3",
+        "3 | 5 | 6",
+        "7",
+        "8",
+        "0",
+        "2 | 3",
+        "3 | 5",
+      ]);
+    });
+
+    test.concurrent("a literal that a union has isn't inferred to its type parameter", async () => {
+      const source = `
+declare function pick<const T = "default">(it: T | ${repeat(count, i => `"o${i}"`, " | ")} | "z"): T;
+declare let seen: never;
+seen = pick(null! as "z" | "other");
+seen = pick(null! as "o0" | "z" | 1);
+seen = pick("z");`;
+      expect(await answers(source)).toEqual(['"other"', "1", '"z"']);
+    });
+  });
+
+  async function growth(small: string, large: string) {
+    const measure = async (source: string) => {
+      using dir = tempDir("check-hundreds-of-members", project(source));
+      return await measureCommand(String(dir), command, longLimit);
+    };
+    const [from, to] = [await measure(small), await measure(large)];
+    return workRatio(to, from);
+  }
+
+  describe.skipIf(isDebug || isASAN)("the cost of a use doesn't grow with", () => {
+    test.each<[string, (count: number) => string]>([
+      [
+        "the discriminants that it omits",
+        count => props(count) + repeat(3000, () => `<Box mode="a" link="x" on={() => {}} />;`, "\n"),
+      ],
+      [
+        "the patterns that its key doesn't match",
+        count =>
+          `declare const table: Record<${repeat(count * 4, i => `\`o${i}(\${string})\``, " | ")}, 0>;\n` +
+          repeat(10_000, i => `table["o1(${i})"];`, "\n"),
+      ],
+      [
+        "the constraint that a conditional type distributes over",
+        count =>
+          `type Path = ${repeat(count, i => `"/o${i}/:id/"`, " | ")};\n` +
+          "type Names<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Name | Names<Rest> : never;\n" +
+          "declare function get<T>(): <P extends Path>(path: P, names: Record<Names<P>, string>) => T;\n" +
+          repeat(1000, i => `get<${i}>()("/o1/:id/", { id: "x" });`, "\n"),
+      ],
+    ])("%s", async (_, source) => {
+      expect(await growth(source(10), source(400))).toBeLessThan(3);
+    });
+  });
+});
+
+test.concurrent.each([
+  [
+    "a literal keeps its type only where a constraint asks for it",
+    'declare function f<K extends string, N>(o: { k: K; n: N[] }, s?: string): [K, N];\nconst r = f({ k: "a", n: [1] }, "s");',
+    '["a", number]',
+  ],
+  [
+    "a literal keeps its type for a const type parameter",
+    'declare function f<const T>(list: T[], other: unknown): T;\nconst r = f(["a", 1], 2);',
+    '"a" | 1',
+  ],
+  [
+    "a literal keeps its type for a template literal type",
+    'const r = { a: "id-1", b: ["B"], c: "c" } satisfies { a: `id-${number}`; b: Uppercase<string>[]; c: string };',
+    '{ a: "id-1"; b: "B"[]; c: string; }',
+  ],
+  [
+    "a literal that one overload takes as any string is a literal for the next",
+    'declare function f(s: string, n: number): 1;\ndeclare function f<T extends string>(s: T, n: string): T;\nconst r = f("a", "b");',
+    '"a"',
+  ],
+  [
+    "a type parameter is an ordinary type argument in its own function",
+    "function f<T>(x: T, again?: boolean): T[] { return again ? f(x) : [x] }\nconst r = f<string>;",
+    "(x: string, again?: boolean | undefined) => string[]",
+  ],
+  [
+    "`this` in an arrow function is that of the nearest method",
+    "class A { m() { return [() => this, { o: 1, m() { return (() => this.o)() } }.m()] as const } static s() { return () => this } }\nconst r = [new A().m(), A.s()] as const;",
+    "readonly [readonly [() => A, number], () => typeof A]",
+  ],
+])("%s", async (_, source, expected) => {
+  expect(await typeOfList(source + "\nconst n: number = [r] as const;")).toBe(`readonly [${expected}]`);
+});
+
+test.concurrent("intersections, unions and templates of hundreds of keys", async () => {
+  expect(
+    await errorsOf(`type Keys = ${Array.from({ length: 300 }, (_, i) => `"k${i}"`).join(" | ")};
+      enum Key { One = "k1" }
+      const answers: number = null! as [
+        "k1" & Keys,
+        Keys & "other",
+        Key.One & Keys,
+        Keys & ("k3" | "other" | "k2"),
+        \`a\${Keys}\` & ("ak1" | "k1a"),
+        \`\${Keys}a\` & ("ak1" | "k1a"),
+        ("a" | Keys | "") & ("a" | "ak1"),
+        Exclude<Keys | \`k1\${string}\` | \`k\${string}9\`, \`k\${2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}\${string}\`>,
+      ];`),
+  ).toEqual([
+    `TS2322: Type '["k1", never, Key, "k2" | "k3", "ak1", "k1a", "a", "k0" | \`k\${string}9\` | \`k1\${string}\`]' is not assignable to type 'number'.`,
+  ]);
 });

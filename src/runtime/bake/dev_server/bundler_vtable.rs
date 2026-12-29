@@ -28,8 +28,8 @@ bun_bundler::link_impl_DevServerHandle! {
             (*this).put_or_overwrite_asset(path, blob, content_hash);
             Ok(())
         },
-        track_resolution_failure(import_source, specifier, renderer, loader) => {
-            (*this).track_resolution_failure(import_source, specifier, renderer, loader);
+        track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader) => {
+            (*this).track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader);
             Ok(())
         },
         is_file_cached(abs_path, side) => {

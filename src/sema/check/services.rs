@@ -926,6 +926,24 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
     }
 
+    /// The type that the expression `node` would have in a place where `contextual_type` is expected.
+    pub fn type_of_expression_in_context(
+        &mut self,
+        node: NodeRef,
+        contextual_type: Option<TypeId>,
+    ) -> TypeId {
+        match self.expr_of(node) {
+            Some(e) => (self.c).type_of_expression_in_context(node.file, e, contextual_type),
+            None => TypeId::ERROR,
+        }
+    }
+
+    /// `isContextSensitive`
+    pub fn is_context_sensitive(&mut self, node: NodeRef) -> bool {
+        self.expr_of(node)
+            .is_some_and(|e| self.c.is_context_sensitive(node.file, e))
+    }
+
     /// The scope in which names at `node` are resolved.
     fn scope_at(&self, node: NodeRef) -> Option<ScopeId> {
         let (hir, mut at) = self.valid(node)?;

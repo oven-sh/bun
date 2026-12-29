@@ -134,6 +134,7 @@ extern "C" void Bun__JSThreads__didWakeDormantThreads(const void* group);
 extern "C" bool Bun__JSThreads__wouldErrorBeFatal(void* bunVM, bool isRejection);
 extern "C" bool Bun__JSThreads__rejectionsOnlySetExitCode(void* bunVM);
 extern "C" bool isBunTest;
+extern "C" bool Bun__JSThreads__mayAnswerRequests();
 extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
 extern "C" bool Bun__JSThreads__hasErrorsForTestRunner(const void* group);
 extern "C" bool Bun__JSThreads__mayWakeThread(void* bunVM);
@@ -184,6 +185,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     }
 
     bool runsTests() final { return isBunTest; }
+    bool mayAnswerRequests() final { return Bun__JSThreads__mayAnswerRequests(); }
 
     TriState wouldErrorBeFatal(JSGlobalObject* realm, bool isRejection) final
     {

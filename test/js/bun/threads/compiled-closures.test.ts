@@ -28,3 +28,11 @@ describe.each([
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+test("the descriptors of a function are those of one moment", async () => {
+  using dir = tempDir("threads-compiled-descriptors", {});
+  const executable = join(String(dir), isWindows ? "program.exe" : "program");
+  const fixture = join(import.meta.dir, "compiled-closures-descriptors-fixture.js");
+  expect(await run(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+}, 120_000);

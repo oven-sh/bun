@@ -376,6 +376,7 @@ __attribute__((always_inline)) void us_wakeup_loop(struct us_loop_t *loop) {
 }
 
 void us_internal_loop_link_group(struct us_loop_t *loop, struct us_socket_group_t *group) {
+    Bun__JSThreads__didOpenInput();
     /* Insert this group as the head of loop */
     group->next = loop->data.head;
     group->prev = 0;

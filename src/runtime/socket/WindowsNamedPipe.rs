@@ -344,6 +344,7 @@ impl WindowsNamedPipe {
 
     /// The transport of `socket`.
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
+        bun_core::js_threads::did_open_input();
         let global_this = GlobalRef::from(cx.global());
         let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
             ref_count: Cell::new(1),

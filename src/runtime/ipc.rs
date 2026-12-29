@@ -1896,6 +1896,7 @@ impl SendQueue {
     #[cfg(windows)]
     pub(crate) fn windows_configure_server(&self, pipe: Pipe) -> bun_sys::Result<()> {
         log!("configureServer");
+        bun_core::js_threads::did_open_input();
         pipe.update_ref(false);
         pipe.enable_eager_drain();
         let owner = Owner::new(PollTag::IpcChannel, self.root_ptr().cast());

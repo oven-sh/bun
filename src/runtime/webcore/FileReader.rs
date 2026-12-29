@@ -329,6 +329,9 @@ impl FileReader {
                             }
                             lazy_file = Some(opened.file);
                             pollable = opened.pollable;
+                            if pollable {
+                                bun_core::js_threads::did_open_input();
+                            }
                             #[cfg(unix)]
                             {
                                 file_type = opened.file_type;
@@ -388,6 +391,7 @@ impl FileReader {
                 Ok(result) => {
                     #[cfg(windows)]
                     if !self.reader.has_flag(ReaderFlags::DISK_FILE) {
+                        bun_core::js_threads::did_open_input();
                         self.io_ref.set(Some(self.ref_guard()));
                     }
                     self.on_read_result(result);

@@ -179,6 +179,18 @@ describe("a tagged template that is not ASCII", () => {
   });
 
   test.concurrent.each([
+    ["// @bun", ""],
+    ["// @utf8 @bun", "é"],
+    ["// @utf8 @bun", "日本"],
+  ])("leaves the names in an inline source map that is not base64 as they are: %s %s", async (pragma, text) => {
+    const map = { version: 3, sources: ["café.ts"], sourcesContent: [""], names: [], mappings: ";AAAA" };
+    const source = `${pragma}
+      console.log(JSON.stringify(new Error(String.raw\`${text}\`).stack.match(/[^\\\\/]+\\.ts/)[0]));
+//# sourceMappingURL=data:application/json,${JSON.stringify(map)}`;
+    expect(await printed({ "a.js": source })).toEqual(["café.ts"]);
+  });
+
+  test.concurrent.each([
     ["é😀", "4 | null.tag(String.raw`é😀`, null.a);\n"],
     ["a\u2028b", "4 | null.tag(String.raw`a\n"],
   ])("is in the lines that are shown for an uncaught error of a bundle: %j", async (text, line) => {
@@ -315,6 +327,14 @@ describe("a tagged template that is not ASCII", () => {
     const outdir = join(String(dir), "out");
     await Bun.build({ entrypoints: [join(String(dir), "bun.mjs")], target: "node", splitting: true, outdir });
     expect(await run(join(outdir, "bun.js"))).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("is UTF-8 like the names that are kept for what a file with a hashbang imports", async () => {
+    const files = {
+      "bun.mjs": `#!/usr/bin/env bun\nimport { café } from "./lib.mjs"; console.log(JSON.stringify(café.name));`,
+      "lib.mjs": `export function café() {}`,
+    };
+    expect(await printed(files, { target: "node", minify: { identifiers: true, keepNames: true } })).toEqual(["café"]);
   });
 
   test.concurrent.each([

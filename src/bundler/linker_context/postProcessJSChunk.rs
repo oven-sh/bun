@@ -572,7 +572,8 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                 printed.is_utf8
                     // A hashbang gives only its own file the target.
                     || (!c.graph.ast.items_target()[*source_index as usize].is_bun()
-                        && !strings::is_all_ascii(&printed.code))
+                        && !(strings::is_all_ascii(&printed.code)
+                            && strings::is_all_ascii(&printed.function_names)))
             }
             _ => false,
         }) || (!c.options.target.is_bun()

@@ -8,8 +8,10 @@ import {
   zstdDecompress,
   zstdDecompressSync,
 } from "bun";
+import { dlopen, toArrayBuffer } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, rss, tls } from "harness";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
@@ -1687,6 +1689,49 @@ it.each([3, 7, 9, 10])("words whose hashes collide are not a reason to read behi
   for (const level of [1, 2, 3, 4]) {
     expect(data.equals(zstdDecompressSync(zstdCompressSync(last, { level })))).toBe(true);
   }
+});
+
+// https://github.com/oven-sh/bun/issues/51762
+describe.skipIf(!isLinux)("an output below 2 GiB gets the same bytes", () => {
+  it.each([
+    [1 << 15, 24],
+    [1 << 15, 60],
+    [1 << 21, 24],
+    [1 << 21, 60],
+  ])("with a dictionary of %d bytes and matches of up to %d", (dictionaryLength, matchLength) => {
+    const dictionary = createHash("shake128", { outputLength: dictionaryLength }).digest();
+    const pieces = Array.from({ length: 300 }, (_, i) => {
+      const start = dictionary.readUInt32LE(4 * (i % 3 ? i : i % 30)) % (dictionaryLength - 200);
+      return dictionary.subarray(start, start + (i % 2 ? 16 : matchLength));
+    });
+    const input = Buffer.concat(pieces);
+    const params = { [zlib.constants.ZSTD_c_compressionLevel]: 9 };
+    const frame = zlib.zstdCompressSync(input, { dictionary, params, pledgedSrcSize: input.length });
+    const decompressInto = (out: Buffer) => {
+      const stream = zlib.createZstdDecompress({ dictionary });
+      (stream as any)._handle.writeSync(zlib.constants.ZSTD_e_end, frame, 0, frame.length, out, 0, out.length);
+      stream.close();
+      return out;
+    };
+
+    const libc = dlopen(libcPathForDlopen(), {
+      mmap: { args: ["usize", "usize", "i32", "i32", "i32", "i64"], returns: "ptr" },
+      munmap: { args: ["ptr", "usize"], returns: "i32" },
+    });
+    using cleanup = new DisposableStack();
+    cleanup.defer(() => libc.close());
+    const [room, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS] = [input.length + 200, 3, 0x22];
+    const address = libc.symbols.mmap(0x7f00_0000, room, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0)!;
+    cleanup.defer(() => libc.symbols.munmap(address, room));
+    expect(address).toBeWithin(1, 2 ** 31);
+
+    const low = decompressInto(Buffer.from(toArrayBuffer(address, 0, room)));
+    expect(low.subarray(0, input.length)).toEqual(input);
+    // Copies write beyond their end. How far tells the quick ones from those that are done one by one.
+    if (process.arch === "x64") {
+      expect(low.subarray(input.length)).toEqual(decompressInto(Buffer.alloc(room)).subarray(input.length));
+    }
+  });
 });
 
 it("levels above the highest one are the highest one", () => {

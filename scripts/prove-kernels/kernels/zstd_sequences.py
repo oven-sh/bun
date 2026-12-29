@@ -42,7 +42,7 @@ PROBES = [
     ),
     Probe(
         "unzstd/sequences/mod.rs",
-        {it: it for it in "GROUP GROUP_BYTES_MAX CHUNK REACH_MAX".split()}
+        {it: it for it in "GROUP GROUP_BYTES_MAX CHUNK REACH_MAX SOURCE_MAX".split()}
         | {f"SLOTS[{i}]": f"SLOTS[{i}]" for i in range(8)}
         | {f"Group.{it}": f"core::mem::offset_of!(Group, {it})" for it in GROUP_FIELDS}
         | {
@@ -97,6 +97,8 @@ def pick(cells, index):
 
 class Data:
     """Subclasses say what is where on a processor."""
+
+    rest_of_gap = BitVecVal(0, 64)
 
     def __init__(self, image, writable, span=None):
         """`writable(group, field)`, where the group is `None` for the offsets to repeat."""
@@ -155,6 +157,7 @@ class Data:
             "out": self.out.base,
             "detached_len": self.detached.size,
             "detached_end": self.detached.end,
+            "rest_of_gap": self.rest_of_gap,
         }
         for name in values.keys() & self.FRAME.keys():
             s.set_field(self.frame, name, values[name])
@@ -248,12 +251,15 @@ class Data:
     def is_special(self, s, group, i):
         return pick(s.field(self.sequences, f"match_starts{group}"), i) < 0
 
+    def source_at(self, start, source):
+        return start + SignExt(32, source)
+
     def can_run(self, s, group, i, start):
         (literal_start, out_start), (literal_end, end) = self.ends_of(s, group, i), self.ends_of(s, group, i + 1)
         flagged, source = (pick(s.field(self.sequences, f"{it}{group}"), i) for it in ("match_starts", "sources"))
         match_start = flagged & 0x7FFF_FFFF
         literal_len, match_len = match_start - out_start, end - match_start
-        from_ = start + SignExt(32, source)
+        from_ = self.source_at(start, source)
         first_chunk = If(ULT(match_len, self.chunk), match_len, self.chunk)
         is_in_history = And(ULE(self.out.base, from_), ULT(from_, start))
         is_on_tape = And(Or(source >= 0, is_in_history), source <= match_start - first_chunk)
@@ -264,13 +270,18 @@ class Data:
             "has a source": Or(flagged < 0, is_on_tape, self.detached.holds(from_, 2 * self.chunk)),
         }
 
+    def is_gap(self):
+        limit = self.constants["REACH_MAX"] // 2
+        return And(SignExt(32, self.gap) == self.detached.end - self.out.base, self.gap < limit, self.gap > -limit)
+
+    def chosen_rest_of_gap(self):
+        return self.rest_of_gap
+
     def reach_is_sound(self):
         reach_len, limit = wide(self.reach_len), self.constants["REACH_MAX"]
-        is_gap = SignExt(32, self.gap) == self.detached.end - self.out.base
-        is_near = And(self.lag == 0, is_gap, self.gap < limit // 2, self.gap > -limit // 2)
         return {
             "the reach is detached": And(ULE(reach_len, self.detached.size), ULE(reach_len, limit // 4)),
-            "the reach is near": Or(reach_len == 0, is_near),
+            "the reach is near": Or(reach_len == 0, And(self.lag == 0, self.is_gap())),
         }
 
     def reaches(self, reach, start):

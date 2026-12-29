@@ -2,6 +2,7 @@
 
 from copy import copy
 from functools import cache, partial
+from itertools import product
 
 from z3 import And, BitVec, BitVecVal, Bool, If, Implies, Not, Or, UGE, ULE, ULT, is_bv_value
 
@@ -51,6 +52,7 @@ class Sequences(ZstdWorld):
         self.rows = [self.borrowed[kind] for kind in d.tables]
         self.facts = d.tables_have_sizes() | {
             "span": d.span == If(self.is_wide, 2 * d.chunk, BitVecVal(d.chunk, 64)),
+            "the rest of the gap": d.rest_of_gap == d.chosen_rest_of_gap(),
             "all of the tape may be written": d.out.floor == d.out.base,
             "the literals are not at the top": ULE(d.literals.end, -2 * COUNT_MAX * LITERAL_LEN_MAX),
         }
@@ -76,7 +78,7 @@ class Sequences(ZstdWorld):
             "sequences::Buffers",
             words("detached", "out_ends"),
             points={"literals": self.literals},
-            fixed={"detached": [d.detached.base, d.detached.size], "out": d.out.base},
+            fixed={"detached": [d.detached.base, d.detached.size], "out": d.out.base, "rest_of_gap": d.rest_of_gap},
         )
         self.sequence = self.shape("sequences::Sequence")
         self.changeable = [it for it in self.sequences.fields if it not in self.sequences.fixed]
@@ -178,6 +180,7 @@ class Sequences(ZstdWorld):
         """Between calls."""
         d, (tape, detached, detached_len) = copy(self.d), q["addresses"]
         d.out, d.detached = memory.Region("", base=tape), memory.Region("", detached_len, base=detached)
+        d.rest_of_gap = d.chosen_rest_of_gap()
         return self.are_staged(q, d) | self.can_read(q)
 
     def are_buffers(self, b):
@@ -290,6 +293,7 @@ class Sequences(ZstdWorld):
             slack = If(d.is_special(group, "", index), chunk, BitVecVal(2 * chunk, 64))
             return d.can_run(group, "", index, c["out"]) | {
                 "is wide": c["is_wide"] == wrapped(self.is_wide).term,
+                "is distant": Or(c["is_distant"] != 0, d.rest_of_gap == 0),
                 "literals": literals.holds(c["literals"] + literal_start, literal_end - literal_start + chunk),
                 "room": out.holds(c["out"], end + slack),
                 "history": ULE(c["out"] + start, c.old["out"]),
@@ -512,14 +516,14 @@ class Sequences(ZstdWorld):
             return specify_run(
                 "kernel::run", self.function(d.FILE, "run"), "sequences", cuts=cuts, uses=stages + self.assembly
             )
-        variants = lambda s: [And(self.is_wide == a, self.is_far == b) for a in (False, True) for b in (False, True)]
+        flags = self.is_wide, self.is_far, d.rest_of_gap == 0
+        variants = lambda s: [And(it) for it in product(*((Not(flag), flag) for flag in flags))]
         lanes = lambda q, r: {"short": And([d.can_run(q, r, i, out.base)["is short"] for i in range(d.group)])}
         are_short = lambda q: self.whichever_runs(q, partial(lanes, q))
         specify_run(
             "with_avx2",
             self.function(d.FILE, "with_avx2"),
             "sequences",
-            lambda c: {"out is high": UGE(out.base, 1 << 31)},
             cuts=lambda c: [
                 *run_with_cuts(c, "sequences"),
                 Cut("unsafe { overlap(sequences", cases=variants, within="{closure", shares_names=True),
@@ -529,7 +533,8 @@ class Sequences(ZstdWorld):
         )
         self.specify_portable_stages(weight)
         cuts, stages = lambda c: run_with_cuts(c, "self"), stages + ["Group::prepare", "Sequences::overlap"]
-        specify_run("run_portably", self.function(FILE, "run_portably"), "self", cuts=cuts, uses=stages)
+        is_whole = lambda c: {"the gap is whole": d.rest_of_gap == 0}
+        specify_run("run_portably", self.function(FILE, "run_portably"), "self", is_whole, cuts=cuts, uses=stages)
         specify_run("kernel::run", self.function(d.FILE, "run"), "sequences", uses=["with_avx2", "run_portably"])
 
     def specify_portable_stages(self, weight):
@@ -584,7 +589,8 @@ class Sequences(ZstdWorld):
                 self.function(FILE, "overlap"),
                 {"self": self.anywhere, "buffers": self.buffers, "finder": self.finder},
                 lambda c: self.are_buffers(c.old["buffers"])
-                | overlapping(c.old["self"], c.old["finder"], c, c.old["out"]),
+                | overlapping(c.old["self"], c.old["finder"], c, c.old["out"])
+                | {"the gap is whole": d.rest_of_gap == 0},
                 has_overlapped,
                 {
                     "self": [it for it in self.changeable if it not in ("addresses", "states", "bits_left")],

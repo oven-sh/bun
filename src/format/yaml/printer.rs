@@ -1166,9 +1166,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         if source.ends_with(b"\\") || strings::contains(source, b"\\\n") {
             return false;
         }
-        // Some lines in quotes aren't joined. Prettier prints what follows without indentation, which can't be parsed.
+        // Some lines in quotes aren't joined. Outside of brackets Prettier doesn't indent them, which can't be parsed.
+        let item = self.parent(node).and_then(|it| self.parent(it));
         if node.kind != Kind::Plain
             && node.position.start.line != node.position.end.line
+            && item.is_some_and(|it| it.kind == Kind::MappingItem)
             && let [_, content @ .., _] = source
             && self.flow_scalar_line_contents(node.kind, content).len() > 1
         {

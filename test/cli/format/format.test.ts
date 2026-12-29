@@ -3083,6 +3083,12 @@ describe.concurrent("bun fmt", () => {
         ["always", "a: >\n  bbbbbb \tcccccc dd\n", "a: >\n  bbbbbb \tcccccc\n  dd\n"],
         ["never", 'a: "\n  b"\n', 'a: "\n  b"\n'],
         ["never", "a: 'b\n  '\n", 'a: "b\n  "\n'],
+        // The comment stays out of the next value.
+        [
+          "never",
+          'a: [b: "\n  " # c\n  , d: "e\n\n  f"]\n',
+          'a: [\n    b: "\n    ", # c\n    d: "e\n\n      f",\n  ]\n',
+        ],
       ])("--prose-wrap=%s %j", async (proseWrap, before, after) => {
         expect(Bun.YAML.parse(after)).toEqual(Bun.YAML.parse(before));
         const files = { "a.yaml": before };

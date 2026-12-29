@@ -3403,6 +3403,19 @@ impl VirtualMachine {
         }
     }
 
+    /// A patched `Module.runMain` may pass `bun:main` to the original on a `Thread`.
+    #[cold]
+    pub fn generate_entry_point_on_thread(&self) -> Option<()> {
+        // SAFETY: the field is atomic.
+        if !unsafe { self.root_vm() }.has_patched_run_main.load() {
+            return None;
+        }
+        let (watch, main) = (self.hot_reload.get() != HotReload::None, self.main()?);
+        self.entry_point
+            .with_mut(|entry_point| entry_point.generate(watch, main))
+            .ok()
+    }
+
     fn load_main_after_preloads(&self) -> crate::CrateResult<&JSInternalPromise> {
         // Check if Module.runMain was patched.
         if self.has_patched_run_main.load()

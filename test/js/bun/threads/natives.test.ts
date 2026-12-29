@@ -78,6 +78,33 @@ describe("bun --useJSThreads", () => {
     expect(result).toEqual(passed);
   });
 
+  describe.each(["main.cjs", "main.mjs"])("a thread calls the original Module.runMain for %s", main => {
+    const runOnThread = (script: string) =>
+      run([bunExe(), "--useJSThreads", "--preload", "./preload.cjs", main], {
+        "preload.cjs": `
+          const Module = require("module"), { runMain } = Module;
+          Module.runMain = path => new Thread(runMain, path).asyncJoin();`,
+        [main]: script,
+      });
+
+    test.concurrent("which runs", async () => {
+      expect(await runOnThread(`console.log(Thread.current.id ? "done" : "on the main thread");`)).toEqual(passed);
+    });
+
+    test.concurrent("which fails", async () => {
+      const { stderr, exitCode } = await runOnThread(`
+        process.on("unhandledRejection", () => {});
+        throw new Error("of the entry point");`);
+      expect(stderr.match(/^error: .*/gm)).toEqual(["error: of the entry point"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.concurrent("which has a listener for its failure", async () => {
+      const script = `process.on("uncaughtException", error => console.log(error.message)); throw new Error("done");`;
+      expect(await runOnThread(script)).toEqual(passed);
+    });
+  });
+
   test.concurrent("a spy that a thread makes in a preload lasts for all files", async () => {
     const file = `test("a", () => expect(spied.f()).toBe("spy"));`;
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--preload", "./preload.js"], {

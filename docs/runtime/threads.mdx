@@ -605,7 +605,7 @@ Only the main thread can create a `Bun.ModuleGraph` or resolve a package through
 
 `bun compile` doesn't follow a `require` that you pass to a thread as an argument, so the file is missing when the program runs. Call `require()` by its name inside the thread's function.
 
-A thread that imports a module whose top-level `await` never settles doesn't end. `bun test` can then hang instead of reporting that the file never finished loading.
+A thread that imports a module whose top-level `await` never settles, or runs it with `Module.runMain()`, doesn't end. `bun test` can then hang instead of reporting that the file never finished loading.
 
 Set a module's exports before it starts a thread that imports it back.
 

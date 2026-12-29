@@ -1,5 +1,5 @@
 <template>
-<p :a="b ? c : d ? e : f" style='font-family: system-ui, -apple-system, "Segoe UI", sans-serif'>அனிமேசன், நகைச்சுவை படங்கள் மற்றும் செய்திகளை அனிமேசன், நகைச்சுவை படங்கள்</p>
+<p :a="b ? c : d ? e : f" style='font-family: system-ui, -apple-system, "Segoe UI", sans-serif'>one</p>
 </template>
 <style>
 a{font-family: system-ui, -apple-system, "Segoe UI", sans-serif}

@@ -1,0 +1,49 @@
+------------------
+{ printWidth: 40 }
+------------------
+<template>
+  <a
+    :one="
+      two() <!-- three four -->;
+    "
+  ></a>
+  <a
+    @one="
+      two() <!-- three four -->;
+    "
+  ></a>
+</template>
+
+------------------
+{ printWidth: 80 }
+------------------
+<template>
+  <a
+    :one="
+      two() <!-- three four -->;
+    "
+  ></a>
+  <a
+    @one="
+      two() <!-- three four -->;
+    "
+  ></a>
+</template>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<template>
+  <a
+    :one="
+      two() <!-- three four -->;
+    "
+  ></a>
+  <a
+    @one="
+      two() <!-- three four -->;
+    "
+  ></a>
+</template>
+
+===================== End =====================

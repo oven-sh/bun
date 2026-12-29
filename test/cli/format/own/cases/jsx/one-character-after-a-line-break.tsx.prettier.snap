@@ -12,12 +12,9 @@ const a = (
 const b = (
   <div>
     What is new: <br />
-    🌔 A dark mode <br />
-    A dark mode <br />
-    ⚡️ Quick navigation <br />
-    é dark mode <br />
-    Ab dark mode <br />
-    , and more <br />
+    🌔 A dark mode <br />A dark mode <br />
+    ⚡️ Quick navigation <br />é dark mode <br />
+    Ab dark mode <br />, and more <br />
     I
     <br />- <b>c</b>
     <i>d</i>x<i>e</i>
@@ -39,12 +36,9 @@ const a = (
 const b = (
   <div>
     What is new: <br />
-    🌔 A dark mode <br />
-    A dark mode <br />
-    ⚡️ Quick navigation <br />
-    é dark mode <br />
-    Ab dark mode <br />
-    , and more <br />
+    🌔 A dark mode <br />A dark mode <br />
+    ⚡️ Quick navigation <br />é dark mode <br />
+    Ab dark mode <br />, and more <br />
     I
     <br />- <b>c</b>
     <i>d</i>x<i>e</i>

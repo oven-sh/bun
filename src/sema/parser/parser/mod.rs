@@ -896,6 +896,12 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         GENERAL && self.type_syntax == TypeSyntax::Flow
     }
 
+    /// The same, for `flow-parser` and not Babel's plugin.
+    #[inline(always)]
+    pub(crate) fn is_flow_parser(&self) -> bool {
+        self.is_flow() && !self.options.dialect.is_babel()
+    }
+
     /// True if a `<` after an expression can start type arguments.
     #[inline(always)]
     pub(crate) fn has_type_arguments_in_expressions(&self) -> bool {
@@ -1557,6 +1563,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn note_keyword_identifier(&mut self, atom: Atom, pos: u32) {
         self.f.keyword_identifier_positions.push(pos);
         self.names_await_at_top_level |= atom == known::r#await && self.has_context(ctx::TOP_LEVEL);
+        // Then it's a script, where every `await` outside of an async function is this name.
+        if atom == known::r#await && self.is_flow_parser() && !self.options.dialect.script {
+            self.fail();
+        }
         if !self.options.dialect.is_oxc() {
             return;
         }

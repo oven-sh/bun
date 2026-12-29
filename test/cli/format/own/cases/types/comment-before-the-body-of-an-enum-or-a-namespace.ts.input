@@ -1,0 +1,12 @@
+enum A // 1
+{ B }
+enum C
+// 1
+{}
+namespace D.E // 1
+{ const f = 1 }
+namespace G /* 1 */
+{ ; }
+declare global // 1
+{}
+declare global /* 1 */ {}

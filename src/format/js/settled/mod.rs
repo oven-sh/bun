@@ -407,7 +407,7 @@ fn check_file<'a>(
         let end = strings::index_of_char_usize(src, b'\n')?;
         require(!src.get(end - 1)?.is_ascii_whitespace())?;
         list.at = end as u32;
-        list.next_line(true)?;
+        list.next_line()?;
     }
     let mut first_comments = (parser.lx.comments.iter()).take_while(|it| it.start < parser.start());
     require(first_comments.all(|it| is_known_pragma(it, src)))?;
@@ -595,12 +595,10 @@ impl<'a> List<'a> {
     }
 
     #[inline]
-    fn next_line(&mut self, allows_empty_line: bool) -> Option<()> {
-        let rest = self.src.get(self.at as usize..)?;
-        let rest = match rest {
-            [b'\n', b'\n', rest @ ..] if allows_empty_line => rest,
-            [b'\n', rest @ ..] => rest,
-            _ => return None,
+    fn next_line(&mut self) -> Option<()> {
+        let ([b'\n', b'\n', rest @ ..] | [b'\n', rest @ ..]) = self.src.get(self.at as usize..)?
+        else {
+            return None;
         };
         let rest = rest.strip_prefix(self.indentation)?;
         self.at = (self.src.len() - rest.len()) as u32;
@@ -625,7 +623,7 @@ impl<'a> List<'a> {
         while self.at != start {
             let comment = comments.get(self.next_comment)?;
             self.comment(comment)?;
-            self.next_line(true)?;
+            self.next_line()?;
             // It may be a type cast, or name the language of a template.
             require(
                 comment.kind == CommentKind::Line
@@ -659,10 +657,10 @@ impl<'a> List<'a> {
             )?;
         }
         if !is_last {
-            return self.next_line(true);
+            return self.next_line();
         }
         while self.at != self.end {
-            self.next_line(true)?;
+            self.next_line()?;
             self.comment(comments.get(self.next_comment)?)?;
         }
         Some(())
@@ -674,7 +672,7 @@ impl<'a> List<'a> {
             if self.at == self.end {
                 return Some(());
             }
-            self.next_line(false)?;
+            self.next_line()?;
         }
     }
 }

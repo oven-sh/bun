@@ -1,0 +1,10 @@
+```jsx
+// prettier-ignore
+<a  />
+```
+
+```jsx
+// prettier-ignore
+<a  />;
+b;
+```

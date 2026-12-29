@@ -1,0 +1,61 @@
+------------------
+{ printWidth: 80 }
+------------------
+class D
+  implements
+    // 1
+    B,
+    E {}
+class F
+  extends G
+  implements
+    // 1
+    B {}
+class H
+  extends G // 1
+  implements
+    // 2
+    B {}
+class I
+  extends G // 1
+  implements B {}
+class J
+  extends G<T> // 1
+  implements B {}
+interface K
+  extends
+    // 1
+    B,
+    E {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+class D
+  implements
+    // 1
+    B,
+    E {}
+class F
+  extends G
+  implements
+    // 1
+    B {}
+class H
+  extends G // 1
+  implements
+    // 2
+    B {}
+class I
+  extends G // 1
+  implements B {}
+class J
+  extends G<T> // 1
+  implements B {}
+interface K
+  extends
+    // 1
+    B,
+    E {}
+
+===================== End =====================

@@ -113,6 +113,8 @@ describe.concurrent("sortTailwindcss", () => {
       ['<a class="p-4 \u00a0 flex m-2"></a>\n', '<a class="\u00a0 m-2 flex p-4"></a>', '<a class="m-2 flex p-4"></a>'],
       // With whitespace in between, nothing touches.
       ['<a class="x {{if a "p-4 flex"}} y"></a>\n', `<a class="x {{if a 'flex p-4'}} y"></a>`, null],
+      // What oxfmt 0.81 prints. A class that's there twice is dropped from a script too.
+      ['<script><a className="p-4 flex flex" /></script>\n', '<script><a className="flex p-4" />;</script>', null],
     ] as const;
     const names = rows.map((_, index) => `${index}.hbs`);
     const files = Object.fromEntries(rows.map((row, index) => [names[index], row[0]]));

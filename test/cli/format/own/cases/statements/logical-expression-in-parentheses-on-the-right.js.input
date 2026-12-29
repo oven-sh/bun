@@ -1,0 +1,8 @@
+x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb && [ccccccccccccccccccccccc]);
+x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && ([bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc]);
+x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && (([bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc]) && [ddddddddddddd]);
+x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && ([bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && (ccccccccccccccccccccccc && [ddddddddddddd]));
+x = a && ((
+  // comment
+  [b]) && c
+);

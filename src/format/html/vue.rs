@@ -126,7 +126,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             .collect::<Vec<_>>()
             .join(&b","[..]);
         self.out.start_group();
-        let binding = (Binding::ForLeft, self.options.script_flavor);
+        let binding = (Binding::ForLeft, self.options.format.html_flavor);
         let is_written = self
             .out
             .foreign(|f| js::write_binding(f, &left, language, in_html, binding));
@@ -155,7 +155,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         } else {
             ScriptLanguage::JavaScript
         };
-        let flavor = self.options.script_flavor;
+        let flavor = self.options.format.html_flavor;
         let in_html = |root: HtmlRoot| InHtml {
             root,
             place: HtmlPlace::Attribute,

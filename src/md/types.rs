@@ -366,6 +366,7 @@ pub struct Flags {
     pub(crate) directives: bool,
     pub(crate) micromark: bool,
     pub(crate) micromark_to_the_letter: bool,
+    pub(crate) attention_markers: &'static [u8],
     pub(crate) mdx: bool,
 }
 

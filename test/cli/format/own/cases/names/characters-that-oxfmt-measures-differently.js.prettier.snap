@@ -1,0 +1,21 @@
+------------------
+{ printWidth: 80 }
+------------------
+f(
+  "🛙🛙🛙🛙🛙🛙🛙🛙🛙🛙aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  1,
+);
+f(
+  "𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  1,
+);
+f("a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+f("🛙🛙🛙🛙🛙🛙🛙🛙🛙🛙aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1);
+f("𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀𘸀aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1);
+f("a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿a⵿aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1);
+
+===================== End =====================

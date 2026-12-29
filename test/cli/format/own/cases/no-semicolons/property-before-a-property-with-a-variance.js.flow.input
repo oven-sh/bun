@@ -1,0 +1,10 @@
+class A {
+  a;
+  readonly b: C;
+  d;
+  +e: F;
+  g;
+  declare +h: I;
+  j;
+  static +k: L;
+}

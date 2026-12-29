@@ -5,7 +5,7 @@ try {
   a;
 } catch (b) {
   // prettier-ignore
-  c
+  c;
 }
 try {
   d;
@@ -14,7 +14,7 @@ try {
   g;
 } finally {
   // prettier-ignore
-  h
+  h;
 }
 
 -------------------
@@ -24,7 +24,7 @@ try {
   a;
 } catch (b) {
   // prettier-ignore
-  c
+  c;
 }
 try {
   d;
@@ -33,7 +33,7 @@ try {
   g;
 } finally {
   // prettier-ignore
-  h
+  h;
 }
 
 ===================== End =====================

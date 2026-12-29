@@ -1,0 +1,15 @@
+try {
+} catch ({ a }: // 1
+T) {}
+try {
+} catch ({ a } // 1
+: T) {}
+try {
+} catch ({
+  // 1
+}) {}
+try {
+} catch ({ /* 1 */ }) {}
+try {
+} catch ([a]: // 1
+T) {}

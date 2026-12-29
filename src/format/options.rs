@@ -87,7 +87,7 @@ pub struct FormatOptions {
     pub in_html: InHtml,
     /// Which tool's output to match where the two differ.
     pub flavor: Flavor,
-    /// The flavor that was asked for, in HTML and in the code in it, where `flavor` is Prettier's. See
+    /// The flavor that was asked for, in HTML and in Angular's expressions, where `flavor` is Prettier's. See
     /// `html::options_of_host`.
     pub html_flavor: Flavor,
     /// How to sort a `package.json`'s keys, if at all: oxfmt's `sortPackageJson`, or `prettier-plugin-packagejson`.
@@ -655,7 +655,7 @@ pub enum ProseWrap {
     Preserve,
 }
 
-/// oxfmt follows an older Prettier (3.8) in a few places, and has a few rules of its own. A project with an
+/// oxfmt follows an older Prettier in a few places, and has a few rules of its own. A project with an
 /// `.oxfmtrc.json` gets no diff from switching.
 #[derive(Debug, Default, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum Flavor {

@@ -160,6 +160,13 @@ test.skipIf(!hasRunner).concurrent.each(["all", "none"])(
   },
 );
 
+test.skipIf(!hasRunner)("a comment in front of a type comment", async () => {
+  const places = ["a = # b;\n", "a = b ? # c : d;\n", "a = b + # c;\n", "a(b, # c);\n", "function a(b, # c) {}\n"];
+  const texts = places.map(place => place.replace("#", "/* e */ /** @type {F} */"));
+  const results = await compare(new Map(texts.map((text, i) => [`prettier/${i}.js`, text])));
+  expect(show(results.filter(it => !it.agrees))).toEqual([]);
+});
+
 const bundle = [...readBundle(join(import.meta.dir, "corpus.zst"))];
 const givenUp = new Set(readFileSync(join(import.meta.dir, "given-up.txt"), "utf8").split(/\r?\n/));
 
@@ -202,9 +209,10 @@ describe.skipIf(!hasRunner).concurrent.each(Object.keys(optionSets))("corpus.zst
     const next = random(Number(process.env.SEED ?? 1));
     const mutants = new Map<string, string>();
     for (const [path, text] of corpus) {
-      for (let i = 0; i < 3; i++) {
-        const mutant = mutate(i === 2 ? mutate(text, next) : text, next);
-        mutants.set(path.replace("/", `/${i}-`), i % 2 ? among(mutant, optionSets[set].semi) : mutant);
+      // Three each of a debug build's few files would leave the shares below to chance.
+      for (let i = 0; i < (corpus.size < 50 ? 9 : 3); i++) {
+        const mutant = mutate(i % 3 === 2 ? mutate(text, next) : text, next);
+        mutants.set(path.replace("/", `/${i}-`), i % 3 === 1 ? among(mutant, optionSets[set].semi) : mutant);
       }
     }
     const results = await compare(mutants, { wantsFormatted: true });

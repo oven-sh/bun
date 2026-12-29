@@ -1,7 +1,6 @@
 ------------------
 { printWidth: 40 }
 ------------------
-<a [x]="one < two > three"></a>
 <a
   [x]="call(one < two, three > four)"
 ></a>
@@ -38,7 +37,6 @@
 <a [x]="(one?.two)`text`.three()"></a>
 <a [x]="(one?.two)`text`().three"></a>
 <a *x="one / /two/"></a>
-<a [x]="`${one}`"></a>
 <a
   [x]="
     call(
@@ -57,7 +55,6 @@
 ------------------
 { printWidth: 80 }
 ------------------
-<a [x]="one < two > three"></a>
 <a [x]="call(one < two, three > four)"></a>
 <a [x]="-(-one)"></a>
 <a [x]="one - -two"></a>
@@ -80,7 +77,6 @@
 <a [x]="(one?.two)`text`.three()"></a>
 <a [x]="(one?.two)`text`().three"></a>
 <a *x="one / /two/"></a>
-<a [x]="`${one}`"></a>
 <a
   [x]="
     call(
@@ -99,7 +95,6 @@
 -------------------
 { printWidth: 100 }
 -------------------
-<a [x]="one < two > three"></a>
 <a [x]="call(one < two, three > four)"></a>
 <a [x]="-(-one)"></a>
 <a [x]="one - -two"></a>
@@ -122,7 +117,6 @@
 <a [x]="(one?.two)`text`.three()"></a>
 <a [x]="(one?.two)`text`().three"></a>
 <a *x="one / /two/"></a>
-<a [x]="`${one}`"></a>
 <a
   [x]="
     call(

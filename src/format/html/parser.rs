@@ -1,4 +1,4 @@
-//! `angular-html-parser` 10.12: `ml_parser/parser.ts`.
+//! `angular-html-parser` 10.13: `ml_parser/parser.ts`.
 
 use super::Parser;
 use super::ast::{Attribute, Id, Kind, Node, Span, StartTagComment, Tree};
@@ -364,7 +364,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 
     fn consume_text(&mut self, token: Token) {
-        let start = token.span.start;
+        let (start, first_index) = (token.span.start, self.index);
         let mut end = token.span.end;
         let mut len = token.span.len();
         if token.span.of(self.text).first() == Some(&b'\n')
@@ -380,8 +380,17 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             len += token.span.len();
             end = token.span.end;
         }
-        if len > 0 {
-            self.add_to_parent(Node::new(Kind::Text, Span::new(start, end)));
+        if len == 0 {
+            return;
+        }
+        let id = self.add_to_parent(Node::new(Kind::Text, Span::new(start, end)));
+        let tokens = self.tokens.get(first_index..self.index).unwrap_or_default();
+        let expressions = tokens.iter().filter_map(|token| match token.parts {
+            Parts::Value(expression) => Some(expression),
+            _ => None,
+        });
+        if (expressions.clone()).any(|it| bun_core::strings::contains(it.of(self.text), b"}}")) {
+            (self.tree.interpolation_tokens).extend(expressions.map(|it| (id, it)));
         }
     }
 

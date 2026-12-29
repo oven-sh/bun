@@ -113,7 +113,7 @@ impl Emitter<'_, '_> {
                 self.token_if(node.has(flag::STAR), "*");
                 if node.a != NONE {
                     self.space();
-                    match self.is_binaryish(node.a) && self.flavor == Flavor::Oxfmt {
+                    match self.is_binaryish(node.a) {
                         true => self.in_parentheses_if_breaks(node.a),
                         false => self.expr(node.a),
                     }

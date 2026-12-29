@@ -60,19 +60,23 @@ pub(crate) fn character_reference(text: &[u8], out: Option<&mut Vec<u8>>) -> Opt
         }
         return Some(prefix + count + 1);
     }
-    let count = body
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphanumeric())
-        .count();
-    if count == 0 || count > 31 || body.get(count) != Some(&b';') {
-        return None;
-    }
+    let len = named_reference_len(text)?;
     let decoded = &mut [0; 8];
-    let decoded = bun_md::helpers::decode_entity_to_utf8(&text[..count + 2], decoded)?;
+    let decoded = bun_md::helpers::decode_entity_to_utf8(&text[..len], decoded)?;
     if let Some(out) = out {
         out.extend_from_slice(decoded);
     }
-    Some(count + 2)
+    Some(len)
+}
+
+/// The length of the `&name;` that `text` starts with, whether or not a character has that name.
+pub(crate) fn named_reference_len(text: &[u8]) -> Option<usize> {
+    let name = text.strip_prefix(b"&")?;
+    let count = name
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    ((1..=31).contains(&count) && name.get(count) == Some(&b';')).then_some(count + 2)
 }
 
 /// micromark's `decodeString`: `text` with its backslash escapes and character references decoded.

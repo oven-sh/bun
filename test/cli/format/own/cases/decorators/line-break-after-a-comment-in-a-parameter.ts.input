@@ -1,0 +1,15 @@
+class A {
+  a(@b
+  [c] /* 1 */
+  : D) {}
+  e(@b
+  { c } /* 1 */
+  : D) {}
+  f(@b
+  c: /* 1 */
+  D) {}
+}
+function g([a] /* 1 */
+: B, ccccccccccccccccccccccccccccccccccccccccccccc, ddddddddddddddddddddddddddddddddddddddddddddd) {}
+function h({ a } /* 1 */
+: B, ccccccccccccccccccccccccccccccccccccccccccccc, ddddddddddddddddddddddddddddddddddddddddddddd) {}

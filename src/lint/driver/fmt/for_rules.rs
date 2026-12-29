@@ -162,7 +162,7 @@ fn check_packages(cwd: &[u8], module: Option<&[u8]>) -> Result<(), Reason> {
         return Err(Reason::PluginVersion);
     };
     match tailwind::version_of_package(b"prettier", &plugin) {
-        Some([3, 9, _]) => Ok(()),
+        Some([3, 10, _]) => Ok(()),
         _ => Err(Reason::Version),
     }
 }

@@ -1,4 +1,4 @@
-enum A { a /** @type {T} */ = 1 /** @type {T} */ , b }
+enum A { a /** @type {T} */ = 1, b }
 type B<T /** @type {T} */ extends C /** @type {T} */ = D> = T;
 type C = [a /** @type {T} */ : A, b /** @type {T} */ ?: B];
 type D = A /** @type {T} */ & B;

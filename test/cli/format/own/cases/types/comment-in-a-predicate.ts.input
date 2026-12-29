@@ -1,0 +1,3 @@
+function a(b): b is /** @type {T} */ C {}
+function d(b): b /** @type {T} */ is C {}
+function e(b): b is | /* 1 */ C {}

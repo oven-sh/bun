@@ -181,7 +181,7 @@ impl Emitter<'_, '_> {
         };
         let is_negated_logical = operand_of_not(test)
             .is_some_and(|it| self.kind(operand_of_not(it).unwrap_or(it)) == K::Logical);
-        match is_negated_logical && self.flavor == Flavor::Prettier {
+        match is_negated_logical {
             true => self.expr(test),
             false => self.grouped_condition(test),
         }

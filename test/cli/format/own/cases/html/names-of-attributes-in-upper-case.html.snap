@@ -1,0 +1,57 @@
+------------------
+{ printWidth: 80 }
+------------------
+<html xmlns>
+  <body bottommargin leftmargin rightmargin topmargin>
+    <span class="one" headingoffset headingreset OTHER></span>
+    <my-element CLASS="one"></my-element>
+    <audio loading></audio><video loading></video>
+    <form rel></form>
+    <hr color />
+    <isindex action></isindex>
+    <pre wrap></pre>
+    <img controls elementtiming />
+    <iframe ALLOWUSERMEDIA></iframe><input ISMAP USEMAP />
+    <template for shadowrootslotassignment></template>
+    <table>
+      <colgroup bgcolor>
+        <col bgcolor />
+      </colgroup>
+      <thead bgcolor></thead>
+      <tbody bgcolor>
+        <tr bgcolor></tr>
+      </tbody>
+      <tfoot bgcolor></tfoot>
+    </table>
+  </body>
+</html>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<html xmlns>
+  <body bottommargin leftmargin rightmargin topmargin>
+    <span class="one" headingoffset headingreset OTHER></span>
+    <my-element CLASS="one"></my-element>
+    <audio loading></audio><video loading></video>
+    <form rel></form>
+    <hr color />
+    <isindex action></isindex>
+    <pre wrap></pre>
+    <img controls elementtiming />
+    <iframe ALLOWUSERMEDIA></iframe><input ISMAP USEMAP />
+    <template for shadowrootslotassignment></template>
+    <table>
+      <colgroup bgcolor>
+        <col bgcolor />
+      </colgroup>
+      <thead bgcolor></thead>
+      <tbody bgcolor>
+        <tr bgcolor></tr>
+      </tbody>
+      <tfoot bgcolor></tfoot>
+    </table>
+  </body>
+</html>
+
+===================== End =====================

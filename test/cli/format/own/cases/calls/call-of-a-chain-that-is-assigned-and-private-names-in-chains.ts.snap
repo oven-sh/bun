@@ -26,7 +26,8 @@ class A {
   async m() {
     {
       {
-        await actor.#connect_to_uri(uri, true)
+        await actor
+          .#connect_to_uri(uri, true)
           .then((a) => aaaaaaaaaaaaaaaaaaaaaaaa)
           .catch((e) => bbbbbbbbbbbbbb);
         await actor
@@ -66,7 +67,8 @@ class A {
   async m() {
     {
       {
-        await actor.#connect_to_uri(uri, true)
+        await actor
+          .#connect_to_uri(uri, true)
           .then((a) => aaaaaaaaaaaaaaaaaaaaaaaa)
           .catch((e) => bbbbbbbbbbbbbb);
         await actor

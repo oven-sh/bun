@@ -1,6 +1,6 @@
 //! Prettier's `language-html/print-preprocess.js`.
 //!
-//! Prettier walks the tree ten times. Each of its steps only looks at a node and its children, so here all steps run on
+//! Prettier walks the tree once per step. Each step only looks at a node and its children, so here all steps run on
 //! a node, in the same order, before its children are visited. Only the last step runs after them.
 
 use super::ast::{Flags, Id, Kind, Node, Span, Tree};
@@ -43,6 +43,33 @@ impl SvgScope {
     }
 }
 
+/// Where a node is for `convertAngularNonBindableNodesToText`, which doesn't look into ICU expressions.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BindingScope {
+    Bindable,
+    NonBindable,
+}
+
+/// True if the first `}}` in `expression` ends an interpolation of Vue. It does for oxfmt. Prettier passes over one in a
+/// string, and takes a quote in a regular expression or a comment for the start of a string.
+fn ends_at_first_braces(expression: &[u8], options: &Options<'_>) -> bool {
+    let (mut quote, mut is_escaped) = (None, false);
+    let mut is_slash_outside_strings = |&byte: &u8| {
+        match byte {
+            _ if std::mem::take(&mut is_escaped) => {}
+            b'\\' => is_escaped = true,
+            _ if quote == Some(byte) => quote = None,
+            b'"' | b'\'' | b'`' if quote.is_none() => quote = Some(byte),
+            _ => {}
+        }
+        byte == b'/' && quote.is_none()
+    };
+    options.parser == Parser::Vue
+        && strings::contains(expression, b"}}")
+        && (options.format.html_flavor.is_oxfmt()
+            || expression.iter().any(&mut is_slash_outside_strings))
+}
+
 /// Returns false if the tree is nested too deeply.
 pub(crate) fn preprocess<'a>(tree: &mut Tree<'a>, options: &Options<'_>) -> bool {
     let root = tree.root;
@@ -53,7 +80,7 @@ pub(crate) fn preprocess<'a>(tree: &mut Tree<'a>, options: &Options<'_>) -> bool
         stack_check: crate::stack::check_for_tree(),
         is_nested_too_deeply: false,
     };
-    preprocessor.visit(root, SvgScope::None);
+    preprocessor.visit(root, SvgScope::None, BindingScope::Bindable);
     !preprocessor.is_nested_too_deeply
 }
 
@@ -84,16 +111,25 @@ fn moved_by(text: &[u8], start: u32, mut units: u32) -> u32 {
 }
 
 impl<'a> Preprocessor<'_, 'a, '_> {
-    fn visit(&mut self, id: Id, scope: SvgScope) {
+    fn visit(&mut self, id: Id, scope: SvgScope, mut binding_scope: BindingScope) {
         if !self.stack_check.is_safe_to_recurse() {
             self.is_nested_too_deeply = true;
             return;
         }
         let has_children_property = self.tree[id].has_children_property();
+        if !has_children_property {
+            binding_scope = BindingScope::Bindable;
+        } else if self.is_element_with_ng_non_bindable(id) {
+            binding_scope = BindingScope::NonBindable;
+        }
+        if binding_scope == BindingScope::NonBindable {
+            self.convert_angular_non_bindable_children(id);
+            (self.tree[id].flags).insert(Flags::HAS_OR_IS_IN_NG_NON_BINDABLE);
+        }
         if has_children_property {
             self.remove_ignorable_first_lf(id);
             self.merge_ie_conditional_start_end_comment_into_element_opening_tag(id);
-            self.merge_cdata_into_text(id);
+            self.merge_adjacent_text_nodes(id);
             self.extract_interpolation(id);
         }
         self.extract_whitespaces(id);
@@ -113,6 +149,8 @@ impl<'a> Preprocessor<'_, 'a, '_> {
             {
                 self.tree[child].flags.insert(Flags::IS_IN_V_PRE);
             }
+            let inherited = self.tree[id].flags & Flags::HAS_OR_IS_IN_NG_NON_BINDABLE;
+            self.tree[child].flags.insert(inherited);
         }
         if has_children_property {
             self.add_is_space_sensitive(id, scope.text_edges());
@@ -131,7 +169,7 @@ impl<'a> Preprocessor<'_, 'a, '_> {
                         .svg_text_edges(child, scope.text_edges())
                         .map_or(SvgScope::None, SvgScope::Text),
                 };
-                self.visit(child, scope);
+                self.visit(child, scope, binding_scope);
             }
         }
         if has_children_property {
@@ -180,6 +218,46 @@ impl<'a> Preprocessor<'_, 'a, '_> {
         })
     }
 
+    /// `isElementWithNgNonBindable`
+    fn is_element_with_ng_non_bindable(&self, id: Id) -> bool {
+        self.options.parser == Parser::Angular
+            && self.tree.attribute(id, b"ngNonBindable").is_some()
+    }
+
+    /// `createOriginalTextNode`
+    fn original_text_node(&mut self, span: Span) -> Id {
+        let value = span.of(self.options.original_text).to_vec();
+        self.tree.add(Node::text(Cow::Owned(value), span))
+    }
+
+    /// `convertAngularNonBindableChildren`, without the descendants of elements.
+    fn convert_angular_non_bindable_children(&mut self, id: Id) {
+        let mut next = self.tree.first_child(id);
+        while let Some(child) = next {
+            next = self.tree.next(child);
+            match self.tree[child].kind {
+                // Prettier takes all text between the spans of the children. The span of an element without an end tag
+                // ends with its start tag, so `@if (a) {<li>b}` becomes `@if (a) {<li>b</li>b}`.
+                Kind::AngularControlFlowBlock => {
+                    let start = self.original_text_node(self.tree[child].start_span);
+                    self.tree.insert_before(child, start);
+                    while let Some(block_child) = self.tree.first_child(child) {
+                        self.tree.remove(block_child);
+                        self.tree.insert_before(child, block_child);
+                    }
+                    let end = self.original_text_node(self.tree[child].end_span);
+                    self.tree.replace(child, end);
+                    next = self.tree.next(start);
+                }
+                Kind::AngularLetDeclaration => {
+                    let text = self.original_text_node(self.tree[child].span);
+                    self.tree.replace(child, text);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn remove_ignorable_first_lf(&mut self, id: Id) {
         let node = &self.tree[id];
         // With a merged condition, the first child was still a comment when Prettier ran this step.
@@ -198,8 +276,9 @@ impl<'a> Preprocessor<'_, 'a, '_> {
         if self.tree[first].value.len() == 1 {
             self.tree.remove(first);
         } else {
-            let value = &mut self.tree[first].value;
-            *value = slice(value, 1, value.len());
+            let text = &mut self.tree[first];
+            text.value = slice(&text.value, 1, text.value.len());
+            text.span.start += 1;
         }
     }
 
@@ -239,19 +318,12 @@ impl<'a> Preprocessor<'_, 'a, '_> {
         }
     }
 
-    /// `mergeNodeIntoText`, for CDATA sections.
-    fn merge_cdata_into_text(&mut self, id: Id) {
+    fn merge_adjacent_text_nodes(&mut self, id: Id) {
         let mut next = self.tree.first_child(id);
         while let Some(child) = next {
             next = self.tree.next(child);
-            match self.tree[child].kind {
-                Kind::Text => {}
-                Kind::Cdata => {
-                    let node = &mut self.tree[child];
-                    node.kind = Kind::Text;
-                    node.value = Cow::Owned([b"<![CDATA[", &node.value[..], b"]]>"].concat());
-                }
-                _ => continue,
+            if self.tree[child].kind != Kind::Text {
+                continue;
             }
             let Some(prev) = self
                 .tree
@@ -273,7 +345,14 @@ impl<'a> Preprocessor<'_, 'a, '_> {
 
     fn extract_interpolation(&mut self, id: Id) {
         // `canHaveInterpolation`
-        if self.options.parser == Parser::Html || is_script_like_tag(&self.tree[id], self.options) {
+        if self.options.parser == Parser::Html
+            || is_script_like_tag(&self.tree[id], self.options)
+            || self.tree[id].has(Flags::HAS_OR_IS_IN_NG_NON_BINDABLE)
+        {
+            return;
+        }
+        // It has just been extracted, and a string in it can look like another one.
+        if self.tree[id].kind == Kind::Interpolation {
             return;
         }
         // Vue doesn't compile anything under `v-pre`, so `{{a+b}}` is rendered as text. Prettier prints `{{ a + b }}`.
@@ -301,16 +380,33 @@ impl<'a> Preprocessor<'_, 'a, '_> {
                 continue;
             }
             let value = std::mem::take(&mut self.tree[child].value);
-            let base = self.tree[child].span.start;
-            // `value.split(/\{\{(.+?)\}\}/s)`
+            let (base, prev) = (self.tree[child].span.start, self.tree.prev(child));
+            // `splitInterpolation`
+            let all_tokens = &self.tree.interpolation_tokens;
+            let mut tokens = all_tokens.partition_point(|&(text, _)| text < child)
+                ..all_tokens.partition_point(|&(text, _)| text <= child);
+            let is_split_at_tokens = !tokens.is_empty()
+                && !(all_tokens.get(tokens.clone()).unwrap_or_default().iter()).any(|(_, it)| {
+                    ends_at_first_braces(it.of(self.options.original_text), self.options)
+                });
             let mut from = 0;
             loop {
-                let found = strings::index_of(&value[from..], b"{{")
-                    .map(|at| from + at)
-                    .and_then(|open| {
-                        let close = strings::index_of(value.get(open + 3..)?, b"}}")?;
-                        Some((open, open + 3 + close))
-                    });
+                let found = match is_split_at_tokens {
+                    true => tokens.next().and_then(|index| {
+                        let (_, expression) = self.tree.interpolation_tokens.get(index)?;
+                        Some((
+                            expression.start.checked_sub(base + 2)? as usize,
+                            expression.end.checked_sub(base)? as usize,
+                        ))
+                    }),
+                    // `value.split(/\{\{(.+?)\}\}/s)`
+                    false => strings::index_of(&value[from..], b"{{")
+                        .map(|at| from + at)
+                        .and_then(|open| {
+                            let close = strings::index_of(value.get(open + 3..)?, b"}}")?;
+                            Some((open, open + 3 + close))
+                        }),
+                };
                 let text_end = found.map_or(value.len(), |(open, _)| open);
                 if text_end > from {
                     let span = Span::new(base + from as u32, base + text_end as u32);
@@ -335,6 +431,14 @@ impl<'a> Preprocessor<'_, 'a, '_> {
                 from = close + 2;
             }
             self.tree.remove(child);
+            // Prettier's loop goes on with the second of the new nodes. They have no tokens.
+            if is_split_at_tokens {
+                let first = match prev {
+                    Some(prev) => self.tree.next(prev),
+                    None => self.tree.first_child(id),
+                };
+                next = first.and_then(|first| self.tree.next(first));
+            }
         }
     }
 

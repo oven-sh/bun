@@ -656,14 +656,31 @@ pub(crate) fn leaves_paragraph(above: Option<&[u8]>, line: &[u8], syntax: Syntax
         false => b"a\n",
     };
     let text = [text_above, first, b"\n", line, b"\n"].concat();
+    is_more_than(&[Kind::Paragraph], &text, syntax)
+}
+
+/// True if `text` isn't parsed as just a node of each of `kinds`, each in the one before it.
+pub(crate) fn is_more_than(kinds: &[Kind], text: &[u8], syntax: Syntax) -> bool {
     let mut tree = Tree::default();
-    let Some(root) = parse_lines(&text, &mut tree, syntax, 0) else {
+    let Some(mut node) = parse_lines(text, &mut tree, syntax, 0) else {
         return false;
     };
-    let first = tree.get(root).map_or(NONE, |root| root.first_child);
-    !tree
-        .get(first)
-        .is_some_and(|first| first.kind == Kind::Paragraph && first.next == NONE)
+    kinds.iter().any(|kind| {
+        node = tree.get(node).map_or(NONE, |it| it.first_child);
+        !tree
+            .get(node)
+            .is_some_and(|it| it.kind == *kind && it.next == NONE)
+    })
+}
+
+/// True if both texts have the same tree.
+pub(crate) fn are_read_alike(a: &[u8], b: &[u8], syntax: Syntax) -> bool {
+    let (mut tree_a, mut tree_b) = (Tree::default(), Tree::default());
+    parse_lines(a, &mut tree_a, syntax, 0) == parse_lines(b, &mut tree_b, syntax, 0)
+        && tree_a.nodes.len() == tree_b.nodes.len()
+        && (tree_a.nodes.iter().zip(&tree_b.nodes)).all(|(x, y)| {
+            (x.kind, x.parent, tree_a.str(a, x.value)) == (y.kind, y.parent, tree_b.str(b, y.value))
+        })
 }
 
 impl Builder<'_> {
@@ -1148,10 +1165,6 @@ impl Builder<'_> {
         };
         let (start, _) = self.indentation_start(first.beg, first.indent);
         let node = self.add_leaf(Kind::Html, start, last.end);
-        if let Some(node) = self.tree.get_mut(node) {
-            node.number =
-                u32::from(end != HtmlEnd::BlankLine && self.syntax == Syntax::WithDirectives);
-        }
         let first_segment = self.segments.len();
         for line in lines {
             let segment = self.segment(line);
@@ -2204,6 +2217,11 @@ pub(crate) fn parse_lines(
     options.tasklists = false;
     (options.micromark, options.mdx) = (true, is_mdx);
     options.micromark_to_the_letter = !uses_oxfmt_syntax;
+    // oxfmt's parsers are like micromark-core-commonmark before 2.0.4.
+    options.attention_markers = match syntax {
+        Syntax::Markdown | Syntax::MarkdownTwoLines => b"~",
+        _ => b"*_~",
+    };
     if let Syntax::CommonMark { gfm, math } = syntax {
         (options.tables, options.footnotes, options.math_blocks) = (gfm, gfm, math);
         options.strikethrough = match gfm {

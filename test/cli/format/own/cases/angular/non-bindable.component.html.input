@@ -1,0 +1,10 @@
+<div ngNonBindable [one]="two+three" title="{{four+five}}">{{six+seven}}</div>
+<div ngNonBindable>@if (one) {@let two = three+four;}</div>
+<div ngNonBindable>@switch (one) {@case (two) {three} @default never;}</div>
+<pre ngNonBindable>
+@if (one) {
+  two
+}</pre>
+<div ngnonbindable>{{one+two}}</div>
+<div ngNonBindable>one two three four five six seven nevertheless</div>
+<div ngNonBindable>@switch (one) {@case (two) {} @default {three}}</div>

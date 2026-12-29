@@ -78,11 +78,15 @@ pub(crate) fn is_flow_declare_export(statement: Stmt<'_>) -> bool {
     statement.file().is_flow() && has_word_in(statement.file(), statement.modifiers(), b"declare")
 }
 
-/// True for the nodes that Prettier's `isJsSourceElement` excludes: Flow's type parameters, and the content of
-/// `declare export`.
-pub(crate) fn is_not_js_source_element(node: AstNodes<'_>) -> bool {
+/// `declare var a: T`, `declare export { a }`, `export declare var a: T`: the `Declare..` nodes.
+pub(crate) fn has_flow_declare_keyword(statement: Stmt<'_>) -> bool {
+    is_flow_declare_export(statement)
+        || (statement.file().is_flow() && is_declared(statement.modifiers()))
+}
+
+/// True if the parent of `node` is a `DeclareExportDeclaration`.
+pub(crate) fn is_content_of_declare_export(node: AstNodes<'_>) -> bool {
     match node {
-        AstNodes::TSTypeParameterDeclaration(owner) => owner.file().is_flow(),
         AstNodes::ExportNamedDeclaration(_)
         | AstNodes::ExportDefaultDeclaration(_)
         | AstNodes::Program(_) => false,

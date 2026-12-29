@@ -1,5 +1,5 @@
 //! `postcss` 8.5 (`lib/tokenize.js`, `lib/parser.js`), `postcss-scss` 4.0 (`lib/scss-tokenize.js`,
-//! `lib/scss-parser.js`) and `postcss-less` 6.0 (`lib/LessParser.js`, `lib/nodes/*.js`).
+//! `lib/scss-parser.js`) and `postcss-less` 7.0 (`lib/LessParser.js`, `lib/nodes/*.js`).
 //!
 //! Every string that `postcss` stores is built from consecutive tokens, so here it's a range of the text.
 
@@ -590,11 +590,6 @@ pub(crate) fn is_media_at_rule(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"custom-media")
 }
 
-/// `/^:(\s+)?/`: the start of a Less variable's params that isn't part of its `value`.
-pub(crate) fn leading_colon_len(params: &[u8]) -> Option<usize> {
-    Some(1 + text::leading_white_space_len(params.strip_prefix(b":")?))
-}
-
 /// `raw` in `postcss`. Returns the text of `tokens` without the comments that have a space next to them, or `None` if
 /// that's the same as their full text.
 fn clean(css: &[u8], tokens: &[Token], custom_property: bool) -> Option<Box<[u8]>> {
@@ -783,7 +778,7 @@ impl<'a> Parser<'a> {
         }
         let node = &mut self.nodes[prev as usize];
         if node.kind == Kind::Rule && self.rule_with_own_semicolon != Some(prev) {
-            node.end = Some(token.start + (self.spaces.end - self.spaces.start));
+            node.end = Some(token.start + 1);
             self.rule_with_own_semicolon = Some(prev);
             self.spaces = Range::default();
         }
@@ -1397,11 +1392,12 @@ impl<'a> Parser<'a> {
     /// `interpolation`: merges `@{a}` and whatever is attached to it into one word.
     fn less_interpolation(&mut self, token: Token) -> Result<bool, Rejected> {
         let next = self.tokenizer.next_token(false)?;
-        if token.range.end - token.range.start > 1 || !next.ok_or_else(|| self.at_end())?.is(b'{') {
+        let Some(mut last) =
+            next.filter(|it| token.range.end - token.range.start == 1 && it.is(b'{'))
+        else {
             self.tokenizer.back(next);
             return Ok(false);
-        }
-        let mut last = next.ok_or_else(|| self.at_end())?;
+        };
         let mut following = self.tokenizer.next_token(false)?;
         while let Some(token) = following.filter(|it| it.kind == TokenKind::Word || it.is(b'}')) {
             last = token;
@@ -1418,35 +1414,44 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
+    /// Merges each `@{a}` before the first `{`, `}` or `;`, so that its brace doesn't open the at-rule's block.
+    fn less_interpolation_in_params(&mut self) -> Result<(), Rejected> {
+        let mut tokens = std::mem::take(&mut self.token_buffer);
+        tokens.clear();
+        while let Some(mut token) = self.tokenizer.next_token(false)? {
+            if token.kind == TokenKind::AtWord && self.less_interpolation(token)? {
+                token = (self.tokenizer.next_token(false)?).ok_or_else(|| self.at_end())?;
+            }
+            tokens.push(token);
+            if token.is(b'{') || token.is(b'}') || token.is(b';') {
+                break;
+            }
+        }
+        for &token in tokens.iter().rev() {
+            self.tokenizer.back(Some(token));
+        }
+        self.token_buffer = tokens;
+        Ok(())
+    }
+
     fn less_atrule(&mut self, token: Token, name: Range) -> Result<(), Rejected> {
         if self.less_interpolation(token)? {
             return Ok(());
         }
+        self.less_interpolation_in_params()?;
         self.base_atrule(token.start, name)?;
 
         // `nodes/variable.js`
         let node = &mut self.nodes[self.last_node as usize];
         let name = self.texts.of(node.name);
-        if !name.ends_with(b":") {
+        // With another colon it's `@color:blue`. `postcss-less` takes that one out of the name: `@a:b: c` is `@ab: c`.
+        if bun_core::strings::index_of_char_usize(name, b':').is_none_or(|at| at + 1 < name.len()) {
             return Ok(());
         }
-        // `name.replace(":", "")` removes the first colon, which isn't necessarily the last.
-        let first_colon = bun_core::strings::index_of_char_usize(name, b':').unwrap_or(0) as u32;
-        let last_colon = Range::new(node.name.end - 1, node.name.end);
-        node.name = self.texts.join(
-            Range::new(node.name.start, node.name.start + first_colon),
-            Range::new(node.name.start + first_colon + 1, node.name.end),
-        );
-        node.after_name = self.texts.join(last_colon, node.after_name);
+        let colon = Range::new(node.name.end - 1, node.name.end);
+        node.name.end -= 1;
+        node.after_name = self.texts.join(colon, node.after_name);
         node.variable = true;
-        let params = node
-            .clean_params
-            .as_deref()
-            .unwrap_or_else(|| self.texts.of(node.params));
-        if let Some(len) = leading_colon_len(params) {
-            let skipped = Range::new(node.params.start, node.params.start + len as u32);
-            node.after_name = self.texts.join(node.after_name, skipped);
-        }
         Ok(())
     }
 

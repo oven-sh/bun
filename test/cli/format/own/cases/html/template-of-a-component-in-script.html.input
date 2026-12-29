@@ -1,0 +1,3 @@
+<script>
+@Component({template: `<input ng-model-options="{one:1}" />`}) class A {}
+</script>

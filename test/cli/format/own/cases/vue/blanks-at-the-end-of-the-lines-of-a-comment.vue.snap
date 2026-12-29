@@ -3,8 +3,8 @@
 ------------------
 <script>
 /**
- * Two blanks at the end.
- * Three.
+ * Two blanks at the end.  
+ * Three.  
  * None.
  */
 const a = 1;
@@ -20,8 +20,8 @@ const b = 2;
 ------------------
 <script>
 /**
- * Two blanks at the end.
- * Three.
+ * Two blanks at the end.  
+ * Three.  
  * None.
  */
 const a = 1;
@@ -37,8 +37,8 @@ const b = 2;
 -------------------
 <script>
 /**
- * Two blanks at the end.
- * Three.
+ * Two blanks at the end.  
+ * Three.  
  * None.
  */
 const a = 1;

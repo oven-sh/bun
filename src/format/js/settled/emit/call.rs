@@ -189,7 +189,7 @@ impl<'a> Emitter<'a, '_> {
                     && self.params(second).len() <= 1
                     && self.kind(self.node(second).d) == K::Body))
             && self.is_test_callee(node.a)
-            && !(self.flavor == Flavor::Oxfmt && self.has_comments_around_items(node.c))
+            && !self.has_comments_around_items(node.c)
     }
 
     fn is_test_callee(&self, callee: Id) -> bool {
@@ -838,16 +838,17 @@ impl<'a> Emitter<'a, '_> {
 
     fn should_inline_member(&self, id: Id, start: usize, needs_label: bool) -> bool {
         let node = self.node(id);
-        let is_private = self.kind(node.b) == K::PrivateName;
-        if is_private && self.flavor == Flavor::Oxfmt {
-            return true;
-        }
+        let is_one_word = match self.kind(node.a) {
+            K::Ident if self.kind(node.b) != K::PrivateName => true,
+            K::Ident | K::This | K::Super => self.flavor == Flavor::Oxfmt,
+            _ => false,
+        };
         let mut outer = self.node(node.parent);
         while outer.kind == K::NonNull {
             outer = self.node(outer.parent);
         }
         let is_in_member = matches!(outer.kind, K::Dot | K::Index);
-        if !is_in_member && !is_private && self.kind(node.a) == K::Ident {
+        if is_one_word && !is_in_member {
             return true;
         }
         let is_assignment = |node: &Node| node.kind == K::Assign && !node.has(flag::TARGET);

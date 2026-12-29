@@ -22,7 +22,7 @@ function h({
     /* c */
     b = 1,
 }) {}
-function i({ /** @type {unknown} */ m = /** @type {M} */ t }) {}
+function i({ m = /** @type {M} */ /** @type {unknown} */ t }) {}
 function j(
   // c
   a = 1,
@@ -52,7 +52,7 @@ function h({
     /* c */
     b = 1,
 }) {}
-function i({ /** @type {unknown} */ m = /** @type {M} */ t }) {}
+function i({ m = /** @type {M} */ /** @type {unknown} */ t }) {}
 function j(
   // c
   a = 1,

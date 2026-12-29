@@ -1,0 +1,33 @@
+------------------
+{ printWidth: 80 }
+------------------
+type A = B; // prettier-ignore
+export type  C = D; // prettier-ignore
+declare function e(): void; // prettier-ignore
+declare function e(a): void /* comment */;
+declare var n: O; /* comment */
+class F {
+  [g: string]: H; // prettier-ignore
+  [i: number]: J /* comment */;
+}
+interface K {
+  [l: string]: M; // prettier-ignore
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+type A = B; // prettier-ignore
+export type  C = D; // prettier-ignore
+declare function e(): void; // prettier-ignore
+declare function e(a): void /* comment */;
+declare var n: O; /* comment */
+class F {
+  [g: string]: H; // prettier-ignore
+  [i: number]: J /* comment */;
+}
+interface K {
+  [l: string]: M; // prettier-ignore
+}
+
+===================== End =====================

@@ -1,0 +1,45 @@
+------------------
+{ printWidth: 80 }
+------------------
+class A {
+  a = 1;
+  // prettier-ignore
+  [b]  = 2;
+  c = 1;
+  /* comment */ [d] = 2;
+  e(): F;
+  // prettier-ignore
+  g = 2;
+  [h: string]: I;
+  // prettier-ignore
+  j = 2;
+  k = 1; // comment
+  // comment
+  l = 1;
+  // prettier-ignore
+  m  = 2;
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+class A {
+  a = 1;
+  // prettier-ignore
+  [b]  = 2;
+  c = 1;
+  /* comment */ [d] = 2;
+  e(): F;
+  // prettier-ignore
+  g = 2;
+  [h: string]: I;
+  // prettier-ignore
+  j = 2;
+  k = 1; // comment
+  // comment
+  l = 1;
+  // prettier-ignore
+  m  = 2;
+}
+
+===================== End =====================

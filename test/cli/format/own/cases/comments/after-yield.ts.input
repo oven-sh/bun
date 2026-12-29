@@ -1,0 +1,11 @@
+function* f() {
+  yield (
+    // a
+    b = c
+  );
+  yield* (/* a
+  b */ c).d;
+  yield* a
+    /* b
+    c */ ?.d;
+}

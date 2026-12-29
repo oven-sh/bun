@@ -1,0 +1,25 @@
+------------------
+{ printWidth: 40 }
+------------------
+<template>
+  <p ngNonBindable>
+    one two three four five @default
+    never
+  </p>
+</template>
+
+------------------
+{ printWidth: 80 }
+------------------
+<template>
+  <p ngNonBindable>one two three four five @default never</p>
+</template>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<template>
+  <p ngNonBindable>one two three four five @default never</p>
+</template>
+
+===================== End =====================

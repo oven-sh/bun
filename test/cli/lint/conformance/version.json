@@ -60,7 +60,7 @@
     "commit": "4f33ea5a503c6cdbda93424ebd13188a46a1a890"
   },
   "prettier": {
-    "version": "3.9.9"
+    "version": "3.10.3"
   },
   "@eslint/json": {
     "version": "2.1.1",

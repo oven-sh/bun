@@ -252,11 +252,11 @@ impl Emitter<'_, '_> {
         let ty = self.node(node.c);
         let is_generic = |id: Id| {
             let node = self.node(id);
-            node.b != NONE
-                && (node.kind == K::TypeRef || (node.kind == K::FnType && node.op != T::New))
+            node.b != NONE && matches!(node.kind, K::TypeRef | K::FnType)
         };
+        let is_union = ty.kind == K::Union && !self.should_hug_union(node.c);
         let breaks_after_operator = match ty.kind {
-            K::Union => self.flavor == Flavor::Prettier && !self.should_hug_union(node.c),
+            K::Union => is_union && self.flavor == Flavor::Prettier,
             K::Conditional => is_generic(ty.a) || is_generic(ty.b),
             _ => false,
         };
@@ -283,7 +283,7 @@ impl Emitter<'_, '_> {
             } else if breaks_left_side {
                 e.space();
                 e.group(|e| e.ty(node.c));
-            } else if e.flavor == Flavor::Oxfmt && ty.kind == K::Union {
+            } else if is_union {
                 e.space();
                 e.ty(node.c);
             } else {

@@ -1,0 +1,15 @@
+------------------
+{ printWidth: 80 }
+------------------
+class A extends /* prettier-ignore */ (<b   />)<T> {}
+class C extends (<>{/* 1 */}</>) {}
+class D extends (</* 1 */></>) {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+class A extends /* prettier-ignore */ (<b   />)<T> {}
+class C extends (<>{/* 1 */}</>) {}
+class D extends (</* 1 */></>) {}
+
+===================== End =====================

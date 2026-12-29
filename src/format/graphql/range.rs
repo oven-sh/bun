@@ -97,7 +97,10 @@ fn find_sibling_ancestors(
         .iter()
         .take_while(|&&ancestor| tree.span(ancestor).end <= end)
     {
-        start_node = ancestor;
+        // Prettier passes over an extension too, and then fails to parse a range that starts between its braces.
+        if tree.kind(ancestor) != Kind::Document {
+            start_node = ancestor;
+        }
         if start_node == end_node {
             break;
         }

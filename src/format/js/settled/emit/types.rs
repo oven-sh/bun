@@ -174,7 +174,7 @@ impl Emitter<'_, '_> {
         let is_one_of_several_elements = parent.kind == K::Tuple && parent.len > 1;
         let should_indent = match parent.kind {
             K::Tuple | K::TypeArgs => false,
-            K::Conditional => self.flavor == Flavor::Oxfmt || (parent.c != id && parent.d != id),
+            K::Conditional => parent.c != id && parent.d != id,
             _ => !is_indented_by_parent,
         };
         let printed = |e: &mut Self| {
@@ -219,6 +219,9 @@ impl Emitter<'_, '_> {
             self.group(content);
         } else if should_indent {
             self.group(|e| {
+                if parent.kind == K::Conditional && parent.a == id {
+                    e.if_breaks(None, Self::give_up);
+                }
                 e.indent(|e| {
                     e.soft_line();
                     printed(e);

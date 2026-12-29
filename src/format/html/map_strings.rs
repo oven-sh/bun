@@ -67,6 +67,12 @@ pub(crate) fn ends_with_line_suffix(content: Interned, f: &Formatter<'_>) -> boo
     is_waiting
 }
 
+/// Returns the first string in the captured `content`.
+pub(crate) fn first_string<'f>(content: Interned, f: &'f Formatter<'_>) -> Option<&'f [u8]> {
+    let source = f.source_text().as_bytes();
+    (f.storage.interned(content).iter()).find_map(|it| text_of(it, source, &f.storage.text))
+}
+
 /// How the line breaks in strings are printed.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum LineBreaks {

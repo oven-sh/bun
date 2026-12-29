@@ -141,8 +141,9 @@ impl<'a, 'b> MemberChain<'a, 'b> {
         }
         let has_computed_property = first_member.is_computed_expression();
 
-        if let [ChainMember::Node(node)] = self.head() {
+        if let [head @ ChainMember::Node(node)] = self.head() {
             match node.tag() {
+                _ if !lays_out_by_comment_position(f) && has_trailing_comment(head, f) => false,
                 ExprTag::Ident => {
                     let name = node.text();
                     has_computed_property
@@ -438,7 +439,9 @@ fn is_followed_by_comment<'a>(
     f: &Formatter<'a>,
 ) -> bool {
     if !lays_out_by_comment_position(f) {
-        return has_trailing_comment(member, f);
+        // A `!` can't follow a line break.
+        return has_trailing_comment(member, f)
+            && !matches!(next, Some(ChainMember::TSNonNullExpression(_)));
     }
     let first_before_next = next.and_then(|next| match next {
         ChainMember::StaticMember(_) => next.leading_comments(f).first(),
@@ -556,11 +559,6 @@ pub(crate) fn is_member_call_chain<'a>(expression: Expr<'a>, f: &Formatter<'a>) 
     chain.tail_len() > 1 || chain.has_comment(f)
 }
 
-/// `a.#b().c()`: in oxfmt `a.#b` isn't a link of the chain. It, or the call of it, is the head of the chain.
-fn starts_chain(member: Expr<'_>, f: &Formatter<'_>) -> bool {
-    member.is_private_member() && f.options().flavor.is_oxfmt()
-}
-
 /// Appends the links of the chain that ends with the call `root`, last to first. Returns true if there's another call
 /// among them. The chain starts where something needs parentheses.
 fn push_chain_members<'a>(root: Expr<'a>, members: &mut Members<'a>, f: &Formatter<'a>) -> bool {
@@ -592,8 +590,7 @@ fn push_chain_members<'a>(root: Expr<'a>, members: &mut Members<'a>, f: &Formatt
         members.push(match tag {
             ExprTag::Call
                 if expression.callee().is_some_and(|callee| {
-                    (is_member_expression(callee, f) && !starts_chain(callee, f))
-                        || is_call_expression(callee, f)
+                    is_member_expression(callee, f) || is_call_expression(callee, f)
                 }) =>
             {
                 next = expression.callee();
@@ -603,7 +600,7 @@ fn push_chain_members<'a>(root: Expr<'a>, members: &mut Members<'a>, f: &Formatt
                     position: CallExpressionPosition::Middle,
                 }
             }
-            ExprTag::Dot if !starts_chain(expression, f) => {
+            ExprTag::Dot => {
                 next = expression.object();
                 ChainMember::StaticMember(expression)
             }

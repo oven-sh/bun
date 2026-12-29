@@ -1,0 +1,4 @@
+x = [] /** @type {T} */ && (<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa> && [b]);
+x = a && /* prettier-ignore */ (([ b ] && [ c ]) && [ d ]);
+x = a && /* prettier-ignore */ ([ b ] || [ c ]);
+x = (/* prettier-ignore */ [ a ] && [ b ]) && [ c ];

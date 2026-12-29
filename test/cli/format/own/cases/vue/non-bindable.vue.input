@@ -1,0 +1,3 @@
+<template>
+  <p ngNonBindable>one two three four five @default never</p>
+</template>

@@ -1,0 +1,23 @@
+------------------
+{ printWidth: 80 }
+------------------
+a {
+  b:!important;
+  --c: !important;
+  --d:!important;
+  --@{e}: !important;
+  --@{f}:!important;
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+a {
+  b:!important;
+  --c: !important;
+  --d:!important;
+  --@{e}: !important;
+  --@{f}:!important;
+}
+
+===================== End =====================

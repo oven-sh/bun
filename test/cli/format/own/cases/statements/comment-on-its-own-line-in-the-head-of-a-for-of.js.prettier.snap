@@ -1,8 +1,9 @@
 ------------------
 { printWidth: 80 }
 ------------------
-for (const a of // comment
-b)
+for (const a
+// comment
+  of b)
   c;
 for (const d of // comment
 e)
@@ -18,8 +19,9 @@ for (const j of k)
 -------------------
 { printWidth: 100 }
 -------------------
-for (const a of // comment
-b)
+for (const a
+// comment
+  of b)
   c;
 for (const d of // comment
 e)

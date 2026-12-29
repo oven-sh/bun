@@ -1,0 +1,27 @@
+------------------
+{ printWidth: 80 }
+------------------
+x = a./** @type {T} */ b as C;
+type D = B./** @type {T} */ C extends E ? F : G;
+type H =
+  | B
+  | /**
+     * @type {T}
+     */ C extends E
+  ? F
+  : G;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x = a./** @type {T} */ b as C;
+type D = B./** @type {T} */ C extends E ? F : G;
+type H =
+  | B
+  | /**
+     * @type {T}
+     */ C extends E
+  ? F
+  : G;
+
+===================== End =====================

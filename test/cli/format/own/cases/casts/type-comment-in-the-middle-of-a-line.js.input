@@ -1,0 +1,5 @@
+x = { a /** @type {T} */: b };
+x = a /** @type {T} */ + b;
+if (a) /** @type {T} */ {
+  b;
+}

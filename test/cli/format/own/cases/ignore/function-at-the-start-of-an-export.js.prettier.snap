@@ -1,0 +1,11 @@
+------------------
+{ printWidth: 80 }
+------------------
+export default (function(){}.a /* prettier-ignore */.b);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+export default (function(){}.a /* prettier-ignore */.b);
+
+===================== End =====================

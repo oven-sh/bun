@@ -1,0 +1,5 @@
+<template>
+  <p>{{"}}"+one}} two {{three+four}}</p>
+  <p>{{"}}"+one}} {{two+"three}} {{four+five}}</p>
+  <p><b></b>{{one ? two <three: four}} {{"}}"}}</p>
+</template>

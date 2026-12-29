@@ -1,0 +1,14 @@
+class A {
+  a = 1
+  /* a */; b
+  // b
+
+  ;
+  c = 2 // c
+  ; // d
+  accessor d /* e */;
+
+  e
+  // f
+  ;
+}

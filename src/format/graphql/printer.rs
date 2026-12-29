@@ -206,24 +206,30 @@ impl<'t> Builder<'t, '_, '_> {
         }
     }
 
-    /// Prettier's `printDanglingComments` with `indent: true`
-    fn dangling_comments(&mut self, id: NodeId) {
+    /// Prettier's `printDanglingComments` with `indent: true`. Returns whether there are any.
+    fn dangling_comments(&mut self, id: NodeId) -> bool {
         let comments = self.comments_of(id);
         if !comments
             .iter()
             .any(|it| it.placement == Placement::Dangling)
         {
-            return;
+            return false;
         }
         self.indent(|b| {
-            for attached in comments
+            for (index, attached) in comments
                 .iter()
                 .filter(|it| it.placement == Placement::Dangling)
+                .enumerate()
             {
-                b.hardline();
-                b.comment(b.comment_span(attached));
+                let span = b.comment_span(attached);
+                match index > 0 && is_previous_line_empty(b.text, span.start as usize) {
+                    true => b.line(LineMode::Empty),
+                    false => b.hardline(),
+                }
+                b.comment(span);
             }
         });
+        true
     }
 
     /// Writes a node with a `prettier-ignore` comment verbatim. Prettier treats that text like any other string: its
@@ -353,6 +359,18 @@ impl<'t> Builder<'t, '_, '_> {
         self.token("}");
     }
 
+    /// Prettier's `printSelectionSet`
+    fn selection_set(&mut self, id: NodeId, selections: &[NodeId]) {
+        if !selections.is_empty() {
+            return self.block(selections);
+        }
+        self.token("{");
+        if self.dangling_comments(id) {
+            self.hardline();
+        }
+        self.token("}");
+    }
+
     /// `(a, b)`, or each on its own line without the commas. `keeps_empty_lines` selects Prettier's `printSequence`.
     fn parenthesized(&mut self, nodes: &[NodeId], keeps_empty_lines: bool) {
         if nodes.is_empty() {
@@ -448,7 +466,7 @@ impl<'t> Builder<'t, '_, '_> {
         if !bun_core::strings::contains_char(raw, b'\\') {
             return self.source(span);
         }
-        // Of the decoded characters, only three are escaped again.
+        // Of the decoded characters, only four are escaped again.
         let mut value = Vec::with_capacity(raw.len());
         value.push(b'"');
         let mut rest = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
@@ -458,6 +476,7 @@ impl<'t> Builder<'t, '_, '_> {
             match character {
                 '"' => value.extend_from_slice(b"\\\""),
                 '\\' => value.extend_from_slice(b"\\\\"),
+                '\r' => value.extend_from_slice(b"\\r"),
                 '\n' => value.extend_from_slice(b"\\n"),
                 _ => value.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes()),
             }
@@ -593,7 +612,7 @@ impl<'t> Builder<'t, '_, '_> {
                 self.token(" ");
                 self.print_optional(children.next_of(Kind::SelectionSet));
             }
-            Kind::SelectionSet => self.block(children.rest),
+            Kind::SelectionSet => self.selection_set(id, children.rest),
             Kind::Field => self.group(|b| {
                 if node.flags & HAS_ALIAS != 0 {
                     b.print_optional(children.next_of(Kind::Name));

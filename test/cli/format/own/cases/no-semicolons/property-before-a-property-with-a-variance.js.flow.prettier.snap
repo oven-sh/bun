@@ -1,0 +1,29 @@
+-------------------------------
+{ printWidth: 80, semi: false }
+-------------------------------
+class A {
+  a;
+  readonly b: C
+  d;
+  +e: F
+  g
+  declare +h: I
+  j
+  static +k: L
+}
+
+--------------------------------
+{ printWidth: 100, semi: false }
+--------------------------------
+class A {
+  a;
+  readonly b: C
+  d;
+  +e: F
+  g
+  declare +h: I
+  j
+  static +k: L
+}
+
+===================== End =====================

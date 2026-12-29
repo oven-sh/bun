@@ -3,9 +3,8 @@
 use crate::js::ast_nodes::ExpressionStatement;
 use crate::js::print::binary_like_expression::{is_angular_pipe, should_flatten};
 use crate::js::print::return_or_throw_statement::has_argument_leading_comments;
-use crate::js::utils::typecast::{
-    has_comments, is_cast_target, operand_gets_parentheses_for_comments,
-};
+use crate::js::utils::expression::left_edge;
+use crate::js::utils::typecast::{has_comments, is_cast_target};
 use crate::prelude::*;
 use AstNodes as N;
 
@@ -48,17 +47,23 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
     if (e.parens()).all(|paren| f.comments().is_cast_parenthesis(paren.start)) {
         return false;
     }
-    // What follows would be parsed as part of it, or `<T>` would be parsed as two comparisons.
-    let continues_with: &[u8] = match e.kind() {
-        // `(a<T>) + b`, `(a<T>).b`, `(a<T>)()`, `(a<T>)<U>`, `(a<T>)!`
-        ExprKind::Instantiation { .. } => b"+-<>.[(`!",
-        // `(new A).b`, `(new A)()`, `(new A)<T>`, `(new A)!.b`
-        ExprKind::New(call) if call.close_paren().is_none() => b".[(`<!",
-        _ => b"",
-    };
-    if !continues_with.is_empty()
-        && start_of_token_after(e, f)
-            .is_some_and(|byte| bun_core::strings::contains_char(continues_with, byte))
+    // What follows would be parsed as part of it: `(new A).b`, `(new A)()`, `(new A)<T>`, `(new A)!.b`
+    let parent = e.ast_parent();
+    if matches!(e.kind(), ExprKind::New(call) if call.close_paren().is_none())
+        && (is_member_object(e, parent)
+            || parent.is_call_like_callee(e)
+            || matches!(
+                parent,
+                N::TaggedTemplateExpression(_)
+                    | N::TSNonNullExpression(_)
+                    | N::TSInstantiationExpression(_)
+            ))
+    {
+        return true;
+    }
+    // `a<T>++` is `a < T > ++`.
+    if matches!(e.kind(), ExprKind::Instantiation { .. })
+        && matches!(parent, N::UpdateExpression(update) if update.unary_op().is_some_and(|op| !op.is_prefix()))
     {
         return true;
     }
@@ -88,7 +93,7 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
         }
         if match next.kind() {
             ExprKind::Ident(_) => needs_parentheses(next, f),
-            _ => would_start_statement(next, e),
+            _ => would_start_statement(next, e, f),
         } {
             return true;
         }
@@ -98,70 +103,37 @@ pub(crate) fn source_text_needs_its_parentheses<'a>(e: Expr<'a>, f: &Formatter<'
     is_in_for_statement_initializer(e, f) && has_bare_in(e)
 }
 
-/// Returns the first byte of the token printed after `e`, if that token belongs to an expression that contains `e`.
-/// Returns `None` for a token that ends an expression: `)`, `]`, `}`, `;`.
-///
-/// `b + e + c`: `e` is the end of `b + e`, and the `+` of `(b + e) + c` is printed after it.
-fn start_of_token_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<u8> {
+/// Returns the binary operator that's printed right after `e`: the second `+` for the `e` of `b + e + c`.
+fn operator_after<'a>(e: Expr<'a>, f: &Formatter<'a>) -> Option<BinOp> {
     let mut current = e;
-    loop {
-        let parent = match current.parent() {
-            Node::Expr(parent) => parent,
-            // The body of an arrow function.
-            Node::Func(func) => func.owner().as_expr()?,
-            _ => return None,
+    while let Node::Expr(parent) = current.parent() {
+        let is_end_of_parent = match parent.kind() {
+            ExprKind::Binary { op, left, .. } if left == current => return Some(op),
+            ExprKind::Binary { .. } => true,
+            ExprKind::Unary { op, .. } => op.is_prefix(),
+            ExprKind::As { .. } | ExprKind::AsConst(_) => parent.is_angle_bracket_assertion(),
+            // Anything else that ends with an expression gets parentheses before an operator.
+            _ => false,
         };
-        let is = |child: Expr<'a>| child == current;
-        match parent.kind() {
-            ExprKind::Dot { obj, .. } if is(obj) => return Some(b'.'),
-            ExprKind::Index { obj, .. } if is(obj) => return Some(b'['),
-            ExprKind::Call(call) | ExprKind::New(call) if is(call.callee()) => return Some(b'('),
-            ExprKind::TaggedTemplate(call) if is(call.callee()) => return Some(b'`'),
-            ExprKind::NonNull(_) => return Some(b'!'),
-            ExprKind::Instantiation { .. } => return Some(b'<'),
-            ExprKind::Binary { op, left, .. } if is(left) => {
-                return op.as_str().as_bytes().first().copied();
-            }
-            ExprKind::Unary { op, .. } if !op.is_prefix() => {
-                return op.as_str().as_bytes().first().copied();
-            }
-            ExprKind::Cond { test, .. } if is(test) => return Some(b'?'),
-            ExprKind::Cond { yes, .. } if is(yes) => return Some(b':'),
-            ExprKind::Assign { target, .. } if is(target) => return Some(b'='),
-            ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. }
-                if !parent.is_angle_bracket_assertion() =>
-            {
-                return Some(b'a');
-            }
-            // A unary expression prints parentheses around an operand with comments.
-            ExprKind::Unary { .. }
-                if !f.is_quiet() && operand_gets_parentheses_for_comments(current, f) =>
-            {
-                return None;
-            }
-            // `current` is the end of `parent`.
-            ExprKind::Binary { .. }
-            | ExprKind::Unary { .. }
-            | ExprKind::Cond { .. }
-            | ExprKind::Assign { .. }
-            | ExprKind::As { .. }
-            | ExprKind::AsConst(_)
-            | ExprKind::Await(_)
-            | ExprKind::Yield { .. }
-            | ExprKind::Fn(_) => {}
-            // An argument, an element, an index, ..
-            _ => return None,
-        }
-        if is_cast_target(parent, f) || expression_needs_parentheses(parent, f) {
-            return None;
+        if !is_end_of_parent || is_printed_in_parentheses(parent, f) {
+            break;
         }
         current = parent;
     }
+    None
+}
+
+/// True if `e` gets parentheses, or keeps those of a type cast. The `a in b` of `a in b < c` is printed as part of the
+/// chain, so it never gets any.
+fn is_printed_in_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let is_flattened = matches!(e.parent(), Node::Expr(parent) if parent.left() == Some(e)
+        && (parent.binary_op().zip(e.binary_op())).is_some_and(|(above, own)| should_flatten(above, own)));
+    is_cast_target(e, f) || (!is_flattened && expression_needs_parentheses(e, f))
 }
 
 /// True if `first`, which the text of `e` starts with, would be parsed as the start of a block, a function declaration
 /// or a class declaration if `e` had no parentheses.
-fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>) -> bool {
+fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>, f: &Formatter<'a>) -> bool {
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Start {
         Block,
@@ -173,7 +145,10 @@ fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>) -> bool {
         ExprKind::Class(_) => Start::Declaration,
         _ => return false,
     };
-    let (outermost, container) = left_edge_end(e, e.as_ast_nodes());
+    let (mut outermost, mut container) = left_edge_end(e, e.as_ast_nodes(), f);
+    while let N::TSInstantiationExpression(instantiation) = container {
+        (outermost, container) = left_edge_end(instantiation, container, f);
+    }
     let is_sequence = outermost.binary_op() == Some(BinOp::Comma);
     match container {
         // A sequence gets parentheses there anyway.
@@ -183,8 +158,11 @@ fn would_start_statement<'a>(first: Expr<'a>, e: Expr<'a>) -> bool {
             start == Start::Block
                 && !is_sequence
                 && !matches!(outermost.kind(), ExprKind::Assign { .. })
+                && (outermost == e || !conditional_is_wrapped_instead(outermost, first, f))
         }
-        N::ExportDefaultDeclaration(_) => start == Start::Declaration,
+        N::ExportDefaultDeclaration(_) => {
+            start == Start::Declaration && !expression_needs_parentheses(outermost, f)
+        }
         _ => false,
     }
 }
@@ -371,26 +349,25 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let parent = e.ast_parent();
 
     let starts_statement = match kind {
-        ExprKind::Object(_) => match left_edge_end(e, e.as_chain_element()) {
-            (_, N::ExpressionStatement(ExpressionStatement::Stmt(_))) => true,
+        ExprKind::Object(_) => match what_starts_with(e, e.as_chain_element(), f) {
+            Some((_, N::ExpressionStatement(ExpressionStatement::Stmt(_)))) => true,
             // A sequence and an assignment get parentheses there anyway.
-            (body, N::ExpressionStatement(ExpressionStatement::ArrowBody(_))) => !matches!(
-                body.kind(),
-                ExprKind::Assign { .. }
-                    | ExprKind::Binary {
-                        op: BinOp::Comma,
-                        ..
-                    }
-            ),
+            Some((body, N::ExpressionStatement(ExpressionStatement::ArrowBody(_)))) => {
+                body.tag() != ExprTag::Assign
+                    && body.binary_op() != Some(BinOp::Comma)
+                    && !conditional_is_wrapped_instead(body, e, f)
+            }
             _ => false,
         },
         ExprKind::Fn(func) if func.is_arrow() => false,
-        ExprKind::Fn(_) | ExprKind::Class(_) => {
-            matches!(
-                left_edge_end(e, e.as_chain_element()).1,
+        ExprKind::Fn(_) | ExprKind::Class(_) => matches!(
+            what_starts_with(e, e.as_chain_element(), f),
+            Some((
+                _,
                 N::ExpressionStatement(ExpressionStatement::Stmt(_))
-            )
-        }
+                    | N::ExportDefaultDeclaration(_)
+            ))
+        ),
         _ => false,
     };
     if starts_statement {
@@ -402,10 +379,7 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     }
 
     match kind {
-        ExprKind::Number(_) => match number_before_brackets_is_bare(f) {
-            true => matches!(parent, N::StaticMemberExpression(_)),
-            false => is_member_object(e, parent),
-        },
+        ExprKind::Number(_) => is_member_object(e, parent),
         // So it doesn't become a directive.
         ExprKind::String(_) => {
             matches!(parent, N::ExpressionStatement(ExpressionStatement::Stmt(_)))
@@ -424,7 +398,9 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
                     _ => false,
                 }
             }
-            N::TaggedTemplateExpression(_) | N::TSNonNullExpression(_) => true,
+            N::TaggedTemplateExpression(_)
+            | N::TSNonNullExpression(_)
+            | N::TSInstantiationExpression(_) => true,
             N::BinaryExpression(binary) => {
                 binary.left() == Some(e)
                     && match binary.binary_op() {
@@ -441,8 +417,10 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             op: BinOp::Comma, ..
         } => match parent {
             N::ForStatement(_) => false,
-            // The statement prints parentheses around a comment and what follows it.
-            N::ReturnStatement(_) | N::ThrowStatement(_) => !has_argument_leading_comments(e, f),
+            // These print parentheses around a comment and what follows it.
+            N::ReturnStatement(_) | N::ThrowStatement(_) | N::YieldExpression(_) => {
+                !has_argument_leading_comments(e, f)
+            }
             // Printed by `print/arrow_function_expression.rs`.
             N::ExpressionStatement(statement) => !statement.is_arrow_function_body(),
             _ => true,
@@ -486,7 +464,8 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             | N::TypeCastExpression(_)
             | N::TSAsExpression(_)
             | N::TSSatisfiesExpression(_)
-            | N::TSNonNullExpression(_) => true,
+            | N::TSNonNullExpression(_)
+            | N::TSInstantiationExpression(_) => true,
             N::ConditionalExpression(conditional) => {
                 conditional.test() == Some(e) && !f.options().experimental_ternaries
             }
@@ -514,12 +493,12 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             N::ConditionalExpression(conditional) => conditional.test() == Some(e),
             _ => is_member_object(e, parent) || parent.is_call_like_callee(e),
         },
-        // An IIFE. A tagged template is much the same.
-        ExprKind::Fn(_) => {
-            matches!(parent, N::TaggedTemplateExpression(_)) || parent.is_call_like_callee(e)
-        }
-        ExprKind::Class(_) => {
+        ExprKind::Class(_) if called_class_is_bare(f) => {
             matches!(parent, N::NewExpression(_)) && parent.is_call_like_callee(e)
+        }
+        // An IIFE. A tagged template is much the same.
+        ExprKind::Fn(_) | ExprKind::Class(_) => {
+            matches!(parent, N::TaggedTemplateExpression(_)) || parent.is_call_like_callee(e)
         }
         ExprKind::Dot { .. }
         | ExprKind::Index { .. }
@@ -531,7 +510,24 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
                 && parent.is_call_like_callee(e)
                 && has_call_on_left_edge(e)
         }
-        ExprKind::Instantiation { .. } => is_member_object(e, parent),
+        ExprKind::Instantiation { .. } => match parent {
+            N::TaggedTemplateExpression(_)
+            | N::TSNonNullExpression(_)
+            | N::TSInstantiationExpression(_)
+            | N::Class(_) => true,
+            // Not in Babel's `OptionalCallExpression`.
+            N::CallExpression(call) if call.is_optional() && call.callee() == Some(e) => {
+                !f.context().has_babel_tree() && !follows_angle_bracket(e, f)
+            }
+            _ => {
+                is_member_object(e, parent)
+                    || parent.is_call_like_callee(e)
+                    // TypeScript takes the `<` and the `>` for comparisons. Prettier prints `a in b<T> < c`.
+                    || matches!(operator_after(e, f), Some(
+                        BinOp::Add | BinOp::Sub | BinOp::Lt | BinOp::Gt | BinOp::Ge | BinOp::Shr | BinOp::UShr
+                    ))
+            }
+        },
         ExprKind::Jsx(_) => jsx_needs_parentheses(e, parent, f),
         _ => false,
     }
@@ -565,7 +561,7 @@ fn parent_needs_parentheses<'a>(
                 _ => None,
             }
         }
-        N::ExportDefaultDeclaration(_) => {
+        N::ExportDefaultDeclaration(_) if !only_first_token_starts_statement(f) => {
             should_wrap_function_for_export_default(e, f).then_some(true)
         }
         // Printed by `print/decorators.rs`.
@@ -581,6 +577,15 @@ fn parent_needs_parentheses<'a>(
                         | ExprKind::Class(_)
                 )))
         .then_some(true),
+        N::BinaryExpression(binary) | N::PrivateInExpression(binary) => {
+            (ends_with_instantiation_expression(e)
+                && !(e.tag() == ExprTag::Instantiation
+                    && matches!(binary.binary_op(), Some(BinOp::In | BinOp::Instanceof))
+                    && binary.right() == Some(e))
+                && !only_next_token_puts_instantiation_in_parentheses(f)
+                && !follows_angle_bracket(e, f))
+            .then_some(true)
+        }
         N::TSInstantiationExpression(_) => {
             matches!(e.kind(), ExprKind::Await(_) | ExprKind::Yield { .. }).then_some(true)
         }
@@ -588,55 +593,63 @@ fn parent_needs_parentheses<'a>(
     }
 }
 
+/// `a = class {}();` for Prettier, `a = (class {})();` for oxfmt.
+fn called_class_is_bare(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
+}
+
+/// `(typeof a<T>) + (b<T>)` for Prettier, `typeof (a<T>) + b<T>` for oxfmt.
+fn only_next_token_puts_instantiation_in_parentheses(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// True if the first token of `e` is printed right after a `>` or a `<<`, and isn't a `(`, which would make a part of
+/// type arguments of them. Prettier turns `f(a < b, c > d<T>)` into `f(a<b, c>(d<T>))`, and `a << b<T>` into an error.
+fn follows_angle_bracket<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let (top, end) = left_edge_end(e, e.as_chain_element(), f);
+    matches!(end, N::BinaryExpression(binary)
+        if matches!(binary.binary_op(), Some(BinOp::Gt | BinOp::Shr | BinOp::UShr | BinOp::Shl)))
+        && is_printed_first_in(top, e, f)
+        && !(left_edge(e).skip(1)).any(|it| is_printed_in_parentheses(it, f))
+}
+
+/// Prettier's `endsWithInstantiationExpression`: `a<T>`, `typeof a<T>`, `<U>a<T>`.
+fn ends_with_instantiation_expression(e: Expr<'_>) -> bool {
+    let mut current = Some(e);
+    while let Some(e) = current {
+        current = match e.tag() {
+            ExprTag::Instantiation => return true,
+            ExprTag::Unary if e.unary_op().is_some_and(UnOp::is_update) => None,
+            ExprTag::Unary | ExprTag::Await | ExprTag::Yield => e.argument(),
+            ExprTag::As | ExprTag::AsConst if e.is_angle_bracket_assertion() => e.expression(),
+            _ => None,
+        };
+    }
+    false
+}
+
 /// Prettier's `shouldWrapFunctionForExportDefault`: nothing can follow `export default function`
 /// and `export default class`, so `export default (function () {}).a` is
 /// `export default (function () {}.a)`.
 fn should_wrap_function_for_export_default<'a>(declaration: Expr<'a>, f: &Formatter<'a>) -> bool {
-    let mut current = declaration;
-    loop {
-        let is_declaration = current == declaration;
-        let is_function_or_class = match current.kind() {
+    left_edge(declaration)
+        // Prettier takes the `(class {}) | a` of `(class {}) | a | b` for parenthesized, and prints `class {} | a | b`.
+        .take_while(|&it| it == declaration || !is_printed_in_parentheses(it, f))
+        .any(|it| match it.kind() {
             ExprKind::Fn(func) => !func.is_arrow(),
             ExprKind::Class(_) => true,
             _ => false,
-        };
-        if is_function_or_class {
-            return is_declaration || !needs_parentheses(current, f);
-        }
-        if !is_declaration && expression_needs_parentheses(current, f) {
-            return false;
-        }
-        current = match current.kind() {
-            ExprKind::Binary {
-                op: BinOp::Comma, ..
-            } => match current.sequence().first() {
-                Some(&first) => first,
-                None => return false,
-            },
-            ExprKind::Binary { left, .. } => left,
-            ExprKind::Assign { target, .. } => target,
-            ExprKind::Cond { test, .. } => test,
-            ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj,
-            ExprKind::Call(call) | ExprKind::TaggedTemplate(call) => call.callee(),
-            ExprKind::Unary {
-                op: UnOp::PostInc | UnOp::PostDec,
-                operand,
-            } => operand,
-            ExprKind::As { .. } | ExprKind::AsConst(_) if current.is_angle_bracket_assertion() => {
-                return false;
-            }
-            ExprKind::As { expr, .. }
-            | ExprKind::AsConst(expr)
-            | ExprKind::Satisfies { expr, .. }
-            | ExprKind::NonNull(expr) => expr,
-            _ => return false,
-        };
-    }
+        })
 }
 
 /// Prettier's `startsWithNoLookaheadToken`, bottom-up. Walks up from `e`, which is `node`, for as long as each
-/// expression is what its parent starts with. Returns the last expression reached and its parent.
-pub(crate) fn left_edge_end<'a>(e: Expr<'a>, node: AstNodes<'a>) -> (Expr<'a>, AstNodes<'a>) {
+/// expression is what its parent starts with. Returns the last expression reached and its parent, or its own node if
+/// it's in the parentheses of a type cast.
+pub(crate) fn left_edge_end<'a>(
+    e: Expr<'a>,
+    node: AstNodes<'a>,
+    f: &Formatter<'a>,
+) -> (Expr<'a>, AstNodes<'a>) {
     let (mut current, mut node) = (e, node);
     loop {
         let parent = node.parent();
@@ -672,7 +685,71 @@ pub(crate) fn left_edge_end<'a>(e: Expr<'a>, node: AstNodes<'a>) -> (Expr<'a>, A
             _ => return (current, parent),
         };
         node = parent;
+        if is_cast_target(current, f) {
+            return (current, node);
+        }
     }
+}
+
+/// `(({}) + a) * b;` and `export default (class {}.a);` for Prettier, `({} + a) * b;` and `export default (class {}).a;`
+/// for oxfmt.
+fn only_first_token_starts_statement(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// [`left_edge_end`] for an `e` that can't start a statement. It goes on through `a<T>` if nothing on the way is printed
+/// in parentheses. Prettier prints `({})<T>;` as `{}<T>;`.
+fn what_starts_with<'a>(
+    e: Expr<'a>,
+    node: AstNodes<'a>,
+    f: &Formatter<'a>,
+) -> Option<(Expr<'a>, AstNodes<'a>)> {
+    let (mut top, mut end) = left_edge_end(e, node, f);
+    let mut has_to_be_first = only_first_token_starts_statement(f);
+    while let N::TSInstantiationExpression(instantiation) = end {
+        (top, end) = left_edge_end(instantiation, end, f);
+        has_to_be_first = true;
+    }
+    match end {
+        N::ExpressionStatement(_)
+        | N::ForStatement(_)
+        | N::ForInStatement(_)
+        | N::ForOfStatement(_) => {}
+        N::ExportDefaultDeclaration(_) if only_first_token_starts_statement(f) => {}
+        _ => return None,
+    }
+    (!has_to_be_first || is_printed_first_in(top, e, f)).then_some((top, end))
+}
+
+/// `() => ({}<T> ? a : b)`: true if `body` gets the parentheses and not `object`, which it starts with.
+fn conditional_is_wrapped_instead<'a>(body: Expr<'a>, object: Expr<'a>, f: &Formatter<'a>) -> bool {
+    body.tag() == ExprTag::Cond
+        && !only_first_token_starts_statement(f)
+        && left_edge_end(object, object.as_chain_element(), f).0 != body
+}
+
+/// See [`conditional_is_wrapped_instead`]. Prettier drops them if it breaks, which makes a block of the `{}`.
+pub(crate) fn broken_conditional_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    matches!(e.parent(), Node::Func(_))
+        && left_edge(e).last().is_some_and(|first| {
+            first.tag() == ExprTag::Object
+                && conditional_is_wrapped_instead(e, first, f)
+                && is_printed_first_in(e, first, f)
+        })
+}
+
+/// True if no `(` is printed between the start of `top` and `e`, which is on its left edge.
+fn is_printed_first_in<'a>(top: Expr<'a>, e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let mut current = e;
+    while current != top
+        && let Node::Expr(parent) = current.parent()
+    {
+        if is_printed_in_parentheses(parent, f) {
+            return false;
+        }
+        current = parent;
+    }
+    true
 }
 
 #[inline]
@@ -714,8 +791,9 @@ fn identifier_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
         return matches!(parent, N::ForOfStatement(statement) if !statement.is_for_await() && is_left_of(statement, e));
     }
 
-    if name == b"let" {
-        let (top, end) = left_edge_end(e, N::IdentifierReference(e));
+    if name == b"let"
+        && let Some((top, end)) = what_starts_with(e, N::IdentifierReference(e), f)
+    {
         match end {
             // `for ((let) of []);`, `for ((let).a of []);`, `for ((let).a in []);`
             N::ForOfStatement(statement) | N::ForInStatement(statement)
@@ -747,6 +825,17 @@ fn identifier_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
         }
     }
 
+    // `(await);`, `(await).a = 1;`
+    if name == b"await"
+        && !await_as_a_name_is_bare(f)
+        && matches!(
+            left_edge_end(e, N::IdentifierReference(e), f).1,
+            N::ExpressionStatement(ExpressionStatement::Stmt(_))
+        )
+    {
+        return true;
+    }
+
     // `(type) satisfies never;`
     let mut ancestor = parent;
     while matches!(ancestor, N::TSSatisfiesExpression(_) | N::TSAsExpression(_)) {
@@ -757,6 +846,11 @@ fn identifier_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             ancestor,
             N::ExpressionStatement(ExpressionStatement::Stmt(_))
         )
+}
+
+/// `(await)(1);` is `await(1);` for oxfmt, whose parser takes that for a call unless the file is known to be a module.
+fn await_as_a_name_is_bare(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 fn assignment_needs_parentheses<'a>(
@@ -793,10 +887,17 @@ fn assignment_needs_parentheses<'a>(
         N::SequenceExpression(sequence) => {
             !matches!(parent.parent(), N::ForStatement(statement) if is_init_or_update(statement, sequence))
         }
-        // The statement prints parentheses around a comment and what follows it.
-        N::ReturnStatement(_) | N::ThrowStatement(_) => !has_argument_leading_comments(e, f),
+        // These print parentheses around a comment and what follows it.
+        N::ReturnStatement(_) | N::ThrowStatement(_) | N::YieldExpression(_) => {
+            assignment_after_comment_keeps_parentheses(f) || !has_argument_leading_comments(e, f)
+        }
         _ => true,
     }
+}
+
+/// `return (⏎// comment⏎(a = b)⏎);` for oxfmt. Prettier only prints the outer pair.
+fn assignment_after_comment_keeps_parentheses(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 /// `<T>a | 0`: Prettier puts `<T>a` in parentheses next to `|`, `&`, `^` and the shifts. oxfmt only does so where it
@@ -830,6 +931,7 @@ fn binary_or_cast_needs_parentheses<'a>(
         | N::SpreadElement(_)
         | N::AwaitExpression(_)
         | N::TSNonNullExpression(_)
+        | N::TSInstantiationExpression(_)
         | N::UpdateExpression(_) => return true,
         // A unary expression prints parentheses around an argument with comments. For oxfmt `a as T` gets its own
         // inside them.
@@ -952,11 +1054,6 @@ fn only_some_for_in_initializers_get_parentheses(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
 
-/// `4["a"]` for oxfmt, `(4)["a"]` for Prettier.
-fn number_before_brackets_is_bare(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
-}
-
 /// `for (var a = (e) in b);`, which is only allowed in sloppy mode.
 fn is_for_in_statement_init(e: Expr<'_>) -> bool {
     let Node::VarDecl(declarator) = e.parent() else {
@@ -1016,6 +1113,7 @@ fn jsx_needs_parentheses<'a>(e: Expr<'a>, parent: AstNodes<'a>, f: &Formatter<'a
                 | N::TSSatisfiesExpression(_)
                 | N::AwaitExpression(_)
                 | N::StaticMemberExpression(_)
+                | N::PrivateFieldExpression(_)
                 | N::ComputedMemberExpression(_)
                 | N::SequenceExpression(_)
                 | N::UnaryExpression(_)

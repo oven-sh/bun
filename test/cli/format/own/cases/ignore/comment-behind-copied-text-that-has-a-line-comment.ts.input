@@ -1,0 +1,4 @@
+// prettier-ignore
+type  A = B // a
+; // b
+c;

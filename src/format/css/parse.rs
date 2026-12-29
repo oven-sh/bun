@@ -82,7 +82,14 @@ pub(crate) struct CssNode<'a> {
     pub(crate) extend: bool,
     pub(crate) mixin: bool,
     pub(crate) function: bool,
-    pub(crate) variable: bool,
+    pub(crate) variable: Option<Variable>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Variable {
+    Plain,
+    /// With an `@{a}` that isn't in a string.
+    Interpolated,
 }
 
 /// Result of `Context::split_line_comment`.
@@ -160,7 +167,9 @@ fn move_space_after_parenthesis(params: &[u8]) -> Option<Vec<u8>> {
         .filter(|&len| len > 0)?;
     let rest = &params[name_len..];
     let spaces = text::leading_white_space_len(rest);
-    if spaces == 0 || rest.get(spaces) != Some(&b'(') {
+    // An interpolation can be a keyword. Prettier prints `@supports @{not }(a: b)`.
+    let is_interpolated = params[..name_len].ends_with(b"}");
+    if spaces == 0 || rest.get(spaces) != Some(&b'(') || is_interpolated {
         return None;
     }
     let mut out = Vec::with_capacity(params.len());
@@ -400,31 +409,20 @@ impl<'a> Context<'a> {
             Some(clean) => Cow::Owned(clean.to_vec()),
             None => Cow::Borrowed(self.of(raw.params)),
         };
-        let skip = |text: &Cow<'a, [u8]>, len: usize| -> Cow<'a, [u8]> {
-            match text {
-                Cow::Borrowed(text) => Cow::Borrowed(text.get(len..).unwrap_or_default()),
-                Cow::Owned(text) => Cow::Owned(text.get(len..).unwrap_or_default().to_vec()),
-            }
-        };
 
         // `postcss-less` marks it as a variable, and `node.value` is a string.
         if raw.variable {
             // Prettier parses `node.params`, where `postcss` has already stripped most comments. It then reads the text
             // of the remaining comments at offsets that assume nothing was stripped: `@a: b /* c */ d/* e */f` becomes
             // `@a: b d  c */ d f`.
-            let mut value = match postcss::leading_colon_len(&clean_params) {
-                None => {
-                    let colon_and_whitespace_len = after_name_prefix_len(node.after_name) as u32;
-                    self.concat(&[
-                        Range::new(
-                            raw.after_name.start + colon_and_whitespace_len,
-                            raw.after_name.end,
-                        ),
-                        raw.params,
-                    ])
-                }
-                Some(len) => skip(&clean_params, len),
-            };
+            let colon_and_whitespace_len = after_name_prefix_len(node.after_name) as u32;
+            let mut value = self.concat(&[
+                Range::new(
+                    raw.after_name.start + colon_and_whitespace_len,
+                    raw.after_name.end,
+                ),
+                raw.params,
+            ]);
             if !bun_core::strings::trim_js_whitespace(&value).is_empty() {
                 for directive in [&b"!default"[..], b"!global"] {
                     if let Some(at) = find_directive(&value, directive) {
@@ -460,7 +458,7 @@ impl<'a> Context<'a> {
 
         // `@color:blue;`
         if let Some(colon) = bun_core::strings::index_of_char_usize(node.name, b':') {
-            node.variable = true;
+            node.variable = Some(Variable::Plain);
             let rest = &node.name[colon + 1..];
             node.name = &node.name[..colon];
             // Prettier joins `rest` and the params without `raws.afterName`, so `@a:1px solid` becomes `@a: 1pxsolid`.
@@ -473,10 +471,12 @@ impl<'a> Context<'a> {
             };
             node.value = parse(Cow::Borrowed(value), after_colon, parsed)?;
         }
-        // `@color :blue;`
-        if !matches!(node.name, b"page" | b"nest" | b"keyframes") && clean_params.starts_with(b":")
+        // `@color :blue;`. Prettier drops the second colon of `@color: :blue`.
+        if node.variable.is_none()
+            && !matches!(node.name, b"page" | b"nest" | b"keyframes")
+            && clean_params.starts_with(b":")
         {
-            node.variable = true;
+            node.variable = Some(Variable::Plain);
             node.after_name = match raw.after_name.is_empty() {
                 true => self.of(Range::new(raw.params.start, raw.params.start + 1)),
                 false => self.of(Range::new(raw.after_name.start, raw.after_name.end + 1)),
@@ -486,7 +486,10 @@ impl<'a> Context<'a> {
                 node.value = parse(Cow::Borrowed(value), raw.params.start + 1, parsed)?;
             }
         }
-        Ok(node.variable)
+        if node.variable.is_some() && parsed.values.has_interpolation() {
+            node.variable = Some(Variable::Interpolated);
+        }
+        Ok(node.variable.is_some())
     }
 
     /// True if `id` and all its descendants can be converted.
@@ -579,7 +582,7 @@ impl<'a> Context<'a> {
             extend: raw.extend,
             mixin: raw.mixin,
             function: raw.function,
-            variable: raw.variable,
+            variable: raw.variable.then_some(Variable::Plain),
         };
 
         match raw.kind {

@@ -1,4 +1,4 @@
-//! `angular-html-parser` 10.12: `ml_parser/lexer.ts`, without the syntax that Prettier doesn't enable.
+//! `angular-html-parser` 10.13: `ml_parser/lexer.ts`, without the syntax that Prettier doesn't enable.
 //!
 //! The text only has `\n` line breaks. A token's contents are always substrings of the text, so a token stores spans.
 
@@ -75,7 +75,7 @@ pub(crate) enum Parts {
     None,
     /// The prefix and the name of a tag or an attribute.
     Name(Span, Span),
-    /// The name of a block or a declaration, or the value of a case.
+    /// The name of a block or a declaration, the value of a case, or the expression of an interpolation that's closed.
     Value(Span),
     /// `else if`, with any amount of whitespace in between.
     ElseIf,
@@ -1230,7 +1230,8 @@ impl<'a> Tokenizer<'a, '_> {
             }
             if in_quote.is_none() {
                 if self.attempt_str(b"}}") {
-                    self.end_token(Parts::None)?;
+                    let expression = Span::new(start as u32 + 2, self.pos as u32 - 2);
+                    self.end_token(Parts::Value(expression))?;
                     return Ok(());
                 }
                 if self.attempt_str(b"//") {

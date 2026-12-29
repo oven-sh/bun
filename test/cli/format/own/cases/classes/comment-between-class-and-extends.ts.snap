@@ -1,0 +1,41 @@
+------------------
+{ printWidth: 80 }
+------------------
+x = class /* 1 */ extends A {};
+x = class // 1
+  extends A
+  implements B {};
+x = class
+  // 1
+  extends A {};
+x = class /**
+ * 1
+ */
+  extends A
+  implements B {};
+x = class // prettier-ignore
+  extends A.b {};
+x = class extends /* 1 */ A {};
+x = class /* 1 */ {};
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x = class /* 1 */ extends A {};
+x = class // 1
+  extends A
+  implements B {};
+x = class
+  // 1
+  extends A {};
+x = class /**
+ * 1
+ */
+  extends A
+  implements B {};
+x = class // prettier-ignore
+  extends A.b {};
+x = class extends /* 1 */ A {};
+x = class /* 1 */ {};
+
+===================== End =====================

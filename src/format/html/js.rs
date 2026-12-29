@@ -98,6 +98,10 @@ pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> Forma
             quote_style: options.quote_style,
             ..in_html
         },
+        flavor: match in_html.root.is_angular() {
+            true => options.flavor,
+            false => options.html_flavor,
+        },
         parser: None,
         filepath: None,
         range_start: None,
@@ -191,6 +195,11 @@ enum Attempt {
     Written(bool),
 }
 
+/// For oxfmt `<!--` and `-->` don't start comments in an expression.
+fn html_like_comments_need_a_program(options: &FormatOptions) -> bool {
+    options.html_flavor.is_oxfmt()
+}
+
 /// Parses `code` as the file at each of `paths` until one has no errors, then calls `write` with that file and a
 /// formatter that continues `f`'s document. Returns what `write` returns, or `false`, with nothing written, if `code`
 /// doesn't parse.
@@ -266,14 +275,15 @@ pub(crate) fn with_file(
                         return;
                     }
                     let comments = comments::for_file(file, &options);
-                    // Babel only treats `<!--` and `-->` as comments in code that's known to be a script.
                     let is_html_like = |comment: Comment<'_>| {
                         matches!(
                             file.text().get(comment.span().start as usize),
                             Some(b'<' | b'-')
                         )
                     };
-                    if source_type != SourceType::Script && file.comments_by_id().any(is_html_like)
+                    if in_html.root != HtmlRoot::Program
+                        && html_like_comments_need_a_program(&options)
+                        && file.comments_by_id().any(is_html_like)
                     {
                         return;
                     }
@@ -746,7 +756,7 @@ pub(crate) fn write_expression(
         f,
         &wrapped,
         &[path],
-        SourceType::Module,
+        SourceType::Unknown,
         in_html,
         Piece::Other,
         &mut |file, f| {

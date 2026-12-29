@@ -27,6 +27,7 @@ pub(super) fn should_flatten(parent: T, op: T) -> bool {
         && match level {
             Precedence::Exponentiation | Precedence::Equals | Precedence::Shift => false,
             Precedence::Multiply => parent == op && op != T::Percent,
+            Precedence::Compare => !(parent == T::Gt && op == T::Lt),
             Precedence::Comma
             | Precedence::NullishCoalescing
             | Precedence::LogicalOr
@@ -34,7 +35,6 @@ pub(super) fn should_flatten(parent: T, op: T) -> bool {
             | Precedence::BitwiseOr
             | Precedence::BitwiseXor
             | Precedence::BitwiseAnd
-            | Precedence::Compare
             | Precedence::Add => true,
         }
 }
@@ -108,7 +108,7 @@ impl<'t> Emitter<'_, 't> {
     fn should_not_indent_if_parent_indents(&self, id: Id, parent: Id) -> bool {
         let node = self.node(parent);
         match node.kind {
-            K::Return | K::Throw | K::For | K::Template | K::Arrow => true,
+            K::Return | K::Throw | K::Yield | K::For | K::Template | K::Arrow => true,
             K::JsxContainer => self.kind(node.parent) == K::JsxAttr,
             K::Cond => !matches!(
                 self.parent_kind(parent),
@@ -157,14 +157,20 @@ impl<'t> Emitter<'_, 't> {
             return self.operands(first, &chain, true);
         }
         let parent = self.parent(id);
-        if matches!(self.kind(parent), K::Dot | K::Unary) || self.is_callee(id) {
+        if match self.kind(parent) {
+            K::Dot | K::Unary => true,
+            K::Index => self.flavor == Flavor::Oxfmt && self.node(parent).a == id,
+            _ => self.is_callee(id),
+        } {
             return self.group(|e| e.soft_block_indent(|e| e.operands(first, &chain, false)));
         }
         let is_inlined = self.should_inline_logical_expression(id);
         if self.is_flat()
             || self.should_not_indent_if_parent_indents(id, parent)
-            || (is_inlined && chain.len() == 1)
-            || (!is_inlined && self.should_indent_if_parent_inlines(parent))
+            || match is_inlined {
+                true => (chain.iter()).all(|&it| self.should_inline_logical_expression(it)),
+                false => self.should_indent_if_parent_inlines(parent),
+            }
         {
             return self.group(|e| e.operands(first, &chain, false));
         }
@@ -242,11 +248,7 @@ impl<'t> Emitter<'_, 't> {
             || left.kind == node.kind
             || right.kind == node.kind
             || (is_inside_condition && node.kind == K::Logical));
-        let would_end_type_arguments = node.op == T::Gt
-            && left.kind == K::Binary
-            && left.op == T::Lt
-            && self.language.is_typescript();
-        let is_inlined = self.should_inline_logical_expression(id) || would_end_type_arguments;
+        let is_inlined = self.should_inline_logical_expression(id);
         if (node.flags | self.node(node.parent).flags) & flag::COMMENT != 0 {
             return self.right_side_with_comments(id, should_group, is_inlined);
         }
@@ -451,8 +453,8 @@ impl<'t> Emitter<'_, 't> {
             }
         };
         match parent {
-            K::Arrow => self.group(|e| e.soft_block_indent(inner)),
-            K::Return | K::Throw => {
+            K::Arrow | K::Unary => self.group(|e| e.soft_block_indent(inner)),
+            K::Return | K::Throw | K::Yield => {
                 self.group(|e| {
                     e.soft_block_indent(|e| e.group_if(e.flavor == Flavor::Oxfmt, inner))
                 });

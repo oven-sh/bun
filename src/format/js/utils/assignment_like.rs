@@ -5,11 +5,10 @@ use super::format_node_without_trailing_comments::FormatNodeWithoutTrailingComme
 use super::member_chain::is_member_call_chain;
 use super::object::{FormatKey, KeyParent, format_computed_or_property_key, write_member_name};
 use super::string::{FormatLiteralStringToken, StringLiteralParentKind};
-use super::suppressed::FormatSuppressedNode;
 use super::typecast::{
     comments_of_outermost_node, has_comments, has_leading_own_line_comment, is_cast_target,
 };
-use crate::js::format::{ExprOptions, FormatExpr, FormatTypeAnnotation};
+use crate::js::format::{ExprOptions, FormatExpr, FormatTypeAnnotation, ignored_pattern_with_type};
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::js::print::arrow_function_expression::FormatJsArrowFunctionExpressionOptions;
 use crate::js::print::binary_like_expression::BinaryLikeExpression;
@@ -352,20 +351,10 @@ impl<'a> AssignmentLike<'a> {
             AssignmentLike::VariableDeclarator(declarator) => {
                 let (id, ty) = (declarator.pat(), declarator.ty());
                 let definite = declarator.is_definite().then_some("!");
-                // In Prettier the type annotation is part of the name. So it's copied along with an ignored name, and
-                // the name's trailing comments come after it.
-                match ty {
-                    Some(ty) if !f.is_quiet() && f.comments().is_ignored(id.as_ast_nodes()) => {
-                        let span = Span::new(id.span().start, ty.span().end);
-                        write!(
-                            f,
-                            [
-                                leading_comments(id.as_ast_nodes()),
-                                FormatSuppressedNode(span)
-                            ]
-                        );
-                    }
-                    _ => write!(
+                // In Prettier the type annotation is part of the name, so the name's trailing comments come after it.
+                match ignored_pattern_with_type(id, ty, f) {
+                    Some(ignored) => write!(f, ignored),
+                    None => write!(
                         f,
                         [
                             FormatNodeWithoutTrailingComments(&id),
@@ -1125,10 +1114,9 @@ pub(crate) fn is_short_argument<'a>(
             _ => return false,
         }
     }
-    // Prettier uses a JavaScript string's `length`, oxfmt a Rust string's.
-    let flavor = f.options().flavor;
-    let len = |text: &[u8]| match flavor {
-        Flavor::Oxfmt => text.len(),
+    // Prettier uses a JavaScript string's `length`, oxfmt its width.
+    let len = |text: &[u8]| match f.options().flavor {
+        Flavor::Oxfmt => f.string_width(text) as usize,
         Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize,
     };
     match node {
@@ -1140,10 +1128,7 @@ pub(crate) fn is_short_argument<'a>(
             let text =
                 FormatLiteralStringToken::new(argument.text(), StringLiteralParentKind::Expression)
                     .clean_text(f);
-            match flavor {
-                Flavor::Oxfmt => text.width() <= threshold,
-                Flavor::Prettier => len(&text) <= threshold,
-            }
+            len(&text) <= threshold
         }
         AstNodes::TemplateLiteral(_) => matches!(argument.kind(), ExprKind::Template(template) if {
             let raw = template.raw(0);

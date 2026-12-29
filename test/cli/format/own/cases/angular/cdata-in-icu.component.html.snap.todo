@@ -1,0 +1,18 @@
+------------------
+{ printWidth: 40 }
+------------------
+<svg>
+  {one, plural, =0 {<![CDATA[two]]>} other {three <![CDATA[four]]>}}
+</svg>
+
+------------------
+{ printWidth: 80 }
+------------------
+<svg>{one, plural, =0 {<![CDATA[two]]>} other {three <![CDATA[four]]>}}</svg>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<svg>{one, plural, =0 {<![CDATA[two]]>} other {three <![CDATA[four]]>}}</svg>
+
+===================== End =====================

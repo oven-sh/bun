@@ -23,7 +23,7 @@ type Node = { type: string; [key: string]: any };
 const rangeStart = (node: Node): number => node.range?.[0] ?? node.start;
 const rangeEnd = (node: Node): number => node.range?.[1] ?? node.end;
 
-// `src/language-js/loc.js`
+// `src/language-js/location`
 function locStart(node: Node): number {
   const decorator = (node.declaration?.decorators ?? node.decorators)?.[0];
   return decorator ? Math.min(locStart(decorator), rangeStart(node)) : rangeStart(node);
@@ -39,6 +39,14 @@ const endsBeforeSemicolon = [
   "ReturnStatement",
   "ThrowStatement",
   "DoWhileStatement",
+  "ClassProperty",
+  "PropertyDefinition",
+  "ClassPrivateProperty",
+  "ClassAccessorProperty",
+  "AccessorProperty",
+  "AbstractPropertyDefinition",
+  "TSAbstractPropertyDefinition",
+  "TSAbstractAccessorProperty",
 ];
 function locEnd(node: Node): number {
   if (node.type === "IfStatement") return locEnd(node.alternate ?? node.consequent);
@@ -49,6 +57,13 @@ function locEnd(node: Node): number {
   if (node.type === "VariableDeclaration") return locEnd(node.declarations.at(-1));
   return (endsBeforeSemicolon.includes(node.type) ? node.__contentEnd : undefined) ?? rangeEnd(node);
 }
+
+// `bun fmt` has ESTree's names for these nodes of Babel.
+const typeInESTree: Record<string, string> = {
+  ClassProperty: "PropertyDefinition",
+  ClassPrivateProperty: "PropertyDefinition",
+  ClassAccessorProperty: "AccessorProperty",
+};
 
 const files = new Map<string, Uint8Array>();
 collect(import.meta.dir, "cases", files, name => !name.endsWith(".input"));
@@ -79,7 +94,7 @@ for (const [path, bytes] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
       for (const comment of value.comments ?? []) {
         const placement = comment.leading ? "L" : comment.trailing ? "T" : "D";
         const [start, end] = [byteOffset(rangeStart(comment)), byteOffset(rangeEnd(comment))];
-        const owner = `${value.type} ${byteOffset(locStart(value))} ${byteOffset(locEnd(value))}`;
+        const owner = `${typeInESTree[value.type] ?? value.type} ${byteOffset(locStart(value))} ${byteOffset(locEnd(value))}`;
         const unignore = comment.unignore ? " unignore" : "";
         lines.push([start, `${start} ${end} ${placement} ${owner} ${comment.marker ?? "-"}${unignore}`]);
       }

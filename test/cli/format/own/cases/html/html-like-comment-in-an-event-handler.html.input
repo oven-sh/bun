@@ -1,0 +1,5 @@
+<a onclick="one( ) <!-- two three
+"></a>
+<script>
+one( ) <!-- two three
+</script>

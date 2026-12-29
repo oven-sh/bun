@@ -1,0 +1,37 @@
+------------------
+{ printWidth: 40 }
+------------------
+<template>
+  <p>
+    {{"}}"+one}} two {{ three + four }}
+  </p>
+  <p>
+    {{"}}"+one}} {{two+"three}}
+    {{ four + five }}
+  </p>
+  <p>
+    <b></b
+    >{{ one ? two < three : four }}
+    {{"}}"}}
+  </p>
+</template>
+
+------------------
+{ printWidth: 80 }
+------------------
+<template>
+  <p>{{"}}"+one}} two {{ three + four }}</p>
+  <p>{{"}}"+one}} {{two+"three}} {{ four + five }}</p>
+  <p><b></b>{{ one ? two < three : four }} {{"}}"}}</p>
+</template>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<template>
+  <p>{{"}}"+one}} two {{ three + four }}</p>
+  <p>{{"}}"+one}} {{two+"three}} {{ four + five }}</p>
+  <p><b></b>{{ one ? two < three : four }} {{"}}"}}</p>
+</template>
+
+===================== End =====================

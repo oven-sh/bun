@@ -7,12 +7,6 @@ type Members = SmallVec<[Id; 12]>;
 type GroupEnds = SmallVec<[usize; 8]>;
 
 impl Emitter<'_, '_> {
-    fn starts_chain(&self, member: &Node) -> bool {
-        self.flavor == Flavor::Oxfmt
-            && member.kind == K::Dot
-            && self.kind(member.b) == K::PrivateName
-    }
-
     /// Also returns true if there's another call among the links.
     fn chain_members(&self, root: Id) -> (Members, bool) {
         let mut members = Members::new();
@@ -22,12 +16,8 @@ impl Emitter<'_, '_> {
             members.push(current);
             let node = self.node(current);
             let continues = match node.kind {
-                K::Call => {
-                    (self.is_member_expression(node.a) && !self.starts_chain(self.node(node.a)))
-                        || self.is_call_expression(node.a)
-                }
-                K::Dot => !self.starts_chain(node),
-                kind => matches!(kind, K::Index | K::NonNull),
+                K::Call => self.is_member_expression(node.a) || self.is_call_expression(node.a),
+                kind => matches!(kind, K::Dot | K::Index | K::NonNull),
             };
             if !continues || (self.is_chain_root(current) && self.needs_parentheses(current)) {
                 break;
@@ -332,10 +322,7 @@ impl Emitter<'_, '_> {
                     let text = self.text_of(id);
                     let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
                     let pattern = text.get(1..end).unwrap_or_default();
-                    return match self.flavor {
-                        Flavor::Oxfmt => pattern.len() <= 5,
-                        Flavor::Prettier => crate::ir::width::string_width(pattern) <= 5,
-                    };
+                    return crate::ir::width::string_width_as(pattern, self.flavor) <= 5;
                 }
                 K::Template => {
                     return items.iter().all(|&it| match self.kind(it) {

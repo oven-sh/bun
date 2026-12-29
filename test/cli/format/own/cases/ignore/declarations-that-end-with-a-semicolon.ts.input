@@ -1,0 +1,31 @@
+// prettier-ignore
+export  declare module "b" ;
+// prettier-ignore
+export  declare module "c"
+// prettier-ignore
+export  =  d ;
+// prettier-ignore
+export  as namespace e ;
+// prettier-ignore
+export  import f = g ;
+// prettier-ignore
+import  h = i ;
+// prettier-ignore
+type  J = K ;
+// prettier-ignore
+function  l(): void ;
+export /* prettier-ignore */ function  m(): void ;
+class N {
+  // prettier-ignore
+  o  (): void ;
+  // prettier-ignore
+  [p  : string]: Q ;
+  // prettier-ignore
+  r  (): void
+  // prettier-ignore
+  [s  : number]: T
+}
+interface U {
+  // prettier-ignore
+  [v  : string]: W ;
+}

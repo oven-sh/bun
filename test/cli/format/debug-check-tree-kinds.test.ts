@@ -28,12 +28,13 @@ test.concurrent.each([
   ['export {a} from "a" with {type:"json"}', "a.js"],
   ["a?.b.c;(a?.b).c", "a.js"],
   ["class A{#a;m(){return this.#a}}", "a.js"],
+  ["(a<b>)()", "a.ts"],
 ])("the check accepts %s", async (text, name) => {
   expect(await check(name, text)).toEqual({ stdout: name, stderr: "", exitCode: 0 });
 });
 
-test.concurrent("the check rejects (a<b>)()", async () => {
-  const { stderr, exitCode } = await check("a.ts", "(a<b>)();\n");
+test.concurrent("the check rejects f((a < b), c > (d, e))", async () => {
+  const { stderr, exitCode } = await check("a.ts", "f((a < b), c > (d, e));\n");
   expect(stderr).toContain("formatting would change what the code does");
   expect(exitCode).toBe(2);
 });

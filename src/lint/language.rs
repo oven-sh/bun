@@ -64,6 +64,8 @@ pub enum Parser {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PrettierParser {
     Babel,
+    /// `babel` with its `estree` plugin
+    BabelEstree,
     BabelFlow,
     BabelTs,
     Flow,
@@ -82,6 +84,7 @@ impl PrettierParser {
     pub fn from_name(name: &[u8]) -> Option<PrettierParser> {
         Some(match name {
             b"babel" => PrettierParser::Babel,
+            b"__babel_estree" => PrettierParser::BabelEstree,
             b"babel-flow" => PrettierParser::BabelFlow,
             b"babel-ts" => PrettierParser::BabelTs,
             b"flow" => PrettierParser::Flow,
@@ -97,8 +100,13 @@ impl PrettierParser {
         })
     }
 
-    /// It's `@babel/parser`. The others produce ESTree's tree.
+    /// It's `@babel/parser`.
     pub fn is_babel(self) -> bool {
+        self.has_babel_tree() || self == PrettierParser::BabelEstree
+    }
+
+    /// The others produce ESTree's tree.
+    pub fn has_babel_tree(self) -> bool {
         use PrettierParser::{Babel, BabelFlow, BabelTs};
         matches!(self, Babel | BabelFlow | BabelTs)
     }

@@ -283,10 +283,7 @@ fn parse_file_as(
             Some(ScriptKind::Tsx) => Language::Tsx,
             Some(ScriptKind::Ts) | None => Language::Ts,
         },
-        // `flow-parser` treats `await` as a name outside an async function, even in a module.
-        await_is_a_name: is_json
-            || (is_ecmascript || dialect.is_oxc()) && dialect.script
-            || is_ecmascript && dialect.flow && !dialect.is_babel(),
+        await_is_a_name: is_json || (is_ecmascript || dialect.is_oxc()) && dialect.script,
         is_module_or_script: dialect.is_oxc()
             && !dialect.script
             && ![&b".mjs"[..], b".mts"].iter().any(|it| path.ends_with(it)),

@@ -1,0 +1,47 @@
+------------------
+{ printWidth: 80 }
+------------------
+x = (a) => ({})<T> ? a : b;
+x = (a) => /* comment */ ({})<T> ? a : b;
+x = (a) =>
+  ({}<T>).a
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+x = (a) =>
+  ({}).a
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+x = (a) =>
+  b<T>
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+f(
+  {}<T>
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x = (a) => ({})<T> ? a : b;
+x = (a) => /* comment */ ({})<T> ? a : b;
+x = (a) =>
+  ({}<T>).a
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+x = (a) =>
+  ({}).a
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+x = (a) =>
+  b<T>
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;
+f(
+  {}<T>
+    ? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    : bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+);
+
+===================== End =====================

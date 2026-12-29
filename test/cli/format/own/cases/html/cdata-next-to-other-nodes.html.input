@@ -1,0 +1,2 @@
+<svg><text>one<![CDATA[ two   three ]]>four</text></svg>
+<svg><desc><![CDATA[one]]> <![CDATA[two]]></desc></svg>

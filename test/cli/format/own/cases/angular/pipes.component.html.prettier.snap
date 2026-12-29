@@ -40,9 +40,11 @@
 <a
   [x]="
     one &&
-    two && three &&
+    two &&
+    three &&
     someLongerName &&
-    anotherLongerName && last
+    anotherLongerName &&
+    last
   "
 ></a>
 <a [x]="(one | first) + two"></a>

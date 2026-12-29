@@ -1,0 +1,18 @@
+------------------
+{ printWidth: 80 }
+------------------
+@supports (a: @{b} 0.5px) and (c: 1 @{d}) and (e: f @g) and (h: 1 @i) and
+  (j= @{k}) {
+}
+@supports (a: b @c) and (d: e @f{g}) and (h: i "{") {
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+@supports (a: @{b} 0.5px) and (c: 1 @{d}) and (e: f @g) and (h: 1 @i) and (j= @{k}) {
+}
+@supports (a: b @c) and (d: e @f{g}) and (h: i "{") {
+}
+
+===================== End =====================

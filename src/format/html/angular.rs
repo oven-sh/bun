@@ -10,6 +10,7 @@ mod parser;
 
 use super::ast::{Attribute, Flags, Id};
 use super::js::{self, AngularExpression, Hug, Wrapper};
+use super::map_strings::first_string;
 use super::printer::Printer;
 use super::utilities::{html_split, html_trim_preserve_indentation, min_indentation};
 use crate::ir::element::{PrintMode, TextWidth};
@@ -20,6 +21,23 @@ use bun_core::printer::json_stringify;
 use bun_core::strings;
 use microsyntax::Part;
 use parser::{Code, Expression, Parser};
+
+/// oxfmt leaves it as it is.
+fn formats_ng_model_options(options: &FormatOptions) -> bool {
+    !options.html_flavor.is_oxfmt()
+}
+
+/// oxfmt keeps the whitespace in `<pre i18n="a  b">`.
+fn prints_i18n_like_text_of_element(options: &FormatOptions) -> bool {
+    options.html_flavor.is_oxfmt()
+}
+
+/// What the text that Prettier parses with `__ng_directive` belongs to.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MicrosyntaxHost {
+    Directive,
+    Block,
+}
 
 /// The `//` comment at the end of an expression.
 #[derive(Copy, Clone)]
@@ -271,11 +289,26 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     }
 
     /// `__ng_directive`
-    fn write_microsyntax(&mut self, code: &[u8], in_html: InHtml, hug: Hug) -> bool {
+    fn write_microsyntax(
+        &mut self,
+        code: &[u8],
+        host: MicrosyntaxHost,
+        in_html: InHtml,
+        hug: Hug,
+    ) -> bool {
         let Ok(body) = Parser::new(code, code.len(), false, self.stack_check).parse_microsyntax()
         else {
             return false;
         };
+        // `track -a` is a key and a value here. Prettier prints `"track-a"`.
+        if host == MicrosyntaxHost::Block
+            && body.iter().any(|part| {
+                matches!(part, Part::Key(key) | Part::KeyedExpression { key, .. }
+                    if strings::contains_char(key, b'-'))
+            })
+        {
+            return false;
+        }
         if let [Part::Expression { expression, alias }] = &body[..] {
             // The JavaScript formatter treats the only expression of an `NGMicrosyntax` like a binding.
             let in_html = InHtml {
@@ -327,34 +360,34 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                         expression,
                         alias,
                     } => {
-                        let is_second_key =
-                            |name: &[u8]| body.get(1).and_then(key_name) == Some(name);
                         let should_not_print_colon = is_ng_for_of(part, index)
-                            || (is_second_key(b"of") && key == b"track")
+                            || (body.get(1).and_then(key_name) == Some(b"of") && key == b"track")
                             || (matches!(body.first(), Some(Part::Expression { .. }))
-                                && match index {
-                                    1 => matches!(&key[..], b"then" | b"else" | b"as"),
-                                    2 => {
-                                        key == b"track"
-                                            || (key == b"else"
-                                                && matches!(
-                                                    body.get(1),
-                                                    Some(Part::KeyedExpression { .. })
-                                                )
-                                                && is_second_key(b"then"))
-                                    }
-                                    _ => false,
-                                });
-                        printer.write_microsyntax_key(key);
-                        printer
-                            .out
-                            .token(if should_not_print_colon { " " } else { ": " });
+                                && (matches!(&key[..], b"then" | b"else" | b"as")
+                                    || (index == 2 && key == b"track")));
+                        let attempt = printer.out.start_attempt_after_text();
                         is_written = is_written
                             && printer.write_microsyntax_expression(
                                 expression,
                                 alias.as_deref(),
                                 in_html,
                             );
+                        let Some(value) = printer.out.end_attempt_as_content(attempt, is_written)
+                        else {
+                            return false;
+                        };
+                        // `else -a` is the key `else-a`. Prettier prints it for `else: -a`.
+                        let needs_colon = host == MicrosyntaxHost::Directive
+                            && first_string(value, printer.out.f)
+                                .is_some_and(|it| it.starts_with(b"-"));
+                        printer.write_microsyntax_key(key);
+                        printer
+                            .out
+                            .token(match should_not_print_colon && !needs_colon {
+                                true => " ",
+                                false => ": ",
+                            });
+                        (printer.out).foreign(|f| f.write_element(FormatElement::Interned(value)));
                     }
                     Part::Let { key, value } => {
                         printer.out.token("let ");
@@ -383,7 +416,9 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         hug: Hug,
     ) -> bool {
         match in_html.root {
-            HtmlRoot::NgDirective => self.write_microsyntax(code, in_html, hug),
+            HtmlRoot::NgDirective => {
+                self.write_microsyntax(code, MicrosyntaxHost::Directive, in_html, hug)
+            }
             _ => self.write_chain(code, in_html, hug),
         }
     }
@@ -393,9 +428,10 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let tree = self.tree;
         let parent = &tree[element];
         self.print_expand(!strings::contains(value, b"@@"), |printer| {
-            // `getTextValueParts`
             let value = strings::trim_js_whitespace(value);
-            if parent.has(Flags::IS_WHITESPACE_SENSITIVE) {
+            if parent.has(Flags::IS_WHITESPACE_SENSITIVE)
+                && prints_i18n_like_text_of_element(printer.options.format)
+            {
                 // All separators in the `fill` are forced line breaks, so a plain array prints the same.
                 if parent.has(Flags::IS_INDENTATION_SENSITIVE) {
                     printer.out.text(value);
@@ -486,6 +522,9 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     ) -> bool {
         let name = attr.full_name();
         let name = &name[..];
+        // Inside `ngNonBindable` it's a plain attribute, so `title="{{a}}"` is shown as it is. Prettier formats it.
+        let is_bindable = !(self.tree.parent_of(element))
+            .is_some_and(|parent| parent.has(Flags::HAS_OR_IS_IN_NG_NON_BINDABLE));
         let root = if (name.starts_with(b"(") && name.ends_with(b")")) || name.starts_with(b"on-") {
             Some(HtmlRoot::NgAction)
         } else if (name.starts_with(b"[") && name.ends_with(b"]"))
@@ -495,6 +534,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 name,
                 b"ng-if" | b"ng-show" | b"ng-hide" | b"ng-class" | b"ng-style"
             )
+            || (name == b"ng-model-options" && formats_ng_model_options(self.options.format))
         {
             Some(HtmlRoot::NgBinding)
         } else if name.starts_with(b"*") {
@@ -502,7 +542,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         } else {
             None
         };
-        if let Some(root) = root {
+        if let Some(root) = root.filter(|_| is_bindable) {
             let in_html = InHtml {
                 root,
                 place: HtmlPlace::Attribute,
@@ -520,7 +560,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             return self
                 .print_attribute_with(attr, |printer| printer.print_angular_i18n(element, value));
         }
-        if split_at_interpolations(raw_value).len() > 1 {
+        if is_bindable && split_at_interpolations(raw_value).len() > 1 {
             return self
                 .print_attribute_with(attr, |printer| printer.print_angular_interpolation(value));
         }
@@ -548,7 +588,8 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             ..InHtml::default()
         };
         let attempt = self.out.start_attempt();
-        let is_written = self.write_angular_expression(content, in_html, Hug::Expression);
+        let is_written =
+            self.write_microsyntax(content, MicrosyntaxHost::Block, in_html, Hug::Expression);
         self.out.end_attempt(attempt, is_written)
     }
 

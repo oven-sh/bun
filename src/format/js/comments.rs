@@ -316,8 +316,9 @@ pub(crate) fn for_file<'a>(file: &'a File<'a>, options: &FormatOptions) -> &'a F
     let comments = file.extension(|| {
         let cast_parens = cast_parens(file, options.flavor);
         let attach_options = attach::Options {
-            has_babel_tree: file.prettier_parser().is_babel(),
+            has_babel_tree: file.prettier_parser().has_babel_tree(),
             experimental_ternaries: options.experimental_ternaries,
+            semicolons: options.semicolons,
             flavor: options.flavor,
         };
         let attached = attach::attach(file, &cast_parens, attach_options);
@@ -345,6 +346,7 @@ pub(crate) fn for_file<'a>(file: &'a File<'a>, options: &FormatOptions) -> &'a F
 #[derive(Copy, Clone)]
 pub(crate) struct CommentSnapshot {
     printed_log_len: usize,
+    last_copied: Span,
 }
 
 pub(crate) struct Comments<'a> {
@@ -362,6 +364,8 @@ pub(crate) struct Comments<'a> {
     printed_bitset: Vec<u64>,
     /// The ids of the printed comments, in the order in which they were printed.
     printed_log: Vec<u32>,
+    /// The last span whose source text was copied to the output.
+    last_copied: Span,
 }
 
 impl<'a> Comments<'a> {
@@ -378,6 +382,7 @@ impl<'a> Comments<'a> {
             searched_offsets: Cell::new((1, 0)),
             printed_bitset: vec![0; file_comments.attachments.len().div_ceil(64)],
             printed_log: Vec::new(),
+            last_copied: Span::default(),
         }
     }
 
@@ -641,6 +646,7 @@ impl<'a> Comments<'a> {
 
     /// Marks every comment inside `span` as printed, because the source text of `span` was copied to the output.
     pub(crate) fn mark_printed_in(&mut self, span: Span) {
+        self.last_copied = span;
         for comment in self.comments_in_span(span) {
             self.mark_printed(comment);
         }
@@ -649,6 +655,11 @@ impl<'a> Comments<'a> {
     /// The comment that was printed last.
     pub(crate) fn last_printed(&self) -> Option<Comment<'a>> {
         self.comment(*self.printed_log.last()?)
+    }
+
+    /// True if `comment` is part of the source text that was copied last.
+    pub(crate) fn is_in_last_copy(&self, comment: Comment<'_>) -> bool {
+        self.last_copied.contains(comment.span())
     }
 
     /// True if the last printed comment is a line comment that starts after `offset`.
@@ -668,10 +679,12 @@ impl<'a> Comments<'a> {
     pub(crate) fn snapshot(&self) -> CommentSnapshot {
         CommentSnapshot {
             printed_log_len: self.printed_log.len(),
+            last_copied: self.last_copied,
         }
     }
 
     pub(crate) fn restore(&mut self, snapshot: CommentSnapshot) {
+        self.last_copied = snapshot.last_copied;
         for id in self.printed_log.drain(snapshot.printed_log_len..) {
             if let Some(word) = self.printed_bitset.get_mut(id as usize / 64) {
                 *word &= !(1 << (id % 64));

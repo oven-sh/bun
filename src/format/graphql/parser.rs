@@ -736,7 +736,7 @@ impl Parser<'_> {
     fn parse_selection_set(&mut self) -> Result<()> {
         self.check_depth()?;
         let begin = self.begin();
-        self.many(TokenKind::BraceL, Self::parse_selection, TokenKind::BraceR)?;
+        self.any(TokenKind::BraceL, Self::parse_selection, TokenKind::BraceR)?;
         self.finish(Kind::SelectionSet, 0, begin);
         Ok(())
     }

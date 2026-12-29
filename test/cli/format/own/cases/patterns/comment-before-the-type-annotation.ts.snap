@@ -1,0 +1,69 @@
+------------------
+{ printWidth: 80 }
+------------------
+const { a }/* 1 */ : T = b;
+const { c /* 1 */ }: T = b;
+const [d]// 1
+: T = b;
+const [
+  e, // 1
+]: T = b;
+const [f = 1]/* 1 */ : T = b;
+const [...g]/* 1 */ : T = b;
+const [h, ,]/* 1 */ : T = b;
+const {}/* 1 */ : T = b;
+const {
+  // 1
+}: T = b;
+function i({
+  a, // 1
+}: T) {}
+function j(
+  ...[a]: T // 1
+) {}
+function k(
+  ...[
+    a, // 1
+  ]: T
+) {}
+function l({ a } /* 1 */?: T) {}
+function m({
+  a,
+} // 1
+: T = b) {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+const { a }/* 1 */ : T = b;
+const { c /* 1 */ }: T = b;
+const [d]// 1
+: T = b;
+const [
+  e, // 1
+]: T = b;
+const [f = 1]/* 1 */ : T = b;
+const [...g]/* 1 */ : T = b;
+const [h, ,]/* 1 */ : T = b;
+const {}/* 1 */ : T = b;
+const {
+  // 1
+}: T = b;
+function i({
+  a, // 1
+}: T) {}
+function j(
+  ...[a]: T // 1
+) {}
+function k(
+  ...[
+    a, // 1
+  ]: T
+) {}
+function l({ a } /* 1 */?: T) {}
+function m({
+  a,
+} // 1
+: T = b) {}
+
+===================== End =====================

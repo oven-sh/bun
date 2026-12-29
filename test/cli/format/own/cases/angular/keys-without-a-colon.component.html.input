@@ -1,0 +1,8 @@
+<a *x="one; else two; then three"></a>
+<a *x="one; two: three; as: four"></a>
+<a *x="one; two: three; track: four"></a>
+<a *x="one; two: three; four: five; track: six"></a>
+<a *x="let one; else: two"></a>
+<a *x="one; else: (-two).three"></a>
+<a *x="one; else: -two % three + four"></a>
+@for (one of two; track (-three)) {}

@@ -1,11 +1,13 @@
 ------------------
 { printWidth: 80 }
 ------------------
-type A = null | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
+type A =
+  null | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
 type B =
   | string
   | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
-type C = Invalid<"Library imports are not serializable; they are injected for installed dependencies"> | null;
+type C =
+  Invalid<"Library imports are not serializable; they are injected for installed dependencies"> | null;
 type D =
   | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -17,17 +19,20 @@ type E =
 type F =
   | null
   | "Library imports are not serializable; they are injected for installed dependencies here";
-type G = null | Invalid<"Library imports are not serializable; they are injected for">;
+type G =
+  null | Invalid<"Library imports are not serializable; they are injected for">;
 let h: null | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
 
 -------------------
 { printWidth: 100 }
 -------------------
-type A = null | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
+type A =
+  null | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
 type B =
   | string
   | Invalid<"Library imports are not serializable; they are injected for installed dependencies">;
-type C = Invalid<"Library imports are not serializable; they are injected for installed dependencies"> | null;
+type C =
+  Invalid<"Library imports are not serializable; they are injected for installed dependencies"> | null;
 type D =
   | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

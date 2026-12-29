@@ -1,0 +1,11 @@
+-------------------------------
+{ printWidth: 80, semi: false }
+-------------------------------
+<template><a :b="/* prettier-ignore */ (a  * b) + c" /></template>
+
+--------------------------------
+{ printWidth: 100, semi: false }
+--------------------------------
+<template><a :b="/* prettier-ignore */ (a  * b) + c" /></template>
+
+===================== End =====================

@@ -1,0 +1,10 @@
+x = a
+/** @type {T} */
+? b : c;
+try {
+}
+/** @type {T} */
+catch {}
+function f(a)
+/** @type {T} */
+{}

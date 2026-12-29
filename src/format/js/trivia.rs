@@ -78,12 +78,17 @@ fn end_including_previous_statement_semicolon(comment: Comment<'_>, f: &Formatte
 
 /// Prettier's `mergeNestledJsdocComments`: `/** .. *//** .. */`, which JSDoc uses for a function's overloads. The two
 /// comments stay together, with no space between them.
-fn is_nestled_jsdoc_comment(comment: Comment<'_>, next: Option<Comment<'_>>) -> bool {
+pub(crate) fn is_nestled_jsdoc_comment(comment: Comment<'_>, next: Option<Comment<'_>>) -> bool {
     next.is_some_and(|next| {
         next.span().start == comment.span().end
             && comment.is_indentable_block()
             && next.is_indentable_block()
     })
+}
+
+/// For oxfmt the second comment doesn't start its line, so the line break after it is a space if that fits.
+fn nestled_comments_are_one_comment(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
 }
 
 fn is_nestled_jsdoc_comment_after(previous: Option<Comment<'_>>, comment: Comment<'_>) -> bool {
@@ -92,14 +97,19 @@ fn is_nestled_jsdoc_comment_after(previous: Option<Comment<'_>>, comment: Commen
 
 #[cold]
 fn write_leading_comments<'a>(comments: CommentList<'a>, f: &mut Formatter<'a>) {
+    let mut first_nestled_comment = None;
     for (index, comment) in comments.iter().enumerate() {
         if !f.comments_mut().mark_printed(comment) {
             continue;
         }
         write!(f, comment);
         if is_nestled_jsdoc_comment(comment, comments.get(index + 1)) {
+            first_nestled_comment.get_or_insert(comment);
             continue;
         }
+        let first = (first_nestled_comment.take())
+            .filter(|_| nestled_comments_are_one_comment(f))
+            .unwrap_or(comment);
 
         let lines_after = (f.source_text().lines_after(comment.span().end)).max(
             f.source_text()
@@ -107,7 +117,7 @@ fn write_leading_comments<'a>(comments: CommentList<'a>, f: &mut Formatter<'a>) 
         );
         match (comment.is_block(), lines_after) {
             (true, 0) => write!(f, space()),
-            (true, 1) if lines_before(comment, f) == 0 => write!(f, soft_line_break_or_space()),
+            (true, 1) if lines_before(first, f) == 0 => write!(f, soft_line_break_or_space()),
             (_, 0 | 1) => write!(f, hard_line_break()),
             _ => write!(f, empty_line()),
         }
@@ -146,7 +156,8 @@ fn write_trailing_comments<'a>(comments: CommentList<'a>, f: &mut Formatter<'a>)
     // `a; // b` and `; // c` on the next line: the comment before the empty statement was printed separately.
     let mut previous_comment: Option<Comment<'a>> = comments.first().and_then(|first| {
         let previous = f.comments().last_printed()?;
-        if first.span().start < previous.span().end {
+        // A copied comment has its line break.
+        if first.span().start < previous.span().end || f.comments().is_in_last_copy(previous) {
             return None;
         }
         let between = previous.span().between(first.span());
@@ -242,6 +253,8 @@ pub(crate) enum DanglingIndentMode {
     Soft,
     /// Each on its own line.
     None,
+    /// The same, without the empty lines between them.
+    Compact,
 }
 
 impl FormatDanglingComments<'_> {
@@ -278,6 +291,21 @@ impl<'a> Format<'a> for FormatDanglingComments<'a> {
     }
 }
 
+/// The default `separator` of Prettier's `printDanglingComments`.
+pub(crate) fn write_dangling_comment_separator<'a>(
+    previous: Comment<'a>,
+    next: Comment<'a>,
+    f: &mut Formatter<'a>,
+) {
+    if is_nestled_jsdoc_comment(previous, Some(next)) {
+        return;
+    }
+    match lines_before(next, f) > 1 {
+        true => write!(f, empty_line()),
+        false => write!(f, hard_line_break()),
+    }
+}
+
 #[cold]
 fn write_dangling_comments<'a>(
     comments: CommentList<'a>,
@@ -290,9 +318,16 @@ fn write_dangling_comments<'a>(
             if !f.comments_mut().mark_printed(comment) {
                 continue;
             }
-            let needs_line_break = previous_comment.is_some()
-                && !is_nestled_jsdoc_comment_after(previous_comment, comment);
-            write!(f, [needs_line_break.then_some(hard_line_break()), comment]);
+            match (previous_comment, indent) {
+                (None, _) => {}
+                (Some(previous), DanglingIndentMode::Compact)
+                    if !is_nestled_jsdoc_comment(previous, Some(comment)) =>
+                {
+                    write!(f, hard_line_break());
+                }
+                (Some(previous), _) => write_dangling_comment_separator(previous, comment, f),
+            }
+            write!(f, comment);
             previous_comment = Some(comment);
         }
         if matches!(indent, DanglingIndentMode::Soft)
@@ -304,7 +339,7 @@ fn write_dangling_comments<'a>(
     match indent {
         DanglingIndentMode::Block => write!(f, block_indent(&content)),
         DanglingIndentMode::Soft => write!(f, group(&soft_block_indent(&content))),
-        DanglingIndentMode::None => write!(f, content),
+        DanglingIndentMode::None | DanglingIndentMode::Compact => write!(f, content),
     }
 }
 
@@ -320,10 +355,13 @@ pub(crate) fn comments_stay_between_head_and_body(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
 
-/// oxfmt hands its document for a Vue file's script to Prettier, whose printer strips the whitespace before a line
-/// break.
+/// oxfmt hands its document for a Svelte file's script to Prettier, whose printer strips the whitespace before a line
+/// break. Only Svelte has the flavor in its scripts alone.
 fn is_printed_by_prettier_for_oxfmt(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt() && f.options().in_html.root != HtmlRoot::None
+    let options = f.options();
+    options.flavor.is_oxfmt()
+        && options.in_html.root != HtmlRoot::None
+        && !options.html_flavor.is_oxfmt()
 }
 
 impl<'a> Format<'a> for Comment<'a> {

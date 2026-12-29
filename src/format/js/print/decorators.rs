@@ -6,8 +6,7 @@ use smallvec::SmallVec;
 /// The decorators of a class, a member or a parameter, and the space or the line break after them.
 pub(crate) struct FormatDecorators<'a> {
     decorators: SmallVec<[Expr<'a>; 2]>,
-    /// The decorated node. For a class whose decorators come before `export`, it's the `ExportNamedDeclaration` or the
-    /// `ExportDefaultDeclaration`.
+    /// The decorated node. For an exported class it's the `ExportNamedDeclaration` or the `ExportDefaultDeclaration`.
     parent: AstNodes<'a>,
 }
 
@@ -25,11 +24,6 @@ impl<'a> FormatDecorators<'a> {
 
     pub(crate) fn from_member(member: Member<'a>) -> Self {
         Self::new(member.decorators(), member.as_ast_nodes())
-    }
-
-    /// `@a export class B {}`, as opposed to `export @a class B {}`.
-    fn are_before_export(&self) -> bool {
-        (self.decorators.first()).is_some_and(|first| first.span().end <= self.parent.span().start)
     }
 
     /// True if one of them is followed by a line break in the source.
@@ -75,15 +69,8 @@ impl<'a> Format<'a> for FormatDecorators<'a> {
             AstNodes::FormalParameter(_) | AstNodes::FormalParameterRest(_) => {
                 write!(f, self.should_expand(f).then_some(expand_parent()));
             }
-            // Prettier's `printDecoratorsBeforeExport`
-            AstNodes::ExportNamedDeclaration(_) | AstNodes::ExportDefaultDeclaration(_)
-                if self.are_before_export() =>
-            {
-                write!(f, expand_parent());
-            }
-            AstNodes::ExportNamedDeclaration(_) | AstNodes::ExportDefaultDeclaration(_) => {
-                write!(f, hard_line_break());
-            }
+            // `write_exported_declaration` decides if the line breaks.
+            AstNodes::ExportNamedDeclaration(_) | AstNodes::ExportDefaultDeclaration(_) => {}
             _ => write!(f, expand_parent()),
         }
         f.join_with(soft_line_break_or_space())

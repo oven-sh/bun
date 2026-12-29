@@ -1,0 +1,4 @@
+<template>
+  <a :one="two( )<!-- three four -->;"></a>
+  <a @one="two( )<!-- three four -->;"></a>
+</template>

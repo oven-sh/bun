@@ -485,8 +485,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 );
             }
         }
-        let end = self.end_without_semicolon(kind, end);
+        let end = match self.has_flow_declare_keyword(id) {
+            true => end,
+            false => self.end_without_semicolon(kind, end),
+        };
         self.update_pending_comments(NodeOrName::Node(NodeData::Stmt(id)), start, end);
+    }
+
+    /// `declare var a: T;`, `declare export { a };`: Flow's `Declare..` nodes end after their `;`.
+    fn has_flow_declare_keyword(&self, id: StmtId) -> bool {
+        let keywords = || {
+            (stmt_modifiers_in(&self.f.modifiers_of_stmts, id).iter())
+                .filter_map(|modifier| Some(self.f.modifiers.get(modifier.idx())?.kind))
+        };
+        // See `flow_declare_before_export`.
+        let declare_export = [Flags::empty(), Flags::EXPORT].map(ModifierKind::Keyword);
+        self.is_flow()
+            && (keywords().any(|it| it.flag() == Flags::AMBIENT)
+                || keywords().take(2).eq(declare_export))
     }
 
     /// Prettier treats the `;` that terminates a JavaScript statement as outside the statement, so a comment right

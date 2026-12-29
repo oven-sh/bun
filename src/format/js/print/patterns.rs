@@ -10,11 +10,20 @@ use crate::write;
 pub(crate) fn write_binding_pattern<'a>(pat: Pat<'a>, f: &mut Formatter<'a>) {
     match pat.kind() {
         PatKind::Missing => {}
+        PatKind::Ident(name) if should_escape_identifier(pat, name) => write!(f, r"o\u{66}"),
         PatKind::Ident(_) => write!(f, source_text(pat.span())),
         PatKind::Object(_) | PatKind::Array(_) if !f.context_mut().has_stack_left() => {}
         PatKind::Object(props) => ObjectPatternLike::ObjectPattern(pat, props).fmt(f),
         PatKind::Array(elements) => write_array_pattern(pat, elements, f),
     }
+}
+
+/// Prettier's `shouldEscapeIdentifier`: `for (using of of a);` is a syntax error. `for (using of: T of a);` isn't.
+fn should_escape_identifier<'a>(pat: Pat<'a>, name: Name<'a>) -> bool {
+    name.is("of")
+        && pat.span().len() > 2
+        && matches!(pat.parent(), Node::VarDecl(declarator) if declarator.var_kind() == VarKind::Using
+            && matches!(declarator.parent(), Node::Stmt(it) if matches!(it.ast_parent(), AstNodes::ForOfStatement(_))))
 }
 
 fn write_array_pattern<'a>(pat: Pat<'a>, elements: List<'a, PatElem<'a>>, f: &mut Formatter<'a>) {

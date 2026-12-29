@@ -1,0 +1,1 @@
+<svg>{one, plural, =0 {<![CDATA[two]]>} other {three <![CDATA[four]]>}}</svg>

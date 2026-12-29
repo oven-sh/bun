@@ -1,0 +1,5 @@
+/** @type {T} */ ({}.a).b;
+/** @type {T} */ (function () {}.a).b;
+x = () => /** @type {T} */ ({}.a).b;
+x = () => (/** @type {T} */ ({}) ? a : b);
+export default /** @type {T} */ (class {}.a).b;

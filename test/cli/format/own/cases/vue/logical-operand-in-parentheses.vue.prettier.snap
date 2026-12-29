@@ -1,0 +1,28 @@
+------------------
+{ printWidth: 40 }
+------------------
+<template>
+  <a
+    :one="
+      two.three.four &&
+      five.six.seven &&
+      eight.nine.ten
+    "
+  ></a>
+</template>
+
+------------------
+{ printWidth: 80 }
+------------------
+<template>
+  <a :one="two.three.four && five.six.seven && eight.nine.ten"></a>
+</template>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<template>
+  <a :one="two.three.four && five.six.seven && eight.nine.ten"></a>
+</template>
+
+===================== End =====================

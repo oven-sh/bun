@@ -1,0 +1,11 @@
+for (a /* 1 */ of /* 2 */ b?.c);
+for (a // 1
+of b?.c);
+for (a
+// 1
+of b?.c);
+for (a in
+// 1
+b?.c);
+for (a in // 1
+b);

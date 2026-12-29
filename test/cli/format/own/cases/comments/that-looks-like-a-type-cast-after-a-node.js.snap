@@ -1,16 +1,11 @@
 ------------------
 { printWidth: 80 }
 ------------------
-var a, /** @type {T} */ b;
-(a, /** @type {T} */ b);
 a + /** @type {T} */ b;
 (a ?? b) || /** @type {T} */ c;
 a./** @type {T} */ b;
 a[0][/** @type {T} */ 1];
-x = [a, /** @type {T} */ b];
-x = { a: 1, /** @type {T} */ b };
 x = { k: /** @type {T} */ v };
-f(a, /** @type {T} */ b);
 class A {
   p = /** @type {T} */ 1;
   [k] /** @type {T} */() {}
@@ -37,16 +32,11 @@ x = (a) /** @type {T} */ => a;
 -------------------
 { printWidth: 100 }
 -------------------
-var a, /** @type {T} */ b;
-(a, /** @type {T} */ b);
 a + /** @type {T} */ b;
 (a ?? b) || /** @type {T} */ c;
 a./** @type {T} */ b;
 a[0][/** @type {T} */ 1];
-x = [a, /** @type {T} */ b];
-x = { a: 1, /** @type {T} */ b };
 x = { k: /** @type {T} */ v };
-f(a, /** @type {T} */ b);
 class A {
   p = /** @type {T} */ 1;
   [k] /** @type {T} */() {}

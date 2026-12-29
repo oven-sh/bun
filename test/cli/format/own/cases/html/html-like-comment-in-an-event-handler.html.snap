@@ -1,0 +1,25 @@
+------------------
+{ printWidth: 80 }
+------------------
+<a
+  onclick="
+    one() <!-- two three
+  "
+></a>
+<script>
+  one(); <!-- two three
+</script>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<a
+  onclick="
+    one() <!-- two three
+  "
+></a>
+<script>
+  one(); <!-- two three
+</script>
+
+===================== End =====================

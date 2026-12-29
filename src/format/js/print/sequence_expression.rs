@@ -11,8 +11,8 @@ use crate::{format_args, write};
 /// );
 /// ```
 ///
-/// Prettier is on the left: a sequence that doesn't fit after `return` gets one expression per line. oxfmt is on the
-/// right.
+/// Prettier is on the left: a sequence that doesn't fit after `return`, `throw` or `yield` gets one expression per line.
+/// oxfmt is on the right.
 fn sequence_after_return_gets_its_own_group(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
@@ -53,8 +53,13 @@ pub(crate) fn write_sequence_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>) 
     match parent {
         // The `(` decides whether it breaks.
         AstNodes::ExpressionStatement(_) => write!(f, group(&soft_block_indent(&format_inner))),
-        // It gets its own parentheses, unless the statement already wraps a comment and what follows it in parentheses.
-        AstNodes::ReturnStatement(_) | AstNodes::ThrowStatement(_)
+        AstNodes::UnaryExpression(_) if !is_cast_target(e, f) => {
+            write!(f, group(&soft_block_indent(&format_inner)));
+        }
+        // It gets its own parentheses, unless the parent already wraps a comment and what follows it in parentheses.
+        AstNodes::ReturnStatement(_)
+        | AstNodes::ThrowStatement(_)
+        | AstNodes::YieldExpression(_)
             if !is_cast_target(e, f) && !has_argument_leading_comments(e, f) =>
         {
             match sequence_after_return_gets_its_own_group(f) {

@@ -73,7 +73,7 @@ impl Reason {
     /// Completes the sentence "the rule ran in JavaScript for 12 files because ..".
     pub fn text(self) -> &'static str {
         match self {
-            Reason::Version => "the installed prettier is not version 3.9, which bun fmt matches",
+            Reason::Version => "the installed prettier is not version 3.10, which bun fmt matches",
             Reason::PluginVersion => "the installed eslint-plugin-prettier is not version 5",
             Reason::PluginNotFound => "eslint-plugin-prettier was not found",
             Reason::Plugin => "the Prettier config uses a plugin that bun fmt does not include",

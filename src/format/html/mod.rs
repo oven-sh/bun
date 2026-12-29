@@ -111,8 +111,6 @@ pub(crate) struct Options<'o> {
     pub(crate) filepath: Option<&'o [u8]>,
     /// True if there's a `parentParser`, that is, the text is embedded in another language.
     pub(crate) has_parent_parser: bool,
-    /// The flavor that scripts are formatted in.
-    pub(crate) script_flavor: Flavor,
 }
 
 /// `/^\s*<!--\s*@(?:a|b)\s*-->/.test(text)`
@@ -213,8 +211,6 @@ pub fn has_same_content(
         && keeps_content(before, &formatted, parser, &plain)
 }
 
-/// True if oxfmt formats the scripts itself in a text parsed with `parser`. It leaves the HTML and all other embedded
-/// code to Prettier.
 fn is_vue_file(options: &FormatOptions, parser: Parser) -> bool {
     parser == Parser::Vue && !options.is_in_markdown
 }
@@ -345,14 +341,12 @@ pub(crate) fn write_document(
         is_embedded,
         indent_level,
         None,
-        Flavor::Prettier,
         f,
     )
     .map(|summary| summary.top_level_count)
 }
 
-/// Like `write_document`. `cursor_offset` is the cursor's offset in `text`, and `script_flavor` is the flavor that
-/// scripts are formatted in.
+/// Like `write_document`. `cursor_offset` is the cursor's offset in `text`.
 #[allow(clippy::too_many_arguments)]
 fn write_document_with_cursor(
     text: &[u8],
@@ -362,7 +356,6 @@ fn write_document_with_cursor(
     is_embedded: bool,
     indent_level: Option<u32>,
     cursor_offset: Option<u32>,
-    script_flavor: Flavor,
     f: &mut Formatter<'_>,
 ) -> Result<DocumentSummary, FormatError> {
     let (content, front_matter_len) = without_front_matter(text);
@@ -378,7 +371,6 @@ fn write_document_with_cursor(
         format: options,
         filepath: path,
         has_parent_parser: is_embedded || options.is_in_markdown,
-        script_flavor,
     };
     if !preprocess::preprocess(&mut tree, &options) {
         return Err(FormatError::NestedTooDeeply);
@@ -450,7 +442,6 @@ fn format_angular_expression(
                 format: &options,
                 filepath: None,
                 has_parent_parser: false,
-                script_flavor: options.flavor,
             },
             out: writer::Writer::new(f, Some(0), true),
             ancestors: 0,
@@ -566,10 +557,6 @@ pub fn format_with(
         )
     });
     let start = out.len() - if has_bom { BOM.len() } else { 0 };
-    let script_flavor = match is_vue_file(options, parser) {
-        true => options.flavor,
-        false => Flavor::Prettier,
-    };
     let options = FormatOptions {
         line_ending: options.line_ending.resolve(original),
         is_in_html_file: path.ends_with(b".html") || path.ends_with(b".htm"),
@@ -590,7 +577,6 @@ pub fn format_with(
             false,
             Some(0),
             cursor_offset,
-            script_flavor,
             f,
         )
         .map(|summary| summary.region);

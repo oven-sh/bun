@@ -1,0 +1,23 @@
+------------------
+{ printWidth: 80 }
+------------------
+x = !(
+  /** @type {T} */ (
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+    c
+  )
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x = !(
+  /** @type {T} */ (
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,
+    c
+  )
+);
+
+===================== End =====================

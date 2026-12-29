@@ -1,0 +1,20 @@
+------------------
+{ printWidth: 40 }
+------------------
+<pre i18n="one two">three</pre>
+<textarea i18n="one two">
+three</textarea>
+
+------------------
+{ printWidth: 80 }
+------------------
+<pre i18n="one two">three</pre>
+<textarea i18n="one two">three</textarea>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<pre i18n="one two">three</pre>
+<textarea i18n="one two">three</textarea>
+
+===================== End =====================

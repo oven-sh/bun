@@ -1,0 +1,12 @@
+---------------------------------------
+{ printWidth: 80, proseWrap: "always" }
+---------------------------------------
+aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaa
+_\_a_
+
+----------------------------------------
+{ printWidth: 100, proseWrap: "always" }
+----------------------------------------
+aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaa _\_a_
+
+===================== End =====================

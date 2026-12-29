@@ -1,7 +1,7 @@
 use super::class::dangling_comments_with_marker;
 use super::decorators::FormatDecorators;
 use crate::js::attach::Marker;
-use crate::js::format::{FormatTypeAnnotation, format_node};
+use crate::js::format::{FormatTypeAnnotation, format_node, ignored_pattern_with_type};
 use crate::js::utils::call_expression::{
     is_angular_test_wrapper, is_test_call_expression_in_flavor,
 };
@@ -124,31 +124,17 @@ fn write_dangling_comments_in_parentheses<'a>(func: Func<'a>, f: &mut Formatter<
     if f.is_quiet() {
         return;
     }
-    let node = function_node(func, f);
-    let all_dangling_comments = f.comments().of_node(node).dangling;
-    if all_dangling_comments.is_empty() {
+    // Not the one in `() /* comment */ => a`.
+    let comments = dangling_comments_with_marker(function_node(func, f), Marker::None, f);
+    if comments.is_empty() {
         return;
     }
-    // `() /* comment */ => a`: Prettier means to skip the comment before the `=>`, but misspells `comment.marker`, so
-    // it prints the line breaks even with no comment between them. The empty text keeps the printer from merging the
-    // two line breaks.
-    let comments = dangling_comments_with_marker(node, Marker::None, f);
     let format_comments = FormatDanglingComments::Comments {
         comments,
         indent: DanglingIndentMode::None,
     };
-    write!(
-        f,
-        indent(&format_args!(
-            soft_line_break(),
-            comments.is_empty().then_some(""),
-            format_comments
-        ))
-    );
-    match all_dangling_comments
-        .iter()
-        .any(|comment| comment.is_line())
-    {
+    write!(f, indent(&format_args!(soft_line_break(), format_comments)));
+    match comments.iter().any(|comment| comment.is_line()) {
         true => write!(f, hard_line_break()),
         false => write!(f, soft_line_break()),
     }
@@ -224,7 +210,10 @@ pub(crate) fn write_formal_parameter<'a>(param: Param<'a>, f: &mut Formatter<'a>
 
     let pattern = param.pat();
     let type_annotation = param.ty().map(FormatTypeAnnotation);
-    let is_group = !matches!(pattern.kind(), PatKind::Ident(_)) || every_parameter_is_a_group(f);
+    let is_group = pattern.tag() == PatTag::Object || every_parameter_is_a_group(f);
+    // Flow's `FunctionTypeParam` and `ParameterProperty`
+    let is_name_a_sibling_of_type = f.file().is_flow()
+        && (param.is_parameter_property() || param.func().is_none_or(|func| !func.has_body()));
     let content = format_with(|f| {
         let modifiers = param.modifiers();
         let keywords: &[_] = match modifiers.is_empty() {
@@ -237,6 +226,11 @@ pub(crate) fn write_formal_parameter<'a>(param: Param<'a>, f: &mut Formatter<'a>
             }
         }
         let left = format_with(|f| {
+            if !is_name_a_sibling_of_type
+                && let Some(ignored) = ignored_pattern_with_type(pattern, param.ty(), f)
+            {
+                return write!(f, ignored);
+            }
             let optional = param.is_optional().then_some("?");
             match param
                 .default()
@@ -259,6 +253,7 @@ pub(crate) fn write_formal_parameter<'a>(param: Param<'a>, f: &mut Formatter<'a>
         };
         let write_assignment_pattern = |f: &mut Formatter<'a>| {
             // `({ a } // comment⏎ = {}) => {}`: the comment doesn't break the pattern.
+            write!(f, leading_comments(pattern.as_ast_nodes()));
             match is_group {
                 true => write!(f, group(&left)),
                 false => write!(f, left),
@@ -300,13 +295,11 @@ pub(crate) fn write_formal_parameter<'a>(param: Param<'a>, f: &mut Formatter<'a>
             [group(&FormatDecorators::from_param(param)), group(&content)]
         );
     } else {
-        write!(
-            f,
-            group(&format_args!(
-                FormatDecorators::from_param(param),
-                group(&content)
-            ))
-        );
+        let decorators = FormatDecorators::from_param(param);
+        match is_group {
+            true => write!(f, group(&format_args!(decorators, group(&content)))),
+            false => write!(f, group(&format_args!(decorators, content))),
+        }
     }
 }
 
@@ -329,7 +322,7 @@ fn parameter_decorators_get_their_own_group(f: &Formatter<'_>) -> bool {
 /// ) {}
 /// ```
 ///
-/// Prettier is on the left, for `a: /* comment */⏎B`: only a pattern is a group, so the line break after the comment
+/// Prettier is on the left, for `a: /* comment */⏎B`: only an object pattern is a group, so the line break after the comment
 /// breaks with the parameters. oxfmt is on the right.
 fn every_parameter_is_a_group(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()

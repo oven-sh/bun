@@ -117,8 +117,12 @@ fn line_of_closing_parenthesis(node: ValueRef<'_>) -> Option<u32> {
     closing_parenthesis(node).and_then(|it| it.node().loc.start_line())
 }
 
-fn end_of_closing_parenthesis(node: ValueRef<'_>) -> Option<u32> {
-    closing_parenthesis(node).and_then(|it| it.node().loc.end_offset())
+/// True if `node` is a name, or the like, that a letter right behind it would be part of.
+fn can_be_start_of_word(node: ValueRef<'_>) -> bool {
+    node.kind() == ValueKind::AtWord
+        || word(node).and_then(<[u8]>::last).is_some_and(|&last| {
+            bun_core::strings::is_regexp_word_byte(last) || matches!(last, b'-' | b'.' | 0x80..)
+        })
 }
 
 /// True if `node` ends with a backslash that escapes the whitespace after it.
@@ -182,9 +186,44 @@ fn is_possible_font_size(node: Option<ValueRef<'_>>) -> bool {
     }
 }
 
+/// `skipLeadingComments(node.groups)[index]`
+fn group_below_comments(node: ValueRef<'_>, index: usize) -> Option<ValueRef<'_>> {
+    node.group(node.node().leading_comments as usize + index)
+}
+
 /// `isKeyValuePairNode`
 fn is_key_value_pair(node: ValueRef<'_>) -> bool {
-    node.kind() == ValueKind::CommaGroup && node.group(1).is_some_and(is_colon)
+    node.kind() == ValueKind::CommaGroup && group_below_comments(node, 1).is_some_and(is_colon)
+}
+
+/// `isDedentedMapEntryNode`: `key: (..)` in parentheses, whose value is indented by its own.
+fn is_dedented_map_entry(entry: ValueRef<'_>, parent: ValueRef<'_>) -> bool {
+    let is_paren_group = |index| {
+        group_below_comments(entry, index).is_some_and(|it| it.kind() == ValueKind::ParenGroup)
+    };
+    paren_group_open(parent).is_some()
+        && is_key_value_pair(entry)
+        && !is_paren_group(0)
+        && is_paren_group(2)
+}
+
+/// True if the commas between the groups of `node` are all in brackets or braces: `([a, b])`, `(#{a, b})`.
+fn has_one_item(node: ValueRef<'_>) -> bool {
+    let mut depth = 0i32;
+    node.groups()
+        .take(node.groups().len().saturating_sub(1))
+        .all(|group| {
+            let words = std::iter::once(group).chain(
+                group
+                    .groups()
+                    .filter(|_| group.kind() == ValueKind::CommaGroup),
+            );
+            for &byte in words.filter_map(word).flatten() {
+                depth +=
+                    i32::from(matches!(byte, b'[' | b'{')) - i32::from(matches!(byte, b']' | b'}'));
+            }
+            depth > 0
+        })
 }
 
 /// `isKeyValuePairInParenGroupNode`
@@ -221,9 +260,16 @@ impl<'a> Printer<'a, '_> {
     }
 
     /// `node` is a `value-comma_group`.
-    fn shape_of_comma_group(&self, statement: Statement<'_, 'a>, node: ValueRef<'_>) -> Shape {
+    fn shape_of_comma_group(
+        &self,
+        statement: Statement<'_, 'a>,
+        node: ValueRef<'_>,
+        parent: Option<ValueRef<'_>>,
+    ) -> Shape {
         let at_rule = self.enclosing_at_rule(statement);
-        if at_rule.is_some_and(|it| self.is_scss_control_directive(it)) {
+        // oxfmt fills the lines in the parentheses of a condition like those in any others.
+        let is_filled = self.flavor == Flavor::Oxfmt && parent.and_then(paren_group_open).is_some();
+        if at_rule.is_some_and(|it| self.is_scss_control_directive(it)) && !is_filled {
             Shape::GroupIndent
         } else if node.groups().len() == 2
             && node.group(0).and_then(ValueRef::value) == Some(b"url")
@@ -258,8 +304,14 @@ impl<'a> Printer<'a, '_> {
                 .is_some_and(|prop| **prop == *b"grid" || prop.starts_with(b"grid-template"));
         let at_rule = self.enclosing_at_rule(statement);
         let is_control_directive = at_rule.is_some_and(|it| self.is_scss_control_directive(it));
+        let is_if_else_keyword = |it| is_one_of_the_words(it, &[b"and", b"or", b"not"]);
+        let shape = self.shape_of_comma_group(statement, node, parent);
+        let has_logical_operator =
+            shape == Shape::GroupIndent && node.groups().any(is_if_else_keyword);
+        let is_dedented_by_parent = shape == Shape::GroupIndentFill
+            && parent.is_some_and(|it| is_dedented_map_entry(node, it));
         let has_inline_comment = node.groups().any(is_inline_comment);
-        let is_custom_property = statement.is_custom_property();
+        let is_read_as_text = statement.is_read_as_text();
         let is_in_paren_group = parent.is_some_and(|it| it.kind() == ValueKind::ParenGroup);
 
         // `insideValueFunctionNode`
@@ -297,7 +349,6 @@ impl<'a> Printer<'a, '_> {
             return;
         }
 
-        let shape = self.shape_of_comma_group(statement, node);
         self.sink.start_group(false);
         if shape != Shape::GroupFill {
             self.sink.start_indent();
@@ -364,13 +415,21 @@ impl<'a> Printer<'a, '_> {
             }
             // `100${unit}` and `0.${n}` in a JavaScript template literal become one number, or a number with its unit,
             // once the template is evaluated. Prettier prints `100 ${unit}` and `0 ${n}`.
+            // `a@{b}` in Less is one word too, and Prettier prints `a @{b}`.
+            let is_before_interpolation = next_node
+                .is_some_and(|next| next.starts_interpolation() && has_empty_raw_before(next));
             let number_before_placeholder = next_node
                 .filter(|next| {
-                    is_at_word_placeholder(*next) && i_node.is_number_right_before(*next)
+                    (is_at_word_placeholder(*next) || is_before_interpolation)
+                        && i_node.is_number_right_before(*next)
                 })
                 .and_then(|_| i_node.number_source_text());
+            // Prettier prints `@{a}.5px` as `@{a}0.5px`.
+            let number_after_interpolation = prev_node
+                .filter(|prev| is_the_word(*prev, b"}") && has_empty_raw_before(i_node))
+                .and_then(|_| i_node.number_source_text());
             self.index_in_comma_group = i;
-            match number_before_placeholder {
+            match number_before_placeholder.or(number_after_interpolation) {
                 Some(number) => self.sink.text(number),
                 None => {
                     self.value_stack.push(id);
@@ -433,7 +492,7 @@ impl<'a> Printer<'a, '_> {
                 }
                 continue;
             };
-            if is_custom_property && has_no_whitespace_before(next_node) {
+            if is_read_as_text && has_no_whitespace_before(next_node) {
                 continue;
             }
             // `if(condition: value; else: value)`
@@ -494,8 +553,28 @@ impl<'a> Printer<'a, '_> {
                 if is_the_word(next_node, b"[") {
                     continue;
                 }
+                if is_before_interpolation && can_be_start_of_word(i_node) {
+                    continue;
+                }
+                // `@{a}(b)` has a function called `}`. Prettier prints `@{a }(b)`.
+                if is_func(next_node) && next_node.value() == Some(b"}") {
+                    continue;
+                }
                 if word(i_node).is_some_and(|it| it.ends_with(b"["))
                     && is_word_or_at_word(next_node)
+                {
+                    continue;
+                }
+                // `foo[$@bar]`, `foo[ $@bar ]`
+                let ends_with = |it: ValueRef<'_>, end: &[u8]| {
+                    is_word_or_at_word(it) && it.value().is_some_and(|it| it.ends_with(end))
+                };
+                if next_node.kind() == ValueKind::AtWord
+                    // oxfmt leaves `[$ @bar]` alone.
+                    && (self.flavor == Flavor::Prettier || has_empty_raw_before(next_node))
+                    && (ends_with(i_node, b"[$")
+                        || (is_the_word(i_node, b"$")
+                            && prev_node.is_some_and(|it| ends_with(it, b"["))))
                 {
                     continue;
                 }
@@ -605,16 +684,6 @@ impl<'a> Printer<'a, '_> {
             if prev_node.is_none() && is_division(i_node) {
                 continue;
             }
-            // oxfmt keeps the whitespace around every operator in `calc()` as written, and can break the line after an
-            // operator that's followed by whitespace.
-            if self.flavor == Flavor::Oxfmt && inside_calc && (is_math || is_next_math) {
-                match (has_empty_raw_before(next_node), is_next_math) {
-                    (true, _) => {}
-                    (false, true) => self.sink.token(" "),
-                    (false, false) => self.sink.fill_separator(Separator::Line),
-                }
-                continue;
-            }
             // In `calc()`, the spaces around `+` and `-` stay as they are.
             if inside_calc
                 && (is_addition(i_node)
@@ -657,6 +726,7 @@ impl<'a> Printer<'a, '_> {
                 };
             if self.flavor == Flavor::Oxfmt
                 && self.syntax() != Syntax::Scss
+                && !inside_calc
                 && (is_glued_division(next_node, Some(i_node), next_next_node)
                     || is_glued_division(i_node, prev_node, Some(next_node)))
             {
@@ -703,19 +773,21 @@ impl<'a> Printer<'a, '_> {
             }
 
             if is_inline_comment(i_node) {
-                self.sink.fill_separator(if is_in_paren_group {
-                    Separator::DedentedHardLine
-                } else {
-                    Separator::HardLine
-                });
+                self.sink
+                    .fill_separator(match is_in_paren_group && !is_dedented_by_parent {
+                        true => Separator::DedentedHardLine,
+                        false => Separator::HardLine,
+                    });
                 continue;
             }
 
             // The keywords of `@if`, `@each`, `@for`.
+            let is_comparison =
+                |it| is_one_of_the_words(it, &[b"==", b"!=", b"<", b">", b"<=", b">="]);
             if is_control_directive
-                && (is_one_of_the_words(next_node, &[b"==", b"!="])
-                    || is_one_of_the_words(next_node, &[b"<", b">", b"<=", b">="])
-                    || is_one_of_the_words(next_node, &[b"and", b"or", b"not"])
+                && (is_comparison(next_node)
+                    || (has_logical_operator && is_comparison(i_node))
+                    || is_if_else_keyword(next_node)
                     || is_the_word(i_node, b"in")
                     || is_one_of_the_words(i_node, &[b"from", b"through", b"end"]))
             {
@@ -831,11 +903,13 @@ impl<'a> Printer<'a, '_> {
             }
             // The value lines up with the block comments before it.
             if at_rule.is_none()
-                && is_comment(i_node)
                 && !i_node.node().inline
-                && node.groups().take(i).all(is_comment)
+                && i < node.node().leading_comments as usize
             {
-                self.sink.fill_separator(Separator::DedentedLine);
+                self.sink.fill_separator(match is_dedented_by_parent {
+                    true => Separator::Line,
+                    false => Separator::DedentedLine,
+                });
                 continue;
             }
             self.sink.fill_separator(Separator::Line);
@@ -855,26 +929,6 @@ impl<'a> Printer<'a, '_> {
             self.sink.end_indent();
         }
         self.sink.end_group();
-    }
-
-    /// `printTrailingComma`: true if the source has a comma after the last item in the parentheses of `node`.
-    fn has_comma_before_closing_parenthesis(&self, node: ValueRef<'_>) -> bool {
-        let (Some(start), Some(end)) = (
-            node.groups()
-                .next_back()
-                .and_then(|it| it.node().loc.start_offset()),
-            Some(node.node().close)
-                .filter(|&it| it != 0)
-                .and_then(|it| node.at(it).node().loc.start_offset()),
-        ) else {
-            return false;
-        };
-        bun_core::strings::trim_js_whitespace_end(
-            self.original_text()
-                .get(start as usize..end as usize)
-                .unwrap_or_default(),
-        )
-        .ends_with(b",")
     }
 
     /// Prints the comments before the key of `item`, a key-value pair in `list`, the way oxfmt does: as siblings of the
@@ -971,20 +1025,8 @@ impl<'a> Printer<'a, '_> {
             return false;
         }
         let grandparent = self.value_ancestor(statement, 1);
-        // oxfmt still recognizes a map when a comment comes before its first key.
-        let starts_with_pair = |it: ValueRef<'_>| match self.flavor {
-            Flavor::Oxfmt => {
-                it.kind() == ValueKind::ParenGroup
-                    && it.group(0).is_some_and(|first| {
-                        let key = first.groups().take_while(|it| is_comment(*it)).count();
-                        first.kind() == ValueKind::CommaGroup
-                            && first.group(key + 1).is_some_and(is_colon)
-                    })
-            }
-            Flavor::Prettier => is_key_value_pair_in_paren_group(it),
-        };
-        let is_in_pair = grandparent.is_some_and(starts_with_pair);
-        if !starts_with_pair(node) && !is_in_pair {
+        let is_in_pair = grandparent.is_some_and(is_key_value_pair_in_paren_group);
+        if !is_key_value_pair_in_paren_group(node) && !is_in_pair {
             return false;
         }
         // `$map: (key: value, other-key: other-value)`
@@ -1006,11 +1048,8 @@ impl<'a> Printer<'a, '_> {
     fn should_break_list(&self, statement: Statement<'_, 'a>, node: ValueRef<'_>) -> bool {
         super::printer::is_list_with_comma_group(node.values, node.id, self.flavor == Flavor::Oxfmt)
             && self.is_top_level_of_value(statement)
-            && match statement.node().kind {
-                Kind::Decl => !statement.node().prop.starts_with(b"--"),
-                Kind::AtRule => statement.node().variable,
-                _ => false,
-            }
+            && !statement.is_read_as_text()
+            && (statement.node().kind == Kind::Decl || statement.node().variable.is_some())
     }
 
     /// True if the node being printed is `root.group.group` of a value.
@@ -1036,7 +1075,7 @@ impl<'a> Printer<'a, '_> {
             _ => ")",
         };
         let count = node.groups().len();
-        let is_custom_property = statement.is_custom_property();
+        let is_read_as_text = statement.is_read_as_text();
 
         let is_url = parent.is_some_and(|it| {
             is_func(it)
@@ -1086,8 +1125,7 @@ impl<'a> Printer<'a, '_> {
                     match (force_hard_line, is_after_comment) {
                         (true, _) => self.sink.hard_line(),
                         (false, true) => self.sink.fill_separator(Separator::HardLine),
-                        (false, false) if is_custom_property && has_no_whitespace_before(child) => {
-                        }
+                        (false, false) if is_read_as_text && has_no_whitespace_before(child) => {}
                         (false, false) => self.sink.fill_separator(Separator::Line),
                     }
                 }
@@ -1142,16 +1180,20 @@ impl<'a> Printer<'a, '_> {
                         .and_then(|at| parent.group(at))
                         .is_some_and(|it| is_the_word(it, b"with"))
             });
-        // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
-        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
-        let is_one_value = self.flavor == Flavor::Oxfmt
-            && count == 1
+        let is_one_value = self.syntax() == Syntax::Scss
+            && has_one_item(node)
             && !node.group(0).is_some_and(is_key_value_pair);
-        let is_scss_map_item = is_scss_map_item && !is_one_value;
-        let is_list_of_one = is_one_value
-            && self.syntax() == Syntax::Scss
-            && !parent.is_some_and(is_func)
-            && self.has_comma_before_closing_parenthesis(node);
+        // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
+        let can_be_list_of_one = is_one_value && !parent.is_some_and(is_func);
+        // Prettier adds the comma to an item of a map, which makes a list of its value.
+        let would_become_list = can_be_list_of_one
+            && self.trailing_comma
+            && !node.node().has_trailing_comma
+            && !node.groups().any(|it| it.groups().any(is_colon));
+        // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
+        let is_scss_map_item = is_scss_map_item
+            && !would_become_list
+            && !(self.flavor == Flavor::Oxfmt && is_one_value);
         let should_break = is_configuration || (is_scss_map_item && !is_key);
         let should_dedent = is_configuration || is_key;
 
@@ -1165,25 +1207,14 @@ impl<'a> Printer<'a, '_> {
         for (index, child) in node.groups().enumerate() {
             let is_last = index + 1 == count;
             // Prettier turns `f(a,b)` into `f(⏎a,⏎b⏎)`.
-            if index > 0 && !(is_custom_property && has_no_whitespace_before(child)) {
+            if index > 0 && !(is_read_as_text && has_no_whitespace_before(child)) {
                 self.sink.line();
             }
             // In oxfmt the comments before a key don't affect how the pair is laid out.
             let is_in_group_with_comments = self.print_comments_above_pair(statement, id, child);
-            let key = match self.comments_above_item {
-                (item, count) if item == child.id => count,
-                _ => 0,
-            };
-            // A key-value pair whose value is in parentheses is already indented.
-            let is_dedented = child.kind() == ValueKind::CommaGroup
-                && child.group(key + 1).is_some_and(is_colon)
-                && child
-                    .group(key)
-                    .is_some_and(|it| it.kind() != ValueKind::ParenGroup)
-                && child
-                    .group(key + 2)
-                    .is_some_and(|it| it.kind() == ValueKind::ParenGroup)
-                && self.shape_of_comma_group(statement, child) == Shape::GroupIndentFill;
+            let is_dedented = is_dedented_map_entry(child, node)
+                && self.shape_of_comma_group(statement, child, Some(node))
+                    == Shape::GroupIndentFill;
             if is_dedented {
                 self.sink.start_group(false);
                 self.sink.start_dedent();
@@ -1209,7 +1240,9 @@ impl<'a> Printer<'a, '_> {
             } else {
                 let is_only_comments = is_comment(child)
                     || (child.kind() == ValueKind::CommaGroup && child.groups().all(is_comment));
-                if is_list_of_one || (is_var && self.has_comma_before_closing_parenthesis(node)) {
+                if node.node().has_trailing_comma
+                    && (is_var || (can_be_list_of_one && !is_only_comments))
+                {
                     self.sink.token(",");
                 } else if !is_only_comments && self.trailing_comma && is_scss_map_item {
                     self.sink.if_break(",");
@@ -1219,17 +1252,9 @@ impl<'a> Printer<'a, '_> {
             if !is_last
                 && child.kind() == ValueKind::CommaGroup
                 && let Some(last) = child.groups().next_back()
-                && let Some(end) = match self.flavor {
-                    // oxfmt does this no matter what kind of node the item ends with.
-                    Flavor::Oxfmt => end_of_closing_parenthesis(last),
-                    Flavor::Prettier => None,
-                }
-                .or_else(|| {
-                    last.node()
-                        .loc
-                        .end_offset()
-                        .filter(|_| last.node().has_source())
-                })
+                && let Some(end) = last.node().loc.end_offset()
+                && last.node().has_source()
+                && !(is_read_as_text && node.group(index + 1).is_some_and(has_no_whitespace_before))
             {
                 // This can read text past the end of the declaration.
                 self.is_memoizable = false;

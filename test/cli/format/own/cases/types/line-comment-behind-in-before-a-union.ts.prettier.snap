@@ -3,7 +3,8 @@
 ------------------
 type A = {
   [
-    K in  // c
+    K in
+      // c
       | keyof WithoutIndexSignature<TTypeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee>
       | keyof WithoutIndexSignature<TWith>
   ]: 1;
@@ -19,7 +20,8 @@ type B = {
 -------------------
 type A = {
   [
-    K in  // c
+    K in
+      // c
       | keyof WithoutIndexSignature<TTypeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee>
       | keyof WithoutIndexSignature<TWith>
   ]: 1;

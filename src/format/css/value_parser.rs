@@ -369,8 +369,13 @@ pub(crate) struct ValueNode {
     /// `value-paren_group` only.
     pub(crate) open: ValueId,
     pub(crate) close: ValueId,
+    /// `hasTrailingComma`. Prettier looks for it in the source from where it takes the last value to end, so it drops
+    /// the one in `var(--a, [b],)` and in `*a: var(--b,)`.
+    pub(crate) has_trailing_comma: bool,
     /// `groups`: a range of `Values::lists`.
     groups: (u32, u32),
+    /// `value-comma_group` only: the number of comments it starts with.
+    pub(crate) leading_comments: u32,
     pub(crate) loc: Loc,
     /// Parser state: a container's children, the next sibling in its own container, and `unbalanced`.
     first_child: ValueId,
@@ -395,7 +400,9 @@ impl ValueNode {
             group: 0,
             open: 0,
             close: 0,
+            has_trailing_comma: false,
             groups: (0, 0),
+            leading_comments: 0,
             loc: Loc::default(),
             first_child: 0,
             last_child: 0,
@@ -447,7 +454,8 @@ impl<'v> ValueRef<'v> {
         self.values.value(self.id)
     }
 
-    /// Returns a number with its unit as written in the source, or `None` if either was changed after parsing.
+    /// Returns a number with its unit as written in the source, or `None` if either was changed after parsing or it
+    /// isn't a number.
     pub(crate) fn number_source_text(self) -> Option<&'v [u8]> {
         let (number, unit) = (self.node().value, self.node().unit);
         (number.1 == unit.0).then(|| self.values.text((number.0, unit.1)))
@@ -457,6 +465,12 @@ impl<'v> ValueRef<'v> {
     /// used to check this.
     pub(crate) fn is_number_right_before(self, at_word: ValueRef<'v>) -> bool {
         self.kind() == ValueKind::Number && self.node().unit.1 + 1 == at_word.node().value.0
+    }
+
+    /// True for the `@` of `@{a}`.
+    pub(crate) fn starts_interpolation(self) -> bool {
+        self.kind() == ValueKind::AtWord
+            && self.values.text.get(self.node().value.0 as usize) == Some(&b'{')
     }
 
     /// Returns the number of whitespace bytes after its `value` in the source, or after its unit if it's a number.
@@ -986,9 +1000,13 @@ impl Grouper<'_> {
             self.values.group.truncate(start);
             return only;
         }
+        let leading_comments = (self.values.group[start..].iter())
+            .take_while(|&&id| self.node(id).kind == ValueKind::Comment)
+            .count() as u32;
         let groups = self.values.add_list_from_group(start);
         self.add_group(&ValueNode {
             groups,
+            leading_comments,
             ..ValueNode::new(ValueKind::CommaGroup)
         })
     }
@@ -1016,6 +1034,11 @@ impl Grouper<'_> {
                 self.values.nodes[child as usize].group = group;
                 let loc = self.node(child).loc;
                 self.values.nodes[group as usize].fill_empty_loc(&loc);
+                // `calculateLocEnd`
+                if let close @ 1.. = self.node(group).close {
+                    self.values.nodes[child as usize].loc.end_offset =
+                        self.node(close).loc.end_offset;
+                }
             }
             child = self.node(child).next_sibling;
         }
@@ -1045,6 +1068,7 @@ impl Grouper<'_> {
         });
 
         let mut next = self.node(id).first_child;
+        let mut is_after_comma = false;
         for i in 0..len {
             let id = next;
             let node = self.node(id);
@@ -1167,11 +1191,14 @@ impl Grouper<'_> {
                     if self.values.group.len() > paren.group_start {
                         let last = self.take_comma_group(paren.group_start);
                         self.values.groups.push(last);
+                    } else {
+                        is_after_comma = self.values.groups.len() > paren.groups_start;
                     }
                     let groups = self.values.add_list_from_groups(paren.groups_start);
                     let group = self.add_group(&ValueNode {
                         open: paren.open,
                         close: id,
+                        has_trailing_comma: std::mem::take(&mut is_after_comma),
                         groups,
                         ..ValueNode::new(ValueKind::ParenGroup)
                     });
@@ -1179,6 +1206,7 @@ impl Grouper<'_> {
                 }
                 ValueKind::Comma => {
                     if i + 3 == len && ends_with_comment_and_paren {
+                        is_after_comma = true;
                         continue;
                     }
                     if let Some(paren) = self.values.open_parens.last().copied() {
@@ -1275,6 +1303,11 @@ impl Values {
     /// Returns the text of a `ValueKind::Text`.
     pub(crate) fn text_of(&self, id: ValueId) -> &[u8] {
         self.text(self.node(id).value)
+    }
+
+    pub(crate) fn has_interpolation(&self) -> bool {
+        (0..self.nodes.len() as ValueId)
+            .any(|id| ValueRef { values: self, id }.starts_interpolation())
     }
 
     /// `node.groups`, or nothing if the node has none.

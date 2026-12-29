@@ -1,0 +1,15 @@
+------------------
+{ printWidth: 80 }
+------------------
+function a(b): b is /** @type {T} */ C {}
+function d(b): b is /** @type {T} */ C {}
+function e(b): b is /* 1 */ C {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+function a(b): b is /** @type {T} */ C {}
+function d(b): b is /** @type {T} */ C {}
+function e(b): b is /* 1 */ C {}
+
+===================== End =====================

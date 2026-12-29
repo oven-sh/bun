@@ -1,0 +1,11 @@
+export function a ( ) : void /* prettier-ignore */;
+export function a ( ) /* comment */
+;
+export function a ( ) {}
+declare  module 'e' // prettier-ignore
+;
+// prettier-ignore
+g  ( ) /* comment */ ; // comment
+// prettier-ignore
+h  ( ) /* comment */;
+i  ( ); /* prettier-ignore */

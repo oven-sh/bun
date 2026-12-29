@@ -1,0 +1,61 @@
+------------------
+{ printWidth: 80 }
+------------------
+// prettier-ignore
+declare  var a: B ;
+// prettier-ignore
+declare  var c: D
+// prettier-ignore
+declare  export { e } ;
+// prettier-ignore
+declare  export * from "f"
+// prettier-ignore
+declare  export var g: H
+// prettier-ignore
+declare  export opaque type I
+// prettier-ignore
+export  opaque type J = K;
+// prettier-ignore
+export  interface L {}
+// prettier-ignore
+export  record M {};
+// prettier-ignore
+export  import n = o ;
+// prettier-ignore
+export  declare type P = Q ;
+declare module "r" {
+  // prettier-ignore
+  export  function s(): void ;
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+// prettier-ignore
+declare  var a: B ;
+// prettier-ignore
+declare  var c: D
+// prettier-ignore
+declare  export { e } ;
+// prettier-ignore
+declare  export * from "f"
+// prettier-ignore
+declare  export var g: H
+// prettier-ignore
+declare  export opaque type I
+// prettier-ignore
+export  opaque type J = K;
+// prettier-ignore
+export  interface L {}
+// prettier-ignore
+export  record M {};
+// prettier-ignore
+export  import n = o ;
+// prettier-ignore
+export  declare type P = Q ;
+declare module "r" {
+  // prettier-ignore
+  export  function s(): void ;
+}
+
+===================== End =====================

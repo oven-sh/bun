@@ -153,16 +153,14 @@ pub(crate) fn write_ts_union_type_in<'a>(
     if is_indented_by_parent || !should_indent_union_type(ty, parent) {
         return write!(f, printed);
     }
-    // With `experimentalTernaries` the type after `extends` is in parentheses that start with a line break. This is a
-    // second one, and Prettier prints both.
-    let is_after_line_break = f.options().experimental_ternaries
-        && matches!(parent, AstNodes::TSConditionalType(it) if matches!(it.kind(), TypeKind::Cond { extends, .. } if extends.span().contains(ty.span())));
-    let line = if is_after_line_break {
-        soft_empty_line()
-    } else {
-        soft_line_break()
-    };
-    write!(f, group(&indent(&format_args!(line, printed))));
+    // A conditional type can be at the start of a line, and with `experimentalTernaries` so is the type after `extends`.
+    // Prettier breaks the line all the same. The printer only does so if there's something on it: `""` prints the
+    // indentation, which it then trims.
+    let start = matches!(parent, AstNodes::TSConditionalType(_)).then_some(if_group_breaks(&""));
+    write!(
+        f,
+        group(&indent(&format_args!(start, soft_line_break(), printed)))
+    );
 }
 
 /// In oxfmt a `prettier-ignore` comment before a union applies to the whole union, as with any other node, and so does
@@ -284,9 +282,7 @@ fn write_union_one_per_line<'a>(
         AstNodes::TSTypeAliasDeclaration(statement) => {
             !type_alias_union_breaks_after_operator(statement, ty, f)
         }
-        AstNodes::TSConditionalType(_) if is_branch_of_conditional_type => {
-            !has_comments_before_operator
-        }
+        AstNodes::TSConditionalType(_) => !is_branch_of_conditional_type,
         // A line comment before `as` is printed after it, with a line break and an indentation.
         AstNodes::TSAsExpression(cast) | AstNodes::TSSatisfiesExpression(cast) => {
             !matches!(cast.kind(), ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } if f.comments().has_printed_line_comment_after(expr.span().end))
@@ -378,10 +374,10 @@ pub(crate) fn type_alias_union_breaks_after_operator<'a>(
         .is_some_and(|comment| comment.has_newline_after())
 }
 
-/// oxc's `union_prints_itself`: a union that a `prettier-ignore` comment applies to is copied from the source, and its
-/// parent treats it like any other type.
+/// oxc's `union_prints_itself`. The parent treats a union like any other type if it's printed like an object type, or
+/// if a `prettier-ignore` comment applies to it.
 pub(crate) fn union_prints_itself<'a>(ty: TypeNode<'a>, f: &Formatter<'a>) -> bool {
-    matches!(ty.kind(), TypeKind::Union(_))
+    matches!(ty.kind(), TypeKind::Union(types) if !should_hug_type(types, f))
         && (f.is_quiet()
             || !(f.comments().is_ignored(AstNodes::TSUnionType(ty))
                 || is_ignored_by_comment_of_first_or_last_type(ty, f)))

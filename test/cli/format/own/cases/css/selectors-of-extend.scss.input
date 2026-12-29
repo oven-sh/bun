@@ -1,0 +1,4 @@
+a {
+  @extend %b   !optional;
+  @extend [c='//d'];
+}

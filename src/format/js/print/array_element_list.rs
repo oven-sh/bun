@@ -107,16 +107,9 @@ pub(crate) fn can_concisely_print_array_list<'a>(
         })
 }
 
-/// True if a line comment trails `element` on its line. For oxfmt, also if one leads it: `[ // comment⏎1, 2]`.
+/// True if a line comment trails `element` on its line.
 fn has_line_comment_after_code<'a>(element: Expr<'a>, f: &Formatter<'a>) -> bool {
-    if f.is_quiet() {
-        return false;
-    }
-    let owned = f.comments().of_node(element.as_ast_nodes());
-    let leading = match f.options().flavor.is_oxfmt() {
-        true => owned.leading,
-        false => CommentList::empty(),
-    };
-    (leading.iter().chain(owned.trailing))
-        .any(|comment| comment.is_line() && !comment.has_newline_before())
+    !f.is_quiet()
+        && (f.comments().of_node(element.as_ast_nodes()).trailing.iter())
+            .any(|comment| comment.is_line() && !comment.has_newline_before())
 }

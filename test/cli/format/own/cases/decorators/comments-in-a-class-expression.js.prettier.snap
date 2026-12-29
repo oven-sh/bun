@@ -1,0 +1,57 @@
+------------------
+{ printWidth: 80 }
+------------------
+x =
+  @a /* 1 */
+  class {};
+x =
+  @a /* 1 */
+  class B {};
+x =
+  @a // 1
+  class B {};
+x =
+  @a
+  class /* 1 */ B {};
+x =
+  @a // 1
+  class B {};
+x =
+  @a // 1
+  class extends B {};
+x =
+  @a
+  class /** @type {T} */ B {};
+x =
+  @a
+  class extends /** @type {T} */ B {};
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x =
+  @a /* 1 */
+  class {};
+x =
+  @a /* 1 */
+  class B {};
+x =
+  @a // 1
+  class B {};
+x =
+  @a
+  class /* 1 */ B {};
+x =
+  @a // 1
+  class B {};
+x =
+  @a // 1
+  class extends B {};
+x =
+  @a
+  class /** @type {T} */ B {};
+x =
+  @a
+  class extends /** @type {T} */ B {};
+
+===================== End =====================

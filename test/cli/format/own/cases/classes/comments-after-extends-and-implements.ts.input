@@ -1,0 +1,14 @@
+class D implements // 1
+B, E {}
+class F extends G implements
+// 1
+B {}
+class H extends G implements // 1
+// 2
+B {}
+class I extends (G // 1
+) implements B {}
+class J extends G<T> implements // 1
+B {}
+interface K extends // 1
+B, E {}

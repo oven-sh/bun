@@ -1,0 +1,15 @@
+------------------
+{ printWidth: 80 }
+------------------
+for (const of of a);
+for (await using of of a);
+for (using of: T = a; ;);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+for (const of of a);
+for (await using of of a);
+for (using of: T = a; ;);
+
+===================== End =====================

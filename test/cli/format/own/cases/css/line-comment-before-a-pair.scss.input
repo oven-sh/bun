@@ -1,0 +1,6 @@
+@debug // a
+  b: (c, d), e;
+@each $a in (// b
+  c: (d, e)) {
+}
+$a: (/* b */,);

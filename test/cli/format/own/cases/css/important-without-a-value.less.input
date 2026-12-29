@@ -1,0 +1,7 @@
+a {
+  b: !important;
+  --c: !important;
+  --d:!important;
+  --@{e}: !important;
+  --@{f}:!important;
+}

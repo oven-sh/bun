@@ -308,6 +308,13 @@ impl Emitter<'_, '_> {
         if self.can_avoid_parentheses(node) {
             return self.source_of(last);
         }
+        // Prettier's rules for comments leave out Babel's `ClassPrivateMethod`.
+        if self.node(node.params()).has(flag::COMMENT)
+            && self.kind(node.parent) == K::Method
+            && self.kind(self.node(node.parent).a) == K::PrivateName
+        {
+            return self.give_up();
+        }
         self.token("(");
         let hugs = self.should_hug_function_parameters(id, false) && self.node(last).d == NONE;
         if hugs || self.is_in_test_call(id) {

@@ -2,56 +2,76 @@
 { printWidth: 80 }
 ------------------
 a = class
-  // comment
-  implements A, B {};
+  implements
+    // comment
+    A,
+    B {};
 
 b = class
-  // comment
-  implements A, B {};
+  implements
+    // comment
+    A,
+    B {};
 
 c = class implements /* comment */ A {};
 
 d = class implements /* comment */ A, B {};
 
 e = class
-  /* comment */
-  implements A, B {};
+  implements
+    /* comment */
+    A,
+    B {};
 
 f = class
-  // comment 1
-  // comment 2
-  implements A, B {};
+  implements
+    // comment 1
+    // comment 2
+    A,
+    B {};
 
 export default class
-  // comment
-  implements A, B {}
+  implements
+    // comment
+    A,
+    B {}
 
 -------------------
 { printWidth: 100 }
 -------------------
 a = class
-  // comment
-  implements A, B {};
+  implements
+    // comment
+    A,
+    B {};
 
 b = class
-  // comment
-  implements A, B {};
+  implements
+    // comment
+    A,
+    B {};
 
 c = class implements /* comment */ A {};
 
 d = class implements /* comment */ A, B {};
 
 e = class
-  /* comment */
-  implements A, B {};
+  implements
+    /* comment */
+    A,
+    B {};
 
 f = class
-  // comment 1
-  // comment 2
-  implements A, B {};
+  implements
+    // comment 1
+    // comment 2
+    A,
+    B {};
 
 export default class
-  // comment
-  implements A, B {}
+  implements
+    // comment
+    A,
+    B {}
 
 ===================== End =====================

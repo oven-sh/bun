@@ -25,7 +25,7 @@ pub(crate) fn is_cast_target_that_hides_its_kind<'a>(e: Expr<'a>, f: &Formatter<
 }
 
 /// The parentheses around `e` that stay, outermost first.
-pub(crate) fn cast_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> SmallVec<[Span; 2]> {
+fn cast_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> SmallVec<[Span; 2]> {
     e.parens()
         .rev()
         .filter(|it| f.comments().is_cast_parenthesis(it.start))
@@ -83,7 +83,8 @@ pub(crate) fn has_comments_that_count<'a>(e: Expr<'a>, f: &Formatter<'a>) -> boo
     let comments = comments_of_outermost_node(e, f);
     !comments.leading.is_empty()
         || !comments.trailing.is_empty()
-        || (!comments.dangling.is_empty() && comments_inside_count(f))
+        // The ones of a fragment are in its `<>` or `</>`, which are nodes for Prettier.
+        || (!comments.dangling.is_empty() && e.tag() != ExprTag::Jsx && comments_inside_count(f))
 }
 
 /// True if a unary expression puts `operand` in parentheses to keep its comments inside them. oxfmt asks whether a

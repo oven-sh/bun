@@ -3,7 +3,7 @@
 //   cd <a directory with emoji-regex, get-east-asian-width and narrow-emojis installed, in the versions of Prettier's package.json>
 //   bun <this file> > src/format/ir/width_tables.rs
 //
-// `OXFMT_ZERO_WIDTH` at the end of that file isn't generated. It was measured with oxfmt, so copy it over by hand.
+// The `OXFMT_` tables at the end of that file aren't generated. They were measured with oxfmt, so copy them over by hand.
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
@@ -40,6 +40,11 @@ const tables: [string, string, [number, number][]][] = [
     "EMOJI_MODIFIER_BASE",
     "`emoji-regex` matches the character with a skin tone after it as one emoji.",
     ranges(c => matchesWhole(emojiRegex(), String.fromCodePoint(c, 0x1f3fb))),
+  ],
+  [
+    "ZERO_WIDTH_MARK",
+    "Prettier's `zeroWidthMarkRegex`, which depends on the JavaScript engine. This is Unicode 17.",
+    ranges(c => /[\p{Nonspacing_Mark}\p{Enclosing_Mark}]/u.test(String.fromCodePoint(c))),
   ],
 ];
 

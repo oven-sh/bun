@@ -1,5 +1,6 @@
 //! Prettier's `isSimpleCallArgument`.
 
+use crate::ir::width::string_width_as;
 use crate::options::Flavor;
 use crate::prelude::*;
 use smallvec::SmallVec;
@@ -20,14 +21,6 @@ impl<'a> SimpleArgument<'a> {
 
     pub(crate) fn is_simple_with_depth(self, depth: u8) -> bool {
         is_simple(self.0, depth, self.1)
-    }
-}
-
-/// Up to five characters. oxfmt counts bytes, so to it `/[“”]/` is long.
-fn is_short_pattern(pattern: &[u8], flavor: Flavor) -> bool {
-    match flavor.is_oxfmt() {
-        true => pattern.len() <= 5,
-        false => crate::ir::width::string_width(pattern) <= 5,
     }
 }
 
@@ -52,7 +45,7 @@ fn is_simple(e: Expr<'_>, depth: u8, flavor: Flavor) -> bool {
                 | ExprKind::Ident(_)
                 | ExprKind::PrivateIdentifier(_)
                 | ExprKind::Super => break,
-                ExprKind::Regex(regex) if is_short_pattern(regex.pattern(), flavor) => break,
+                ExprKind::Regex(regex) if string_width_as(regex.pattern(), flavor) <= 5 => break,
                 ExprKind::Template(template)
                     if is_simple_template_literal(template, depth + 1, flavor) =>
                 {

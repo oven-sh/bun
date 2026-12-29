@@ -52,6 +52,8 @@ pub struct Options {
     pub micromark: bool,
     /// See `compat.rs`: what a parser that follows micromark need not do.
     pub micromark_to_the_letter: bool,
+    /// See `compat::marker_next_to_marker_flanks`.
+    pub attention_markers: &'static [u8],
     pub mdx: bool,
 }
 
@@ -82,6 +84,7 @@ impl Default for Options {
             directives: false,
             micromark: false,
             micromark_to_the_letter: false,
+            attention_markers: b"",
             mdx: false,
         }
     }
@@ -114,6 +117,7 @@ impl Options {
         directives: false,
         micromark: false,
         micromark_to_the_letter: false,
+        attention_markers: b"",
         mdx: false,
     };
 
@@ -151,6 +155,7 @@ impl Options {
             directives: self.directives,
             micromark: self.micromark,
             micromark_to_the_letter: self.micromark_to_the_letter,
+            attention_markers: self.attention_markers,
             mdx: self.mdx,
         }
     }

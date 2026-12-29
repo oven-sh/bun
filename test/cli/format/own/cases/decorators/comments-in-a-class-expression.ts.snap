@@ -1,0 +1,27 @@
+------------------
+{ printWidth: 80 }
+------------------
+x =
+  @a /** @type {T} */
+  class<T> {};
+x =
+  @a /** @type {T} */
+  class implements B {};
+x =
+  @a // 1
+  class implements B {};
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x =
+  @a /** @type {T} */
+  class<T> {};
+x =
+  @a /** @type {T} */
+  class implements B {};
+x =
+  @a // 1
+  class implements B {};
+
+===================== End =====================

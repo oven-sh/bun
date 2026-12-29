@@ -1,0 +1,7 @@
+b + (/* prettier-ignore */ a<T>) + c;
+(/* prettier-ignore */ a<T>)<U>;
+x = b = (/* prettier-ignore */ a<T>) > c;
+x = (a  <T>) // prettier-ignore
++ y;
+x = (/* prettier-ignore */ new A) < b;
+x = c[(/* prettier-ignore */ new A)];

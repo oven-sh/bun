@@ -60,6 +60,8 @@ bitflags::bitflags! {
         const PRESERVES_CONTENT = 1 << 15;
         /// Set on an element in a Vue file that has `v-pre` or an ancestor with `v-pre`.
         const IS_IN_V_PRE = 1 << 16;
+        /// `hasOrInNgNonBindable`
+        const HAS_OR_IS_IN_NG_NON_BINDABLE = 1 << 17;
     }
 }
 
@@ -253,6 +255,9 @@ pub(crate) struct Tree<'a> {
     pub(crate) nodes: Vec<Node<'a>>,
     pub(crate) attrs: Vec<Attribute<'a>>,
     pub(crate) start_tag_comments: Vec<StartTagComment<'a>>,
+    /// The expressions of the closed interpolations among the `tokens` of a text, sorted by text. Only for a text where
+    /// one of them includes `}}`.
+    pub(crate) interpolation_tokens: Vec<(Id, Span)>,
     pub(crate) root: Id,
 }
 

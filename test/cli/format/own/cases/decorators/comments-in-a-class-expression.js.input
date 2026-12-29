@@ -1,0 +1,11 @@
+x = @a /* 1 */ class {};
+x = @a /* 1 */ class B {};
+x = @a // 1
+class B {};
+x = @a class /* 1 */ B {};
+x = @a class // 1
+B {};
+x = @a class // 1
+extends B {};
+x = @a /** @type {T} */ class B {};
+x = @a /** @type {T} */ class extends B {};

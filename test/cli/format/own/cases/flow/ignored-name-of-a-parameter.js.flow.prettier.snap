@@ -1,0 +1,23 @@
+------------------
+{ printWidth: 80 }
+------------------
+type A = (b /* prettier-ignore */: B) => void;
+declare function c(d /* prettier-ignore */?: D): void;
+class E {
+  constructor(private /* prettier-ignore */ f: F) {}
+}
+function g({ // prettier-ignore
+} : G) {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+type A = (b /* prettier-ignore */: B) => void;
+declare function c(d /* prettier-ignore */?: D): void;
+class E {
+  constructor(private /* prettier-ignore */ f: F) {}
+}
+function g({ // prettier-ignore
+} : G) {}
+
+===================== End =====================

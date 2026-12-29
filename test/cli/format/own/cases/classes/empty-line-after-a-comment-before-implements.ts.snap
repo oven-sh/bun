@@ -8,9 +8,11 @@ class A
   implements C, D {}
 class E
   extends F
-  // 2
+  implements
+    // 2
 
-  implements G, H {}
+    G,
+    H {}
 
 -------------------
 { printWidth: 100 }
@@ -22,8 +24,10 @@ class A
   implements C, D {}
 class E
   extends F
-  // 2
+  implements
+    // 2
 
-  implements G, H {}
+    G,
+    H {}
 
 ===================== End =====================

@@ -95,6 +95,10 @@ A program with a heap of its own can ask to be called before the allocator commi
 (`mi_set_gate`, `mi_grant_credit`). That happens at the start of a slow path, on any thread, with no lock held and
 nothing changed yet, so it may allocate and free. No fast path tests for it.
 
+It can also ask to be called, in the same state, before an allocation fails (`mi_set_on_failure`). And on Linux, it can have the
+free groups of the arenas unmapped (`mi_unmap_free_groups`), so that they do not count against a limit. Their slices stay taken,
+and are in no arena until they are mapped again, which is tried before a new arena is reserved.
+
 ## Domains
 
 With `--cfg=bun_hardened_malloc` (64-bit Linux), what is allocated for one purpose never gets an address that another purpose

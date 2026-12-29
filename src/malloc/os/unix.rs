@@ -447,6 +447,23 @@ pub(crate) unsafe fn unmap(start: usize, size: usize) -> bool {
     unsafe { libc::munmap(at(start), size) == 0 }
 }
 
+/// Undoes `unmap`, unless something else has been mapped there.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_again(start: usize, size: usize) -> bool {
+    let flags = libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE;
+    let mapped = map(start, size, libc::PROT_READ | libc::PROT_WRITE, flags);
+    match mapped {
+        // Linux before 4.17 does not know the flag.
+        // SAFETY: the mapping was just made.
+        Some(elsewhere) if elsewhere != start => unsafe { release(elsewhere, size) },
+        Some(_) if Opt::AllowThp.is_on() => prefer_huge_pages(start, size),
+        // SAFETY: the mapping was just made.
+        Some(_) => _ = unsafe { advise(start, size, libc::MADV_NOHUGEPAGE) },
+        None => {}
+    }
+    mapped == Some(start)
+}
+
 pub(crate) unsafe fn release(start: usize, size: usize) {
     // Miri cannot unmap part of a mapping.
     if size != 0 && !cfg!(miri) {

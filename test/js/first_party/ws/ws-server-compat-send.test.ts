@@ -500,6 +500,21 @@ describe.each(implementations)("ws server send ($name)", ({ ws: implementation, 
 
   // On loopback, Winsock accepts the whole write, so there's never any backpressure.
   describe.skipIf(isWindows)("when the peer stops reading", () => {
+    test("req.socket times out although send() goes on", async () => {
+      await using server = await openServer(implementation);
+      const { ws, req, client } = server;
+      client.socket.pause();
+      shrinkBuffers({ sender: ws, receiver: client.socket });
+      ws.send(Buffer.alloc(MiB));
+      const sender = setInterval(() => (ws.send("x"), ws.ping()), 10);
+      try {
+        await once(req.socket.setTimeout(100), "timeout");
+      } finally {
+        clearInterval(sender);
+      }
+      expect(ws.bufferedAmount).toBeGreaterThan(0);
+    });
+
     // A peer can send unlimited pings, so queued pongs from a ping flood must not exhaust the server's memory.
     // RFC 6455 5.5.3 allows answering only the most recent ping. npm ws queues a pong for every ping.
     test.skipIf(!builtin).each([
@@ -539,6 +554,19 @@ describe.each(implementations)("ws server send ($name)", ({ ws: implementation, 
       );
       // roundTrip() waits for a pong to its own ping, which proves auto-pong has resumed.
       expect(await client.roundTrip()).toEqual([]);
+    });
+
+    test("req.socket emits 'drain' once what was buffered is written", async () => {
+      await using server = await openServer(implementation);
+      const { ws, req, client } = server;
+      client.socket.pause();
+      shrinkBuffers({ sender: ws, receiver: client.socket });
+      ws.send(Buffer.alloc(MiB));
+      expect(ws.bufferedAmount).toBeGreaterThan(0);
+      const drained = once(req.socket, "drain");
+      client.socket.resume();
+      await drained;
+      expect(ws.bufferedAmount).toBe(0);
     });
 
     // npm ws keeps the store on Node. On Bun it depends on node:net, whose write callbacks lose it.

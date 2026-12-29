@@ -645,7 +645,8 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
-  // Each thread stores its own field and then asks for the other's. Stores that miss the cache hold the first back.
+  // One thread says that it will sleep and then asks for a flag. The other raises the flag and then asks whether it sleeps.
+  // Stores that miss the cache hold the first store back.
   loadsComeBehindEarlierStores() {
     class Flag {
       raised = 0;
@@ -653,36 +654,45 @@ const cases: Record<string, () => unknown> = {
     const far = new Int32Array(1 << 23).fill(1);
     const name = hidden("raised");
     const { load, compareExchange } = hidden({ load: Atomics.load, compareExchange: Atomics.compareExchange });
+    const [sleeping, raised, started] = [0, 32, 64];
+    const rounds = Math.ceil(20000 * scale);
     const failures: number[] = [];
-    for (let way = 0; way < 6; way++) {
-      const rounds = Math.ceil(20000 * scale);
-      const flags = [0, 1].map(() => Array.from({ length: 16 }, () => new Flag())[8]);
-      const arrived = new Int32Array(new SharedArrayBuffer(256));
-      const [first, second] = onThreads(2, index => {
-        const own = flags[index];
-        const other: any = flags[1 - index];
-        const seen = new Int32Array(rounds);
+    for (let way = 0; way < 9; way++) {
+      const words = new Int32Array(new SharedArrayBuffer(512));
+      const seenBySleeper = new Int32Array(rounds);
+      const seenByWaker = new Int32Array(rounds).fill(rounds);
+      // This thread owns it, so its lock is no fence here.
+      const flag: any = new Flag();
+      const waker = new Thread(() => {
+        Atomics.store(words, started, 1);
         for (let round = 1; round < rounds; round++) {
-          if (round % 1000 === 1) {
-            Atomics.store(arrived, index * 32, round);
-            waitFor(arrived, (1 - index) * 32, round);
-          }
-          for (let i = 0; i < 8; i++)
-            far[Math.imul(((way * rounds + round) * 2 + index) * 8 + i, 0x9e3779b1) >>> 9] = 1;
-          own.raised = round;
-          if (way === 0) seen[round] = Atomics.load(other, "raised");
-          else if (way === 1) seen[round] = Atomics.compareExchange(other, "raised", -1, 0);
-          else if (way === 2) seen[round] = Atomics.load(other, name);
-          else if (way === 3) seen[round] = Atomics.compareExchange(other, name, -1, 0);
-          else if (way === 4) seen[round] = load(other, name);
-          else seen[round] = compareExchange(other, name, -1, 0);
+          if (way === 6) Atomics.store(words, raised, round);
+          else Atomics.store(flag, "raised", round);
+          seenByWaker[round] = Atomics.load(words, sleeping);
+          waitFor(words, sleeping, round);
         }
-        return seen;
       });
-      // In the round whose store the first thread has missed, the second has seen the first's.
-      failures.push(first.filter((value, round) => value + 1 < rounds && second[value + 1] < round).length);
+      waitFor(words, started, 1);
+      for (let round = 1; round < rounds; round++) {
+        let seen = flag.raised;
+        for (let i = 0; i < 8; i++) far[Math.imul((way * rounds + round) * 8 + i + seen, 0x9e3779b1) >>> 9] = 1;
+        words[sleeping] = round;
+        if (way === 0) seen = Atomics.load(flag, "raised");
+        else if (way === 1) seen = Atomics.compareExchange(flag, "raised", -1, 0);
+        else if (way === 2) seen = Atomics.load(flag, name);
+        else if (way === 3) seen = Atomics.compareExchange(flag, name, -1, 0);
+        else if (way === 4) seen = load(flag, name);
+        else if (way === 5) seen = compareExchange(flag, name, -1, 0);
+        else if (way === 6) seen = Atomics.load(words, raised);
+        else if (way === 7) seen = Atomics.wait(flag, "raised", seen, 0) === "timed-out" ? seen : rounds;
+        else seen = Atomics.waitAsync(flag, "raised", seen, 0).value === "timed-out" ? seen : rounds;
+        seenBySleeper[round] = seen;
+      }
+      waker.join();
+      // In the round whose flag the sleeper has missed, the waker has seen that it sleeps.
+      failures.push(seenBySleeper.filter((seen, round) => seen + 1 < rounds && seenByWaker[seen + 1] < round).length);
     }
-    same(failures.join(), "0,0,0,0,0,0");
+    same(failures.join(), "0,0,0,0,0,0,0,0,0");
   },
 };
 

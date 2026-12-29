@@ -365,8 +365,7 @@ impl<'a> PluginModules<'a> {
     pub(crate) fn read_bytes(&self, path: &[u8], default_loader: Loader) -> ModuleText {
         match self.read_from_disk_as(path, default_loader, Loader::File) {
             ModuleText::Text(bytes) if self.is_for_native_plugins(path) => {
-                let answer = self.run_before_parse(path, Loader::File, bytes);
-                answer.map_or(ModuleText::Failed, ModuleText::Text)
+                self.run_before_parse(path, Loader::File, bytes)
             }
             other => other,
         }
@@ -383,7 +382,7 @@ impl<'a> PluginModules<'a> {
         path: &[u8],
         loader: Loader,
         text: Cow<'static, [u8]>,
-    ) -> Result<Cow<'static, [u8]>, Failed> {
+    ) -> ModuleText {
         let cell = (self.native_answers).insert_ref((path.to_vec(), loader), OnceLock::new());
         let answer = cell.get_or_init(|| {
             let (module, mut log) = (self.module_name(path), Log::init());
@@ -395,9 +394,9 @@ impl<'a> PluginModules<'a> {
             answer
         });
         match answer {
-            Ok(Some(answer)) => Ok(Cow::Owned(answer.contents.clone())),
-            Ok(None) => Ok(text),
-            Err(Failed) => Err(Failed),
+            Ok(Some(answer)) => ModuleText::Text(Cow::Owned(answer.contents.clone())),
+            Ok(None) => ModuleText::Text(text),
+            Err(Failed) => ModuleText::Failed,
         }
     }
 

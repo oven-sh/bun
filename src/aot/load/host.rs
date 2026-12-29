@@ -2029,7 +2029,11 @@ impl CodeHost for LoadHost<'_> {
             true => text,
             false => self.plugins.read_file(file, told).unwrap_or(text),
         };
-        (self.plugins.run_before_parse(file, told, text)).unwrap_or_default()
+        match self.plugins.run_before_parse(file, told, text) {
+            ModuleText::Text(text) => text,
+            // The plugin's error is already recorded.
+            ModuleText::Deferred | ModuleText::Missing | ModuleText::Failed => Cow::default(),
+        }
     }
 
     fn is_read_by_plugin(&self, path: &[u8]) -> bool {

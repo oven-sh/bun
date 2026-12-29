@@ -164,6 +164,22 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       );
     }, 120_000);
 
+    test.concurrent.each([
+      "returns",
+      "calls process.exit",
+      "calls process.exit with work on the thread pool",
+      "throws",
+      "is terminated",
+    ])("external strings that are in use are finalized with a null environment when a worker %s", async how => {
+      const result = await run("worker-end.js", [how], { ...env, ADDON: addon, ...(isASAN && { Malloc: "1" }) });
+      expect({ ...result, stdout: result.stdout.replace(/^released by .*\n/gm, "") }).toEqual({
+        stdout: JSON.stringify({ onLoan: 0, withoutEnvironment: 20 }) + "\n",
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
+
     test.concurrent("a message does not keep an external string", async () => {
       const result = await run("messages.js", [], { ...env, ADDON: addon });
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });

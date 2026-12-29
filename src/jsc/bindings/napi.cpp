@@ -1470,7 +1470,11 @@ static void finalizeExternalString(Ref<NapiEnv>&& env, napi_finalize finalizeCal
     if (env->isOnJSThread()) [[likely]] {
         if (isLong)
             env->charactersOfAddons->remove(str);
-        env->doFinalizerOnJSThread(finalizeCallback, str, hint);
+        // A string in use outlives its env and dies with the VM, when no task runs any more. Its finalizer then gets a null env, as in Node.
+        if (!env->hasRunCleanupHooks())
+            env->doFinalizerOnJSThread(finalizeCallback, str, hint);
+        else if (finalizeCallback)
+            finalizeCallback(nullptr, str, hint);
         return;
     }
 

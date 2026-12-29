@@ -325,8 +325,32 @@ const deliver = (callback, reply) =>
   $prelude.soon(answered++ ? callback : ((firstCallback = callback), deliverFirst), reply);
 const listOf = (name, reply) => (typeof reply === "number" ? [name, "", "", reply] : reply);
 const ignore = () => {};
+/** All that a call keeps while it is under way. Closures would take twice the room, and there may be a million. */
+const newJob = (name, call, callback, receiver, key) => ({
+  name,
+  call,
+  callback,
+  /** A promise, or an object with "resolve" and "reject". */
+  receiver,
+  key,
+  reliefs: $prelude.hooks.reliefs,
+  directory: $sys.directoryChanges(),
+  context: undefined,
+  reply: undefined,
+});
+function endJob(job) {
+  pending--;
+  const { file } = job.call;
+  const changes = changing.size && changing.get(file);
+  if (changes && CHANGES.test(job.name) && !--changes.count) changing.delete(file);
+  $prelude.noteFileTask();
+  job.reply = listOf(job.name, job.reply);
+  job.callback(job);
+}
 /** Calls back with the reply. That is in a later turn, unless the call is prompt and needs no thread. */
-function request(name, call, callback) {
+const request = (name, call, callback) => submit(newJob(name, call, job => callback(job.reply)));
+function submit(job) {
+  const { name, call, callback } = job;
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
@@ -341,21 +365,13 @@ function request(name, call, callback) {
     (!areInline && isAmongMany() ? AMONG_MANY : 0);
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
   // The task still ends the burst.
-  if (reply && call.isPrompt) return (deliver(ignore), queueMicrotask(() => callback(reply)));
-  if (reply) return deliver(callback, reply);
-  let changes;
-  function finish(reply) {
-    pending--;
-    if (changes && !--changes.count) changing.delete(file);
-    $prelude.noteFileTask();
-    callback(listOf(name, reply));
-  }
+  if (reply && call.isPrompt) return (deliver(ignore), (job.reply = reply), queueMicrotask(() => callback(job)));
+  if (reply) return ((job.reply = reply), deliver(callback, job));
   const place = follows || use >= WAITING || file === 0 || news & AMONG_MANY ? -1 : answered;
-  // Only a thread can find a pipe in the place of a Blob's file.
-  const early = require("./loop").awaitFileJob(finish, place, name === "readPart" ? "awaitPart" : name, call);
-  if (early) return deliver(callback, listOf(name, early));
+  const early = require("./loop").awaitFileJob(job, place, endJob);
+  if (early) return ((job.reply = listOf(name, early)), deliver(callback, job));
   pending++;
-  if (CHANGES.test(name)) (changes = changing.getOrInsert(file, { count: 0 })).count++;
+  if (CHANGES.test(name)) changing.getOrInsert(file, { count: 0 }).count++;
 }
 const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 const EMFILE = -24;
@@ -378,40 +394,64 @@ const isRelative = path => path !== undefined && typeof path !== "number" && pat
 const needsDirectory = (name, { file, other }) =>
   name !== "glob" && (isRelative(file) || ((name === "cp" || name.startsWith("copy")) && !!other && isRelative(other)));
 function start(name, call, resolve, reject, key) {
-  // Its error then has the name that was tried.
-  if (key === "mkdtemp") call.a = true;
   resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
   reject = $unlessDisposed(reject);
-  let { reliefs } = $prelude.hooks;
-  const directory = $sys.directoryChanges();
-  request(name, call, function finish(reply) {
-    if (call.views) releaseViews(call);
-    const errno = reply.pop();
-    if (
-      errno === EMFILE &&
-      !call.signal?.aborted &&
-      // Its path would name another file.
-      !(directory !== $sys.directoryChanges() && needsDirectory(name, call)) &&
-      (hasRoomByNow(name, call, reply[0]) || hasHadRelief(reliefs))
-    ) {
-      (({ reliefs } = $prelude.hooks), request(name, call, finish));
-      return void (call.views && holdViews(call));
-    }
-    if (call.signal?.aborted) {
-      // See contentsOf.
-      if (!errno && name === "readFile" && reply.length > 1) $sys.closeDescriptor(reply[1]);
-      return reject(abortError(call.signal));
-    }
-    if (errno) return reject(errorOf(errno, reply, call, key));
-    let value;
-    try {
-      value = call.convert(reply);
-    } catch (error) {
-      return reject(error);
-    }
-    resolve(value);
-  });
+  startJob(newJob(name, call, callHandler, { resolve, reject }, key));
+}
+function promiseOf(name, call, key) {
+  if ($unlessDisposed(ignore) !== ignore)
+    return new Promise((resolve, reject) => start(name, call, resolve, reject, key));
+  const promise = $sys.pendingPromise();
+  const job = newJob(name, call, settlePromise, promise, key);
+  try {
+    startJob(job);
+  } catch (error) {
+    // Its reply may still come.
+    ((job.receiver = undefined), $prelude.rejectPromise(promise, error));
+  }
+  return promise;
+}
+function startJob(job) {
+  const { call } = job;
+  // Its error then has the name that was tried.
+  if (job.key === "mkdtemp") call.a = true;
+  submit(job);
   if (call.views) holdViews(call);
+}
+const callResolve = ({ resolve }, value) => resolve(value);
+const callReject = ({ reject }, error) => reject(error);
+const callHandler = job => settle(job, callResolve, callReject);
+const resolvePromise = (promise, x) => promise && ($sys.tryFulfill(promise, x) || $prelude.resolvePromise(promise, x));
+const rejectPromise = (promise, error) => promise && $prelude.rejectPromise(promise, error);
+const settlePromise = job => settle(job, resolvePromise, rejectPromise);
+function settle(job, resolve, reject) {
+  const { name, call, receiver, key, reply } = job;
+  job.reply = undefined;
+  if (call.views) releaseViews(call);
+  const errno = reply.pop();
+  if (
+    errno === EMFILE &&
+    !call.signal?.aborted &&
+    // Its path would name another file.
+    !(job.directory !== $sys.directoryChanges() && needsDirectory(name, call)) &&
+    (hasRoomByNow(name, call, reply[0]) || hasHadRelief(job.reliefs))
+  ) {
+    ((job.reliefs = $prelude.hooks.reliefs), submit(job));
+    return void (call.views && holdViews(call));
+  }
+  if (call.signal?.aborted) {
+    // See contentsOf.
+    if (!errno && name === "readFile" && reply.length > 1) $sys.closeDescriptor(reply[1]);
+    return reject(receiver, abortError(call.signal));
+  }
+  if (errno) return reject(receiver, errorOf(errno, reply, call, key));
+  let value;
+  try {
+    value = call.convert(reply);
+  } catch (error) {
+    return reject(receiver, error);
+  }
+  resolve(receiver, value);
 }
 /** Whether reading it as options may call the program. */
 function mayHaveGetters(o) {
@@ -447,9 +487,7 @@ for (const key of Object.keys(OPERATIONS)) {
       );
     if (!call) return realBinding()[key](...args);
     if (key === "open") call.convert = forFileHandle;
-    return call.signal?.aborted
-      ? Promise.reject(abortError(call.signal))
-      : new Promise((resolve, reject) => start(name, call, resolve, reject, key));
+    return call.signal?.aborted ? Promise.reject(abortError(call.signal)) : promiseOf(name, call, key);
   };
   binding[`${key}Cb`] = (callback, ...args) => {
     const call = parsed(parse, args);

@@ -704,6 +704,45 @@ struct Finished {
     // If a server has read one that is not small.
     size_t sizeOfFile = 0;
 };
+// A program may ask for a call on each of a million files. Behind so many jobs, those that wait and those that have finished take less room.
+constexpr size_t maxWholeJobs = 1024;
+// The results of the jobs that have finished behind one, in that order.
+struct Followers {
+    struct Result {
+        double id;
+        Value value;
+        size_t sizeOfFile;
+        unsigned function;
+        bool isPaced;
+        // Of its numbers, if the value is a list that has nothing else.
+        uint8_t count = 0;
+    };
+    std::deque<Result> results;
+    std::deque<double> numbers;
+
+    void add(Result result)
+    {
+        if (auto* list = std::get_if<List>(&result.value.held)) {
+            if (list->size() < 256 && std::ranges::all_of(*list, [](auto& x) { return std::holds_alternative<double>(x.held); })) {
+                for (auto& x : std::exchange(*list, {}))
+                    numbers.push_back(std::get<double>(x.held)), result.count++;
+            } else if (list->size() < list->capacity() / 2) {
+                // Without exceptions, shrink_to_fit does nothing.
+                *list = List(std::move_iterator(list->begin()), std::move_iterator(list->end()));
+            }
+        }
+        results.push_back(std::move(result));
+    }
+    Result take()
+    {
+        Result result = std::move(results.front());
+        if (results.pop_front(); result.count) {
+            result.value = List(numbers.begin(), numbers.begin() + result.count);
+            numbers.erase(numbers.begin(), numbers.begin() + result.count);
+        }
+        return result;
+    }
+};
 // Its id, the number of a function, and the arguments.
 struct Job : std::vector<Argument> {
     using vector::vector;
@@ -726,6 +765,7 @@ struct Job : std::vector<Argument> {
     bool isPlain = false;
     String copies[2];
     Finished finished;
+    std::unique_ptr<Followers> followers;
     Arguments call() const { return Arguments(*this).subspan(2); }
 };
 static thread_local Job* jobOfThread;
@@ -760,6 +800,91 @@ static bool areRelated(const Job& a, const Job& b)
 
 static bool isFileJob(Arguments job) { return nameOf(job[1].as<unsigned>()) == "fileJob"; }
 static bool isRead(const Job& job) { return job.isPaced ? !job.isChange : isFileJob(job) && !isChange(job.call()); }
+
+// The rest of a long queue, which only has calls on files. While it has any, the queue is not empty.
+struct Overflow {
+    // The arguments are an id, a function, a name, two operands and some numbers.
+    static constexpr size_t firstNumber = 5, maxNumbers = 8;
+    struct Call {
+        using Operand = std::variant<double, StringView, Bytes>;
+        double id;
+        StringView name;
+        Operand operands[2] {};
+        MonotonicTime askedAt;
+        unsigned function;
+        uint8_t size;
+        // A bit for each number that is not 0.
+        uint8_t hasNumber = 0;
+        bool isOfServer : 1, isPaced : 1, isChange : 1, isPlain : 1;
+    };
+    std::deque<Call> calls;
+    // Of those that have any, in the same order.
+    std::deque<double> numbers;
+    std::deque<String> copies;
+    size_t changes = 0;
+
+    // Moves the jobs behind the queue.
+    void add(std::list<Job>& queue, std::list<Job>& jobs)
+    {
+        if (calls.empty() && queue.size() + jobs.size() <= maxWholeJobs)
+            queue.splice(queue.end(), jobs);
+        while (!jobs.empty()) {
+            auto& job = jobs.front();
+            bool fits = job.size() >= firstNumber && job.size() <= firstNumber + maxNumbers && (job.isPlain || isFileJob(job));
+            if (fits && (!calls.empty() || queue.size() >= maxWholeJobs))
+                pack(job), jobs.pop_front();
+            else
+                queue.splice(queue.end(), jobs, jobs.begin());
+        }
+    }
+    void pack(Job& job)
+    {
+        auto& call = calls.emplace_back(Call { .id = job[0].number, .name = job[2].text, .askedAt = job.askedAt, .function = job[1].as<unsigned>(), .size = static_cast<uint8_t>(job.size()), .isOfServer = job.isOfServer, .isPaced = job.isPaced, .isChange = job.isChange, .isPlain = job.isPlain });
+        for (unsigned n : { 0, 1 }) {
+            if (auto& given = job[3 + n]; !given.text.isNull())
+                call.operands[n] = given.text;
+            else
+                call.operands[n] = given.bytes.data() ? Call::Operand(std::in_place_type<Bytes>, given.bytes) : given.number;
+            if (job.isPlain)
+                copies.push_back(std::move(job.copies[n]));
+        }
+        for (size_t n = firstNumber; n < job.size(); n++) {
+            if (std::bit_cast<uint64_t>(job[n].number))
+                numbers.push_back(job[n].number), call.hasNumber |= 1 << (n - firstNumber);
+        }
+        changes += job.isChange;
+    }
+    void refill(std::list<Job>& queue, size_t most)
+    {
+        for (; !calls.empty() && queue.size() < most; calls.pop_front()) {
+            auto& call = calls.front();
+            auto& job = queue.emplace_back(call.size);
+            job[0].number = call.id, job[1].number = call.function, job[2].text = call.name;
+            for (unsigned n : { 0, 1 }) {
+                if (auto* text = std::get_if<StringView>(&call.operands[n]))
+                    job[3 + n].text = *text;
+                else if (auto* bytes = std::get_if<Bytes>(&call.operands[n]))
+                    job[3 + n].bytes = *bytes;
+                else
+                    job[3 + n].number = std::get<double>(call.operands[n]);
+                if (call.isPlain)
+                    job.copies[n] = std::move(copies.front()), copies.pop_front();
+            }
+            for (size_t n = firstNumber; n < job.size(); n++) {
+                if (call.hasNumber >> (n - firstNumber) & 1)
+                    job[n].number = numbers.front(), numbers.pop_front();
+            }
+            job.askedAt = call.askedAt, job.isOfServer = call.isOfServer, job.isPaced = call.isPaced, job.isPlain = call.isPlain;
+            changes -= job.isChange = call.isChange;
+        }
+    }
+};
+// With the lock of the pool.
+static Overflow& overflow()
+{
+    static NeverDestroyed<Overflow> overflow;
+    return overflow;
+}
 
 // The calls at the front of the queue that change nothing. They may wait for seconds, until the loop has room for their results.
 // In Bun they would be over by then. So a change goes ahead of them, or has them made at once if they would see it.
@@ -871,6 +996,7 @@ struct Wish {
     std::atomic<uint32_t> isAnswered = 0;
 };
 
+// To make it must not call malloc, as a deque would, since that may ask for it. See renewCreditOfThread.
 struct Pool {
     // It spins briefly. A loop that sleeps for the lock loses the time of many small jobs.
     Pool() { *lock.native_handle() = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP; }
@@ -893,6 +1019,8 @@ struct Pool {
     std::list<Job> finished, taken;
     // Likewise for takePlainJob, which waits for the number to be 1.
     std::list<Job> finishedPlain, takenPlain;
+    // It takes more before it has gone through the others.
+    bool hasTakenMany = false;
     std::atomic<uint32_t> hasPlain = 0;
     // Or else this is called once. See expectPlainJob.
     std::atomic<void (*)()> tellEngine = nullptr;
@@ -927,7 +1055,7 @@ static void emptyInbox()
     auto& pace = pool().pace;
     std::unique_lock locker(pace.inbox.lock);
     if (pace.inbox.isOpen = pace.hasStandby; !pace.inbox.jobs.empty())
-        pool().waiting.splice(pool().waiting.end(), pace.inbox.jobs), pace.lastUse = MonotonicTime::now();
+        overflow().add(pool().waiting, pace.inbox.jobs), pace.lastUse = MonotonicTime::now();
 }
 static int jobSignal()
 {
@@ -1060,7 +1188,7 @@ static void noteResult(Job& job, Value&& value)
     job.finished.result = { job[0].number, Value(), job[1].number };
     job.finished.result[1] = std::move(value);
 }
-// With the lock. Returns whether the loop has to be told.
+// With the lock. Returns whether the loop has to be told. The job may be gone.
 static bool addFinished(Job& job)
 {
     auto& list = job.isPlain ? pool().finishedPlain : pool().finished;
@@ -1070,7 +1198,13 @@ static bool addFinished(Job& job)
     pool().bytesAhead += job.finished.sizeOfFile;
     if (job.isPlain)
         pool().hasPlain = 1;
-    return list.size() == 1;
+    if (list.size() <= (job.isPlain && pool().hasTakenMany ? 1 : maxWholeJobs))
+        return list.size() == 1;
+    auto& followers = std::prev(job.place)->followers;
+    if (!followers)
+        followers = std::make_unique<Followers>();
+    followers->add({ job[0].number, std::move(job.finished.result[1]), job.finished.sizeOfFile, job[1].as<unsigned>(), job.isPaced });
+    return list.pop_back(), false;
 }
 static void tellLoop(bool isPlain)
 {
@@ -1084,6 +1218,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
 {
     auto place = pool().waiting.begin();
     pool().running.splice(pool().running.end(), pool().waiting, place);
+    overflow().refill(pool().waiting, maxWholeJobs);
     auto& job = *place;
     auto& pace = pool().pace;
     bool isPaced = job.isPaced, isHeld = !isPaced && job.isInBacklog;
@@ -1141,6 +1276,7 @@ static bool findsUrgentJob(bool alsoOfServers)
     auto& backlog = pool().pace.backlog;
     if (!isRead(queue.front()))
         return true;
+    overflow().refill(queue, SIZE_MAX);
     auto next = backlog.extend(queue, alsoOfServers);
     if (next == queue.end())
         return backlog.wouldSee(backlog.wanted);
@@ -1155,7 +1291,7 @@ void finishReadsBefore(Arguments call)
     auto& pace = pool().pace;
     std::unique_lock locker(pool().lock);
     if (pool().bytesAhead)
-        emptyInbox(), pace.backlog.extend(pool().waiting, pool().fillsMemory());
+        emptyInbox(), overflow().refill(pool().waiting, SIZE_MAX), pace.backlog.extend(pool().waiting, pool().fillsMemory());
     if (!(pool().bytesAhead || hasHeldReads) || !pace.backlog.wouldSee(call))
         return;
     SetForScope scope(pace.backlog.wanted, call);
@@ -1246,6 +1382,13 @@ void eachTextOfJobs(const std::function<void(const void*)>& visit)
                 visit(argument.text.rawCharacters());
         }
     }
+    for (auto& call : overflow().calls) {
+        visit(call.name.rawCharacters());
+        for (auto& operand : call.operands) {
+            if (auto* text = std::get_if<StringView>(&operand))
+                visit(text->rawCharacters());
+        }
+    }
 }
 
 bool someJobMayHave(Bytes bytes)
@@ -1255,7 +1398,7 @@ bool someJobMayHave(Bytes bytes)
         if (jobs->size() > bytes.size() / 256 || std::ranges::any_of(*jobs, [&](auto& job) { return has(job, bytes); }))
             return true;
     }
-    return false;
+    return !overflow().calls.empty();
 }
 
 static void enlistHelpers();
@@ -1283,7 +1426,7 @@ static Value addJob(std::list<Job> added)
     auto& job = added.front();
     if (auto& inbox = pool().pace.inbox; job.isPaced) {
         std::unique_lock locker(inbox.lock);
-        if (pacedJobs++; inbox.isOpen)
+        if (pacedJobs++; inbox.isOpen && inbox.jobs.size() < maxWholeJobs)
             return inbox.jobs.splice(inbox.jobs.end(), added), Value();
     }
     std::unique_lock locker(pool().lock);
@@ -1304,7 +1447,7 @@ static Value addJob(std::list<Job> added)
         noteMemoryLeft(job);
     if (pool().paused && pool().fillsMemory() && !isRead(job))
         pool().hasCaughtUp.notify_one();
-    pool().waiting.splice(place, added);
+    place == pool().waiting.end() ? overflow().add(pool().waiting, added) : pool().waiting.splice(place, added);
     findThread(locker);
     return {};
 }
@@ -1602,19 +1745,27 @@ static void finishChanges()
         // After a crash, this thread may have a lock itself.
         std::unique_lock locker(pool().lock, std::defer_lock), inner(pool().pace.inbox.lock, std::defer_lock);
         auto hasChange = [](auto& jobs) { return std::ranges::any_of(jobs, &Job::isChange); };
-        return locker.try_lock() && inner.try_lock() && !hasChange(pool().running) && !hasChange(pool().waiting) && !hasChange(pool().pace.inbox.jobs);
+        return locker.try_lock() && inner.try_lock() && !hasChange(pool().running) && !hasChange(pool().waiting) && !overflow().changes && !hasChange(pool().pace.inbox.jobs);
     };
     while (MonotonicTime::now() < end && !isDone())
         usleep(100);
 }
 
-// The last job that the loop has not waited for, until it takes the result. The calls that overlap with it are faster side by side.
-static const Job* lastUnawaited;
+// The id of the last job that the loop has not waited for, until it takes the result. The calls that overlap with it are faster side by side.
+static double lastUnawaited;
 static void dropFirst(std::list<Job>& taken)
 {
-    if (&taken.front() == lastUnawaited)
-        lastUnawaited = nullptr;
-    pacedJobs -= taken.front().isPaced, taken.pop_front();
+    auto& first = taken.front();
+    if (first[0].number == lastUnawaited)
+        lastUnawaited = 0;
+    pacedJobs -= first.isPaced;
+    if (first.followers && !first.followers->results.empty()) {
+        auto follower = first.followers->take();
+        first.resize(2), first[0].number = follower.id, first[1].number = follower.function, first.isPaced = follower.isPaced, first.isOfServer = false;
+        noteResult(first, std::move(follower.value)), first.finished.sizeOfFile = follower.sizeOfFile;
+        return;
+    }
+    taken.pop_front();
     // Other cores have written all of this. Each step needs the one that has been fetched the last time.
     auto fetch = [](auto items) {
         for (size_t at = 0; at < std::min<size_t>(items.size_bytes() + 63, 1024); at += 64)
@@ -1661,7 +1812,7 @@ static Value awaitOrAdd(std::list<Job> added, int place)
     }
     if (job->isChange && !lastChange.exchange(now))
         Bun__atexit(beforeExit = finishChanges);
-    lastUnawaited = job, overlapsUntil = now + 10 * patience;
+    lastUnawaited = job->front().number, overlapsUntil = now + 10 * patience;
     if (added.empty())
         return {};
     return job->isPaced = true, addJob(std::move(added));
@@ -1701,6 +1852,7 @@ static Value takePlainJob(double timeout)
     if (timeout >= 0 && pool().hasPlain) {
         std::unique_lock locker(pool().lock);
         taken.splice(taken.end(), pool().finishedPlain), pool().hasPlain = 0;
+        pool().hasTakenMany = taken.size() > maxWholeJobs;
     }
     if (grantWishes(); taken.empty())
         return {};

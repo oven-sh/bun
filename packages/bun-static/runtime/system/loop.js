@@ -360,22 +360,30 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
   return serve(event, round);
 });
 
+/** One that is for a call on a file is that of files.js, which has no list of its arguments and needs no closure. */
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number)[1]);
+/** Only a thread can find a pipe in the place of a Blob's file. */
+const nameOnThread = ({ name }) => (name === "readPart" ? "awaitPart" : name);
+const argumentsOf = job => job.args ?? [nameOnThread(job), job.call.file, job.call.other];
+let endFileJob;
+const endWithFile = job => ((job.reply = $sys.takeFile(job.reply)[1]), endFileJob(job));
 /** Returns whether any had finished. A task leaves the signal to the next poll. */
 function takeJobs(isOfPoll, isOfTask = false) {
   const before = jobs.size;
   try {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(!isOfTask); done; done = jobs.size && $sys.takeJob(false)) {
-      const { callback, context, peek } = jobs.get(done[0]);
-      const task = done.length > 2 ? callback : withFile(callback);
-      $sys.setContext(context);
-      if (isOfTask) $prelude.post(task, done[1]);
-      else isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]);
+      const job = jobs.get(done[0]);
+      let [task, value] = [job.callback, done[1]];
+      if (!job.args) [job.reply, task, value] = [value, done.length > 2 ? endFileJob : endWithFile, job];
+      else if (done.length <= 2) task = withFile(task);
+      $sys.setContext(job.context);
+      if (isOfTask) $prelude.post(task, value);
+      else isOfPoll ? $prelude.afterPoll(task, value) : $prelude.soon(task, value);
       (jobs.delete(done[0]), $prelude.hold(-1));
-      peek?.(done[1]);
+      job.peek?.(done[1]);
     }
   } catch (error) {
     // No signal would come for the rest.
@@ -394,7 +402,8 @@ $prelude.hooks.someJobHas = (test, most) => {
   if (jobs.size > most) return true;
   const passes = x => (!$prelude.isTypedArray(x) && Array.isArray(x) ? x.some(test) : test(x));
   let found = false;
-  jobs.forEach(({ args }) => {
+  jobs.forEach(job => {
+    const args = argumentsOf(job);
     for (let n = 0; n < args.length; n++) found ||= passes(args[n]);
   });
   return found;
@@ -418,19 +427,25 @@ function endWholeTurn() {
   ((turnTask = undefined), task(Math.min(pass - firstPass + 1, MAX_TURNS + 2)));
 }
 /** Returns its id, unless it has failed. */
-function addJob(callback, args) {
-  if (!jobWatch && !watchJobs()) return void $prelude.soon(callback, -24);
-  jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
+function addJob(job) {
+  if (!jobWatch && !watchJobs()) return;
+  job.context = $sys.context();
+  jobs.set(++jobCount, job);
   return ($prelude.hold(1), jobCount);
 }
+const EMFILE = -24;
 /** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
 function inThread(callback, native, ...args) {
-  if (addJob(callback, args)) $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
+  if (!addJob({ callback, args, context: undefined, peek: undefined })) $prelude.soon(callback, EMFILE);
+  else $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
-/** The same for a call on a file. If its reply comes soon, this returns that and does not call back. See awaitOrAdd in StaticLoop.cpp. */
-function awaitFileJob(callback, place, name, { file, other, a, b, c, d }) {
-  const id = addJob(callback, [name, file, other]);
-  const reply = id && $sys.awaitJob(place, id, $sys.fileJob, name, file, other, a, b, c, d);
+/** The same for a call on a file. All of them have one callback, which gets the job. If its reply comes soon, this returns that and does not call back. See awaitOrAdd in StaticLoop.cpp. */
+function awaitFileJob(job, place, end) {
+  endFileJob = end;
+  const { file, other, a, b, c, d } = job.call;
+  const id = addJob(job);
+  if (!id) return void ((job.reply = EMFILE), $prelude.soon(end, job));
+  const reply = $sys.awaitJob(place, id, $sys.fileJob, nameOnThread(job), file, other, a, b, c, d);
   if (reply) (jobs.delete(id), $prelude.hold(-1));
   return reply;
 }
@@ -438,7 +453,7 @@ const countOfJobs = () => jobs.size;
 /** The test gets the list of each one's arguments. */
 function someJob(test) {
   let found = false;
-  if (jobs.size) jobs.forEach(({ args }) => void (found ||= test(args)));
+  if (jobs.size) jobs.forEach(job => void (found ||= test(argumentsOf(job))));
   return found;
 }
 /** The function gets the result as soon as it is taken, and so must not run any code of the program. */

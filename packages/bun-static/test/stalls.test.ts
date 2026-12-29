@@ -167,6 +167,21 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([await many(), "ahead"])).toEqual(printed("100000000 true"));
   });
 
+  let builtCrowd: Promise<string> | undefined;
+  const crowd = () => (builtCrowd ??= build("crowd.mjs", flags));
+
+  test("each call of a long queue has its own arguments and result", async () => {
+    for (const name of ["queued", "free"])
+      for (const cmd of [[bunExe(), sourceOf("crowd.mjs")], [await crowd()]])
+        expect(await run([...WITH_PIPE, ...cmd, name])).toEqual(printed("12000"));
+  });
+
+  test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("and takes little memory", async () => {
+    const { stdout, ...rest } = await run([...WITH_PIPE, await crowd(), "bytes"]);
+    expect(+stdout).toBeWithin(1, 900);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(!hasCache)("what the kernel has in memory takes no thread", async () => {
     expect(await run([await many(), "threads"])).toEqual(printed("1000 false true"));
   });

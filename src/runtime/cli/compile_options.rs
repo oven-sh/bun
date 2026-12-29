@@ -34,6 +34,7 @@ const COMPILE_AOT_KEYS: &[&str] = &[
     "aotHarden",
     "aotOrder",
     "aotRecordOrder",
+    "aotSmallWasm",
     "explain",
     "functionSource",
     "inspector",
@@ -135,6 +136,7 @@ const DEVELOPER_FLAGS: &[(&str, &str, Form)] = &[
     developer_flag!("out", Form::One),
     developer_flag!("order", Form::Lists),
     developer_flag!("record-order", Form::Flag),
+    developer_flag!("small-wasm", Form::Flag),
     developer_flag!("symbols", Form::Flag),
     ("no-builtin-modules", "--no-builtin-modules", Form::Flag),
 ];
@@ -164,6 +166,7 @@ const BUILD_FLAGS: FlagGroup = FlagGroup {
         "--aot-huge-heap",
         "--aot-order",
         "--aot-record-order",
+        "--aot-small-wasm",
     ],
     other_commands: "bun run and bun test",
     other_params: AUTO_PARAMS,
@@ -356,6 +359,7 @@ fn write_spelling(option: OptionName, origin: RequestOrigin, out: &mut Vec<u8>) 
         (Name::Developer("out"), BuildApi) => "compile.aotOut",
         (Name::Developer("order"), BuildApi) => "compile.aotOrder",
         (Name::Developer("record-order"), BuildApi) => "compile.aotRecordOrder",
+        (Name::Developer("small-wasm"), BuildApi) => "compile.aotSmallWasm",
         (Name::Developer(key), _) => developer_flag_name(key),
     };
     out.extend_from_slice(spelling.as_bytes());
@@ -829,6 +833,7 @@ pub(crate) fn apply_developer_word<'a>(
             })?;
         }
         "record-order" => options.records_order = true,
+        "small-wasm" => options.keeps_one_wasm_copy = true,
         // The other words of --aot-testing are the engine's.
         "testing" if text == b"NoExecutable" => options.writes_no_executable = true,
         "testing" if text == b"FirstTexts" => options.takes_first_texts = true,

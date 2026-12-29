@@ -544,6 +544,7 @@ pub(crate) mod js_bundler {
         out: Vec<Vec<u8>>,
         order: Vec<Vec<u8>>,
         record_order: Vec<Vec<u8>>,
+        small_wasm: Vec<Vec<u8>>,
         omits_function_source: bool,
         output: CompiledOutput,
         obfuscates: bool,
@@ -627,6 +628,9 @@ pub(crate) mod js_bundler {
             if compile.get_boolean_loose(global_this, "aotRecordOrder")? == Some(true) {
                 self.record_order.push(Vec::new());
             }
+            if compile.get_boolean_loose(global_this, "aotSmallWasm")? == Some(true) {
+                self.small_wasm.push(Vec::new());
+            }
             Ok(())
         }
 
@@ -703,6 +707,7 @@ pub(crate) mod js_bundler {
                     .chain(with_key("out", &self.out))
                     .chain(with_key("order", &self.order))
                     .chain(with_key("record-order", &self.record_order))
+                    .chain(with_key("small-wasm", &self.small_wasm))
                     .collect(),
                 is_cross_compile: !compile.compile_target.is_this_bun(),
                 exec_argv: &compile.exec_argv.list,

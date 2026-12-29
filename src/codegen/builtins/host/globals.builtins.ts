@@ -832,6 +832,7 @@ const bundlerOptionNames = [
   "aotOrder",
   "aotOut",
   "aotRecordOrder",
+  "aotSmallWasm",
   "aotTesting",
   "asset",
   "assets",

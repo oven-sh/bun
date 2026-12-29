@@ -779,6 +779,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--aot-record-order               With --aot: build an executable that writes an order file when it runs (BUN_AOT_ORDER_OUT)"
         ),
+        parse_param!(
+            "--aot-small-wasm                 With --aot: keep one copy of each WebAssembly function, the one that checks every access. Makes the executable smaller and WebAssembly slower"
+        ),
         parse_param!("--aot-stored-strings <STR>"),
         parse_param!("--aot-stored-strings-json <STR>"),
         parse_param!("--aot-symbols"),

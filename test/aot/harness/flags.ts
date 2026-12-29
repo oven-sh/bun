@@ -5,6 +5,7 @@ export const buildFlags = {
   ownChecks: "--aot-check=Validate",
   withoutExecutable: "--aot-testing=NoExecutable",
   hugeHeap: "--aot-huge-heap",
+  smallWasm: "--aot-small-wasm",
   trim: "--trim",
   obfuscate: "--obfuscate",
   withoutFunctionSource: "--no-compile-function-source",

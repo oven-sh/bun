@@ -537,7 +537,7 @@ describe("dns", () => {
     });
 
     /** Runs `script` with `answers` behind the socket: the one line of JSON it prints, and the requests it made. */
-    async function exchange(answers: Answers, script: string) {
+    async function exchange(answers: Answers, script: string, ...flags: string[]) {
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
@@ -545,6 +545,7 @@ describe("dns", () => {
           join(String(dir), `${sockets++}.sock`),
           JSON.stringify(answers),
           script,
+          ...flags,
         ],
         env: { ...bunEnv, DYLD_INSERT_LIBRARIES: join(String(dir), "redirect.dylib"), NO_PROXY: "*", no_proxy: "*" },
         stdout: "pipe",
@@ -707,6 +708,88 @@ describe("dns", () => {
       expect(await exchange({}, script)).toMatchObject({
         printed: { code: "DNS_ENOTFOUND", loopActive: false },
         exitCode: 0,
+      });
+    });
+
+    describe.concurrent("with threads", () => {
+      const withThreads = (answers: Answers, script: string) => exchange(answers, script, "--useJSThreads");
+      const onThread = (script: string) => `await new Thread(async () => { ${script} }).asyncJoin();`;
+      const defineConnect = `
+        using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const { port } = server;
+        const connect = hostname =>
+          Bun.connect({ hostname, port, socket: { data() {} } }).then(socket => (socket.end(), "reached"), e => e.code);
+      `;
+      const names = ["first.test", "second.test"];
+      const loopback = Object.fromEntries(names.map(name => [`${name} 1`, [a(127, 0, 0, 1)]]));
+      const oneLookupOfEach = names.flatMap(name => queries(name, baseFlags | suppressUnusable));
+
+      test("lookup() on a Thread gives what it does without threads", async () => {
+        const script = lookup("host.corp.example");
+        expect(await withThreads(both, onThread(script))).toEqual(await exchange(both, script));
+      });
+
+      test.each([
+        ["lookup() on a Thread", onThread(lookup("host.corp.example")), "DNS_ENOTFOUND"],
+        ["a connect", `${defineConnect} console.log(JSON.stringify(await connect("host.corp.example")))`, "ENOTFOUND"],
+      ])("%s asks once more without SuppressUnusable", async (_, script, printed) => {
+        expect(await withThreads({}, script)).toEqual({
+          printed,
+          requests: [
+            ...queries("host.corp.example", baseFlags | suppressUnusable),
+            ...queries("host.corp.example", baseFlags),
+          ],
+          exitCode: 0,
+        });
+      });
+
+      test("lookup() on a Thread does not wait for a silent family for long", async () => {
+        const answers = { ...loopback, "first.test 28": [aaaa(0xfd00, 1, { after: "never" })] };
+        expect(await withThreads(answers, onThread(lookup("first.test")))).toEqual({
+          printed: [{ address: "127.0.0.1", family: 4, ttl: 60 }],
+          requests: queries("first.test", baseFlags | suppressUnusable),
+          exitCode: 0,
+        });
+      });
+
+      test("an address is not sent as a name", async () => {
+        const script = onThread(`Bun.dns.prefetch("127.0.0.2"); ${lookup("127.0.0.1", { family: 4 })}`);
+        const { printed, requests, exitCode } = await withThreads({}, script);
+        expect(printed).toMatchObject([{ address: "127.0.0.1" }]);
+        expect(requests.filter(({ name }) => name?.startsWith("127."))).toEqual([]);
+        expect(exitCode).toBe(0);
+      });
+
+      test("Threads connect one after another", async () => {
+        const script = `${defineConnect}
+          const results = [];
+          for (const name of ${JSON.stringify(names)}) results.push(await new Thread(connect, name).asyncJoin());
+          console.log(JSON.stringify(results));
+        `;
+        expect(await withThreads(loopback, script)).toEqual({
+          printed: ["reached", "reached"],
+          requests: oneLookupOfEach,
+          exitCode: 0,
+        });
+      });
+
+      test("a Thread connects to a name that a blocked thread is looking up", async () => {
+        const script = `${defineConnect}
+          function connectOnBoth(name) {
+            const own = connect(name), state = { isDone: 0 };
+            const wake = () => (Atomics.store(state, "isDone", 1), Atomics.notify(state, "isDone"));
+            const other = new Thread(() => connect(name).finally(wake));
+            Atomics.wait(state, "isDone", 0);
+            return Promise.all([own, other.asyncJoin()]);
+          }
+          const onMain = await connectOnBoth("first.test");
+          console.log(JSON.stringify([...onMain, ...(await new Thread(connectOnBoth, "second.test").asyncJoin())]));
+        `;
+        expect(await withThreads(loopback, script)).toEqual({
+          printed: ["reached", "reached", "reached", "reached"],
+          requests: oneLookupOfEach,
+          exitCode: 0,
+        });
       });
     });
   });

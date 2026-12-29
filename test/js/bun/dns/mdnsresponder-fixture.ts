@@ -1,6 +1,6 @@
 // A scripted stand-in for mDNSResponder. libsystem_dnssd connects to $DNSSD_UDS_PATH when it is set.
 //
-//   bun mdnsresponder-fixture.ts <socket path> <answers JSON> <client script>
+//   bun mdnsresponder-fixture.ts <socket path> <answers JSON> <client script> [flags of the client]
 //
 // Runs the client script in a child Bun, answers its queries from `answers`, and after the client has
 // gone prints every request it made as one line of JSON. The client's own stdout comes first.
@@ -22,7 +22,7 @@ export type Answer = {
 /** Keyed by `${name} ${rrtype}`. A query with no entry gets kDNSServiceErr_NoSuchRecord. */
 export type Answers = Record<string, Answer[]>;
 
-const [socketPath, answersJSON, clientScript] = process.argv.slice(2);
+const [socketPath, answersJSON, clientScript, ...clientFlags] = process.argv.slice(2);
 const answers: Answers = JSON.parse(answersJSON);
 
 const { symbols: libc } = dlopen("libSystem.B.dylib", {
@@ -175,7 +175,7 @@ function handle(conn: number, header: Buffer, data: Buffer, errorFds: number[]) 
 
 const listener = listenOn(socketPath);
 const client = Bun.spawn({
-  cmd: [process.execPath, "-e", clientScript],
+  cmd: [process.execPath, ...clientFlags, "-e", clientScript],
   env: { ...process.env, DNSSD_UDS_PATH: socketPath },
   stdio: ["ignore", "inherit", "inherit", "pipe"],
 });

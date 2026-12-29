@@ -584,7 +584,7 @@ function bytesOfReply(count) {
   }
 }
 /**
- * "takeText", if any, may get the file as UTF-8, or with "isBlob" if it is ASCII. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
+ * "takeText", if any, may get the file as UTF-8, which with "isBlob" has no byte order mark. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
  * A huge file is never outside the heap, so that takes a second job unless the caches have its size.
  */
 function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
@@ -610,13 +610,15 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
   const readLarge = size => {
     if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
-    let blank = takeText && !isBlob && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
+    let blank = takeText && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
     if (takeText && blank !== undefined)
       return onThread("fill", path, textOnly(blank), 0, 0, fail, () => {
         const filled = textOnly(blank);
         blank = undefined;
         const text = $c_sys_filled_text(filled, $c_native_take_number(0) | 0);
-        text === undefined ? readAgain() : takeText(text);
+        // A Blob drops the byte order mark of UTF-8. That of UTF-16 has been replaced.
+        if (text === undefined || (isBlob && text.charCodeAt(0) === 0xfffd)) readAgain();
+        else takeText(isBlob && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
       });
     if (size > HUGE) needRoomForBytes(size);
     const bytes = $typed("Buffer", size >>> 0);

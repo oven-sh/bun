@@ -182,6 +182,11 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(rest).toEqual({ stderr: "", exitCode: 0 });
   });
 
+  test("the text of a large Blob has no byte order mark", async () => {
+    const expected = await run([bunExe(), sourceOf("marks.mjs")]);
+    expect(await run([await build("marks.mjs", flags)])).toEqual({ ...expected, exitCode: 0 });
+  });
+
   test.skipIf(!hasCache)("what the kernel has in memory takes no thread", async () => {
     expect(await run([await many(), "threads"])).toEqual(printed("1000 false true"));
   });

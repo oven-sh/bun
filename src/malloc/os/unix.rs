@@ -791,7 +791,20 @@ pub(crate) fn spawn_scavenger() -> bool {
             libc::sigdelset(blocked.as_mut_ptr(), fault);
         }
         libc::pthread_sigmask(libc::SIG_SETMASK, blocked.as_ptr(), old.as_mut_ptr());
-        let error = libc::pthread_create(thread.as_mut_ptr(), ptr::null(), main, ptr::null_mut());
+        let mut create = |attributes| {
+            libc::pthread_create(thread.as_mut_ptr(), attributes, main, ptr::null_mut())
+        };
+        let mut attributes = MaybeUninit::uninit();
+        let attributes = attributes.as_mut_ptr();
+        let is_limited = crate::gate::ON_FAILURE.get().is_some();
+        let error = if is_limited && libc::pthread_attr_init(attributes) == 0 {
+            libc::pthread_attr_setstacksize(attributes, 512 << 10);
+            let error = create(attributes.cast_const());
+            libc::pthread_attr_destroy(attributes);
+            error
+        } else {
+            create(ptr::null())
+        };
         libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
         error == 0
     }

@@ -43,6 +43,7 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
       test(title, async () => expect(await within(cwd, limit, megabytes, name)).toEqual(prints(...results)));
 
     check("strings stay in the heap if they cannot be evicted", "shelved", [0, 1]);
+    check("the threads for a collection take little room", "threads", [true]);
     check("the engine gets what the program has dropped", "engineAfterProgram", [600, 0, 600]);
     check("a long string gets what the engine has dropped", "programAfterEngine", [600, 0, 1]);
     check("and so do small cells", "objectsAfterEngine", [600, 0, true]);

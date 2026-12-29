@@ -60,6 +60,12 @@ const cases = {
     const isShared = / rw-s .*\/dev\/zero/.test(require("node:fs").readFileSync("/proc/self/maps", "latin1"));
     return [...results, isShared, engine.isUniform()];
   },
+  threads() {
+    const mapped = () => /VmData:\s*(\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "latin1"))[1];
+    const before = mapped();
+    for (let n = 0; n < 5; n++) Bun.gc(true);
+    return new Promise(resolve => setTimeout(() => resolve([mapped() - before < 8000]), 100));
+  },
   // The strings are shelved between two jobs. The last one has the others evicted, and may not fit all the same.
   async shelved() {
     try {

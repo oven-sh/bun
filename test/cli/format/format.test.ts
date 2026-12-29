@@ -2539,6 +2539,11 @@ describe.concurrent("bun fmt", () => {
         "interface A {\n  get;\n  a(): B\n  set;\n  b(c)\n}\n",
         "interface A {\n  get\n  a(): B\n  set\n  b(c)\n}\n",
       ],
+      "block-behind-a-signature.ts": [
+        'function a();\n{\n  b;\n}\ndeclare module "c";\n{\n  d;\n}\n',
+        'function a();\n{\n  b\n}\ndeclare module "c";\n{\n  d\n}\n',
+        'function a()\n{\n  b\n}\ndeclare module "c"\n{\n  d\n}\n',
+      ],
       "ignored-property.js": [
         'class A {\n  // prettier-ignore\n  a  = 1;\n  "in"() {}\n  b = 2;\n  // prettier-ignore\n  "in"() {}\n}\n',
         'class A {\n  // prettier-ignore\n  a  = 1;\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
@@ -3148,6 +3153,10 @@ describe.concurrent("bun fmt", () => {
       ["-   *a*_b_*c*\n", "- *a*_b_*c*\n", "- _a__b__c_\n"],
       ["*b   **(a)**b c*\n", "*b **(a)**b c*\n", "*b **(a)*_b c_\n"],
       ["*b _a_*b* c*\n", "_b _a_*b* c_\n", "_b *a**b* c_\n"],
+      ["*b _*a*_ c*\n", "*b _*a*_ c*\n", "_b **a** c_\n"],
+      ["*b *_a_* c*\n", "*b *_a_* c*\n", "_b **a** c_\n"],
+      ["**a****a**\n", "**a****a**\n", "**a\\****a**\n"],
+      ["*b a__b__c c*\n", "*b a__b__c c*\n", "_b a__b_\\_c c_\n"],
       // Prettier is right about this one.
       ["**b __**a**__ c**\n", "**b ****a**** c**\n", null],
     ])("%j", async (before, after, byPrettier) => {
@@ -3155,18 +3164,6 @@ describe.concurrent("bun fmt", () => {
       const result = await format({ "a.md": before, "b.md": after }, [], { reads: ["a.md", "b.md"] });
       expect(result.files).toEqual({ "a.md": after, "b.md": after });
       expect(result.exitCode).toBe(0);
-    });
-
-    // Known issue: for these Bun prints what Prettier 3.10.3 prints, and a CommonMark parser reads that output
-    // differently. All are emphasis nested three deep, or runs of `*` and `_` that are text inside a word.
-    test.each([
-      ["**a****a**\n", "**a\\****a**\n"],
-      ["*b _*a*_ c*\n", "_b **a** c_\n"],
-      ["*b *_a_* c*\n", "_b **a** c_\n"],
-      ["*b a__b__c c*\n", "_b a__b_\\_c c_\n"],
-    ])("known issue: %j", async (before, byPrettier) => {
-      const result = await format({ "a.md": before }, [], { reads: ["a.md"] });
-      expect(result.files).toEqual({ "a.md": byPrettier });
     });
 
     describe("a file that starts with a line of four dashes", () => {
@@ -9953,6 +9950,15 @@ class E {}
       "class A { /* prettier-ignore */ a(): B; is: C }",
       "class A {\n  /* prettier-ignore */ a(): B;\n  is: C\n}",
     ],
+    [[...noSemi, "--quote-props=preserve"], 'class A { "declare"; a }', 'class A {\n  "declare"\n  a\n}'],
+    [noSemi, "function a(): B; { c }", "function a(): B;\n{\n  c\n}"],
+    [noSemi, "component A(); { b }", "component A();\n{\n  b\n}"],
+    [noSemi, "declare function a(): B; { c }", "declare function a(): B\n{\n  c\n}"],
+    [noSemi, "declare function a(): B; is(c)", "declare function a(): B;\nis(c)"],
+    [noSemi, "declare function a(): void; is(b)", "declare function a(): void\nis(b)"],
+    [flow, "opaque type A super (B extends C ? D : E) = F", "opaque type A super (B extends C ? D : E) = F;"],
+    [flow, "opaque type A super (() => B) extends C = D", "opaque type A super (() => B) extends C = D;"],
+    [flow, "opaque type A super (() => B) = C", "opaque type A super () => B = C;"],
     [flow, "x = (writeonly satisfies A).b", "x = (writeonly satisfies A).b;"],
     [noSemi, "switch (a) { case b: c = abstract; d }", "switch (a) {\n  case b:\n    c = abstract\n    d\n}"],
     [

@@ -773,17 +773,22 @@ fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
     )
 }
 
+fn is_printed_in_quotes<'a>(member: Member<'a>, f: &Formatter<'a>) -> bool {
+    member.key().is_some_and(|key| {
+        matches!(key.kind(), KeyKind::String(_))
+            && (!key_loses_quotes(key, member.as_ast_nodes(), f)
+                || f.comments().is_ignored(member.as_ast_nodes()))
+    })
+}
+
 /// True if `member` has one of `names` in quotes that aren't printed.
 pub(super) fn is_named_once_unquoted<'a>(
     member: Member<'a>,
     names: &[&[u8]],
     f: &Formatter<'a>,
 ) -> bool {
-    member.key().is_some_and(|key| {
-        matches!(key.kind(), KeyKind::String(name) if names.contains(&name.bytes()))
-            && key_loses_quotes(key, member.as_ast_nodes(), f)
-            && !f.comments().is_ignored(member.as_ast_nodes())
-    })
+    matches!(member.key().map(Key::kind), Some(KeyKind::String(name)) if names.contains(&name.bytes()))
+        && !is_printed_in_quotes(member, f)
 }
 
 impl<'a> FormatClassElementWithSemicolon<'a> {
@@ -812,11 +817,7 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
             b"is" => is_flow && last_type().is_some_and(super::flow::takes_is),
             _ => false,
         };
-        continues
-            && key.span(f.file()).start == next.span().start
-            && (matches!(key.kind(), KeyKind::Ident(_))
-                || key_loses_quotes(key, next.as_ast_nodes(), f)
-                    && !f.comments().is_ignored(next.as_ast_nodes()))
+        continues && key.span(f.file()).start == next.span().start && !is_printed_in_quotes(next, f)
     }
 
     /// Prettier prints `"get"; a() {}` as `get⏎a() {}`, which is a getter, and Flow's `declare; a` as `declare⏎a`.
@@ -826,7 +827,8 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
             && (is_named_once_unquoted(self.element, &[b"static", b"get", b"set"], f)
                 || self.next_element.is_some()
                     && f.file().is_flow()
-                    && super::flow::is_named_like_modifier(self.element, f))
+                    && super::flow::is_named_like_modifier(self.element, f)
+                    && !is_printed_in_quotes(self.element, f))
     }
 
     /// Prettier's `shouldPrintSemicolonAfterClassProperty`: true if the property `element` still needs a `;` with

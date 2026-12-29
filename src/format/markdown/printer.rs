@@ -1148,9 +1148,10 @@ impl<'a> Printer<'a, '_> {
             })
     }
 
-    /// True if a literal `*` or `_` in `sentence` touches an emphasis, or starts or ends a word in one.
+    /// True if a literal `*` or `_` in `sentence` touches an emphasis, or another one or the end of a word in it.
     fn has_marker_near_emphasis(&self, id: NodeId, sentence: &Node) -> bool {
         let has_marker = |text: &[u8]| matches!(text, [b'*' | b'_', ..] | [.., b'*' | b'_']);
+        let has_run = |word: &[u8]| word.windows(2).any(|it| matches!(it, b"**" | b"__"));
         let is_emphasis = |it: &Node| matches!(it.kind, Kind::Emphasis | Kind::Strong);
         let (siblings, tokens) = ([sentence.previous, sentence.next], self.tokens(sentence));
         // In MDX they're always escaped.
@@ -1159,7 +1160,8 @@ impl<'a> Printer<'a, '_> {
                 && (siblings.iter()).any(|it| self.node(*it).is_some_and(is_emphasis)))
                 || (!tokens.is_empty()
                     && self.has_ancestor(id, is_emphasis)
-                    && tokens.iter().any(|it| has_marker(self.str(it.value)))))
+                    && (tokens.iter().map(|it| self.str(it.value)))
+                        .any(|word| has_marker(word) || has_run(word))))
     }
 
     /// Prettier's `printSentence`
@@ -1732,6 +1734,13 @@ impl<'a> Printer<'a, '_> {
             }
             Kind::Sentence => self.print_sentence(id, node),
             Kind::Emphasis => {
+                // Prettier prints `*b *_a_* c*` as `_b **a** c_`.
+                if self.care_of_markers == Care::NotNeeded
+                    && self.parser == Parser::Markdown
+                    && self.kind(node.parent) == Some(Kind::Emphasis)
+                {
+                    self.care_of_markers = Care::MayBeNeeded;
+                }
                 let style: &'a [u8] = if self.is_autolink(node.first_child)
                     || self.keeps_marker(node)
                     || self.is_cut_from_longer_run(node)

@@ -924,10 +924,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         let base = self.s.params.len();
         let allows_function = !self.has_context(ctx::NO_ANONYMOUS_FUNCTION_TYPE);
-        if !matches!(self.token(), T::CloseParen | T::DotDotDot)
-            && !self.is_at_label()
-            && !self.is_at_pattern(Flags::empty())
-        {
+        if !matches!(self.token(), T::CloseParen | T::DotDotDot) && !self.is_at_label() {
             let first = self.start();
             let ty = self.flow_type();
             let is_function = allows_function

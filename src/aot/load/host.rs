@@ -2145,7 +2145,9 @@ impl CodeHost for LoadHost<'_> {
                 && !is_from_plugin
                 && is_all_whitespace(text);
             let is_refused_by_json_parse = is_blank_json_of_executable
-                || load.runs_tests() && loader == Loader::Json && !is_taken_by_json_parse(text);
+                || load.runs_tests()
+                    && loader == Loader::Json
+                    && !bun_core::handle_oom(is_taken_by_json_parse(text));
             let is_empty_markdown_of_executable = loader == Loader::Md
                 && !load.runs_tests()
                 && !self.input.options.aot.runs_in_place

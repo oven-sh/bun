@@ -13,7 +13,7 @@ use super::convert::{
     usage_named, usage_names, usages_to_js,
 };
 use super::settle::Fallible;
-use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
+use crate::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use crate::webcore::webidl::{for_each_in_sequence, not_a_sequence, sort_by_name, try_push};
 
 /// What a JWK is converted from.
@@ -200,7 +200,7 @@ pub(super) fn convert<'a, I: Input<'a>>(cx: &mut JsScope<'a>, value: I) -> Resul
 
 /// It makes no JavaScript value: an object inherits getters, and a string is freed as it is.
 pub(super) fn parse<'a>(cx: &mut JsScope<'a>, json: &[u8]) -> Fallible<'a, ImportedJwk> {
-    let Some(value) = Json::new(json) else {
+    let Some(value) = Json::new(json).map_err(Error::from)? else {
         return Err(Data
             .with("WrappedKey cannot be converted to a JSON object")
             .into());

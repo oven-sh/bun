@@ -2188,9 +2188,13 @@ it.concurrent("a short result does not hold the memory of a long input", async (
 });
 
 // Only ASAN can be told to refuse an allocation.
+function envWithMaxAllocation(mebibytes: number) {
+  const limit = `allocator_may_return_null=1:max_allocation_size_mb=${mebibytes}:detect_leaks=0`;
+  return { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, limit].filter(Boolean).join(":") };
+}
+
 describe.concurrent.skipIf(!isASAN)("when no allocation can exceed 4 MiB", () => {
-  const limit = "allocator_may_return_null=1:max_allocation_size_mb=4:detect_leaks=0";
-  const env = { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, limit].filter(Boolean).join(":") };
+  const env = envWithMaxAllocation(4);
 
   it("supports() answers for an operation that is longer than that in UTF-8", async () => {
     const script = `console.log(SubtleCrypto.supports(Buffer.alloc(3 << 20, 0xe9).toString("latin1"), "SHA-1"));`;
@@ -2371,6 +2375,20 @@ describe("the JSON of a wrapped JWK", () => {
   it("can be nested deeply", async () => {
     const nested = `${Buffer.alloc(100_000, "[")}${Buffer.alloc(100_000, "]")}`;
     expect(await outcome(unwrap(withMember(`"other":${nested}`)))).toMatchObject({ k: "AQID" });
+  });
+
+  it.concurrent.skipIf(!isASAN)("is refused if there is no memory for its depth", async () => {
+    const script = `
+      const { subtle } = crypto, gcm = { name: "AES-GCM", iv: new Uint8Array(12) };
+      const key = await subtle.importKey("raw", new Uint8Array(16), gcm, false, ["encrypt", "unwrapKey"]);
+      const wrapped = await subtle.encrypt(gcm, key, Buffer.alloc((4 << 20) + 1, "["));
+      await subtle.unwrapKey("jwk", wrapped, key, gcm, gcm, true, ["encrypt"]).catch(error => console.log(String(error)));
+    `;
+    expect(await runScript(script, { env: envWithMaxAllocation(6) })).toEqual({
+      stdout: "RangeError: Out of memory\n",
+      stderr: expect.stringContaining("failed to allocate 0x800000 bytes"),
+      exitCode: 0,
+    });
   });
 });
 

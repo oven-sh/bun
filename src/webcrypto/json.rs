@@ -1,5 +1,6 @@
 //! JSON that is read where it lies. A parser would leave copies of its strings in freed memory.
 
+use bun_core::AllocError;
 use bun_core::fmt::{FormatDouble, hex_digit_value, parse_f64};
 use bun_core::strings::index_of_any;
 use bun_core::text_for_json_parse::is_taken_by_json_parse;
@@ -80,8 +81,8 @@ impl JsonString {
 }
 
 impl<'j> Json<'j> {
-    pub fn new(latin1: &'j [u8]) -> Option<Self> {
-        is_taken_by_json_parse(latin1).then(|| Self(latin1.trim_ascii()))
+    pub fn new(latin1: &'j [u8]) -> Result<Option<Self>, AllocError> {
+        Ok(is_taken_by_json_parse(latin1)?.then(|| Self(latin1.trim_ascii())))
     }
 
     pub fn is_null(self) -> bool {

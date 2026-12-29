@@ -2900,6 +2900,21 @@ describe.concurrent("Valkey: Handshake", () => {
     }
   });
 
+  test.skipIf(isWindows).each([
+    ["a b.sock", "a%20b.sock?db=3", ["SELECT 3"]],
+    ["a?db=3", "a%3Fdb=3", []],
+  ])("the unix socket %j written as %j sends %j", async (name, written, select) => {
+    using dir = tempDir("valkey-db", {});
+    using fake = await commandServer(undefined, { unix: path.join(String(dir), name) });
+    const client = new RedisClient(`redis+unix://${dir}/${written}`);
+    try {
+      await client.ping();
+      expect(fake.seen).toEqual([["HELLO 3", ...select, "PING"]]);
+    } finally {
+      client.close();
+    }
+  });
+
   test.each(["REDIS_URL", "VALKEY_URL"])("%s with ?db=3", async name => {
     using fake = await commandServer();
     const env = { REDIS_URL: undefined, VALKEY_URL: undefined, [name]: `redis://${fake.host}?db=3` };

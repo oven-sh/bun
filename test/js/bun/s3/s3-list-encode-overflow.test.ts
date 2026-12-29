@@ -91,6 +91,38 @@ describe("S3Client region option", () => {
   });
 });
 
+it("guesses the signing region from the end of the host name", async () => {
+  const regions = {
+    "my-app-s3.s3.eu-west-1.amazonaws.com": "eu-west-1",
+    "com.amazonaws.comprehend.s3.eu-west-1.amazonaws.com": "eu-west-1",
+    "s3.eu-west-1.amazonaws.com/com.amazonaws.comprehend": "eu-west-1",
+    "logs3.s3.amazonaws.com": "us-east-1",
+    "b.s3.dualstack.eu-west-1.amazonaws.com": "eu-west-1",
+    "b.s3-eu-west-1.amazonaws.com": "eu-west-1",
+    "bucket.vpce-1a2b.s3.eu-west-1.vpce.amazonaws.com": "eu-west-1",
+    "s3.cn-north-1.amazonaws.com.cn": "cn-north-1",
+    "s3.eu-west-1.amazonaws.com": "eu-west-1",
+    "s3-fips.us-east-2.amazonaws.com": "us-east-2",
+    "b.s3-accelerate.amazonaws.com": "auto",
+    "s3-proxy-123.eu-west-1.elb.amazonaws.com": "auto",
+  };
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (const host of ${JSON.stringify(Object.keys(regions))}) {
+        const client = new Bun.S3Client({ accessKeyId: "a", secretAccessKey: "b", endpoint: "https://" + host, virtualHostedStyle: true });
+        console.log(new URL(client.presign("key.txt")).searchParams.get("X-Amz-Credential").split("/")[2]);
+      }`,
+    ],
+    env: { ...bunEnv, AWS_REGION: undefined, AWS_DEFAULT_REGION: undefined, S3_REGION: undefined },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual(Object.values(regions));
+  expect(exitCode).toBe(0);
+});
+
 describe("S3Client endpoint option", () => {
   const options = {
     accessKeyId: "test",

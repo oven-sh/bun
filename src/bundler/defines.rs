@@ -63,29 +63,6 @@ pub(crate) fn narrow_compile_defines(define: &mut Define) {
     }
 }
 
-/// The positions are in the text of the define, and the printer takes them for ones in the file.
-fn clear_locs(expr: &mut bun_ast::Expr) {
-    expr.loc = bun_ast::Loc::EMPTY;
-    match expr.data {
-        ExprData::EObject(mut object) => {
-            object.close_brace_loc = bun_ast::Loc::EMPTY;
-            for property in object.properties.iter_mut() {
-                if let Some(key) = &mut property.key {
-                    clear_locs(key);
-                }
-                if let Some(value) = &mut property.value {
-                    clear_locs(value);
-                }
-            }
-        }
-        ExprData::EArray(mut array) => {
-            array.close_bracket_loc = bun_ast::Loc::EMPTY;
-            array.items.iter_mut().for_each(clear_locs);
-        }
-        _ => {}
-    }
-}
-
 /// Text that is neither JavaScript nor JSON is a string. The nodes live in `bump`.
 pub fn parse_define_expr(text: &[u8], log: &Log, bump: &Arena) -> crate::Result<DefineData> {
     // What Bun defines by itself on every start does not need the JSON parser or its AST stores
@@ -114,7 +91,7 @@ pub fn parse_define_expr(text: &[u8], log: &Log, bump: &Arena) -> crate::Result<
     let expr = json_parser::parse_env_json(&source, log, bump)?;
     // The next parse on this thread resets the store
     let mut expr = json_parser::clone_out_of_store(&expr, &source, log, bump)?;
-    clear_locs(&mut expr);
+    json_parser::set_locs(&mut expr, bun_ast::Loc::EMPTY);
 
     Ok(match expr.data.tag().is_primitive_literal() {
         true => DefineData::init_constant(expr.data),

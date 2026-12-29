@@ -1,26 +1,18 @@
+use core::cell::OnceCell;
 use core::ops::Range;
 
-use bun_core::strings;
+use bun_core::strings::{self, Utf16OffsetTable};
 use bun_sema::check::spans::compute_ecma_line_starts;
 
 const BLOCK: usize = 64;
 
-/// Lines and columns as source maps and Babel count them.
+/// Lines and columns as Babel counts them.
 pub(crate) struct Positions<'a> {
     pub(crate) text: &'a [u8],
     line_starts: Vec<u32>,
     /// The line that each block of the text starts in.
     lines_of_blocks: Vec<u32>,
-    /// The UTF-16 code units before each block. Empty for ASCII.
-    units_before_blocks: Vec<u32>,
-}
-
-fn units_from(byte: u8) -> u32 {
-    u32::from(byte & 0xC0 != 0x80) + u32::from(byte >= 0xF0)
-}
-
-fn count_units(text: &[u8]) -> u32 {
-    text.iter().map(|&it| units_from(it)).sum()
+    offsets: OnceCell<Utf16OffsetTable>,
 }
 
 impl<'a> Positions<'a> {
@@ -31,20 +23,11 @@ impl<'a> Positions<'a> {
             lines_of_blocks.resize((start as usize).div_ceil(BLOCK), line_before);
         }
         lines_of_blocks.resize(text.len() / BLOCK + 1, line_starts.len() as u32 - 1);
-        let mut units_before_blocks = Vec::new();
-        if !strings::is_all_ascii(text) {
-            let mut units = 0;
-            for block in text.chunks(BLOCK) {
-                units_before_blocks.push(units);
-                units += count_units(block);
-            }
-            units_before_blocks.push(units);
-        }
         Positions {
             text,
             line_starts,
             lines_of_blocks,
-            units_before_blocks,
+            offsets: OnceCell::new(),
         }
     }
 
@@ -66,35 +49,16 @@ impl<'a> Positions<'a> {
         (self.line_starts.get(line).copied()).unwrap_or(self.text.len() as u32)
     }
 
-    fn units_before(&self, offset: u32) -> u32 {
-        let offset = offset.min(self.text.len() as u32);
-        let block = offset as usize / BLOCK;
-        match self.units_before_blocks.get(block) {
-            Some(units) => units + count_units(&self.text[block * BLOCK..offset as usize]),
-            None => offset,
-        }
-    }
-
-    fn offset_after(&self, units: u32) -> u32 {
-        let blocks = (self.units_before_blocks).partition_point(|&it| it <= units);
-        let Some(block) = blocks.checked_sub(1) else {
-            return units;
-        };
-        let bytes = self.text.get(block * BLOCK..).unwrap_or_default().iter();
-        let left = bytes.scan(units - self.units_before_blocks[block], |left, &it| {
-            left.checked_sub(units_from(it)).map(|it| *left = it)
-        });
-        (block * BLOCK + left.count()) as u32
+    fn offsets(&self) -> &Utf16OffsetTable {
+        (self.offsets).get_or_init(|| Utf16OffsetTable::new(self.text))
     }
 
     /// `None` if there is no such line.
     pub(crate) fn rest_of_line(&self, line: usize, column: u32) -> Option<(u32, u32)> {
-        let units = self.units_before(*self.line_starts.get(line)?);
+        let units = self.offsets().to_utf16(*self.line_starts.get(line)?);
+        let start = self.offsets().to_bytes(units.saturating_add(column));
         let end = self.line(line).end;
-        Some((
-            self.offset_after(units.saturating_add(column)).min(end),
-            end,
-        ))
+        Some((start.min(end), end))
     }
 
     /// Without the newline.
@@ -107,7 +71,10 @@ impl<'a> Positions<'a> {
     /// Both from 0.
     pub(crate) fn line_and_column_of(&self, offset: u32) -> (usize, u32) {
         let line = self.line_of(offset);
-        let column = self.units_before(offset) - self.units_before(self.line_starts[line]);
-        (line, column)
+        let units = self.offsets().to_utf16(offset.min(self.text.len() as u32));
+        (
+            line,
+            units - self.offsets().to_utf16(self.line_starts[line]),
+        )
     }
 }

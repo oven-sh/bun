@@ -2358,9 +2358,8 @@ pub(crate) mod __gated_printer {
 
             // A `using` or `await using` declaration admits only identifier
             // bindings, never a binding pattern.
-            let allow_destructuring = bun_core::FeatureFlags::SAME_TARGET_BECOMES_DESTRUCTURING
-                && !kind.is_using()
-                && self.options.coverage.is_none();
+            let allow_destructuring =
+                bun_core::FeatureFlags::SAME_TARGET_BECOMES_DESTRUCTURING && !kind.is_using();
 
             let mut needs_comma = false;
             'decls: while !decls.is_empty() {
@@ -2404,7 +2403,8 @@ pub(crate) mod __gated_printer {
                         let Some(target_value) = &first_decl.value else {
                             break 'brk;
                         };
-                        let ExprData::EDot(target_e_dot) = &target_value.data else {
+                        let ExprData::EDot(target_e_dot) = &target_value.without_counters().data
+                        else {
                             break 'brk;
                         };
                         let ExprData::EIdentifier(target_id) = &target_e_dot.target.data else {
@@ -2439,7 +2439,8 @@ pub(crate) mod __gated_printer {
                         let Some(second_value) = &second_decl.value else {
                             break 'brk;
                         };
-                        let ExprData::EDot(second_e_dot) = &second_value.data else {
+                        let ExprData::EDot(second_e_dot) = &second_value.without_counters().data
+                        else {
                             break 'brk;
                         };
                         let ExprData::EIdentifier(second_id) = &second_e_dot.target.data else {
@@ -2466,15 +2467,11 @@ pub(crate) mod __gated_printer {
                                 value: decls[0].binding,
                                 default_value: None,
                             });
-                            temp_bindings.push(B::Property {
-                                flags: Default::default(),
-                                key: Expr::init(
-                                    E::String::init(&second_e_dot.name),
-                                    second_e_dot.name_loc,
-                                ),
-                                value: decls[1].binding,
-                                default_value: None,
-                            });
+                            temp_bindings.push(Self::later_property_of_group(
+                                decls[1].binding,
+                                *second_value,
+                                second_e_dot,
+                            ));
 
                             decls = &decls[2..];
                             while !decls.is_empty() && !target_rebound {
@@ -2486,7 +2483,7 @@ pub(crate) mod __gated_printer {
                                 let Some(value) = &decl.value else {
                                     break;
                                 };
-                                let ExprData::EDot(e_dot) = &value.data else {
+                                let ExprData::EDot(e_dot) = &value.without_counters().data else {
                                     break;
                                 };
                                 let ExprData::EIdentifier(id) = &e_dot.target.data else {
@@ -2500,12 +2497,11 @@ pub(crate) mod __gated_printer {
                                 target_rebound =
                                     symbols.follow(binding.get().r#ref).eql(target_ref);
 
-                                temp_bindings.push(B::Property {
-                                    flags: Default::default(),
-                                    key: Expr::init(E::String::init(&e_dot.name), e_dot.name_loc),
-                                    value: decl.binding,
-                                    default_value: None,
-                                });
+                                temp_bindings.push(Self::later_property_of_group(
+                                    decl.binding,
+                                    *value,
+                                    e_dot,
+                                ));
                                 decls = &decls[1..];
                             }
                             let mut b_object = B::Object {
@@ -2538,7 +2534,8 @@ pub(crate) mod __gated_printer {
                         }
 
                         self.print_whitespacer(ws!(b" = "));
-                        self.print_expr(second_e_dot.target, Level::Comma, flags);
+                        let target = second_e_dot.target.with_counters_of(*target_value);
+                        self.print_expr(target, Level::Comma, flags);
 
                         continue 'decls;
                     }
@@ -2552,6 +2549,20 @@ pub(crate) mod __gated_printer {
                     self.print_expr(*value, Level::Comma, flags);
                 }
                 decls = &decls[1..];
+            }
+        }
+
+        /// Only a computed key runs between two properties, so it has the counters.
+        fn later_property_of_group(binding: Binding, value: Expr, dot: &E::Dot) -> B::Property {
+            let key = Expr::init(E::String::init(&dot.name), dot.name_loc);
+            B::Property {
+                flags: match value.as_counted() {
+                    Some(_) => js_ast::flags::Property::IsComputed.into(),
+                    None => Default::default(),
+                },
+                key: key.with_counters_of(value),
+                value: binding,
+                default_value: None,
             }
         }
 

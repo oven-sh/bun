@@ -1,3 +1,4 @@
+use bstr::ByteSlice;
 use bun_ast::{Expr, ExprData, Log, Source};
 use bun_base64::vlq;
 use bun_core::{StringView, strings};
@@ -69,10 +70,11 @@ fn find_file(map: &Expr, path: &[u8], file: &[u8]) -> Vec<bool> {
     });
     let root = map.get(b"sourceRoot");
     let root = root.as_ref().and_then(Expr::as_utf8_string_literal);
+    let file = file.to_str_lossy();
     let mut texts = texts.iter().flat_map(|it| it.get().items());
     (names.iter().flat_map(|it| it.get().items()))
         .map(|name| match texts.next().and_then(|it| it.as_str()) {
-            Some(text) => strings::without_utf8_bom(text) == file,
+            Some(text) => strings::without_utf8_bom(text) == file.as_bytes(),
             None => {
                 (name.as_str()).is_some_and(|it| is_name_of(path, root.unwrap_or_default(), it))
             }

@@ -380,6 +380,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                     test,
                     consequent,
                     alternate,
+                    counter,
                     fallthrough,
                     id,
                     loc,
@@ -415,7 +416,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         self.traverse_block(*consequent)?
                     };
 
-                    let alternate_block = if let Some(alt) = alternate_id {
+                    let mut alternate_block = if let Some(alt) = alternate_id {
                         if self.cx.is_scheduled(alt) {
                             return Err(CompilerDiagnostic::new(
                                 ErrorCategory::Invariant,
@@ -431,6 +432,16 @@ impl<'a, 'b> Driver<'a, 'b> {
                     } else {
                         None
                     };
+                    if let Some(counter) = *counter {
+                        let count = ReactiveStatement::Instruction(ReactiveInstruction {
+                            id: *id,
+                            lvalue: None,
+                            value: ReactiveValue::Instruction(InstructionValue::count(counter)),
+                            effects: None,
+                            loc: None,
+                        });
+                        alternate_block.get_or_insert_default().insert(0, count);
+                    }
 
                     self.cx.unschedule_all(&schedule_ids)?;
                     block_value.push(ReactiveStatement::Terminal(ReactiveTerminalStatement {

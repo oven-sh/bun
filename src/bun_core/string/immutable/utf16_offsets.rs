@@ -11,6 +11,10 @@ pub struct Utf16OffsetTable {
 }
 
 impl Utf16OffsetTable {
+    pub fn new(text: &[u8]) -> Utf16OffsetTable {
+        Self::from(text, 0)
+    }
+
     /// For a side that does not have the byte order mark that `text` may start with: what is in it
     /// is at 0 there.
     pub fn without_bom(text: &[u8]) -> Utf16OffsetTable {

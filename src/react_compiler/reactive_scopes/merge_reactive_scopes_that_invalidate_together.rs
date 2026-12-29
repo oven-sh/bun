@@ -192,9 +192,7 @@ impl<'a> MergeTransform<'a> {
                                         }
                                     }
                                 }
-                                InstructionValue::Debugger {
-                                    counter: Some(_), ..
-                                } => {}
+                                it if it.is_count() => {}
                                 InstructionValue::StoreLocal { lvalue, value, .. } => {
                                     if let Some(ref mut c) = current {
                                         if lvalue.kind == InstructionKind::Const {

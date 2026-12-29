@@ -18,8 +18,8 @@ use crate::hir::environment::{Environment, OutputMode};
 use crate::hir::object_shape::HookKind;
 use crate::hir::visitors;
 use crate::hir::{
-    ArrayPatternElement, AstAlloc, BlockId, BlockKind, HirFunction, HirVec, IdentifierId,
-    IdentifierName, Instruction, InstructionId, InstructionKind, InstructionValue,
+    ArrayPatternElement, AstAlloc, BasicBlock, BlockId, BlockKind, HirFunction, HirVec,
+    IdentifierId, IdentifierName, Instruction, InstructionId, InstructionKind, InstructionValue,
     ObjectPropertyOrSpread, Pattern, Terminal,
 };
 use crate::optimization::prune_maybe_throws::value_may_throw;
@@ -52,8 +52,8 @@ pub(crate) fn dead_code_elimination(func: &mut HirFunction, env: &Environment) {
         }
 
         // Rewrite the retained instructions (not the block value)
-        let retained_count = block.instructions.len();
-        for i in 0..retained_count {
+        let block_value = index_of_block_value(block, instructions);
+        for i in 0..block.instructions.len() {
             let instr = &mut instructions[block.instructions[i].0 as usize];
             let is_destructure = match &instr.value {
                 InstructionValue::Destructure { .. } => true,
@@ -61,7 +61,7 @@ pub(crate) fn dead_code_elimination(func: &mut HirFunction, env: &Environment) {
                 // Nothing else is rewritten.
                 _ => continue,
             };
-            let is_block_value = block.kind != BlockKind::Block && i == retained_count - 1;
+            let is_block_value = Some(i) == block_value;
             // To read a property that nothing uses can throw as well.
             let is_caught_destructure = is_destructure && is_caught(&block.terminal);
             if !is_block_value && !is_caught_destructure {
@@ -73,6 +73,13 @@ pub(crate) fn dead_code_elimination(func: &mut HirFunction, env: &Environment) {
     // Remove unused context variables
     func.context
         .retain(|ctx_var| is_id_or_name_used(&state, &env.identifiers, ctx_var.identifier));
+}
+
+fn index_of_block_value(block: &BasicBlock, instructions: &[Instruction]) -> Option<usize> {
+    if block.kind == BlockKind::Block {
+        return None;
+    }
+    (block.instructions.iter()).rposition(|it| !instructions[it.0 as usize].value.is_count())
 }
 
 /// State for tracking referenced identifiers during mark phase.
@@ -211,12 +218,12 @@ fn find_referenced_identifiers(
             }
 
             // Process instructions in reverse order
-            let instr_count = block.instructions.len();
-            for i in (0..instr_count).rev() {
+            let block_value = index_of_block_value(block, &func.instructions);
+            for i in (0..block.instructions.len()).rev() {
                 let instr_id = block.instructions[i];
                 let instr = &func.instructions[instr_id.0 as usize];
 
-                let is_block_value = block.kind != BlockKind::Block && i == instr_count - 1;
+                let is_block_value = Some(i) == block_value;
 
                 if is_block_value {
                     // Last instr of a value block is never eligible for pruning

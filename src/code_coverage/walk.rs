@@ -934,7 +934,12 @@ impl<'a, 't> Walk<'a, 't> {
         let (name, declaration) = match head.name {
             Ok(LocRef { loc, ref_ }) => {
                 let end = token_end(self.tree.text, loc.i(), LanguageVariant::Standard);
-                (self.tree.name_of(ref_).to_vec(), (offset(loc), end as u32))
+                let name = self.tree.name_of(ref_);
+                let name = match strings::is_valid_utf8(name) {
+                    true => name.to_vec(),
+                    false => spell(head.kind, Name::new(Some(name))),
+                };
+                (name, (offset(loc), end as u32))
             }
             Err(name) => (spell(head.kind, name), (head.start, head.start + 1)),
         };

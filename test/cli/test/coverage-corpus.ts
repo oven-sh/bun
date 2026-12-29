@@ -784,6 +784,10 @@ export const a = «1»1, b = «1»a || 2, { c = 3 } = «1»{} as any;
 «1»try { «1»for (var i = «1»fail(), j = «0»0; ; ); } catch {}
 «1»outer: «1»for (let i = «1»0, n = «1»2; i < n; i++) «2»for (const j = «2»0, k = «2»1; ; ) «2»continue outer;
 «1»if (a) var k = «1»0, l = «1»1;
+«1»for (const o of [null, { get b() { «1»throw 1; } }, {}] as any[]) «3»try { let z = «3»1, a = «3»o.a, b = «2»o.b, c = «1»o.c; } catch {}
+const from: any = «1»{};
+export const q = «1»from.q, r = «1»from["r"], s = «1»from.class;
+«1»for (let i = «1»from.a, j = «1»from.b; i; );
 { using m = «1»null, n = «1»null; }
 «1»(async () => { const o = «1»await fail(), p = «0»1; })().catch(() => {});
 «1»if (a) declare var erased = 1, too = 2;

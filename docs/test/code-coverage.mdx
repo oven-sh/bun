@@ -60,7 +60,7 @@ bun test --coverage --changed=main
 
 ## What Counts as Covered
 
-Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report. The [React Compiler](/test/configuration#react-compiler) skips code whose result it has cached, so a count can be lower than the number of renders.
+Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report. The [React Compiler](/test/configuration#react-compiler) skips code whose result it has cached or doesn't need, and reads dependencies first, which can throw. So a count can be lower than the number of renders.
 
 | Metric     | Covered when                    |
 | ---------- | ------------------------------- |

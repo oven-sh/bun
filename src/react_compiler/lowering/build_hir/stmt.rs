@@ -786,7 +786,11 @@ fn lower_statement(
             })?;
 
             // Block for the alternate (if the test is not truthy)
-            let alternate_block = if let Some(alternate) = &if_stmt.no {
+            let counter = match if_stmt.no.as_ref().map(Stmt::counters) {
+                Some([only]) => only.as_count(),
+                _ => None,
+            };
+            let alternate_block = if let (Some(alternate), None) = (&if_stmt.no, counter) {
                 let alternate_loc = statement_loc(alternate);
                 builder.try_enter(BlockKind::Block, |builder, _block_id| {
                     lower_statement(builder, alternate, None)?;
@@ -808,6 +812,7 @@ fn lower_statement(
                     test,
                     consequent: consequent_block,
                     alternate: alternate_block,
+                    counter,
                     fallthrough: continuation_id,
                     id: EvaluationOrder(0),
                     loc,

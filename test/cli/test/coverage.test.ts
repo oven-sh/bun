@@ -1712,6 +1712,19 @@ function reported(dir: string, programs: Record<string, string>) {
 const mapValues = <T>(object: Record<string, string>, map: (value: string, key: string) => T) =>
   Object.fromEntries(Object.entries(object).map(([key, value]) => [key, map(value, key)]));
 
+const latin1 = (text: string) => Buffer.from(text, "latin1");
+
+const react = {
+  "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0" }`,
+  "node_modules/react/index.js": `export const useMemo = null, none = null;`,
+  "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => ({});`,
+  "node_modules/react/compiler-runtime.js": `
+    export function c(size) {
+      globalThis.isCompiled = true;
+      return globalThis.cache ?? Array(size).fill(Symbol.for("react.memo_cache_sentinel"));
+    }`,
+};
+
 describe.concurrent("what is counted", () => {
   const corpus = Object.fromEntries(
     Object.entries({ branches, statements, functions, lines }).flatMap(([kind, programs]) =>
@@ -1730,7 +1743,7 @@ describe.concurrent("what is counted", () => {
 
   async function check(
     programs: Record<string, string>,
-    others: Record<string, string>,
+    others: Record<string, string | Buffer>,
     { flags = [] as string[], env = {}, times = 1, bom = "" } = {},
   ) {
     using dir = tempDir("cov-corpus", { ...mapValues(programs, text => bom + unmarked(text)), ...others });
@@ -1904,6 +1917,24 @@ describe.concurrent("what is counted", () => {
     return check(programs, { "a.test.ts": imports(programs) }, { bom: pragma ? "" : "\uFEFF" });
   });
 
+  test.each([
+    ["", 1],
+    ["", 0],
+    ["// @bun\n", 1],
+  ])("columns are those of the decoded text if it is not UTF-8, after %j, loaded %d times", (pragma, times) => {
+    const comments = ["\xfc", "\xa9", "\xe4\xb8", "\xf0\x9f\x8e", "\xed\xa0\x80", "\xc0\x80", "\xc3\xa9\xfc\xc3\xa9"];
+    const program = (decode: (it: string) => string) =>
+      pragma + comments.map(it => `/*${decode(it)}*/ Object ? «1»1 : «0»2; //${decode(it)}`).join("\n");
+    const programs = { "branches/a.js": program(it => latin1(it).toString()) };
+    const files = { "branches/a.js": latin1(unmarked(program(String))), "a.test.ts": times ? imports(programs) : "" };
+    return check(programs, files, { flags: ["--coverage-include=**"], times });
+  });
+
+  test("a second byte order mark is a column", () => {
+    const programs = { "branches/a.js": "\uFEFFObject ? «1»1 : «0»2;" };
+    return check(programs, { "a.test.ts": imports(programs) }, { bom: "\uFEFF" });
+  });
+
   test("after comments that are printed", () => {
     const programs = mapValues(corpus, text => text.replace(/^(?=.)/gm, "/*!*/ ") + "//!");
     return check(programs, { "a.test.ts": imports(programs) });
@@ -2019,7 +2050,10 @@ describe.concurrent("what is counted", () => {
   test("the counters do not change what is printed", async () => {
     // These are found in what is printed.
     const [counted, plain] = await Promise.all([printed(), printed("coverageIgnoreSourcemaps = true")]);
-    expect(counted.map(it => it[1])).toEqual(plain.map(it => it[1]));
+    // But for `a = o.a, b = o.b`, which is printed as a pattern.
+    const code = (it: string[]) =>
+      it[1].replace(/(?<=, )\["(\w+)"\]: (\1\b)?/g, (_, key, isSame) => (isSame ? key : `${key}: `));
+    expect(counted.map(code)).toEqual(plain.map(code));
   });
 
   test("code that is optimized", () => {
@@ -2227,6 +2261,18 @@ describe.concurrent("what is counted", () => {
         Component({ item: 1 });
         «0»«1»if (!globalThis.isCompiled) throw new Error("It is not compiled");
       `,
+      "branches/folded.jsx": `
+        function Component() {
+          const no = false, yes = true;
+          «0»«1»if (no) return <br />;
+          «1»«0»if (yes) Object();
+          try { «0»«1»if (no) Object(); Object(); } «0»catch {}
+          return <p>{[1].map(() => { «0»«1»if (no) Object(); })}{(() => { «0»«1»if (Object.none) Object(); })()}</p>;
+        }
+        globalThis.isCompiled = false;
+        Component();
+        «0»«1»if (!globalThis.isCompiled) throw new Error("It is not compiled");
+      `,
       "statements/inlined.jsx": `
         import * as React from "react";
         import { useMemo } from "react";
@@ -2266,19 +2312,45 @@ describe.concurrent("what is counted", () => {
         «1»if (globalThis.isCompiled) «0»throw new Error("It is compiled");
       `,
     };
-    const others = {
-      "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0" }`,
-      "node_modules/react/index.js": `export const useMemo = null, none = null;`,
-      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => ({});`,
-      "node_modules/react/compiler-runtime.js": `
-        export function c(size) {
-          globalThis.isCompiled = true;
-          return globalThis.cache ?? Array(size).fill(Symbol.for("react.memo_cache_sentinel"));
-        }`,
-      "a.test.ts": imports(programs),
-    };
+    const others = { ...react, "a.test.ts": imports(programs) };
     return check(programs, others, { flags: ["--react-compiler"] });
   });
+});
+
+test.concurrent("the React Compiler infers the same", async () => {
+  using dir = tempDir("cov-same-inference", {
+    ...react,
+    "lib.jsx": `
+      export function Loop({ input }) {
+        const list = [];
+        while (true) { if (list.push(1)) break; }
+        list.push(input.a.b);
+        return <p>{list}</p>;
+      }
+      export function Try({ input }) {
+        let text = "";
+        try { text += input.a; } catch { text += "none"; }
+        return <p>{text}</p>;
+      }
+      export function Catch({ input }) {
+        for (const key of ["none"]) try { Object(input[key].a); } catch { const unused = input.a; continue; }
+        return <p />;
+      }`,
+    "a.test.js": `
+      import * as lib from "./lib.jsx";
+      for (const it of Object.values(lib)) {
+        let reads = 0;
+        const render = () => it({ input: { get a() { return reads++, { b: 1 }; } } });
+        globalThis.cache = Array(8).fill(Symbol.for("react.memo_cache_sentinel"));
+        globalThis.isCompiled = false;
+        console.log(it.name, render() === render(), isCompiled, reads);
+      }`,
+  });
+  const run = (...flags: string[]) => bun(String(dir), ["test", "--react-compiler", ...flags]);
+  const [plain, covered] = await Promise.all([run(), run("--coverage")]);
+  expect(plain.stdout).toEndWith("\nCatch true true 2\nLoop true true 4\nTry false false 2\n");
+  expect(covered.stdout).toBe(plain.stdout);
+  expect([plain.exitCode, covered.exitCode]).toEqual([0, 0]);
 });
 
 test.concurrent("the code that runs does not change", async () => {
@@ -2294,6 +2366,9 @@ test.concurrent("the code that runs does not change", async () => {
       export const text = String(function (a = 1) { return a ? a?.b : a && 2; });
       export const countDown = n => (n ? countDown(n - 1) : "no stack overflow");
       export const catchDown = n => { try { if (n) throw n; } catch { return catchDown(n - 1); } };
+      export const stacks = [null, { get b() { throw Error(); } }].map(o => {
+        try { var first = 1, a = o["a"],\nb = o.b; } catch (error) { return error.stack; }
+      });
       export const keys = Reflect.ownKeys(globalThis).length;
       export { default as textInPackage } from "package";`,
     "node_modules/package/index.js": `export default String(function () { if (false) return true; });`,
@@ -2817,6 +2892,17 @@ export const never = (v: number) => (v ? 1 : 2);
       "FN:1,a",
       "FNDA:0,a",
       "SF:b.js",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the names of functions are UTF-8", async () => {
+    using dir = tempDir("cov-names", { "a.js": latin1("function \xb5() {}\nfunction \xba() {}"), "a.test.ts": "" });
+    const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=lcov", "--coverage-include=*.js"]);
+    const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"));
+    expect(new TextDecoder("utf8", { fatal: true }).decode(lcov).match(/^FN:.*$/gm)).toEqual([
+      "FN:1,\uFFFD",
+      "FN:2,\uFFFD (2)",
     ]);
     expect(exitCode).toBe(0);
   });
@@ -3642,7 +3728,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     "data:application/json;base64," + Buffer.from(JSON.stringify({ sources, mappings, ...more })).toString("base64");
   const file = "<a>\n  one two\n  three\n</a>\n";
   type Show = (report: any, lines: string) => unknown;
-  type Row = { name: string; code: string; expected: string; text?: string; show?: Show; load?: string };
+  type Row = { name: string; code: string; expected: string; text?: string | Buffer; show?: Show; load?: string };
 
   /** Each row has a folder of its name. */
   async function check(rows: Row[], option = "", messages: string[] = []) {
@@ -3654,7 +3740,8 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         function made({ path }) {
           const code = require("./code.json")[path.split(/[\\\\/]/).at(-2)];
           const [name, url] = [path, Bun.pathToFileURL(path)].map(it => encodeURIComponent(JSON.stringify(it)));
-          return { contents: code.replace("<path>", name).replace("<url>", url), loader: "js" };
+          const contents = code.replace("<path>", name).replace("<url>", url);
+          return { contents: path.includes("Latin-1") ? Buffer.from(contents, "latin1") : contents, loader: "js" };
         }
         Bun.plugin({ setup: build => void build.onLoad({ filter: /svelte/ }, made) });
         const link = file => require("fs").symlinkSync(require("path").resolve(file, ".."), "link", "junction");
@@ -3676,9 +3763,9 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
   }
 
   const [toThirdLine, json] = [url(["a.svelte"], ";AAEA"), `{"sources":[""],"mappings":";AAEA"}`];
-  const allGive = (expected: string, rows: [name: string, url: string, text?: string, load?: string][]) =>
+  const allGive = (expected: string, rows: [name: string, url: string, text?: Row["text"], load?: string][]) =>
     rows.map(([name, url, text, load]) => ({ name, code: "//\nObject();" + comment + url, expected, text, load }));
-  const mapped = (rows: string[][], show?: Show, file?: string) =>
+  const mapped = (rows: [string, string, string, Row["text"]?][], show?: Show, file?: string) =>
     rows.map(([name, code, expected, text = file]) => {
       return { name, code: unmarked(code) + comment + url(["", "b.js"], mappingsOf(code)), expected, text, show };
     });
@@ -3687,6 +3774,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     check([
       ...allGive("3,1", [
         ["by its name", toThirdLine],
+        ["by its decoded text", url([null], ";AAEA", { sourcesContent: ["\uFFFD\n\na"] }), latin1("\xe4\xb8\n\na")],
         ["by its path", "data:application/json," + json.replace(`""`, "<path>")],
         ["by its URL", "data:application/json," + json.replace(`""`, "<url>")],
         ["from a root", url(["a.svelte"], ";AAEA", { sourceRoot: "../from a root/" })],
@@ -3803,6 +3891,9 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["to the end of the file", "«5:0»Set;", "5:0-5:0 1"],
         ["for several", "«2:2»Set; () => Set;", "2:2-2:9 1,2:2-2:9 1,2:2-2:9 0"],
         ["in UTF-16", "'é汉🎉'; «1:4»Set;", "1:4-1:6 1", "é汉🎉🎉"],
+        ["in a file that is not UTF-8", "«1:3»Set;", "1:3-1:5 1", latin1("\xa9\xa9\xa9a\xe4\xb8")],
+        ["in code that is Latin-1", "/*\xfc\xfc*/Map;«2:2»Set;", "2:2-2:9 1"],
+        ["in a surrogate pair", "«1:2»Set;", "1:2-1:4 1", "é🎉a"],
       ],
       ({ s, statementMap }) => Object.keys(s).map(it => `${statementMap[it]} ${s[it]}`),
       file.replaceAll("\n", "\r\n"),

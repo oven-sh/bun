@@ -183,6 +183,15 @@ impl Expr {
         innermost.right = value;
         self
     }
+
+    /// Leaves `other` as it is.
+    #[inline]
+    pub fn with_counters_of(mut self, mut other: Expr) -> Expr {
+        while let Some(counted) = other.as_counted() {
+            (self, other) = (counted.left.join_with_comma(self), counted.right);
+        }
+        self
+    }
 }
 
 impl Stmt {

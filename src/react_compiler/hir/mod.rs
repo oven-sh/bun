@@ -328,6 +328,8 @@ pub enum Terminal {
         test: Place,
         consequent: BlockId,
         alternate: BlockId,
+        /// Of an `else` that is not written. A block for it would change what is inferred.
+        counter: Option<u32>,
         fallthrough: BlockId,
         id: EvaluationOrder,
         loc: Option<SourceLocation>,
@@ -868,6 +870,17 @@ pub enum InstructionValue {
 }
 
 impl InstructionValue {
+    pub fn count(counter: u32) -> InstructionValue {
+        InstructionValue::Debugger {
+            counter: Some(counter),
+            loc: None,
+        }
+    }
+
+    pub fn is_count(&self) -> bool {
+        matches!(self, InstructionValue::Debugger { counter, .. } if counter.is_some())
+    }
+
     pub fn loc(&self) -> Option<&SourceLocation> {
         match self {
             InstructionValue::LoadLocal { loc, .. }

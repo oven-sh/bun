@@ -102,6 +102,8 @@ class Connection {
   #earlySession;
   /** When it last got any further. */
   since = $prelude.clock(1);
+  /** When output that had to wait has last got further. The caller may set it for other output. */
+  sentAt = 0;
   /** Tries the next address, which a task or the timer would also do. */
   #next;
   /** Starts again. That is only done once, and before "open". */
@@ -253,6 +255,9 @@ class Connection {
   }
   onLoss(size) {
     this.#lost += size;
+  }
+  onProgress() {
+    this.sentAt = $prelude.clock(1);
   }
   delaysEnd(size) {
     return !!this.handlers.delaysEnd?.(size);

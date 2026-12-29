@@ -109,7 +109,7 @@ template<B with_numbers = false, typename Visit> OUTLINE UNSANITIZED i64 each_st
     for (u32 n = 1; n <= live->size; n++) if (live->first_save - n >= live->saves) visit_dead(frame - n, live->halves[n]);
   }
   // Each page that is read brings its neighbors, and the next collection will be somewhere else.
-  if (program.quotes - program.live_words > 128 << 10 && !STRESSING && !program.inspects) advise((u64)notes + program.live_words, (u64)notes + program.quotes, MADV_DONTNEED);
+  if (program.quotes - program.live_words > 128 << 10 && !STRESSING && !program.inspects && !mustKeepNotes) advise((u64)notes + program.live_words, (u64)notes + program.quotes, MADV_DONTNEED);
   // The code is not final yet.
   if (is_prebuilding) known_calls.forget();
   return work;

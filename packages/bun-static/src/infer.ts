@@ -456,7 +456,7 @@ export class Inference {
   entries = new Map<Class, Instance>();
   roots!: Record<"main" | "drainJobs" | "newTypeError" | "newStackOverflow" | "uncaught", Instance>;
   /** What reaches a handler, or leaves a function. */
-  #thrownTo = new Map<Block | Instance, Slot & { from?: Set<Instance> }>();
+  #thrownTo = new Map<Block | Instance, Slot & { from?: Set<Block | Instance> }>();
   #ids = new Map<unknown, number>();
   #templates = new Map<string, RegBlock>();
   #regions = new Map<string, Region>();
@@ -671,6 +671,10 @@ export class Inference {
   #exceptions(to: Block | Instance) {
     if (!this.#thrownTo.has(to)) this.#thrownTo.set(to, Object.assign(new Slot(), { growth: -Infinity }));
     return this.#thrownTo.get(to)!;
+  }
+  #passExceptions(from: Block | Instance, to: Block | Instance) {
+    const caught = this.#exceptions(to);
+    if (!(caught.from ??= new Set()).has(from)) this.#connect(this.#exceptions(from), (caught.from.add(from), caught));
   }
   #learn<K extends keyof Class>(c: Class, fact: K, value: Class[K]) {
     if (c[fact] === value) return;
@@ -1887,9 +1891,7 @@ export class Inference {
     target.isNamed ||=
       !!((i.on && !receiverClass?.indexed) || i.x?.explicitThis || i.x?.isMethod) ||
       (current.fn.prelude && /^(call|apply)$/.test(current.fn.name));
-    const caught = this.#exceptions(i.block.handler ?? current);
-    if (!(caught.from ??= new Set()).has(target))
-      this.#connect(this.#exceptions(target), (caught.from.add(target), caught));
+    this.#passExceptions(target, i.block.handler ?? current);
     const values = [callee, receiver, ...args];
     for (let n = 0; n < target.params.length; n++)
       if (target.params[n]) this.write(target.params[n]!, values[n] ?? UNDEFINED);
@@ -2347,6 +2349,10 @@ export class Inference {
       case "ret":
       case "throw":
         this.write(i.op === "ret" ? this.current.result : this.thrown, a);
+        // The bridge throws again what it catches, and the engine calls back. If each new type had to wait in the queue
+        // for that handler, all that uses the engine would be evaluated in more and smaller steps.
+        if (i.op === "throw" && i.args[0].op === "catch" && hasDirective(this.current.fn, "use reserve"))
+          this.#passExceptions(i.args[0].block, i.block.handler ?? this.current);
         // `thrown` has widened the numbers.
         if (i.op === "throw")
           this.write(

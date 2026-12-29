@@ -146,11 +146,13 @@ extern "C" fn Bun__StaticCodec__freeOutput(output: Option<Box<Output>>) {
 }
 
 /// Calls `take` with the output and what is left of the input, unless the work has to be done in steps.
+/// Before that, `frees_state` gives up the memory of the codec.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__whole(
     codec: &mut Codec,
     input: &Lent<u8>,
     max: usize,
+    frees_state: bool,
     to: *mut c_void,
     take: Taker,
 ) {
@@ -162,6 +164,9 @@ extern "C" fn Bun__StaticCodec__whole(
         it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max))
     });
     if let Some(Some(Ok(left))) = result {
+        if frees_state {
+            with_context!(codec, it => it.free_state());
+        }
         take(to, out.as_mut_ptr(), out.len(), left, Box::new(Output(out)));
     }
 }

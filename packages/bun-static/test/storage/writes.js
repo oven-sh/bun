@@ -101,6 +101,14 @@ await showLater(
   () => [full.write("a"), full.flush()],
   () => full.write(bytes),
 );
+// The error of the flush at the end of the turn is kept for one call.
+for (const method of ["flush", "end", "close"]) {
+  const sink = Bun.file("/dev/full").writer();
+  sink.write("a");
+  await new Promise(setImmediate);
+  const call = () => sink[method]();
+  show(() => sink.write("b"), call, call);
+}
 const out = Bun.stdout.writer();
 out.write("second\n");
 console.log("first");
@@ -118,6 +126,11 @@ await showLater(async () => [new Set(results).size, await Promise.all(results), 
 const slowly = Bun.write("fifo", new Blob(["b".repeat(2e6)]));
 // It goes on while the program is busy.
 await showLater(async () => [Bun.spawnSync(["head", "-c2000000", "fifo"]).stdout.length, await slowly]);
+// A reader that has left is no such error.
+const unread = Bun.file("fifo").writer();
+(unread.write("a"), fs.closeSync(reading));
+await new Promise(setImmediate);
+show(() => unread.end());
 
 // A call does not wait for the end of the turn because a sink does.
 await showLater(async () => {

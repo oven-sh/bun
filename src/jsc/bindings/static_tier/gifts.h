@@ -252,6 +252,16 @@ static void host_take_more(u64 may_come_back) {
     return programStack;
   });
 }
+// For "skipMessage". If there is no further handle, this ends the message.
+static B host_skip_to_handle(void) {
+  if (!state.is_in_message) return false;
+  for (; BRIDGE.taken + 1 < BRIDGE.incoming.size(); BRIDGE.taken++) if (BRIDGE.incoming[BRIDGE.taken + 1].pointer == (P)Tag::Host) return true;
+  // A symbol only brings its key the first time.
+  BRIDGE.symbol_ids.removeIf([](auto& pair) {
+    return !BRIDGE.own_symbols.contains(pair.value) && (BRIDGE.symbols.remove(table_key(pair.value)), JSC::gcUnprotect(pair.key), true);
+  });
+  return BRIDGE.taken = BRIDGE.incoming.size(), drop_rest_of_gift(), host_end_message(), false;
+}
 static void host_take_bytes(P to) {
   auto [size, from] = take_item();
   if (size) memcpy(BYTES_OF(to), from, std::min<u64>(size, LEN(to)));

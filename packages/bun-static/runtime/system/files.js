@@ -97,6 +97,7 @@ const withData = (call, data) => (typeof data === "string" ? call : withViews(ca
 const withSignal = (call, signal) => ((call.signal = signalOf(signal)), call);
 const first = r => r[0];
 const all = r => r;
+const forFileHandle = r => ($sys.noteCollectible(r[0]), r[0]);
 const toNull = () => null;
 const isOne = r => r[0] === 1;
 const foundStats = r => (r.length ? statsOf(r) : undefined);
@@ -360,16 +361,39 @@ const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 const EMFILE = -24;
 /** Of many calls that fail together, the first makes room for others. */
 const hasHadRelief = before => before !== $prelude.hooks.reliefs || $prelude.mayOpenAgain(EMFILE, true);
+const onlyReads = (name, call) => name === "readPart" || ((name === "open" || name === "readFile") && !call.a);
+function isOneFree() {
+  const fd = $sys.fileDuplicate(2);
+  return fd >= 0 && ($sys.closeDescriptor(fd), true);
+}
+/**
+ * After a pause, a server takes the clients that have come before it closes those that have left. The reply of a thread comes after both.
+ * A call gets one such try, since it may need more than one descriptor. A change gets none, since it might undo a later one.
+ */
+const hasRoomByNow = (name, call, syscall) =>
+  syscall === "open" && onlyReads(name, call) && !call.hasHadRoom && (call.hasHadRoom = isOneFree());
+/** Takes a text, bytes or a descriptor. */
+const isRelative = path => path !== undefined && typeof path !== "number" && path[0] !== "/" && path[0] !== 47;
+/** A glob has been given the directory. A copy of a Blob has no second path if it has a descriptor. */
+const needsDirectory = (name, { file, other }) =>
+  name !== "glob" && (isRelative(file) || ((name === "cp" || name.startsWith("copy")) && !!other && isRelative(other)));
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;
   resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
   reject = $unlessDisposed(reject);
   let { reliefs } = $prelude.hooks;
+  const directory = $sys.directoryChanges();
   request(name, call, function finish(reply) {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
-    if (errno === EMFILE && !call.signal?.aborted && hasHadRelief(reliefs)) {
+    if (
+      errno === EMFILE &&
+      !call.signal?.aborted &&
+      // Its path would name another file.
+      !(directory !== $sys.directoryChanges() && needsDirectory(name, call)) &&
+      (hasRoomByNow(name, call, reply[0]) || hasHadRelief(reliefs))
+    ) {
       (({ reliefs } = $prelude.hooks), request(name, call, finish));
       return void (call.views && holdViews(call));
     }
@@ -422,6 +446,7 @@ for (const key in OPERATIONS) {
         require("./interfaces").codedTypeError("ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor"),
       );
     if (!call) return realBinding()[key](...args);
+    if (key === "open") call.convert = forFileHandle;
     return call.signal?.aborted
       ? Promise.reject(abortError(call.signal))
       : new Promise((resolve, reject) => start(name, call, resolve, reject, key));

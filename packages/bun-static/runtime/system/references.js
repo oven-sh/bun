@@ -228,6 +228,13 @@ class FinalizationRegistry {
     for (let entry = this.#groups.get(token); entry; entry = entry.next) if (forget(entry)) hadAny = true;
     return (this.#groups.delete(token), hadAny);
   }
+  static {
+    $prelude.hooks.hasRegistrations = () => {
+      // That of node:diagnostics_channel closes nothing.
+      const { registryOfChannels: own } = $prelude.hooks;
+      return entries > (own && #label in own && own.#label ? labels[own.#label].count : 0);
+    };
+  }
 }
 for (const C of [WeakRef, FinalizationRegistry])
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });

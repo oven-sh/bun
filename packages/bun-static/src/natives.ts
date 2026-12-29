@@ -200,6 +200,10 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_take_text: native("", STRING),
   host_symbol: native("p", VOID),
   host_end_message: native("", VOID),
+  host_drop_message: native("", VOID),
+  host_note_instance: native("s", VOID),
+  host_note_timer: native("ddiid", VOID),
+  host_skip_to_handle: native("", T.make(T.BOOL)),
   // Or a symbol.
   symbol_new: native("ps", T.NEVER),
   symbol_hide: native("p", T.NEVER),

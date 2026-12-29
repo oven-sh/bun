@@ -49,6 +49,10 @@ class Handle {
   onEnd() {
     this.tell(this.handlers.end);
   }
+  /** A session of node:http2, or TLS above this, decides itself how much it still reads. */
+  get closesAtFailure() {
+    return !this.reader && !this.above;
+  }
   onDrain(errno) {
     if (this.isWriting) ((this.isWriting = false), this.handlers.writeComplete(this, errno));
     this.reader?.onDrain(errno);

@@ -86,6 +86,7 @@ class Load {
   }
   #open(target) {
     const own = withTypeErrors(() => openAgain(target));
+    $sys.noteCollectible(own);
     (openFiles++, (this.#guard = $prelude.whenUnused(closerOf(own))));
     this.file.range.store = new (require("./bunfile").Store)(own);
     return own;
@@ -205,6 +206,7 @@ class Sink {
     if (!left) return ((this.#file = undefined), this.end());
     const { unsent, isReady, fd } = socket.channel;
     if (unsent) return;
+    socket.onProgress();
     const count = isReady ? $sys.socketSendFile(fd, this.#file, at, Math.min(left, MAX_READ_AT_ONCE)) : 0;
     if (count > 0) this.#written += count;
     // The socket only waits for room while it has something to send.
@@ -243,6 +245,7 @@ class Sink {
       joinBytes(framing && size === undefined ? [`${count.toString(16)}\r\n`, chunk, "\r\n"] : [chunk]),
     );
     this.wroteAt = $prelude.clock(1);
+    if (hasRoom || !this.isFull) this.#socket.sentAt = this.wroteAt;
     if ((this.isFull = !hasRoom)) this.onFull();
     if (this.blocked || (hasRoom && ++this.#writes % WRITES_PER_TURN)) return count;
     ({ promise: this.blocked, resolve: this.#unblock } = Promise.withResolvers());
@@ -261,6 +264,8 @@ class Sink {
     if (!framing) return (this.#socket.end(), this.#onEnd(!this.blocked));
     if (this.#written < size) return this.#mismatch();
     this.beforeEnd(this.#written);
+    // An exchange that dozes does not restart its timeout at the end.
+    if (!this.isFull) this.#socket.onProgress();
     this.#onEnd(size === undefined ? this.#socket.write(joinBytes(["0\r\n\r\n"])) : !this.blocked);
   }
   fail(error) {

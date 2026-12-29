@@ -27,6 +27,7 @@
  * - closeAbandoned(isRareCall) comes when there are no descriptors left. It returns whether it has closed any. "reliefs" changes whenever it has.
  * - makeRoomFor(name) does that before a call on a thread, if the call would find none.
  * - lookAtDescriptors() comes between turns of the engine while many are open, and untilSearch() between those of a static loop.
+ * - hasRegistrations() tells those searches whether a FinalizationRegistry waits for an object.
  * - mindPorts() comes before the loop waits, and when the engine takes the lead.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
@@ -744,8 +745,12 @@ function awaitInContext(operation, values) {
   if (posted !== values) return posted;
   for (let i = 0; i < values.length; i++) $put(values, i, sendable($at(values, i)));
   (giveContext(), $c_host_text(operation));
-  for (const value of values) send(value);
-  return awaitEngine();
+  try {
+    for (const value of values) send(value);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function callInEngine(f, self, args) {
   const count = args.length;
@@ -1729,6 +1734,15 @@ const SYSTEM = {
     }
     return second();
   },
+  /** For a Message of bodies.js, whose own handlers would let such a timeout pass. */
+  moveMessage(message, o, name, make) {
+    const { body } = message;
+    try {
+      return message.move(o, name, make);
+    } catch (error) {
+      throw (message.finishMoveLater(o, name, body), error);
+    }
+  },
   uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
   requiresLibrary: (f, name) =>
@@ -1758,8 +1772,8 @@ const SYSTEM = {
   engineRunsScripts: () => $c_host_runs_code(),
   /** For such an object and the engine's. */
   watchProperties(o, real) {
-    o.$$twinIn = "";
-    ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
+    engine("watchReal", real);
+    ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
   },
   /** Whether it is a static array of bytes that has some, and all of an ordinary buffer that only static code has. */
   canMoveBytes(x) {

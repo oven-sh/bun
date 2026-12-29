@@ -10,10 +10,10 @@ enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, H
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
-enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
-static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
+enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
+static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -194,6 +194,10 @@ struct Bridge {
 
   Wrappers wrappers;
   WTF::Vector<i32> collected;
+  // See "host_note_instance". The engine has taken the first so many.
+  struct Note { String path; std::array<f64, 5> timer; };
+  WTF::Vector<Note> notes;
+  u64 taken_notes = 0;
   Held held;
   Heirs heirs;
   // See dyn_note_buffer.
@@ -1144,21 +1148,46 @@ RARE void free_released(void) {
   // These take at most a twentieth of the time, since the heap may be large, or the bytes still in use.
   BRIDGE.next_full_collection = began + (MonotonicTime::now() - began) * 20;
 }
+// The last message is not going to be read any further. Its objects that have no wrapper count as collected, or they would wait for one forever.
+RARE void forget_unsent(u64 from) {
+  for (auto item : BRIDGE.outgoing.subspan(from)) {
+    i32 id = item.pointer == (P)Tag::Static ? item.number : 0;
+    // The buffer of a borrower gets its wrapper in any case.
+    if (id > 0 && !BRIDGE.wrappers.find(id) && !BRIDGE.views_with_buffers.contains(id - 1)) BRIDGE.wrappers.ensure(id), BRIDGE.collected.append(id);
+  }
+}
+// One may lead to another message, which takes the rest. So does the next message if one throws.
+OUTLINE void take_notes(void) {
+  auto& vm = BRIDGE.realm->vm();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  while (BRIDGE.notes.size()) {
+    auto note = WTF::move(BRIDGE.notes[BRIDGE.taken_notes++]);
+    if (BRIDGE.taken_notes == BRIDGE.notes.size()) BRIDGE.notes.shrink(0), BRIDGE.notes.shrinkCapacity(16), BRIDGE.taken_notes = 0;
+    auto timer = [&](u32 n) { return JSC::jsNumber(note.timer[n]); };
+    if (note.path.isNull()) call_part(PART(MoveTimer), { timer(0), timer(1), timer(2), timer(3), timer(4) });
+    else call_part(PART(NoteInstance), { JSC::jsString(vm, note.path.releaseImpl()) });
+    RETURN_IF_EXCEPTION(scope, );
+  }
+}
 static void take_message(JSC::MarkedArgumentBuffer& values) {
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   u64 flags = BRIDGE.flags, jobs = BRIDGE.jobs, ticks = BRIDGE.ticks;
   {
     Message message;
-    if (UNLIKELY(BRIDGE.views_with_buffers.size())) share_new_buffers();
-    if (UNLIKELY(BRIDGE.text_changes.size())) repeat_changes();
+    if (UNLIKELY(BRIDGE.views_with_buffers.size() | BRIDGE.text_changes.size() | BRIDGE.notes.size())) {
+      if (BRIDGE.views_with_buffers.size()) share_new_buffers();
+      if (BRIDGE.text_changes.size()) repeat_changes();
+      if (BRIDGE.notes.size() && !(flags & IS_QUESTION)) take_notes();
+      RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
+    }
     if (jobs | ticks | (flags & HAS_REJECTIONS)) {
       call_part(PART(Owe), { JSC::jsNumber(jobs), JSC::jsNumber(ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
-      RETURN_IF_EXCEPTION(scope, );
+      RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
     }
     for (values.append(message.string()); message.at < message.end;) {
       JSValue value = message.value();
-      RETURN_IF_EXCEPTION(scope, );
+      RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
       values.append(value);
     }
     if (values.hasOverflowed()) die("out of memory");
@@ -1167,8 +1196,8 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
   if (UNLIKELY(BRIDGE.may_have_lost_symbols) && !(flags & IS_QUESTION) && !BRIDGE.start) unpair_lost_symbols();
   if (UNLIKELY(BRIDGE.held.has_collected)) find_collected();
-  if (std::exchange(BRIDGE.has_promises, false)) {
-    call_part(PART(Follow), {});
+  if (BRIDGE.has_promises && !(flags & IS_QUESTION)) {
+    BRIDGE.has_promises = false, call_part(PART(Follow), {});
     RETURN_IF_EXCEPTION(scope, );
   }
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);
@@ -1500,6 +1529,15 @@ static void* serve(void) {
 }
 INLINE void let_go_of_wrappers(void) { if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round(); }
 INLINE B has_shared_much_text(void) { return BRIDGE.shared_text_bytes > 4 << 20; }
+// The program had no room to read a request, or to write its reply.
+RARE JSValue throw_refusal(void) {
+  auto* realm = BRIDGE.realm;
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  B is_deep = (u64)programStack < STACK_BOTTOM + STACK_GUARD + LIBRARY_STACK;
+  // As in "make_request".
+  if (BRIDGE.has_realms) return JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String(is_deep ? "Maximum call stack size exceeded."_s : "Out of memory"_s).releaseImpl())), JSValue();
+  return is_deep ? JSC::throwStackOverflowError(realm, scope) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
+}
 static JSValue await_reply(void* (*start)()) {
   auto* realm = BRIDGE.realm;
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
@@ -1524,6 +1562,7 @@ static JSValue await_reply(void* (*start)()) {
   if (word == Word::Throw) return JSC::throwException(realm, scope, values.at(1)), JSValue();
   if (word == Word::Return) return values.at(1);
   scope.release();
+  if (UNLIKELY(word == Word::Refuse)) return throw_refusal();
   return PART(Inherited)->putDirectIndex(realm, 0, values.at(1)), PART(Inherited);
 }
 
@@ -2215,6 +2254,17 @@ static void host_bytes(P bytes) {
 static void host_text(P s) {
   if (STRESSING && (u64)s >= HEAP) provoke_detour();
   flatten_first(s), host_bytes(s);
+}
+// A note comes ahead of the next message to be read. It is for news that only goes once, and must not be lost with a message.
+static void host_note_instance(P path) {
+  Bridge::Note note { text_of(path), {} };
+  BRIDGE.notes.append(WTF::move(note));
+}
+static void host_note_timer(f64 id, f64 delay, u64 repeats, u64 is_held, f64 age) { BRIDGE.notes.append(Bridge::Note { {}, { id, delay, (f64)repeats, (f64)is_held, age } }); }
+// Takes back the message that is being written, if any. What is in front of it is being read by the engine.
+static void host_drop_message(void) {
+  if (UNLIKELY(BRIDGE.outgoing.size() > BRIDGE.start)) forget_unsent(BRIDGE.start), BRIDGE.outgoing.shrink(BRIDGE.start);
+  state.is_in_message = false;
 }
 // About what the engine maps as it starts.
 RARE void make_room_for_engine(u64 bytes = 192 << 20) {

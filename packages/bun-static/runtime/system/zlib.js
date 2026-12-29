@@ -246,8 +246,9 @@ class Handle {
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
     // A short input may turn out to have a long result, which is for a thread too.
-    const result = bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20));
-    this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28));
+    const result =
+      bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20), true);
+    this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28), true);
     return (this.#hasBegun = true);
   }
   reset() {

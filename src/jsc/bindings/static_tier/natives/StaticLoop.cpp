@@ -12,13 +12,18 @@
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "libusockets.h"
+#include <JavaScriptCore/DeferGCInlines.h>
+#include <JavaScriptCore/HeapIterationScope.h>
+#include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/Protect.h>
+#include <JavaScriptCore/SubspaceInlines.h>
 #include <bun-usockets/src/internal/internal.h>
 #include <condition_variable>
 #include <deque>
 #include <linux/futex.h>
 #include <list>
 #include <map>
+#include <netinet/in.h>
 #include <poll.h>
 #include <semaphore.h>
 #include <sys/epoll.h>
@@ -48,6 +53,8 @@ extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" void Bun__StaticTier__closeAtOnce(bool);
+extern "C" bool Bun__StaticTier__isUncollected(int fd);
+extern "C" void Bun__StaticTier__forgetUncollected(int fd);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" uint64_t Bun__StaticTier__formerListener(us_socket_group_t*);
@@ -418,10 +425,10 @@ struct DescriptorUse {
     // Those that are no sockets, if many are open.
     int files = 0;
     int calls = 0;
+    // Any process with the engine has about so many.
+    static constexpr int usual = 16;
     explicit DescriptorUse(bool countsFiles)
     {
-        // Any process with the engine has about so many.
-        constexpr int usual = 16;
         rlimit limits;
         limit = getrlimit(RLIMIT_NOFILE, &limits) ? 0 : std::min<rlim_t>(limits.rlim_cur, INT_MAX / 2);
         // It is odd, since sockets and files often take turns.
@@ -451,8 +458,59 @@ static List descriptorUse(bool countsFiles, int owned)
     DescriptorUse use(countsFiles);
     return { use.limit, use.free, use.files };
 }
+// Whether so many are open beside the files of uncollected.rs and the clients of servers. Any number of them could lie between samples.
+static bool hasCollectibleDescriptors(int wanted, int limit)
+{
+    constexpr int longestGap = 1 << 16;
+    Vector<in_port_t, 8> ports;
+    for (int fd = DescriptorUse::usual, last = fd; fd < limit && fd - last < longestGap && wanted; fd++) {
+        union {
+            sockaddr any;
+            sockaddr_in internet;
+        } address {};
+        socklen_t size = sizeof address;
+        if (Bun__StaticTier__isUncollected(fd))
+            last = fd;
+        else if (getsockname(fd, &address.any, &size)) {
+            if (errno != EBADF)
+                last = fd, wanted--;
+        } else if (last = fd; address.any.sa_family == AF_UNIX) {
+            // A client has the name of its listener.
+            wanted -= size <= sizeof(sa_family_t);
+        } else {
+            // Or its port, which IPv6 has in the same place.
+            wanted -= ports.appendIfNotContains(address.internet.sin_port);
+        }
+    }
+    return !wanted;
+}
+// Whether a FinalizationRegistry of the engine waits for an object, and may then close any descriptor.
+static bool engineHasRegistrations()
+{
+    auto* global = defaultGlobalObject();
+    auto* space = global ? global->vm().heap.finalizationRegistrySpace<JSC::SubspaceAccess::Concurrently>() : nullptr;
+    if (!space)
+        return false;
+    JSC::DeferGCForAWhile deferred(global->vm());
+    JSC::HeapIterationScope scope(global->vm().heap);
+    bool isFound = false;
+    space->forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
+        if (isFound)
+            return;
+        auto* registry = static_cast<JSC::JSFinalizationRegistry*>(cell);
+        auto* function = dynamicDowncast<JSC::JSFunction>(registry->internalField(JSC::JSFinalizationRegistry::Field::Callback).get());
+        Locker locker { registry->cellLock() };
+        // That of node:diagnostics_channel has the names of channels, in any server.
+        if (function && function->isHostOrBuiltinFunction())
+            isFound = registry->liveRegistrations(locker).containsIf([](auto& entry) { return !entry.heldValue.isString() && !entry.heldValue.isSymbol(); });
+        else
+            isFound = registry->liveCount(locker);
+    });
+    return isFound;
+}
 static double sizeOfEngine() { return Memory::runtime->sizeOfEngine(); }
 static void closeAtOnce(bool isOn) { Bun__StaticTier__closeAtOnce(isOn); }
+static void noteCollectible(int fd) { Bun__StaticTier__forgetUncollected(fd); }
 // The engine cannot collect the owner of a file while a dead object of the program has that. See runtime/system/descriptors.js.
 static uint64_t nextLookAtDescriptors;
 NEVER_INLINE static void lookAtDescriptors(us_loop_t* loop)
@@ -1868,6 +1926,7 @@ static void forgetDescriptor(int fd)
 {
     if (clients && fd >= 0)
         clients->clear(fd);
+    Bun__StaticTier__forgetUncollected(fd);
     awaitOutbox(fd);
 }
 static void leaveDescriptorToEngine(int fd)
@@ -1887,7 +1946,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

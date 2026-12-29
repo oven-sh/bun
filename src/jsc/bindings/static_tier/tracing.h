@@ -1121,7 +1121,7 @@ struct Marker {
   List<Range> found_in_large;
   Address latest = 0;
   // Those behind the symbols are in the order of their addresses.
-  std::span<u32> fixed_objects;
+  static inline std::span<u32> fixed_objects;
   [[gnu::noinline]] B is_fixed_object(u32 p) {
     if (!fixed_objects.data()) {
       u32 *first = (u32*)R_P(program.objects), *end = first;

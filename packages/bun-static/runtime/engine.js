@@ -424,10 +424,6 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
-      case "instance":
-        for (let n = 4; n < arguments.length; n++)
-          (crossedClasses.add(arguments[n]), atFirstInstance.get(arguments[n])?.());
-        return a;
       case "pinned":
         return (pinBuffer(a, true), a);
       case "pattern":
@@ -460,7 +456,8 @@ function bridge(roots, units, open) {
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell. The value of a promise may lead back to it.
-    if (kind === "promise" && o && !subscriptions) unsubscribed.push({ promise: o, id: undefined, isEarly: true });
+    if (kind === "promise" && o && !subscriptions)
+      unsubscribed.push({ promise: o, id: undefined, isEarly: true, isPending: false, isLate: false });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -476,9 +473,8 @@ function bridge(roots, units, open) {
     if (kind === "twin") return addTwin(memberAt(a, b));
     if (kind === "promise") {
       const { promise } = newResolvers();
-      return (unsubscribed.push({ promise, id, isEarly: false }), promise);
+      return (unsubscribed.push({ promise, id, isEarly: false, isPending: !a, isLate: false }), promise);
     }
-    if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...parse(b)), c && (timers.get(a)._idleStart -= c));
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
       // It has one number in both tiers.
@@ -657,17 +653,29 @@ function bridge(roots, units, open) {
   const takenReactions = new WeakMap();
   /** How many requests of `follow` are in progress. */
   let subscriptions = 0;
+  /** The pending promises whose request has failed, as on a full stack. Each message tries them again. */
+  const postponed = [];
   function follow() {
     if (unpaired.length) pairAll();
+    while (!subscriptions && postponed.length) unsubscribed.push(postponed.shift());
+    let failure;
     for (let deferred; (deferred = unsubscribed.shift());) {
       subscriptions++;
       try {
-        const state = request(Op.THEN, deferred.promise, deferred, deferred.id);
+        const { promise, id, isLate } = deferred;
+        const state = isLate ? request(Op.THEN, promise, deferred, id, true) : request(Op.THEN, promise, deferred, id);
         if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
+      } catch (error) {
+        // A late one has nothing to do with this message.
+        if (!deferred.isLate) failure ??= { error };
+        // Only a settled one is looked at again when it next crosses.
+        if (deferred.isPending) ((deferred.isLate = true), postponed.push(deferred));
       } finally {
         subscriptions--;
       }
     }
+    if (failure || postponed.length) binding.followLater();
+    if (failure) throw failure.error;
     if (isDecorating) return;
     try {
       isDecorating = true;
@@ -2592,6 +2600,11 @@ function bridge(roots, units, open) {
       for (const [id, { _destroyed }] of timers) if (_destroyed) request(Op.TIMER, id, true);
       timerLimit = 2 * timers.size + 64;
     },
+    moveTimer(id, delay, repeats, isHeld, age) {
+      OPERATIONS.startTimer(id, delay, repeats, isHeld);
+      if (age) timers.get(id)._idleStart -= age;
+    },
+    noteInstance: path => (crossedClasses.add(path), atFirstInstance.get(path)?.()),
     // Without a computed read of Intl itself, AOT would lock its classes.
     format: (name, setup) => new (firstValues.get(Intl)?.get(name) ?? Intl[name])(...fromSetup(setup)),
     claimWarning(code) {
@@ -4098,7 +4111,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

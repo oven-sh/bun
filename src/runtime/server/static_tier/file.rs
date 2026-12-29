@@ -54,6 +54,7 @@ pub(super) fn open(call: &mut Call<'_>) -> Outcome {
     if bun_sys::S::ISDIR(stat.st_mode) {
         return Some((-libc::EISDIR).into());
     }
+    bun_sys::uncollected::note(file.fd());
     exchange.opened.set(Some(file));
     Some(if bun_sys::S::ISREG(stat.st_mode) {
         stat.st_size as f64

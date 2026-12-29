@@ -159,6 +159,10 @@ class Link {
   #until = Infinity;
   #alarm = Infinity;
   #timer;
+  /** The time that it was last allowed. That starts again whenever output leaves. */
+  #allowed = 0;
+  /** The end of its rest by the wall clock. The other one misses the time in which the machine sleeps. */
+  #lastDate = Infinity;
   /** Input and an end that have come during a blocking call, and those that would pass them. */
   #deferred = [];
   constructor(key, context, options) {
@@ -191,16 +195,17 @@ class Link {
     return (hasDropped = true);
   }
   /** From now on. Zero is no limit. */
-  allow(time) {
-    this.#until = time ? $prelude.clock(1) + time : Infinity;
+  allow(time, left = time) {
+    this.#allowed = time;
+    this.#until = time ? $prelude.clock(1) + left : Infinity;
     if (this.#until >= this.#alarm) return;
     clearTimeout(this.#timer);
-    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), time), this.#until];
+    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), left), this.#until];
   }
   #checkTime() {
-    const left = this.#until - $prelude.clock(1);
+    const left = Math.max(this.#until, this.socket.sentAt + this.#allowed) - $prelude.clock(1);
     this.#alarm = Infinity;
-    if (left > 0) return this.allow(left);
+    if (left > 0) return this.allow(this.#allowed, left);
     this.lookAtDozer() || this.dozer?.exchange?.wake();
     this.user ? this.user.expire() : this.close();
   }
@@ -209,6 +214,7 @@ class Link {
     [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
     (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
+    this.#lastDate = $prelude.clock(0) + (lifetime || Infinity);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
     if (alike.length > (this.isUnix ? 2 : 1) * pool.size) alike[0].close();
@@ -219,7 +225,8 @@ class Link {
   }
   /** The loop may not have had a turn since the server closed it. */
   revive() {
-    if ($prelude.clock(1) > this.#until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
+    const isTooOld = $prelude.clock(1) > this.#until || $prelude.clock(0) > this.#lastDate;
+    if (isTooOld || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
     return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
@@ -829,7 +836,7 @@ class Exchange {
     if (typeof content === "string") this.deflate(new Deflation(id, content), finish);
     else if (!level) inSteps();
     else if (content.length <= MAX_INLINE_COMPRESSION) takeWhole($sys.codecWhole(id, content, 2 ** 29));
-    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29);
+    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29, true);
   }
   deflate(deflation, finish) {
     const args = deflation.next();

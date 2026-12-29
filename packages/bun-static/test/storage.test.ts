@@ -317,6 +317,118 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("files that no collection would close bring one on only at the limit", async () => {
+    using directory = tempDir("bun-static-storage", {});
+    const output = join(String(directory), "main");
+    await build(join(import.meta.dir, "scarcity/unowned-descriptors.mjs"), output);
+    const IN_ENGINE = `(fs => ({
+      open: () => fs.openSync("large"),
+      close: fd => fs.closeSync(fd),
+      handle: () => fs.promises.open("large"),
+      sink: () => Bun.file("out").writer(),
+      fetch: url => fetch(url),
+      register(fd, owner = {}) {
+        (globalThis.registry ??= new FinalizationRegistry(held => fs.closeSync(held.fd))).register(owner, { fd });
+        return owner;
+      },
+      channel: () => void (globalThis.channel ??= process.getBuiltinModule("diagnostics_channel").channel("name")),
+      port: Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(Bun.file("large")) }).port,
+    }))(process.getBuiltinModule("fs"))`;
+    const [without, withOwner] = ["kept EMFILE collected\n", "collected EMFILE collected\n"];
+    const expected: Record<string, string> = {
+      number: without,
+      stream: without,
+      response: without,
+      numberOfEngine: without,
+      responseOfEngine: without,
+      handle: withOwner,
+      handleOfEngine: withOwner,
+      sinkAfterNumber: withOwner,
+      sinkAfterCloseInEngine: withOwner,
+      registered: withOwner,
+      registeredInEngine: withOwner,
+      besideRequest: withOwner,
+      besideChannel: without,
+      sinkBetweenSamples: withOwner,
+    };
+    const found: Record<string, string> = {};
+    await Promise.all(
+      Object.keys(expected).map(async kind => {
+        // A search is due within a second.
+        const time = expected[kind] === without ? "1500" : "30000";
+        const limit = kind === "sinkBetweenSamples" ? 1024 : 200;
+        const cmd = ["/bin/sh", "-c", `ulimit -n ${limit}; exec "$0" "$@"`, output, kind, time];
+        const { stdout, stderr } = await run(cmd, { IN_ENGINE });
+        found[kind] = stdout + stderr;
+      }),
+    );
+    expect(found).toEqual(expected);
+  });
+
+  test("a file that a thread could not open gets a descriptor that has been closed before its reply", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        import net from "node:net";
+        import { promisify } from "node:util";
+        if (process.env.CODE) require("node:vm").runInThisContext(process.env.CODE);
+        // A server leaves its files to threads.
+        await new Promise(resolve => net.createServer().unref().listen(0, "127.0.0.1", resolve));
+        await fs.promises.writeFile("file", "text");
+        const taken = [];
+        for (const frees of [true, false])
+          for (const call of [promisify(fs.open), fs.promises.readFile, path => Bun.file(path).text()]) {
+            try {
+              while (true) taken.push(fs.openSync("/dev/null"));
+            } catch {}
+            const result = call("file").then(() => "done", error => error.code);
+            // Like a collection, it keeps the loop from its closes.
+            Bun.sleepSync(100);
+            if (frees) fs.closeSync(taken.pop());
+            console.log(await result);
+          }`,
+    });
+    const output = join(String(directory), "main");
+    await build(`${output}.mjs`, output);
+    const stdout = "done\ndone\ndone\nEMFILE\nEMFILE\nEMFILE\n";
+    for (const variables of [{}, { CODE: "Bun.version" }])
+      expect(await run(["/bin/sh", "-c", 'ulimit -n 100; exec "$0"', output], variables)).toMatchObject({
+        stdout,
+        stderr: "",
+        exitCode: 0,
+      });
+  });
+
+  test("a relative path gets no second try in another directory", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        import { resolve } from "node:path";
+        const chdir = process.env.CODE ? require("node:vm").runInThisContext(process.env.CODE) : to => process.chdir(to);
+        for (const name of "ab") (fs.mkdirSync(name), await fs.promises.writeFile(name + "/file", name));
+        await fs.promises.copyFile("a/file", "a/copy");
+        chdir("a");
+        for (const path of ["file", Buffer.from("file"), resolve("file"), Buffer.from(resolve("file"))]) {
+          const taken = [];
+          try {
+            while (true) taken.push(fs.openSync("/dev/null"));
+          } catch {}
+          const result = fs.promises.readFile(path, "utf8").catch(error => error.code);
+          Bun.sleepSync(100);
+          chdir("../b");
+          for (const fd of taken) fs.closeSync(fd);
+          console.log(await result);
+          chdir("../a");
+        }`,
+    });
+    const output = join(String(directory), "main");
+    await build(`${output}.mjs`, output);
+    for (const variables of [{}, { CODE: "Bun.version, to => process.chdir(to)" }])
+      expect(await run(["/bin/sh", "-c", 'ulimit -n 100; exec "$0"', output], variables)).toMatchObject({
+        stdout: "EMFILE\nEMFILE\na\na\n",
+        stderr: "",
+        exitCode: 0,
+      });
+  });
+
   test("a form's file without a name has none in the engine", async () => {
     await expectOutput(
       `const form = new FormData();
@@ -1277,6 +1389,26 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       const stdout = "cached loop loop\naé 131070\nevicted thread loop\nold true\npiped 0\n";
       expect(await run([output])).toMatchObject({ stdout, stderr: "", exitCode: 0 });
     },
+  );
+
+  testOfMemory.each([
+    "zlib.brotliCompress(input, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } }, callback)",
+    "zlib.zstdCompress(input, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 15 } }, callback)",
+    "Bun.zstdCompress(input, { level: 15 }).then(() => callback(null))",
+  ])("a result that waits for a busy program does not keep its encoder: %s", call =>
+    expectOutput(
+      `import fs from "node:fs";
+      import zlib from "node:zlib";
+      const input = crypto.getRandomValues(new Uint8Array(6000)).toHex();
+      const before = process.memoryUsage.rss();
+      const errors = Array.from({ length: 1000 }, () => new Promise(callback => ${call}));
+      const stateOf = id => fs.readFileSync("/proc/self/task/" + id + "/stat", "latin1");
+      do Bun.sleepSync(100);
+      while (fs.readdirSync("/proc/self/task").filter(id => stateOf(id).includes(") R")).length > 1);
+      const growth = process.memoryUsage.rss() - before;
+      console.log(growth < 2e8 || growth, ...new Set(await Promise.all(errors)));`,
+      "true null\n",
+    ),
   );
 
   testOfMemory("a server's threads go on while its loop is busy", () =>

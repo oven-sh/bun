@@ -5,6 +5,7 @@ export const compiles = ["node:diagnostics_channel"];
 export const patches: Area["patches"] = {
   "node:diagnostics_channel": [
     [/^const setHook = .*/m, ""],
+    [/^const finalizers = /m, "const finalizers = $prelude.hooks.registryOfChannels = "],
     [/^function isWithoutSubscribers\([^]*?^\}/m, ""],
     // The rest connects the channels to native code.
     [

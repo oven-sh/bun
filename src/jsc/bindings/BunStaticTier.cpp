@@ -226,6 +226,8 @@ static char** arguments;
 // In milliseconds of CLOCK_MONOTONIC, from whichever runtime runs.
 static double startOfClock;
 static const u8* notes;
+// A packer may have loaded them into memory with no file behind it. Pages that are dropped there come back as zeros.
+static bool mustKeepNotes;
 extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
@@ -489,6 +491,8 @@ RARE bool moveLoadedImage(Program& header)
         notes = (u8*)&imageInMemory[SEGMENT + header.data_size + header.code_size];
     if (!provideAddresses(header))
         return false;
+    // The header has been copied, so it can serve as a test.
+    mustKeepNotes = madvise(imageInMemory.data(), SEGMENT, MADV_DONTNEED) || memcmp(&header, &imageInMemory[HEADER_OFFSET], sizeof header);
     memcpy((P)SHAPES, imageInMemory.data() + SEGMENT + header.shapes, header.shapes_size);
     memcpy((P)SHAPES + header.shapes_size, imageInMemory.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
     return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);

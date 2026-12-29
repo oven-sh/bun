@@ -450,9 +450,10 @@ class Timer {
   }
   $$noteMove(isExact) {
     "use reserve";
+    // If there is no room for it, nothing has changed yet.
+    timersInEngine.set(this.$$number, this);
     if (timerHas(this, TimerIs.HELD) && !timerHas(this, TimerIs.MOVED)) heldTimers--;
     (markTimer(this, TimerIs.MOVED, true), markTimer(this, TimerIs.EXACT, isExact));
-    timersInEngine.set(this.$$number, this);
   }
   $$stop(hasFired) {
     "use shared";
@@ -512,13 +513,10 @@ class Timer {
     if (!isImmediate && (!keepsTimeouts() || this.$$place < 0)) return sendCopy("timer", this.$$number);
     // The engine's code may change it, so the engine keeps it from now on. An immediate keeps its place here too.
     const age = isImmediate ? 0 : Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
-    (removeTimeout(this), this.$$noteMove(true));
-    sendCopy(
-      "timer",
-      this.$$number,
-      "[" + this.$$delay + "," + timerHas(this, TimerIs.REPEATING) + "," + timerHas(this, TimerIs.HELD) + "]",
-      age,
-    );
+    const [id, delay] = [numberOnly(this.$$number), numberOnly(this.$$delay)];
+    const [repeats, isHeld] = [+timerHas(this, TimerIs.REPEATING), +timerHas(this, TimerIs.HELD)];
+    (this.$$noteMove(true), removeTimeout(this), $c_host_note_timer(id, delay, repeats, isHeld, numberOnly(age)));
+    sendCopy("timer", id);
   }
   get _destroyed() {
     return !timerHas(this, TimerIs.WAITING) && !timerHas(this, TimerIs.FIRING);

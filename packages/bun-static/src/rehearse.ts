@@ -17,6 +17,7 @@ const [SLOWED, WATCHED, PAUSE] = [500, 2000, 60];
 type Turns = Map<number, number>;
 /** With the turn at which each stage began, and of a whole run the first after its start. `pages` is by how they are touched. */
 type Run = { stages: number[]; pages: Turns[]; started?: number };
+type Kind = { areWhole: boolean; mapsByPage: boolean };
 
 /** A process may be gone at any time. */
 function attempt<T>(action: () => T) {
@@ -127,7 +128,7 @@ function touchesOf(pages: Turns, how: number) {
 }
 
 /** A page that is read in vain takes little time, but one that is mapped in vain counts as memory. */
-function listsOfStage(runs: Run[], skipped: Turns[], share: number, areWhole: boolean) {
+function listsOfStage(runs: Run[], skipped: Turns[], share: number, { areWhole, mapsByPage }: Kind) {
   const [read, mapped, written] = [share, 0.75, 0.75].map((share, how) =>
     votesOf(
       runs,
@@ -138,7 +139,7 @@ function listsOfStage(runs: Run[], skipped: Turns[], share: number, areWhole: bo
   );
   // A run that is unlike these gets the copies too.
   for (const [page] of [...written].sort((a, b) => a[1] - b[1]).slice((4 << 20) / PAGE)) written.delete(page);
-  // A fault maps 64 KB.
+  // A fault maps 64 KB, except with --map-by-page.
   const maps = new Map<number, Touch>();
   for (const [page, turn] of mapped)
     if (!written.has(page) && !(maps.get(page >> 4)?.turn! <= turn))
@@ -153,10 +154,11 @@ function listsOfStage(runs: Run[], skipped: Turns[], share: number, areWhole: bo
     // There has to be one, and the first page is read anyway.
     reads.push(...touchesOf(later.size ? later : later.set(0, 0), READ_LATER));
   }
-  return [reads, [...writes, ...maps.values()]];
+  for (const page of written.keys()) mapped.delete(page);
+  return [reads, [...writes, ...(mapsByPage ? touchesOf(mapped, MAP) : maps.values())]];
 }
 
-function listsOf(all: Run[], areWhole: boolean) {
+function listsOf(all: Run[], kind: Kind) {
   // A run that does little, such as one that prints its usage, has no say.
   const most = Math.max(...all.map(run => run.pages[READ].size));
   const runs = all.filter(run => run.pages[READ].size > most / 5);
@@ -168,9 +170,9 @@ function listsOf(all: Run[], areWhole: boolean) {
   return [
     ...[touchesOf(loaded, READ), []],
     ...[AT_TERMINAL, ELSEWHERE].flatMap(stage =>
-      listsOfStage(plain(having(stage).length ? having(stage) : runs), [loaded], 0.25, areWhole),
+      listsOfStage(plain(having(stage).length ? having(stage) : runs), [loaded], 0.25, kind),
     ),
-    ...listsOfStage(having(WITH_ENGINE), usual, 0.5, areWhole),
+    ...listsOfStage(having(WITH_ENGINE), usual, 0.5, kind),
   ].map(list => list.sort((a, b) => +(a.how === READ_LATER) - +(b.how === READ_LATER) || a.turn - b.turn));
 }
 
@@ -201,7 +203,7 @@ export async function rehearse(link: string, cmd: string[], areWhole = false) {
     replace(end + 1, end);
     runs = await runsOf(end, cmd, areWhole);
     if (!runs.length) throw new Error("the command was not seen to start the program");
-    lists = listsOf(runs, areWhole);
+    lists = listsOf(runs, { areWhole, mapsByPage: plansReads === 2 });
   } catch (error) {
     replace(listed, bytes.length);
     throw error;

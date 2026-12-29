@@ -53,6 +53,8 @@ static void map_sparsely(u64 from, u64 to, u64 code_per_read = 0) {
   uffdio_register range { { from, to - from }, UFFDIO_REGISTER_MODE_WP, 0 };
   B is_watched = paging.watcher >= 0 && !ioctl(paging.watcher, UFFDIO_REGISTER, &range);
   if (paging.is_cold && code_per_read) cut(from, to, std::max(code_per_read, page), 0);
+  // With a rehearsal, that is still to come. It would cut nothing if all of it had the advice.
+  else if (paging.began_cold && code_per_read) return;
   else if (is_watched) advise_pages(from, to, MADV_NOHUGEPAGE);
   else if (paging.folio) cut(from, to, paging.folio, std::max<u64>(SEGMENT / 2, page));
 }

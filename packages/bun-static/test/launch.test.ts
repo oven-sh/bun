@@ -27,6 +27,7 @@ function main(steps) {
     if (step === "linger") Bun.sleepSync(300);
     if (step === "wait") for (const end = Date.now() + 5000; threads() > 1 && Date.now() < end; ) Bun.sleepSync(1);
     if (step === "look") Object.assign(result, { threads: threads(), resident: status("VmRSS"), anonymous: status("RssAnon"), faults: process.resourceUsage().majorPageFault, blocks: process.resourceUsage().fsRead });
+    if (step === "maps") result.ofCode = readFileSync("/proc/self/maps", "latin1").split(" r-xp ").length;
     if (step === "fds") result.fds = readdirSync("/proc/self/fd").join();
     if (step === "churn") {
       const first = process.memoryUsage().heapUsed, sizes = [];
@@ -93,6 +94,16 @@ describe.skipIf(!hasTier || isASAN)("the launch of a large program", () => {
     expect(long.threads).toBe(1);
     expect(long.resident - short.resident).toBeGreaterThan(12);
     expect(done.resident - long.resident).toBeLessThan(3);
+  });
+
+  test.skipIf(availableParallelism() < 2)("has each of them mapped ahead with --map-by-page", async () => {
+    await outputOf(...CLI, "main.mjs", "--no-bundle", "--sealed", "-o", "single", "--profile=profile", "--map-by-page");
+    expect(await rehearse("single", "./single grow read linger")).toMatchObject({ exitCode: 0 });
+    const [before, after] = [await resultOf("./single wait look"), await resultOf("./single wait read look")];
+    expect(after.resident - before.resident).toBeLessThan(3);
+    // From the disk, the code is still cut into small mappings, so that a fault reads little of it.
+    const mappingsOf = async (name: string) => (await uncache(name), (await resultOf(`./${name} wait maps`)).ofCode);
+    expect(await mappingsOf("single")).toBeGreaterThan((await mappingsOf("main")) / 2);
   });
 
   test("fills little more of the heap than it needs", async () => {

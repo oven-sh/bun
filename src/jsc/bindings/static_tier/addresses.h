@@ -44,9 +44,14 @@ RARE B would_exhaust_limit(u64 bytes) {
 }
 // A collection ends the program if it finds no memory for itself, so none of these starts with less.
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
-static i64 needed_to_collect_both(void) {
-  return needed_to_collect() + BRIDGE.realm->vm().heap.objectSpace().capacity() / 4 + 64 * BRIDGE.wrappers.size() + 32 * BRIDGE.hosts.size() + (3 << 20);
+// It has an entry for each cell at most, however large that is.
+static i64 most_for_marking_engine(void) {
+  auto& space = BRIDGE.realm->vm().heap.objectSpace();
+  return space.blocks().set().size() * JSC::MarkedBlock::blockSize / 4 + 8 * space.preciseAllocations().size();
 }
+static i64 least_to_collect_both(void) { return needed_to_collect() + 64 * BRIDGE.wrappers.size() + 32 * BRIDGE.hosts.size() + (1 << 20); }
+// It may also have to start threads.
+static i64 needed_to_collect_both(void) { return least_to_collect_both() + most_for_marking_engine() + (2 << 20); }
 static B suffices_to_collect_both(i64 room) { return room + spare_room() > needed_to_collect_both(); }
 // Takes a collection that returns whether it has helped. A program may go on asking for too much, so those in vain only get a tenth of the time.
 static B unless_in_vain(auto collection) {

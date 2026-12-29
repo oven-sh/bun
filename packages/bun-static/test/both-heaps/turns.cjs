@@ -141,6 +141,12 @@ const cases = {
     } catch {}
     return [engine.drop(), engine.fill(20, 1)];
   },
+  callAfterLists() {
+    try {
+      for (let n = 0; ; n++) engine.keep(engine.list(n));
+    } catch {}
+    return [engine.drop(), engine.fill(20, 1)];
+  },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

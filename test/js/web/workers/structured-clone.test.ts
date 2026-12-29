@@ -3177,7 +3177,7 @@ test.concurrent("queued messages do not copy the names of a large object", async
        const before = process.memoryUsage.rss();
        for (let i = 0; i < 50; i++) port1.postMessage(object);
        // Copies take 260 MB.
-       console.log(process.memoryUsage.rss() - before < 50_000_000);
+       console.log(process.memoryUsage.rss() - before < ${isASAN || isDebug ? 120_000_000 : 50_000_000});
        port2.close();`,
     ],
     env: bunEnv,

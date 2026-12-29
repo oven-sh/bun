@@ -3678,6 +3678,13 @@ describe.concurrent("bun fmt", () => {
       expect(mixed.files).toEqual({ "a.md": '[a](b "c&#10;d&#10;&#10;e") [f](g "h\ni")\n' });
     });
 
+    test.each(["a.md", "a.mdx"])("a `|` in a link in a table stays escaped in %s", async name => {
+      // Prettier 3.10.3 drops the `\`, which makes two cells of it.
+      const text =
+        '| [a](b\\|c "d\\|e") _![f\\|g](h\\\\\\|i)_ |\n| ---------------------------------- |\n\n[j](k|l "m|n")\n';
+      expect(await different({ [name]: text }, [])).toEqual([]);
+    });
+
     describe("a `*` or `_` that is text, in or next to an emphasis", () => {
       // Each row is the text, Bun's output and Prettier 3.10.3's output, in which it pairs up with a marker or joins one.
       test.each([

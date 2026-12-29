@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 44636db3eaf6fa038892839819d130f36a68a40e5d0e72cad7ea1fb55f9e95c9.
+// Written against that file with the SHA-256 97b98576bdd743e02f8a1c05b8a15c6eab05e128cf3114a55f10d52d080813bd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -447,12 +447,14 @@ function poolKeyPart(value: unknown): unknown {
 
 function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
-  if (id === undefined)
-    WeakMapPrototypeSet.$call(
-      poolKeyObjectIds,
-      value,
-      (id = USES_THREADS ? require("internal/threads").exclusively(() => ++poolKeyObjectCount) : ++poolKeyObjectCount),
-    );
+  if (USES_THREADS && id === undefined) {
+    id = require("internal/threads").exclusively(() => {
+      let stored = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
+      if (stored === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (stored = ++poolKeyObjectCount));
+      return stored;
+    });
+  }
+  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
   return `[object #${id}]`;
 }
 

@@ -50,7 +50,7 @@ export const Timeout = b.class({
   internalFields: ["arguments", "callback", "idleTimeout", "repeat", "idleStart"],
   proto: {
     _destroyed: destroyed,
-    _idleStart: { getter: b.any, setter: { capability: "js" }, passThis: true },
+    _idleStart: { getter: b.any, setter: { capability: "js" }, passThis: true, throws: true, threads },
     _idleTimeout: { setter: true, internalField: "idleTimeout", threads },
     _onTimeout: { getter: b.any, setter: { capability: "js" }, passThis: true, threads },
     _repeat: { setter: true, internalField: "repeat", threads },

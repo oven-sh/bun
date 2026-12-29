@@ -972,7 +972,7 @@ Messages go out in the order in which their threads finish. To send progress whi
 
 ## Requests, blobs and signals
 
-Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
+Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `PerformanceObserver`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
 
 The events of `globalThis` are kept to the main thread. On another thread, its `addEventListener()` and `dispatchEvent()` throw a `ConcurrentAccessError`. So does setting `onerror` or `onmessage`.
 

@@ -193,7 +193,10 @@ test("with --hot a Thread does not reload the server of another Thread of its VM
 });
 
 test("requests that have been answered do not count as old memory", async () => {
-  const bytesPerRequest = await run(`
+  // The size of optimized code is part of extraMemorySize.
+  const env = { ...bunEnv, BUN_JSC_useDFGJIT: "0" };
+  const bytesPerRequest = await run(
+    `
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const socket = net.connect(server.port, "127.0.0.1");
     async function send(count) {
@@ -205,7 +208,9 @@ test("requests that have been answered do not count as old memory", async () => 
     await send(400);
     edenGC();
     return (heapStats().extraMemorySize - before) / 400;
-  `);
+    `,
+    env,
+  );
   expect(bytesPerRequest).toBeLessThan(200);
 });
 

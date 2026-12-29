@@ -5,6 +5,7 @@
 // Each statement of a module is a step. A child process tries them until one has to be left to run time. Its parent then repeats
 // the ones before, skips that one and forks again, so nothing is ever undone. Meanwhile top-level variables hold holes, which shows who uses them.
 
+#include "foreseen_shapes.h"
 #include "zones.h"
 
 // As "prebuilt" of a Program.
@@ -896,6 +897,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   b.lists_digests = next(), b.is_cautious = next();
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
+  WTF::Vector<u32> steps_of_shapes(next(), [&](size_t) { return next(); });
   b.modules.fill({}, next());
   pure_natives = new WTF::Vector<u32>(next(), [&](size_t) { return next(); });
   WTF::Vector<std::pair<u32, u32>> plan, stretches;
@@ -948,6 +950,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     if (at != variable.value) STORED(R_P(at)) = variable.value;
     if (variable.is_shared) dprintf(2, "shared %u\n", at);
   }
+  if (steps_of_shapes.size()) foresee_shapes(steps_of_shapes.span());
   auto unset = withhold_variables();
   prune_modules();
   forget_yarr();

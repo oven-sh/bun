@@ -711,7 +711,7 @@ export const REQUESTS = {
   /** The JSON of a `Scanned`, or "" if the cuts may be wrong. */
   scan: (from: number, to: number, impostors: string[]) =>
     stored("scan", from, () => JSON.stringify(scan(source, from, to, impostors)) ?? ""),
-  readProfile: (path: string) => readProfile(path, source),
+  readProfile: (path: string, withShapes?: boolean) => readProfile(path, source, withShapes),
   readTraining,
   /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
   prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary, trained?: Summary) {

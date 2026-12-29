@@ -98,6 +98,8 @@ export interface Summary {
   whereabouts?: Whereabouts[];
   leanings?: number[];
   guesses?: Guess[];
+  /** For "foresee_shapes" of foreseen_shapes.h, if that is asked for. */
+  shapeSteps?: number[];
   /** See orders.ts. */
   engineOrder?: string;
 }
@@ -109,6 +111,20 @@ export const patternsBeside = (path: string) => `${path}.patterns`;
 export const shapesBeside = (path: string) => `${path}.shapes`;
 const linesOf = (path: string) =>
   [...new Set(existsSync(path) ? readFileSync(path, "utf8").split("\n").slice(0, -1) : [])].sort();
+/** And "record_step" of foreseen_shapes.h. */
+export const stepsBeside = (path: string) => `${path}.steps`;
+const MAX_STEPS = 2 ** 16;
+/** Those that more runs have taken come first. So each comes after the one that has led to its shape. */
+function stepsIn(path: string) {
+  const counts = new Map<string, number>();
+  for (const line of (existsSync(path) && readFileSync(path, "utf8").match(/^\d+( \d+ \d+)+$/gm)) || [])
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  return [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_STEPS)
+    .map(([line]) => line.split(" ").map(Number))
+    .flatMap(words => [words.length >> 1, ...words]);
+}
 function rowAt(words: Uint32Array, place: number, from: number) {
   for (let n = 0; n < 64; n++) {
     const at = FACTS + ROW * (((Math.imul(place, 0x9e3779b1) >>> 7) + n) % RUNTIME.FACT_ROWS);
@@ -129,11 +145,12 @@ function readSaved(file: Buffer): Summary | undefined {
 /** A saved profile of the system library alone. train.ts makes it. */
 export const TRAINING = ownFile("../runtime/system.profile");
 export const readTraining = () => readSaved(readFileSync(TRAINING));
-export function readProfile(path: string, source: string): Summary {
+export function readProfile(path: string, source: string, withShapes = false): Summary {
   const file = readFileSync(path);
   if (file.length > 4 && file.readUInt32LE() === ZSTD) {
     const summary = readSaved(file);
     if (!summary) throw new Error(`"${path}" is not a profile that this compiler can read`);
+    if (!withShapes) delete summary.shapeSteps;
     return summary;
   }
   const all = new Uint32Array(file.buffer, file.byteOffset, Math.floor(file.length / 4));
@@ -175,6 +192,7 @@ export function readProfile(path: string, source: string): Summary {
     unsteady: mismatches === false ? undefined : [...new Set(mismatches.match(/(?<=^fatal: )\S+/gm))].sort(),
     marks: groups.slice(0, RUNTIME.MARKS),
     leanings: leaningsOf(totals.subarray(FIRST_BRANCH)),
+    shapeSteps: withShapes ? stepsIn(stepsBeside(path)) : undefined,
     engineOrder: mergedOrder(path),
     recording,
   };

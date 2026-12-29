@@ -15,6 +15,8 @@ export interface Plan {
   steps: [number, number][];
   /** The address of each variable that one statement sets, then the `Progress` that it waits for if it is lazy, or else zeros. */
   declared: number[];
+  /** As in a `Summary`. */
+  shapeSteps: number[];
   /** The addresses of what unsteady.ts finds. */
   unsteady: number[];
   /** Pairs of an address in the image and a zone. See static_tier/zones.h. */
@@ -114,6 +116,8 @@ export async function prebuild(
           0,
           ...plan.declared,
           0,
+          plan.shapeSteps.length,
+          ...plan.shapeSteps,
           plan.modules,
           PURE.length,
           ...PURE.map(name => SYSTEM_NATIVES.get(name)!),

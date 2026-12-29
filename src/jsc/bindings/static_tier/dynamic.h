@@ -563,7 +563,10 @@ static class {
         if (Transition* t = &items[at & (size - 1)]; !t->to || (t->from == from && t->key == key && t->flags == flags)) return t;
     }
   } table, built;
+  // Of the table of a run. Otherwise it goes by that of the build.
+  u32 first_size;
 public:
+  void fix_first_size(void) { first_size = std::max(table.size / 4, 1u); }
   Shape* find(Shape* from, Key key, u32 flags) {
     for (Table* in : { &table, &built }) if (R to = in->size ? in->find(P_R((P)from), key, flags)->to : R(0)) return (Shape*)R_P(to);
     return 0;
@@ -571,7 +574,7 @@ public:
   void add(Shape* from, Key key, u32 flags, Shape* to) {
     if (!is_prebuilding && table.items && is_from_build(table.items)) built = std::exchange(table, {});
     if (3 * table.count >= 2 * table.size) {
-      u32 size = i64_max(2 * table.size ?: built.size / 2, 256);
+      u32 size = i64_max(2 * table.size ?: first_size ?: built.size / 2, 256);
       void* items = is_prebuilding ? calloc(size, sizeof(Transition)) : mmap(0, size * sizeof(Transition), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
       if (items == MAP_FAILED) die("out of memory");
       Table old = std::exchange(table, { (Transition*)items, size, table.count });
@@ -603,6 +606,7 @@ static Shape* new_successor(Shape* from, Key key, u32 flags, B may_go_on) {
   else shapes_made++;
   return settle_shape(made);
 }
+RARE void record_step(const Shape* from, std::span<const Property> added);
 // With a key of 0, the same properties and other flags of the shape. Null once there are too many shapes.
 OUTLINE Shape* find_transition(Shape* from, Key key, u32 flags) {
   // Most shapes only ever have one successor, which then needs no entry.
@@ -614,6 +618,7 @@ OUTLINE Shape* find_transition(Shape* from, Key key, u32 flags) {
     if ((shapes_made >= MAX_SHAPES && (key || !from->declared)) || is_passing_symbol(key)) return 0;
     if (key && has_price(from, key) && !earns_shape(from, key, flags)) return 0;
     s = new_successor(from, key, flags, is_private && !latest && from->parent);
+    if (UNLIKELY(fact_rows)) record_step(from, std::array { Property { key, flags } });
     if (!keeps) transitions.add(from, key, flags, s);
   }
   if (!keeps) return s;
@@ -641,6 +646,7 @@ static Shape* transition(Shape* from, std::span<const Property> added) {
       Shape made { .flags = from->flags, .count = from->count, .properties = from->properties, .name = ~from->name };
       extend_properties(&made, false, added.size());
       for (Property p : added) PROPERTIES(&made)[made.count++] = p, made.name = name_after(made.name, p.key, p.flags);
+      if (UNLIKELY(fact_rows)) record_step(from, added);
       return shapes_made += added.size() / MIN_LEAP, transitions.add(from, hash, LEAP | count, s = settle_shape(made)), s;
     }
   }

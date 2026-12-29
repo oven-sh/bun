@@ -53,6 +53,7 @@ import {
   patternsBeside,
   saveProfile,
   shapesBeside,
+  stepsBeside,
   wronglyRemoved,
 } from "./profile";
 import { rosterPlacers } from "./rosters";
@@ -408,6 +409,7 @@ export class Linker {
     if (record)
       (writeFileSync(record, profile!.words),
         writeFileSync(patternsBeside(record), ""),
+        writeFileSync(stepsBeside(record), ""),
         writeFileSync(shapesBeside(record), ""));
     if (record) (writeFileSync(mismatchesBeside(record), ""), clearOrders(record));
 
@@ -864,6 +866,7 @@ export class Linker {
       frames: this.#frames,
       modules: graph.length,
       declared,
+      shapeSteps: this.#profile?.shapeSteps ?? [],
       zones: this.#profile && this.#savesPages ? this.#zones : [],
       unsteady: differing.flatMap(d => d.address || []),
       stores: wordsOfStores(await this.front.stores, at, variableAt),

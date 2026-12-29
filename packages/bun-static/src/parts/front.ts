@@ -66,6 +66,8 @@ export interface PartOptions {
   withUnmapping?: boolean;
   /** Compress the compiled patterns that are seldom used. The next search with each takes a few microseconds longer. See static_tier/stowed_patterns.h. */
   withStowing?: boolean;
+  /** Make the shapes that the profile has seen. They tell which of the program's names its objects have had, also from input. See static_tier/foreseen_shapes.h. */
+  withShapes?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */
@@ -215,7 +217,9 @@ export class Front {
   /** "cuts" are those of the program without the system library. The parts come in one round or two, in an order that does not depend on the threads. */
   async rounds(cuts?: number[], rules = this.options.rules ?? ""): Promise<AsyncGenerator<CompiledPart>[]> {
     const { source, options, helpers } = this;
-    const reading = options.profile ? this.assistant.ask("readProfile", options.profile) : undefined;
+    const reading = options.profile
+      ? this.assistant.ask("readProfile", options.profile, options.withShapes)
+      : undefined;
     reading?.catch(() => {});
     const isTrained =
       this.system && (!reading || this.hasFloor) && !options.record && !options.without?.includes("training");

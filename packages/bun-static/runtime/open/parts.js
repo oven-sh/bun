@@ -174,6 +174,7 @@ function patternToKeep(given, flags) {
 const sourceToKeep = re => re.$$pattern.source;
 const startPattern = re => ((re.$$lastIndex = 0), preparePattern(re));
 const keepMatch = (pattern, s) => $c_dyn_matched(s, pattern.groups | 0);
+const forgetMatch = () => $c_dyn_restore_match($any([$any("")]));
 function latestMatch() {
   "use shared";
   const captures = $c_dyn_latest_match();

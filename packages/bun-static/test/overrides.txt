@@ -88,6 +88,7 @@ flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
 forgetContexts host.js open/system.js
 forgetEntry open/targets.js open/weak.js
+forgetMatch open/parts.js regexp.js
 formerExports open/host.js open/system.js
 framesOf open/parts.js open/traces.js prelude.js
 fulfill open/reactions.js prelude.js

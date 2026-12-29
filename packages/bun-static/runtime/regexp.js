@@ -791,6 +791,10 @@ const searchSlowly = searchInYarr;
 let latest;
 const keepMatch = (pattern, s, at) => void (latest = { captures: addCaptures([], pattern, s, 0), s, at });
 const latestMatch = () => latest;
+const forgetMatch = () => void (latest = undefined);
+/** An assignment to `RegExp.input` moves the match here, so the next one need not undo it. */
+let earlierMatch;
+let givenInput = "";
 function search(pattern, s, from, sticky) {
   // That one keeps its match by itself.
   if (__inParts && pattern.error) return searchSlowly(pattern, s, from, sticky);
@@ -817,14 +821,27 @@ for (const [keys, read] of [
 ])
   for (const key of keys.split(" ")) {
     const refusal = `RegExp.${keys[0] === "$" ? "$N getters" : keys.split(" ")[0] + " getter"} require RegExp constructor as |this|`;
+    const isInput = keys === "input $_";
     Object.defineProperty(RegExp, key, {
       get() {
         $runtimeOnly();
         if (this !== RegExp) throwTypeError(refusal);
-        return __mentions.lastMatch ? ((latestMatch() && read(latestMatch())) ?? "") : $unsupported(LAST_MATCH);
+        if (!__mentions.lastMatch) return $unsupported(LAST_MATCH);
+        const match = latestMatch() ?? (isInput ? undefined : earlierMatch);
+        return match ? (read(match) ?? "") : isInput ? givenInput : "";
       },
     });
   }
+for (const key of ["input", "$_"])
+  Object.defineProperty(RegExp, key, {
+    set(value) {
+      $runtimeOnly();
+      if (this !== RegExp) throwTypeError("RegExp.input setters require RegExp constructor as |this|");
+      givenInput = `${value}`;
+      earlierMatch = latestMatch() ?? earlierMatch;
+      forgetMatch();
+    },
+  });
 for (const key of ["multiline", "$*"]) Object.defineProperty(RegExp, key, { get: () => false });
 const LAST_MATCH = "reading the last match off RegExp";
 function advance(re, s) {

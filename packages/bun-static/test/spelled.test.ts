@@ -24,41 +24,44 @@ const WITHOUT: Record<string, string> = {
 
 describe.skipIf(!hasTier).each(readdirSync(join(import.meta.dir, "spelled")))("%s", name => {
   const kinds = name.startsWith("open-") ? ["open", "small"] : ["closed", "open"];
-  test.concurrent.each(/^(indirect|gifts|buffers)/.test(name) ? [...kinds, "parts"] : kinds)("%s", async kind => {
-    const [path, exe] = [join(import.meta.dir, "spelled", name), join(directory, `${kind}-${name}.exe`)];
-    const flags = ["--without", WITHOUT[kind]];
-    const build = await run([
-      process.execPath,
-      join(import.meta.dir, "../cli.ts"),
-      path,
-      "-o",
-      exe,
-      "--check",
-      ...flags,
-    ]);
-    expect(build).toMatchObject({
-      stdout: expect.stringMatching(
-        kind === "closed" ? /^\d+ functions;/ : kind === "open" ? /^some objects are dynamic/ : /in parts/,
-      ),
-      exitCode: 0,
-    });
-    for (const [TZ, ...args] of [
-      ["UTC", "1"],
-      ["America/New_York", "2", "wild"],
-    ]) {
-      const expected = await run([process.execPath, path, ...args], { TZ });
-      const actual = await run([exe, ...args], { TZ, BUN_STATIC_STATS: "1" });
-      const lines = actual.stdout.split("\n");
-      expected.stdout.split("\n").forEach((line, n) => expect(lines[n]).toBe(line));
-      if (args.length < 2 && kind !== "parts") expect(actual.stderr).not.toContain("starting the engine");
-      expect([expected.exitCode, actual.exitCode]).toEqual([0, 0]);
-      // A collection in the middle of printing must not take the name of a class.
-      if (name === "shown-methods.js" && args.length > 1)
-        for (let seed = 1; seed <= 40; seed++)
-          expect((await run([exe, ...args], { TZ, BUN_STATIC_STRESS: `${seed}` })).stdout).toBe(expected.stdout);
-    }
-    rmSync(exe);
-  });
+  test.concurrent.each(/^(indirect|gifts|buffers|regexp-input)/.test(name) ? [...kinds, "parts"] : kinds)(
+    "%s",
+    async kind => {
+      const [path, exe] = [join(import.meta.dir, "spelled", name), join(directory, `${kind}-${name}.exe`)];
+      const flags = ["--without", WITHOUT[kind]];
+      const build = await run([
+        process.execPath,
+        join(import.meta.dir, "../cli.ts"),
+        path,
+        "-o",
+        exe,
+        "--check",
+        ...flags,
+      ]);
+      expect(build).toMatchObject({
+        stdout: expect.stringMatching(
+          kind === "closed" ? /^\d+ functions;/ : kind === "open" ? /^some objects are dynamic/ : /in parts/,
+        ),
+        exitCode: 0,
+      });
+      for (const [TZ, ...args] of [
+        ["UTC", "1"],
+        ["America/New_York", "2", "wild"],
+      ]) {
+        const expected = await run([process.execPath, path, ...args], { TZ });
+        const actual = await run([exe, ...args], { TZ, BUN_STATIC_STATS: "1" });
+        const lines = actual.stdout.split("\n");
+        expected.stdout.split("\n").forEach((line, n) => expect(lines[n]).toBe(line));
+        if (args.length < 2 && kind !== "parts") expect(actual.stderr).not.toContain("starting the engine");
+        expect([expected.exitCode, actual.exitCode]).toEqual([0, 0]);
+        // A collection in the middle of printing must not take the name of a class.
+        if (name === "shown-methods.js" && args.length > 1)
+          for (let seed = 1; seed <= 40; seed++)
+            expect((await run([exe, ...args], { TZ, BUN_STATIC_STRESS: `${seed}` })).stdout).toBe(expected.stdout);
+      }
+      rmSync(exe);
+    },
+  );
 });
 
 test.skipIf(!hasTier).concurrent.each([

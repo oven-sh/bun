@@ -112,3 +112,30 @@ describe.each([
     );
   });
 });
+
+test("stubs find the 8-bit atoms of 16-bit keys without the runtime", async () => {
+  using dir = tempDir("threads-costs", {
+    "main.mjs": `
+      import { describe } from "bun:jsc";
+      const name = (i, dash) => ["too long to be found by its text", i].join(dash);
+      const count = Number(process.argv[2]);
+      const table = Object.fromEntries(Array.from({ length: count }, (_, i) => [name(i, "-"), 0]));
+      const keys = Array.from({ length: count }, (_, i) => name(i, "\\u2014").replace(/\\u2014/, "-"));
+      new Thread(() => {
+        for (let i = 0; i < 512_000; i++) if (keys[i % count] in table) table[keys[i % count]]++;
+      }).join();
+      console.log(table[name(0, "-")] * count, keys.every(key => describe(key).includes("8Bit:(0)")));`,
+  });
+  const [source, executable, path] = ["main.mjs", "a.exe", "counts"].map(name => join(String(dir), name));
+  expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  // A single key stays the thread's latest. More of them go into its table.
+  for (const keys of ["1", "64"]) {
+    const result = await run(
+      [executable, keys],
+      { env: { BUN_OPTIONS: undefined } },
+      { BUN_JSC_aotCountsPath: path, BUN_JSC_useGC: "0" },
+    );
+    expect(result).toMatchObject({ stdout: "512000 true\n", exitCode: 0 });
+    expect(sum(readFileSync(path, "utf8"), /^(\d+)\toperation:/gm), `${keys} keys`).toBeWithin(1, 512_000 / 50);
+  }
+}, 120_000);

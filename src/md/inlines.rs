@@ -807,8 +807,9 @@ impl Parser<'_> {
                     if next_matched < content.len()
                         && al.is_none_or(|a| !are_matched_within(matched, a.end))
                     {
+                        let was_link = al.is_some();
                         al = find(next_matched);
-                        if al.is_some() && !is_word_scanned {
+                        if (was_link || al.is_some()) && !is_word_scanned {
                             let rest = &content[i..];
                             let len = bun_core::strings::index_of_any(rest, b" \t\n\r\x0B\x0C");
                             scanned_word_end = base + i + len.unwrap_or(rest.len());

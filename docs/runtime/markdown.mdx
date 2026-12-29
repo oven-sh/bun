@@ -463,7 +463,7 @@ finished.push(...md.end());
 root.render(<>{finished}</>);
 ```
 
-`reactStream()` and `tokensStream()` return the finished list items and table rows of an unfinished block as the same objects each time. React skips them, and you can use them as cache keys. The other streams render the whole unfinished block on each call, and `renderStream()` calls your callbacks for it.
+`reactStream()` and `tokensStream()` return the finished list items and table rows of an unfinished block as the same objects each time. React skips them, and you can use them as cache keys. An item or row is created again if it contains a reference link or a heading with an ID, or if later text changes it. The other streams render the whole unfinished block on each call, and `renderStream()` calls your callbacks for it.
 
 The `raw` of a token depends on the blank lines after it, so `tokensStream()` returns a token from `write()` when the next block starts.
 

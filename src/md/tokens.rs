@@ -403,6 +403,10 @@ impl<'a> TokenBuilder<'a> {
             }
             let indent = left + white.indent - column;
             let next = self.text.get(white.off as usize).copied();
+            let is_blank = next.is_none_or(helpers::is_newline);
+            if is_blank && indent == 0 {
+                break;
+            }
             let mut wanted = if container.op.kind == Kind::Blockquote {
                 if indent >= self.code_indent || next != Some(b'>') {
                     break;
@@ -411,7 +415,7 @@ impl<'a> TokenBuilder<'a> {
                 white = helpers::line_indentation(self.text, column, off);
                 white.indent += column;
                 1
-            } else if indent >= container.indent || next.is_none_or(helpers::is_newline) {
+            } else if indent >= container.indent || is_blank {
                 container.indent
             } else {
                 break;

@@ -93,6 +93,32 @@ test.each(["-\ta\n\n    b", "1.\ta\n\n    b", ">\ta\n>\tb", "-\t\tc", "\tc"])(
   },
 );
 
+test.each([
+  ["", "\n"],
+  ["", " \n"],
+  ["> ", ">\n"],
+])("blank lines do not visit all the lists that they are in (%j, %j)", (quote, blank) => {
+  const time = (depth: number) => {
+    const blanks = Buffer.alloc(blank.length * 300, blank);
+    const input = `${quote}${"- ".repeat(depth)}a\n${blanks}${quote}${"  ".repeat(depth)}b`;
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const before = performance.now();
+      tokens(input, { maxNesting: 401 });
+      best = Math.min(best, performance.now() - before);
+    }
+    return best / depth;
+  };
+  // About 1 when each level costs the same, over 7 otherwise.
+  expect(time(400) / time(10)).toBeLessThan(4);
+});
+
+test("blank lines in a list item lose its indentation", () => {
+  expect(tokens("- - a\n\n \n   \n     \n    b")).toMatchObject([
+    { items: [{ text: "- a\n\n\n \n   \n  b", tokens: [{ items: [{ text: "a\n\n\n\n \nb" }] }] }] },
+  ]);
+});
+
 test("bytes that are not UTF-8", () => {
   expect(tokens(Buffer.from([0xff, 0x20, 0x2a, 0x61, 0x2a]))).toMatchObject([
     { raw: "� *a*", tokens: [{ text: "� " }, { type: "em", raw: "*a*", text: "a" }] },

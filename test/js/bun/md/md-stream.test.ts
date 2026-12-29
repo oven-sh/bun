@@ -624,14 +624,15 @@ describe.each([
   test.each([
     ["the list turns loose", "- a\n- b\n", "\n- c", undefined],
     ["a definition follows", "- [x]\n- b\n", "- [x]: /y", undefined],
+    ["it has a reference link", "[d]: /y\n\n- [d]\n- b\n", "- c", undefined],
     ["it has a heading with an id", "- # a\n- b\n", "- # a", { headings: true }],
   ])("not when %s", (_, start, rest, options) => {
     const md = stream(options);
-    md.write(start);
+    const finished = md.write(start);
     const [first] = items(md.preview()[0]);
     md.write(rest);
     expect(items(md.preview()[0])[0]).not.toBe(first);
-    expect(md.preview()).toEqual(stream(options).end(start + rest));
+    expect([...finished, ...md.preview()]).toEqual(stream(options).end(start + rest));
   });
 
   test("not in the next block", () => {

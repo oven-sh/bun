@@ -2240,6 +2240,11 @@ test.each([
   expect(Bun.markdown.html(input, { autolinks: true }).length).toBeGreaterThan(input.length);
 });
 
+test("permissive autolinks that lose their host to emphasis take linear time", () => {
+  const input = "www._b/" + Buffer.alloc(8 * 40_000, "_www._b/") + " " + Buffer.alloc(3 * 80_001, "x_ ");
+  expect(Bun.markdown.html(input, { autolinks: true })).toStartWith("<p>www.<em>b/<em>www.<em>b/");
+});
+
 test.each([
   ["a paragraph", "a ", " "],
   ["a table row", "|a|\n|-|\n|", "|"],

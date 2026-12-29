@@ -2177,7 +2177,9 @@ declare module "bun" {
        * chunk can change this output, so replace the previous preview with it instead of appending.
        *
        * `tokensStream()` and `reactStream()` return the finished list items and table rows of an unfinished block as
-       * the same objects each time, and do not parse them again. The other streams render the whole block on each call.
+       * the same objects each time, and do not parse them again. An item or row is created again if it contains a
+       * reference link or a heading with an ID, or if later text changes it. The other streams render the whole block
+       * on each call.
        *
        * Empty after the stream has ended.
        *

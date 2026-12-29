@@ -1623,6 +1623,29 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "upper.h"
 #include "recursion.h"
 #include "stops.h"
+INLINE B keeps_no_spare(u32 reason) { return reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST; }
+// So much of the latest stays resident. It grows by what was given back in vain: if its views soon die, the next buffer has to fault it in again.
+NO_ROOT u64 spared_spent_bytes;
+// After marking, the system takes back the pages of those that a view still keeps. Their addresses stay.
+RARE void sweep_spent_bytes(Marker& m) {
+  SetForScope error(errno, errno);
+  auto now = MonotonicTime::now();
+  u64 resident = 0, page = getpagesize();
+  B spares = !keeps_no_spare(m.reason);
+  auto stays_listed = [&](SpentBytes& it) {
+    if (m.is_dead(is_outside(it.start) ? outside->keeper_at(it.start) : P_R(it.start))) return spared_spent_bytes += it.given_back_at ? it.size : 0, false;
+    if (it.given_back_at) return m.is_young() || now < it.given_back_at + 2_s;
+    if ((resident += it.size) <= spared_spent_bytes && spares) return true;
+    // Within malloc, this thread may have the lock of the jobs.
+    if (is_in_malloc || some_native_may_have({ (u8*)it.start, it.size })) return true;
+    u64 from = ((u64)it.start + page - 1) & -page, to = ((u64)it.start + it.size) & -page;
+    if (from < to) madvise((P)from, to - from, MADV_DONTNEED);
+    return it.given_back_at = now, spares;
+  };
+  for (SpentBytes** link = &spent_bytes; *link;)
+    if (stays_listed(**link)) link = &(*link)->next;
+    else delete std::exchange(*link, (*link)->next);
+}
 RARE void sweep_patterns(Marker& m) {
   auto sweep = [&](auto& entry) {
     if (!entry.pattern) return;
@@ -1736,6 +1759,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
+  if (spent_bytes) sweep_spent_bytes(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   i64 new_outside = outside ? sweep_outside(m) : 0;
   if (reason & MOVING) upper_size ? UpperMover(m).run() : Mover(m).run();
@@ -1763,7 +1787,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release(!(reason & (TIGHTLY | MOVING | ON_REQUEST)));
-  if (reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST) stop_refilling();
+  if (keeps_no_spare(reason)) stop_refilling();
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();

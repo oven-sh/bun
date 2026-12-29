@@ -379,7 +379,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_instanceof, writes) X(dyn_instanceof_at, writes) X(typed_get, reads) X(array_append, writes) X(array_find_integer, reads) X(re_back, reads) \
   X(bytes_move_within, writes) X(wasm_fill, writes) X(dyn_instance, writes) X(dyn_set_at, writes) X(dyn_offer, writes) X(dyn_drop_unheld, writes) X(dyn_used_pages, reads) X(dyn_buffer_pages, reads) X(dyn_private_fields, writes) X(dyn_offer_at, writes) X(dyn_define_at, writes) X(dyn_set, writes) X(dyn_delete, writes) \
   X(dyn_member, writes) X(dyn_spread, writes) X(dyn_assign, writes) X(dyn_entries, writes) X(dyn_define_plainly, writes) X(dyn_operate, writes) X(dyn_add, writes) X(dyn_is_constructor, reads) X(dyn_state, reads) \
-  X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_compare_data, writes) X(dyn_detach, writes) X(dyn_transfer, writes) X(dyn_view_epoch, reads) X(bytes_detach, writes) X(bytes_epoch, reads) \
+  X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_compare_data, writes) X(dyn_detach, writes) X(dyn_transfer, writes) X(dyn_spend_bytes, writes) X(dyn_view_epoch, reads) X(bytes_detach, writes) X(bytes_epoch, reads) \
   X(array_expect, writes) X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
   X(dyn_get, writes) X(dyn_note_accessor, writes) X(dyn_index_slot, writes) X(dyn_define_all, writes) X(dyn_has_at, writes) X(dyn_internal_at, writes) \
   X(host_end_message, writes) X(host_drop_message, writes) X(host_note_instance, writes) X(host_note_timer, writes) X(host_skip_to_handle, writes) X(host_number, writes) X(host_reference, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \

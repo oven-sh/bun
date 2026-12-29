@@ -43,13 +43,26 @@ static V part_discard_bytes(V bytes, V start, V end) {
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
+static B some_native_may_have(Natives::Bytes all) {
+  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return true;
+  return Natives::Loop::someJobMayHave(all);
+}
 // From a long array that the library is done with. One that has had a view does not own them.
 static B may_take_bytes(V bytes) {
   if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || !owns_bytes(V_P(bytes)) || is_prebuilding) return false;
   // A program that observes a prototype may have got the array, and given it to a native.
-  Natives::Bytes all((u8*)BYTES_OF(bytes), +LEN(bytes));
-  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return false;
-  return !Natives::Loop::someJobMayHave(all);
+  return !some_native_may_have({ (u8*)BYTES_OF(bytes), +LEN(bytes) });
+}
+// What long buffers have had before a transfer(0). Their views keep that allocated. See "sweep_spent_bytes".
+struct SpentBytes { P start; u64 size; SpentBytes* next; MonotonicTime given_back_at {}; };
+NO_ROOT SpentBytes* spent_bytes;
+// Takes the storage of a buffer that has just been detached, and the size that it has had.
+static void dyn_spend_bytes(P bytes, u64 size) {
+  if (TAG(bytes) != BYTES_TAG || !owns_bytes(bytes) || is_prebuilding || (the_bridge && BRIDGE.shared.contains(bytes))) return;
+  if ((u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return;
+  // This may collect.
+  auto* entry = new SpentBytes;
+  *entry = { BYTES_OF(bytes), size, spent_bytes }, spent_bytes = entry;
 }
 // Empties it, so that its pages need not wait for a collection.
 static V part_free_bytes(V bytes) {

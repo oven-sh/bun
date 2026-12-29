@@ -46,9 +46,10 @@ struct Argument {
     std::string utf8() const;
 };
 using Arguments = std::span<const Argument>;
+// Whether one of them begins among those bytes.
 inline bool has(Arguments given, Bytes bytes)
 {
-    return std::ranges::any_of(given, [&](auto& x) { return x.bytes.data() == bytes.data(); });
+    return std::ranges::any_of(given, [&](auto& x) { return reinterpret_cast<uintptr_t>(x.bytes.data()) - reinterpret_cast<uintptr_t>(bytes.data()) < bytes.size(); });
 }
 
 // Bytes from another allocator, which would take long to copy. Nothing else has them.

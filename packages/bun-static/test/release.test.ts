@@ -316,6 +316,45 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) gives back the memory of a buffer whose views stay, %s",
+  async flag => {
+    const step =
+      "const view = new Uint8Array(4 << 20).fill(1); kept.push(view, view.subarray(n)); view.buffer.transfer(0);";
+    expect(await growth(flag, "const kept = [];", step, 100, "kept.length")).toBeLessThan(200);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) leaves the pages to the next buffer if its views soon die, but not after Bun.gc(true), %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `${STATUS}
+        const latest = [];
+        for (let n = 0; n < 200; n++) (latest[n % 4] = new Uint8Array(8 << 20).fill(1)).buffer.transfer(0);
+        const [faults, before] = [process.resourceUsage().minorPageFault, megabytes("RssAnon")];
+        Bun.gc(true);
+        console.log(faults < 100_000, before - megabytes("RssAnon") > 24, latest.length);
+        if (process.argv[9]) console.log(new WeakRef({}).deref());`,
+    });
+    await build(cwd, "main.mjs", flag);
+    expect(await run(cwd, "./main")).toBe("true true 4\n");
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
+  "transfer(0) gives back no memory that is in use, %s",
+  async flags => {
+    using cwd = tempDir("bun-static-release", {});
+    const entry = join(import.meta.dir, "detached/spent.mjs");
+    await build(cwd, entry, ...flags.split(" "));
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), entry));
+  },
+  600_000,
+);
+
 test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, "--sealed"])(
   "a buffer stays attached until its calls of node:fs have ended, %s",
   async flag => {

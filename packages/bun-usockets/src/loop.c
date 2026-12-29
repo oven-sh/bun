@@ -376,7 +376,6 @@ __attribute__((always_inline)) void us_wakeup_loop(struct us_loop_t *loop) {
 }
 
 void us_internal_loop_link_group(struct us_loop_t *loop, struct us_socket_group_t *group) {
-    Bun__JSThreads__didOpenInput();
     /* Insert this group as the head of loop */
     group->next = loop->data.head;
     group->prev = 0;
@@ -865,6 +864,8 @@ struct us_socket_t *us_internal_open_accepted_socket(struct us_listen_socket_t *
     return s;
 }
 
+extern void Bun__JSThreads__didReceiveInput(void);
+
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:
@@ -904,6 +905,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 }
 #endif
 
+                Bun__JSThreads__didReceiveInput();
                 LIBUS_SOCKET_DESCRIPTOR client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared);
                 if (client_fd == LIBUS_SOCKET_ERROR) {
 #ifdef LIBUS_USE_EPOLL
@@ -1149,6 +1151,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         if (UNLIKELY(s->lingering) && (s->lingered_bytes += length) >= LIBUS_LINGER_MAX_BYTES) {
                             us_socket_pause(s);
                         }
+                        Bun__JSThreads__didReceiveInput();
                         s = s->ssl ? us_internal_ssl_on_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length)
                                    : s->lingering ? s : us_dispatch_data(s, recv_buf + LIBUS_RECV_BUFFER_PADDING, length);
                         /* After socket adoption, track the new socket; the old one becomes invalid */
@@ -1437,6 +1440,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     bsd_udp_setup_recvbuf(&recvbuf, u->loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
                     int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT);
                     if (npackets > 0) {
+                        Bun__JSThreads__didReceiveInput();
                         /* Each packet has a slot of its own. */
                         if (npackets > 1 || bsd_udp_packet_buffer_payload_length(&recvbuf, 0) > LIBUS_SCRATCH_KEPT_LENGTH) {
                             us_internal_loop_scratch_did_grow(u->loop);

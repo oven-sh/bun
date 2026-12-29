@@ -1,5 +1,5 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { interpreted, run } from "./schedules";
@@ -78,41 +78,110 @@ test.concurrent("Error.captureStackTrace() keeps the code of async callers while
 });
 
 // One at a time: a Thread that gets no core for too long is taken for stuck.
-test.each([
-  ["nothing", "", true],
-  ["a server", `Bun.serve({ port: 0, fetch: () => new Response() }).unref();`, false],
-  ["a UDP socket", `(await Bun.udpSocket({ hostname: "127.0.0.1" })).unref();`, false],
-  [
-    "a channel to a child",
-    `await Bun.spawn([process.execPath, "--version"], { ipc() {}, stdout: "ignore" }).exited;`,
-    false,
-  ],
-  ["its standard input", `Bun.stdin.stream().getReader().read();`, false],
-])("whether busy Threads queue up in a process that has opened %s", async (_, open, queues) => {
-  const source = `${open}
-    const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
-    const warmUp = () => functions.forEach(f => f());
-    warmUp();
-    await new Thread(warmUp).asyncJoin();
-    const state = { running: 0 }, promises = [];
-    for (; promises.length < 12; await new Promise(setImmediate)) {
-      promises.push(new Thread(() => {
+describe("a queue of busy Threads", () => {
+  /** Each write of the program to stderr is answered on its stdin. */
+  async function countOf(source: string) {
+    const prelude = `
+      const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
+      const warmUp = () => functions.forEach(f => f());
+      warmUp();
+      await new Thread(warmUp).asyncJoin();
+      const state = { running: 0, started: 0 };
+      const start = (length, time) => Promise.all(Array.from({ length }, () => new Thread(() => {
         warmUp();
+        Atomics.add(state, "started", 1);
         const count = Atomics.add(state, "running", 1) + 1;
-        for (const end = performance.now() + 120; performance.now() < end; );
+        for (const end = performance.now() + time; performance.now() < end; );
         Atomics.sub(state, "running", 1);
         return count;
-      }).asyncJoin());
+      }).asyncJoin()));
+      const hostname = "127.0.0.1", serve = () => Bun.serve({ hostname, port: 0, fetch: () => new Response() }).url;
+      const exitWith = count => (console.log(count), process.exit());`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", prelude + source],
+      env: {
+        ...bunEnv,
+        BUN_JSC_useJSThreadsJIT: "1",
+        BUN_JSC_jsThreadCarriers: "1",
+        BUN_JSC_jsThreadsKeptApart: "512",
+      },
+      stdin: "pipe",
+      stderr: "pipe",
+    });
+    let stderr = "";
+    async function echo() {
+      for await (const chunk of proc.stderr) {
+        stderr += Buffer.from(chunk).toString().replaceAll("\0", "");
+        // The program may have ended.
+        Promise.try(() => Promise.all([proc.stdin.write("a"), proc.stdin.flush()])).catch(() => {});
+      }
     }
-    console.log((await Promise.all(promises)).sort((a, b) => a - b)[6]);
-    process.exit();`;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--useJSThreads", "-e", source],
-    env: { ...bunEnv, BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadsKeptApart: "512" },
-    stdin: "pipe",
-    stderr: "pipe",
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited, echo()]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
+    return Number(stdout);
+  }
+
+  /** Each defines `input()`, which waits for some. */
+  const inputs = Object.entries({
+    "HTTP": `const url = serve(), input = () => fetch(url);`,
+    "UDP": `let got;
+      const socket = await Bun.udpSocket({ hostname, socket: { data: () => got() } });
+      const input = () => new Promise(resolve => ((got = resolve), socket.send("a", socket.port, hostname)));`,
+    "IPC": `let got;
+      const child = Bun.spawn([process.execPath, "-e", "process.on('message', () => process.send(0))"], { ipc: () => got(), stdout: "ignore", stderr: "ignore" });
+      const input = () => new Promise(resolve => ((got = resolve), child.send(0)));
+      await input();`,
+    "stdin": `const reader = Bun.stdin.stream().getReader(), input = () => (require("fs").writeSync(2, "\\0"), reader.read());`,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
-  expect(Number(stdout), dependsOnLoad)[queues ? "toBeLessThanOrEqual" : "toBeGreaterThan"](3);
+  const median = `exitWith((await start(12, 120)).sort((a, b) => a - b)[6]);`;
+
+  test.each([
+    ["without input", ""],
+    ["with an idle server", "serve();"],
+    ["after a fetch()", "await fetch(serve());"],
+  ])("runs on few VMs %s", async (_, before) => {
+    expect(await countOf(before + median), dependsOnLoad).toBeLessThanOrEqual(3);
+  });
+
+  test("runs on few VMs if it has been started over many turns", async () => {
+    const source = `const counts = [];
+      for (; counts.length < 12; await new Promise(setImmediate)) counts.push(start(1, 120));
+      exitWith((await Promise.all(counts)).flat().sort((a, b) => a - b)[6]);`;
+    expect(await countOf(source), dependsOnLoad).toBeLessThanOrEqual(3);
+  });
+
+  test("does not keep a timer's Thread waiting until one of them ends", async () => {
+    const source = `start(12, 250);
+      while (Atomics.load(state, "started") < 2) await new Promise(setImmediate);
+      await Bun.sleep(1);
+      exitWith(await new Thread(() => Atomics.load(state, "running")).asyncJoin());`;
+    expect(await countOf(source), dependsOnLoad).toBeGreaterThan(0);
+  });
+
+  test("gets on while a timer keeps starting more", async () => {
+    const source = `const first = start(30, 5);
+      setInterval(() => start(4, 5), 1);
+      exitWith((await first).length);`;
+    expect(await countOf(source)).toBe(30);
+  });
+
+  test.each(inputs)("gets more VMs during steady input from %s", async (_, define) => {
+    const source = `${define}
+      const counts = start(12, 120);
+      (async () => { for (;;) await input(); })();
+      exitWith((await counts).sort((a, b) => a - b)[6]);`;
+    expect(await countOf(source), dependsOnLoad).toBeGreaterThan(3);
+  });
+
+  test.each([...inputs, ["a timer", "const input = () => Bun.sleep(1);"]])(
+    "lets a Thread go first that answers %s",
+    async (_, define) => {
+      const source = `${define}
+        start(400, 10);
+        while (Atomics.load(state, "started") < 5) await new Promise(setImmediate);
+        await input();
+        exitWith(await new Thread(() => Atomics.load(state, "started")).asyncJoin());`;
+      expect(await countOf(source), dependsOnLoad).toBeLessThan(200);
+    },
+  );
 });

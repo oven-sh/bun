@@ -284,17 +284,25 @@ static Value icuZoneNamed(StringView name)
 }
 static Value icuHostZone()
 {
-    Vector<char16_t, 32> name;
-    if (startICU(); U_FAILURE(callBufferProducingFunction(ucal_getHostTimeZone, name)))
-        return {};
-    Vector<char16_t, 32> canonical;
-    bool isValid = U_SUCCESS(callBufferProducingFunction(ucal_getCanonicalTimeZoneID, name.span().data(), name.size(), canonical, nullptr));
-    // A mere offset is valid too.
-    if (StringView id = canonical.span(); isValid && id != "Etc/Unknown"_s && !id.startsWith("GMT"_s))
-        return JSC::toPrimaryIanaTimeZoneIdentifier(name.span());
-    // Unlike ICU, Bun ignores the case of TZ.
-    auto found = JSC::intlAvailableNamedTimeZone(String::fromLatin1(getenv("TZ") ?: ""));
-    return found ? JSC::toPrimaryIanaTimeZoneIdentifier(StringView(found->identifier).upconvertedCharacters().span()) : String("UTC"_s);
+    Vector<char16_t, 32> name, canonical;
+    auto canonicalize = [&] { return U_SUCCESS(callBufferProducingFunction(ucal_getCanonicalTimeZoneID, name.span().data(), name.size(), canonical, nullptr)); };
+    // As in set_time_zone_from_env, a valid TZ comes before what ICU makes of it.
+    name.append(byteCast<Latin1Character>(unsafeSpan(getenv("TZ") ?: "")));
+    bool isValid = (startICU(), canonicalize());
+    if (!isValid) {
+        name.clear();
+        canonical.clear();
+        if (U_FAILURE(callBufferProducingFunction(ucal_getHostTimeZone, name)))
+            return {};
+        isValid = canonicalize();
+    }
+    String primary = JSC::toPrimaryIanaTimeZoneIdentifier(name.span());
+    // This saves making the table of zones, which lacks mere offsets and the zones of System V.
+    if (StringView id = canonical.span(); isValid && id != "Etc/Unknown"_s && !id.startsWith("GMT"_s) && !id.startsWith("SystemV/"_s))
+        return primary;
+    // As in retrieveTimeZoneInformation. Unlike ICU, the table ignores the case, and an alias that only it finds stays one.
+    auto found = JSC::intlAvailableNamedTimeZone(primary);
+    return found ? String(found->identifier) : String("UTC"_s);
 }
 // As in TimeZone::toICUString: ICU has other rules and no names for the likes of "EST5EDT".
 static String zoneForICU(StringView zone)

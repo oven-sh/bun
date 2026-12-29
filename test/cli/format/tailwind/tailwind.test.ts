@@ -403,6 +403,7 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
       "pipeline.jsx": `<a className={"a" + (b |> % ?? "${classes}")} />;\n`,
       "topic.jsx": `<a className={"${classes}" |> "a" + %} />;\n`,
       "topic.vue": `<template>\n  <a :class="'${classes}' |> 'a' + %" />\n</template>\n`,
+      "outer.vue": `<template>\n  <a :class="a + ('${classes}' + b)" />\n</template>\n`,
       "object.jsx": `<a className={"a" + { b: "${classes}" }[c]} />;\n`,
       "cast.js.flow": `<a className={"a" + ("${classes}": string)} />;\n`,
     });

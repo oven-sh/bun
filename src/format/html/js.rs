@@ -372,10 +372,10 @@ struct ClassSorter<'t, 'a> {
 impl ClassSorter<'_, '_> {
     /// Returns how to sort the texts of the template or string at `whole`.
     fn how(&self, whole: Span) -> (Collapse, Tidies) {
-        let among = |rules| collapse_among(&self.enclosing, whole, self.tailwind, rules);
+        let among = |texts| collapse_among(&self.enclosing, whole, self.tailwind, texts);
         match self.host {
-            Host::Angular => (among((true, Texts::Unsorted)), self.tailwind.tidies()),
-            Host::Vue => (among((false, Texts::Unseen)), self.tailwind.tidies()),
+            Host::Angular => (among(Texts::Unsorted), self.tailwind.tidies()),
+            Host::Vue => (among(Texts::Unseen), self.tailwind.tidies()),
             // `removeDuplicates: false, collapseWhitespace: false`
             Host::Svelte => (
                 Collapse::ALL,

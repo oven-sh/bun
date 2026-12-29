@@ -327,7 +327,7 @@ fn collapse_by_plugin<'a>(leaf: Span, parent: AstNodes<'a>, f: &Formatter<'a>) -
         _ => Texts::Sorted,
     };
     enclosing.reverse();
-    Some(collapse_among(&enclosing, leaf, tailwind, (true, texts)))
+    Some(collapse_among(&enclosing, leaf, tailwind, texts))
 }
 
 /// How much of a template's texts the plugin sees when it decides about the expressions between them.
@@ -341,13 +341,13 @@ pub(crate) enum Texts {
 }
 
 /// Which ends of the string or template at `leaf` can lose their whitespace. `enclosing` is each `+` and each template
-/// around it, outermost first. With `every_plus` all the `+`s count, as in the plugin's `canCollapseWhitespaceIn`.
-/// Otherwise only the innermost does.
+/// around it, outermost first. The plugin's `canCollapseWhitespaceIn`. In Vue it only looks at the innermost `+`, which
+/// turns `a + " b " + c` into `a + " b" + c`.
 pub(crate) fn collapse_among(
     enclosing: &[Expr<'_>],
     leaf: Span,
     tailwind: &Tailwind,
-    (every_plus, texts): (bool, Texts),
+    texts: Texts,
 ) -> Collapse {
     let is_in = |span: Span| span.start <= leaf.start && leaf.end <= span.end;
     // `collapse` is what the plugin removes. `free` is where nothing touches the leaf.
@@ -362,8 +362,7 @@ pub(crate) fn collapse_among(
                 left,
                 right,
             } => {
-                let outer = if every_plus { collapse } else { Collapse::ALL };
-                collapse = outer.and(!is_in(right.span()), !is_in(left.span()));
+                collapse = collapse.and(!is_in(right.span()), !is_in(left.span()));
                 continue;
             }
             // `" b" |> a + %`

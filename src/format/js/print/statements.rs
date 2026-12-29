@@ -70,7 +70,12 @@ pub(crate) fn parenthesis_before_needs_semicolon<'a>(e: Expr<'a>, f: &Formatter<
                 top = parent;
             }
             Node::Stmt(statement) => {
-                return matches!(statement.kind(), StmtKind::Expr(it) if it == top)
+                // The expression of an attribute or an interpolation is parsed as a statement and isn't printed as one.
+                let is_expression_in_markup =
+                    !matches!(in_html.root, HtmlRoot::None | HtmlRoot::Program)
+                        && matches!(statement.ast_parent(), AstNodes::Program(_));
+                return !is_expression_in_markup
+                    && matches!(statement.kind(), StmtKind::Expr(it) if it == top)
                     && can_follow_a_statement(statement)
                     && !expression_statement_needs_semicolon(statement, top, f);
             }

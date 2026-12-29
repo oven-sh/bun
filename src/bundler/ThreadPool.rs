@@ -25,7 +25,7 @@ use crate::linker_context_mod::StmtList;
 // collapsed into one; see lib.rs `pub mod options` shadow note.)
 use crate::BundleV2;
 use crate::options_impl::Target;
-use crate::parse_task::{ContentsOrFd, ParseTask, ParseTaskStage};
+use crate::parse_task::{ContentsOrFd, ParseTask, ParseTaskStage, contents_in_memory};
 use crate::transpiler::Transpiler;
 
 bun_core::declare_scope!(ThreadPool, visible);
@@ -148,7 +148,7 @@ impl<'a> ThreadPool<'a> {
     ) {
         if let ContentsOrFd::Contents(contents) = parse_task.contents_or_fd {
             parse_task.stage = ParseTaskStage::NeedsParse(CacheEntry {
-                contents,
+                contents: contents_in_memory(contents, parse_task.loader),
                 file: None,
             });
         }

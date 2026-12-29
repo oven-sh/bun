@@ -101,6 +101,11 @@ extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCreate(JSGlobalObject* globalOb
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCopy(JSArrayBuffer* source, JSGlobalObject* globalObject) { return wrap(globalObject, ArrayBuffer::tryCreate(*source->impl())); }
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObject, ArrayBufferContents* contents) { return wrap(globalObject, tryAdopt(contents)); }
 
+// Null is the data of a detached buffer, so an empty one has a byte.
+extern "C" void* JSC__ArrayBuffer__tryAllocateData(size_t length) { return length <= MAX_ARRAY_BUFFER_SIZE ? Gigacage::tryMalloc(Gigacage::Primitive, std::max<size_t>(length, 1)) : nullptr; }
+extern "C" void JSC__ArrayBuffer__freeData(void* data) { Gigacage::free(Gigacage::Primitive, data); }
+extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdoptData(JSGlobalObject* globalObject, const uint8_t* data, size_t length) { return wrap(globalObject, ArrayBuffer::tryCreateFromContents({ std::span { data, length }, std::nullopt, ArrayBuffer::primitiveGigacageDestructor() })); }
+
 // It takes over `bytes`, which are from the default allocator.
 extern "C" EncodedJSValue JSC__JSArrayBuffer__adoptAsShared(Zig::GlobalObject* globalObject, const FfiSlice<uint8_t>& bytes, bool asNodeBuffer)
 {

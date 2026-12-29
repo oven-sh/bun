@@ -614,15 +614,20 @@ pub(crate) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option
     }
 }
 
+/// Whether `utf8`, if it is valid, has no code point above U+00FF.
+#[inline(always)]
+pub fn utf8_fits_latin1(utf8: &[u8]) -> bool {
+    const FIRST_LEAD_BYTE_ABOVE_LATIN1: u8 = 0xC4;
+    utf8.chunks(256)
+        .all(|chunk| chunk.iter().fold(0u8, |a, &b| a.max(b)) < FIRST_LEAD_BYTE_ABOVE_LATIN1)
+}
+
 #[inline(never)]
 fn non_ascii_utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
-    const FIRST_LEAD_BYTE_ABOVE_LATIN1: u8 = 0xC4;
     /// Up to here a loop is faster than the calls of simdutf.
     const MAX_SHORT: usize = 64;
-    let fits =
-        |chunk: &[u8]| chunk.iter().fold(0u8, |a, &b| a.max(b)) < FIRST_LEAD_BYTE_ABOVE_LATIN1;
     let (ascii, rest) = bytes.split_at(first_non_ascii_idx);
-    if !rest.chunks(256).all(fits) {
+    if !utf8_fits_latin1(rest) {
         return None;
     }
     let mut out = Vec::new();

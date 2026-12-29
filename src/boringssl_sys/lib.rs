@@ -48,6 +48,7 @@ pub fn error_string(packed_error: u32, buf: &mut [u8]) -> &[u8] {
 }
 
 /// Fills `out` via `PKCS5_PBKDF2_HMAC`.
+#[inline(never)]
 pub fn pbkdf2_hmac(
     password: &[u8],
     salt: &[u8],
@@ -55,6 +56,14 @@ pub fn pbkdf2_hmac(
     digest: &EVP_MD,
     out: &mut [u8],
 ) -> bool {
+    // BoringSSL has its `HMAC_CTX` on the stack, and takes 70% longer if that lies across two pages.
+    #[repr(align(4096))]
+    struct AlignsTheFrame {
+        _byte: u8,
+    }
+    let aligned = core::mem::MaybeUninit::<AlignsTheFrame>::uninit();
+    core::hint::black_box(&aligned);
+
     // SAFETY: each pointer is valid for the length next to it.
     unsafe {
         boringssl::PKCS5_PBKDF2_HMAC(

@@ -83,6 +83,8 @@ function fillHeap(bytes, dropped = 0) {
   texts.length -= dropped;
 }
 
+const status = key => +RegExp(key + ":\\s*(\\d+)").exec(require("node:fs").readFileSync("/proc/self/status"))[1];
+
 const cases = {
   engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
   programAfterEngine: () => [engine.fill(600, 1), engine.drop(), program.fill(1, 600)],
@@ -188,6 +190,17 @@ const cases = {
     const before = mapped();
     for (let n = 0; n < 5; n++) Bun.gc(true);
     return new Promise(resolve => setTimeout(() => resolve([mapped() - before < 8000]), 100));
+  },
+  megabytesAtStart: () => (engine.read("a"), [status("VmData") >> 10]),
+  // One is that of malloc.
+  threadsForRefusal() {
+    engine.read("a");
+    const before = status("Threads");
+    try {
+      program.text(100);
+    } catch (error) {
+      return [error.name, status("Threads") - before <= 1];
+    }
   },
   // The strings are shelved between two jobs. The last one has the others evicted, and may not fit all the same.
   async shelved() {

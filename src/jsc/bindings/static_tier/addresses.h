@@ -101,6 +101,7 @@ struct Urging final : JSC::HeapObserver {
   B halts = false;
   // The spare pieces that have made way for the collection that is under way.
   u8 lent = 0;
+  std::optional<JSC::AOT::RuntimeHooks::NoHelperThreadsScope> without_helpers;
 
   // In malloc. A full collection comes with the next cell that could bring one on.
   void ask(void) {
@@ -113,12 +114,16 @@ struct Urging final : JSC::HeapObserver {
     i64 room = still_allowed().least();
     // Any other has malloc fail first, which makes more way.
     while (step && room < 2 << 20 && gives_spare_piece()) lent++;
+    // The threads for a collection keep megabytes, for their stacks and their pages of malloc. A small heap is quickly marked without them.
+    B is_alone = has_few_cells() && room < (most_for_marking_engine() < 1 << 20 ? 3 * LEAST_LEFT : LEAST_LEFT / 2);
+    if (is_alone || (STRESSING && stress.seed && stress.below(2))) halts = true, without_helpers.emplace();
   }
   // By now it has set how much may be allocated meanwhile.
   void did_begin_marking(void) { if (std::exchange(halts, false)) overdraw(heap, false); }
   void didGarbageCollect(JSC::CollectionScope) final { halts = false; }
   // Where the engine itself sweeps if memory is short.
   void finish(void) {
+    without_helpers.reset();
     // Each error takes half of the spare room, and a single call may have many.
     if (!step && !is_spare_room_in_use()) return;
     SetForScope keeps(errno, +errno);

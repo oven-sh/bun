@@ -189,6 +189,17 @@ extern "C" void Bun__StaticTier__startCrashHandler();
 extern "C" size_t Bun__Feature__static_tier;
 extern "C" bool CrashHandler__getAction(struct sigaction*);
 
+// As in AOTRuntimeHooks.h, which is not among the installed headers.
+namespace JSC::AOT::RuntimeHooks {
+class NoHelperThreadsScope {
+    WTF_MAKE_NONCOPYABLE(NoHelperThreadsScope);
+
+public:
+    NoHelperThreadsScope();
+    ~NoHelperThreadsScope();
+};
+}
+
 namespace Bun {
 namespace StaticSolver {
 void solve(const char* directory);

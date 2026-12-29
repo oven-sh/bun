@@ -39,6 +39,15 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     });
   });
 
+  describe("with hardly more room than the engine starts with", () => {
+    async function check(name: string, megabytes: number, results: unknown[]) {
+      const { stdout } = await within(cwd, "-d", 250, "megabytesAtStart");
+      const outcome = await within(cwd, "-d", +stdout + megabytes, name);
+      expect(outcome, inShort(outcome)).toEqual(prints(...results));
+    }
+    test("a collection starts no threads", () => check("threadsForRefusal", 16, ["RangeError", true]));
+  });
+
   describe.each(["-v", "-d"])("under ulimit %s", limit => {
     const check = (title: string, name: string, results: unknown[], megabytes = 1075) =>
       test(title, async () => {

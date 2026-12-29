@@ -8586,6 +8586,7 @@ describe("url() values compare by their text", () => {
 describe("skipping to a delimiter passes over whole blocks", () => {
   minify_test('@charset "utf-8" (a; b); .a { color: red }', ".a{color:red}");
   minify_test('@charset "utf-8"\n.a { color: red } .b { color: green }', ".b{color:green}");
+  minify_test('@charset "utf-8" { .a { color: red } } /*! c */ .b { color: green }', ".b{color:green}");
   minify_test(".a:is(.b % (x, .z), .c) { color: red }", ".a.c{color:red}");
   minify_test(".a:is(.c, .b % (x, .z)) { color: red }", ".a.c{color:red}");
 });

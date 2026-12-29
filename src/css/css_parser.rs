@@ -1115,7 +1115,12 @@ where
             return None;
         }
         let delimiters = Delimiters::SEMICOLON | Delimiters::CURLY_BRACKET;
-        let label = (self.input).parse_until_after(delimiters, |input| input.expect_string());
+        let label = (self.input).parse_until_before(delimiters, |input| input.expect_string());
+        let has_block = self.input.next_byte() == Some(b'{');
+        let _ = (self.input).parse_until_after(delimiters, Parser::parse_empty);
+        if has_block {
+            return None;
+        }
         let tokenizer = &mut self.input.input.tokenizer;
         tokenizer.comments.skip_charset(tokenizer.position);
         label.ok().map(|label| (label, start.source_location()))

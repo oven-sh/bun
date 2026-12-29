@@ -139,13 +139,54 @@ class ResourceUsage {
   get swapCount() { return this.#f[8]; }
 }
 
-/** Unless it is lazy, it takes whatever the child writes until its stream is asked for. */
+const BLOCK = 2 ** 20;
+/** What has been read for a stream, and is not in its queue yet. */
+class Backlog {
+  size = 0;
+  /** Only large pieces have pages to give back while they are joined. */
+  #blocks = [];
+  #rest = [];
+  #sizeOfRest = 0;
+  /** The bytes are used up. */
+  add(bytes) {
+    this.size += bytes.length;
+    this.#rest.push(bytes);
+    (this.#sizeOfRest += bytes.length) < BLOCK ? require("./interfaces").joinShort(this.#rest) : this.#endBlock();
+  }
+  #endBlock() {
+    if (this.#sizeOfRest) this.#blocks.push(require("./interfaces").joinOwned(this.#rest.splice(0)));
+    this.#sizeOfRest = 0;
+  }
+  /** Returns chunks: a single one, if that is asked for and there is room for it. */
+  take(asOne) {
+    this.#endBlock();
+    const [blocks, size] = [this.#blocks.splice(0), this.size];
+    this.size = 0;
+    const joins = asOne && blocks.length > 1 && size < 2 ** 30 && $prelude.canGrowTo(size);
+    return joins ? [require("./interfaces").joinOwned(blocks)] : blocks;
+  }
+}
+
+/** In chunks. Bun's queue has one, which may be larger than ours. */
+const QUEUE_LIMIT = 16;
+/** In bytes, behind the queue. */
+const HIGH_WATER_MARK = 16384;
+/**
+ * As FileReader.rs, and the feed of the stream. Unless it is lazy, it takes whatever the child writes until the stream is started,
+ * which its first reader does. From then on, it stops at the high-water mark. What it has gathered is one chunk.
+ */
 class Output {
-  #early = [];
+  ownsChunks = true;
+  #backlog = new Backlog();
+  #waitsForRead = false;
+  #isStarted = false;
+  #hasEnded = false;
+  #error;
+  /** Not if it has ended before the stream was asked for. Bun then has the stream of a Blob, with several chunks. */
+  #joins = false;
   /** Of the stream, while that is open. */
   #state;
   #stream;
-  #settle;
   constructor(fd, { lazy, limit }, overflow) {
     [this.source, this.room, this.overflow] = [new Source(fd), limit, overflow];
     if (!lazy) this.collect();
@@ -155,17 +196,46 @@ class Output {
   }
   #take = (bytes, error) => {
     if (bytes && (this.room -= bytes.length) < 0) (this.overflow(), this.source.close());
-    if (this.#state) return (this.#give(bytes, error), this.#settle?.());
-    this.#early.push([bytes, error]);
-    if (bytes && this.#early.length > 8 && $prelude.isHeapNearlyFull())
-      ((this.#early = [[null, new RangeError("Out of memory")]]), this.source.close());
-    else if (bytes) this.source.pull(this.#take);
+    if (this.#hasEnded) return;
+    if (bytes) this.#backlog.add(bytes);
+    else [this.#hasEnded, this.#error] = [true, error];
+    if (bytes && this.#backlog.size > BLOCK / 2 && !this.#isStarted && $prelude.isHeapNearlyFull())
+      (this.cancel(), (this.#error = new RangeError("Out of memory")));
+    // A reader in the engine would only open it with its first read.
+    if (this.#state?.feed && this.#state.hasMoved) require("./readable").openFeed(this.#state);
+    this.#advance();
   };
-  #give(bytes, error) {
-    const state = this.#state;
-    if (bytes) return state.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length));
-    this.#state = state.onRelease = undefined;
-    error ? state.fail(error) : state.close();
+  #advance() {
+    const isDue = this.#isStarted ? this.#hasEnded || this.#state?.wantsMore() : this.#hasEnded && !this.#backlog.size;
+    if (isDue) this.#give();
+    if (!this.#hasEnded && (!this.#isStarted || this.#backlog.size < HIGH_WATER_MARK)) this.source.pull(this.#take);
+  }
+  #give() {
+    const [state, isLast] = [this.#state, this.#hasEnded];
+    if (!state) return;
+    if (isLast) this.#state = state.onRelease = undefined;
+    if (this.#backlog.size) for (const chunk of this.#backlog.take(this.#joins)) state.enqueue(chunk);
+    if (isLast) this.#error ? state.fail(this.#error) : state.close();
+  }
+  #start(state) {
+    [this.#isStarted, state.limit] = [true, QUEUE_LIMIT];
+    this.#give();
+  }
+  open(state) {
+    if (!this.#waitsForRead) this.#start(state);
+    state.start();
+  }
+  /** Bun moves the pipe to another stream, where this one gets a reader. Only a read starts it then. */
+  noteTransfer() {
+    this.#waitsForRead = true;
+  }
+  /** It would copy a large chunk whole. */
+  noteSink() {
+    this.#joins = false;
+  }
+  cancel() {
+    [this.#hasEnded, this.#backlog] = [true, new Backlog()];
+    this.source.close();
   }
   /** From then on, "unref" of the child leaves it alone. */
   claim() {
@@ -175,16 +245,13 @@ class Output {
     this.claim();
     if (this.#stream) return this.#stream;
     const readable = require("./readable");
-    const state = (this.#state = new readable.Source(
-      () => new Promise(resolve => ((this.#settle = resolve), this.source.pull(this.#take))),
-      async () => (this.#state = void this.source.close()),
-      16,
-    ));
-    state.isOfChild = true;
+    const pull = () => (this.#isStarted || this.#start(state), this.#advance(), readable.DONE);
+    const state = (this.#state = new readable.Source(pull, () => this.cancel(), 0));
+    [state.feed, state.isOfChild, this.#joins] = [this, true, this.source.fd >= 0];
     // Once a reader has left, reading ahead does not keep the process alive.
     state.onRelease = () => (this.source.hold(false), (state.onLock = () => this.source.hold(true)));
-    for (const [bytes, error] of this.#early.splice(0)) this.#give(bytes, error);
-    return (this.#stream = readable.streamOf(state.start()));
+    if (this.#hasEnded) this.#advance();
+    return (this.#stream = readable.streamOf(state));
   }
 }
 

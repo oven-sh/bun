@@ -39,6 +39,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["promise-order-closed.js", ["--without", "system"]],
     ["slow-peers.js", ["--without", "inference"]],
     ["last-input.js", ["--without", "inference", "--check"]],
+    ["child-output.js", ["--without", "inference", "--check"]],
     ["added-names.js", ["--without", "inference"]],
     ["established.js", ["--without", "inference"]],
     ["descriptors.js", ["--without", "inference"]],
@@ -85,6 +86,25 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       for (let n = 0; n < 100 && !isFree(); n++) await Bun.sleep(200);
       (console.log(isFree()), server.stop());`;
     expect(await printed(text, ["--without", "inference"])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN)("the output that a child has left is in memory once", async () => {
+    const text = `const child = Bun.spawn(["head", "-c", "200000000", "/dev/zero"], { timeout: 30_000 });
+      if (process.env.HOW !== "untouched") child.stdout.locked;
+      await child.exited;
+      let size = 0;
+      if (process.env.HOW === "write") size = await Bun.write("file", new Response(child.stdout));
+      else if (process.env.HOW === "chunks") for await (const chunk of child.stdout) size += chunk.length;
+      else size = (await child.stdout.text()).length;
+      console.log(size, /VmHWM:\\s*(\\d+)/.exec(await Bun.file("/proc/self/status").text())[1] < 330_000);`;
+    using directory = tempDir("bun-static-found", { "main.js": text });
+    const [source, output] = [`${directory}/main.js`, `${directory}/main`];
+    const cli = join(import.meta.dir, "../cli.ts");
+    expect(await run(bunExe(), cli, source, "-o", output, "--without", "inference")).toMatchObject({ exitCode: 0 });
+    for (const how of ["untouched", "text", "chunks", "write"]) {
+      const result = await run("env", `HOW=${how}`, output);
+      expect({ how, ...result }).toEqual({ how, stdout: "200000000 true\n", stderr: "", exitCode: 0 });
+    }
   });
 
   test("an await that never ends does not wait for a cancelled download", async () => {

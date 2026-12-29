@@ -265,12 +265,14 @@ mod _impl {
         // `to_owned_slice` is infallible (Vec<u8>).
         let new_title: Box<[u8]> = newvalue.to_owned_slice().into_boxed_slice();
 
+        let mut title = crate::cli::Bun__Node__ProcessTitle.lock();
+
         // Fails if the process has no console.
         #[cfg(windows)]
         let _ = bun_sys::windows::console_title::set(&new_title);
 
         // Assigning into the `Option<Box<[u8]>>` static drops the previous box.
-        *crate::cli::Bun__Node__ProcessTitle.lock() = Some(new_title);
+        *title = Some(new_title);
     }
 
     // ───────────────────────────── execArgv ─────────────────────────────

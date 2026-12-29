@@ -66,8 +66,10 @@ pub(crate) fn remap_stack_frame_positions(vm: &VirtualMachine, frames: &mut [Zig
 /// `export fn Bun__VirtualMachine__setOverrideModuleRunMain(vm, is_patched)`
 // HOST_EXPORT(Bun__VirtualMachine__setOverrideModuleRunMain, c)
 pub(crate) fn set_override_module_run_main(vm: &VirtualMachine, is_patched: bool) {
-    if vm.is_in_preload.get() {
-        vm.has_patched_run_main.set(is_patched);
+    if vm.is_realm_in_preload() {
+        // SAFETY: the field is atomic.
+        let root = unsafe { vm.root_vm() };
+        root.has_patched_run_main.store(is_patched);
     }
 }
 

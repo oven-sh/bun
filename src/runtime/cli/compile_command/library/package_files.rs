@@ -108,12 +108,26 @@ pub(crate) fn add_package_files(
     }
 }
 
+enum LeftOut {
+    Link,
+    Unreadable(bun_sys::Error),
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LeftOut::Link => f.write_str("it is a symbolic link"),
+            LeftOut::Unreadable(error) => Described(error.name()).fmt(f),
+        }
+    }
+}
+
 fn add_documents(
     project_directory: &[u8],
     log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> bun_sys::Result<()> {
-    let left_out = |name: &[u8], reason: &dyn fmt::Display| {
+    let left_out = |name: &[u8], reason: LeftOut| {
         let name = quote(name);
         log.add_warning_fmt(
             None,
@@ -136,16 +150,16 @@ fn add_documents(
         }
         match entry.kind_in(directory.fd) {
             Ok(FileKind::File) => names.push(name.to_vec()),
-            Ok(FileKind::SymLink) => left_out(name, &"it is a symbolic link"),
+            Ok(FileKind::SymLink) => left_out(name, LeftOut::Link),
             Ok(_) => {}
-            Err(error) => left_out(name, &Described(error.name())),
+            Err(error) => left_out(name, LeftOut::Unreadable(error)),
         }
     };
     names.shared_sort();
     for name in names {
         match bun_sys::File::read_from(directory.fd, &name) {
             Ok(bytes) => output_files.push(asset_output_file(name, bytes)),
-            Err(error) => left_out(&name, &Described(error.name())),
+            Err(error) => left_out(&name, LeftOut::Unreadable(error)),
         }
     }
     listed

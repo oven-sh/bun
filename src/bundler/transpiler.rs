@@ -357,41 +357,15 @@ impl<'a> Transpiler<'a> {
         }
     }
 
-    /// A disabled module imports as `{}` and an external one stays an import. An entry point has
-    /// nothing to emit in either case. `--external` skips entry points, so external means builtin.
     fn reject_unbundleable_entry_point<'e>(
         &self,
         resolved: resolver::Result<'e>,
         entry_point: &[u8],
     ) -> crate::Result<resolver::Result<'e>> {
-        let is_builtin = if resolved.flags.is_external() {
-            true
-        } else if resolved.path_const().is_some() {
+        let Some(why) = UnusableEntryPoint::of(&resolved, entry_point) else {
             return Ok(resolved);
-        } else {
-            // Stubbed builtins carry the "node" namespace; anything else came from a "browser" map.
-            resolved.path_pair.primary.namespace == b"node"
         };
-
-        if is_builtin {
-            self.log().add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!(
-                    "Cannot use \"{}\" as an entry point: it resolves to a builtin module",
-                    bstr::BStr::new(entry_point)
-                ),
-            );
-        } else {
-            self.log().add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!(
-                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
-                    bstr::BStr::new(entry_point)
-                ),
-            );
-        }
+        (self.log()).add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{why}"));
         Err(crate::Error::ResolveMessage)
     }
 
@@ -549,6 +523,41 @@ impl core::fmt::Display for EntryPointFailure<'_> {
                 "Could not resolve the entry point \"{entry_point}\": {why}"
             )
         }
+    }
+}
+
+enum UnusableEntryPoint<'a> {
+    Unresolved(EntryPointFailure<'a>),
+    Builtin(&'a [u8]),
+    Disabled(&'a [u8]),
+}
+
+impl<'a> UnusableEntryPoint<'a> {
+    /// A disabled module imports as `{}` and an external one stays an import. An entry point has
+    /// nothing to emit in either case. `--external` skips entry points, so external means builtin.
+    fn of(resolved: &resolver::Result<'_>, entry_point: &'a [u8]) -> Option<Self> {
+        if resolved.flags.is_external() {
+            Some(Self::Builtin(entry_point))
+        } else if resolved.path_const().is_some() {
+            None
+        } else if resolved.path_pair.primary.namespace == b"node" {
+            // Stubbed builtins carry the "node" namespace; anything else came from a "browser" map.
+            Some(Self::Builtin(entry_point))
+        } else {
+            Some(Self::Disabled(entry_point))
+        }
+    }
+}
+
+impl core::fmt::Display for UnusableEntryPoint<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (entry_point, why) = match self {
+            Self::Unresolved(failure) => return failure.fmt(f),
+            Self::Builtin(it) => (it, "it resolves to a builtin module"),
+            Self::Disabled(it) => (it, "the \"browser\" field in package.json disables it"),
+        };
+        let entry_point = bstr::BStr::new(entry_point);
+        write!(f, "Cannot use \"{entry_point}\" as an entry point: {why}")
     }
 }
 
@@ -2260,7 +2269,7 @@ impl<'a> Transpiler<'a> {
         // snapshot entry points so the `&mut self` resolver call
         // does not conflict with the `&self.options` borrow.
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
-        let mut skipped: Vec<String> = Vec::new();
+        let mut skipped = Vec::new();
 
         self.resolve_queue.reserve(entries.len());
         for entry_point in entries.iter() {
@@ -2268,53 +2277,32 @@ impl<'a> Transpiler<'a> {
 
             let _reset = bun_ast::StoreResetGuard::new();
 
-            // A shell passes on a pattern that matches nothing, and `src/*` matches more than files.
-            let is_left_by_glob = || {
-                bun_glob::detect_glob_syntax(&bun_paths::to_portable(entry_point))
-                    || bun_sys::lstat(&bun_core::ZBox::from_bytes(entry_point))
-                        .map_or_else(|err| err.get_errno() == bun_sys::E::EACCES, |_| true)
-            };
-            let result = match self._resolve_entry_point(entry, None) {
-                Ok(r) => r,
-                Err(err) => {
-                    let failure = EntryPointFailure { err, entry_point };
-                    if is_left_by_glob() {
-                        skipped.push(failure.to_string());
-                    } else {
-                        (self.log()).add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!("{failure}"),
-                        );
+            let why = match self._resolve_entry_point(entry, None) {
+                Err(err) => UnusableEntryPoint::Unresolved(EntryPointFailure { err, entry_point }),
+                Ok(result) => match UnusableEntryPoint::of(&result, entry_point) {
+                    Some(why) => why,
+                    None => {
+                        if crate::linker::Linker::enqueue_resolve_result(
+                            &mut self.resolve_results,
+                            &mut self.resolve_queue,
+                            result,
+                        ) {
+                            entry_point_i += 1;
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                },
             };
 
-            let is_disabled = result.path_const().is_none();
-            if is_disabled && result.path_pair.primary.namespace != b"node" {
-                skipped.push(format!(
-                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
-                    bstr::BStr::new(entry_point),
-                ));
-                continue;
-            }
-            // For browsers, all that is missing under `fs/` resolves to a builtin.
-            if (is_disabled || result.flags.is_external()) && is_left_by_glob() {
-                let err = resolver::Error::ModuleNotFound.into();
-                skipped.push(EntryPointFailure { err, entry_point }.to_string());
-                continue;
-            }
-            let Ok(result) = self.reject_unbundleable_entry_point(result, entry_point) else {
-                continue;
-            };
-
-            if crate::linker::Linker::enqueue_resolve_result(
-                &mut self.resolve_results,
-                &mut self.resolve_queue,
-                result,
-            ) {
-                entry_point_i += 1;
+            // A shell passes on a pattern that matches nothing, and `src/*` matches more than files.
+            if matches!(why, UnusableEntryPoint::Disabled(_))
+                || bun_glob::detect_glob_syntax(&bun_paths::to_portable(entry_point))
+                || bun_sys::lstat(&bun_core::ZBox::from_bytes(entry_point))
+                    .map_or_else(|err| err.get_errno() == bun_sys::E::EACCES, |_| true)
+            {
+                skipped.push(why);
+            } else {
+                (self.log()).add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{why}"));
             }
         }
 

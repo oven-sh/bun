@@ -1942,7 +1942,7 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
     ["bun", "#fs/*.tsx"],
   ])("a pattern that resolves to a builtin for %s is skipped too: %s", async (target, pattern) => {
     expect(await build([`--target=${target}`, "a.ts", pattern, "--outdir=o"])).toMatchObject({
-      stderr: `warn: ${notFound(pattern)}\n`,
+      stderr: `warn: ${builtin(pattern)}\n`,
       exitCode: 0,
       created: ["o", "o/a.js"],
     });
@@ -1951,10 +1951,10 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
   test
     .skipIf(isWindows)
     .each([
-      ["a broken link under fs/", "fs/link"],
-      ["a folder above a link", "inner/../beside"],
-      ...(isRoot ? [] : [["a name in a folder that can only be listed", "listed/name"]]),
-    ])("%s is skipped too", async (_, entryPoint) => {
+      ["a broken link under fs/", "fs/link", builtin("fs/link")],
+      ["a folder above a link", "inner/../beside", notFound("inner/../beside")],
+      ...(isRoot ? [] : [["a name in a folder that can only be listed", "listed/name", notFound("listed/name")]]),
+    ])("%s is skipped too", async (_, entryPoint, message) => {
     using dir = tempDir("no-bundle-no-output-links", {
       "a.ts": files["a.ts"],
       "fs/readme.txt": "",
@@ -1974,7 +1974,7 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
         stderr: "pipe",
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-      expect(stderr).toBe(`warn: ${notFound(entryPoint)}\n`);
+      expect(stderr).toBe(`warn: ${message}\n`);
       expect(fs.readdirSync(join(String(dir), "o"))).toEqual(["a.js"]);
       expect(exitCode).toBe(0);
     } finally {

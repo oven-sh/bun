@@ -154,7 +154,7 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
   else if ($hasOwn(o, "$$handled")) sendPromise(o);
-  else if (__inParts && isNew && awaitedClasses && awaitedClassOf(o)) sendInstance(o, id);
+  else if (__inParts && isNew && awaitedClasses && awaitedClassOf(o)) sendInstance(o);
   else $c_host_text(isRealError(o) ? "error" : "object");
   // A copy must not have its prototype of the main realm again, not even until it has asked.
   if (!isDecorated) return;
@@ -170,13 +170,13 @@ function awaitedClassOf(o) {
     for (let it = awaitedClasses; it; it = it.earlier) if (it.prototype === o) return it;
 }
 /** See expectInstances in engine.js. */
-function sendInstance(o, id) {
+function sendInstance(o) {
   "use reserve";
   "use shared";
   "use rare";
-  ($c_host_text("instance"), $c_host_reference(Tag.STATIC, id), $c_host_text(isRealError(o) ? "error" : "object"));
-  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined) sendPrimitive(it.path);
-  $c_host_number(Tag.END);
+  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined)
+    $c_host_leave_note("noteInstance", textOnly(it.path));
+  $c_host_text(isRealError(o) ? "error" : "object");
 }
 const isForeign = x => $is(x, "host") && $c_host_origin(x.$$id | 0) === Origin.FOREIGN;
 function innermostOf(f) {

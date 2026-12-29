@@ -1,4 +1,5 @@
 // A message is cut, by the program or by the engine, after some of its values have had effects.
+import http from "node:http";
 import vm from "node:vm";
 import { attempt } from "./room.mjs";
 
@@ -6,6 +7,7 @@ const engine = vm.runInThisContext(`/* bun:jsc */ ({
   count: (...all) => all.length,
   objects: Array.from({ length: 50000 }, () => ({})),
   hasBuffer(buffer) { return this.kept.buffer === buffer; },
+  isMessage: x => x instanceof process.getBuiltinModule("http").OutgoingMessage,
 })`);
 const [query, long] = [new URLSearchParams(), Buffer.alloc(2 ** 20, "%").toString()];
 for (let n = 0; n < 128; n++) query.append("a", long);
@@ -16,6 +18,19 @@ const around = x => (obstacle === query ? [x, query] : [deep, x]);
 const send = (name, x) => attempt(name, () => engine.count(...around(x)));
 
 const cases = {
+  async timers() {
+    await new Promise(resolve => send("timeout", setTimeout(resolve, 1)));
+    await new Promise(resolve => send("immediate", setImmediate(resolve)));
+    const timer = setTimeout(() => console.log("it was cleared"), 1);
+    send("cleared", timer);
+    clearTimeout(timer);
+    console.log("fired");
+  },
+  instances() {
+    const message = new http.OutgoingMessage();
+    send("message", message);
+    console.log(engine.isMessage(message), engine.isMessage(new http.OutgoingMessage()));
+  },
   async objects() {
     const references = [];
     for (let n = 0; n < 4; n++) {

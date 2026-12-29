@@ -424,10 +424,6 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
-      case "instance":
-        for (let n = 4; n < arguments.length; n++)
-          (crossedClasses.add(arguments[n]), atFirstInstance.get(arguments[n])?.());
-        return a;
       case "pinned":
         return (pinBuffer(a, true), a);
       case "pattern":
@@ -478,7 +474,6 @@ function bridge(roots, units, open) {
       const { promise } = newResolvers();
       return (unsubscribed.push({ promise, id, isEarly: false }), promise);
     }
-    if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...parse(b)), c && (timers.get(a)._idleStart -= c));
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
       // It has one number in both tiers.
@@ -2592,6 +2587,12 @@ function bridge(roots, units, open) {
       for (const [id, { _destroyed }] of timers) if (_destroyed) request(Op.TIMER, id, true);
       timerLimit = 2 * timers.size + 64;
     },
+    moveTimer(text) {
+      const { 0: id, 1: delay, 2: repeats, 3: isHeld, 4: age } = parse(text);
+      OPERATIONS.startTimer(id, delay, repeats, isHeld);
+      if (age) timers.get(id)._idleStart -= age;
+    },
+    noteInstance: path => (crossedClasses.add(path), atFirstInstance.get(path)?.()),
     // Without a computed read of Intl itself, AOT would lock its classes.
     format: (name, setup) => new (firstValues.get(Intl)?.get(name) ?? Intl[name])(...fromSetup(setup)),
     claimWarning(code) {

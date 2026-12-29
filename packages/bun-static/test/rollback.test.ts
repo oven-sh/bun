@@ -80,5 +80,7 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
     ...eitherWay("objects", threw => [...Array(4).fill(`object ${threw}`), "true"]),
     ...eitherWay("buffers", threw => [`buffer ${threw}`, "true"]),
     ...eitherWay("proxies", threw => [`proxy ${threw}`, "5000"]),
+    ...eitherWay("timers", threw => [`timeout ${threw}`, `immediate ${threw}`, `cleared ${threw}`, "fired"]),
+    ...eitherWay("instances", threw => [`message ${threw}`, "true true"]),
   });
 });

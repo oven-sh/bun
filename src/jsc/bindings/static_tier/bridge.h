@@ -194,6 +194,10 @@ struct Bridge {
 
   Wrappers wrappers;
   WTF::Vector<i32> collected;
+  // See "host_leave_note". The engine has taken the first so many.
+  struct Note { String operation, text; };
+  WTF::Vector<Note> notes;
+  u64 taken_notes = 0;
   Held held;
   Heirs heirs;
   // See dyn_note_buffer.
@@ -1145,15 +1149,27 @@ RARE void forget_unsent(u64 from) {
     if (id > 0 && !BRIDGE.wrappers.find(id) && !BRIDGE.views_with_buffers.contains(id - 1)) BRIDGE.wrappers.ensure(id), BRIDGE.collected.append(id);
   }
 }
+// One may lead to another message, which takes the rest. So does the next message if one throws.
+OUTLINE void take_notes(void) {
+  auto& vm = BRIDGE.realm->vm();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  while (BRIDGE.notes.size()) {
+    auto note = WTF::move(BRIDGE.notes[BRIDGE.taken_notes++]);
+    if (BRIDGE.taken_notes == BRIDGE.notes.size()) BRIDGE.notes.clear(), BRIDGE.taken_notes = 0;
+    call_part(PART(Serve), { JSC::jsString(vm, WTF::move(note.operation)), JSC::jsString(vm, WTF::move(note.text)) });
+    RETURN_IF_EXCEPTION(scope, );
+  }
+}
 static void take_message(JSC::MarkedArgumentBuffer& values) {
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   u64 flags = BRIDGE.flags, jobs = BRIDGE.jobs, ticks = BRIDGE.ticks;
   {
     Message message;
-    if (UNLIKELY(BRIDGE.views_with_buffers.size() | BRIDGE.text_changes.size())) {
+    if (UNLIKELY(BRIDGE.views_with_buffers.size() | BRIDGE.text_changes.size() | BRIDGE.notes.size())) {
       if (BRIDGE.views_with_buffers.size()) share_new_buffers();
       if (BRIDGE.text_changes.size()) repeat_changes();
+      if (BRIDGE.notes.size() && !(flags & IS_QUESTION)) take_notes();
       RETURN_IF_EXCEPTION(scope, forget_unsent(message.from));
     }
     if (jobs | ticks | (flags & HAS_REJECTIONS)) {
@@ -2229,6 +2245,11 @@ static void host_bytes(P bytes) {
 static void host_text(P s) {
   if (STRESSING && (u64)s >= HEAP) provoke_detour();
   flatten_first(s), host_bytes(s);
+}
+// An operation of engine.js that comes ahead of the next message to be read. It is for news that only goes once, and must not be lost with a message.
+static void host_leave_note(P operation, P text) {
+  Bridge::Note note { text_of(operation), text_of(text) };
+  BRIDGE.notes.append(WTF::move(note));
 }
 // Takes back the message that is being written, if any. What is in front of it is being read by the engine.
 static void host_drop_message(void) {

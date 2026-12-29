@@ -74,6 +74,12 @@ expectType(r).is<number>();
 expectType(Bun.otel.forceFlush()).is<Promise<void>>();
 expectType(Bun.otel.stats().spansExported).is<number>();
 expectType(Bun.otel.decode(new Uint8Array())[0]!.scope.name).is<string>();
+const decoded: Bun.otel.ExportedSpan["attributes"] = {
+  bytes: new Uint8Array(),
+  empty: undefined,
+  nested: [[1n, { a: [undefined, "x"] }]],
+};
+expectType(decoded.bytes).is<Bun.otel.ExportedValue>();
 
 const ctx = Bun.otel.propagator.extract(Bun.otel.ROOT_CONTEXT, { traceparent: "" });
 Bun.otel.propagator.inject(ctx, new Headers(), { set: (h, k, v) => (h as Headers).set(k, v) });

@@ -240,6 +240,20 @@ declare module "bun" {
     }
 
     /**
+     * An integer beyond `Number.MAX_SAFE_INTEGER` is a `bigint`. Bytes, objects
+     * and nested arrays come only from requests that other SDKs have encoded.
+     */
+    type ExportedValue =
+      | string
+      | number
+      | bigint
+      | boolean
+      | undefined
+      | Uint8Array<ArrayBuffer>
+      | ExportedValue[]
+      | { [key: string]: ExportedValue };
+
+    /**
      * A decoded span as handed to a function exporter (and returned by
      * {@link otel.decode}). Times are Unix epoch milliseconds with
      * sub-millisecond precision.
@@ -252,11 +266,7 @@ declare module "bun" {
       kind: SpanKind;
       startTime: number;
       endTime: number;
-      /** An integer beyond `Number.MAX_SAFE_INTEGER` is a `bigint`. */
-      attributes: Record<
-        string,
-        string | number | bigint | boolean | Array<string | number | bigint | boolean | undefined>
-      >;
+      attributes: { [key: string]: ExportedValue };
       events: { name: string; time: number; attributes: ExportedSpan["attributes"] }[];
       links: {
         traceId: string;

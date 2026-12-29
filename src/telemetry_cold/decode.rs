@@ -223,7 +223,7 @@ impl<'a> Message<'a> for ResourceSpans<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 pub struct Resource<'a> {
     body: &'a [u8],
 }

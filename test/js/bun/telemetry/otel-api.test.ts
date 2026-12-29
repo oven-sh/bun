@@ -1753,10 +1753,12 @@ describe("encoding", () => {
           ),
         ]),
       );
-      expect([span.name, span.attributes, span.droppedAttributesCount]).toEqual([
+      expect([span.name, span.attributes, span.droppedAttributesCount, span.resource, span.scope]).toEqual([
         "a",
-        { k: new Uint8Array(cut) as any },
+        { k: new Uint8Array(cut) },
         2 ** 32 - 1,
+        { attributes: {} },
+        { name: "" },
       ]);
     });
   });

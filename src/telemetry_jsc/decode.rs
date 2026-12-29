@@ -233,18 +233,9 @@ pub(crate) fn decode_to_js(global: &JSGlobalObject, request: &[u8]) -> JsResult<
     let k = Keys::new();
     let out = JSValue::create_empty_array(global, 0)?;
     for rs in TraceRequest::new(request).resource_spans() {
-        let resource = match &rs.resource {
-            Some(r) => {
-                let o = JSValue::create_empty_object(global, 1);
-                o.put(
-                    global,
-                    &k.attributes,
-                    attributes_to_js(global, r.attributes())?,
-                );
-                o
-            }
-            None => JSValue::UNDEFINED,
-        };
+        let resource = JSValue::create_empty_object(global, 1);
+        let attributes = rs.resource.unwrap_or_default().attributes();
+        resource.put(global, &k.attributes, attributes_to_js(global, attributes)?);
         for ss in rs.scope_spans() {
             let scope = scope_to_js(global, &k, ss.scope.as_ref())?;
             for span in ss.spans() {

@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isMusl, isWindows, tempDir } from "harness";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 describe("bun", () => {
   describe("NO_COLOR", () => {
@@ -418,6 +418,62 @@ describe("bun", () => {
         expect(fs.readFileSync(join(String(dir), ".zshrc"), "utf8")).toBe(added);
         expect((await zsh(String(dir))).exitCode).toBe(0);
         expect(fs.readFileSync(join(String(dir), ".zshrc"), "utf8")).toBe(added);
+      });
+
+      // https://github.com/oven-sh/bun/issues/51769
+      test.concurrent.each([
+        ["in $TMPDIR", (dir: string) => join(dir, "tmp", "bun")],
+        ["$TMPDIR", (dir: string) => join(dir, "tmp")],
+        ["a symlink into $TMPDIR", (dir: string) => join(dir, "link")],
+        ["a symlink out of $TMPDIR", (dir: string) => join(dir, "tmp", "link")],
+        ["a relative path in $TMPDIR", () => "bun"],
+      ])("leaves .zshrc alone when $BUN_INSTALL is %s", async (_, installDir) => {
+        using dir = tempDir("completions-tmpdir", { ".zshrc": "", ".bun/.keep": "", "tmp/bun/.keep": "" });
+        const HOME = String(dir);
+        const TMPDIR = join(HOME, "tmp");
+        fs.symlinkSync(join(TMPDIR, "bun"), join(HOME, "link"));
+        fs.symlinkSync(join(HOME, ".bun"), join(TMPDIR, "link"));
+        const BUN_INSTALL = installDir(HOME);
+        const path = join(BUN_INSTALL, "_bun");
+
+        const env = { HOME, ZDOTDIR: HOME, TMPDIR, BUN_INSTALL, SHELL: "/bin/zsh" };
+        const { stderr, exitCode } = await installCompletions([], env, TMPDIR);
+        expect(fs.readFileSync(join(HOME, ".zshrc"), "utf8")).toBe("");
+        expect(stderr).toContain(`note: Not adding "${path}" to .zshrc because it is in a temporary directory\n`);
+        expect(stderr).toContain("note: To enable completions, pass 'bun completions' another directory\n");
+        expect(fs.readFileSync(resolve(TMPDIR, path), "utf8")).toStartWith("#compdef bun");
+        expect(exitCode).toBe(0);
+      });
+
+      test.concurrent.each(["$ZDOTDIR", "a symlink"])("a temporary $HOME can't edit .zshrc through %s", async via => {
+        using dir = tempDir("completions-tmp-home", { ".zshrc": "", "tmp/home/.bun/.keep": "" });
+        const TMPDIR = join(String(dir), "tmp");
+        const HOME = join(TMPDIR, "home");
+        if (via === "a symlink") fs.symlinkSync(join(String(dir), ".zshrc"), join(HOME, ".zshrc"));
+
+        const env = { HOME, ZDOTDIR: via === "$ZDOTDIR" ? String(dir) : undefined, TMPDIR, SHELL: "/bin/zsh" };
+        const { stderr, exitCode } = await installCompletions([], env);
+        expect(fs.readFileSync(join(String(dir), ".zshrc"), "utf8")).toBe("");
+        expect(stderr).toContain("because it is in a temporary directory");
+        expect(exitCode).toBe(0);
+      });
+
+      // With $TMPDIR pointing elsewhere, tempDir() is temporary only if it is in one of these.
+      const isInSystemTmp = /^\/(tmp|var\/tmp|dev\/shm)(\/|$)/.test(fs.realpathSync(tmpdir()));
+      test.concurrent.skipIf(!isInSystemTmp)("an install in /tmp does not block a later one", async () => {
+        using dir = tempDir("completions-after-tmp", { ".zshrc": "", ".bun/.keep": "", "tmp/.keep": "" });
+        const HOME = String(dir);
+        const env = { HOME, ZDOTDIR: HOME, TMPDIR: join(HOME, "tmp"), SHELL: "/bin/zsh" };
+        using inTmp = tempDir("completions-in-tmp", {});
+
+        expect((await installCompletions([], { ...env, BUN_INSTALL: String(inTmp) })).exitCode).toBe(0);
+        expect(fs.readFileSync(join(HOME, ".zshrc"), "utf8")).toBe("");
+
+        const path = join(HOME, ".bun", "_bun");
+        expect((await installCompletions([], env)).exitCode).toBe(0);
+        expect(fs.readFileSync(join(HOME, ".zshrc"), "utf8")).toBe(
+          `\n# bun completions\n[ -s "${path}" ] && source "${path}"\n`,
+        );
       });
 
       test.concurrent.each([

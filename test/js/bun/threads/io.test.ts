@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isGlibc, isWindows, tempDir, tls } from "harness";
 import { basename, delimiter, dirname, join } from "node:path";
 
 // LeakSanitizer takes what a live VM owns for leaked.
@@ -332,4 +332,52 @@ test.concurrent("a connection made with the handle of a closed one reports its r
   await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", code], env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ECONNRESET\nECONNRESET\n", stderr: "", exitCode: 0 });
+});
+
+// No library can replace memset() where it is part of the executable, as in a static one or with ASAN.
+const canPreload = isGlibc && !isASAN && Bun.which("cc");
+
+test.concurrent.skipIf(!canPreload)("collects while the copy of a password is wiped", async () => {
+  const size = 100_003;
+  using dir = tempDir("threads-wipe", {
+    "shim.c": /* c */ `
+      #include <unistd.h>
+      static _Atomic int wiping;
+      int isWiping(void) { return wiping; }
+      void *memset(void *destination, int byte, size_t size) {
+        volatile char *to = destination;
+        if (size == ${size} && !byte && *to == 'p') {
+          wiping = 1;
+          for (;;) pause();
+        }
+        while (size--) *to++ = byte;
+        return destination;
+      }`,
+  });
+  const shim = compileFixture(join(String(dir), "shim.c"), { flags: ["-fno-builtin"] });
+  const code = /* js */ `
+    import { dlopen } from "bun:ffi";
+    import { pbkdf2Sync } from "node:crypto";
+    const { isWiping } = dlopen(${JSON.stringify(shim)}, { isWiping: { returns: "int" } }).symbols;
+    new Thread(pbkdf2Sync, Buffer.alloc(${size}, "p"), "", 1, 8, "sha256")
+      .asyncJoin()
+      .then(() => (console.log("not wiped"), process.exit(1)));
+    for (const deadline = Date.now() + 20_000; !isWiping(); await Bun.sleep(1))
+      if (Date.now() > deadline) throw new Error("the wipe has not begun");
+    const refs = Array.from({ length: 100 }, () => new WeakRef({}));
+    await new Promise(setImmediate);
+    // It gives up on a thread that does not stop.
+    Bun.gc(true);
+    console.log(refs.some(ref => !ref.deref()) ? "collected" : "gave up");
+    process.exit(0);
+  `;
+  const LD_PRELOAD = [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", code],
+    // Destroying the VM would wait for the thread.
+    env: { ...env, LD_PRELOAD, BUN_DESTRUCT_VM_ON_EXIT: undefined },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "collected\n", stderr: "", exitCode: 0 });
 });

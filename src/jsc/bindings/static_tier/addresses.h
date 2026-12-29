@@ -118,6 +118,14 @@ RARE void collect_for_room(u32 extent) {
   with_room_to_collect([&] { BRIDGE.keeps_long_strings = true, collect_jointly(extent | SWEEPING, AMID_OBJECT), BRIDGE.keeps_long_strings = false; });
   for (auto& entry : BRIDGE.long_strings) if (!entry.string && !entry.is_used_by_engine()) forget_long(entry);
 }
+// Where this heap lacks pages, and before a full collection. It may only have a few megabytes left to go round, since it cannot get back all that it has vacated.
+RARE B gets_pages_from_young(u64 bytes) {
+  // Old garbage may free much more.
+  NO_ROOT u32 tries;
+  if ((u64)__builtin_frame_address(0) >= HEAP || is_in_malloc || is_collecting || !is_connected() || has_finished) return false;
+  if (marking_work() < i64_max(16 << 20, 16 * bytes) || !(++tries % 64) || !suffices_to_collect_both(room_under_limit())) return false;
+  return collect_for_room(0), !lacks_pages_for(bytes);
+}
 // Before a long string crosses from the engine. It only says so once, since malloc may have room by now that it cannot unmap.
 RARE B cannot_return_room(void) {
   auto can = [] { return room_under_limit() + spare_room() > i64(std::size(spare_pieces) * spare_piece_size + HUGE_PAGE); };

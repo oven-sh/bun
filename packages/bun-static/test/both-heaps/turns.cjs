@@ -76,6 +76,22 @@ const cases = {
     for (let n = 0; n < 3; n++) program.keep(engine.at(0));
     return [peak() - before < 60_000];
   },
+  // These take about as long as ten full collections.
+  youngTexts() {
+    const timeOf = (count, step) => {
+      const start = process.cpuUsage();
+      for (let n = 0; n < count; n++) step(n);
+      return process.cpuUsage(start).user;
+    };
+    for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
+    const bytes = Buffer.alloc(2e6, "-");
+    try {
+      for (;;) program.keep(bytes.latin1Slice());
+    } catch {}
+    const full = timeOf(3, () => Bun.gc(true)) / 3;
+    const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
+    return [texts < 100 * full];
+  },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),

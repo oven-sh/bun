@@ -62,6 +62,7 @@ describe.each([
     "ownDictionariesGetSameNames",
     "fieldsAreFirstAskedForUnderComputedKeys",
     "keysAreResolvedWhileLookedUp",
+    "wideKeysComeAndGo",
     "longNameIsDeletedAboveWhileCompared",
     "objectsAreComparedWhileNamesMove",
     "siteReadsStorageOfSeveralStructures",

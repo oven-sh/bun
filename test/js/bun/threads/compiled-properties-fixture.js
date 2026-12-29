@@ -1,5 +1,7 @@
 // Reads, stores and tests of properties through the stubs for shared objects.
 // Prints the name of the case if it has passed, or a table to compare with the interpreter's. Argument: the case.
+import { describe } from "bun:jsc";
+
 const hide = new WeakRef([value => value]).deref()[process.argv.length ? 0 : "x"];
 const { hasOwnProperty } = Object.prototype;
 
@@ -487,6 +489,38 @@ const cases = {
       keys => keys.forEach((key, n) => check(get(object, key), n & 1 ? undefined : names[n])),
       keys => keys.forEach(key => encodeURI(key)),
     );
+  },
+
+  // A 16-bit key does not get its 8-bit atom. A stub finds the atom by the address of the key, which a later string can have.
+  wideKeysComeAndGo() {
+    const texts = [...names, ...names.map(name => "too long to be found by its text " + name), "12"];
+    const wide = text => ("\u2014" + text + "\u2014").replace(/\u2014|\w/g, it => (it === "\u2014" ? "" : it));
+    const shared = fill(parsed(), texts);
+    const kept = texts.map(wide);
+    const count = wide("count");
+    const step = round => {
+      const own = literal();
+      const fresh = texts.map((_, n) => wide(texts[(n + round) % texts.length]));
+      for (const key of [...fresh, ...fresh, ...kept]) {
+        check(get(shared, key), key);
+        check(isIn(shared, key) && isOwn(shared, key), true);
+        put(own, key, key);
+        check(Atomics.load(own, key), key);
+      }
+      check(get(own, wide("__proto__")), Object.prototype);
+      for (const text of texts) check(get(own, text), text);
+      for (const key of fresh) check(Reflect.set(own, key, 0) && remove(own, key), true);
+      check(Object.keys(own).join(), "x,y");
+      const counter = hide({ other: -1, count: 0 });
+      for (let n = 0; n < 20; n += 2) {
+        check(Atomics.add(counter, count, 1), n);
+        check(Atomics.compareExchange(counter, count, n + 1, n + 2), n + 1);
+      }
+      check(counter.count, 20);
+      if (round % 4 === 3) Bun.gc(true);
+    };
+    race(step, step);
+    for (const key of [...kept, count]) check(describe(key).includes("8Bit:(0)"), true);
   },
 
   // Nothing but the property keeps the name, since a key this long is compared and does not become an atom.

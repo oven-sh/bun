@@ -2066,6 +2066,8 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     /// Tell us the beginning of a "word", indexes into the string pool (`buf`)
     /// Anytime a word is added, this needs to be updated
     pub(crate) word_start: u32,
+    /// The last `word_start` that was a `\~`. That text is quoted, or the parser would expand it.
+    escaped_tilde_start: Option<u32>,
 
     /// Keeps track of the end of a "word", indexes into the string pool (`buf`),
     /// anytime characters are added to the string pool this needs to be updated
@@ -2106,6 +2108,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             errors: bun_alloc::ArenaVec::new_in(bump),
             js_string_ranges: bun_alloc::ArenaVec::new_in(bump),
             word_start: 0,
+            escaped_tilde_start: None,
             j: 0,
             delimit_quote: false,
             in_subshell: None,
@@ -2153,6 +2156,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             in_subshell: Some(kind),
             subshell_depth: self.subshell_depth + 1,
             word_start: self.word_start,
+            escaped_tilde_start: self.escaped_tilde_start,
             j: self.j,
             delimit_quote: false,
             string_refs: self.string_refs,
@@ -2776,6 +2780,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     self.break_word(AddDelimiter::AfterWord);
                 }
                 continue;
+            } else if char == u32::from(b'~') && self.word_start == self.j {
+                self.escaped_tilde_start = Some(self.j);
             }
 
             self.append_char_to_str_pool(char);
@@ -2846,6 +2852,9 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         let end: u32 = self.j;
         if start != end || self.is_immediately_escaped_quote() {
             let tok: Token = match self.chars.state {
+                CharState::Normal if self.escaped_tilde_start == Some(start) => {
+                    Token::SingleQuotedText(TextRange { start, end })
+                }
                 CharState::Normal => Token::Text(TextRange { start, end }),
                 CharState::Single => Token::SingleQuotedText(TextRange { start, end }),
                 CharState::Double => Token::DoubleQuotedText(TextRange { start, end }),

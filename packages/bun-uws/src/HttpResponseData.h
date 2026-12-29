@@ -25,6 +25,7 @@
 
 #include "MoveOnlyFunction.h"
 
+#include <cstring>
 #include <span>
 #include <string>
 #include <wtf/Vector.h>
@@ -66,6 +67,29 @@ struct IdleTimeout {
 private:
     /* us_socket_delivered_bytes() at the last arm() with a write blocked. UINT64_MAX, which no count reaches, if there is none. */
     uint64_t deliveredBytes = UINT64_MAX;
+};
+
+/* The peer of an HTTP/1 or HTTP/2 connection. Only the first request that asks pays for getpeername(). */
+struct RemoteAddress {
+    /* Returns the length of the IP address, or 0 if there is none. */
+    unsigned int get(us_socket_t *s, char (&ipOut)[16], int *portOut) {
+        if (us_socket_is_closed(s)) {
+            return 0;
+        }
+        if (!ipLength) {
+            int widePort = 0;
+            ipLength = (uint8_t) us_get_remote_address_info(ip, s, &widePort);
+            port = (uint16_t) widePort;
+        }
+        memcpy(ipOut, ip, sizeof(ip));
+        *portOut = port;
+        return ipLength;
+    }
+
+private:
+    char ip[16] = {};
+    uint16_t port = 0;
+    uint8_t ipLength = 0;
 };
 
 /* IsNodeHttp defaults to false; the default lives on the declaration in
@@ -340,6 +364,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     uint32_t nodeHttpQueuedPipelinedCount = 0;
     /* Names and values that HttpResponse::writeHeader() wrote since the connection opened. */
     uint32_t headerBytes = 0;
+
+    RemoteAddress remoteAddress;
 
     /* Whether the connection should be torn down once the in-flight response (if
      * any) has completed and all buffered outgoing data has been flushed. A peer

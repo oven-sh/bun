@@ -160,7 +160,11 @@ void uws_h2_res_cork(uws_h2_res_t* res, void* ctx, void (*corker)(void*))
     ((Http2Response*)res)->cork([ctx, corker]() { corker(ctx); });
 }
 
-us_socket_t* uws_h2_res_socket(uws_h2_res_t* res) { return ((Http2Response*)res)->conn->s; }
+unsigned int uws_h2_res_get_remote_address_info(uws_h2_res_t* res, char (&ip)[16], int* port)
+{
+    auto* conn = ((Http2Response*)res)->conn;
+    return conn->remoteAddress.get(conn->s, ip, port);
+}
 
 #pragma clang attribute pop
 

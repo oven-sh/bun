@@ -114,6 +114,19 @@ impl<'a> UsIoVec<'a> {
     }
 }
 
+/// `get_address_info` writes the IP address and the port, and returns the length of the IP address.
+pub(crate) fn endpoint(
+    get_address_info: impl FnOnce(&mut [u8; 16], &mut c_int) -> c_uint,
+) -> Option<SocketAddr> {
+    let (mut ip, mut port) = ([0; 16], 0);
+    let ip = match get_address_info(&mut ip, &mut port) {
+        4 => IpAddr::from(*ip.first_chunk::<4>()?),
+        16 => IpAddr::from(ip),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, u16::try_from(port).ok()?))
+}
+
 impl us_socket_t {
     pub(crate) fn pause(&self) {
         bun_core::scoped_log!(uws, "us_socket_pause({:p})", self);
@@ -245,22 +258,12 @@ impl us_socket_t {
 
     /// One `getsockname()`. `None` when it fails or the address is no IP address.
     pub(crate) fn local_endpoint(&self) -> Option<SocketAddr> {
-        self.endpoint(c::us_get_local_address_info)
+        endpoint(|ip, port| c::us_get_local_address_info(ip, self, port))
     }
 
     /// One `getpeername()`. `None` when it fails or the address is no IP address.
     pub(crate) fn remote_endpoint(&self) -> Option<SocketAddr> {
-        self.endpoint(c::us_get_remote_address_info)
-    }
-
-    fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
-        let (mut ip, mut port) = ([0; 16], 0);
-        let ip = match get_address_info(&mut ip, self, &mut port) {
-            4 => IpAddr::from(*ip.first_chunk::<4>()?),
-            16 => IpAddr::from(ip),
-            _ => return None,
-        };
-        Some(SocketAddr::new(ip, u16::try_from(port).ok()?))
+        endpoint(|ip, port| c::us_get_remote_address_info(ip, self, port))
     }
 
     pub(crate) fn set_timeout(&self, seconds: u32) {
@@ -511,9 +514,6 @@ impl us_socket_t {
 
 pub(crate) mod c {
     use super::*;
-
-    pub(super) type GetAddressInfo =
-        extern "C" fn(&mut [u8; 16], &us_socket_t, &mut c_int) -> c_uint;
 
     // Every C-side decl takes `us_socket_r` (= `us_socket_t* nonnull_arg`), so
     // mirror that here — passing null is UB and the typed methods above never do.

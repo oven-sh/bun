@@ -649,6 +649,11 @@ __attribute__((callback (corker, ctx)))
     return withRes(res, [](auto *uwsRes) { return uwsRes->isConnectRequest(); });
   }
 
+  unsigned int uws_res_get_remote_address_info(uws_http1_res_r res, char (&ip)[16], int *port)
+  {
+    return withRes(res, [&](auto *uwsRes) { return uwsRes->getHttpResponseData()->remoteAddress.get(res->socket, ip, port); });
+  }
+
   bool uws_res_is_corked(uws_http1_res_r res) {
     return withRes(res, [](auto *uwsRes) { return uwsRes->isCorked(); });
   }

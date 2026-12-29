@@ -3,7 +3,7 @@
 //! regardless of transport. Requests are [`crate::h3::Request`]: both
 //! transports hand C++ the same decoded header list.
 
-use core::ffi::c_void;
+use core::ffi::{c_int, c_uint, c_void};
 use core::ptr;
 
 use crate::response::{
@@ -12,7 +12,8 @@ use crate::response::{
 };
 use crate::router::sealed::{Clear, Sealed};
 use crate::router::{RouteKind, Router, Routes};
-use crate::{AnyResponse, SocketAddress, UsIoVec, thunk, us_socket_t};
+use crate::us_socket::endpoint;
+use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
 use bun_http_types::Method::Method;
 
 pub use crate::h3::Request;
@@ -124,7 +125,7 @@ impl Response {
     }
     pub(crate) fn prepare_for_sendfile(&self) {}
     pub(crate) fn get_remote_socket_info(&self) -> Option<SocketAddress> {
-        c::uws_h2_res_socket(self).remote_endpoint().map(Into::into)
+        endpoint(|ip, port| c::uws_h2_res_get_remote_address_info(self, ip, port)).map(Into::into)
     }
     pub(crate) fn force_close(&self) {
         c::uws_h2_res_force_close(self)
@@ -311,6 +312,10 @@ mod c {
             ctx: CorkContext<'f>,
             callback: CorkCallback<'f>,
         );
-        pub(super) safe fn uws_h2_res_socket(res: &Response) -> &us_socket_t;
+        pub(super) safe fn uws_h2_res_get_remote_address_info(
+            res: &Response,
+            ip: &mut [u8; 16],
+            port: &mut c_int,
+        ) -> c_uint;
     }
 }

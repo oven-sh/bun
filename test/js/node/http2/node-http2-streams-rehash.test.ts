@@ -700,10 +700,8 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
       };
       const reenter = () => {};`,
     ],
-  ])(
-    "a Worker exits with code 0 when the transport calls %s during the last flush of a session",
-    async (_, setup) => {
-      const worker = /* js */ `${prelude}
+  ])("a Worker exits with code 0 when the transport calls %s during the last flush of a session", async (_, setup) => {
+    const worker = /* js */ `${prelude}
       (async () => {
         const tls = require("node:tls");
         const duplex = transport({}, chunk => setImmediate(() => peer.push(chunk)));
@@ -720,15 +718,13 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
           };
         });
       })();`;
-      const main = /* js */ `
+    const main = /* js */ `
       const { Worker } = require("node:worker_threads");
       new Worker(${JSON.stringify(worker)}, { eval: true }).on("exit", console.log);`;
-      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", main], env: bunEnv, stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "written\n0\n", stderr: "", exitCode: 0 });
-    },
-    10_000 * ASAN_MULTIPLIER,
-  );
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", main], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "written\n0\n", stderr: "", exitCode: 0 });
+  });
 
   // Sessions share one cork buffer. b has a frame in it when a starts to write.
   describe("b's _write runs because a takes the cork buffer", () => {

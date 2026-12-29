@@ -252,7 +252,9 @@ describe("ipc mode json", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stdout.trim()).toBe("CHILD_EXIT 42");
-    expect(stderr).toMatch(/^warn: Closed the IPC channel of process \d+: "" is not valid JSON\n$/);
+    expect(stderr).toMatch(
+      /^warn: Closed the IPC channel of process \d+: a message is not valid JSON \(length: 0\)\n$/,
+    );
     expect(exitCode).toBe(0);
   });
 
@@ -262,25 +264,26 @@ describe("ipc mode json", () => {
     const { stdout, stderr, exitCode } = await runReceiver("json", sender);
     expect(stdout).toEqual([expect.stringMatching(/^MESSAGE \d+$/), "SENDER_EXIT 42"]);
     const pid = stdout[0].slice("MESSAGE ".length);
-    expect(stderr).toBe(`warn: Closed the IPC channel of process ${pid}: "" is not valid JSON\nclosed\n`);
+    expect(stderr).toBe(
+      `warn: Closed the IPC channel of process ${pid}: a message is not valid JSON (length: 0)\nclosed\n`,
+    );
     expect(exitCode).toBe(0);
   });
 
-  const digits = Buffer.alloc(98, "1").toString();
   // On Windows the pipe has a framing of its own, which write() leaves out.
   it.concurrent.skipIf(isWindows).each([
-    ["an internal message", "\x02{a", `"{a"`],
-    ["100 bytes", `[${digits}1`, `"[${digits}1"`],
-    ["101 bytes", `[${digits}11`, `"[${digits}1"...`],
-    ["a character across the 100th byte", `[${digits}\u00e9`, `"[${digits}"...`],
-    ["control characters", '"\x1b[2J\x7f\u009b\u202e<red>', String.raw`"\"\u001B[2J\x7f\u009b\u202e<red>"`],
-  ])("quotes the start of a line that does not parse: %s", async (_, line, quoted) => {
+    ["an internal message", "\x02{a", 2],
+    ["a secret", `"postgres://user:secret@host`, 28],
+    ["text that is not ASCII", "\u00e9", 2],
+  ])("gives only the length of a line that does not parse: %s", async (_, line, length) => {
     const { stdout, stderr, exitCode } = await runReceiver(
       "json",
       `write(Buffer.from(${JSON.stringify(line + "\n")}));`,
     );
     expect(stdout).toEqual(["SENDER_EXIT 42"]);
-    expect(stderr).toEndWith(`: ${quoted} is not valid JSON\n`);
+    expect(stderr.replace(/\d+/, "1")).toBe(
+      `warn: Closed the IPC channel of process 1: a message is not valid JSON (length: ${length})\n`,
+    );
     expect(exitCode).toBe(0);
   });
 
@@ -447,13 +450,19 @@ describe("ipc mode advanced", () => {
   it.concurrent.skipIf(isWindows)("says why it closes the channel on bytes that are not a frame", async () => {
     expect(await runReceiver("advanced", marksClose + `write(Buffer.from('{"a":1}\\n'));`)).toEqual({
       stdout: ["SENDER_EXIT 42"],
-      stderr: `IPC message is not in Bun's "advanced" serialization format: it starts with byte 123.\nclosed\n`,
+      stderr: expect.stringMatching(
+        /^warn: Closed the IPC channel of process \d+: a message starts with byte 123, .*\nnote: .*\nclosed\n$/,
+      ),
       exitCode: 0,
     });
   });
 
   it.concurrent.skipIf(isWindows).each([
-    ["7b2261223a317d0a", `IPC message is not in Bun's "advanced" serialization format: it starts with byte 123.\n`],
+    [
+      "7b2261223a317d0a",
+      `warn: Closed the IPC channel: a message starts with byte 123, which is not Bun's "advanced" serialization format\n` +
+        `note: Between Bun and Node.js, use serialization: "json"\n`,
+    ],
     ["02ffffffff", "IPC message is too long.\n"],
   ])("a child says why it closes the channel on %s, and goes on", async (hex, reason) => {
     const source = `process.on("message", () => {}); process.on("disconnect", () => console.log("disconnect"));`;
@@ -689,7 +698,7 @@ describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last m
 
 // The waiter thread, which only Linux has, reports the exit before the loop has polled the channel.
 it.concurrent.skipIf(!isLinux).each([
-  ["warns", "", [expect.stringMatching(/^warn: Closed the IPC channel of process \d+: "{a" is not valid JSON$/)]],
+  ["warns", "", [expect.stringMatching(/^warn: Closed .* of process \d+: a message is not valid JSON \(length: 2\)$/)]],
   ["is silent after disconnect()", "subprocess.disconnect();", []],
 ])("a line that does not parse and is read after the exit of the child %s", async (_, onMessage, warnings) => {
   const parent = `

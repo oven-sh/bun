@@ -11,7 +11,6 @@ use bun_uws_sys::thunk::ExtSlot;
 use crate::json_line_buffer::JSONLineBuffer;
 use bun_collections::VecExt;
 use bun_core::Output;
-use bun_core::fmt::{EscapeControlChars, quote};
 use bun_core::{String as BunString, StringView, strings};
 use bun_io::KeepAlive;
 use bun_io::StreamBuffer;
@@ -156,10 +155,10 @@ pub enum IPCDecodeError {
     /// There werent enough bytes, recall this function again when new data is available.
     #[error("NotEnoughBytes")]
     NotEnoughBytes,
-    #[error("InvalidJson")]
-    InvalidJson(LineStart),
-    /// The first byte of the frame.
-    #[error("UnknownType")]
+    /// Not the text, which can have secrets.
+    #[error("a message is not valid JSON (length: {len})")]
+    InvalidJson { len: usize },
+    #[error("a message starts with byte {0}, which is not Bun's \"advanced\" serialization format")]
     UnknownType(u8),
     #[error("TooLong")]
     TooLong,
@@ -168,32 +167,6 @@ pub enum IPCDecodeError {
     Stopped,
     #[error("{0:?}")]
     Js(JsError),
-}
-
-#[derive(Debug)]
-pub struct LineStart {
-    bytes: Box<[u8]>,
-    line_len: usize,
-}
-
-impl LineStart {
-    fn of(line: &[u8]) -> Self {
-        const MAX_BYTES: usize = 100;
-        Self {
-            bytes: strings::truncate_to_char_boundary(line, MAX_BYTES).into(),
-            line_len: line.len(),
-        }
-    }
-}
-
-impl core::fmt::Display for LineStart {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        EscapeControlChars(quote(&self.bytes)).fmt(f)?;
-        if self.bytes.len() < self.line_len {
-            f.write_str("...")?;
-        }
-        Ok(())
-    }
 }
 
 impl From<JsError> for IPCDecodeError {
@@ -508,7 +481,7 @@ mod json {
         if BunString::utf16_transcode_too_long(line) {
             return IPCDecodeError::TooLong;
         }
-        IPCDecodeError::InvalidJson(LineStart::of(line))
+        IPCDecodeError::InvalidJson { len: line.len() }
     }
 
     pub(super) fn serialize(
@@ -1010,33 +983,18 @@ impl SendQueueOwner {
         }
     }
 
-    fn report_invalid_json(self, start: &LineStart) -> JsResult<()> {
+    /// Node.js throws. But commands of one `bun run` script share the channel, and can split a valid message.
+    fn warn_about_close(self, error: &IPCDecodeError) {
         match self {
-            // Unlike in Node.js, this does not end the parent.
             SendQueueOwner::Subprocess(p) => {
                 // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
                 let pid = unsafe { p.as_ref() }.pid();
-                bun_core::warn!(
-                    "Closed the IPC channel of process {}: {} is not valid JSON",
-                    pid,
-                    start
-                );
-                Ok(())
+                bun_core::warn!("Closed the IPC channel of process {}: {}", pid, error);
             }
-            // A restart of --watch can fall in the middle of a line, and an uncaught error stops the timers until the next save.
-            SendQueueOwner::Instance if VirtualMachine::get().is_watcher_enabled() => {
-                bun_core::warn!("Closed the IPC channel: {} is not valid JSON", start);
-                Ok(())
-            }
-            SendQueueOwner::Instance => {
-                let global = &self.global_this();
-                let message = format_args!("IPC message {start} is not valid JSON");
-                let error = global.create_syntax_error_instance(message);
-                // JavaScriptCore defines no `stack` for an error without frames.
-                let stack = BunString::create_format(format_args!("SyntaxError: {message}"));
-                error.put_non_enumerable(global, b"stack", stack.into_js(global)?);
-                Err(global.throw_value(error))
-            }
+            SendQueueOwner::Instance => bun_core::warn!("Closed the IPC channel: {}", error),
+        }
+        if let IPCDecodeError::UnknownType(_) = error {
+            bun_core::note!("Between Bun and Node.js, use <cyan>serialization: \"json\"<r>");
         }
     }
 
@@ -2264,11 +2222,8 @@ fn fail_decode(send_queue: &SendQueue, error: &IPCDecodeError) {
         (IPCDecodeError::TooLong | IPCDecodeError::Js(JsError::OutOfMemory), Some(_)) => {
             Output::print_errorln("IPC message is too long.");
         }
-        (IPCDecodeError::UnknownType(byte), Some(_)) => Output::print_errorln(format_args!(
-            "IPC message is not in Bun's \"advanced\" serialization format: it starts with byte {byte}."
-        )),
-        (IPCDecodeError::InvalidJson(start), Some(owner)) => {
-            crate::dispatch::fold(owner.report_invalid_json(start));
+        (IPCDecodeError::UnknownType(_) | IPCDecodeError::InvalidJson { .. }, Some(owner)) => {
+            owner.warn_about_close(error);
         }
     }
     Output::flush();

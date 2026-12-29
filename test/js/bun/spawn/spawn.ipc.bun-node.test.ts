@@ -39,7 +39,9 @@ test.skipIf(!nodeExe())("says why it closes the channel of a node child under th
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
     stdout: "exit 42\n",
-    stderr: `IPC message is not in Bun's "advanced" serialization format: it starts with byte 0.\n`,
+    stderr: expect.stringMatching(
+      /^warn: Closed the IPC channel of process \d+: a message starts with byte 0, which is not Bun's "advanced" serialization format\nnote: Between Bun and Node\.js, use serialization: "json"\n$/,
+    ),
     exitCode: 0,
   });
 });

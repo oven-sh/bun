@@ -416,6 +416,9 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
     expect({ linkToProject, linkInProject }).toEqual({ linkToProject: ofProject, linkInProject: ofProject });
   });
 
+  // test/aot/transpiler-parity compiles `bun main.js`, and these programs require files that don't exist at build time.
+  const mainFromSource = ["-e", `import "./main.js"`];
+
   // A relative symlink takes a privilege on Windows.
   test.concurrent.skipIf(isWindows)("a link can come to lead to the project between two builds", async () => {
     const tsconfig = JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "own" } });
@@ -437,7 +440,7 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "main.js"],
+      cmd: [bunExe(), ...mainFromSource],
       env: bunEnv,
       cwd: join(String(dir), "project"),
       stderr: "pipe",
@@ -485,7 +488,7 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       return { stdout, lookedUp: stderr.match(/linked\/.*\.json$/gm) ?? [], exitCode };
     };
     const [required, built, otherOption, sameOption] = await Promise.all([
-      run("main.js"),
+      run(...mainFromSource),
       run("build", "linked/m.jsx"),
       run("build", "--jsx-fragment=stated", "linked/m.jsx"),
       run("build", "--jsx-factory=stated", "linked/m.jsx"),

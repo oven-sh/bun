@@ -85,6 +85,9 @@ afterAll(() => {
 
     expect(fs.existsSync(path.join(temp, "index.ts"))).toBe(true);
     expect(fs.existsSync(path.join(temp, ".gitignore"))).toBe(true);
+    expect(fs.readFileSync(path.join(temp, ".gitignore"), "utf8").split(/\r?\n/)).toEqual(
+      expect.arrayContaining(["*.log", "report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json"]),
+    );
     expect(fs.existsSync(path.join(temp, "node_modules"))).toBe(true);
     expect(fs.existsSync(path.join(temp, "tsconfig.json"))).toBe(true);
   }, 30_000);
@@ -532,6 +535,38 @@ afterAll(() => {
       expect(await Promise.all(rows.map(([NODE_ENV, args]) => run(NODE_ENV, ...args)))).toMatchObject(
         rows.map(([NODE_ENV, args, stdout]) => ({ NODE_ENV, args, stdout, exitCode: 0 })),
       );
+    },
+    30_000,
+  );
+
+  test.each(["--react=tailwind", "--react=shadcn"])(
+    "bun init %s writes a build script that builds for production and inlines BUN_PUBLIC_ variables",
+    async flag => {
+      await using temp = tempDir("bun-init-build-script", {});
+      const run = async (env: Record<string, string>, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: temp,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...initEnv, NODE_ENV: undefined, ...env },
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      expect(await run({}, "init", flag)).toMatchObject({ exitCode: 0 });
+      for (const [file, text] of Object.entries({
+        "node_modules/bun-plugin-tailwind/index.js": `export default { name: "tailwind", setup() {} };`,
+        "node_modules/react/jsx-runtime.js": `export const jsx = () => "jsx";`,
+        "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
+        "src/index.html": `<script type="module" src="./frontend.tsx"></script>`,
+        "src/frontend.tsx": `console.log(process.env.NODE_ENV, <p />, process.env.BUN_PUBLIC_A, process.env.PRIVATE_A);`,
+      })) {
+        await Bun.write(path.join(temp, file), text);
+      }
+
+      expect(await run({ BUN_PUBLIC_A: "a", PRIVATE_A: "a" }, "--bun", "run", "build")).toMatchObject({ exitCode: 0 });
+      const [bundle] = new Bun.Glob("dist/*.js").scanSync({ cwd: String(temp), absolute: true });
+      expect(await run({}, bundle)).toEqual({ stdout: "production jsx a undefined\n", stderr: "", exitCode: 0 });
     },
     30_000,
   );

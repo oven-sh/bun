@@ -20,6 +20,7 @@ CHECK_ROOT_INDEX(kTheHoleValueRootIndex)
 CHECK_ROOT_INDEX(kNullValueRootIndex)
 CHECK_ROOT_INDEX(kTrueValueRootIndex)
 CHECK_ROOT_INDEX(kFalseValueRootIndex)
+CHECK_ROOT_INDEX(kEmptyStringRootIndex)
 
 namespace v8 {
 
@@ -152,9 +153,9 @@ Local<Value> Isolate::ThrowError(Local<String> message)
 {
     JSC::VM& vm = this->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    WTF::String wtfMessage = message->localToJSString()->value(m_globalObject);
+    WTF::String wtfMessage { message->localToJSString()->value(m_globalObject)->get() };
     // JSC::createError asserts that the message is not empty.
-    JSC::JSObject* error = JSC::ErrorInstance::create(vm, m_globalObject->errorStructure(), wtfMessage, JSC::JSValue());
+    JSC::JSObject* error = JSC::ErrorInstance::create(vm, m_globalObject->errorStructure(), wtfMessage.impl(), JSC::JSValue());
     Local<Value> handle = currentHandleScope()->createLocal<Value>(vm, error);
     JSC::throwException(m_globalObject, scope, error);
     return handle;
@@ -167,11 +168,13 @@ Isolate::Isolate(shim::GlobalInternals* globalInternals)
     // (next/limit/level, see HandleScope::Extend) inside this region, and relies on it starting
     // out zeroed just like real V8's HandleScopeData::Initialize() leaves it.
     , m_padding {}
+    , m_emptyString(&shim::Map::string_map(), JSC::jsEmptyString(vm()), vm(), globalInternals)
 {
     m_roots[kUndefinedValueRootIndex] = TaggedPointer(&globalInternals->m_undefinedValue);
     m_roots[kNullValueRootIndex] = TaggedPointer(&globalInternals->m_nullValue);
     m_roots[kTrueValueRootIndex] = TaggedPointer(&globalInternals->m_trueValue);
     m_roots[kFalseValueRootIndex] = TaggedPointer(&globalInternals->m_falseValue);
+    m_roots[kEmptyStringRootIndex] = TaggedPointer(&m_emptyString);
 }
 
 shim::HandleScopeBuffer* Isolate::currentHandleScope()

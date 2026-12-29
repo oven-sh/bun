@@ -16,7 +16,7 @@ using namespace JSC;
             auto name = #str##_s;                                                                                                                 \
             auto finale = " is not implemented in Bun. If that breaks something, please file an issue and include a reproducible code sample."_s; \
             auto message = makeString(prelude, name, finale);                                                                                     \
-            throwScope.throwException(lexicalGlobalObject, createError(lexicalGlobalObject, message));                                            \
+            throwScope.throwException(lexicalGlobalObject, createError(lexicalGlobalObject, message.impl()));                                     \
             return {};                                                                                                                            \
         }                                                                                                                                         \
     }

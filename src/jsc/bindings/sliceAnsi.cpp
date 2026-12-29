@@ -1560,7 +1560,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionBunSliceAnsi, (JSC::JSGlobalObject * globalOb
         return JSC::JSValue::encode(jsString);
     if (result->isEmpty())
         return JSC::JSValue::encode(JSC::jsEmptyString(vm));
-    return JSC::JSValue::encode(JSC::jsString(vm, WTF::move(*result)));
+    return JSC::JSValue::encode(JSC::jsString(vm, result->releaseImpl()));
 }
 
 } // namespace Bun

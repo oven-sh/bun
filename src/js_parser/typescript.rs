@@ -311,6 +311,8 @@ pub enum SkipTypeOptions {
     IsIndexSignature,
     AllowTupleLabels,
     DisallowConditionalTypes,
+    /// Skip only the `A<B>` of `A<B>.C[] | D`.
+    StopBeforeSuffix,
 }
 
 // Inherent associated types (`impl Foo { type Bar = ...; }`) are unstable

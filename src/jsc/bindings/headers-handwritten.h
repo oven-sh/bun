@@ -518,10 +518,10 @@ struct DeepMatchState {
     {
         if (!records)
             return;
-        recorded.append(holder);
-        recorded.append(pattern);
-        recorded.append(value);
-        recorded.append(patternOfValue);
+        recorded.appendWithCrashOnOverflow(holder);
+        recorded.appendWithCrashOnOverflow(pattern);
+        recorded.appendWithCrashOnOverflow(value);
+        recorded.appendWithCrashOnOverflow(patternOfValue);
         recordedNames.append(name);
     }
 };

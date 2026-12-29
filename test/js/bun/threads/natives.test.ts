@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
 import { names } from "./natives-fixture.js";
 
@@ -53,6 +53,44 @@ describe("bun --useJSThreads", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("import.meta.env of a test is first read by two threads", async () => {
+    const file = `
+      import { expect, test } from "bun:test";
+      test("a", () => {
+        const meta = import.meta, gate = { arrived: 0 };
+        function read() {
+          for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2;);
+          return meta.env;
+        }
+        expect(new Set([new Thread(read), new Thread(read)].map(thread => thread.join())).size).toBe(1);
+      });`;
+    const files = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`${i}.test.js`, file]));
+    const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate"], files);
+    expect(stderr.match(/\d+ (pass|fail)/g)).toEqual(["5 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("fetch() goes by the NODE_TLS_REJECT_UNAUTHORIZED that two threads have left", async () => {
+    const script = `
+      const { env } = process, name = "NODE_TLS_REJECT_UNAUTHORIZED", set = env.__lookupSetter__(name);
+      using server = Bun.serve({ port: 0, tls: ${JSON.stringify(tls)}, fetch: () => new Response() });
+      let wrong = 0;
+      for (let round = 0; round < 2 * env.STEPS; round++) {
+        const gate = { arrived: 0, done: 0 };
+        function store(value) {
+          for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 2;);
+          for (let i = 0; i < 30 && !Atomics.load(gate, "done"); i++) set.call(env, value);
+          Atomics.store(gate, "done", 1);
+        }
+        for (const thread of [new Thread(store, "0"), new Thread(store, "1")]) thread.join();
+        const outcome = await fetch(server.url, { keepalive: false }).then(it => it.status, error => error.code);
+        if (outcome !== (env[name] === "0" ? 200 : "DEPTH_ZERO_SELF_SIGNED_CERT")) wrong++;
+      }
+      console.log(wrong);`;
+    const result = await run([bunExe(), "--useJSThreads", "main.js"], { "main.js": script });
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  });
+
   test.concurrent("expect() and done() on a thread", async () => {
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads"], {
       "a.test.js": `
@@ -98,3 +136,35 @@ describe("bun compile", () => {
     expect(await run([executable, name])).toEqual(passed);
   });
 });
+
+test.concurrent(
+  "the children of a compiled module are stored during their first read",
+  async () => {
+    const children = Array.from({ length: 20 }, (_, i) => `child${i}.cjs`);
+    const parents = Array.from({ length: 60 }, (_, i) => `parent${i}.cjs`);
+    const requireAll = (files: string[]) => files.map(file => `require("./${file}")`).join();
+    using dir = tempDir("threads-natives-first-reads", {
+      ...Object.fromEntries(children.map(file => [file, `module.exports = module;`])),
+      ...Object.fromEntries(parents.map(file => [file, `${requireAll(children)}; module.exports = module;`])),
+      "main.cjs": `
+        const parents = [${requireAll(parents)}], values = parents.map(() => []), gate = { arrived: 0 };
+        const visit = use => parents.map((parent, i) => {
+          Atomics.add(gate, "arrived", 1);
+          for (let spins = 0; spins < 100_000 && Atomics.load(gate, "arrived") < 2 * i + 2; spins++);
+          return use(parent, i);
+        });
+        function store(parent, i) {
+          for (let delay = i * 4; delay > 0; delay--) Atomics.load(gate, "arrived");
+          parent.children = values[i];
+        }
+        for (const thread of [new Thread(visit, parent => parent.children), new Thread(visit, store)]) thread.join();
+        console.log(parents.filter((parent, i) => parent.children === values[i] && !values[i].length).length);`,
+    });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const main = join(String(dir), "main.cjs");
+    expect(await run([bunExe(), "compile", main, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    for (let i = 0; i < 10; i++)
+      expect(await run([executable])).toEqual({ stdout: `${parents.length}\n`, stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

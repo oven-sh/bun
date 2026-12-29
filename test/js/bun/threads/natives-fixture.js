@@ -1,7 +1,8 @@
 // Run with --useJSThreads, or compiled: `natives-fixture.js <name of a case>`.
 import assert from "node:assert";
 import { EventEmitter, addAbortListener, once } from "node:events";
-import { SourceMap } from "node:module";
+import { statSync } from "node:fs";
+import { Module, SourceMap } from "node:module";
 import { BlockList, SocketAddress } from "node:net";
 import { createHistogram } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -32,6 +33,42 @@ const repeatedly = fn =>
   together(async thread => {
     for (let step = 0; step < STEPS; step++) await fn(thread, step);
   });
+
+/** Two threads call `first` and `second` with each new object, at about the same time. Returns how often it is wrong then. */
+function countRaces(make, first, second, isWrong) {
+  const objects = Array.from({ length: STEPS * 20 }, make);
+  const arrivals = new Int32Array(new SharedArrayBuffer(4));
+  function meet() {
+    const count = Atomics.add(arrivals, 0, 1) + 1;
+    if (count % 2 === 0) return Atomics.notify(arrivals, 0);
+    for (let spins = 0; Atomics.load(arrivals, 0) === count; spins++)
+      if (spins > 1000) Atomics.wait(arrivals, 0, count);
+  }
+  const visit = (use, period) =>
+    objects.filter((object, index) => {
+      meet();
+      for (let delay = index % period; delay > 0; delay--) Atomics.load(arrivals, 0);
+      use(object);
+      meet();
+      return isWrong(object);
+    }).length;
+  return Math.max(...[new Thread(visit, first, 17), new Thread(visit, second, 19)].map(thread => thread.join()));
+}
+
+/** An assignment, and a call of the setter that it would find. */
+function waysToStore(sample, name, value) {
+  const setter = sample.__lookupSetter__(name);
+  return [object => void (object[name] = value), object => setter.call(object, value)];
+}
+
+function checkStoreOutlastsFirstRead(make, name) {
+  const value = [];
+  const read = object => object[name];
+  const lost = waysToStore(make(), name, value).map(store => countRaces(make, read, store, it => read(it) !== value));
+  same(lost, [0, 0]);
+}
+
+const makeModule = () => Object.assign(new Module("/a/b/c.js"), { filename: "/a/b/c.js" });
 
 function countSignals() {
   // The first collection lets go of what a dead signal has kept.
@@ -901,6 +938,32 @@ const cases = {
     });
     channel.close();
     same(answer.data, 2);
+  },
+
+  "module.paths is stored during its first read": () => checkStoreOutlastsFirstRead(makeModule, "paths"),
+
+  "module.children is stored during its first read": () => checkStoreOutlastsFirstRead(makeModule, "children"),
+
+  "stats.mtime is stored during its first read": () => checkStoreOutlastsFirstRead(() => statSync("."), "mtime"),
+
+  "an iterator's constructor becomes read-only while it is stored"() {
+    const make = () => Object.create(Iterator.prototype);
+    const define = it => Object.defineProperty(it, "constructor", { value: 1, writable: false, configurable: true });
+    const stores = waysToStore(make(), "constructor", 2).flatMap(store => [store, it => store(new Proxy(it, {}))]);
+    const overwritten = stores.map(store => {
+      const unraced = make();
+      store(unraced);
+      same(unraced.constructor, 2);
+      function tryToStore(iterator) {
+        try {
+          store(iterator);
+        } catch (error) {
+          assert.match(error.message, /readonly property|'set' trap returned falsy/);
+        }
+      }
+      return countRaces(make, define, tryToStore, iterator => iterator.constructor !== 1);
+    });
+    same(overwritten, [0, 0, 0, 0]);
   },
 };
 

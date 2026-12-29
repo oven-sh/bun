@@ -108,6 +108,7 @@ static ALWAYS_INLINE bool belongsToThisThread(const JSC::JSCell* cell)
     return ownerIsCurrentThread(cell);
 }
 
+// A request of node:http comes here 14 times. An ordinary call in here would make it save every register.
 bool belongsToAnotherThreadSlow(const JSC::JSCell* cell)
 {
     return !belongsToThisThread(cell);
@@ -198,6 +199,7 @@ extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client,
     client->putDirect(vm, WebCore::builtinNames(vm).internalPrivateName(), JSC::jsBoolean(true));
 }
 
+// A class that is added here has to be added to mayHaveStandIn.
 static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
 {
     JSC::VM& vm = cell->vm();
@@ -238,7 +240,6 @@ static JSC_THREADS_CALL JSC::JSCell* standInIfAny(JSC::JSCell* cell)
     return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
 }
 
-// A request of node:http comes here 14 times. An ordinary call in here would make it save every register.
 JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
 {
     if (belongsToThisThread(cell) && !(cell->owningVM().isThreadVM() && (isPerformanceOfRealm(cell) || isDefaultRedisClient(cell)))) [[likely]]

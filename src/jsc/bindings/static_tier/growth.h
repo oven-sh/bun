@@ -13,7 +13,8 @@ NO_ROOT struct {
 
 INLINE u64 last_heap_end(void) { return UNLIKELY(lean.is_on) ? growth.last_end : HEAP_END; }
 // No collection can do without its stack and a table of bits.
-static i64 needed_to_collect(void) { return i64_max(needed_mark_stack() / 16 * 17 - mark_stack_size, 0) + (page_top - FIRST_PAGE - pages_in_gap) * PAGE / 64; }
+static i64 needed_for_bits(void) { return (page_top - FIRST_PAGE - pages_in_gap) * PAGE / 64; }
+static i64 needed_to_collect(void) { return i64_max(needed_mark_stack() / 16 * 17 - mark_stack_size, 0) + needed_for_bits(); }
 // For the small allocations of the rest of the process, which cannot fail.
 constexpr i64 LEAST_LEFT = 8 << 20;
 // Each look leaves a part to the rest of the process, so the heap only takes all if it has to.

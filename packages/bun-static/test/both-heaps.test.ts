@@ -62,6 +62,8 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("and so does a sum", "sumFitsOnce", [96]);
     check("a sum that does not even fit once throws", "tooManySums", ["RangeError"]);
     check("a sum of the program crosses although it cannot be flattened", "ownSum", [600 << 20, "ab"]);
+    check("what is dropped after an error goes before the next call", "callAfterError", [0, 20]);
+    check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
   });

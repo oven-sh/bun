@@ -15,6 +15,7 @@ function side() {
     },
     list: n => new Array(6000).fill(n + 0.5),
     bytes: () => new Uint8Array(2e6),
+    huge: () => new Uint8Array(2e9),
     json: n => JSON.stringify([String(n).padEnd(60_000)]),
     work: () => JSON.stringify(Array.from({ length: 5000 }, (_, n) => ({ n, key: "k" + n }))).length,
     sum(count) {
@@ -31,6 +32,12 @@ function side() {
 }
 // The comment leaves the text to the engine.
 const [program, engine] = [side(), require("node:vm").runInThisContext("/* bun:jsc */ (" + side + ")()")];
+
+function timeOf(count, step) {
+  const start = process.cpuUsage();
+  for (let n = 0; n < count; n++) step(n);
+  return process.cpuUsage(start).user;
+}
 
 function overfill(kind) {
   const results = [];
@@ -84,11 +91,6 @@ const cases = {
   },
   // These take about as long as ten full collections.
   youngTexts() {
-    const timeOf = (count, step) => {
-      const start = process.cpuUsage();
-      for (let n = 0; n < count; n++) step(n);
-      return process.cpuUsage(start).user;
-    };
     for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
     const bytes = Buffer.alloc(2e6, "-");
     try {
@@ -97,6 +99,19 @@ const cases = {
     const full = timeOf(3, () => Bun.gc(true)) / 3;
     const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
     return [texts < 100 * full];
+  },
+  refusedSizes() {
+    for (let n = 0; n < 3000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
+    let errors = 0;
+    const full = timeOf(3, () => Bun.gc(true)) / 3;
+    const refusals = timeOf(300, () => {
+      try {
+        engine.huge();
+      } catch {
+        errors++;
+      }
+    });
+    return [errors, refusals < 50 * full];
   },
   sumFitsOnce: () => [program.read(engine.sum(600))],
   tooManySums() {
@@ -109,6 +124,12 @@ const cases = {
   ownSum() {
     const sum = program.text(300, 0) + program.text(300, 1);
     return [engine.measure(sum), sum.slice(0, 1) + sum.slice(-1)];
+  },
+  callAfterError() {
+    try {
+      for (;;) engine.fill(1, 1);
+    } catch {}
+    return [engine.drop(), engine.fill(20, 1)];
   },
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),

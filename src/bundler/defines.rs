@@ -64,29 +64,6 @@ pub(crate) fn narrow_compile_defines(define: &mut Define) {
     }
 }
 
-/// The positions are in the text of the define, and the printer takes them for ones in the file.
-fn clear_locs(expr: &mut bun_ast::Expr) {
-    expr.loc = bun_ast::Loc::EMPTY;
-    match expr.data {
-        ExprData::EObject(mut object) => {
-            object.close_brace_loc = bun_ast::Loc::EMPTY;
-            for property in object.properties.iter_mut() {
-                if let Some(key) = &mut property.key {
-                    clear_locs(key);
-                }
-                if let Some(value) = &mut property.value {
-                    clear_locs(value);
-                }
-            }
-        }
-        ExprData::EArray(mut array) => {
-            array.close_bracket_loc = bun_ast::Loc::EMPTY;
-            array.items.iter_mut().for_each(clear_locs);
-        }
-        _ => {}
-    }
-}
-
 /// Text that is neither JavaScript nor JSON is a string. The nodes live in `backing_arena`.
 pub fn parse_define_expr(
     text: &[u8],
@@ -121,6 +98,6 @@ pub fn parse_define_expr(
         return Ok(DefineData::init_constant(expr.data));
     }
     json_parser::check_nesting_depth(&expr, &source, log)?;
-    clear_locs(&mut expr);
+    json_parser::set_locs(&mut expr, bun_ast::Loc::EMPTY);
     Ok(DefineData::init(DefineExpr::Injected(expr.data)))
 }

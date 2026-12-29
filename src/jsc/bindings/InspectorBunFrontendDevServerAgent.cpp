@@ -137,7 +137,7 @@ void InspectorBunFrontendDevServerAgent__notifyBundleStart(InspectorBunFrontendD
     // Create a JSON array for the triggerFiles
     Ref<JSON::ArrayOf<String>> files = JSON::ArrayOf<String>::create();
     for (size_t i = 0; i < triggerFilesLen; i++) {
-        files->addItem(triggerFiles[i].transferToWTFString());
+        files->addItem(triggerFiles[i].transferToWTFString().releaseImpl());
     }
 
     agent->bundleStart(devServerId, WTF::move(files));

@@ -66,6 +66,16 @@ export async function measureCommand(
   return { instructions, processorMicroseconds: run.processorMicroseconds, stdout, stderr };
 }
 
+type Work = Pick<Measured, "instructions" | "processorMicroseconds">;
+
+/** How many times the work of `baseline` went into `run`: by instructions, or else by processor time. */
+export function workRatio(run: Work, baseline: Work) {
+  if (run.instructions && baseline.instructions) return run.instructions / baseline.instructions;
+  // Windows counts processor time in ticks of 15.6 ms, so a run of 25 ms can read as anything from none to three.
+  const leastMicroseconds = process.platform === "win32" ? 50_000 : 0;
+  return run.processorMicroseconds! / Math.max(baseline.processorMicroseconds!, leastMicroseconds);
+}
+
 /** What `/usr/bin/time -l` prints at the end of a process, so far. A thread's part is added when it leaves its processor, so none may be running. */
 function instructionsOnMacOS(pid: number) {
   const { proc_pidinfo, proc_pid_rusage } = dlopen("/usr/lib/libSystem.B.dylib", {

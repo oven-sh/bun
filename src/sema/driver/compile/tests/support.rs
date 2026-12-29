@@ -434,6 +434,11 @@ fn fold_options<'s>(
     }
 }
 
+fn check_alone(host: &dyn Host, project: config::Project, request: &Request) -> Report {
+    let (report, started) = (Report::default(), Instant::now());
+    check_project(host, project, request, report, started, None)
+}
+
 fn check_request() -> Request<'static> {
     Request {
         cwd: PROJECT,
@@ -464,7 +469,7 @@ fn run_bun_check(disk: &host::Disk, project: config::Project, loaded: &(dyn Fn(&
         loaded: Some(loaded),
         ..check_request()
     };
-    check_project(disk, project, &request, Report::default(), Instant::now());
+    check_alone(disk, project, &request);
 }
 
 fn read_from_bun_check<T: Send + Sync>(
@@ -494,7 +499,7 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
         after_file: Some(&after_file),
         ..check_request()
     };
-    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let report = check_alone(&disk, project, &request);
     let codes = report.diagnostics.iter().map(|it| it.code).collect();
     (walks.into_inner(), codes)
 }
@@ -521,7 +526,7 @@ pub(super) fn visits_of_bun_check(
         after_file: Some(&after_file),
         ..check_request()
     };
-    check_project(&disk, project, &request, Report::default(), Instant::now());
+    check_alone(&disk, project, &request);
     let mut visits = std::mem::take(&mut *visits.lock());
     visits.sort();
     visits
@@ -543,7 +548,7 @@ pub(super) fn rechecks_of_bun_check(
         order,
         ..check_request()
     };
-    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let report = check_alone(&disk, project, &request);
     let texts = report.diagnostics.iter();
     let texts = texts.map(|it| String::from_utf8_lossy(&it.text).into_owned());
     (report.tasks_run - report.files_checked, texts.collect())

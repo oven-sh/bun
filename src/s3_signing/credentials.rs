@@ -999,9 +999,26 @@ pub fn guess_region(endpoint: &[u8]) -> &[u8] {
         if strings::ends_with(endpoint, b".r2.cloudflarestorage.com") {
             return b"auto";
         }
-        if let Some(end) = strings::index_of(endpoint, b".amazonaws.com") {
-            if let Some(start) = strings::index_of(endpoint, b"s3.") {
-                return endpoint.get(start + 3..end).unwrap_or(b"us-east-1");
+        let host = strings::split(endpoint, b"/").next().unwrap_or(endpoint);
+        if let Some(end) = strings::last_index_of(host, b".amazonaws.com") {
+            // Read from the right: the name of a bucket can contain "s3." too.
+            let mut labels = strings::rsplit(&host[..end], b".");
+            let mut last = labels.next().unwrap_or_default();
+            if last == b"vpce" {
+                last = labels.next().unwrap_or_default();
+            }
+            match last {
+                b"s3" | b"s3-external-1" => return b"us-east-1",
+                b"s3-accelerate" | b"s3-global" | b"dualstack" => {}
+                _ => {
+                    if let Some(region) = last.strip_prefix(b"s3-") {
+                        return region.strip_prefix(b"fips-").unwrap_or(region);
+                    }
+                    let service = labels.find(|&label| label != b"dualstack");
+                    if service.is_some_and(|service| service.starts_with(b"s3")) {
+                        return last;
+                    }
+                }
             }
         }
         // endpoint is informed but is not s3 so auto detect

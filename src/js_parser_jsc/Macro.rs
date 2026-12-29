@@ -769,7 +769,7 @@ fn expr_from_blob(
             Ok(e) => e,
             Err(_) => return Err(crate::Error::MacroFailed),
         };
-        out_expr.loc = loc;
+        bun_parsers::json::set_locs(&mut out_expr, loc);
         match &mut out_expr.data {
             ExprData::EObject(obj) => obj.was_originally_macro = true,
             ExprData::EArray(arr) => arr.was_originally_macro = true,

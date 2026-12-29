@@ -21,7 +21,7 @@ export const PasswordHashAlgorithm = b.union({
 
 const stringOrBuffer = b.bytes({ from: ["string", "buffer"] });
 /** The fields of a hash are parsed more than once. */
-const parsed = b.bytes({ from: ["string", "buffer"], shared: "copied" });
+const parsed = b.bytes({ from: ["string", "buffer"], held: "handle" });
 /** For a job to own, and to zero when it is done. */
 const copied = b.bytes({ from: ["string", "buffer"], held: "copied" });
 

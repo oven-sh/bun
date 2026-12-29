@@ -39,18 +39,21 @@ pub(crate) fn parse<'a>(
         );
     };
 
+    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
+    // defined and not set. What throws returns without reading `input` again.
+    let global = unsafe { cx.heap.global() };
+
     // Bytes (TypedArray, ArrayBuffer, DataView, Blob) go through BOM /
     // UTF-16 / declared-encoding detection. A string is already-decoded text
     // whose encoding declaration must not be acted upon: a Latin-1 string is
     // parsed byte-per-character as is, a UTF-16 one by its code units.
     let text;
-    let mut copy = Vec::new();
+    let stable;
     let mut utf16 = None;
     let (bytes, encoding): (&[u8], _) = match input {
         StringOrJsBytes::Bytes(bytes) => {
-            // The parser reads a byte more than once, and the result's strings are made from the input.
-            let bytes = bytes.get_or_copy_if_shared(&cx.heap, &mut copy)?;
-            (bytes, xml::InputEncoding::Bytes)
+            stable = super::text_format_bytes(global, &cx.heap, bytes)?;
+            (&stable, xml::InputEncoding::Bytes)
         }
         StringOrJsBytes::String(string) => {
             text = string;
@@ -63,9 +66,6 @@ pub(crate) fn parse<'a>(
             }
         }
     };
-    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
-    // defined and not set. What throws returns without reading `input` again.
-    let global = unsafe { cx.heap.global() };
 
     super::with_text_format_source(global, bytes, b"input.xml", |arena, log, source| {
         bun_core::analytics::Features::xml_parse_inc();
@@ -145,6 +145,7 @@ pub(crate) fn stringify<'a>(
         stack_check: StackCheck::init(),
         builder: wtf::StringBuilder::init(),
         indent: 0,
+        in_text: 0,
         space: Space::init(global, space_value)?,
         visiting: HashMap::default(),
     };
@@ -261,6 +262,8 @@ struct Stringifier {
     stack_check: StackCheck,
     builder: wtf::StringBuilder,
     indent: usize,
+    /// Open elements that have text: nothing inside them is indented.
+    in_text: usize,
     space: Space,
     // NOTE: `JSValue` keys live on the heap here, but every entry is also
     // live on the native stack via the recursion chain, so the conservative
@@ -387,7 +390,8 @@ impl Stringifier {
             return Ok(());
         }
         self.builder.append_lchar(b'>');
-        let pretty = self.space.is_pretty() && !has_text;
+        let pretty = self.space.is_pretty() && !has_text && self.in_text == 0;
+        self.in_text += usize::from(has_text);
         if pretty {
             self.indent += 1;
         }
@@ -422,6 +426,7 @@ impl Stringifier {
                 }
             }
         }
+        self.in_text -= usize::from(has_text);
         if pretty {
             self.indent -= 1;
             self.newline();
@@ -744,7 +749,8 @@ impl Stringifier {
 
         // Pass 2: child elements and text, in key order. Element-only
         // content is indented when pretty-printing.
-        let pretty = self.space.is_pretty() && !has_text;
+        let pretty = self.space.is_pretty() && !has_text && self.in_text == 0;
+        self.in_text += usize::from(has_text);
         if pretty {
             self.indent += 1;
         }
@@ -767,6 +773,7 @@ impl Stringifier {
             }
             self.stringify_compact_element(global, &key, child, pretty)?;
         }
+        self.in_text -= usize::from(has_text);
         if pretty {
             self.indent -= 1;
             self.newline();

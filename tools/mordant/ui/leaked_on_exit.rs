@@ -84,6 +84,37 @@ fn look8(handle: Handle) -> u8 {
     handle.error()
 }
 
+macro_rules! hands_back {
+    ($($name:ident $next:ident)*) => {
+        $(fn $name(handle: Handle) -> Handle { $next(handle) })*
+    };
+}
+
+hands_back!(b1 b2 b2 b3 b3 b4 b4 b5 b5 b6 b6 b7 b8 b9 b9 b10);
+
+fn b7(handle: Handle) -> Handle {
+    if let Ok(other) = reopen() {
+        os::close(other);
+    }
+    b8(handle)
+}
+
+fn b10(handle: Handle) -> Handle {
+    handle
+}
+
+// That this returns what it opens is known once `b7` is, which is after `reopen` is.
+fn open_handed_back() -> Result<Handle, Failure> {
+    Ok(b1(os::open()?))
+}
+
+// Flagged.
+fn handed_back_too_late() -> Result<Owned, Failure> {
+    let handle = open_handed_back()?;
+    os::sync(handle)?;
+    Ok(Owned(handle))
+}
+
 // Flagged: the end of the chain is too far from here, and near to the function below.
 fn looked_at_from_far() -> Result<Owned, Failure> {
     let handle = os::open()?;

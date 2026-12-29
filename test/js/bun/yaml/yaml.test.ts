@@ -1704,6 +1704,21 @@ folded: >
       describe("tab in s-indent position", () => {
         const TAB_ERR = "Tab characters cannot be used as indentation";
 
+        test.each(['"x"', "'x'", "[x]", "{x: 1}", "x # note", "", "&a", "!!str"])(
+          "a line of tabs, or of tabs and a comment, is a comment line after the value %p ([78])",
+          value => {
+            const doc = (line: string) => `a: 1\nb: ${value}\n${line}\nc: 2\n`;
+            const expected = YAML.parse(doc(""));
+            for (const line of ["\t", "\t\t", "\t ", "\t# note", "\t \t#", "\t\n\t"]) {
+              expect(YAML.parse(doc(line))).toEqual(expected);
+              expect(YAML.parse(doc(line).replaceAll("\n", "\r\n"))).toEqual(expected);
+            }
+            expect(YAML.parse(`a: 1\nb: ${value}\n\t`)).toEqual(YAML.parse(`a: 1\nb: ${value}\n`));
+            expect(() => YAML.parse(doc("\td: 3"))).toThrow(TAB_ERR);
+            expect(() => YAML.parse(doc("\t\n\td: 3"))).toThrow(TAB_ERR);
+          },
+        );
+
         test("rejects tab before sibling block-seq `-` ([184])", () => {
           expect(() => YAML.parse("- a\n\t- b\n")).toThrow(TAB_ERR);
           expect(() => YAML.parse("k:\n  - a\n  \t- b\n")).toThrow(TAB_ERR);

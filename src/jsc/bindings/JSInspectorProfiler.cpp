@@ -94,7 +94,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * gl
         // A `//# sourceURL` directive overrides the script's resource name,
         // like it does in V8's coverage output.
         const String& sourceURLDirective = provider->sourceURLDirective();
-        script->setString("url"_s, sourceURLDirective.isEmpty() ? provider->sourceURL() : sourceURLDirective);
+        script->setString("url"_s, (sourceURLDirective.isEmpty() ? provider->sourceURL() : sourceURLDirective).impl());
         script->setDouble("scriptId"_s, static_cast<double>(sourceID));
         script->setDouble("sourceLength"_s, static_cast<double>(provider->source().length()));
 
@@ -130,5 +130,5 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * gl
         scripts->pushValue(WTF::move(script));
     }
 
-    return JSValue::encode(jsString(vm, scripts->toJSONString()));
+    return JSValue::encode(jsString(vm, scripts->toJSONString().releaseImpl()));
 }

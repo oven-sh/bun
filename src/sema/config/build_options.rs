@@ -104,7 +104,7 @@ impl Project {
 
     pub fn list_files(&mut self, host: &dyn Host) {
         if let Some(unlisted) = self.unlisted_files.take() {
-            self.files = unlisted.list(host, &mut |_| {});
+            self.files = unlisted.list(host, &|_| {});
             self.options.files.clone_from(&self.files);
         }
     }

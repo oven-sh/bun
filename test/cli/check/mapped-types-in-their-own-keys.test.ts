@@ -84,4 +84,27 @@ export const a: string = t.a[0].length;
     const errors = ["a.ts:1:30 TS2322", "b.ts:1:30 TS2322"];
     expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
   });
+
+  test("the keys and the properties of a mapped type are asked for once for each key", async () => {
+    const files = {
+      "a.ts": `declare const tag: unique symbol;
+type Nullable<T> = { [K in keyof T]: null extends T[K] ? K : never }[keyof T];
+type Present<T> = { [K in keyof T as K extends Nullable<T> ? never : K]: T[K] };
+type Absent<T> = { [K in keyof T]: K extends keyof Present<T> ? never : K }[keyof T];
+interface A { a: null; b: 1; c: 1 | null; d: 1; [tag]: null; e: null; [index: number]: null }
+interface B { a: 1; b: null; c: 1; d: 1 | null; [tag]: 1; e: 1; [index: number]: 1 }
+export const a: Absent<A>[] = ["a", "c", "e", tag, 0, "b", "d"];
+export const b: Absent<B>[] = ["b", "d", "a", "e", tag, 0];
+`,
+    };
+    const errors = [
+      "a.ts:7:55 TS2322",
+      "a.ts:7:60 TS2322",
+      "a.ts:8:42 TS2322",
+      "a.ts:8:47 TS2322",
+      "a.ts:8:52 TS2322",
+      "a.ts:8:57 TS2322",
+    ];
+    expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
+  });
 });

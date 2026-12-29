@@ -363,6 +363,45 @@ static void putOwnProperty(JSGlobalObject* globalObject, JSObject* object, Prope
     putOwnPropertyStorage(globalObject, object, key, storage, descriptor.attributes() & descriptorAttributes, false);
 }
 
+bool replaceOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue value, JSValue& replaced, unsigned& replacedAttributes)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    bool isOpaque = isOpaqueProperty(globalObject, object, key);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (isOpaque)
+        return false;
+    replacedAttributes = 0;
+    replaced = getOwnPropertyStorage(globalObject, object, key, replacedAttributes);
+    RETURN_IF_EXCEPTION(scope, false);
+    constexpr unsigned keptAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete;
+    ThroughLockOfBuiltins throughLock(vm, false);
+    putOwnPropertyStorage(globalObject, object, key, value, replaced ? replacedAttributes & keptAttributes : 0, false);
+    RETURN_IF_EXCEPTION(scope, false);
+    return true;
+}
+
+void restoreOwnProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key, JSValue replaced, unsigned replacedAttributes, JSValue stored)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    bool isOpaque = isOpaqueProperty(globalObject, object, key);
+    RETURN_IF_EXCEPTION(scope, );
+    if (isOpaque)
+        return;
+    unsigned attributes = 0;
+    JSValue current = getOwnPropertyStorage(globalObject, object, key, attributes);
+    RETURN_IF_EXCEPTION(scope, );
+    if (current != stored)
+        return;
+    ThroughLockOfBuiltins throughLock(vm, false);
+    scope.release();
+    if (replaced)
+        putOwnPropertyStorage(globalObject, object, key, replaced, replacedAttributes, false);
+    else
+        JSCell::deleteProperty(object, globalObject, key);
+}
+
 class JSMockFunction final : public JSC::InternalFunction {
 public:
     using Base = JSC::InternalFunction;
@@ -3072,10 +3111,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    // A module mock's exports are read live from the object its factory returned, so spy on that object.
+    // A module mock's exports are read live from the object its factory returned, so spy on that object, under the name that the export has there.
+    JSValue readOfModuleMock;
 #if ENABLE(AOT)
     while (globalObject->aotInstance()) {
-        JSObject* exports = Bun::compiledMockExportHolder(globalObject, object, propertyKey);
+        JSObject* exports = Bun::compiledMockExportHolder(globalObject, object, propertyKey, readOfModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (!exports)
             break;
@@ -3083,7 +3123,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
     }
 #endif
     while (auto* moduleNamespaceObject = dynamicDowncast<JSModuleNamespaceObject>(object)) {
-        JSObject* exports = Bun::objectHoldingExportOfModuleMock(globalObject, moduleNamespaceObject, propertyKey);
+        JSObject* exports = Bun::objectHoldingExportOfModuleMock(globalObject, moduleNamespaceObject, propertyKey, readOfModuleMock);
         RETURN_IF_EXCEPTION(scope, {});
         if (!exports)
             break;
@@ -3190,6 +3230,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             if (dynamicDowncast<JSMockFunction>(value)) {
                 return JSValue::encode(value);
             }
+        } else if (readOfModuleMock) [[unlikely]] {
+            // The spy is a new property of the object, as one that shadows an inherited property is, and wraps what importers read without it.
+            value = readOfModuleMock;
         }
 
         bool isNamespace = isModuleNamespace(object);
@@ -3207,7 +3250,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         if (isOpaque)
             spyAttributes |= JSMockFunction::SpyAttributeOpaque;
 
-        if (hasValue && ((slotAttributes & PropertyAttribute::Function) != 0 || (value.isCell() && value.isCallable()))) {
+        if ((hasValue || readOfModuleMock) && ((slotAttributes & PropertyAttribute::Function) != 0 || (value.isCell() && value.isCallable()))) {
             wrapFunction(globalObject, mock, value);
             RETURN_IF_EXCEPTION(scope, {});
 

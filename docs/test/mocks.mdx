@@ -435,6 +435,8 @@ When one import leads to several mocked modules, Bun calls their factories one a
 
 Bun reads an export from the object the factory returned every time it's used, so getters stay live. When a mock updates a loaded module in place, each getter is read once, at that moment.
 
+A loaded module can re-export a name from a mocked module. A mock of the loaded module then puts its value for that name into the object the other factory returned, and takes it out again when it ends. A name that the new factory hands back with the value it has keeps its getter.
+
 ```ts title="test.ts" icon="/icons/typescript.svg"
 import { test, expect, vi } from "bun:test";
 import { enabled } from "./flags";

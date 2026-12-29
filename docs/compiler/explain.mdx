@@ -101,7 +101,13 @@ A line of code usually gets one entry, because one change tends to fix all of it
 | `uses`                   | The places that run slower, if the entry is at another place        |
 | `similar`                | Other places that may need the same fix                             |
 | `reason`, `why`          | What the compiler doesn't know, and how that came about             |
+| `accesses`               | How many property accesses in your code this place slows down       |
+| `dependencyAccesses`     | The same, in packages                                               |
+| `calls`, `operators`     | How many calls and operators it slows down, packages included       |
+| `inLoops`                | How many of all these operations are in a loop                      |
 | `withOtherCauses`        | How many operations need another fix as well                        |
+
+A high count means that the place affects a lot of code, not that it runs often. The counts cover the whole program, and each operation counts once. If several places slow down the same operation, only one of their entries counts it, so fixing that place can move the count to another entry. `withOtherCauses` and `similar` point to some of these cases, but not all.
 
 ## What is counted
 

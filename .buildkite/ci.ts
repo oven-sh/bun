@@ -1723,6 +1723,24 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     return;
   }
 
+  // Temporary: only loop the binary of build 152238 under Intel SDE, on the machine of verify-baseline.
+  if (process.env.BUILDKITE_BRANCH === "claude/project-thread-rfnpaw") {
+    const host: Platform = { os: "windows", arch: "x64", release: "2019" };
+    const step: CommandStep = {
+      key: "sde-hang-probe",
+      label: ":windows: x64 - sde-hang-probe",
+      agents: getEc2Agent(host, { instanceType: getAzureVmSize("windows", "x64") }),
+      parallelism: 4,
+      timeout_in_minutes: 70,
+      command: [
+        "buildkite-agent artifact download bun-windows-x64-profile.zip . --step windows-x64-build-bun --build 01a2c092-9ce5-4ecd-ae6e-f68a2e367172 || exit /b 1",
+        "tar -xf bun-windows-x64-profile.zip || exit /b 1",
+        "bun scripts/sde-hang-probe/run.ts",
+      ],
+    };
+    return { priority, steps: [step] };
+  }
+
   const { buildPlatforms, testPlatforms } = getPlatformsOfBuild(options);
 
   // A build makes sure every image of the spec exists, not only the ones its

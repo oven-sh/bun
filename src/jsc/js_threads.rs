@@ -193,7 +193,7 @@ pub fn blocking_on<const N: usize, R>(inputs: [&[u8]; N], f: impl FnOnce([&[u8];
         Some(all)
     }
 
-    let Some(copy) = enabled().then(|| try_concat(&inputs)).flatten() else {
+    let Some(mut copy) = enabled().then(|| try_concat(&inputs)).flatten() else {
         return f(inputs);
     };
     let mut rest = copy.as_slice();
@@ -202,7 +202,10 @@ pub fn blocking_on<const N: usize, R>(inputs: [&[u8]; N], f: impl FnOnce([&[u8];
         (part, rest) = rest.split_at(input.len());
         part
     });
-    blocking(|| f(inputs))
+    let result = blocking(|| f(inputs));
+    // Some inputs are passwords.
+    bun_alloc::secure_zero(&mut copy);
+    result
 }
 
 /// One of `JSC::ThreadLocks`, held. It is recursive, and it is let go while this thread runs

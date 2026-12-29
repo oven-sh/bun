@@ -492,6 +492,8 @@ pub struct DeferredImportNamespace {
 pub enum SkipTypeParameterResult {
     DidNotSkipAnything,
     CouldBeTypeCast,
+    /// `<T, U>` is no cast, but can belong to a call: `async<T, U>(x)`.
+    CouldBeTypeArguments,
     DefinitelyTypeParameters,
 }
 
@@ -968,6 +970,7 @@ pub struct InvalidLoc {
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum InvalidLocTag {
     Spread,
+    RestInitializer,
     Parentheses,
     Getter,
     Setter,
@@ -981,6 +984,7 @@ impl InvalidLoc {
     pub(crate) fn add_error(self, log: &bun_ast::Log, source: &bun_ast::Source) {
         let text: &'static [u8] = match self.kind {
             InvalidLocTag::Spread => b"Unexpected trailing comma after rest element",
+            InvalidLocTag::RestInitializer => b"A rest argument cannot have a default initializer",
             InvalidLocTag::Parentheses => b"Unexpected parentheses in binding pattern",
             InvalidLocTag::Getter => b"Unexpected getter in binding pattern",
             InvalidLocTag::Setter => b"Unexpected setter in binding pattern",
@@ -1064,7 +1068,10 @@ impl SymbolSet {
 pub struct ParenExprOpts {
     pub(crate) is_async: bool,
     pub(crate) force_arrow_fn: bool,
-    pub(crate) is_after_question_and_before_colon: bool,
+    /// Of the expression that starts with these parentheses.
+    pub(crate) flags: js_ast::expr::EFlags,
+    /// `<T>(`: tsc never decides this head at first sight.
+    pub(crate) after_type_parameters: bool,
 }
 
 #[repr(u8)]
@@ -1190,6 +1197,8 @@ pub struct DeferredErrors {
 
     /// This is an error for arrow functions
     pub(crate) invalid_parens: Option<bun_ast::Loc>,
+    /// Parentheses, a cast, `!` or type arguments stood around an item and left no node. A parameter of an arrow function has none of these.
+    pub(crate) has_erased_syntax: bool,
 }
 
 impl DeferredErrors {
@@ -1201,6 +1210,7 @@ impl DeferredErrors {
             .invalid_expr_after_question
             .or(to.invalid_expr_after_question);
         to.invalid_parens = self.invalid_parens.or(to.invalid_parens);
+        to.has_erased_syntax |= self.has_erased_syntax;
     }
 }
 

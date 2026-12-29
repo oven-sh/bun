@@ -357,6 +357,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     if (cfg.lockEnvironment) rustflags.push("--cfg=bun_locked_environment");
     if (!cfg.executeOnlyStart) rustflags.push("--cfg=bun_refuses_execute_only_start");
   }
+  // The C++ side's `/GA`: thread locals are the executable's, so an access need not load `_tls_index`.
+  if (cfg.windows) rustflags.push("-Ztls-model=local-exec");
   // Keep frame pointers — matches the C++ side's `-fno-omit-frame-pointer`
   // (flags.ts:293-301). Needed so profilers and crash backtraces can walk Rust frames.
   rustflags.push("-Cforce-frame-pointers=yes");

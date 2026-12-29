@@ -262,7 +262,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetSamplingHeapProfile, (JSGlobalObject * glo
 {
     auto& vm = JSC::getVM(globalObject);
     String profile = samplingHeapProfile(vm);
-    return JSValue::encode(profile.isNull() ? jsUndefined() : jsString(vm, profile));
+    return JSValue::encode(profile.isNull() ? jsUndefined() : jsString(vm, profile.impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionStopSamplingHeap, (JSGlobalObject * globalObject, CallFrame*))

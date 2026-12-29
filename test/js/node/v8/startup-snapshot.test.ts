@@ -128,6 +128,12 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     4,
   ],
   [
+    "frozen arrays",
+    `const arrays = [[], [1], [1.5], [{}], [1, , 3], Array(1000).fill("a")].map(Object.freeze);`,
+    `return arrays.map(a => Object.isFrozen(a) && !Reflect.set(a, 0, 0) && !Reflect.set(a, "length", 0) && [a.length, { ...a }])`,
+    [[], [1], [1.5], [{}], [1, , 3], Array(1000).fill("a")].map(a => [a.length, { ...a }]),
+  ],
+  [
     "process.prependListener()",
     `process.on("warning", function c() {}).prependListener("warning", function b() {}).prependListener("warning", function a() {});`,
     `return process.listeners("warning").map(({ name }) => (name.length === 1 ? name : "runtime"))`,
@@ -147,7 +153,7 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
   const start = (cwd: string, ...args: string[]) => run(cwd, ["--snapshot-blob", "a.blob", ...args], argv0);
 
   test.concurrent.each([
-    ["language", "ok 24"],
+    ["language", "ok 25"],
     ["builtins", "ok true"],
   ])("restores the %s fixture", async (name, stdout) => {
     using dir = tempDir("snapshot", {});
@@ -176,6 +182,23 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     });
     expect((await build(String(dir))).stdout.split(/\r?\n/)).toEqual(["builder", "dependency"]);
     expect(await start(String(dir))).toEqual({ stdout: "[2,true]", stderr: "", exitCode: 0, signal: null });
+  });
+
+  test.concurrent("contextExtensions are only in scope of the function that the builder compiles", async () => {
+    using dir = tempDir("snapshot", {
+      "builder.js": withMain(
+        `const { compileFunction, runInThisContext } = require("vm");
+        const contextExtensions = [{ fromExtension: 1 }];
+        const read = compileFunction("return () => fromExtension", [], { contextExtensions });
+        const seen = [runInThisContext("typeof fromExtension")];
+        try { compileFunction("(", [], { contextExtensions }); } catch (error) { seen.push(error.name); }
+        seen.push(runInThisContext("typeof fromExtension"));`,
+        `return [read()(), ...seen]`,
+      ),
+    });
+    expect(await build(String(dir))).toMatchObject({ stdout: "", exitCode: 0 });
+    const stdout = JSON.stringify([1, "undefined", "SyntaxError", "undefined"]);
+    expect(await start(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
   });
 
   test.concurrent("keeps what native code was told", async () => {

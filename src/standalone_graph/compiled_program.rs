@@ -124,7 +124,7 @@ pub(crate) enum ImagePlace {
 }
 
 pub struct CompiledProgramInput<'a> {
-    /// Where the engine left it. While an executable is written the addresses in it are those of the executable.
+    /// Where the engine left it.
     pub image: &'a mut [u8],
     pub image_alignment: usize,
     /// Entry point `i` belongs to the output file whose `entry_point_index` is `Some(i)`.

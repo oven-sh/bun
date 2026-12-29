@@ -3548,7 +3548,7 @@ pub(crate) fn write_file_internal(
     }
 
     let destination: Option<&PathOrFileDescriptor> = match &*path_or_blob {
-        PathOrBlob::Path(path) => Some(path),
+        PathOrBlob::Path(path) => (!is_s3_path(path)).then_some(path),
         PathOrBlob::Blob(blob) => match blob.store.get().as_ref().map(|store| &store.data) {
             Some(store::Data::File(file)) => Some(&file.pathlike),
             _ => None,
@@ -3610,7 +3610,7 @@ pub(crate) fn write_file_internal(
     let mut destination_blob: Blob = match path_or_blob {
         PathOrBlob::Path(path) => {
             // What is written lies on the disk from then on, which is asked first.
-            let new_blob = match is_held_at_source_path(path) {
+            let new_blob = match !is_s3_path(path) && is_held_at_source_path(path) {
                 true => {
                     let empty = PathOrFileDescriptor::Path(PathLike::default());
                     let path = core::mem::replace(path, empty);
@@ -4034,7 +4034,7 @@ pub(crate) fn write(
 
 /// The program writes to the file of `blob`, so the size that somebody has asked for is out of date. A page that is rewritten in place once
 /// more would lose its end. A stream or body that was made of `blob` before keeps the old store, as it ends at that size.
-fn forget_size_of_file(blob: &Blob) {
+pub(crate) fn forget_size_of_file(blob: &Blob) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
     };

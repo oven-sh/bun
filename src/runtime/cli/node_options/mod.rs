@@ -370,6 +370,21 @@ pub(crate) fn collect_exec_argv<'a>(argv: &[&'a [u8]]) -> Vec<&'a [u8]> {
     split_argv(argv).0
 }
 
+/// These describe this process's entry point. `fork()` would run its child as a cron job.
+pub(crate) fn without_cron_flags<'a>(mut args: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let mut kept = Vec::with_capacity(args.len());
+    while let Some(&arg) = args.first() {
+        let has_value = (args.get(1)).is_some_and(|&next| takes_next_arg(arg, Some(next)));
+        let (flag, rest) = args.split_at(1 + usize::from(has_value));
+        let name = normalize(without_value(arg));
+        if !matches!(&*name, b"--cron-title" | b"--cron-period") {
+            kept.extend_from_slice(flag);
+        }
+        args = rest;
+    }
+    kept
+}
+
 /// The flags, whether `run` stands among them, and what follows.
 pub(crate) fn split_argv<'a, 'b>(argv: &'b [&'a [u8]]) -> (Vec<&'a [u8]>, bool, &'b [&'a [u8]]) {
     if is_node() {

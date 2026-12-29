@@ -597,14 +597,14 @@ static const Vector<JSC::StackFrame>* framesOfException(JSC::VM& vm, JSC::JSGlob
     size_t top = nextFrameWithPosition(thrown.span(), 0);
     if (top >= thrown.size())
         return &thrown;
-    JSC::JSValue stack = getNonObservable(vm, global, error, vm.propertyNames->stack);
+    JSC::JSValue stack = getNonObservable(vm, global, error, JSC::Identifiers::stackAtom());
     if (scope.exception()) [[unlikely]] {
         (void)scope.clearExceptionExceptTermination();
         return &thrown;
     }
     if (!stack || !stack.isString())
         return &thrown;
-    auto text = stack.toWTFString(global);
+    String text = stack.toWTFString(global);
     if (scope.exception()) [[unlikely]] {
         (void)scope.clearExceptionExceptTermination();
         return &thrown;
@@ -684,7 +684,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
     } else {
         // This one intentionally calls getters.
-        JSC::JSValue message = obj->getIfPropertyExists(global, vm.propertyNames->message);
+        JSC::JSValue message = obj->getIfPropertyExists(global, JSC::Identifiers::messageAtom());
         if (scope.exception()) [[unlikely]] {
             if (!scope.clearExceptionExceptTermination())
                 return;
@@ -771,7 +771,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         // so in this case, we parse the stack trace as a string
 
         // This one intentionally calls getters.
-        JSC::JSValue stackValue = obj->getIfPropertyExists(global, vm.propertyNames->stack);
+        JSC::JSValue stackValue = obj->getIfPropertyExists(global, JSC::Identifiers::stackAtom());
         if (!scope.clearExceptionExceptTermination()) [[unlikely]]
             return;
         if (stackValue) {
@@ -843,7 +843,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
     }
 
     if (except.stack.frames_len == 0 && getFromSourceURL) {
-        JSC::JSValue sourceURL = getNonObservable(vm, global, obj, vm.propertyNames->sourceURL);
+        JSC::JSValue sourceURL = getNonObservable(vm, global, obj, JSC::Identifiers::sourceURLAtom());
         if (!scope.clearExceptionExceptTermination()) [[unlikely]]
             return;
         if (sourceURL) {
@@ -854,7 +854,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
 
                 // Take care not to make these getter calls observable.
 
-                JSC::JSValue column = getNonObservable(vm, global, obj, vm.propertyNames->column);
+                JSC::JSValue column = getNonObservable(vm, global, obj, JSC::Identifiers::columnAtom());
                 if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                     return;
                 if (column) {
@@ -863,7 +863,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                     }
                 }
 
-                JSC::JSValue line = getNonObservable(vm, global, obj, vm.propertyNames->line);
+                JSC::JSValue line = getNonObservable(vm, global, obj, JSC::Identifiers::lineAtom());
                 if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                     return;
                 if (line) {
@@ -877,7 +877,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                             if (lineText.isString()) {
                                 auto str = asString(lineText)->value(global);
                                 RETURN_IF_EXCEPTION(scope, );
-                                except.stack.source_lines_ptr[0] = Bun::toStringRef(str);
+                                except.stack.source_lines_ptr[0] = Bun::toStringRef(str->get());
                                 except.stack.source_lines_numbers[0] = except.stack.frames_ptr[0].position.line();
                                 except.stack.source_lines_len = 1;
                                 except.remapped = true;
@@ -910,13 +910,13 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
     // Fallback case for when it's a user-defined ErrorLike-object that doesn't inherit from
     // ErrorInstance
     if (JSC::JSObject* obj = dynamicDowncast<JSC::JSObject>(value)) {
-        auto name_value = obj->getIfPropertyExists(global, vm.propertyNames->name);
+        auto name_value = obj->getIfPropertyExists(global, JSC::Identifiers::nameAtom());
         if (scope.exception()) [[unlikely]] {
             scope.clearExceptionExceptTermination();
         }
         if (name_value) {
             if (name_value.isString()) {
-                auto name_str = name_value.toWTFString(global);
+                WTF::String name_str = name_value.toWTFString(global);
                 RETURN_IF_EXCEPTION(scope, );
                 except.name = Bun::toStringRef(name_str);
                 if (name_str == "Error"_s) {
@@ -939,7 +939,7 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
             }
         }
 
-        auto message = obj->getIfPropertyExists(global, vm.propertyNames->message);
+        auto message = obj->getIfPropertyExists(global, JSC::Identifiers::messageAtom());
         if (scope.exception()) [[unlikely]] {
             scope.clearExceptionExceptTermination();
         }
@@ -951,7 +951,7 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
         }
 
         if (except.stack.frames_len == 0) {
-            auto sourceURL = obj->getIfPropertyExists(global, vm.propertyNames->sourceURL);
+            auto sourceURL = obj->getIfPropertyExists(global, JSC::Identifiers::sourceURLAtom());
             if (scope.exception()) [[unlikely]] {
                 scope.clearExceptionExceptTermination();
             }
@@ -966,7 +966,7 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
                 scope.clearExceptionExceptTermination();
             }
 
-            auto line = obj->getIfPropertyExists(global, vm.propertyNames->line);
+            auto line = obj->getIfPropertyExists(global, JSC::Identifiers::lineAtom());
             if (scope.exception()) [[unlikely]] {
                 scope.clearExceptionExceptTermination();
             }
@@ -1019,7 +1019,7 @@ void exceptionFromString(ZigException& except, JSC::JSValue value, JSC::JSGlobal
         }
     }
 
-    auto str = value.toWTFString(global);
+    WTF::String str = value.toWTFString(global);
     if (scope.exception()) [[unlikely]] {
         scope.clearExceptionExceptTermination();
         return;

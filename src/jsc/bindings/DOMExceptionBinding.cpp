@@ -26,12 +26,12 @@ static String getOwnStringWithFallback(const JSObject* object, PropertyName name
 
 static String nameForDisplay(const JSDOMException* exception)
 {
-    return getOwnStringWithFallback(exception, exception->vm().propertyNames->name, exception->m_name.get());
+    return getOwnStringWithFallback(exception, JSC::Identifiers::nameAtom(), exception->m_name.get());
 }
 
 static String messageForDisplay(const JSDOMException* exception)
 {
-    return getOwnStringWithFallback(exception, exception->vm().propertyNames->message, exception->m_message.get());
+    return getOwnStringWithFallback(exception, JSC::Identifiers::messageAtom(), exception->m_message.get());
 }
 
 static String stackHeader(const JSDOMException* exception)
@@ -46,14 +46,14 @@ void JSDOMException::finish(bool isConstructing)
 {
     auto& vm = this->vm();
     if (!captureStack(vm, isConstructing))
-        putDirect(vm, vm.propertyNames->stack, jsString(vm, stackHeader(this)), static_cast<unsigned>(PropertyAttribute::DontEnum));
+        putDirect(vm, JSC::Identifiers::stackAtom(), jsString(vm, stackHeader(this).impl()), static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 void JSDOMException::setStack(JSValue stack)
 {
     auto& vm = this->vm();
     setErrorInfoForEmbedderError({}, {}, {});
-    putDirect(vm, vm.propertyNames->stack, stack, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirect(vm, JSC::Identifiers::stackAtom(), stack, static_cast<unsigned>(PropertyAttribute::DontEnum));
 }
 
 String sanitizedErrorName(JSGlobalObject* globalObject, ErrorInstance* error)

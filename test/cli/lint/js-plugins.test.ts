@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
-import { readFileSync, symlinkSync } from "node:fs";
+import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { endChildren, spawn } from "../children";
@@ -2915,6 +2915,99 @@ export default {
       expect(one).toEqual({ seen: 1, freed: 0 });
       expect([some.seen, many.seen]).toEqual([96, more]);
       expect(some.freed).toBeGreaterThan(0);
+    },
+    timeout,
+  );
+
+  // The first engine gets large.js and stays in it, so the second one gets a.js and b.js.
+  test.serial.each([
+    [
+      "work",
+      `if (context.filename.endsWith("large.js")) {
+        Bun.gc(true);
+        writeFileSync("collected", "");
+        waitUntilFinished();
+      } else if (kept.length === 0) {
+        waitFor("collected");
+        keepMuchAlive();
+      } else {
+        beginCollection();
+      }`,
+    ],
+    [
+      "the process to exit",
+      `if (context.filename.endsWith("large.js")) {
+        waitFor("collected");
+        keepMuchAlive();
+        process.on("exit", beginCollection);
+      } else if (kept.push(0) === 2) {
+        Bun.gc(true);
+        writeFileSync("collected", "");
+        process.on("exit", waitUntilFinished);
+      }`,
+    ],
+  ])(
+    "an engine that waits for %s doesn't leave a garbage collection unfinished",
+    async (_, program) => {
+      const file = (size: number) => `foo;\n/*${Buffer.alloc(size, "x").toString()}*/\n`;
+      using dir = tempDir("bun-lint-idle-gc", {
+        "eslint.config.mjs": `
+          import own from "./plugin.mjs";
+          export default [{ files: ["src/*"], plugins: { own }, rules: { "own/gc": "error" } }];`,
+        "plugin.mjs": `
+          import { existsSync, writeFileSync, writeSync } from "node:fs";
+          const kept = [];
+          const list = length => {
+            let head = null;
+            for (let i = 0; i < length; i++) head = { head };
+            return head;
+          };
+          const waitFor = (path, end = Infinity) => {
+            while (!existsSync(path) && Date.now() < end) Bun.sleepSync(5);
+            return existsSync(path);
+          };
+          // The more is alive, the more has to be allocated before a collection that the test didn't ask for.
+          const keepMuchAlive = () => {
+            kept.push(list(1_000_000));
+            Bun.gc(true);
+          };
+          const beginCollection = () => {
+            // Too much to mark in one pause.
+            kept.push(list(300_000));
+            Bun.gc(false);
+            // The collection begins at this allocation.
+            kept.push(new Array(20_000));
+            writeSync(2, "\\nBEGUN\\n");
+            writeFileSync("begun", "");
+          };
+          const waitUntilFinished = () => {
+            waitFor("begun");
+            writeSync(1, waitFor("finished", Date.now() + ${isDebug || isASAN ? 60_000 : 5_000}) ? "[finished]" : "[unfinished]");
+          };
+          export default { rules: { gc: { create: context => ({ Program() { ${program} } }) } } };`,
+        "src/large.js": file(300_000),
+        "src/a.js": file(0),
+        "src/b.js": file(0),
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", "--threads", "2", "src"],
+        // Without marking threads, the collection stays unfinished until the collector thread gets it.
+        env: { ...env, BUN_LINT_MEMORY: String(64 * 2 ** 30), BUN_JSC_logGC: "1", BUN_JSC_numberOfGCMarkers: "1" },
+        cwd: String(dir),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stdout = proc.stdout.text();
+      let log = "";
+      for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+        log += chunk;
+        if (log.split("\nBEGUN\n")[1]?.includes(" END]")) writeFileSync(join(String(dir), "finished"), "");
+      }
+      expect({ stdout: await stdout, exitCode: await proc.exited }).toEqual({
+        stdout: expect.stringContaining("[finished]"),
+        exitCode: 0,
+      });
     },
     timeout,
   );

@@ -230,7 +230,7 @@ inline bool isInBuiltinCode(FunctionExecutable* executable)
 bool generateCode(Zig::GlobalObject*, Code&);
 unsigned numberOfInnerFunctions(const Code&);
 UnlinkedFunctionExecutable* innerFunction(const Code&, unsigned index);
-Code linkInnerFunction(VM&, const Code& outer, UnlinkedFunctionExecutable*);
+Code linkInnerFunction(Zig::GlobalObject*, const Code& outer, UnlinkedFunctionExecutable*);
 
 Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition&, bool isCompiledFunction);
 
@@ -239,9 +239,9 @@ uint64_t bytecodeChecksum(std::span<const uint8_t>, StringView text);
 void setModuleBytecode(unsigned id, uint64_t checksum, std::span<const uint8_t>);
 
 // The compiler leaves out checks where it knows what the scopes around a function hold. Null if `scope` holds that.
-ASCIILiteral findBrokenAssumption(VM&, FunctionExecutable*, uint8_t arrowVariables, JSScope*);
+ASCIILiteral findBrokenAssumption(FunctionExecutable*, uint8_t arrowVariables, JSScope*);
 // One that only the compiler reads and writes.
-bool isHiddenVariable(VM&, UniquedStringImpl*);
+bool isHiddenVariable(UniquedStringImpl*);
 
 void startRecording(Zig::GlobalObject*);
 bool write(Zig::GlobalObject*, bool withCodeCache, Vector<uint8_t>&);

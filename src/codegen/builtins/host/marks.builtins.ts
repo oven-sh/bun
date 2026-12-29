@@ -204,6 +204,8 @@ export default b.declarations(
     "process.addUncaughtExceptionCaptureCallback",
     "process.setUncaughtExceptionCaptureCallback",
   ]),
+  // Each leads to jest.requireActual() and vi.importActual().
+  marked("HandsOutObjectsOfModules", ["Bun.jest", "bun:test", "bun:test/vitest"]),
   marked("RunsWaitingJobs", [
     "%Expect%",
     "Bun.jest",

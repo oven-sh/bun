@@ -38,10 +38,12 @@ const collects = {
   },
 };
 const trimmed = () => [...many(i => ["a" + i, lent(" ")]), ["b", collects]];
+// Keys that only the conversion has by the time it ends. A key that is a string is a name, which is a string of the
+// engine's own. A symbol keeps the string that describes it.
 function hidden() {
   let keys;
   const b = { toString: () => (keys.fill(""), collects.toString()) };
-  return new Proxy({ b }, { ownKeys: () => (keys = many(i => (i < 49 ? lend() : "b"))) });
+  return new Proxy({ b }, { ownKeys: () => (keys = many(i => (i < 49 ? Symbol(lend()) : "b"))) });
 }
 const sameNames = () => ({ ...Object.fromEntries(many(i => [String.fromCharCode(0xd800 + i), lent()])), b: collects });
 function renamed() {

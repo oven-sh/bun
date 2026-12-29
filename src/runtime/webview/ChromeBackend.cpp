@@ -735,9 +735,9 @@ static JSValue errorFromExceptionDetails(JSGlobalObject* g, std::span<const char
     unsigned col = static_cast<unsigned>(d->getInteger("columnNumber"_s).value_or(0));
     WTF::String url = d->getString("url"_s);
 
-    return ErrorInstance::create(g, WTF::move(message), ErrorType::Error,
+    return ErrorInstance::create(g, message.releaseImpl(), ErrorType::Error,
         LineColumn { line + 1, col + 1 }, // CDP 0-based → JS 1-based
-        WTF::move(url), WTF::move(stack));
+        url.releaseImpl(), stack.releaseImpl());
 }
 
 // Per-method result handlers. Each knows the schema of its result object
@@ -760,7 +760,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         auto msgSlice = jsonString(jsonField(error, { "message", 7 }));
         auto errStr = WTF::String::fromUTF8(std::span<const char>(msgSlice));
         settleFailure(g, view, entry.slot, entry.method,
-            createError(g, errStr.isEmpty() ? "CDP error"_s : errStr));
+            createError(g, (errStr.isEmpty() ? "CDP error"_s : errStr).impl()));
         return;
     }
 
@@ -838,7 +838,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         if (!err.empty()) {
             auto errStr = WTF::String::fromUTF8(err); // null if not valid UTF-8
             settleFailure(g, view, entry.slot, entry.method,
-                createError(g, errStr.isEmpty() ? "navigation failed"_s : errStr));
+                createError(g, (errStr.isEmpty() ? "navigation failed"_s : errStr).impl()));
         }
         // Else: don't settle — Page.loadEventFired does.
         return;
@@ -931,7 +931,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
             // safe to hold past the next onData), so one copy into the JS
             // heap via fromUTF8 → jsString.
             settle(g, view, entry.slot, true,
-                jsString(vm, WTF::String::fromUTF8(std::span<const char>(b64.data(), b64.size()))));
+                jsString(vm, WTF::String::fromUTF8(std::span<const char>(b64.data(), b64.size())).releaseImpl()));
             return;
         }
 
@@ -970,7 +970,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
             OwnedFd fd { BUN_SHM_OPEN(name, O_CREAT | O_RDWR | O_EXCL, 0600) };
             if (!fd) {
                 settle(g, view, entry.slot, false,
-                    createError(g, makeString("shm_open: "_s, WTF::String::fromUTF8(strerror(errno)))));
+                    createError(g, makeString("shm_open: "_s, WTF::String::fromUTF8(strerror(errno))).impl()));
                 return;
             }
             size_t sz = decoded->size();
@@ -978,7 +978,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
                 int err = errno; // unlink can clobber errno
                 BUN_SHM_UNLINK(name);
                 settle(g, view, entry.slot, false,
-                    createError(g, makeString("ftruncate: "_s, WTF::String::fromUTF8(strerror(err)))));
+                    createError(g, makeString("ftruncate: "_s, WTF::String::fromUTF8(strerror(err))).impl()));
                 return;
             }
             auto map = MmapSpan<uint8_t>::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get());
@@ -986,7 +986,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
                 int mmap_err = errno;
                 BUN_SHM_UNLINK(name);
                 settle(g, view, entry.slot, false,
-                    createError(g, makeString("mmap: "_s, WTF::String::fromUTF8(strerror(mmap_err)))));
+                    createError(g, makeString("mmap: "_s, WTF::String::fromUTF8(strerror(mmap_err))).impl()));
                 return;
             }
             memcpySpan(map.mutableSpan(), decoded->span());
@@ -994,7 +994,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
             // unlinks after shm_open'ing.
             auto* obj = constructEmptyObject(g);
             obj->putDirect(vm, Identifier::fromString(vm, "name"_s),
-                jsString(vm, WTF::String::fromUTF8(std::span<const char>(name, strlen(name)))));
+                jsString(vm, WTF::String::fromUTF8(std::span<const char>(name, strlen(name))).releaseImpl()));
             obj->putDirect(vm, Identifier::fromString(vm, "size"_s),
                 jsNumber(static_cast<double>(sz)));
             settle(g, view, entry.slot, true, obj);
@@ -1139,7 +1139,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
 
         if (JSObject* cb = view->m_onNavigated.get()) {
             Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
-                JSValue::encode(jsString(vm, urlStr)), JSValue::encode(jsUndefined()));
+                JSValue::encode(jsString(vm, urlStr.impl())), JSValue::encode(jsUndefined()));
         }
         return;
     }
@@ -1209,9 +1209,13 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
             for (auto& a : *argsArr) {
                 auto ao = a->asObject();
                 JSValue v = ao ? remoteToJS(ao) : jsUndefined();
-                RETURN_IF_EXCEPTION(scope, void());
+                RETURN_IF_EXCEPTION(scope, args.overflowCheckNotNeeded());
                 args.append(v);
             }
+        }
+        if (args.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(g, scope);
+            return;
         }
 
         if (view->m_consoleIsGlobal) {
@@ -1251,12 +1255,16 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         JSObject* cb = view->m_onConsole.get();
         auto callData = getCallData(cb);
         if (callData.type == CallData::Type::None) return;
-        JSValue typeStr = jsString(vm, type.isEmpty() ? "log"_s : type);
+        JSValue typeStr = jsString(vm, isEmpty(type) ? "log"_s : type);
         RETURN_IF_EXCEPTION(scope, void());
         MarkedArgumentBuffer cbArgs;
         cbArgs.append(typeStr);
         for (unsigned i = 0; i < args.size(); ++i)
             cbArgs.append(args.at(i));
+        if (cbArgs.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(g, scope);
+            return;
+        }
         scope.release();
         call(g, cb, callData, jsUndefined(), cbArgs);
         return;
@@ -1271,7 +1279,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
     auto name = WTF::String::fromUTF8(method);
     if (name.isNull()) return;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue type = jsString(vm, name);
+    JSValue type = jsString(vm, name.impl());
     JSValue hasListeners = view->hasListenersFor(g, type);
     RETURN_IF_EXCEPTION(scope, void());
     if (!hasListeners.asBoolean()) return;
@@ -1310,7 +1318,7 @@ void Transport::rejectAllAndMarkDead(const WTF::String& reason)
     auto views = std::exchange(m_views, {});
     if (!m_global) return;
     auto* g = m_global;
-    JSValue err = createError(g, reason);
+    JSValue err = createError(g, reason.impl());
     for (auto& weak : views.values()) {
         JSWebView* v = weak.get();
         if (!v) continue;

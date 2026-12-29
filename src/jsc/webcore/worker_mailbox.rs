@@ -169,6 +169,8 @@ pub(crate) enum ErrorReport {
         message: BunString,
         value: Option<Box<ThrownValue>>,
     },
+    /// The same, which waits on the env port of `node:worker_threads` until this arrives.
+    Posted,
     /// The heap of the worker is full, so the parent makes the error.
     OutOfMemory,
     /// The same, by `resourceLimits` or `--max-old-space-size`.
@@ -177,6 +179,24 @@ pub(crate) enum ErrorReport {
     FailedToStart,
     /// The thread has no event loop. It holds the name of the errno.
     InitFailed(&'static str),
+}
+
+impl ErrorReport {
+    /// Dispatches `error` at the global scope. The report is for the `Worker`.
+    pub(crate) fn uncaught<'a>(
+        cx: &mut JsScope<'a>,
+        kind: WorkerKind,
+        mut message: BunString,
+        error: JsLocal<'a>,
+    ) -> (Self, Completion) {
+        message.make_thread_shareable();
+        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
+        let (value, cloned) = match kind {
+            WorkerKind::Node => ThrownValue::new(cx, error),
+            _ => (None, Ok(())),
+        };
+        (Self::Uncaught { message, value }, dispatched.and(cloned))
+    }
 }
 
 pub(crate) struct ThrownValue {
@@ -312,24 +332,6 @@ impl Mailbox {
 
     pub(crate) fn report(&self, error: ErrorReport) {
         self.post_to_parent(ToParent::Error(error));
-    }
-
-    /// `error` at the global scope, then at the `Worker`.
-    pub(crate) fn report_uncaught<'a>(
-        &self,
-        cx: &mut JsScope<'a>,
-        kind: WorkerKind,
-        mut message: BunString,
-        error: JsLocal<'a>,
-    ) -> Completion {
-        message.make_thread_shareable();
-        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
-        let (value, cloned) = match kind {
-            WorkerKind::Node => ThrownValue::new(cx, error),
-            _ => (None, Ok(())),
-        };
-        self.report(ErrorReport::Uncaught { message, value });
-        dispatched.and(cloned)
     }
 
     /// Only the thread itself is left, if there was one.

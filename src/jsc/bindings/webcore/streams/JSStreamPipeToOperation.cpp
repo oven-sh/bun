@@ -420,7 +420,7 @@ void JSStreamPipeToOperation::onSignalAbort(JSGlobalObject* globalObject, JSValu
         String code = dataProperty(builtinNames(vm).codePublicName());
         RETURN_IF_EXCEPTION(scope, );
         if (code == "ABORT_ERR"_s) {
-            String message = dataProperty(vm.propertyNames->message);
+            String message = dataProperty(JSC::Identifiers::messageAtom());
             RETURN_IF_EXCEPTION(scope, );
             reason = createDOMExceptionObject(globalObject, ExceptionCode::AbortError, message);
             RETURN_IF_EXCEPTION(scope, );

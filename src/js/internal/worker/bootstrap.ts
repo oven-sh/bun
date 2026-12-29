@@ -18,6 +18,7 @@ interface Script {
   source?: string;
 }
 
+const { postMessage } = MessagePort.prototype;
 let envPort: MessagePort | undefined;
 let scriptToRun: Script | undefined;
 
@@ -41,7 +42,8 @@ function postError(error: unknown) {
   try {
     serialized = require("internal/error_serdes").serializeError(asNodeError(error));
   } catch {}
-  envPort!.postMessage(
+  postMessage.$call(
+    envPort!,
     serialized
       ? { type: messageTypes.ERROR_MESSAGE, error: serialized }
       : { type: messageTypes.COULD_NOT_SERIALIZE_ERROR },

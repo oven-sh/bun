@@ -422,9 +422,9 @@ __attribute__((minsize)) static ParsedSignature parseSignature(JSGlobalObject* g
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    bool hasReturn = signature->hasProperty(globalObject, vm.propertyNames->returnKeyword);
+    bool hasReturn = signature->hasProperty(globalObject, JSC::Identifiers::returnAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    bool hasArguments = signature->hasProperty(globalObject, vm.propertyNames->arguments);
+    bool hasArguments = signature->hasProperty(globalObject, JSC::Identifiers::argumentsAtom());
     RETURN_IF_EXCEPTION(scope, {});
 
     ParsedSignature parsed;
@@ -440,7 +440,7 @@ __attribute__((minsize)) static ParsedSignature parseSignature(JSGlobalObject* g
     };
 
     if (hasReturn) {
-        JSValue value = signature->get(globalObject, vm.propertyNames->returnKeyword);
+        JSValue value = signature->get(globalObject, JSC::Identifiers::returnAtom());
         RETURN_IF_EXCEPTION(scope, {});
         auto type = parseType(value, "Return value type of function "_s, name);
         RETURN_IF_EXCEPTION(scope, {});
@@ -448,7 +448,7 @@ __attribute__((minsize)) static ParsedSignature parseSignature(JSGlobalObject* g
     }
 
     if (hasArguments) {
-        JSValue value = signature->get(globalObject, vm.propertyNames->arguments);
+        JSValue value = signature->get(globalObject, JSC::Identifiers::argumentsAtom());
         RETURN_IF_EXCEPTION(scope, {});
         auto* arguments = dynamicDowncast<JSArray>(value);
         if (!arguments) {
@@ -981,7 +981,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryClose, (JSGlobalObject * globalObject, Ca
 JSC_DEFINE_CUSTOM_GETTER(dynamicLibraryPath, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     DYNAMIC_LIBRARY_OR_THROW(library, JSValue::decode(thisValue))
-    return JSValue::encode(jsString(vm, library->path()));
+    return JSValue::encode(jsString(vm, library->path().impl()));
 }
 
 static JSObject* asNonArrayObject(JSValue value)
@@ -1218,7 +1218,7 @@ private:
     {
         Base::finishCreation(vm);
         reifyStaticProperties(vm, JSDynamicLibrary::info(), JSDynamicLibraryPrototypeTableValues, *this);
-        putDirect(vm, vm.propertyNames->disposeSymbol, getDirect(vm, Identifier::fromString(vm, "close"_s)));
+        putDirect(vm, JSC::Identifiers::disposeSymbol(), getDirect(vm, Identifier::fromString(vm, "close"_s)));
     }
 };
 
@@ -1238,7 +1238,7 @@ public:
         auto* structure = createClassStructure(vm, globalObject, globalObject->functionPrototype(), TypeInfo(InternalFunctionType, StructureFlags), info());
         auto* constructor = new (NotNull, allocateCell<JSDynamicLibraryConstructor>(vm)) JSDynamicLibraryConstructor(vm, structure);
         constructor->finishCreation(vm, 0, "DynamicLibrary"_s);
-        constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         return constructor;
     }
 

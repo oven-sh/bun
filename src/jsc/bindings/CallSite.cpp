@@ -34,7 +34,7 @@ void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer& init)
     auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
     auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
     auto* constructor = JSC::JSFunction::create(init.vm, init.global, 0, "CallSite"_s, callSiteConstructor, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic, callSiteConstructor);
-    constructor->putDirect(init.vm, init.vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    constructor->putDirect(init.vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     init.setPrototype(prototype);
     init.setStructure(structure);
     init.setConstructor(constructor);
@@ -110,21 +110,21 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
     if (JSC::Options::useV8StackTraces()) [[unlikely]] {
         auto names = frameNames(vm, frame);
-        auto stringOrNull = [&](const String& string) { return string.isEmpty() ? jsNull() : JSValue(jsString(vm, string)); };
+        auto stringOrNull = [&](const String& string) { return string.isEmpty() ? jsNull() : JSValue(jsString(vm, string.impl())); };
         m_typeName.set(vm, this, stringOrNull(names.typeName));
         m_methodName.set(vm, this, stringOrNull(names.methodName));
-        m_displayName.set(vm, this, jsString(vm, names.displayName));
+        m_displayName.set(vm, this, jsString(vm, names.displayName.impl()));
         m_isEngineBuiltin = names.isEngineBuiltin;
         if (!frame.codeBlock() && !names.promiseIndex && names.typeName.isNull())
-            m_functionName.set(vm, this, jsString(vm, names.displayName));
+            m_functionName.set(vm, this, jsString(vm, names.displayName.impl()));
         m_promiseIndex = names.promiseIndex;
         if (!names.evalOrigin.isNull()) {
-            m_evalOrigin.set(vm, this, jsString(vm, names.evalOrigin));
+            m_evalOrigin.set(vm, this, jsString(vm, names.evalOrigin.impl()));
             m_flags |= static_cast<unsigned int>(Flags::IsEval);
             if (names.displayName == "eval"_s)
                 m_functionName.set(vm, this, m_displayName.get());
         } else if (!names.sourceURL.isNull()) {
-            m_sourceURL.set(vm, this, jsString(vm, names.sourceURL));
+            m_sourceURL.set(vm, this, jsString(vm, names.sourceURL.impl()));
             m_hasExplicitSourceURL = true;
         }
         if (names.promiseIndex) {
@@ -232,7 +232,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
 
         if (auto* object = thisValue.getObject()) {
             auto topExceptionScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-            auto className = object->calculatedClassName(object);
+            String className = object->calculatedClassName(object);
             if (topExceptionScope.exception()) {
                 (void)topExceptionScope.tryClearException();
             }

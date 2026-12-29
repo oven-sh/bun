@@ -52,7 +52,7 @@ public:
         auto* object = new (NotNull, JSC::allocateCell<JSDOMFile>(vm)) JSDOMFile(vm, structure);
         object->finishCreation(vm);
 
-        object->putDirect(vm, vm.propertyNames->prototype, zigGlobal->m_JSFileStructure.getInitializedOnMainThread(zigGlobal)->storedPrototypeObject(), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+        object->putDirect(vm, JSC::Identifiers::prototypeAtom(), zigGlobal->m_JSFileStructure.getInitializedOnMainThread(zigGlobal)->storedPrototypeObject(), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
 
         return object;
     }

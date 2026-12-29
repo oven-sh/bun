@@ -72,7 +72,7 @@ struct Endpoint {
 #endif
             if (!length)
                 return jsNull();
-            return jsString(vm, String::fromUTF8ReplacingInvalidSequences(byteCast<Latin1Character>(std::span { address.sun_path, length })));
+            return jsString(vm, String::fromUTF8ReplacingInvalidSequences(byteCast<Latin1Character>(std::span { address.sun_path, length })).releaseImpl());
         }
 
         bool isIPv4 = storage.ss_family == AF_INET;
@@ -85,10 +85,10 @@ struct Endpoint {
 
         auto* endpoint = constructEmptyObject(globalObject);
         if (hasHost)
-            putDirectNamed(vm, endpoint, "host"_s, jsString(vm, String::fromUTF8(host)));
-        putDirectNamed(vm, endpoint, isIPv4 ? "ip4"_s : "ip6"_s, jsString(vm, String::fromLatin1(ip)));
+            putDirectNamed(vm, endpoint, "host"_s, jsString(vm, String::fromUTF8(host).releaseImpl()));
+        putDirectNamed(vm, endpoint, isIPv4 ? "ip4"_s : "ip6"_s, jsString(vm, String::fromLatin1(ip).releaseImpl()));
         if (!hasHost)
-            putDirectNamed(vm, endpoint, "host"_s, jsString(vm, String::fromLatin1(ip)));
+            putDirectNamed(vm, endpoint, "host"_s, jsString(vm, String::fromLatin1(ip).releaseImpl()));
         putDirectNamed(vm, endpoint, "port"_s, jsNumber(ntohs(isIPv4 ? ipv4.sin_port : ipv6.sin6_port)));
         return endpoint;
     }
@@ -110,11 +110,11 @@ __attribute__((minsize)) static JSObject* describe(JSGlobalObject* globalObject,
     auto* object = constructEmptyObject(globalObject);
     auto put = [&](ASCIILiteral name, JSValue value) { putDirectNamed(vm, object, name, value); };
     auto start = [&](ASCIILiteral type) {
-        put("type"_s, jsString(vm, String(type)));
+        put("type"_s, jsString(vm, String(type).releaseImpl()));
         put("is_active"_s, jsBoolean(handle.isActive));
         if (handle.kind != Kind::Loop)
             put("is_referenced"_s, jsBoolean(handle.isReferenced));
-        put("address"_s, jsString(vm, makeString("0x"_s, hex(handle.address, sizeof(void*) * 2, Lowercase))));
+        put("address"_s, jsString(vm, makeString("0x"_s, hex(handle.address, sizeof(void*) * 2, Lowercase)).releaseImpl()));
     };
 
     switch (handle.kind) {
@@ -133,7 +133,7 @@ __attribute__((minsize)) static JSObject* describe(JSGlobalObject* globalObject,
         put("fd"_s, jsNumber(fd));
         static constexpr std::array stdioNames { "stdin"_s, "stdout"_s, "stderr"_s };
         if (static_cast<size_t>(fd) < stdioNames.size())
-            put("stdio"_s, jsString(vm, String(stdioNames[fd])));
+            put("stdio"_s, jsString(vm, String(stdioNames[fd]).releaseImpl()));
         put("writeQueueSize"_s, jsNumber(handle.amount));
         if (handle.kind == Kind::Datagram) {
             put("writeQueueCount"_s, jsNumber(0));
@@ -150,7 +150,7 @@ __attribute__((minsize)) static JSObject* describe(JSGlobalObject* globalObject,
     case Kind::FsEvent:
     case Kind::FsPoll:
         start(handle.kind == Kind::FsEvent ? "fs_event"_s : "fs_poll"_s);
-        put("filename"_s, jsString(vm, handle.path.toWTFString()));
+        put("filename"_s, jsString(vm, handle.path.toWTFString().impl()));
         break;
     case Kind::Timer:
         start("timer"_s);
@@ -190,7 +190,12 @@ __attribute__((minsize)) JSValue constructReportHandles(VM& vm, Zig::GlobalObjec
         if (auto* object = describe(context.globalObject, *handle, context.excludeNetwork))
             context.handles.append(object);
     });
-    return constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), context.handles);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (context.handles.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), context.handles));
 }
 
 }

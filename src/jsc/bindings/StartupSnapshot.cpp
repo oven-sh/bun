@@ -318,16 +318,15 @@ JSValue nativesExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
     return moduleExport(globalObject, InternalModuleRegistry::InternalV8SnapshotNatives, name);
 }
 
-static std::array<UniquedStringImpl*, 3> arrowVariableNames(VM& vm)
+static std::array<UniquedStringImpl*, 3> arrowVariableNames()
 {
-    auto& names = vm.propertyNames->builtinNames();
-    return { names.thisPrivateName().impl(), names.newTargetLocalPrivateName().impl(), names.derivedConstructorPrivateName().impl() };
+    return { Identifiers::thisPrivateName().impl(), Identifiers::newTargetLocalPrivateName().impl(), Identifiers::derivedConstructorPrivateName().impl() };
 }
 
-bool isHiddenVariable(VM& vm, UniquedStringImpl* name)
+bool isHiddenVariable(UniquedStringImpl* name)
 {
     bool isComputedFieldKey = name->isSymbol() && static_cast<SymbolImpl*>(name)->isPrivate() && static_cast<SymbolImpl*>(name)->isRegistered();
-    return isComputedFieldKey || std::ranges::contains(arrowVariableNames(vm), name);
+    return isComputedFieldKey || std::ranges::contains(arrowVariableNames(), name);
 }
 
 bool generateCode(Zig::GlobalObject* globalObject, Code& code)
@@ -348,7 +347,7 @@ bool generateCode(Zig::GlobalObject* globalObject, Code& code)
     if (!code.codeBlock || error.isValid())
         return false;
 
-    auto names = arrowVariableNames(vm);
+    auto names = arrowVariableNames();
     for (auto& constant : code.codeBlock->constantRegisters()) {
         auto* table = constant.get().isCell() ? dynamicDowncast<SymbolTable>(constant.get().asCell()) : nullptr;
         for (unsigned i = 0; table && i < names.size(); ++i) {
@@ -370,16 +369,16 @@ UnlinkedFunctionExecutable* innerFunction(const Code& code, unsigned index)
     return index < declarations ? code.codeBlock->functionDecl(index) : code.codeBlock->functionExpr(index - declarations);
 }
 
-Code linkInnerFunction(VM& vm, const Code& outer, UnlinkedFunctionExecutable* inner)
+Code linkInnerFunction(Zig::GlobalObject* globalObject, const Code& outer, UnlinkedFunctionExecutable* inner)
 {
-    auto* executable = inner->link(vm, outer.executable->topLevelExecutable(), outer.executable->source(), std::nullopt, NoIntrinsic, outer.executable->isInsideOrdinaryFunction());
+    auto* executable = inner->link(globalObject->vm(), outer.executable->topLevelExecutable(), outer.executable->source(), globalObject, std::nullopt, NoIntrinsic, outer.executable->isInsideOrdinaryFunction());
     bool seesOuterVariables = inner->isArrowFunction() || isGeneratorOrAsyncFunctionBodyParseMode(inner->parseMode());
     return { executable, nullptr, seesOuterVariables ? outer.arrowVariables : static_cast<uint8_t>(0) };
 }
 
 Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition& position, bool isCompiledFunction)
 {
-    SourceOrigin sourceOrigin { WTF::URL(origin) };
+    SourceOrigin sourceOrigin { WTF::URL(origin.impl()) };
     if (isCompiledFunction)
         return NodeVM::createCompiledFunctionSourceProvider(text, sourceOrigin, String(url), position);
     return StringSourceProvider::create(text, sourceOrigin, String(url), SourceTaintedOrigin::Untainted, position, SourceProviderSourceType::Program);
@@ -437,14 +436,13 @@ JSLexicalEnvironment* findAsyncContextScope(Zig::GlobalObject* globalObject, JSS
     return variable.value == globalObject->m_asyncContextData.get() ? variable.scope : nullptr;
 }
 
-ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_t arrowVariables, JSScope* scope)
+ASCIILiteral findBrokenAssumption(FunctionExecutable* executable, uint8_t arrowVariables, JSScope* scope)
 {
     auto* unlinked = executable->unlinkedExecutable();
-    auto& names = vm.propertyNames->builtinNames();
     bool isInDerivedConstructor = unlinked->isArrowFunction() && unlinked->derivedContextType() == DerivedContextType::DerivedConstructorContext;
 
     if (isInDerivedConstructor) {
-        auto arrowNames = arrowVariableNames(vm);
+        auto arrowNames = arrowVariableNames();
         for (unsigned i = 0; i < arrowNames.size(); ++i) {
             if (!(arrowVariables & (1 << i)))
                 continue;
@@ -472,7 +470,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
         }
     }
     if (unlinked->privateBrandRequirement() == PrivateBrandRequirement::Needed) {
-        auto variable = resolveStatically(scope, names.privateBrandPrivateName().impl());
+        auto variable = resolveStatically(scope, Identifiers::privateBrandPrivateName().impl());
         if (!variable.scope || !hasBrands(variable.scope, false))
             return "a constructor lacks the brand of its class"_s;
     }
@@ -507,13 +505,13 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
             }
         }
         for (auto* name : emptyNames) {
-            if (name == names.thisPrivateName().impl()) {
+            if (name == Identifiers::thisPrivateName().impl()) {
                 if (unlinked->isArrowFunction() && !isInDerivedConstructor && resolveStatically(scope, name).scope == environment)
                     return "an arrow function has no `this`"_s;
                 continue;
             }
             // Only the code that evaluates the class reads one that no private name needs.
-            if (name == names.privateBrandPrivateName().impl() || name == names.privateClassBrandPrivateName().impl())
+            if (name == Identifiers::privateBrandPrivateName().impl() || name == Identifiers::privateClassBrandPrivateName().impl())
                 continue;
             if (auto* first = resolveStatically(scope, name).scope; first && first != environment)
                 continue;

@@ -471,6 +471,7 @@ impl WebSocketProxyTunnel {
 
     pub(crate) fn buffered_amount(&self) -> usize {
         self.wrapper.get().map_or(0, |w| w.refused_ciphertext())
+            + self.with_socket(|socket| socket.ssl_spill_len()) as usize
     }
 
     pub(crate) fn pause_stream(&self) -> bool {

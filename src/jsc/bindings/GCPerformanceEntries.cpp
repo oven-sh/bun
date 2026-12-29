@@ -107,7 +107,7 @@ void GCPerformanceEntries::callListeners()
     MarkedArgumentBuffer listeners;
     for (auto& listener : m_listeners) {
         if (listener)
-            listeners.append(listener.get());
+            listeners.appendWithCrashOnOverflow(listener.get());
     }
     if (listeners.size() != m_listeners.size()) {
         m_listeners.removeAllMatching([](auto& existing) { return !existing; });

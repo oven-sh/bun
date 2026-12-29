@@ -216,6 +216,7 @@ impl ErrorReport {
                 let value = value.map(|it| it.into_js(cx)).transpose()?;
                 value.flatten().ok_or(message)
             }
+            (Self::Posted, _) => Ok(JsLocal::NULL),
             (Self::OutOfMemory, true) => Ok(cx.heap.create_error_for_limit()),
             (Self::OutOfMemory, false) => Err(BunString::create_format(format_args!(
                 "RangeError: Out of memory: {}",
@@ -478,8 +479,13 @@ impl Worker {
 
     fn dispatch_error_event(&self, report: ErrorReport) -> Completion {
         self.with_object(|cx, target, stores| {
+            // Node emits an error that was already sent when terminate() was called.
+            let dispatch = match report {
+                ErrorReport::Posted => EventTarget::fire,
+                _ => EventTarget::dispatch,
+            };
             let event = report.into_event(cx, self.kind)?;
-            cx.with_async_context(stores, |cx| EventTarget::dispatch(target, cx, event))
+            cx.with_async_context(stores, |cx| dispatch(target, cx, event))
         })
     }
 

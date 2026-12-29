@@ -27,7 +27,7 @@ using Status = CyclicModuleRecord::Status;
 static String moduleFilename(JSCommonJSModule* module)
 {
     auto* filename = module ? dynamicDowncast<JSString>(module->filename()) : nullptr;
-    return filename ? filename->tryGetValue().data : String();
+    return filename ? filename->tryGetValue()->get() : nullptr;
 }
 
 static void callHelper(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& args)
@@ -105,7 +105,7 @@ struct GraphWalk {
         if (auto* parsed = parsedModules.find(loader, key.string()))
             return parsed;
         VM::SynchronousModuleQueueScope queue(vm);
-        JSPromise* promise = loader->fetch(globalObject, jsString(vm, key.string()), referrer, nullptr, nullptr);
+        JSPromise* promise = loader->fetch(globalObject, jsString(vm, key.string().impl()), referrer, nullptr, nullptr);
         RETURN_IF_EXCEPTION(scope, nullptr);
         promise->markAsHandled();
         auto* source = promise->status() == JSPromise::Status::Fulfilled ? dynamicDowncast<JSSourceCode>(promise->result()) : nullptr;
@@ -130,7 +130,11 @@ struct GraphWalk {
             return {};
         String importer = record->moduleKey().string();
         if (record->hasTLA())
-            asyncModules.append(jsString(vm, importer));
+            asyncModules.append(jsString(vm, importer.impl()));
+        if (asyncModules.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
         bool hasRun = record->status() > Status::Evaluating;
 
         for (auto& request : record->requestedModulesToLink()) {
@@ -160,7 +164,7 @@ struct GraphWalk {
             auto& keysOfFileURLs = keysOfFileURLsOf(globalObject, moduleGraphOfLoader(globalObject, loader));
             if (auto found = keysOfFileURLs.find(requireKey); found != keysOfFileURLs.end())
                 requireKey = requireKey.left(found->value.pathLength);
-            JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, requireKey))));
+            JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, requireKey.impl()))));
             RETURN_IF_EXCEPTION(scope, {});
             if (auto* commonJS = dynamicDowncast<JSCommonJSModule>(required); commonJS && commonJS->isExecuting && !hasRun)
                 return pendingCycleMessage.isNull() ? message("CommonJS Module "_s) : pendingCycleMessage;
@@ -219,16 +223,20 @@ static void checkGraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, 
         }
         MarkedArgumentBuffer paths;
         if (requirer) {
-            paths.append(jsString(vm, moduleFilename(requirer)));
+            paths.append(jsString(vm, moduleFilename(requirer).impl()));
             for (auto& path : requirer->parentFilenames())
-                paths.append(jsString(vm, path));
+                paths.append(jsString(vm, path.impl()));
+        }
+        if (paths.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return;
         }
         auto* requireStack = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), paths);
         RETURN_IF_EXCEPTION(scope, );
         auto* keys = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), asyncModules);
         RETURN_IF_EXCEPTION(scope, );
         MarkedArgumentBuffer args;
-        args.append(jsString(vm, key.string()));
+        args.append(jsString(vm, key.string().impl()));
         args.append(requireStack);
         args.append(Bun__Node__PrintRequiredTLA ? JSValue(keys) : jsUndefined());
         RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwAsyncModule"_s, args));
@@ -248,8 +256,8 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer args;
-    args.append(jsString(vm, key.string()));
-    args.append(jsString(vm, moduleFilename(requirer)));
+    args.append(jsString(vm, key.string().impl()));
+    args.append(jsString(vm, moduleFilename(requirer).impl()));
     args.append(jsBoolean(Bun__Node__TraceRequireModule == 2));
     if (requireModuleMode() == RequireModule::Disabled)
         RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwRequireESMIfJavaScript"_s, args));
@@ -270,8 +278,8 @@ NEVER_INLINE void willRequireWithESMDisabled(Zig::GlobalObject* globalObject, co
     if (!key.endsWith(".js"_s) || globalObject->vm().hasCompiledCode() || globalObject->moduleHooks() || Bun__hasChangedRequireExtensions(globalObject))
         return;
     MarkedArgumentBuffer args;
-    args.append(jsString(globalObject->vm(), key));
-    args.append(jsString(globalObject->vm(), referrer));
+    args.append(jsString(globalObject->vm(), key.impl()));
+    args.append(jsString(globalObject->vm(), referrer.impl()));
     callHelper(globalObject, "throwIfInESMPackage"_s, args);
 }
 
@@ -282,7 +290,7 @@ NEVER_INLINE JSValue shareImportedJSONWithRequire(Zig::GlobalObject* globalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (graph || !isAbsolutePath(key) || !key.endsWith(".json"_s))
         return parsed;
-    auto* keyValue = jsString(vm, key);
+    auto* keyValue = jsString(vm, key.impl());
     JSValue cached = JSValue::decode(JSC__JSMap__get(globalObject->requireMap(), globalObject, JSValue::encode(keyValue)));
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* module = dynamicDowncast<JSCommonJSModule>(cached))
@@ -321,8 +329,8 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutInvalidMain(JSC::JSGlob
     if (!Bun__pretendsToBeNode || vm.hasCompiledCode())
         return;
     MarkedArgumentBuffer args;
-    args.append(jsString(vm, packageJSONPath->toWTFString()));
-    args.append(jsString(vm, main->toWTFString()));
+    args.append(jsString(vm, packageJSONPath->toWTFString().impl()));
+    args.append(jsString(vm, main->toWTFString().impl()));
     callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutInvalidMain"_s, args);
 }
 
@@ -342,7 +350,7 @@ URL prepareVMDefaultLoaderImport(Zig::GlobalObject* globalObject, const URL& ref
     if (vm.hasCompiledCode()) {
         static thread_local bool hasWarned = false;
         if (!std::exchange(hasWarned, true)) {
-            Process::emitWarning(globalObject, jsString(vm, String("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER is an experimental feature and might change at any time"_s)), jsString(vm, String("ExperimentalWarning"_s)), jsUndefined(), jsUndefined());
+            Process::emitWarning(globalObject, jsString(vm, String("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER is an experimental feature and might change at any time"_s).releaseImpl()), jsString(vm, String("ExperimentalWarning"_s).releaseImpl()), jsUndefined(), jsUndefined());
             RETURN_IF_EXCEPTION(scope, {});
         }
         return referrer;
@@ -353,7 +361,7 @@ URL prepareVMDefaultLoaderImport(Zig::GlobalObject* globalObject, const URL& ref
     RETURN_IF_EXCEPTION(scope, {});
     String url = result.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    return URL { url };
+    return URL { url.impl() };
 }
 
 // Does not call an `exports` getter: that runs once per require(), in the caller that returns its value.

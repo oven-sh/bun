@@ -337,7 +337,8 @@ mod _impl {
         // we re-parse the process argv to extract execArgv, since this is a very uncommon operation
         // it isn't worth doing this as a part of the CLI
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
-        let args: Vec<BunString> = crate::cli::node_options::collect_exec_argv(&argv)
+        let flags = crate::cli::node_options::collect_exec_argv(&argv);
+        let args: Vec<BunString> = crate::cli::node_options::without_cron_flags(&flags)
             .into_iter()
             // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
             .filter(|arg| {

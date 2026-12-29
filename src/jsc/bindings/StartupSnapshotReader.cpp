@@ -106,7 +106,7 @@ public:
         if (!m_rest.empty())
             fail();
         for (auto [function, arrowVariables] : m_functions) {
-            if (function->isClassConstructorFunction() && !function->getDirect(vm, vm.propertyNames->prototype))
+            if (function->isClassConstructorFunction() && !function->getDirect(vm, Identifiers::prototypeAtom()))
                 fail("a class has no prototype"_s);
         }
         checkPromises();
@@ -120,8 +120,8 @@ private:
             JSValue thrown = m_scope->exception()->value();
             (void)m_scope->tryClearException();
             auto* error = dynamicDowncast<ErrorInstance>(thrown);
-            JSValue message = error ? error->getDirect(vm, vm.propertyNames->message) : JSValue();
-            fail(message && message.isString() ? String(asString(message)->tryGetValue().data) : String());
+            JSValue message = error ? error->getDirect(vm, Identifiers::messageAtom()) : JSValue();
+            fail(message && message.isString() ? String(asString(message)->tryGetValue()->get()) : String());
         }
         return !m_error.isNull();
     }
@@ -275,13 +275,13 @@ private:
         if (cell && cell->isSymbol())
             return Identifier::fromUid(asSymbol(cell)->privateName());
         fail();
-        return vm.propertyNames->emptyIdentifier;
+        return Identifiers::emptyIdentifier();
     }
 
     Identifier readPropertyKey()
     {
         Identifier key = readKey();
-        if (parseIndex(key) || isHiddenVariable(vm, key.impl()) || key == vm.propertyNames->builtinNames().polyProtoName())
+        if (parseIndex(key) || isHiddenVariable(key.impl()) || key == Identifiers::polyProtoPrivateName())
             fail();
         return key;
     }
@@ -482,10 +482,9 @@ private:
         bool isTaintedByWithScope = readBool();
         uint64_t checksum = readNumber();
         auto bytecode = readBytes(readNumber());
-        if (isTaintedByWithScope)
-            globalObject->setGlobalScopeExtension(globalObject);
         Code code { ProgramExecutable::create(globalObject, source) };
-        globalObject->clearGlobalScopeExtension();
+        if (isTaintedByWithScope)
+            code.executable->setTaintedByWithScope();
         auto mode = globalObject->defaultCodeGenerationMode();
         if (!bytecode.empty() && checksum == bytecodeChecksum(bytecode, source.view())) {
             SourceCodeKey key(source, {}, SourceCodeType::ProgramType, code.executable->lexicallyScopedFeatures(), JSParserScriptMode::Classic, DerivedContextType::None, EvalContextType::None, false, mode, std::nullopt);
@@ -506,7 +505,7 @@ private:
         unsigned start = readUInt32();
         if (hasFailed())
             return nullptr;
-        Code inner = linkInnerFunction(vm, *outer, innerFunction(*outer, index));
+        Code inner = linkInnerFunction(globalObject, *outer, innerFunction(*outer, index));
         return static_cast<unsigned>(inner.executable->source().startOffset()) == start ? addCode(inner) : fail();
     }
 
@@ -607,14 +606,13 @@ private:
             table->add(key.impl(), SymbolTableEntry(VarOffset(ScopeOffset(offset)), attributes));
         }
         // A direct eval compiles against these.
-        auto& names = vm.propertyNames->builtinNames();
         for (unsigned count = readCount(); count-- && !hasFailed();) {
             Identifier key = readKey();
             PrivateNameEntry entry(readBounded(16));
             if (hasFailed() || key.isSymbol() || table->hasPrivateName(key.impl()) || !table->contains(key.impl()))
                 return fail();
             auto hasBrandAtOffset = [&](const Identifier& brand, unsigned offset) { auto it = table->get(brand.impl()); return !it.isNull() && it.scopeOffset().offset() == offset; };
-            if (!entry.isField() && !(hasBrandAtOffset(names.privateClassBrandPrivateName(), PrivateNameEntry::privateClassBrandOffset) && hasBrandAtOffset(names.privateBrandPrivateName(), PrivateNameEntry::privateBrandOffset)))
+            if (!entry.isField() && !(hasBrandAtOffset(Identifiers::privateClassBrandPrivateName(), PrivateNameEntry::privateClassBrandOffset) && hasBrandAtOffset(Identifiers::privateBrandPrivateName(), PrivateNameEntry::privateBrandOffset)))
                 return fail();
             table->addPrivateName(key.impl(), entry);
         }
@@ -637,7 +635,7 @@ private:
         ConcurrentJSLocker locker(table->m_lock);
         for (auto it = table->begin(locker), end = table->end(locker); it != end; ++it) {
             JSValue value = environment->variableAt(it->value.scopeOffset()).get();
-            bool isBrand = it->key == vm.propertyNames->builtinNames().privateBrandPrivateName().impl();
+            bool isBrand = it->key == Identifiers::privateBrandPrivateName().impl();
             if (isPrivateSymbol(value) ? !isBrand && !table->hasPrivateName(it->key) : isBrand && value)
                 return false;
         }
@@ -658,7 +656,7 @@ private:
                 return void(fail());
         }
         for (auto [function, arrowVariables] : m_functions) {
-            if (auto broken = findBrokenAssumption(vm, function->jsExecutable(), arrowVariables, function->scope()); !broken.isNull())
+            if (auto broken = findBrokenAssumption(function->jsExecutable(), arrowVariables, function->scope()); !broken.isNull())
                 return void(fail(broken));
         }
         for (auto [environment, offset] : m_aliasedSlots) {
@@ -805,7 +803,7 @@ private:
         auto* arguments = ScopedArguments::create(vm, globalObject->scopedArgumentsStructure(), callee, aliases, environment, count);
         for (unsigned i = 0; i < unmapped.size() && !hasFailed(); ++i)
             arguments->unmapArgument(globalObject, unmapped[i]);
-        for (auto* key : { &vm.propertyNames->length, &vm.propertyNames->callee, &vm.propertyNames->iteratorSymbol }) {
+        for (auto* key : { &Identifiers::lengthAtom(), &Identifiers::calleeAtom(), &Identifiers::iteratorSymbol() }) {
             if (!hasFailed())
                 JSCell::deleteProperty(arguments, globalObject, *key);
         }
@@ -890,21 +888,20 @@ private:
 
     JSCell* create(Record record)
     {
-        auto& names = vm.propertyNames->builtinNames();
         switch (record) {
         case Record::String:
-            return jsString(vm, readText());
+            return jsString(vm, readText().releaseImpl());
         case Record::WellKnownSymbol: {
-            auto* uid = names.lookUpWellKnownSymbol(readText());
+            auto* uid = BuiltinNames::singleton().lookUpWellKnownSymbol(readText());
             return uid ? Symbol::create(vm, *uid) : nullptr;
         }
         case Record::PrivateName: {
-            auto* uid = names.lookUpPrivateName(readText());
+            auto* uid = vm.lookUpPrivateName(readText());
             return uid ? Symbol::create(vm, *uid) : nullptr;
         }
         case Record::RegisteredSymbol: {
-            auto& registry = readBool() ? vm.privateSymbolRegistry() : vm.symbolRegistry();
-            return Symbol::create(vm, registry.symbolForKey(readText()));
+            auto symbolForKey = readBool() ? SymbolRegistry::privateSymbolForKey : SymbolRegistry::symbolForKey;
+            return Symbol::create(vm, symbolForKey(*readText().impl()));
         }
         case Record::Name:
             return resolveName();
@@ -929,13 +926,16 @@ private:
             return createProgram();
         case Record::EvalCode: {
             SourceCode source = readSource();
-            return addCode({ IndirectEvalExecutable::tryCreate(globalObject, source, readBool() ? StrictModeLexicallyScopedFeature : NoLexicallyScopedFeatures, DerivedContextType::None, false, EvalContextType::None) });
+            LexicallyScopedFeatures features = readBool() ? StrictModeLexicallyScopedFeature : NoLexicallyScopedFeatures;
+            if (readBool())
+                features |= TaintedByWithScopeLexicallyScopedFeature;
+            return addCode({ IndirectEvalExecutable::tryCreate(globalObject, source, features, DerivedContextType::None, false, EvalContextType::None) });
         }
         case Record::FunctionConstructorCode: {
             SourceCode source = readSource();
             JSObject* exception = nullptr;
             auto* unlinked = UnlinkedFunctionExecutable::fromGlobalCode(Identifier::fromString(vm, readText()), globalObject, source, NoLexicallyScopedFeatures, exception, FunctionExecutable::overrideLineNumberNotFound, std::nullopt);
-            return unlinked ? addCode({ unlinked->link(vm, nullptr, source) }) : nullptr;
+            return unlinked ? addCode({ unlinked->link(vm, nullptr, source, globalObject) }) : nullptr;
         }
         case Record::BuiltinCode: {
             auto* function = read<JSFunction>();
@@ -977,7 +977,7 @@ private:
         case Record::Arguments: {
             auto* arguments = ClonedArguments::createEmpty(vm, globalObject, globalObject->clonedArgumentsStructure(), nullptr, 0, nullptr);
             if (arguments)
-                JSCell::deleteProperty(arguments, globalObject, vm.propertyNames->length);
+                JSCell::deleteProperty(arguments, globalObject, Identifiers::lengthAtom());
             return arguments;
         }
         case Record::Map:
@@ -1012,7 +1012,7 @@ private:
             return regExp && regExp->isValid() ? RegExpObject::create(vm, globalObject->regExpStructure(), regExp, hasLegacyFeatures) : nullptr;
         }
         case Record::Error:
-            return ErrorInstance::create(globalObject, String(), static_cast<ErrorType>(readBounded(NumberOfErrorType)), {}, String(), String());
+            return ErrorInstance::create(globalObject, nullptr, static_cast<ErrorType>(readBounded(NumberOfErrorType)), {}, nullptr, nullptr);
         case Record::Wrapper: {
             JSValue value = readValue();
             return value.isObject() || value.isUndefinedOrNull() ? nullptr : value.toObject(globalObject);
@@ -1098,7 +1098,7 @@ private:
     {
         Identifier key = readPropertyKey();
         unsigned attributes = readAttributes();
-        bool isInitializer = key == vm.propertyNames->builtinNames().instanceFieldInitializerPrivateName();
+        bool isInitializer = key == Identifiers::instanceFieldInitializerPrivateName();
         JSValue value = readValue(isInitializer ? Allow::FieldInitializer : Allow::Nothing);
         if (hasFailed())
             return;
@@ -1109,7 +1109,7 @@ private:
         auto* function = dynamicDowncast<JSFunction>(object);
         bool isNew = !isValidOffset(object->getDirectOffset(vm, key)) && object->isStructureExtensible() && object->staticPropertiesReified();
         if (isNew && (isOrdinary(object, key) || (function && isPropertyReified(function, key)))) {
-            if (function && key == vm.propertyNames->prototype && function->rareData())
+            if (function && key == Identifiers::prototypeAtom() && function->rareData())
                 function->rareData()->clear("Restored the prototype");
             object->putDirect(vm, key, value, attributes);
         } else if (key.isPrivateName())
@@ -1121,9 +1121,9 @@ private:
     bool isPropertyReified(JSFunction* function, const Identifier& key)
     {
         auto* rareData = function->rareData();
-        if (key == vm.propertyNames->length)
+        if (key == Identifiers::lengthAtom())
             return rareData && rareData->hasReifiedLength();
-        if (key == vm.propertyNames->name)
+        if (key == Identifiers::nameAtom())
             return rareData && rareData->hasReifiedName();
         return true;
     }
@@ -1228,7 +1228,7 @@ private:
             return void(fail());
         auto* emitter = dynamicDowncast<WebCore::JSEventEmitter>(object);
         if (!emitter)
-            return Bindgen::Generated::JSEventTarget::addListenerFromSnapshot(globalObject, object, jsString(vm, type.string()), function, flags, signal);
+            return Bindgen::Generated::JSEventTarget::addListenerFromSnapshot(globalObject, object, jsString(vm, type.impl()), function, flags, signal);
         emitter->wrapped().addListener(type, WebCore::JSEventListener::create(*function, *object, globalObject->world()), flags & onceFlag, flags & prependFlag);
         vm.writeBarrier(object, function);
     }
@@ -1358,7 +1358,7 @@ private:
             return withDowncast<JSArray>(object, [&](auto* array) {
                 PropertyDescriptor descriptor;
                 descriptor.setWritable(false);
-                JSArray::defineOwnProperty(array, globalObject, vm.propertyNames->length, descriptor, false);
+                JSArray::defineOwnProperty(array, globalObject, Identifiers::lengthAtom(), descriptor, false);
             });
         case Operation::AddBrand: {
             auto* brand = read<Symbol>();

@@ -230,15 +230,15 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
         String specifier = ModuleAnalyzer::specifierFromRequestName(request.m_specifier);
 
         JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
-        requestObject->putDirect(vm, specifierIdentifier, JSC::jsString(vm, specifier));
-        Bun::putDirectNamed(vm, requestObject, "key"_s, JSC::jsString(vm, request.m_specifier.string()));
+        requestObject->putDirect(vm, specifierIdentifier, JSC::jsString(vm, specifier.impl()));
+        Bun::putDirectNamed(vm, requestObject, "key"_s, JSC::jsString(vm, request.m_specifier.string().impl()));
 
         WTF::HashMap<WTF::String, WTF::String> attributeMap;
         JSObject* attributesObject = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
         if (request.m_attributes) {
             for (auto& key : sortedAttributeKeys(request)) {
                 String value = request.m_attributes->attributes().get(key);
-                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key.get()), JSC::jsString(vm, value));
+                attributesObject->putDirectMayBeIndex(globalObject, Identifier::fromUid(vm, key.get()), JSC::jsString(vm, value.impl()));
                 RETURN_IF_EXCEPTION(scope, {});
                 attributeMap.set(String(key.get()), WTF::move(value));
             }
@@ -489,6 +489,10 @@ void NodeVMSourceTextModule::replaceUnlinkedRecords(JSGlobalObject* globalObject
     MarkedArgumentBuffer replacedRecords;
     for (auto& [replaced, module] : modules) {
         replacedRecords.append(replaced);
+        if (replacedRecords.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return;
+        }
         std::unique_ptr<ModuleProgramNode> node;
         JSModuleRecord* record = module->analyzeSourceText(globalObject, node);
         RETURN_IF_EXCEPTION(scope, );
@@ -602,7 +606,7 @@ void NodeVMSourceTextModule::initializeImportMeta(JSGlobalObject* globalObject)
     JSModuleEnvironment* moduleEnvironment = m_moduleRecord->moduleEnvironmentMayBeNull();
     ASSERT(moduleEnvironment != nullptr);
 
-    JSValue metaValue = moduleEnvironment->get(globalObject, globalObject->vm().propertyNames->builtinNames().metaPrivateName());
+    JSValue metaValue = moduleEnvironment->get(globalObject, JSC::Identifiers::metaPrivateName());
     scope.assertNoExceptionExceptTermination();
     RETURN_IF_EXCEPTION(scope, );
     if (!metaValue || !metaValue.isObject()) {

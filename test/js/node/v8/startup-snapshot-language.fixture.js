@@ -380,6 +380,21 @@ const check = (name, f) => checks.push([name, f]);
   });
 }
 {
+  const o = {
+    getThis() {
+      return this;
+    },
+  };
+  const compile = source => require("vm").compileFunction(source, [], { contextExtensions: [o] });
+  const calls = [compile("return getThis()"), compile("return eval('() => getThis()')")()];
+  with (o) {
+    calls.push(() => getThis(), eval("() => getThis()"), eval("'use strict'; () => getThis()"));
+  }
+  check("this of a call through a with scope", () => {
+    for (const call of calls) assert(call() === o, String(call));
+  });
+}
+{
   const o = { w: 1 };
   let f;
   with (o) {

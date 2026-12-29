@@ -166,6 +166,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionBunStripANSI, (JSC::JSGlobalObject * globalOb
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    return JSC::JSValue::encode(JSC::jsString(vm, *result));
+    return JSC::JSValue::encode(JSC::jsString(vm, result->impl()));
 }
 }

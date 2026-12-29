@@ -127,7 +127,7 @@ static bool isSame(JSValue a, JSValue b)
     if (a.isNumber() && b.isNumber())
         return std::bit_cast<uint64_t>(a.asNumber()) == std::bit_cast<uint64_t>(b.asNumber());
     if (a.isString() && b.isString())
-        return asString(a)->length() == asString(b)->length() && asString(a)->tryGetValue().data == asString(b)->tryGetValue().data;
+        return asString(a)->length() == asString(b)->length() && WTF::equal(asString(a)->tryGetValue()->get(), asString(b)->tryGetValue()->get());
     if (!a.isCell() || !b.isCell())
         return false;
     auto* first = dynamicDowncast<GetterSetter>(a.asCell());
@@ -224,20 +224,22 @@ private:
 
 static void captureElements(Zig::GlobalObject* globalObject, JSObject* object, State& state)
 {
+    unsigned attributes = object->vectorElementAttributes();
+    bool hasStorage = hasAnyArrayStorage(object->indexingType());
+    auto* sparse = hasStorage ? object->butterfly()->arrayStorage()->m_sparseMap.get() : nullptr;
     if (auto* array = dynamicDowncast<JSArray>(object)) {
         state.length = array->length();
-        state.isLengthWritable = !hasAnyArrayStorage(array->indexingType()) || !array->butterfly()->arrayStorage()->m_sparseMap || !array->butterfly()->arrayStorage()->m_sparseMap->lengthIsReadOnly();
+        state.isLengthWritable = sparse ? !sparse->lengthIsReadOnly() : !(attributes & PropertyAttribute::ReadOnly);
     }
     if (!hasIndexedProperties(object->indexingType()))
         return;
-    bool hasStorage = hasAnyArrayStorage(object->indexingType());
     unsigned length = hasStorage ? std::min(object->getArrayLength(), object->getVectorLength()) : object->getArrayLength();
     for (unsigned i = 0; i < length; ++i) {
         JSValue value = hasStorage ? object->butterfly()->arrayStorage()->m_vector[i].get() : object->tryGetIndexQuickly(i);
         if (value)
-            state.elements.append({ i, value, 0 });
+            state.elements.append({ i, value, attributes });
     }
-    if (auto* sparse = hasStorage ? object->butterfly()->arrayStorage()->m_sparseMap.get() : nullptr) {
+    if (sparse) {
         for (auto& entry : *sparse)
             state.elements.append({ entry.index(), entry.asValue().get(), entry.attributes() });
         sortBy(state.elements, &Element::index);
@@ -279,7 +281,7 @@ static bool looksLikeDataProperty(VM& vm, Zig::GlobalObject* globalObject, JSObj
     if (slot.key->isSymbol() || WTF::equal(slot.key.get(), "localStorage"_s))
         return false;
     return (slot.attributes & PropertyAttribute::CustomAccessor) && uncheckedDowncast<CustomGetterSetter>(slot.value.asCell())->setter()
-        && object != globalObject->processObject() && !object->inherits<RegExpConstructor>() && (object == globalObject || !(object->mayBePrototype() || object->getDirect(vm, vm.propertyNames->constructor)));
+        && object != globalObject->processObject() && !object->inherits<RegExpConstructor>() && (object == globalObject || !(object->mayBePrototype() || object->getDirect(vm, Identifiers::constructorAtom())));
 }
 
 static JSValue readCustomValue(Zig::GlobalObject* globalObject, JSObject* object, UniquedStringImpl* key)
@@ -289,7 +291,7 @@ static JSValue readCustomValue(Zig::GlobalObject* globalObject, JSObject* object
     JSValue value;
     // Its getter makes a new proxy each time.
     if (object == globalObject->m_nodeModuleConstructor.getInitializedOnMainThread(globalObject) && WTF::equal(key, "wrapper"_s)) {
-        std::array<JSValue, 2> wrapper { jsString(vm, globalObject->m_moduleWrapperStart), jsString(vm, globalObject->m_moduleWrapperEnd) };
+        std::array<JSValue, 2> wrapper { jsString(vm, globalObject->m_moduleWrapperStart.impl()), jsString(vm, globalObject->m_moduleWrapperEnd.impl()) };
         if (globalObject->hasOverriddenModuleWrapper)
             value = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), wrapper.data(), wrapper.size());
     } else
@@ -320,7 +322,7 @@ static State capture(Zig::GlobalObject* globalObject, JSCell* cell, ReadsCustomV
     state.prototype = object->getPrototypeDirect();
     state.isExtensible = structure->isStructureExtensible() || object->type() == ProxyObjectType;
     structure->forEachProperty(vm, [&](const auto& entry) {
-        if (entry.key() != vm.propertyNames->builtinNames().polyProtoName().impl())
+        if (entry.key() != Identifiers::polyProtoPrivateName().impl())
             state.properties.append({ entry.key(), object->getDirect(entry.offset()), entry.attributes() });
         return true;
     });
@@ -361,6 +363,7 @@ static State capture(Zig::GlobalObject* globalObject, JSCell* cell, ReadsCustomV
             map->takeSnapshot(entries);
         else
             uncheckedDowncast<JSWeakSet>(object)->takeSnapshot(entries);
+        RELEASE_ASSERT(!entries.hasOverflowed());
         for (unsigned i = 0; i < entries.size(); ++i) {
             state.inner.append(entries.at(i));
             if (object->type() == JSWeakSetType)
@@ -392,11 +395,10 @@ static bool isProcessIndependentSymbol(VM& vm, SymbolImpl& uid)
 {
     if (uid.isRegistered())
         return true;
-    auto& names = vm.propertyNames->builtinNames();
     String description(&uid);
     if (uid.isPrivate())
-        return names.lookUpPrivateName(description) == &uid;
-    return description.startsWith("Symbol."_s) && names.lookUpWellKnownSymbol(description.substring(7)) == &uid;
+        return vm.lookUpPrivateName(description) == &uid;
+    return description.startsWith("Symbol."_s) && BuiltinNames::singleton().lookUpWellKnownSymbol(description.substring(7)) == &uid;
 }
 
 static JSValue callNatives(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& arguments = {})
@@ -596,7 +598,7 @@ public:
         if (auto* activity = findActivity(name)) {
             String label = "default"_s;
             if (activity->takesLabel && callFrame->argument(0).isString())
-                label = asString(callFrame->argument(0))->tryGetValue().data;
+                label = asString(callFrame->argument(0))->tryGetValue()->get();
             auto& open = openActivities.add({ activity->end.isNull() ? emptyString() : String(activity->end), label }, Vector<String>()).iterator->value;
             if (name == activity->start)
                 open.append(name);
@@ -889,7 +891,7 @@ private:
                     continue;
                 }
                 if (auto* function = dynamicDowncast<JSFunction>(cell)) {
-                    for (auto* key : { &vm.propertyNames->length, &vm.propertyNames->name, &vm.propertyNames->prototype }) {
+                    for (auto* key : { &Identifiers::lengthAtom(), &Identifiers::nameAtom(), &Identifiers::prototypeAtom() }) {
                         function->hasOwnProperty(globalObject, *key);
                         (void)scope.tryClearException();
                     }
@@ -1310,7 +1312,7 @@ private:
     unsigned itemForCell(JSCell* cell, const String& label = {})
     {
         if (cell->isString())
-            return itemForString(asString(cell)->tryGetValue().data);
+            return itemForString(asString(cell)->tryGetValue()->get());
         if (auto it = m_cells.find(cell); it != m_cells.end())
             return it->value;
         if (auto it = m_recorder.nameIndexByCell.find(cell); it != m_recorder.nameIndexByCell.end())
@@ -1714,7 +1716,7 @@ private:
             JSValue arguments = timer->m_arguments.get();
             if (auto* argumentList = dynamicDowncast<JSCellButterfly>(arguments)) {
                 for (unsigned i = 0; i < argumentList->length(); ++i)
-                    inner.append(argumentList->get(i));
+                    inner.appendWithCrashOnOverflow(argumentList->get(i));
             } else if (arguments && !arguments.isUndefined())
                 inner.append(arguments);
         } else if (auto* observer = dynamicDowncast<Bindgen::Generated::JSPerformanceObserver>(cell)) {
@@ -1731,7 +1733,7 @@ private:
             inner.append(jsBoolean(global && channel->wrapped() == global->wrapped()));
         }
         MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, String(cell->classInfo()->className)));
+        arguments.append(jsString(vm, String(cell->classInfo()->className).releaseImpl()));
         arguments.append(cell);
         arguments.append(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), inner));
         scope.releaseAssertNoException();
@@ -1910,6 +1912,7 @@ private:
             put(record, Record::EvalCode);
             putSource(record, *source.provider());
             put(record, eval->isInStrictContext());
+            put(record, !!(eval->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature));
             templates = &eval->ensureTemplateObjectMap(vm);
         } else if (auto* function = dynamicDowncast<FunctionExecutable>(top); function && !function->isBuiltinFunction()) {
             put(record, Record::FunctionConstructorCode);
@@ -1977,7 +1980,7 @@ private:
         if (unsigned existing = m_code[node].children[position].node; existing != none)
             return existing;
         unsigned index = m_code[node].children[position].index;
-        Code code = linkInnerFunction(vm, m_code[node].code, innerFunction(m_code[node].code, index));
+        Code code = linkInnerFunction(globalObject, m_code[node].code, innerFunction(m_code[node].code, index));
         m_code[node].children[position].node = m_code.size();
         m_code.append({ .code = code, .parent = node, .indexInParent = index });
         return m_code.size() - 1;
@@ -2050,7 +2053,7 @@ private:
         if (node == none)
             return none;
         auto& code = m_code[node].code;
-        if (auto broken = findBrokenAssumption(vm, code.function(), code.arrowVariables, function->scope()); !broken.isNull()) {
+        if (auto broken = findBrokenAssumption(code.function(), code.arrowVariables, function->scope()); !broken.isNull()) {
             refuse(makeString("A closure where "_s, broken));
             return none;
         }
@@ -2275,7 +2278,7 @@ private:
             put(record, Record::Wrapper);
             dependencies.append(putValue(record, uncheckedDowncast<JSWrapperObject>(cell)->internalValue()));
             if (info == StringObject::info())
-                state.properties.removeAllMatching([&](auto& slot) { return slot.key == vm.propertyNames->length.impl(); });
+                state.properties.removeAllMatching([&](auto& slot) { return slot.key == Identifiers::lengthAtom().impl(); });
         } else if (auto* buffer = dynamicDowncast<JSArrayBuffer>(cell)) {
             auto* impl = buffer->impl();
             isSupported = !impl->isWasmMemory();

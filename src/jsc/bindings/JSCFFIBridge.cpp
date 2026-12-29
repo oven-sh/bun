@@ -51,6 +51,7 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
 #else
 
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Char) == 0, "FFI::Type tag drift");
+static_assert(static_cast<uint8_t>(JSC::FFI::Type::Uint32) == 6, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Int64) == 7, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Uint64) == 8, "FFI::Type tag drift");
 static_assert(static_cast<uint8_t>(JSC::FFI::Type::Pointer) == 12, "FFI::Type tag drift");
@@ -187,6 +188,13 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
             *threw = true;
             return 0;
         }
+    }
+
+    // Converting an object to a small integer would call its valueOf().
+    if (type <= JSC::FFI::Type::Uint32 && value.isObject()) {
+        JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\''));
+        *threw = true;
+        return 0;
     }
 
     uint64_t slot = 0;

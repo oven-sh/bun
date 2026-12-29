@@ -1,14 +1,14 @@
 #include "root.h"
 #include "BunBuiltinNames.h"
-#include <wtf/NeverDestroyed.h>
 #include <algorithm>
 #include <mutex>
 #include <string_view>
 
 namespace WebCore {
 
-static constexpr ASCIILiteral builtinNameStrings[BunBuiltinNames::count] = {
-#define BUN_BUILTIN_NAME_STRING(name) #name ""_s,
+// Only for AtomStringImpl::add(): where the process already has an atom of the text, that one is the name, not this one.
+static constinit WTF::StringImpl::StaticStringImpl builtinNameStrings[BunBuiltinNames::count] = {
+#define BUN_BUILTIN_NAME_STRING(name) WTF::StringImpl::StaticStringImpl { #name ""_s, WTF::StringImpl::StringAtom },
     BUN_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(BUN_BUILTIN_NAME_STRING)
 #undef BUN_BUILTIN_NAME_STRING
 };
@@ -45,18 +45,23 @@ static WTF::SymbolImpl::StaticSymbolImpl* const builtinPrivateNames[BunBuiltinNa
 #undef BUN_BUILTIN_PRIVATE_NAME
 };
 
+LazyNeverDestroyed<std::array<JSC::Identifier, BunBuiltinNames::count>> BunBuiltinNames::s_publicNames;
+LazyNeverDestroyed<std::array<JSC::Identifier, BunBuiltinNames::count>> BunBuiltinNames::s_privateNames;
+
 BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
 {
-    for (size_t i = 0; i < count; ++i) {
-        m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
-        m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
-    }
-
     // The private names are the same symbols in every VM, so the VMs look them up in one set. The engine fills it with
     // its own tables, at the first lookup of a name by its text: a start that looks none up adds none.
     static LazyNeverDestroyed<JSC::BuiltinNames::PrivateNameSet> privateNameSet;
     static std::once_flag onceFlag;
-    std::call_once(onceFlag, [] {
+    std::call_once(onceFlag, [&] {
+        s_publicNames.construct();
+        s_privateNames.construct();
+        for (size_t i = 0; i < count; ++i) {
+            s_publicNames.get()[i] = JSC::Identifier::fromString(vm, WTF::AtomStringImpl::add(builtinNameStrings[i]).releaseNonNull());
+            s_privateNames.get()[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
+        }
+
         privateNameSet.construct();
         privateNameSet->reserveInitialCapacity(2 * count);
         JSC::BuiltinNames::singleton().registerExternalNames(privateNameSet.get(), builtinPrivateNames);

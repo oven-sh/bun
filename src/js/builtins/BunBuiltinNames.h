@@ -15,6 +15,7 @@
 #include <JavaScriptCore/Identifier.h>
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/BuiltinUtils.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/text/SymbolRegistry.h>
 #include "BunBuiltinNames+extras.h"
 
@@ -248,13 +249,13 @@ public:
     // The identifiers live in two arrays (built by a loop over a string table
     // in the .cpp) rather than one member per name; the accessors index them.
 #define BUN_DECLARE_BUILTIN_IDENTIFIER_ACCESSOR(name) \
-    const JSC::Identifier& name##PublicName() const { return m_publicNames[static_cast<size_t>(Name::k_##name)]; } \
-    const JSC::Identifier& name##PrivateName() const { return m_privateNames[static_cast<size_t>(Name::k_##name)]; }
+    const JSC::Identifier& name##PublicName() const { return s_publicNames.get()[static_cast<size_t>(Name::k_##name)]; } \
+    const JSC::Identifier& name##PrivateName() const { return s_privateNames.get()[static_cast<size_t>(Name::k_##name)]; }
     BUN_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(BUN_DECLARE_BUILTIN_IDENTIFIER_ACCESSOR)
 #undef BUN_DECLARE_BUILTIN_IDENTIFIER_ACCESSOR
 
-    const JSC::Identifier& publicName(Name name) const { return m_publicNames[static_cast<size_t>(name)]; }
-    const JSC::Identifier& privateName(Name name) const { return m_privateNames[static_cast<size_t>(name)]; }
+    const JSC::Identifier& publicName(Name name) const { return s_publicNames.get()[static_cast<size_t>(name)]; }
+    const JSC::Identifier& privateName(Name name) const { return s_privateNames.get()[static_cast<size_t>(name)]; }
 
     const JSC::Identifier& resolvePublicName() const { return JSC::Identifiers::resolveAtom();}
     const JSC::Identifier& inspectCustomPublicName() {
@@ -266,8 +267,9 @@ public:
 
 private:
     JSC::Identifier m_inspectCustomPublicName {};
-    std::array<JSC::Identifier, count> m_publicNames;
-    std::array<JSC::Identifier, count> m_privateNames;
+    // Shared by every VM. The first instance fills them, which is why the accessors are not static.
+    static LazyNeverDestroyed<std::array<JSC::Identifier, count>> s_publicNames;
+    static LazyNeverDestroyed<std::array<JSC::Identifier, count>> s_privateNames;
 };
 
 } // namespace WebCore

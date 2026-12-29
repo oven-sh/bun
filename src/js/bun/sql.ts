@@ -227,7 +227,12 @@ function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
   if (pool.closed) {
     return query.reject(pool.connectionClosedError());
   }
-  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)));
+  // A COPY stream holds its connection until the caller ends it, so nothing may wait behind it. With one connection
+  // there is no other place to wait, and a transaction by hand has to survive the release.
+  pool.connect(
+    (query[_waiter] = onQueryConnected.bind(pool, query, handle)),
+    !!(query[_flags] & SQLQueryFlags.copy) && (this.options as { max?: number }).max !== 1,
+  );
 }
 
 function refusal(scope: Scope): Error {
@@ -656,7 +661,13 @@ function inCallerContext<Rest extends unknown[]>(
     : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.current(), fn, undefined, scope, callback);
 }
 
-function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {
+function begin(
+  this: Client | Scope,
+  _reserved: Bun.ReservedSQL | null,
+  distributed: boolean,
+  optionsOrFn: unknown,
+  fn?: unknown,
+) {
   if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   const reservation = this instanceof Scope ? this : null;
@@ -798,7 +809,7 @@ function releaseDropped(scope: Scope) {
 }
 
 /// Does not wait for the hand-back: the caller can be the callback of a transaction that it waits for.
-function release(this: Scope) {
+function release(this: Scope, _reserved?: Bun.ReservedSQL) {
   if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   if (this.accepting) {
     this.accepting = false;
@@ -825,7 +836,7 @@ async function endReservation(scope: Scope, grace: number) {
   }
 }
 
-async function closeReservation(this: Scope, options?: CloseOptions) {
+async function closeReservation(this: Scope, _reserved: Bun.ReservedSQL, options?: CloseOptions) {
   if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.accepting) {
@@ -1052,18 +1063,19 @@ function makeHandle(target: Client | Scope) {
   if (target instanceof Client) {
     handle.connect = connectClient.bind(target, handle);
     handle.flush = flushClient.bind(target);
-    handle.begin = handle.transaction = begin.bind(target, false);
-    handle.beginDistributed = handle.distributed = begin.bind(target, true);
+    handle.begin = handle.transaction = begin.bind(target, null, false);
+    handle.beginDistributed = handle.distributed = begin.bind(target, null, true);
     handle.close = handle.end = closeClient.bind(target);
     handle[Symbol.asyncDispose] = closeClient.bind(target, undefined);
   } else {
     handle.connect = connectScope.bind(target, handle);
     handle.flush = flushScope.bind(target);
     if (isReservation) {
-      handle.begin = handle.transaction = begin.bind(target, false);
-      handle.beginDistributed = handle.distributed = begin.bind(target, true);
-      handle.close = handle.end = closeReservation.bind(target);
-      handle.release = handle[Symbol.dispose] = handle[Symbol.asyncDispose] = release.bind(target);
+      // Bound to the handle: a method that the caller took off it keeps the reservation.
+      handle.begin = handle.transaction = begin.bind(target, handle, false);
+      handle.beginDistributed = handle.distributed = begin.bind(target, handle, true);
+      handle.close = handle.end = closeReservation.bind(target, handle);
+      handle.release = handle[Symbol.dispose] = handle[Symbol.asyncDispose] = release.bind(target, handle);
     } else {
       handle.begin = handle.transaction = beginInsideTransaction.bind(target, "begin");
       handle.beginDistributed = handle.distributed = beginInsideTransaction.bind(target, "beginDistributed");

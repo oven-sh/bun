@@ -271,6 +271,14 @@ impl<'a> Tree<'a> {
         {
             return true;
         }
+        // With `xml:space="preserve"` every blank and line break in a `<text>` is drawn.
+        if node.namespace == b"svg" && &node.name[..] == b"text" && node.has(Flags::HAS_END_SPAN) {
+            let space = std::iter::successors(Some(id), |&it| self.parent(it))
+                .find_map(|it| self.attribute_value(it, b"xml:space"));
+            if space == Some(b"preserve") {
+                return true;
+            }
+        }
         // Whitespace-only content of a `<pre>` is rendered, and in a `<textarea>` it's the value. Prettier collapses it
         // to one space or removes it.
         if is_pre_like(node) && node.has(Flags::HAS_DANGLING_SPACES | Flags::HAS_END_SPAN) {

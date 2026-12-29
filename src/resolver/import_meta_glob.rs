@@ -55,16 +55,19 @@ impl Resolver<'_> {
         glob: &[u8],
     ) -> Option<GlobInDir> {
         let paths = &tsconfig.paths;
-        let (original_paths, matched_text): (&[Box<[u8]>], &[u8]) =
-            if let Some(exact) = paths.keys().iter().position(|key| **key == *glob) {
-                (&paths.values()[exact], b"")
-            } else {
-                let wildcard = tsconfig.match_paths_wildcard(glob)?;
-                (
-                    wildcard.original_paths,
-                    &glob[wildcard.prefix.len()..glob.len() - wildcard.suffix.len()],
-                )
-            };
+        let (original_paths, matched_text): (&[Box<[u8]>], &[u8]) = if let Some(exact) = paths
+            .keys()
+            .iter()
+            .position(|key| **key == *glob && !strings::contains_char(key, b'*'))
+        {
+            (&paths.values()[exact], b"")
+        } else {
+            let wildcard = tsconfig.match_paths_wildcard(glob)?;
+            (
+                wildcard.original_paths,
+                &glob[wildcard.prefix.len()..glob.len() - wildcard.suffix.len()],
+            )
+        };
         let original_path = original_paths
             .iter()
             .find(|original_path| !self.is_type_only_tsconfig_path(original_path))?;

@@ -101,7 +101,8 @@ pub(crate) fn print_string(raw: &[u8], quote_style: QuoteStyle, out: &mut Vec<u8
     } else {
         preferred
     };
-    if raw.first() == Some(&enclosing_quote) {
+    // What a substitution of an HTML template pastes here has to fit the quotes.
+    if raw.first() == Some(&enclosing_quote) || strings::contains(content, PLACEHOLDER_START) {
         return out.extend_from_slice(raw);
     }
     make_string(content, enclosing_quote, out);

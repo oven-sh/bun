@@ -1,3 +1,4 @@
+// Runs alone: it judges by a clock.
 // Runs `bun lint` on inputs that are large in one dimension. It must not overflow the stack or run out of memory, and
 // its run time must be linear in the input size. The inputs, and what each one used to cause, are in
 // oracle/robustness/cases.ts.

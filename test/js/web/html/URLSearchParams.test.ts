@@ -329,6 +329,9 @@ it("throws for a name or value that is too long to decode", () => {
   } finally {
     setSyntheticAllocationLimitForTesting(originalLimit);
   }
+  // The next setter tries again.
+  url.pathname = "/again";
+  expect([...params.keys()]).toEqual([long]);
 });
 
 it("throws when the pair list can't grow", async () => {

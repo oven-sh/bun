@@ -173,10 +173,10 @@ static JSArray* createConstants(VM& vm, JSGlobalObject* globalObject)
             structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, property.name), 0, offset);
         }
         constants.append(structure);
-        constants.append(jsString(vm, AtomString(shape.type).string()));
+        constants.append(jsString(vm, AtomString(shape.type).releaseImpl()));
     }
     for (auto word : words)
-        constants.append(jsString(vm, AtomString(word).string()));
+        constants.append(jsString(vm, AtomString(word).releaseImpl()));
     RELEASE_ASSERT(!constants.hasOverflowed());
     return constructArray(globalObject, globalObject->originalArrayStructureForIndexingType(ArrayWithContiguous), constants);
 }

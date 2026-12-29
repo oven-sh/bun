@@ -77,7 +77,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCurves, (JSC::JSGlobalObject * lexicalGlobalObject
     for (size_t i = 0; i < numCurves; i++) {
         const char* curveName = OBJ_nid2sn(curves[i].nid);
         auto curveWTFStr = WTF::String::fromUTF8(curveName);
-        JSString* curveStr = JSC::jsString(vm, curveWTFStr);
+        JSString* curveStr = JSC::jsString(vm, curveWTFStr.impl());
         result->putDirectIndex(lexicalGlobalObject, i, curveStr);
         RETURN_IF_EXCEPTION(scope, {});
     }
@@ -137,7 +137,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCiphers, (JSC::JSGlobalObject * lexicalGlobalObjec
     auto callback = [](const EVP_CIPHER* cipher, const char* name, const char* /*unused*/, void* arg) {
         auto* ctx = static_cast<CipherPushContext*>(arg);
         RETURN_IF_EXCEPTION(ctx->scope, );
-        auto cipherStr = JSC::jsString(ctx->vm, String::fromUTF8(name));
+        auto cipherStr = JSC::jsString(ctx->vm, String::fromUTF8(name).releaseImpl());
         ctx->array->putDirectIndex(ctx->globalObject, ctx->index++, cipherStr);
         RETURN_IF_EXCEPTION(ctx->scope, );
     };
@@ -331,8 +331,8 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCipherInfo, (JSC::JSGlobalObject * lexicalGlobalOb
 
     // Like Node's, it has no prototype and always has all six properties.
     JSObject* result = JSC::constructEmptyObject(vm, lexicalGlobalObject->nullPrototypeObjectStructure());
-    Bun::putDirectNamed(vm, result, "mode"_s, modeLabel.isEmpty() ? jsUndefined() : jsString(vm, String::fromUTF8(modeLabel)));
-    Bun::putDirectNamed(vm, result, "name"_s, jsString(vm, name.convertToASCIILowercase()));
+    Bun::putDirectNamed(vm, result, "mode"_s, modeLabel.isEmpty() ? jsUndefined() : jsString(vm, String::fromUTF8(modeLabel).releaseImpl()));
+    Bun::putDirectNamed(vm, result, "name"_s, jsString(vm, name.convertToASCIILowercase().releaseImpl()));
     Bun::putDirectNamed(vm, result, "nid"_s, jsNumber(cipher.getNid()));
     Bun::putDirectNamed(vm, result, "keyLength"_s, jsNumber(keyLength));
     // Stream ciphers do not have a meaningful block size

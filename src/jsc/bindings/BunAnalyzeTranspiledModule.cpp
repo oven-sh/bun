@@ -32,7 +32,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord);
 
 extern "C" const Identifier* JSC__VM__starPrivateName(VM& vm, bool isDefault)
 {
-    return isDefault ? &vm.propertyNames->starDefaultPrivateName : &vm.propertyNames->starNamespacePrivateName;
+    return isDefault ? &JSC::Identifiers::starDefaultPrivateName() : &JSC::Identifiers::starNamespacePrivateName();
 }
 
 extern "C" JSModuleRecord* zig__ModuleInfoDeserialized__toJSModuleRecord(JSGlobalObject* globalObject, VM& vm, JSModuleLoader*, const Identifier& module_key, const SourceCode& source_code, bun_ModuleInfoDeserialized* module_info);
@@ -185,7 +185,7 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespace(JSModuleRecord* modu
         .type = JSModuleRecord::ImportEntryType::Namespace,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
-        .importName = moduleRecord->vm().propertyNames->starNamespacePrivateName,
+        .importName = JSC::Identifiers::starNamespacePrivateName(),
         .localName = localName,
     });
 }
@@ -196,7 +196,7 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespaceDefer(JSModuleRecord*
         .phase = ModulePhase::Defer,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
-        .importName = moduleRecord->vm().propertyNames->starNamespacePrivateName,
+        .importName = JSC::Identifiers::starNamespacePrivateName(),
         .localName = localName,
     });
 }
@@ -208,7 +208,7 @@ extern "C" void JSC_JSModuleRecord__addImportEntrySource(JSModuleRecord* moduleR
         .phase = ModulePhase::Source,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
-        .importName = moduleRecord->vm().propertyNames->starSourcePrivateName,
+        .importName = JSC::Identifiers::starSourcePrivateName(),
         .localName = localName,
     });
 }
@@ -281,7 +281,7 @@ extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObj
         provider->m_moduleInfo = nullptr;
     }
     if (moduleRecord == nullptr) {
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, WTF::String::fromLatin1("parseFromSourceCode failed")))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, WTF::String::fromLatin1("parseFromSourceCode failed").impl()))));
     }
 
 #if BUN_DEBUG
@@ -320,7 +320,7 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     auto result = moduleAnalyzer.analyze(*moduleProgramNode);
     if (!result) {
         auto [errorType, message] = std::move(result.error());
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(createError(globalObject, errorType, message))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(createError(globalObject, errorType, message.impl()))));
     }
 
     JSModuleRecord* moduleRecord = result.value();
@@ -341,7 +341,7 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
             auto actualBytes = byteCast<char>(actualUTF8.span());
             zig__renderDiff(expectedBytes.data(), expectedBytes.size(), actualBytes.data(), actualBytes.size());
 
-            RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, WTF::String::fromLatin1("Imports different between parseFromSourceCode and fallbackParse")))));
+            RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, WTF::String::fromLatin1("Imports different between parseFromSourceCode and fallbackParse").impl()))));
         }
     }
 

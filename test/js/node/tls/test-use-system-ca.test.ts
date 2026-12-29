@@ -155,6 +155,19 @@ describe.skipIf(!isLinux)("tls.getCACertificates('system')", () => {
     );
   });
 
+  test("a UTF-8 byte order mark before a block is skipped", async () => {
+    const [ca1, ca2, ca3, ca4] = ["ca1", "ca2", "ca3", "ca4"].map(fixtureCert);
+    using dir = tempDir("system-ca-mark", {
+      "bundle.pem": "\uFEFF" + ca1 + "\uFEFF" + ca2,
+      certs: { "a.pem": ca3 + "\uFEFF" + ca4 },
+    });
+    const fingerprints = await systemFingerprints({
+      SSL_CERT_FILE: join(String(dir), "bundle.pem"),
+      SSL_CERT_DIR: join(String(dir), "certs"),
+    });
+    expect(fingerprints).toEqual([ca1, ca2, ca3, ca4].map(fingerprint));
+  });
+
   test("SSL_CERT_FILE can be a pipe", async () => {
     const ca1 = fixtureCert("ca1");
     const fingerprints = await systemFingerprints({ SSL_CERT_FILE: "/dev/stdin", SSL_CERT_DIR: "" }, new Blob([ca1]));
@@ -698,8 +711,7 @@ describe.concurrent("--use-openssl-ca", () => {
     expect(await run(cmd, env, join(String(dir), "project"))).toEqual({
       stdout: expect.any(String),
       stderr: expect.stringContaining(`error: ${expected} downloading package manifest ${name}`),
-      // `bun init` has written the project by then.
-      exitCode: cmd[0] === "init" ? 0 : 1,
+      exitCode: 1,
     });
   }
 

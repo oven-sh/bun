@@ -22,7 +22,7 @@ import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
 import { Queues } from "./queues";
 import { RUNTIME } from "./runtime";
-import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
+import { contains, HIDDEN, isFunction, isReserved, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -401,7 +401,7 @@ export function keyOf(v: Instr): Key | undefined {
 function textOf({ args }: Instr) {
   if (!args.every(v => !v.type.cls.length && constantOf(v.type))) return;
   const text = args.map(v => `${constantOf(v.type)!.value}`).join("");
-  if (text.length < 2000 && !isHidden(text)) return T.primitive(text);
+  if (text.length < 2000 && !isReserved(text)) return T.primitive(text);
 }
 
 /** Whether it calls a member of a built-in or spells the way to it, and so has no use for data under that name. */
@@ -803,6 +803,7 @@ export class Inference {
 
   typeOf(value: unknown, path?: string): Type {
     if (typeof value === "bigint" && !this.snapshot.mixed) throw new Error("unsupported: BigInt");
+    if (isReserved(value)) return STRING;
     const isReference = Object(value) === value || typeof value === "symbol" || typeof value === "bigint";
     return isReference ? instanceOf(this.classOf(value, path), value) : T.primitive(value);
   }
@@ -2303,7 +2304,7 @@ export class Inference {
     // These are most of a function.
     switch (i.op) {
       case "const":
-        return isNever(i.type) ? this.typeOf(i.x) : i.type;
+        return !isNever(i.type) ? i.type : typeof i.x === "string" ? T.primitive(i.x) : this.typeOf(i.x);
       case "param":
         return this.current.params[i.x] ? this.read(this.current.params[i.x]!) : UNDEFINED;
       case "pi":

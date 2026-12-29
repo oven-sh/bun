@@ -51,9 +51,11 @@ import {
   isClass,
   isFunction,
   isHoistedClass,
+  isReserved,
   keepFunctionsOf,
   originalNames,
   prefixOfName,
+  PRIVATE,
   privateMembers,
   resolve,
   says,
@@ -336,6 +338,7 @@ export const mentionsOf = (text: ProgramText, smallSource = ""): Record<string, 
 /** The closure that made an object. It is only stored if something asks for `.constructor`. */
 export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
+const standsForPrivate = (key: symbol) => Symbol.keyFor(key)?.startsWith(PRIVATE);
 
 /** Data of the host that is the same in every process. */
 const CONSTANTS =
@@ -650,7 +653,7 @@ function isInert(s: Node, done: Node[], mayChange: (base: Node) => boolean): boo
     if (isFunction(n) || (n.type === "Literal" && !n.regex)) return true;
     if (n.type === "MemberExpression")
       return n.object.name === "Symbol" && !n.object.v && !n.computed && n.property.name in Symbol;
-    if (!isClass(n)) return false;
+    if (!isClass(n) || n.body.body.some((m: Node) => isReserved(m.key?.name ?? m.key?.value))) return false;
     const base = n.superClass;
     if (base && base.type !== "Identifier") return false;
     if (base?.v && (base.v.reassigned || !declaredIn(base.v, done))) return false;
@@ -853,6 +856,7 @@ export class Snapshot {
     const preludeSource = (
       open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, top]) : read(...PRELUDE) + spelled
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
+    if (!runsNothing) this.#slots = new Set(preludeSource.match(new RegExp(HIDDEN + "\\w+", "g")));
     const prelude = load(preludeSource, true, open);
     this.runsScripts = runsScripts(source);
     this.seesGlobalObject =
@@ -1596,7 +1600,7 @@ export class Snapshot {
           privateFields.push((o: object, out: any) => read(o, (key: string, x: unknown) => (out[key + suffix] = x)));
         for (const home of [f, f.prototype])
           for (const key of Object.getOwnPropertySymbols(methods(home, env)))
-            if (isHidden(key.description ?? ""))
+            if (standsForPrivate(key))
               (members.set(key.description, Object.getOwnPropertyDescriptor(home, key)), delete home[key]);
       },
       __build_private: (id: number, isMarked: Function, slot: string) =>
@@ -1854,6 +1858,12 @@ export class Snapshot {
     const keys = Reflect.ownKeys(list);
     return keys.slice(0, keys.indexOf("length")).map(Number);
   }
+  /** Those that the prelude names, if any of the program has run. */
+  #slots?: Set<string>;
+  /** During the build, internal slots are properties like any other. */
+  #mayBeOfProgram(key: string) {
+    return this.#slots && (!this.#slots.has(key) || this.text.has(key));
+  }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
     if (out) return out;
@@ -1924,8 +1934,10 @@ export class Snapshot {
         if (key === "lastIndex" && types.isRegExp(o)) continue;
         // The build cannot delete it.
         if (key === "prototype" && this.closures.get(o)?.fn.prelude && !this.#needsPrototype(o)) continue;
-        const name = typeof key === "symbol" && isHidden(key.description ?? "") ? key.description! : key;
+        const name = typeof key === "symbol" && standsForPrivate(key) ? key.description! : key;
         const d = Object.getOwnPropertyDescriptor(source, key)!;
+        if (source === visible && isReserved(key) && this.#mayBeOfProgram(key as string))
+          this.refuse("a key made during the build that is like those of the compiler");
         // The stand-in for a global is made when it is first read.
         const isLazy =
           source === this.realm &&

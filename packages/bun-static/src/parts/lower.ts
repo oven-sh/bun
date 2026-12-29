@@ -1,6 +1,6 @@
 // Lowering for code that is compiled without the rest of the program. Whatever lies outside is a Link.
 
-import { isSymbolCall, OF_SYMBOL, SYMBOL_CALL } from "../constants";
+import { isSymbolCall, SYMBOL_CALL } from "../constants";
 import { RUNS_AGAIN } from "../loader";
 import {
   FRAME_KEYS,
@@ -26,6 +26,7 @@ import {
   HIDDEN,
   isFunction,
   needsCell,
+  OF_SYMBOL,
   says,
   symbolOfMethod,
   syncedImport,
@@ -337,8 +338,11 @@ export class PartLowering extends OpenLowering {
   word(n: number) {
     return this.emit("word", [], n);
   }
+  override slot(key: string) {
+    return (this.#names.set(this.nextReg, key), super.slot(key));
+  }
   override const(value: unknown): Reg {
-    if (typeof value === "string") this.#names.set(this.nextReg, value);
+    if (typeof value === "string") return super.const(value);
     if (value === globalThis && this.part.sealed) this.#builtins.set(this.nextReg, "globalThis");
     return this.emit("const", [], typeof value === "bigint" ? ofPrelude(value + "n") : (BUILTINS.get(value) ?? value));
   }

@@ -39,6 +39,7 @@ import {
 } from "./lir";
 import { bytesOf, lengthOf, load, native, place, store } from "./primitives";
 import { RUNTIME } from "./runtime";
+import { isReserved } from "./scope";
 import type { ProgramText } from "./text";
 
 interface Signature {
@@ -133,7 +134,8 @@ class Module {
         const length = this.#count();
         const name = this.bytes.toString("utf8", this.#at, (this.#at += length));
         const [what, index] = [this.#expect(0, 2, 3), this.#count()];
-        if (name === "__proto__" || name.includes("$") || (what === 3 && this.globals[index].kind !== "w")) refuse();
+        if (name === "__proto__" || name.includes("$") || isReserved(name)) refuse();
+        if (what === 3 && this.globals[index].kind !== "w") refuse();
         return this.exports.push({ name, what, index });
       }
       case 9: {

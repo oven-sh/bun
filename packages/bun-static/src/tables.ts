@@ -1,6 +1,6 @@
 // Literals of constants that are only ever looked into. Such a table is made once, during the build.
 
-import type { Node } from "./scope";
+import { isReserved, type Node } from "./scope";
 
 const MIN_ENTRIES = 5;
 const SEARCHES = /^(includes|indexOf|hasOwnProperty)$/;
@@ -10,6 +10,7 @@ const isConstant = (n?: Node) =>
     : n?.type === "Literal" && !n.regex && !n.bigint;
 const valueOf = (n: Node) => (n.argument ? -n.argument.value : n.value);
 const keyOf = ({ key }: Node) => key.name ?? key.value;
+const isOrdinary = (key: unknown) => key !== "__proto__" && !isReserved(key);
 
 function isLookedInto(use: Node) {
   const member = use.parent;
@@ -30,7 +31,7 @@ export function isTable(n: Node) {
   if (entries.length < MIN_ENTRIES || !n.parent) return false;
   if (
     !entries.every(e =>
-      n.elements ? isConstant(e) : e.key && !e.computed && isConstant(e.value) && keyOf(e) !== "__proto__",
+      n.elements ? isConstant(e) : e.key && !e.computed && isConstant(e.value) && isOrdinary(keyOf(e)),
     )
   )
     return false;

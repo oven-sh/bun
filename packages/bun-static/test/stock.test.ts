@@ -68,7 +68,6 @@ describe.concurrent.skipIf(!hasTier)("a stock of the prelude", () => {
 
   test.each([
     ["Bun.deepMatch;", [], [], "matchesPrivately"],
-    ["o.__slot_path;", [], [], "__slot_"],
     ["", ["node:net"], [], "node:net"],
     ["", ["node:_stream_wrap"], [], "node:_stream_wrap"],
     ["", [], ["stack"], "--without stack"],

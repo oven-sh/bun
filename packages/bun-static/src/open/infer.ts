@@ -139,7 +139,6 @@ export class OpenInference extends Inference {
         ),
       );
     if (!snapshot.parts) this.#mirrored = new Set(["fetch", ...MIRRORED().flatMap(([, keys]) => keys)]);
-    if (snapshot.text.has(HIDDEN)) throw new Error(`unsupported: a name that begins with ${HIDDEN}`);
     const add = (name: string, kind: Class["kind"], facts: Partial<Class> = {}) =>
       Object.assign(super.class(name, name, kind, null), { dynamic: true, definite: [], ordered: [] }, facts);
     const elements = new Slot();

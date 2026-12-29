@@ -230,7 +230,7 @@ export class OpenLowering extends Lowering {
           );
       });
       return void this.if(
-        this.emit("has", [this.receiver, this.const(HIDDEN + BRANDS[expected.name])], "own"),
+        this.emit("has", [this.receiver, this.slot(HIDDEN + BRANDS[expected.name])], "own"),
         undefined,
         otherwise,
       );
@@ -302,9 +302,9 @@ export class OpenLowering extends Lowering {
       this.end("ret", [this.helperWith("forward", [this.const(native), this.receiver], this.given)]);
       return this.const(undefined);
     }
-    if (name === "load") return this.emit("get", [this.expr(nodes[0]), this.const(HIDDEN + nodes[1].value)]);
+    if (name === "load") return this.emit("get", [this.expr(nodes[0]), this.slot(HIDDEN + nodes[1].value)]);
     if (name === "store" && nodes[1].value === "value")
-      return this.emit("set", [this.expr(nodes[0]), this.const(HIDDEN + "value"), this.expr(nodes[2])], "define");
+      return this.emit("set", [this.expr(nodes[0]), this.slot(HIDDEN + "value"), this.expr(nodes[2])], "define");
     if (name === "prototypeOf") return this.native("dyn_prototype", this.expr(nodes[0]));
     if (name === "isRegular") return this.emit(name, [this.expr(nodes[0])], nodes[1]?.value ?? "elements");
     if (name === "isUntouched") return this.emit("isRegular", [this.expr(nodes[0])], "everything");
@@ -838,7 +838,7 @@ export class OpenLowering extends Lowering {
     const start = () => (object ??= this.emit("object", values, { keys, open: true, room: n.properties.length }));
     if (home?.refs.length) this.initialize(home, start());
     for (const p of n.properties) {
-      const name = p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined;
+      const name = this.constantKey(p);
       if (p.type === "SpreadElement") this.copy(start(), this.expr(p.argument));
       else if (p.kind !== "init") this.#member(start(), p, this.#propertyKey(p), 0);
       else if (name === "__proto__" && !p.shorthand && !p.method)

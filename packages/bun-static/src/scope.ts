@@ -97,6 +97,10 @@ export function says({ body }: Node, directive: string) {
 export const startsSloppyEntry = (s: Node) => s.expression?.value === "use sloppy";
 export const needsCell = (v: Var) => v.captured && (v.reassigned || v.early) && !v.isSettled;
 export const HIDDEN = "__slot_";
+/** In front of a call in the system library, it makes the key of that symbol. See constants.ts. */
+export const OF_SYMBOL = `/*${HIDDEN}*/`;
+/** As a constant, it would be one of those keys. So a program's string of that kind never is one. */
+export const isReserved = (x: unknown) => typeof x === "string" && (x.startsWith(HIDDEN) || x.startsWith(OF_SYMBOL));
 /** The first name of the statement that lists such variables. */
 export const UNDECLARED = "__undeclared";
 

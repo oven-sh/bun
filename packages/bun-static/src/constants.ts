@@ -1,12 +1,11 @@
 // Node's modules keep their state under symbols and in bits. Both are constants of the system library, also in a module that imports them.
 
-import { HIDDEN, type Node, type Var } from "./scope";
+import { OF_SYMBOL, type Node, type Var } from "./scope";
 
 /** Calls that always give the same symbol. The build makes it. A second argument of "Symbol" says where it is declared. */
 export const SYMBOL_CALL = /\b(?:Symbol\.for\(|(?:Symbol|__annotations\.symbol)\("(?!events")[^"\\]*", )"[^"\\]*"\)/g;
-/** In front of such a call, it makes the key of that symbol, which no program can spell. */
-export const OF_SYMBOL = `/*${HIDDEN}*/`;
-export const isOfSymbol = (key: unknown) => typeof key === "string" && key.startsWith(OF_SYMBOL);
+export const isOfSymbol = (key: unknown) =>
+  typeof key === "string" && key.startsWith(OF_SYMBOL) && isSymbolCall(key.slice(OF_SYMBOL.length));
 const WHOLE_CALL = new RegExp(`^${SYMBOL_CALL.source}(?![^])`);
 export const isSymbolCall = (text: string) => WHOLE_CALL.test(text);
 

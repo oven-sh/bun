@@ -96,7 +96,8 @@ struct Twins {
     Natives::Memory::sharedBytes -= done;
     // Without mappings to spare, it never gets them back.
     if (done < size) text.impl()->ref();
-    else if (text.impl()->isExternal() || text.impl()->isSubString() || text.impl()->isAtom()) spent.append(WTF::move(text));
+    // In malloc, this thread may have a lock of the table of atoms. Another owner may yet make it one and let go of it, on any thread.
+    else if ((is_in_malloc && !text.impl()->hasOneRef()) || text.impl()->isExternal() || text.impl()->isSubString() || text.impl()->isAtom()) spent.append(WTF::move(text));
   }
 };
 RARE void free_spent_texts(void) { std::exchange(twins->spent, {}); }

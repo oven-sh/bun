@@ -49,6 +49,22 @@ function waves() {
   }
   return kept.every(text => text === letters.toString("latin1", 0, text.length)) ? peak() : NaN;
 }
+/** Below a past peak, collections are far apart. The first that finds many such cells has to start the spans. */
+function trough() {
+  const add = (count, size) => {
+    for (let n = 0; n < count; n++) kept.push(letters.toString("latin1", 0, size));
+  };
+  const discard = count => {
+    for (let n = 0; n < count; n++) (add(1, 1000), kept.pop());
+  };
+  (add(1e5, 1000), (kept.length = 0), discard(2e4));
+  (add(4000, 4100), discard(75000), add(26000, 4100));
+  return peak();
+}
 const name = process.argv[2];
-const result = name === "appends" ? appends() : name === "blanks" ? blanks() : name === "names" ? names() : waves();
+function measure() {
+  if (name === "trough") return trough();
+  return name === "appends" ? appends() : name === "blanks" ? blanks() : name === "names" ? names() : waves();
+}
+const result = measure();
 console.log(result, kept[name.length].length);

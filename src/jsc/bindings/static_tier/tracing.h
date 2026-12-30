@@ -1566,10 +1566,7 @@ static Usage sweep_pages(Marker& m) {
       IS_BULK(head) ? marked_bulk += size : (usage.used += size, usage.live += size);
       continue;
     }
-    if (UNLIKELY(page.size >= MIN_MEDIUM)) {
-      if (is_span(page)) { n = sweep_span(m, n, of_spans); continue; }
-      medium_pages += !!page.used;
-    }
+    if (UNLIKELY(is_span(page))) { n = sweep_span(m, n, of_spans); continue; }
     u32 swept = std::exchange(SWEPT(page), 0);
     if (swept || page.has_young || !m.is_young()) {
       if (has_finished || STRESSING) each_cell(n, [&](P p, B is_live) { if (!is_live) memset(p, has_finished ? 0 : 0xdb, page.size), HEADER(p) = 0; });
@@ -1579,6 +1576,7 @@ static Usage sweep_pages(Marker& m) {
     }
     if (!page.used && n != home_pages[page.bin]) { free_pages(n, 1); continue; }
     usage.live += page.used * page.size, usage.used += PAGE;
+    if (UNLIKELY(page.size >= MIN_MEDIUM)) medium_pages++;
     if (HAS_PARTS) pages_in_bin[page.bin]++;
     if (page.used * page.size <= PAGE - (fills_all ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }

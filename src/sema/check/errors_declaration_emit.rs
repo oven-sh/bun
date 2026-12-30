@@ -44,7 +44,10 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
+pub(super) use publish::Published;
+pub use publish::{
+    DeclaredImport, Dependency, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -399,7 +402,7 @@ pub(super) fn comments_text(text: &[u8], comments: Vec<(usize, usize)>, indent: 
 }
 
 /// `shouldWriteComment`, under `OnlyPrintJSDocStyle`: `isJSDocLikeText`, `IsPinnedComment`.
-fn should_write_comment(comment: &[u8]) -> bool {
+pub fn should_write_comment(comment: &[u8]) -> bool {
     comment.starts_with(b"/*") && comment.len() >= 5 && comment[2] == b'*' && comment[3] != b'/'
         || is_pinned_comment(comment)
 }

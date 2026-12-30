@@ -24,6 +24,8 @@ pub struct BuildFiles {
     pub packages: Vec<Vec<u8>>,
     /// `--dts` or `--library`
     pub publishes_types: bool,
+    /// `--packages=external`: no package is bundled, whatever is imported from it.
+    pub are_packages_external: bool,
 }
 
 /// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the

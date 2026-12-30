@@ -590,8 +590,14 @@ test.concurrent.each(["esm", "cjs"])(
     using dir = tempDir("library-ways", ways);
     const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
     const built = await bun(library, "build", "--library", `--format=${format}`, "src/index.ts", "src/self.ts");
-    expect({ errors: built.stderr.match(/^error.*$/gm), exitCode: built.exitCode }).toEqual({
+    expect({
+      errors: built.stderr.match(/^error.*$/gm),
+      // Only the types of `listed` are imported, and it is a devDependency. The app below installs it.
+      unlisted: built.stderr.match(/^warn: .* is not in "dependencies".*$/gm),
+      exitCode: built.exitCode,
+    }).toEqual({
       errors: null,
+      unlisted: [`warn: "listed" is not in "dependencies", so your users get "any" for it`],
       exitCode: 0,
     });
     expect(await typeProblems(await pack(String(dir), join(library, "dist")))).toEqual([]);

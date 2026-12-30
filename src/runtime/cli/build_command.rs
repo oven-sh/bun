@@ -261,6 +261,7 @@ impl BuildCommand {
                     (are_packages_external || options::is_marked_external(external, it))
                         .then_some(bun_sema::check::Linkage::External)
                 },
+                are_packages_external,
                 declared_exports: &mut Vec::new(),
             };
             if !type_check(checked, log) {

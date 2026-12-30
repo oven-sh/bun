@@ -8,15 +8,18 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal, Untyped, names_declared_by};
+use bun_sema::check::{
+    Checker, DeclaredImport, Dependency, Linkage, NamedGlobal, Untyped, names_declared_by,
+    should_write_comment,
+};
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
-    Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
+    SpecifierUse, Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::{
-    SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
+    SummaryOptions, is_relative, join, parent_directory, remove_file_extension, split_package_name,
 };
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
@@ -30,12 +33,20 @@ pub enum Target {
     Source(Vec<u8>),
     /// The build writes a declaration file for it ([`describe`]) as if there were a file at this path.
     Described(Vec<u8>, Described),
-    /// A package. `Some`: the specifier only resolves inside this project, and this name resolves anywhere.
-    Package(Option<Vec<u8>>),
+    /// A package. `Some` name: the specifier only resolves inside this project, and this name resolves anywhere.
+    Package(Option<Vec<u8>>, Option<Unlisted>),
     /// Nothing that has types: why, and where the source has the specifier.
     Unresolved(Untyped, Option<Location>),
     /// The same, but the declaration file allows for it.
     Optional,
+}
+
+/// [`Dependency::Unlisted`]
+pub struct Unlisted {
+    pub has_types_package: bool,
+    pub is_inferred: bool,
+    /// Where the source has the specifier, or only its file.
+    pub location: Option<Location>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +211,16 @@ impl Import {
     pub fn source(&self) -> Option<&[u8]> {
         match &self.target {
             Target::Source(source) | Target::Described(source, _) => Some(source),
-            Target::Package(_) | Target::Unresolved(..) | Target::Optional => None,
+            Target::Package(..) | Target::Unresolved(..) | Target::Optional => None,
+        }
+    }
+
+    /// `Some` if it stays, and names a package that those who install this one don't get: the name, if it isn't
+    /// the specifier.
+    pub fn unlisted(&self) -> Option<(Option<&[u8]>, &Unlisted)> {
+        match (&self.target, &self.holder) {
+            (Target::Package(name, Some(unlisted)), None) => Some((name.as_deref(), unlisted)),
+            _ => None,
         }
     }
 
@@ -401,7 +421,7 @@ fn resolve_imports_in(
         let keeps_its_name = is_in_block
             && !matches!(
                 declared,
-                DeclaredImport::Unresolved | DeclaredImport::Package(_)
+                DeclaredImport::Unresolved | DeclaredImport::Package(..)
             );
         let imports_at_top = at_top.filter(|_| kind == SpecifierKind::Import);
         let invalid_star = imports_at_top.and_then(|it| match parsed[it].kind {
@@ -426,8 +446,17 @@ fn resolve_imports_in(
             None if binding.is_some_and(|it| exports_all(parsed[it].kind)) => Lost::Exports,
             None => Lost::Types,
         };
+        let mut located = |lost: &Lost| {
+            let location = locations.entry((specifier.to_vec(), discriminant(lost)));
+            let location = location.or_insert_with(|| {
+                let names = binding.map(|it| names_declared_by(&parsed, it));
+                let name = names.and_then(|it| Some(atoms.bytes(it.first()?.0)));
+                locate(checker, (file, &of_source), specifier, (lost, name))
+            });
+            location.clone()
+        };
         let target = match target_of(checker, (file, specifier, &attributes), declared) {
-            _ if keeps_its_name => Target::Package(None),
+            _ if keeps_its_name => Target::Package(None, None),
             _ if is_optional => Target::Optional,
             Target::Unresolved(..) if has_to_stay => Target::Source(
                 described
@@ -435,13 +464,27 @@ fn resolve_imports_in(
                     .to_vec(),
             ),
             Target::Unresolved(why, _) if holder.is_none() => {
-                let location = locations.entry((specifier.to_vec(), discriminant(&lost)));
-                let location = location.or_insert_with(|| {
-                    let names = binding.map(|it| names_declared_by(&parsed, it));
-                    let name = names.and_then(|it| Some(atoms.bytes(it.first()?.0)));
-                    locate(checker, (file, &of_source), specifier, (&lost, name))
+                Target::Unresolved(why, located(&lost))
+            }
+            Target::Package(name, Some(unlisted)) => {
+                // The user can accept it like an error of the file. No comment can be above a type that is inferred,
+                // so one above an import of the package in the source is for that too.
+                let package = split_package_name(name.as_deref().unwrap_or(specifier)).0;
+                let is_accepted_above = |it: &SpecifierUse| {
+                    split_package_name(checker.p.files.atoms.bytes(it.spec)).0 == package
+                        && is_statement_under_directive(it.pos, source, &of_source)
+                };
+                let is_accepted = holder.is_some()
+                    || is_in_block
+                    || is_unchecked
+                    || is_under_directive(start, (&parsed, text))
+                    || may_be_missing(&parsed, start, at_top)
+                    || unlisted.is_inferred && source.specifier_uses.iter().any(is_accepted_above);
+                let unlisted = (!is_accepted).then(|| Unlisted {
+                    location: located(&lost),
+                    ..unlisted
                 });
-                Target::Unresolved(why, location.clone())
+                Target::Package(name, unlisted)
             }
             target => target,
         };
@@ -501,7 +544,7 @@ fn resolve_re_export<'p>(
     let of_file = resolve(&[]);
     let own = match (Loader::of_specifier(specifier), &of_file) {
         (_, DeclaredImport::Json(_)) => Loader::Json,
-        (None, DeclaredImport::File(_) | DeclaredImport::Package(_)) => Loader::Js,
+        (None, DeclaredImport::File(_) | DeclaredImport::Package(..)) => Loader::Js,
         (own, _) => own.unwrap_or(Loader::File),
     };
     let loader = loader_named_by(attributes)
@@ -547,6 +590,28 @@ fn is_under_directive(pos: u32, (parsed, text): (&File<'_>, &[u8])) -> bool {
         let mut code = lines.filter(|it| !it.is_empty() && !it.starts_with(b"//"));
         code.nth(1).is_none()
     })
+}
+
+/// True if the statement of `source` that has `pos` is under a directive in a comment that the declaration file keeps
+/// above what it declares: `/** */` or `/*! */`. `statements`: those of `source`, in order.
+fn is_statement_under_directive(pos: u32, source: &File<'_>, statements: &[StmtId]) -> bool {
+    let started = &statements[..statements.partition_point(|&it| source[it].start <= pos)];
+    let holder = started.last().filter(|&&it| pos < source[it].loc.end);
+    let start = holder.map_or(pos, |&it| source[it].start);
+    let directive = source.comment_directives.iter().rfind(|it| it.end <= start);
+    // The end of a directive is the end of its comment.
+    let is_kept = directive.is_some_and(|it| {
+        let at = source
+            .comments
+            .partition_point(|comment| comment.end < it.end);
+        let comment = source
+            .comments
+            .get(at)
+            .filter(|comment| comment.end == it.end);
+        let text = comment.and_then(|it| source.text.get(it.pos as usize..it.end as usize));
+        text.is_some_and(should_write_comment)
+    });
+    is_kept && is_under_directive(start, (source, &source.text))
 }
 
 /// The attributes after `end`, except for `resolution-mode`, and [`Import::end_of_attributes`].
@@ -673,7 +738,21 @@ fn target_of(
             let source = join(parent_directory(checker.file_path(module.file)), &name);
             Target::Described(source, Described::Ambient(module))
         }
-        DeclaredImport::Package(name) => Target::Package(name),
+        DeclaredImport::Package(name, Dependency::Assumed) => Target::Package(name, None),
+        DeclaredImport::Package(
+            name,
+            Dependency::Unlisted {
+                has_types_package,
+                is_inferred,
+            },
+        ) => {
+            let unlisted = Unlisted {
+                has_types_package,
+                is_inferred,
+                location: None,
+            };
+            Target::Package(name, Some(unlisted))
+        }
         DeclaredImport::Unresolved => match loads_data(attributes) {
             true => Target::Unresolved(Untyped::Loaded, None),
             false => Target::Unresolved(checker.why_untyped(file, specifier), None),
@@ -977,7 +1056,11 @@ mod tests {
         Import {
             end,
             holder: statement.map(|it| (it, Replacement::Nothing)),
-            ..Import::added(start as usize, ImportKind::Other, Target::Package(None))
+            ..Import::added(
+                start as usize,
+                ImportKind::Other,
+                Target::Package(None, None),
+            )
         }
     }
 

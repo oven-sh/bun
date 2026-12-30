@@ -1736,6 +1736,10 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let certificate = heap.try_import_certificate(self.input.counted()?)?;
                 self.pooled_since_14(certificate.ok_or(Failure::Invalid)?)
             }
+            tag::DECIMAL => {
+                let decimal = heap.try_create_cloned_decimal(self.input.counted()?);
+                self.pooled(decimal.ok_or(Failure::Invalid)?)
+            }
             _ => return Err(Failure::Invalid),
         })
     }

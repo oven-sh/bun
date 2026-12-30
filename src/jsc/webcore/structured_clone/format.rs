@@ -80,6 +80,8 @@ pub(super) mod tag {
     pub(in super::super) const DOM_EXCEPTION: u8 = 51;
     pub(in super::super) const RESIZABLE_BUFFER: u8 = 54;
     pub(in super::super) const ERROR: u8 = 55;
+    /// `length:u32 u8*`
+    pub(in super::super) const DECIMAL: u8 = 249;
     pub(in super::super) const KEY_OBJECT: u8 = 252;
     pub(in super::super) const CERTIFICATE: u8 = 253;
     pub(in super::super) const BLOB: u8 = 254;

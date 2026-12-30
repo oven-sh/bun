@@ -215,6 +215,8 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
                 host.case_sensitivity() == CaseSensitivity::Sensitive,
             ),
             DecimalOptions::of_process().has_literals(),
+            DecimalOptions::of_process().has_literals()
+                && DecimalOptions::of_process().has_operators(),
             (
                 options.is_build,
                 options.is_only_checked,

@@ -1,3 +1,4 @@
+use bun_core::decimal_options::DecimalOptions;
 use bun_lint::prelude::*;
 
 /// Disallow shorthand type conversions.
@@ -231,7 +232,12 @@ impl NoImplicitCoercion {
                     && !is_numeric(inner)
                     && !ast_utils::is_decimal_literal(e)
                 {
-                    report(e, &call_of("Number", inner), Remedy::Suggestion, cx);
+                    // With operators, `- -a` leaves a Decimal as it is.
+                    let remedy = match DecimalOptions::of_process().has_operators() {
+                        true => Remedy::Nothing,
+                        false => Remedy::Suggestion,
+                    };
+                    report(e, &call_of("Number", inner), remedy, cx);
                 }
             }
             _ => {}

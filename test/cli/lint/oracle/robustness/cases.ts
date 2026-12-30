@@ -729,6 +729,91 @@ export {};
     ];
   })(),
 
+  // ── infinite types: the rule followed one until the stack was full, or forever, which took gigabytes of memory ──
+  ...(
+    [
+      [
+        "a tuple",
+        "type A<O = {}> = readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "a conditional type",
+        "type A<O = {}> = O extends string ? 0 : readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "two tuples with a class",
+        "class Point { x = 0 }\ntype S<O = {}> = readonly [Point, S<{ a: O }>];\ntype T<O = {}> = readonly [Point, T<[O]>];\n" +
+          "declare const s: S<1>;\nexport const t: T<1> = s as never as S<1>;\n",
+        0,
+      ],
+      // Only the place that expects the infinite type is given up.
+      [
+        "an index signature, next to a finite type",
+        "class Point { x = 0 }\ninterface Nest<T> { [key: string]: Nest<T[]> | Point }\ndeclare const plain: { x: number };\n" +
+          "declare const nest: Nest<number>;\nexport const a: Nest<string> = nest as never as Nest<number>;\nexport const b: Point = plain;\n",
+        1,
+      ],
+    ] as const
+  ).map(([type, text, reports]): Case => ({
+    name: `no-unsafe-class-instance-assignment with an infinite type: ${type}`,
+    file: "a.ts",
+    text: () => text,
+    rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+    args: typed,
+    compilerOptions: { strict: true },
+    reports: reports ? { "@typescript-eslint/no-unsafe-class-instance-assignment": reports } : {},
+    exitCode: reports,
+  })),
+
+  // ── quadratic time per place ── Two unions were compared member by member with the type checker, again at every
+  // place that had the same two. The nodes of a syntax tree are such a union, and they're passed around everywhere.
+  // `SyntaxNode` and not `Node`: in a file that's a script, that name is the interface of the DOM.
+  ...(() => {
+    const nodes = (count: number) =>
+      "class Base { start = 0; end = 0; parent?: Base; }\n" +
+      seq(count, i => `class N${i} extends Base { children: Base[] = []; }\n`) +
+      `type SyntaxNode = ${seq(count, i => `N${i}`, " | ")};\n`;
+    const about = {
+      file: "a.ts",
+      rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+      args: typed,
+      compilerOptions: { strict: true },
+      reports: {},
+      exitCode: 0,
+    };
+    return [
+      // No member of what's passed is a member of what's expected, so each is compared. The result is kept for the
+      // other places.
+      {
+        ...about,
+        name: "no-unsafe-class-instance-assignment with a union of 200 subclasses that's passed on 6,000 times",
+        text: () =>
+          nodes(200) +
+          seq(200, i => `class M${i} extends N${i} {}\n`) +
+          `declare const node: ${seq(200, i => `M${i}`, " | ")};\ndeclare function visit(node: SyntaxNode): void;\n` +
+          rep("visit(node);\n", 6_000),
+      },
+      // Each place expects another union, so no result is kept. Every member of what's passed is a member of what's
+      // expected, which takes no question to the type checker.
+      {
+        ...about,
+        name: "no-unsafe-class-instance-assignment with a union of 400 classes that's passed on to 2,000 wider unions",
+        text: () =>
+          nodes(400) +
+          "declare const node: SyntaxNode;\n" +
+          seq(
+            2_000,
+            i =>
+              `class E${i} extends Base { children: Base[] = []; }\n` +
+              `declare function visit${i}(node: SyntaxNode | E${i}): void;\nvisit${i}(node);\n`,
+          ),
+        isHeavy: true,
+      },
+    ] satisfies Case[];
+  })(),
+
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {
     name: "3,000 nested generic calls: reports the promise, or warns that the type checker ran out of stack",

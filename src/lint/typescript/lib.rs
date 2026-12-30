@@ -87,6 +87,7 @@ bun_lint::rules! {
     no_unsafe_argument::NoUnsafeArgument,
     no_unsafe_assignment::NoUnsafeAssignment,
     no_unsafe_call::NoUnsafeCall,
+    no_unsafe_class_instance_assignment::NoUnsafeClassInstanceAssignment,
     no_unsafe_declaration_merging::NoUnsafeDeclarationMerging,
     no_unsafe_enum_assignment::NoUnsafeEnumAssignment,
     no_unsafe_enum_comparison::NoUnsafeEnumComparison,

@@ -772,7 +772,7 @@ impl Reader<'_> {
         let mut extensions: Vec<Json> = Vec::new();
         for element in extends {
             match element {
-                Json::String(name) => match presets::find(name) {
+                Json::String(name) => match presets::find(name, self.registry) {
                     Some(preset) => extensions.extend(preset),
                     None => {
                         return Err(ConfigError::new(&[

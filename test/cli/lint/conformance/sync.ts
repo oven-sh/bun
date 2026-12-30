@@ -6,7 +6,8 @@
 //   bun test/cli/lint/conformance/sync.ts --more <name> <directory>   # replaces `more/<name>/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --oxlint <directory>        # replaces `oxlint/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --plugin <name> <fixtures>  # replaces `<name>/` with `<fixtures>/<name>/<rule>.json`
-//   bun test/cli/lint/conformance/sync.ts --file <path in the bundle> <file>   # replaces that one file with `<file>`
+//   bun test/cli/lint/conformance/sync.ts --file <path in the bundle> <file>   # replaces that one file with `<file>`,
+//                                                                              # or adds it to a directory of the bundle
 //   bun test/cli/lint/conformance/sync.ts --extract <part of a path, or ""> <directory>
 //
 // Each of the first five leaves the rest of the bundle untouched.
@@ -123,7 +124,10 @@ if (first === "--extract" && rest.length === 2) {
 } else if (first === "--file" && rest.length === 2) {
   const [path, file] = rest;
   const files = kept(() => true);
-  if (!files.has(path)) throw new Error(`${path} is not in the bundle`);
+  // A new file has to be a rule's fixture in a directory that the bundle already has.
+  const siblings = `${dirname(path)}/`;
+  if (!files.has(path) && !(path.endsWith(".json") && [...files.keys()].some(it => it.startsWith(siblings))))
+    throw new Error(`${path} is not in the bundle, and neither is its directory`);
   const found = new Map<string, Uint8Array>([[path, readFileSync(file)]]);
   clean(found, [dirname(resolve(file)), ...SOURCES.flatMap(it => process.env[it[1]] ?? [])]);
   files.set(path, found.get(path)!);

@@ -170,7 +170,7 @@ const enum SQLCommand {
 }
 
 // Both are anchored and skip leading comments. Every character has one way to match, so a miss costs one pass.
-const transactionStart = /^\s*(?:(?:--[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)\s*)*(?:begin|start\s+transaction)\b/i;
+const transactionStart = /^[\s;]*(?:(?:--[^\n]*\n|#[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)[\s;]*)*(?:begin|start\s+transaction)\b/i;
 function isUnsafeTransactionStart(sql: string): boolean {
   return transactionStart.test(sql);
 }

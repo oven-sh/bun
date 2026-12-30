@@ -291,6 +291,56 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(40);
   });
 
+  describe("takes turns with the Threads that an event starts after its 16th", () => {
+    const answer = `new Thread(() => Atomics.load(state, "started")).asyncJoin()`;
+    const answers = (length: number) =>
+      `await Bun.sleep(1); const answers = Array.from({ length: ${length} }, () => ${answer});`;
+
+    test.concurrent.each([
+      ["one", answers(17)],
+      ["more than are ahead", answers(500)],
+      [
+        "between two busy events",
+        `await Bun.sleep(1); start(400, 3); ${answers(20)} await Bun.sleep(1); start(400, 3);`,
+      ],
+      [
+        "if too many are urgent",
+        `const answers = [];
+        for (let i = 0; i < 12; i++) await Bun.sleep(1), answers.push(...Array.from({ length: 40 }, () => ${answer}));`,
+      ],
+      [
+        "over many turns",
+        `await fetch(url); const answers = [];
+        for (; answers.length < 20; await (answers.length === 17 ? Bun.sleep(1) : new Promise(setImmediate)))
+          answers.push(${answer});`,
+      ],
+    ])("%s", async (_, event) => {
+      const source = `const url = serve(); start(400, 3); ${afterStarts(3)} ${event}
+        exitWith(Math.max(...(await Promise.all(answers))));`;
+      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(300);
+    });
+
+    test("and gets half of the time if those take longer", async () => {
+      const source = `const first = start(100, 1); ${afterStarts(3)}
+        await Bun.sleep(1);
+        start(16, 0), start(400, 10);
+        await first;
+        exitWith(Atomics.load(state, "started") - 116);`;
+      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(40);
+    });
+
+    test("and few of those start if they block until it is done", async () => {
+      const source = `const first = start(100, 1), gate = { waiting: 0, isOpen: 0 }; ${afterStarts(3)}
+        await Bun.sleep(1);
+        start(16, 0);
+        for (let i = 0; i < 100; i++)
+          new Thread(() => Atomics.load(state, "started") < 100 && (Atomics.add(gate, "waiting", 1), Atomics.wait(gate, "isOpen", 0)));
+        await first;
+        exitWith(Atomics.load(gate, "waiting"));`;
+      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(15);
+    });
+  });
+
   test("comes down to one VM once a timer has started all of it", async () => {
     const source = `let inFlight = 0, ended = 0, alone = 0;
       for (; alone < 6 && ended < 80; await Bun.sleep(1))

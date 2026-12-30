@@ -102,7 +102,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
 
   // In each of these callbacks, a thread joins another that calls fetch().
   const whole = { "more chunks": "whole", "the last chunk": "whole", "a flood": "whole" };
-  const streamed = { ...whole, "a chunk for each call, until the event loop turns": "whole" };
+  const streamed = { ...whole, "a chunk for each call, one in each turn of the event loop": "whole" };
   describe.each(
     Object.entries({
       "the first pull": { ...whole, "a reset": "ECONNRESET", "an abort": "AbortError", "a redirect": "control" },
@@ -157,6 +157,13 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       // On Windows, --hot warns about a file outside the working directory.
       const options = { cmd, cwd: import.meta.dir, env: { ...envWithoutMode, ...variables } };
       expect(await run("development mode", options)).toEqual(success([it, it]));
+    });
+
+    test("under --hot downloads go on after an uncaught error", async () => {
+      const scenario = "downloads after an uncaught error";
+      const options = { cmd: [bunExe(), "--hot", ...command.slice(1), scenario], cwd: import.meta.dir };
+      const stderr = expect.stringContaining("uncaught");
+      expect(await run(scenario, options)).toEqual({ stdout: "whole\nwhole\n", stderr, exitCode: 0 });
     });
   }
 

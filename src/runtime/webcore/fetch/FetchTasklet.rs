@@ -190,9 +190,9 @@ impl Drop for TakenProgress<'_> {
         }
         drop(shared);
         if let Some(update) = taken.js_ref.take() {
-            // Not `enqueue_task`, with which a fast peer would keep timers and I/O from running.
-            let update = ConcurrentTask::create::<FetchTasklet>(update);
-            VirtualMachine::get().ticket().post(update);
+            // A fast peer always has more, so timers and I/O go first.
+            let update = Task::new::<FetchTasklet>(update);
+            (VirtualMachine::get().event_loop()).enqueue_task_after_yield(update);
         }
     }
 }

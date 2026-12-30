@@ -200,13 +200,13 @@ impl S3HttpDownloadStreamingTask {
             return;
         }
 
-        let update = self.into_concurrent_task();
         let mut progress = this.progress.lock();
         if progress.is_done || !progress.body.list.is_empty() {
             drop(progress);
-            VirtualMachine::get().ticket().post(update);
+            // A fast peer always has more, so timers and I/O go first.
+            (VirtualMachine::get().event_loop()).enqueue_task_after_yield(Task::new::<Self>(self));
         } else {
-            progress.update = Some(update);
+            progress.update = Some(self.into_concurrent_task());
         }
     }
 

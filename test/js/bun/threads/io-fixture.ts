@@ -856,10 +856,14 @@ const eventsOfTransfer: Record<string, (it: Transfer) => unknown> = {
     if (state.sent >= FLOOD_LIMIT) fail("no backpressure");
     tell("last");
   },
-  "a chunk for each call, until the event loop turns"(it) {
-    it.onLaterElement = () => (it.ids.length < 100 ? it.tell("chunk") : fail("the event loop does not turn"));
-    setImmediate(() => ((it.onLaterElement = undefined), it.tell("last")));
-    it.tell("chunk");
+  "a chunk for each call, one in each turn of the event loop"(it) {
+    let callsInTurn = 0;
+    it.onLaterElement = () => {
+      if (!callsInTurn++)
+        setImmediate(() => (callsInTurn > 1 ? fail(`${callsInTurn} calls in a turn`) : (callsInTurn = 0)));
+      if (it.ids.length <= 12) it.tell(it.ids.length < 12 ? "chunk" : "last");
+    };
+    it.onLaterElement();
   },
 };
 
@@ -922,6 +926,14 @@ scenarios["unread body"] = async () => {
   await stop();
   return [isCounted, text.replaceAll(filler, "")];
 };
+
+scenarios["downloads after an uncaught error"] = () =>
+  void setImmediate(async () => {
+    reportError("uncaught");
+    for (const place of ["a handler of the body", "a handler of an S3 download"])
+      console.log(await transfer(place, eventsOfTransfer["the last chunk"]));
+    process.exit(0);
+  });
 
 const result = await scenarios[process.argv[2]]();
 if (result !== undefined) console.log(JSON.stringify(result));

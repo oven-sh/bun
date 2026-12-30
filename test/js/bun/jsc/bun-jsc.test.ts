@@ -179,6 +179,19 @@ describe("bun:jsc", () => {
     expect(deserialize(deserialize(nested))).toStrictEqual({ a: 1 });
   });
 
+  it.each([40, 256, 257, 5000])("serialize writes a 16-bit string of %d Latin-1 characters as Latin-1", length => {
+    const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+    const start = Buffer.alloc(length - 1, "w").toString("latin1");
+
+    const latin1 = start + "\u00ff";
+    expect(jscDescribe(wide(latin1))).toContain("8Bit:(0)");
+    expect(Buffer.from(serialize(wide(latin1))).includes(latin1, "latin1")).toBe(true);
+    expect(deserialize(serialize(wide(latin1)))).toBe(latin1);
+
+    const notLatin1 = start + "\u0100";
+    expect(deserialize(serialize(wide(notLatin1)))).toBe(notLatin1);
+  });
+
   it("serialize GC test", () => {
     for (let i = 0; i < 1000; i++) {
       serialize({ a: 1 });

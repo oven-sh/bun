@@ -639,6 +639,17 @@ impl Writer {
         }
     }
 
+    /// The first `N` bytes of `header`, and the low byte of each of `units`.
+    #[inline]
+    pub(super) fn narrowed_with_header<const N: usize>(&mut self, header: u64, units: &[u16]) {
+        self.number(header, N);
+        let mut bytes = [0; 256];
+        for chunk in units.chunks(bytes.len()) {
+            bun_core::strings::copy_u16_into_u8(&mut bytes, chunk);
+            self.slice(&bytes[..chunk.len()]);
+        }
+    }
+
     #[inline]
     pub(super) fn slice(&mut self, bytes: &[u8]) {
         let start = self.len();
@@ -730,7 +741,7 @@ impl Writer {
 #[inline]
 pub(super) fn text_header(text: Text<'_>) -> u32 {
     let byte_length = text.bytes.len();
-    // No string is longer than `i32::MAX` characters, and none whose length looks like a marker fits.
+    // No string is longer than `i32::MAX` characters. The reader takes no header that is not `is_inline`.
     match text.encoding {
         TextEncoding::Latin1 => byte_length as u32 | IS_8BIT,
         TextEncoding::Utf16 => (byte_length / 2) as u32,

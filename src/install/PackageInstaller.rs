@@ -2190,7 +2190,7 @@ impl PackageInstaller<'_> {
             if resolution.tag == resolution::Tag::Folder
                 && matches!(install_result, package_install::InstallResult::Success)
                 && installer.cache_dir == Fd::cwd()
-                && manager.lockfile.is_trusted_folder_dependency(dependency_id)
+                && !manager.lockfile.is_folder_inside_declarer(dependency_id)
                 && let Ok(dest) = destination_dir.open_at(installer.destination_dir_subpath)
             {
                 for text in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {

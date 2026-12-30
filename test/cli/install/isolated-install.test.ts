@@ -1472,6 +1472,34 @@ describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a fi
     expect(readlinkSync(join(packageDir, "node_modules", "lib", "alias.js"))).toBe("\\named.js");
   });
 
+  // The project names the folder of a rule, whether the rule is for every package or for one. file-dep@1.0.0 declares
+  // `"files": "file:./the-files"`, and one-dep@1.0.0 declares `"no-deps": "1.0.1"`.
+  test.concurrent.each([
+    ["every package", "file-dep", "files", { files: "file:./vendor/lib" }],
+    ["one package", "file-dep", "files", { "file-dep": { files: "file:./vendor/lib" } }],
+    ["one package that declares a version", "one-dep", "no-deps", { "one-dep": { "no-deps": "file:./vendor/lib" } }],
+  ] as const)("one in the folder of an override for %s is a link in the copy", async (_, declarer, name, overrides) => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker },
+      files: {
+        "package.json": JSON.stringify({ name: "folder-links", dependencies: { [declarer]: "1.0.0" }, overrides }),
+        "vendor/lib/package.json": JSON.stringify({ name, version: "9.9.9" }),
+        "vendor/lib/plain.js": "module.exports = 'plain';",
+      },
+    });
+    symlinkSync("plain.js", join(packageDir, "vendor", "lib", "alias.js"));
+    const copy =
+      linker === "hoisted"
+        ? join(packageDir, "node_modules", declarer, "node_modules", name)
+        : join(packageDir, "node_modules", ".bun", `${declarer}@1.0.0`, "node_modules", name);
+
+    await runBunInstall(installEnv(packageDir), packageDir);
+    expect(readlinkSync(join(copy, "alias.js"))).toBe("plain.js");
+
+    const { out } = await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
+    expect(out).toContain("(no changes)");
+  });
+
   test.concurrent("one that's skipped is reported in a warning when the folder is installed", async () => {
     using outside = tempDir("folder-links-outside", { "secret.txt": "secret" });
     const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker }, files });
@@ -2295,6 +2323,278 @@ describe.concurrent("transitive file dependencies of registry packages", () => {
     await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
 
     expect(readlinkSync(join(bunDir, "file-dep@1.0.0", "node_modules", "files"))).toBe("file-dep/the-files");
+  });
+
+  // The project wrote the path of a rule, so the folder is the project's. That holds for a rule for the declaring
+  // package only, as it does for a rule that names every package.
+  describe("that an override for the declaring package replaces", () => {
+    const vendor = { "vendor/package.json": JSON.stringify({ name: "files", version: "9.9.9" }) };
+
+    test("are linked from the project once the rule is added, and from the package again once it is removed", async () => {
+      const pkg = { name: "rule-added-later", dependencies: { "file-dep": "1.0.0" } };
+      const { packageJson, packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker: "isolated" },
+        files: { "package.json": JSON.stringify(pkg), ...vendor },
+      });
+      const link = join(packageDir, "node_modules", ".bun", "file-dep@1.0.0", "node_modules", "files");
+      const linked = async () => [readlinkSync(link), (await file(join(link, "package.json")).json()).version];
+
+      await runBunInstall(installEnv(packageDir), packageDir);
+      expect(await linked()).toEqual([join("file-dep", "the-files"), "1.1.1"]);
+
+      await write(packageJson, JSON.stringify({ ...pkg, overrides: { "file-dep": { files: "file:./vendor" } } }));
+      await runBunInstall(installEnv(packageDir), packageDir);
+      expect(await linked()).toEqual([join("..", "..", "files@file+vendor", "node_modules", "files"), "9.9.9"]);
+
+      await write(packageJson, JSON.stringify(pkg));
+      await runBunInstall(installEnv(packageDir), packageDir);
+      expect(await linked()).toEqual([join("file-dep", "the-files"), "1.1.1"]);
+    });
+
+    test("stay inside the package if the rule is for another package", async () => {
+      const { packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker: "isolated" },
+        files: {
+          "package.json": JSON.stringify({
+            name: "rule-for-another-package",
+            dependencies: { "file-dep": "1.0.0" },
+            overrides: { other: { files: "file:./vendor" } },
+          }),
+          ...vendor,
+        },
+      });
+
+      await runBunInstall(installEnv(packageDir), packageDir);
+
+      const bunDir = join(packageDir, "node_modules", ".bun");
+      expect(await readdirSorted(bunDir)).toEqual(["file-dep@1.0.0", "node_modules"]);
+      expect(readlinkSync(join(bunDir, "file-dep@1.0.0", "node_modules", "files"))).toBe(join("file-dep", "the-files"));
+    });
+
+    // file-dep-with-peer-on-files@1.0.0 declares `"files": "file:the-files"` and ships that folder as files@1.0.0. The
+    // rule has the same path, so bun.lock has one package for the dependencies of the two.
+    const twin = (folder: object, more: Record<string, string> = {}) => ({
+      "package.json": JSON.stringify({
+        name: "rule-for-one-of-two",
+        dependencies: { "file-dep": "1.0.0", "file-dep-with-peer-on-files": "1.0.0" },
+        overrides: { "file-dep": { files: "file:./the-files" } },
+      }),
+      "the-files/package.json": JSON.stringify({ name: "files", version: "9.9.9", ...folder }),
+      ...more,
+    });
+
+    test("are linked from the project for the package of the rule, and from inside another package that ships a folder at that path, fresh and from bun.lock", async () => {
+      const { packageDir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" }, files: twin({}) });
+      const bunDir = join(packageDir, "node_modules", ".bun");
+      const files = (declarer: string) => join(bunDir, declarer, "node_modules", "files");
+      const layout = async () => [
+        await readdirSorted(bunDir),
+        readlinkSync(files("file-dep@1.0.0")),
+        (await file(join(files("file-dep@1.0.0"), "package.json")).json()).version,
+        readlinkSync(files("file-dep-with-peer-on-files@1.0.0")),
+        (await file(join(files("file-dep-with-peer-on-files@1.0.0"), "package.json")).json()).version,
+      ];
+
+      await runBunInstall(installEnv(packageDir), packageDir);
+      const { packages } = Bun.JSONC.parse(await file(join(packageDir, "bun.lock")).text());
+      expect([packages["file-dep/files"], packages["file-dep-with-peer-on-files/files"]]).toEqual([
+        ["files@file:the-files", {}],
+        ["files@file:the-files", {}],
+      ]);
+      expect(await layout()).toEqual([
+        [
+          "file-dep-with-peer-on-files@1.0.0",
+          "file-dep@1.0.0",
+          "files@file+the-files",
+          "node_modules",
+          "peer-on-files@1.0.0",
+        ],
+        join("..", "..", "files@file+the-files", "node_modules", "files"),
+        "9.9.9",
+        join("file-dep-with-peer-on-files", "the-files"),
+        "1.0.0",
+      ]);
+      const fresh = await layout();
+
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
+      expect(await layout()).toEqual(fresh);
+    });
+
+    // bun.lock cannot tell the project's folder from the folder that the other package ships: the two have one
+    // `files@file:the-files` entry. With both linkers the second install fails with
+    // `error: Failed to resolve prod dependency 'inner' for package 'file-dep-with-peer-on-files/files'`.
+    test.todo(
+      "keep the dependencies of the project's folder if another package ships a folder at that path",
+      async () => {
+        const { packageDir } = await registry.createTestDir({
+          bunfigOpts: { linker: "isolated" },
+          files: twin(
+            { dependencies: { inner: "file:./inner" } },
+            { "the-files/inner/package.json": JSON.stringify({ name: "inner", version: "1.0.0" }) },
+          ),
+        });
+        await runBunInstall(installEnv(packageDir), packageDir);
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+
+        await runBunInstall(installEnv(packageDir), packageDir, { frozenLockfile: true });
+
+        const inner = join(packageDir, "node_modules", ".bun", "files@file+the-files", "node_modules", "inner");
+        expect(await file(join(inner, "package.json")).json()).toEqual({ name: "inner", version: "1.0.0" });
+      },
+    );
+
+    // A task links each of these folders, and the tasks run on several threads.
+    test.each([
+      ["a file: dependency", "file-dep", "files"],
+      ["a version", "one-dep", "no-deps"],
+    ])(
+      "the folder of the rule is installed with its own 64 file: dependencies, for a package that declares %s",
+      async (_, declarer, name) => {
+        const subs = Array.from({ length: 64 }, (_, i) => `sub${i}`);
+        const { packageDir } = await registry.createTestDir({
+          bunfigOpts: { linker: "isolated" },
+          files: {
+            "package.json": JSON.stringify({
+              name: "rule-folder-with-folders",
+              dependencies: { [declarer]: "1.0.0" },
+              overrides: { [declarer]: { [name]: "file:./vendor" } },
+            }),
+            "vendor/package.json": JSON.stringify({
+              name,
+              version: "9.9.9",
+              dependencies: Object.fromEntries(subs.map(sub => [sub, `file:./${sub}`])),
+            }),
+            ...Object.fromEntries(
+              subs.map(sub => [`vendor/${sub}/package.json`, JSON.stringify({ name: sub, version: "1.0.0" })]),
+            ),
+          },
+        });
+
+        const { out } = await runBunInstall(installEnv(packageDir), packageDir);
+
+        expect(out).toContain("66 packages installed");
+        const bunDir = join(packageDir, "node_modules", ".bun");
+        expect(readlinkSync(join(bunDir, `${declarer}@1.0.0`, "node_modules", name))).toBe(
+          join("..", "..", `${name}@file+vendor`, "node_modules", name),
+        );
+        expect(await readdirSorted(join(bunDir, `${name}@file+vendor`, "node_modules"))).toEqual(
+          [name, ...subs].sort(),
+        );
+      },
+    );
+
+    // peer-on-files@1.0.0, which file-dep-with-peer-on-files depends on, has an optional peer dependency on `files`.
+    test.each([
+      ["every package", { files: "file:./vendor" }],
+      ["the declaring package", { "file-dep-with-peer-on-files": { files: "file:./vendor" } }],
+    ])("a peer dependency below the package gets the folder of a rule for %s", async (_, overrides) => {
+      const { packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker: "isolated" },
+        files: {
+          "package.json": JSON.stringify({
+            name: "rule-folder-for-peer",
+            dependencies: { "file-dep-with-peer-on-files": "1.0.0" },
+            overrides,
+          }),
+          ...vendor,
+        },
+      });
+
+      const { out } = await runBunInstall(installEnv(packageDir), packageDir);
+
+      expect(out).toContain("3 packages installed");
+      const bunDir = join(packageDir, "node_modules", ".bun");
+      const peer = (await readdirSorted(bunDir)).find(entry => entry.startsWith("peer-on-files@1.0.0"))!;
+      const folder = join("..", "..", "files@file+vendor", "node_modules", "files");
+      expect([
+        readlinkSync(join(bunDir, "file-dep-with-peer-on-files@1.0.0", "node_modules", "files")),
+        readlinkSync(join(bunDir, peer, "node_modules", "files")),
+      ]).toEqual([folder, folder]);
+    });
+
+    // `host` bundles `no-deps`, so nothing is installed for `host` itself. peer-deps@1.0.0 has the peer dependency
+    // `no-deps`, and gets the package of the dependency that `host` declares.
+    test.each([
+      ["every package", { "no-deps": "file:./vendor" }],
+      ["the declaring package", { host: { "no-deps": "file:./vendor" } }],
+    ])("a peer dependency below a package that bundles them gets the folder of a rule for %s", async (_, overrides) => {
+      const host = {
+        "package/package.json": JSON.stringify({
+          name: "host",
+          version: "1.0.0",
+          dependencies: { "no-deps": "file:./the-files", "peer-deps": "1.0.0" },
+          bundledDependencies: ["no-deps"],
+        }),
+        "package/node_modules/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "1.1.1" }),
+      };
+      const { packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker: "isolated" },
+        files: {
+          "package.json": JSON.stringify({
+            name: "rule-folder-for-peer-of-bundler",
+            dependencies: { host: "file:./host.tgz" },
+            overrides,
+          }),
+          "vendor/package.json": JSON.stringify({ name: "no-deps", version: "9.9.9" }),
+        },
+      });
+      await write(join(packageDir, "host.tgz"), await new Bun.Archive(host, { compress: "gzip" }).bytes());
+
+      const { out } = await runBunInstall(installEnv(packageDir), packageDir);
+
+      expect(out).toContain("3 packages installed");
+      const bunDir = join(packageDir, "node_modules", ".bun");
+      const peer = (await readdirSorted(bunDir)).find(entry => entry.startsWith("peer-deps@1.0.0"))!;
+      expect(await file(join(bunDir, peer, "node_modules", "no-deps", "package.json")).json()).toEqual({
+        name: "no-deps",
+        version: "9.9.9",
+      });
+    });
+
+    // The resolver refuses such a path for a rule that does not name every package, so the rule and the entry are
+    // edited in. The folder exists, so only the refusal keeps it from being linked.
+    test("are refused if bun.lock and the rule have a path that leaves the project", async () => {
+      const pkg = (path: string) =>
+        JSON.stringify({
+          name: "rule-path-leaves-project",
+          dependencies: { "file-dep": "1.0.0" },
+          overrides: { "file-dep": { files: `file:${path}` } },
+        });
+      using dir = tempDir("rule-path-leaves-project", {
+        "project/package.json": pkg("./vendor"),
+        "project/vendor/package.json": JSON.stringify({ name: "files", version: "9.9.9" }),
+        "outside/package.json": JSON.stringify({ name: "files", version: "6.6.6" }),
+      });
+      const project = join(String(dir), "project");
+      await registry.writeBunfig(project, { linker: "isolated" });
+      await runBunInstall(installEnv(project), project);
+      const lockfile = join(project, "bun.lock");
+      const contents = await file(lockfile).text();
+      expect(contents).toContain('"files@file:vendor"');
+      await Promise.all([
+        write(join(project, "package.json"), pkg("../outside")),
+        write(
+          lockfile,
+          contents
+            .replace('"file:./vendor"', '"file:../outside"')
+            .replace('"files@file:vendor"', '"files@file:../outside"'),
+        ),
+        rm(join(project, "node_modules"), { recursive: true, force: true }),
+      ]);
+
+      const { out, err } = await runBunInstall(installEnv(project), project, {
+        allowErrors: true,
+        expectedExitCode: 1,
+        savesLockfile: false,
+      });
+
+      expect(err).toContain('error: refusing to install dependency files with unsafe folder path "../outside"');
+      expect(out).toContain("Failed to install 1 package");
+      const bunDir = join(project, "node_modules", ".bun");
+      expect(await readdirSorted(bunDir)).toEqual(["file-dep@1.0.0", "node_modules"]);
+      expect(existsSync(join(bunDir, "file-dep@1.0.0", "node_modules", "files"))).toBe(false);
+    });
   });
 });
 

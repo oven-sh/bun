@@ -1,4 +1,4 @@
-use core::cell::RefCell;
+use core::cell::{RefCell, RefMut};
 use core::cmp::Ordering;
 
 use crate::DependencyID;
@@ -125,6 +125,9 @@ fn cmp_range_text(l: &ScopedOverride, r: &ScopedOverride, buf: &[u8]) -> Orderin
     })
 }
 
+/// The name of the package that declares a dependency, and its version if it has one.
+pub(crate) type Owner = (PackageNameHash, Option<SemverVersion>);
+
 /// Maps a dependency id to the package that owns it. Filled lazily and verified on use, because a
 /// package's dependencies can move.
 #[derive(Default)]
@@ -144,13 +147,36 @@ impl OwnerIndex {
     }
 }
 
+/// The `OwnerIndex` of the one thread that looks rules up. The install tasks reach the lockfile
+/// through a raw pointer, so only a debug build keeps them from it.
+struct OwnerIndexCell {
+    index: RefCell<OwnerIndex>,
+    thread: bun_core::ThreadLock,
+}
+
+impl Default for OwnerIndexCell {
+    fn default() -> Self {
+        Self {
+            index: RefCell::default(),
+            thread: bun_core::ThreadLock::init_unlocked(),
+        }
+    }
+}
+
+impl OwnerIndexCell {
+    fn borrow_mut(&self) -> RefMut<'_, OwnerIndex> {
+        self.thread.lock_or_assert();
+        self.index.borrow_mut()
+    }
+}
+
 #[derive(Default)]
 pub struct OverrideMap {
     // `ArrayHashMap` defaults to identity hashing for integer keys.
     pub(crate) map: ArrayHashMap<PackageNameHash, Dependency>,
     pub(crate) scoped: Vec<ScopedOverride>,
     scoped_names: ArrayHashMap<PackageNameHash, ()>,
-    owner_index: RefCell<OwnerIndex>,
+    owner_index: OwnerIndexCell,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,6 +300,19 @@ impl OverrideMap {
         )
     }
 
+    /// Like `lookup`, for a dependency of a package that is not in the lockfile yet. `owner` is
+    /// the name and the version of that package.
+    pub(crate) fn lookup_for_owner(
+        &self,
+        buf: &[u8],
+        owner: &Owner,
+        dependency: &Dependency,
+    ) -> Option<OverrideRule<'_>> {
+        let (name_hash, declared) = (dependency.name_hash, &dependency.version);
+        let owner = &mut || Some(*owner);
+        self.lookup_with_owner(buf, owner, name_hash, declared, Selects::Overlapping)
+    }
+
     fn lookup_selecting(
         &self,
         lockfile: &Lockfile,
@@ -282,11 +321,24 @@ impl OverrideMap {
         declared: &dependency::Version,
         selects: Selects,
     ) -> Option<OverrideRule<'_>> {
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let owner = &mut || self.owner_of(lockfile, dependency_id);
+        self.lookup_with_owner(buf, owner, name_hash, declared, selects)
+    }
+
+    /// `owner` returns the package that declares the dependency. It is only called for a rule
+    /// that has a parent.
+    fn lookup_with_owner(
+        &self,
+        buf: &[u8],
+        owner: &mut dyn FnMut() -> Option<Owner>,
+        name_hash: PackageNameHash,
+        declared: &dependency::Version,
+        selects: Selects,
+    ) -> Option<OverrideRule<'_>> {
         scoped_log!(OverrideMap, "looking up override for {:x}", name_hash);
         if !self.scoped.is_empty() && self.scoped_names.contains(&name_hash) {
-            if let Some(rule) =
-                self.scoped_rule_for(lockfile, dependency_id, name_hash, declared, selects)
-            {
+            if let Some(rule) = self.scoped_rule_for(buf, owner, name_hash, declared, selects) {
                 return Some(OverrideRule::Scoped(rule));
             }
         }
@@ -305,14 +357,13 @@ impl OverrideMap {
 
     fn scoped_rule_for<'s>(
         &'s self,
-        lockfile: &Lockfile,
-        dependency_id: DependencyID,
+        buf: &[u8],
+        owner_of: &mut dyn FnMut() -> Option<Owner>,
         name_hash: PackageNameHash,
         declared: &dependency::Version,
         selects: Selects,
     ) -> Option<&'s ScopedOverride> {
-        let buf = lockfile.buffers.string_bytes.as_slice();
-        let mut owner: Option<Option<(PackageNameHash, Option<SemverVersion>)>> = None;
+        let mut owner: Option<Option<Owner>> = None;
         let mut best: Option<(&'s ScopedOverride, u8)> = None;
 
         for rule in &self.scoped {
@@ -324,7 +375,7 @@ impl OverrideMap {
             let mut tier: u8 = 0;
             if let Some(parent) = &rule.parent {
                 let Some((owner_name_hash, owner_version)) =
-                    *owner.get_or_insert_with(|| self.owner_of(lockfile, dependency_id))
+                    *owner.get_or_insert_with(&mut *owner_of)
                 else {
                     continue;
                 };
@@ -368,11 +419,7 @@ impl OverrideMap {
         best.map(|(rule, _)| rule)
     }
 
-    fn owner_of(
-        &self,
-        lockfile: &Lockfile,
-        dependency_id: DependencyID,
-    ) -> Option<(PackageNameHash, Option<SemverVersion>)> {
+    fn owner_of(&self, lockfile: &Lockfile, dependency_id: DependencyID) -> Option<Owner> {
         let owner_id = self.owner_package_id(lockfile, dependency_id)?;
         Some((
             lockfile.packages.items_name_hash()[owner_id],

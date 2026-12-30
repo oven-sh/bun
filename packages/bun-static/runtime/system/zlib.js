@@ -131,7 +131,7 @@ class Handle {
     this.#isBusy = true;
     if (kind !== LONG) answerSoon(finish, result, kind === SHORT);
     else if (native) require("./loop").inThread(finish, native, this.#id, ...args);
-    else convertLater(finish, this.#quickLength === 65536, this.#id, ...args);
+    else convertLater(finish, this.#quickLength === 65536 && input.length <= 65536, this.#id, ...args);
   }
   #checkIdle() {
     if (!this.#isBusy && !this.#isClosed) return;

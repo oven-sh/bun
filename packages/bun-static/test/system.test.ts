@@ -88,6 +88,17 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     expect(sizes).toEqual(Array(600).fill([2e6, 1e5]).flat());
     if (!isASAN) expect(most).toBeLessThan(300);
   });
+
+  test("does not compress short inputs far ahead of the loop", async () => {
+    const share = await runBurst(`const text = Buffer.from(Array.from({ length: 999 }, (_, n) => n ** 3 % 997).join());
+      const all = burst(4000, () => Bun.zstdCompress(text, { level: 22 }));
+      Bun.sleepSync(500);
+      const [early, own] = [process.cpuUsage(), process.threadCpuUsage()];
+      await all;
+      const sum = ({ user, system }) => user + system;
+      console.log((sum(early) - sum(own)) / sum(process.cpuUsage()));`);
+    expect(share).toBeLessThan(0.4);
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {

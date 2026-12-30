@@ -101,7 +101,7 @@ function answerSoon(answer, result, isShort) {
   else (require("./mail").post(() => (mailed--, answer(result))), mailed++);
 }
 
-// Threads expand short inputs faster than the loop copies the results, which Bun need not do. So all those of a burst would pile up.
+// Threads convert short inputs faster than the loop copies the results, which Bun need not do. So all those of a burst would pile up.
 
 const MOST_EXPANDING = 32;
 /** In bytes per millisecond. More jobs than that keep up this rate, for a loop that is busy with something else. */
@@ -112,13 +112,14 @@ const waitingJobs = [];
 let [expanding, nextIsDue] = [0, 0];
 function startWaitingJobs(size) {
   const now = $prelude.clock(1);
+  const interval = Math.max(size, SHORT_OUTPUT) / LEAST_RATE;
   while (waitingJobs.length && (expanding < MOST_EXPANDING || nextIsDue < now))
-    ((nextIsDue = Math.min(nextIsDue + size / LEAST_RATE, now + 100)), waitingJobs.shift()(size <= QUICK_OUTPUT));
+    ((nextIsDue = Math.min(nextIsDue + interval, now + 100)), waitingJobs.shift()(size <= QUICK_OUTPUT));
 }
 /** The answer may come in any context. */
-function convertLater(answer, isDecoder, id, input, most) {
+function convertLater(answer, isPaced, id, input, most) {
   const { inThread } = require("./loop");
-  if (!isDecoder || input.length > 65536) return inThread(answer, $sys.codecWhole, id, input, most, true);
+  if (!isPaced) return inThread(answer, $sys.codecWhole, id, input, most, true);
   const finish = result => {
     expanding--;
     if (waitingJobs.length) startWaitingJobs(typeof result === "object" ? result[0].length : input.length);
@@ -189,7 +190,7 @@ function atOnce(name, mode) {
       else
         convertLater(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
-          mode === ZSTD_DECODE,
+          input.length <= (mode === ZSTD_DECODE ? 65536 : 4096),
           id,
           input,
           2 ** 28,

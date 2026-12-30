@@ -307,6 +307,8 @@ let areInline;
 /** How many calls have been answered at once since the loop last came round, and who gets the first reply. */
 let answered = 0;
 let firstCallback;
+/** Whether fileTry has been called since then. A status may be answered without it. */
+let hasTried = false;
 /** How many are on threads, and how many have lately been made beside several others. */
 let [pending, overlaps] = [0, 0];
 /** If that goes on, threads have the next replies ready while the program deals with one. */
@@ -317,7 +319,7 @@ function isAmongMany() {
 const [FIRST, AMONG_MANY, BESIDE_OTHERS] = [32, 128, 256];
 function deliverFirst(reply) {
   const callback = firstCallback;
-  ((firstCallback = undefined), (answered = 0));
+  ((firstCallback = undefined), (answered = 0), (hasTried = false));
   $prelude.noteFileTask();
   callback(reply);
 }
@@ -360,9 +362,10 @@ function submit(job) {
   const follows =
     changing.size && changing.has(file) && (!areInline || CHANGES.test(name) || /^read(File|Part)/.test(name));
   const news =
-    (answered ? 0 : FIRST) |
+    (answered && (areInline || hasTried) ? 0 : FIRST) |
     (answered + pending > 1 ? BESIDE_OTHERS : 0) |
     (!areInline && isAmongMany() ? AMONG_MANY : 0);
+  hasTried ||= !follows;
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
   // The task still ends the burst.
   if (reply && call.isPrompt) return (deliver(ignore), (job.reply = reply), queueMicrotask(() => callback(job)));

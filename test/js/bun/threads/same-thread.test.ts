@@ -284,6 +284,14 @@ test.concurrent.each([
   [
     "an inlined closure",
     `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     globalThis.add = new Function("functions", "n", "let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum;");
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(functions, 200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(functions, 400);`,
+  ],
+  [
+    "a closure that optimized code of a closure inlines",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
      const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum; };
      registry.register(functions[0]());
      for (let i = 0; i < 3; i++) add(200), letCompilerWork();
@@ -293,6 +301,11 @@ test.concurrent.each([
     "a function with new Baseline code",
     `const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
      registry.register(strings());`,
+  ],
+  [
+    "a function that takes long to compile",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());`,
   ],
 ])("a FinalizationRegistry that %s holds up is no deadlock", async (_, work) => {
   const source = `

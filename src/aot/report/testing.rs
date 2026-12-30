@@ -65,9 +65,9 @@ fn source(path: &[u8], text: &[u8], origin: ModuleOrigin) -> Option<ModuleSource
     Some(ModuleSource::new(path, text).with_origin(origin))
 }
 
-fn texts() -> SourceTexts {
+pub(super) fn texts_with(program: &[u8]) -> SourceTexts {
     let mut texts = SourceTexts::new(vec![
-        source(PROGRAM_PATH, PROGRAM_TEXT, ModuleOrigin::Program),
+        source(PROGRAM_PATH, program, ModuleOrigin::Program),
         source(DEPENDENCY_PATH, DEPENDENCY_TEXT, ModuleOrigin::Dependency)
             .map(|source| source.with_package_name(Some(Box::from(*b"b")))),
         source(RUNTIME_PATH, b"", ModuleOrigin::Runtime),
@@ -85,7 +85,7 @@ fn texts() -> SourceTexts {
     for (name, module) in classes {
         texts.add_layout(name, module, [&b"size"[..]].into_iter());
     }
-    let outlines = unlinked_outlines_of(&[PROGRAM_TEXT, DEPENDENCY_TEXT], &[]);
+    let outlines = unlinked_outlines_of(&[program, DEPENDENCY_TEXT], &[]);
     texts.set_outlines(outlines, &run_serially);
     texts
 }
@@ -192,7 +192,7 @@ impl<'a> ReportFixture<'a> {
     }
 
     pub(super) fn with_input<R>(&self, then: impl FnOnce(&ReportInput<'_>) -> R) -> R {
-        let texts = texts();
+        let texts = texts_with(PROGRAM_TEXT);
         let mut text = self.records.text.to_vec();
         let function_names = FUNCTIONS.map(|(function, module, name)| FunctionNameRecord {
             function,

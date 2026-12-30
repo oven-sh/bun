@@ -9,7 +9,7 @@ use crate::ir::generated::KnowledgeLevel;
 use crate::ir::ids::ABSENT_WORD;
 use crate::report::testing::{
     BODY_OF_PROGRAM, DEPENDENCY, LINE_1_COLUMN_5, LINE_2_COLUMN_14, PROGRAM, RUNTIME,
-    ReportFixture, text_and_places, unlinked_outlines_of,
+    ReportFixture, text_and_places, texts_with, unlinked_outlines_of,
 };
 use crate::report::{ModuleSource, SourceTexts};
 
@@ -212,6 +212,7 @@ fn expected_cause(position: Option<Position>, accesses: OriginCounts) -> Cause {
         is_in_package: accesses.dependencies > 0,
         origin: None,
         exposure: Exposure::Unknown,
+        goes_to_import: false,
         similar_places: Vec::new(),
         uses: Vec::new(),
         affected: Vec::new(),
@@ -1743,7 +1744,8 @@ fn exports_of_a_commonjs_file_are_no_variable_of_the_program() {
 
 #[test]
 fn package_that_changes_an_object_of_the_program_gets_a_copy() {
-    let found = |name: &[u8], module| {
+    let found = |text: &str, name: &[u8], module| {
+        let texts = &texts_with(text.as_bytes());
         let change = origin_at(TypeOriginReason::ChangedShape, location(DEPENDENCY, 0));
         let records = [in_loop(with_origin(checked(module, 9), 0))];
         let fixture = ReportFixture::new(ResultRecords {
@@ -1751,15 +1753,86 @@ fn package_that_changes_an_object_of_the_program_gets_a_copy() {
             ..ResultRecords::default()
         });
         fixture.with_input(|input| {
-            let names = Names::new(input);
+            let names = Names::new(&ReportInput { texts, ..*input });
             let cause = ranked_causes(&records, &[named(change, name)], names).remove(0);
             (cause.advice, BString::from(fix_of(&cause, names)))
         })
     };
     let fix = "Pass 'b' only the values that it needs, like { id: user.id }, not the object";
-    assert_eq!(found(b"Item", PROGRAM), (Advice::Fix, fix.into()));
-    assert_eq!(found(b"Item", DEPENDENCY).0, Advice::LeaveToPackage);
-    assert_eq!(found(b"Order", PROGRAM).0, Advice::LeaveToPackage);
+    let passed = "import { b } from 'b'; b(new Item())";
+    assert_eq!(found(passed, b"Item", PROGRAM), (Advice::Fix, fix.into()));
+    assert_eq!(found(passed, b"Item", DEPENDENCY).0, Advice::LeaveToPackage);
+    assert_eq!(found(passed, b"Order", PROGRAM).0, Advice::LeaveToPackage);
+    for kept in [
+        "import { b } from 'b'; b(1); new Item()",
+        "import { b } from 'b'; const a = new Item(); a.c(b)",
+        "const a = new Item(); a.b()",
+    ] {
+        let advice = found(kept, b"Item", PROGRAM).0;
+        assert_eq!(advice, Advice::FixIfCalledOften, "{kept}");
+    }
+}
+
+#[test]
+fn field_tells_the_type_if_no_other_type_has_it() {
+    let blamed = |other: &str| {
+        let text = format!(
+            "^e; interface A {{ c: number }} {other} function f(a: A) {{ throw ^a }} for (;;) ^b.c"
+        );
+        let program = Marked::new(&text);
+        let [place, thrown, read] = program.places[..] else {
+            panic!("{:?}", program.places);
+        };
+        let exposed = origin_at(TypeOriginReason::ExposedObject, location(PROGRAM, place));
+        let records = [in_loop(with_origin(CHECK(read), 0))];
+        let cause = program.causes(b"", &records, &[exposed]).remove(0);
+        (cause.position == at(PROGRAM, thrown), cause.advice)
+    };
+    assert_eq!(blamed(""), (true, Advice::Fix));
+    assert_eq!(blamed("interface D { d: string }"), (true, Advice::Fix));
+    let found = blamed("interface D { c: string }");
+    assert_eq!(found, (false, Advice::FixIfCalledOften));
+}
+
+#[test]
+fn object_that_only_a_package_reads_is_no_warning() {
+    let (text, places) = text_and_places("class ^A {} const a = b(); a.^c(new A())");
+    let [class, call] = places[..] else {
+        panic!("{places:?}");
+    };
+    let texts = &texts_with(text.as_bytes());
+    let origins =
+        [class, call].map(|at| origin_at(TypeOriginReason::ExposedObject, location(PROGRAM, at)));
+    let advice = |module| {
+        let records = [in_loop(with_origin(checked(module, 9), 1))];
+        ReportFixture::new(ResultRecords::default()).with_input(|input| {
+            let names = Names::new(&ReportInput { texts, ..*input });
+            ranked_causes(&records, &origins, names)[0].advice
+        })
+    };
+    assert_eq!(advice(PROGRAM), Advice::Fix);
+    assert_eq!(advice(DEPENDENCY), Advice::FixIfCalledOften);
+}
+
+#[test]
+fn value_among_objects_is_no_warning_if_it_is_not_the_only_cause() {
+    use TypeOriginReason::{OtherBuiltin, OtherValue};
+    let program = Marked::new("^a; for (;;) ^b.c");
+    let [value, read] = program.places[..] else {
+        panic!("{:?}", program.places);
+    };
+    for reason in [OtherBuiltin, OtherValue] {
+        let advice = |has_other_origins| {
+            let record = AccessRecord {
+                has_other_origins,
+                ..in_loop(with_origin(CHECK(read), 0))
+            };
+            let origins = [origin_at(reason, location(PROGRAM, value))];
+            program.causes(b"", &[record], &origins)[0].advice
+        };
+        assert_eq!(advice(0), Advice::Fix, "{reason:?}");
+        assert_eq!(advice(1), Advice::FixIfCalledOften, "{reason:?}");
+    }
 }
 
 #[test]

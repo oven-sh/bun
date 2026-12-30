@@ -26,8 +26,8 @@ export const FILES_WITHOUT_ADDED_NAMES = new Set(
   `acceptors addresses adoption answers backlogs bodies body bunfile certificates channels compression connections
   contents contexts copies datagrams diff drain endpoints enginebodies errors exchange exchanges fetch files
   firstSettings frames handles handshake headers heads http http2-fields inflow localfetch loop movedserver peers pipes
-  records repetitions responses routes serve servers serving sessions sinks sockets spawn stats terminal tls tlsOptions
-  upgrades uploads watchers websocket writes ws zlib`
+  records repetitions responses routes serve servers serving sessions sinks sockets spawn stats terminal tls tlsFiles
+  tlsOptions upgrades uploads watchers websocket writes ws zlib`
     .split(/\s+/)
     .map(name => "internal:system/" + name),
 );

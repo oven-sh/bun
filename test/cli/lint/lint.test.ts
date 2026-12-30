@@ -4944,6 +4944,138 @@ maybe(() => { return f; });
         }
       });
 
+      // ESLint removes the `)` that closes the `(` before the object literal, also where the two group something.
+      // oxlint 1.87.0 returns only the object literal. With an .oxlintrc.json, the text is that of oxlint 1.98.0.
+      test.each([
+        [
+          "an eslint.config.mjs",
+          {
+            "eslint.config.mjs": `export default [{ files: ["**/*.ts"], rules: { "arrow-body-style": ["error", "always"] } }];`,
+          },
+        ],
+        ["a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"arrow-body-style" = ["error", "always"]\n` }],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              categories: { correctness: "off" },
+              rules: { "arrow-body-style": ["error", "always"] },
+            }),
+          },
+        ],
+      ])("the fix of arrow-body-style returns the whole body, with %s", async (_, config) => {
+        const oxlint = ".oxlintrc.json" in config;
+        const rows = [
+          ["({ id }) as User", "{ id } as User"],
+          ["({ id }) satisfies User", "{ id } satisfies User"],
+          ["({ id })!", "{ id }!"],
+          ["({ id }) as User as unknown", "{ id } as User as unknown"],
+          ["({ id }) as const", "{ id } as const"],
+          ["({ id })! as User", "{ id }! as User"],
+          ["({ id }) /* c */ as User", "{ id } /* c */ as User"],
+          ["({ id } as User).id", "({ id } as User).id"],
+          ["({ id }.id.length + 1) * 2", "({ id }.id.length + 1) * 2"],
+          ["({ id }.id).length", "({ id }.id).length"],
+          ["(({ id }) as User)", "(({ id }) as User)"],
+          ["<User>({ id })", "<User>({ id })"],
+          ["<const>({ id })", "<const>({ id })"],
+          // Without the `)`, `as` would start a line, where it isn't an operator.
+          ["({ id }\n) as User", oxlint ? "{ id } as User" : "({ id }\n) as User"],
+          ["({ id }\n) as const", oxlint ? "{ id } as const" : "({ id }\n) as const"],
+          ["({ id }\n) satisfies User", oxlint ? "{ id } satisfies User" : "({ id }\n) satisfies User"],
+          ["({ id }\n)!", oxlint ? "{ id }!" : "({ id }\n)!"],
+          ["({ id } // c\n) as User", "({ id } // c\n) as User"],
+          // oxlint keeps the parentheses that have a comment, or that don't end directly after the object literal.
+          ["( /* c */ { id })", oxlint ? "( /* c */ { id })" : " /* c */ { id }"],
+          ["({ id } /* c */) as User", oxlint ? "({ id } /* c */) as User" : "{ id } /* c */ as User"],
+          ["({ id })", "{ id }"],
+          ["({ id }).id", oxlint ? "({ id }).id" : "{ id }.id"],
+          ["({ id } as User)", oxlint ? "({ id } as User)" : "{ id } as User"],
+          ["({ id }, id)", oxlint ? "({ id }, id)" : "{ id }, id"],
+        ];
+        const file = (at: 0 | 1) =>
+          [
+            "type User = { id: string };",
+            ...rows.map((it, n) => `export const x${n} = (id: string) => ${at ? `{return ${it[1]}}` : it[0]};`),
+            "",
+          ].join("\n");
+        const result = await lint({ ...config, "a.ts": file(0) }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"]).toBe(file(1));
+        expect(result.exitCode).toBe(0);
+      });
+
+      // oxlint 1.98.0 keeps the parentheses that have a comment, and no longer reports `{return ({})}`, as 1.87.0 does.
+      test("the fix of arrow-body-style for requireReturnForObjectLiteral keeps a comment, and the next run keeps the fix", async () => {
+        const config = {
+          ".oxlintrc.json": JSON.stringify({
+            categories: { correctness: "off" },
+            rules: { "arrow-body-style": ["error", "as-needed", { requireReturnForObjectLiteral: true }] },
+          }),
+        };
+        const before = [
+          "export const a = () => ( /* c */ { b: 0 });",
+          "export const b = () => ({ b: 0 } /* c */);",
+          "export const c = () => ( // c\n  { b: 0 });",
+          "export const d = () => (( /* c */ { b: 0 } /* d */ ) /* e */ );",
+          "export const e = () => ({ b: 0 });",
+          "",
+        ].join("\n");
+        const after = [
+          "export const a = () => { /* c */ return { b: 0 }};",
+          "export const b = () => {return { b: 0 } /* c */};",
+          "export const c = () => { // c\n  return { b: 0 }};",
+          "export const d = () => { /* c */ return { b: 0 } /* d */  /* e */ };",
+          "export const e = () => {return { b: 0 }};",
+          "",
+        ].join("\n");
+        for (const text of [before, after]) {
+          const result = await lint({ ...config, "a.ts": text }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(after);
+          expect(result.exitCode).toBe(0);
+        }
+      });
+
+      // The line would continue the body. oxlint 1.87.0 removes the braces before each of these lines, oxlint 1.98.0
+      // before a class member and a type assertion, and ESLint 10.17.0 before a type assertion.
+      test.each([
+        ["a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"arrow-body-style" = ["error", "as-needed"]\n` }, "x"],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              categories: { correctness: "off" },
+              rules: { "arrow-body-style": ["error", "as-needed"] },
+            }),
+          },
+          " x ",
+        ],
+      ])(
+        "arrow-body-style has no fix for a block that the next line would continue, with %s",
+        async (_, config, fixed) => {
+          const nexts = ["(1)", "[1].forEach(() => {})", "`a`", "+1", "-1", "/re/g.test(y)", "/* c */ (1)", "<T>y"];
+          const members = ["*g() {}", "[x] = 1", "in", "instanceof"];
+          const lines = (body: string) =>
+            [
+              "const x = 1, y = '', re = 1, g = 1;",
+              "type T = number;",
+              ...nexts.map((next, at) => `export const a${at} = () => { return x }\n${next}`),
+              `export const b = () => ${body}`,
+              `export const c = () => ${body};\n(1)`,
+              "export class A {",
+              ...members.map((next, at) => `  m${at} = () => { return x }\n  ${next}`),
+              `  d = () => ${body}\n  index = 1`,
+              "}",
+              "",
+            ].join("\n");
+          const result = await lint({ ...config, "a.ts": lines("{ return x }") }, ["--fix", "-f", "unix", "a.ts"], {
+            reads: ["a.ts"],
+          });
+          expect(result.files["a.ts"]).toBe(lines(fixed));
+          expect(result.stdout.match(/arrow-body-style/g)).toHaveLength(nexts.length + members.length);
+          expect(result.exitCode).toBe(1);
+        },
+      );
+
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {
         const texts = {

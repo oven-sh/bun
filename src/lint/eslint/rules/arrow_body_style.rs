@@ -40,12 +40,16 @@ const EXPECTED_BLOCK: &Message = &Message::new(
 
 const RETURN_LEN: u32 = "return".len() as u32;
 
-/// ESLint's `hasASIProblem`: removing a `;` or a `}` before `token` changes the meaning.
-fn has_asi_problem(token: Option<Token<'_>>) -> bool {
-    token.is_some_and(|it| {
-        it.kind() == TokenKind::Punctuator
-            && matches!(it.text().first(), Some(b'(' | b'[' | b'/' | b'`' | b'+' | b'-'))
-    })
+/// ESLint's `hasASIProblem`: without the `}` that ends `body`, what follows it would continue the expression. Also true
+/// before the `<` of a type assertion or a JSX element, where ESLint and oxlint remove the `}`.
+fn has_asi_problem<'a>(file: &'a File<'a>, body: Span) -> bool {
+    let text = file.text();
+    match text.get(skip_trivia(text, body.end) as usize) {
+        Some(b'(' | b'[' | b'/' | b'`' | b'+' | b'-' | b'*' | b'<') => true,
+        // A class member can have one of these names.
+        Some(b'i') => file.token_after(body).is_some_and(|it| it.is("in") || it.is("instanceof")),
+        _ => false,
+    }
 }
 
 /// Positions that only a few fixes need, computed lazily.
@@ -121,7 +125,7 @@ fn remove_block<'a>(
     argument: Expr<'a>,
 ) -> Option<Vec<Fix>> {
     let file = fixer.file();
-    if has_asi_problem(file.token_after(body)) {
+    if has_asi_problem(file, body) {
         return None;
     }
     let opening_brace = Span::new(body.start, body.start + 1);
@@ -170,8 +174,20 @@ fn remove_block<'a>(
     Some(fixes)
 }
 
-/// Turns the expression body of `arrow`, whose function is `func`, into the block `{return body}`.
-fn add_block<'a>(fixer: Fixer<'a>, state: &State<'a>, arrow: Expr<'a>, func: Func<'a>) -> Option<Vec<Fix>> {
+/// `a as T`, `a satisfies T` or `a!`, not `<T>a`. The operator can't start a line.
+fn is_postfix_type_operator(e: Expr) -> bool {
+    matches!(e.tag(), ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies | ExprTag::NonNull)
+        && !e.is_angle_bracket_assertion()
+}
+
+/// Turns the expression `body` of `arrow`, whose function is `func`, into the block `{return body}`.
+fn add_block<'a>(
+    fixer: Fixer<'a>,
+    state: &State<'a>,
+    arrow: Expr<'a>,
+    func: Func<'a>,
+    body: Expr<'a>,
+) -> Option<Vec<Fix>> {
     let file = fixer.file();
     let text = file.text();
     let first = skip_trivia(text, func.arrow_span()?.end);
@@ -185,17 +201,25 @@ fn add_block<'a>(fixer: Fixer<'a>, state: &State<'a>, arrow: Expr<'a>, func: Fun
         .flatten()
         .filter(|it| !utils::is_assignment_target(*it));
 
-    let Some(object) = parenthesised_object_literal else {
+    // The parentheses at `first` are only there for the syntax if they're the object's or the whole body's. The
+    // object's don't have to end the body: `() => ({}).foo()`. Any others group, as in `() => ({}.a + 1) * 2`, and
+    // stay. ESLint removes those too.
+    let needless_parens = parenthesised_object_literal.and_then(|object| {
+        let parens = object.parens().chain(body.parens()).find(|it| it.start == first)?;
+        let closing_paren = Span::new(parens.end - 1, parens.end);
+        // `({}\n) as T`: without the `)`, `as` would start a line, where it isn't an operator.
+        let type_operator_would_start_a_line = object.is_parenthesized()
+            && matches!(object.parent(), Node::Expr(parent) if is_postfix_type_operator(parent))
+            && !ast_utils::is_token_on_same_line(file, object, closing_paren);
+        (!type_operator_would_start_a_line).then_some(closing_paren)
+    });
+    let Some(closing_paren) = needless_parens else {
         return Some(vec![
             fixer.insert_before(Span::empty(first), "{return "),
             fixer.insert_after(end, "}"),
         ]);
     };
 
-    // The syntax requires these parentheses. They don't have to end the body: `() => ({}).foo()`
-    let parens = std::iter::once(Node::Expr(object))
-        .chain(Node::Expr(object).ancestors())
-        .find_map(|it| it.as_expr()?.parens().next())?;
     let opening_paren = Span::new(first, first + 1);
     let opening_brace = Span::new(second, second + 1);
     let mut fixes = if ast_utils::is_token_on_same_line(file, opening_paren, opening_brace) {
@@ -207,7 +231,7 @@ fn add_block<'a>(fixer: Fixer<'a>, state: &State<'a>, arrow: Expr<'a>, func: Fun
             fixer.insert_before(opening_brace, "return "),
         ]
     };
-    fixes.push(fixer.remove(Span::new(parens.end - 1, parens.end)));
+    fixes.push(fixer.remove(closing_paren));
     fixes.push(fixer.insert_after(end, "}"));
     Some(fixes)
 }
@@ -271,36 +295,88 @@ fn is_inside_for_loop_init(arrow: Expr) -> bool {
 }
 
 /// oxlint's `fix_block_to_concise`: removes the braces, `return` with one space after it, and the `;`. Everything else
-/// stays.
+/// stays. As of oxlint 1.98.0, there's no fix if what follows the `}` would continue the body without it.
 fn remove_block_as_oxlint<'a>(
     fixer: Fixer<'a>,
     arrow: Expr<'a>,
     body: Span,
     statement: Stmt<'a>,
     argument: Expr<'a>,
-) -> Vec<Fix> {
+) -> Option<Vec<Fix>> {
+    let file = fixer.file();
+    if has_asi_problem(file, body) {
+        return None;
+    }
+    let text = file.text();
     let inner = get_inner_expression(argument);
     let needs_parens = !argument.is_parenthesized()
         && (starts_with_object_literal(inner)
             || inner.binary_op() == Some(BinOp::Comma)
             || contains_in_operator(argument) && is_inside_for_loop_init(arrow));
     let start = statement.span().start;
-    let after_keyword = fixer.file().text().get((start + RETURN_LEN) as usize);
-    let has_blank = after_keyword.is_some_and(u8::is_ascii_whitespace);
+    let has_blank = text.get((start + RETURN_LEN) as usize).is_some_and(u8::is_ascii_whitespace);
     let mut fixes = vec![
         fixer.replace(Span::new(body.start, body.start + 1), if needs_parens { "(" } else { "" }),
         fixer.remove(Span::new(start, start + RETURN_LEN + u32::from(has_blank))),
     ];
     fixes.extend(statement.semicolon().map(|it| fixer.remove(it)));
     fixes.push(fixer.replace(Span::new(body.end - 1, body.end), if needs_parens { ")" } else { "" }));
-    fixes
+    Some(fixes)
 }
 
-/// oxlint's `fix_concise_to_block`. For an object literal, it drops whatever wraps it.
-fn add_block_as_oxlint<'a>(fixer: Fixer<'a>, body: Expr<'a>) -> Fix {
-    let inner = get_inner_expression(body);
-    let returned = if inner.tag() == ExprTag::Object { inner.span() } else { body.outer_span() };
-    fixer.replace(body.outer_span(), [&b"{return "[..], fixer.file().slice(returned), b"}"].concat())
+/// oxlint's `leading_parenthesized_object`: the object literal in parentheses that `body` starts with, itself or under
+/// `as T`, `satisfies T` and `!`.
+fn leading_parenthesized_object(body: Expr<'_>) -> Option<Expr<'_>> {
+    let mut at = body;
+    while !at.is_parenthesized() {
+        at = at.operand().filter(|_| is_postfix_type_operator(at))?;
+    }
+    (at.tag() == ExprTag::Object).then_some(at)
+}
+
+/// oxlint's `fix_concise_to_block`, as of oxlint 1.98.0: the parentheses of an object literal that the body starts with
+/// go, and what follows them stays. A comment inside them keeps them, unless `object_stays_bare`.
+///
+/// oxlint 1.98.0 no longer reports `{return ({})}` with `requireReturnForObjectLiteral`. `check_block` still does, as
+/// oxlint 1.87.0, and its fix would undo this one. So there `object_stays_bare`, which isn't oxlint's: only the
+/// parentheses go, and the `return` is put after their comment, which can end a line. It goes when `check_block`
+/// stops looking at the parentheses.
+fn add_block_as_oxlint<'a>(fixer: Fixer<'a>, body: Expr<'a>, object_stays_bare: bool) -> Fix {
+    let file = fixer.file();
+    let whole = body.outer_span();
+    let object = leading_parenthesized_object(body).map(|object| {
+        let (inner, outer) = (object.span(), object.outer_span());
+        let has_comments = file.comments_exist_between(Span::empty(outer.start), inner)
+            || file.comments_exist_between(inner, Span::empty(outer.end));
+        (object, inner, outer, has_comments)
+    });
+    let text = match object {
+        Some((_, inner, outer, false)) => {
+            let rest = Span::new(outer.end, whole.end);
+            [&b"{return "[..], file.slice(inner), file.slice(rest), b"}"].concat()
+        }
+        Some((object, inner, outer, true)) if object_stays_bare => {
+            let mut text = Vec::with_capacity(whole.len() as usize + "{return }".len());
+            text.push(b'{');
+            let mut at = outer.start;
+            for parens in object.parens().rev() {
+                text.extend_from_slice(file.slice(Span::before(at, parens)));
+                at = parens.start + 1;
+            }
+            text.extend_from_slice(file.slice(Span::before(at, inner)));
+            text.extend_from_slice(b"return ");
+            at = inner.start;
+            for parens in object.parens() {
+                text.extend_from_slice(file.slice(Span::new(at, parens.end - 1)));
+                at = parens.end;
+            }
+            text.extend_from_slice(file.slice(Span::new(at, whole.end)));
+            text.push(b'}');
+            text
+        }
+        _ => [&b"{return "[..], file.slice(whole), b"}"].concat(),
+    };
+    fixer.replace(whole, text)
 }
 
 impl ArrowBodyStyle {
@@ -347,7 +423,7 @@ impl ArrowBodyStyle {
         };
         cx.report(body, message).fix(|fixer| match returned {
             Some((statement, Some(argument))) if cx.language().is_oxlint() => {
-                Some(remove_block_as_oxlint(fixer, e, body, statement, argument))
+                remove_block_as_oxlint(fixer, e, body, statement, argument)
             }
             Some((statement, Some(argument))) => remove_block(fixer, &cx.state, e, body, statement, argument),
             _ => None,
@@ -410,11 +486,10 @@ impl ArrowBodyStyle {
                 {
                     // For oxlint the parentheses are part of the body.
                     match cx.language().tool() {
-                        Tool::Oxlint => {
-                            (cx.report(body.outer_span(), EXPECTED_BLOCK)).fix(|fixer| add_block_as_oxlint(fixer, body))
-                        }
+                        Tool::Oxlint => (cx.report(body.outer_span(), EXPECTED_BLOCK))
+                            .fix(|fixer| add_block_as_oxlint(fixer, body, self.mode == Mode::AsNeeded)),
                         Tool::Eslint => {
-                            cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func))
+                            cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func, body))
                         }
                     };
                 }

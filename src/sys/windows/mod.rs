@@ -210,7 +210,88 @@ pub mod kernel32 {
             lpIoCounters: &mut IO_COUNTERS,
         ) -> BOOL;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// `GetProcessId` (`processthreadsapi.h`). A bad handle yields 0.
+        pub safe fn GetProcessId(hProcess: HANDLE) -> DWORD;
+    }
+
 }
+/// `shell32`: `ShellExecuteExW`, the documented entry into the shell's
+/// file-association and URL-protocol launch path (`Bun.open`).
+pub mod shell32 {
+    use super::{c_int, DWORD, HANDLE, HRESULT as _HRESULT, LPCWSTR, ULONG};
+    use core::ffi::c_void;
+
+    /// `SHELLEXECUTEINFOW` (`shellapi.h`). `cbSize` must be set before
+    /// calling; the union `hIcon`/`hMonitor` is unused without
+    /// `SEE_MASK_ICON`/`HMONITOR` and stored as a bare handle.
+    #[repr(C)]
+    pub struct SHELLEXECUTEINFOW {
+        pub cbSize: DWORD,
+        pub fMask: ULONG,
+        pub hwnd: HANDLE,
+        pub lpVerb: LPCWSTR,
+        pub lpFile: LPCWSTR,
+        pub lpParameters: LPCWSTR,
+        pub lpDirectory: LPCWSTR,
+        pub nShow: c_int,
+        pub hInstApp: HANDLE,
+        pub lpIDList: *mut c_void,
+        pub lpClass: LPCWSTR,
+        pub hkeyClass: HANDLE,
+        pub dwHotKey: DWORD,
+        /// Union `hIcon` / `hMonitor`.
+        pub hIconOrMonitor: HANDLE,
+        pub hProcess: HANDLE,
+    }
+
+    /// Return an `hProcess` for the launched handler so callers can report a
+    /// PID and wait for exit.
+    pub const SEE_MASK_NOCLOSEPROCESS: ULONG = 0x0000_0040;
+    /// Suppress the shell's error UI; the failure surfaces as a `FALSE`
+    /// return + `GetLastError()` instead.
+    pub const SEE_MASK_FLAG_NO_UI: ULONG = 0x0000_0400;
+    /// `nShow` — `SW_SHOWNORMAL`: activate and display normally.
+    pub const SW_SHOWNORMAL: c_int = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        /// `ShellExecuteExW` (`shellapi.h`). Every pointer field of
+        /// `pExecInfo` must reference storage that outlives the call.
+        pub fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> super::BOOL;
+    }
+}
+
+/// `ole32`: COM apartment entry for threads that call into the shell.
+pub mod ole32 {
+    use super::{DWORD, HRESULT};
+    use core::ffi::c_void;
+
+    /// `COINIT_APARTMENTTHREADED` — single-threaded apartment; ShellExecute's
+    /// DDE handshake requires it.
+    pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+    /// `COINIT_DISABLE_OLE1DDE` — skip the legacy OLE1 DDE negotiation.
+    pub const COINIT_DISABLE_OLE1DDE: DWORD = 0x4;
+
+    /// `CoInitializeEx` outcomes callers must distinguish: `S_OK`/`S_FALSE`
+    /// mean the apartment is usable (a balancing `CoUninitialize` is owed
+    /// when `S_OK`), while `RPC_E_CHANGED_MODE` means the thread already runs
+    /// a different apartment model, which is fine to proceed in but must NOT
+    /// be balanced with `CoUninitialize`.
+    pub const S_OK: HRESULT = 0;
+    pub const S_FALSE: HRESULT = 1;
+    pub const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32 as HRESULT; // -2147417850
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        /// No preconditions beyond a null `pvReserved` (the only documented
+        /// value); the call affects thread COM state but no memory it does
+        /// not own.
+        pub safe fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: DWORD) -> HRESULT;
+    }
+}
+
 
 pub use bun_windows_sys::BOOL;
 pub use bun_windows_sys::BOOLEAN;

@@ -129,6 +129,61 @@ export const mmap = b.fn({
   throws: true,
 });
 
+export const OpenAppTarget = b.dictionary({
+  /** The application to open the target with. */
+  name: b.string.utf8.owned,
+  /** Arguments passed to the application before the target. */
+  arguments: b.array(b.string.utf8.owned).optional,
+});
+
+/** `options.app`: either an application name, or `{ name, arguments }` matching the npm `open` package's shape. */
+export const OpenApp = b.union({ application: b.string.utf8.owned, object: OpenAppTarget });
+
+export const OpenOptions = b.dictionary(
+  {
+    app: OpenApp.nullable,
+    /** Windows and macOS: the promise settles when the launched handler exits. */
+    wait: b.bool.loose.default(false),
+    /** macOS: `open -g`. No effect on other platforms. */
+    background: b.bool.loose.default(false),
+    /** macOS: `open -n`. No effect on other platforms. */
+    newInstance: b.bool.loose.default(false),
+    /** macOS: `open -e`. Windows: the shell verb becomes `edit` instead of `open`. */
+    edit: b.bool.loose.default(false),
+    /** Pre-launch cancellation only. */
+    signal: b.any.optional,
+  },
+  { reportedAs: "options" },
+);
+
+/** `Bun.open(target, options?)` — open a URL, file, or folder with the OS default handler. */
+export const open = b.fn({
+  args: {
+    target: b.string.utf8,
+    options: OpenOptions.nullable.default({}),
+  },
+  returns: b.any,
+  capability: "js",
+  throws: true,
+  rejects: true,
+  requiredArguments: 1,
+  rustPath: "crate::api::open::open",
+});
+
+const openReaction = { args: { value: b.any, context: b.any }, capability: "js" } as const;
+
+/** The reactions that park the `wait: true` promise behind the spawned opener's `exited`. */
+export const openWaitResolve = b.fn({
+  ...openReaction,
+  export: "Bun__BunObject__openWaitResolve",
+  rustPath: "crate::api::open::open_wait_resolve",
+});
+export const openWaitReject = b.fn({
+  ...openReaction,
+  export: "Bun__BunObject__openWaitReject",
+  rustPath: "crate::api::open::open_wait_reject",
+});
+
 export const EditorOptions = b.dictionary(
   {
     editor: b.string.loose.utf8.nullable,

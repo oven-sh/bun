@@ -1523,6 +1523,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
         WTF::Locker locker { sqlite3_handle_lock };
         if (sqlite3_handle) {
             if (selectedSQLitePath.isNull() || selectedSQLitePath != requestedPath) {
+                // The error can start a collection, for which a Thread that waits for this lock does not stop.
+                locker.unlockEarly();
                 throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "SQLite already loaded\nA custom SQLite path can only be selected before SQLite is loaded. Repeating a path is allowed only when that path selected the loaded library."_s));
                 return {};
             }
@@ -1532,6 +1534,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
             sqlite3_lib_path = selectedSQLitePath.legacyCStringPointer();
             WTF::String msg;
             if (lazyLoadSQLiteUnlocked(&msg) == -1) {
+                locker.unlockEarly();
                 throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, msg.impl()));
                 return {};
             }

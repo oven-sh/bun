@@ -41,10 +41,28 @@ function changeConsole(key) {
   let isAccepted;
   inGetterOfStdout(() => (isAccepted = started(() => makeChange(console, key)).join()));
   if (action === "define") Object.defineProperty(console, key, { configurable: false });
-  else if (action === "store") Reflect.set(new Proxy(console, {}), key, "other");
   else same((action === "freeze" ? Object.isFrozen : Object.isSealed)(Object[action](console)), true);
   same([isAccepted, stateOf(console, key)], [true, changedState]);
 }
+
+/** The store comes second, since the other thread may have read the old value. */
+function storeToConsole(store) {
+  let isAccepted;
+  inGetterOfStdout(() => (isAccepted = started(() => makeChange(console, "_stdout")).join()));
+  const isStored = store("_stdout", "other");
+  const expected = change === "delete" ? [true, "writable other"] : [false, changedState];
+  same([isAccepted, isStored, stateOf(console, "_stdout")], [true, ...expected]);
+}
+
+const stores = {
+  store: (key, value) => Reflect.set(new Proxy(console, {}), key, value),
+  receiver: (key, value) => Reflect.set({}, key, value, console),
+  super(key, value) {
+    if (this !== console) return stores.super.call(console, key, value);
+    super[key] = value;
+    return this[key] === value;
+  },
+};
 
 const globalOf = sandbox => vm.runInContext("globalThis", vm.createContext(sandbox));
 
@@ -104,18 +122,15 @@ async function closeOverlay(forwarderOf) {
 }
 
 const cases = {
-  "a native value changes while its getter runs": () => changeConsole("_stdout"),
+  "a native value changes while its getter runs": () =>
+    action in stores ? storeToConsole(stores[action]) : changeConsole("_stdout"),
   "a later property changes while the getter of a native value runs": () => changeConsole("_stderr"),
 
   // A mocked module describes the receiver's property before it stores to it.
   async "a native value changes while a store reads it"() {
     const namespace = await namespaceOf({});
-    let isAccepted;
-    inGetterOfStdout(() => (isAccepted = started(() => makeChange(console, "_stdout")).join()));
-    const isStored = Reflect.set(namespace, "_stdout", "other", action === "proxy" ? new Proxy(console, {}) : console);
-    // The store comes second.
-    const expected = change === "delete" ? [true, "writable other"] : [false, changedState];
-    same([isAccepted, isStored, stateOf(console, "_stdout")], [true, ...expected]);
+    const receiver = action === "proxy" ? new Proxy(console, {}) : console;
+    storeToConsole((key, value) => Reflect.set(namespace, key, value, receiver));
   },
 
   "a property of a contextified object changes": () => changeBehind(globalOf),
@@ -220,6 +235,19 @@ const comparisons = {
       const proxy = new Proxy(object, { preventExtensions, getOwnPropertyDescriptor });
       return [attempt(() => Object.freeze(proxy)), stateOf(object, key)];
     });
+  },
+
+  async "the lookups of a trap in a store that waits for a redefinition"() {
+    const namespace = await namespaceOf({});
+    let lookups = 0;
+    const handler = {
+      get getOwnPropertyDescriptor() {
+        lookups++;
+      },
+    };
+    inGetterOfStdout(() => elsewhere(() => Reflect.defineProperty(console, "_stdout", { enumerable: true })));
+    const isStored = Reflect.set(namespace, "_stdout", "other", new Proxy(console, handler));
+    return [isStored, lookups, stateOf(console, "_stdout")];
   },
 
   "the getter of a native value that changes its object"() {

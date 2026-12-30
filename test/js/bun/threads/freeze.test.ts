@@ -1,6 +1,7 @@
 // Object.freeze() and Object.seal() of what only Bun has. WebKit's JSTests/threads/freeze-*.js have the rest.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
 import { compiled, run } from "./schedules";
@@ -21,6 +22,7 @@ describe("as without threads", () => {
     "a contextified Proxy that waits for a deletion",
     "an export of a mocked module that waits for a reader",
     "a trap that waits for the first read of a native value",
+    "the lookups of a trap in a store that waits for a redefinition",
     "the getter of a native value that changes its object",
     "what Error.prepareStackTrace sees",
   ])("%s", async name => {
@@ -45,6 +47,9 @@ describe("another thread acts at a given step", () => {
     ["a native value changes while its getter runs", "store", "delete"],
     ["a native value changes while its getter runs", "store", "accessor"],
     ["a native value changes while its getter runs", "store", "readOnly"],
+    ["a native value changes while its getter runs", "receiver", "delete"],
+    ["a native value changes while its getter runs", "receiver", "accessor"],
+    ["a native value changes while its getter runs", "super", "delete"],
     ["a native value changes while a store reads it", "direct", "delete"],
     ["a native value changes while a store reads it", "direct", "accessor"],
     ["a native value changes while a store reads it", "direct", "readOnly"],
@@ -143,8 +148,15 @@ describe("a compiled object behind a Proxy", () => {
 describe("a store to a field of a compiled object", () => {
   const command = compiled("store-compiled-fixture.ts");
 
-  for (const way of ["a Proxy", "a receiver"]) {
-    test.concurrent.each(["delete", "readOnly", "accessor"])(
+  for (const [way, changes] of Object.entries({
+    "a Proxy": ["delete", "readOnly", "accessor", "setter", "uncover", "trap"],
+    "a Proxy of a closed object": ["setter"],
+    "a receiver": ["delete", "readOnly", "accessor"],
+    "two Proxies": ["setter"],
+    "the target": ["readOnly"],
+    "the target of a Proxy": ["readOnly", "setter"],
+  })) {
+    test.concurrent.each(changes)(
       `through ${way}: %s`,
       async change => {
         expect(await run([...command(), way, change])).toEqual(done);
@@ -152,4 +164,30 @@ describe("a store to a field of a compiled object", () => {
       120_000,
     );
   }
+});
+
+describe("a store to a compiled class as the receiver", () => {
+  const names = Array.from({ length: 200 }, (_, i) => "C" + i);
+  const command = compiled({
+    source: [
+      ...names.map(name => `class ${name} { static flag = false; static isOn() { return ${name}.flag; } }`),
+      `const classes = [${names}];`,
+      readFileSync(join(import.meta.dir, "store-static-fixture.js"), "utf8"),
+    ].join("\n"),
+  });
+
+  test.concurrent.each([
+    ["flag", "delete"],
+    ["flag", "readOnly"],
+    ["flag", "accessor"],
+    ["isOn", "delete"],
+    ["added", "accessor"],
+    ["0", "readOnly"],
+  ])(
+    "%s: %s",
+    async (key, change) => {
+      expect(await run([...command(), key, change])).toEqual(done);
+    },
+    120_000,
+  );
 });

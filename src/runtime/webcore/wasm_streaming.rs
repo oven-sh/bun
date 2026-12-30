@@ -97,7 +97,10 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
     {
         let body = response.get_body_value();
         if let BodyValue::Error(err) = body {
-            return Err(this.throw_value(err.to_js(this)));
+            // The body is used up now, as after any other read of it: a later call gets an error of its own.
+            let error = err.to_js(this);
+            *body = BodyValue::Used;
+            return Err(this.throw_value(error));
         }
 
         // We're done validating. From now on, deal with extracting the body.

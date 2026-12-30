@@ -229,6 +229,9 @@ inline bool hasOriginalSourcePosition(const JSC::StackFrame& frame)
     return false;
 }
 
+// A frame of a builtin that has no source URL, such as processTicksAndRejections: a trace shows it as native code.
+bool isHiddenBuiltinFrame(const JSC::StackFrame&);
+
 // An async function whose code was dropped while it was suspended (old age, Bun.shrink()) still knows its file and where it starts.
 JSC::FunctionExecutable* suspendedFunctionWithoutCode(const JSC::StackFrame&);
 inline bool hasSourcePosition(const JSC::StackFrame& frame) { return frame.hasLineAndColumnInfo() || suspendedFunctionWithoutCode(frame); }

@@ -27,4 +27,9 @@ inline void attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::
     Bun__attachAsyncStackFromPromise(globalObject, JSC::JSValue::encode(error), promise);
 }
 
+// For an exception that native code caught, which script can have thrown. The error takes the frames only while
+// nothing has decided its stack: it has no frame of its own, no stack kept as text, no place from the parser, no own
+// `stack` property, and it is extensible. Never throws.
+void attachAsyncStackToCaughtError(JSC::JSGlobalObject*, JSC::JSValue error, JSC::JSPromise*);
+
 } // namespace Bun

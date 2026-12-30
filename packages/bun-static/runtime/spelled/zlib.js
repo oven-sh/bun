@@ -130,7 +130,9 @@ const weightOfJob = (mode, size) => (isEncoder(mode) ? $min(size + 4096, MOST_WE
 const longJobs = [];
 let weightOfJobs = 0;
 function startLongJobs() {
-  while (longJobs.length && weightOfJobs < MOST_WEIGHT) $shift(longJobs)();
+  // Under a limit on addresses or data, one would take the room of another.
+  const most = longJobs.length && nativeNumber(Native.isMemoryLimited) ? 1 : MOST_WEIGHT;
+  while (longJobs.length && weightOfJobs < most) $shift(longJobs)();
 }
 
 /** In Bun, a thread reads a longer input, so the program cannot change that behind the call. */

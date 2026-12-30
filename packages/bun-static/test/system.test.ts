@@ -136,6 +136,16 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     expect(events.slice(400).sort()).toEqual(["ERR_BUFFER_TOO_LARGE", "Z_DATA_ERROR"]);
   });
 
+  test.skipIf(isASAN)("takes few threads under a limit on data", async () => {
+    const source = `import { readdirSync } from "node:fs";
+      const text = Array.from({ length: 2e5 + process.argv.length }, (_, n) => n ** 3 % 99991).join();
+      const before = readdirSync("/proc/self/task").length;
+      await burst(20, () => promisify(zlib.brotliCompress)(text));
+      console.log(readdirSync("/proc/self/task").length - before);`;
+    const prefix = ["sh", "-c", 'ulimit -c 0 && ulimit -d 700000 && exec "$0"'];
+    expect(await runBurst(source, ["--without", "parts"], prefix)).toBeLessThan(4);
+  });
+
   describe.each(["parts", "closed,parts", "inference,system"])("without %s", without => {
     test("lets the loop go on", async () => {
       const source = `const text = Array.from({ length: 2e5 + process.argv.length }, (_, n) => n ** 3 % 99991).join();

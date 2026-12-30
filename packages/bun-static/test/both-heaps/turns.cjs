@@ -47,7 +47,8 @@ function side() {
       let sum = 0;
       for (let round = 0; round < 3; round++) {
         this.catchAndDrop(2e6);
-        for (let n = 0; n < 100_000; n++) sum += JSON.parse(JSON.stringify([String(n).padEnd(100)]))[0].length;
+        // Without lists, whose storage may be refused.
+        for (let n = 0; n < 100_000; n++) sum += JSON.parse(JSON.stringify({ s: String(n).padEnd(100) })).s.length;
       }
       return sum;
     },

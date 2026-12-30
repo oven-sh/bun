@@ -121,6 +121,8 @@ RARE B gets_pages_from_malloc(u64 bytes) {
 // The engine paces itself by its own heap, so a single call may take all the room while most of that is garbage.
 // A heap of many cells is left to itself. It may need more for marking than all the spare room, and the engine collects it once no cell fits.
 static B has_few_cells(void) { return most_for_marking_engine() < LEAST_LEFT; }
+// Hardly more than it starts with, which is a block for each kind of cell. Those are larger on ARM64.
+static B has_hardly_any_cells(void) { return most_for_marking_engine() < i64((3 << 20) + 64 * JSC::MarkedBlock::blockSize) / 4; }
 // Only the program's thread gets here, or the collector's while that one is stopped.
 struct Urging final : JSC::HeapObserver {
   JSC::Heap& heap = *BRIDGE.held.heap;
@@ -129,7 +131,9 @@ struct Urging final : JSC::HeapObserver {
   B halts = false;
   // The spare pieces that have made way for the collection that is under way.
   u8 lent = 0;
-  std::optional<JSC::AOT::RuntimeHooks::NoHelperThreadsScope> without_helpers;
+  // The scope has no members, but would still link if it got some. The engine has its own std::optional of it, so this must be another type.
+  struct WithoutHelpers { JSC::AOT::RuntimeHooks::NoHelperThreadsScope scope; std::max_align_t room[4]; };
+  std::optional<WithoutHelpers> without_helpers;
 
   // In malloc. A full collection comes with the next cell that could bring one on.
   void ask(void) {
@@ -143,7 +147,7 @@ struct Urging final : JSC::HeapObserver {
     // Any other has malloc fail first, which makes more way.
     while (step && room < 2 << 20 && gives_spare_piece()) lent++;
     // The threads for a collection keep megabytes, for their stacks and their pages of malloc. A small heap is quickly marked without them.
-    B is_alone = has_few_cells() && room < (most_for_marking_engine() < 1 << 20 ? 3 * LEAST_LEFT : LEAST_LEFT / 2);
+    B is_alone = has_few_cells() && room < (has_hardly_any_cells() ? 3 * LEAST_LEFT : LEAST_LEFT / 2);
     if (is_alone || (STRESSING && stress.seed && stress.below(2))) halts = true, without_helpers.emplace();
   }
   // By now it has set how much may be allocated meanwhile.

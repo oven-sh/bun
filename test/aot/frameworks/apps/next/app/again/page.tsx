@@ -1,8 +1,8 @@
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
+
 export const revalidate = 1;
 
-let rendered = 0;
-
 export default function Page() {
-  rendered++;
-  return <p>a page that is made again: {rendered > 0 ? "rendered" : "never"}</p>;
+  const by = process.env.NEXT_PHASE === PHASE_PRODUCTION_BUILD ? "the build" : "the server";
+  return <p>a page that is made again: by {by}</p>;
 }

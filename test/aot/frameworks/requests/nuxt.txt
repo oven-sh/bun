@@ -1,26 +1,26 @@
-GET /
-GET /data x-asked-by:smoke
-GET /person/21?greeting=hi
-GET /person/abc
-GET /api/hello?name=ada
-POST /api/hello {"numbers":[1,2,3]}
-GET /old
-GET /hello.txt
-GET /nowhere
-GET /api/cookie cookie:gone=1;%20kept=2
-GET /api/stream
-FORM /api/form
-GET /api/fails
-GET /api/validated?n=7
-GET /api/validated?n=seven
-GET /plain
-GET /fetched
-GET /state cookie:who=grace
-GET /guarded
-GET /guarded?pass=yes
-GET /throws
-GET /laid-out
-HEAD /data
-OPTIONS /api/hello
-GET /hello.txt range:bytes=2-5
-GET /hello.txt if-none-match:"nothing"
+GET / -> 200
+GET /data x-asked-by:smoke -> 200
+GET /person/21?greeting=hi -> 200
+GET /person/abc -> 404
+GET /api/hello?name=ada -> 200
+POST /api/hello {"numbers":[1,2,3]} -> 201
+GET /old -> 307
+GET /hello.txt -> 200
+GET /nowhere -> 404
+GET /api/cookie cookie:gone=1;%20kept=2 -> 200
+GET /api/stream -> 200
+FORM /api/form -> 200
+GET /api/fails -> 418
+GET /api/validated?n=7 -> 200
+GET /api/validated?n=seven -> 400
+GET /plain -> 200
+GET /fetched -> 200
+GET /state cookie:who=grace -> 200
+GET /guarded -> 303
+GET /guarded?pass=yes -> 200
+GET /throws -> 500
+GET /laid-out -> 200
+HEAD /data -> 200
+OPTIONS /api/hello -> 404
+GET /hello.txt range:bytes=2-5 -> 200
+GET /hello.txt if-none-match:"nothing" -> 200

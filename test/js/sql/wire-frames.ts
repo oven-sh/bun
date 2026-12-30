@@ -983,8 +983,8 @@ export function mysqlTextResultSetRow(seq: number, cols: (string | Buffer)[]): B
 // sequence ids run on (this result set takes 2 + columns.length + rows.length of them).
 export function mysqlTextResultSet(
   startSeq: number,
-  columns: { name: string; type: number }[],
-  rows: string[][],
+  columns: Parameters<typeof mysqlColumnDefinition>[1][],
+  rows: (string | Buffer)[][],
   statusFlags?: number,
 ): Buffer {
   let seq = startSeq;
@@ -1033,7 +1033,7 @@ export function mysqlBinaryDate(year: number, month: number, day: number, declar
 // The framing is mysqlTextResultSet's (see there for `statusFlags`); only the rows differ.
 export function mysqlBinaryResultSet(
   startSeq: number,
-  columns: { name: string; type: number }[],
+  columns: Parameters<typeof mysqlColumnDefinition>[1][],
   rows: (Buffer | null)[][],
   statusFlags?: number,
 ): Buffer {

@@ -1441,6 +1441,7 @@ test.concurrent.skipIf(!canPreload || isMusl)(
 test.skipIf(!isLinux).each([
   ["computes and none waits", `() => { while (!Atomics.load(state, "done")); }`],
   ["keeps sleeping", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(2); }`],
+  ["sleeps for longer", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(16); }`],
   ["keeps awaiting a timer", `async () => { while (!Atomics.load(state, "done")) await Bun.sleep(2); }`],
 ])("the monitor seldom wakes while a Thread %s", async (_, body) => {
   const script = `
@@ -1469,14 +1470,25 @@ test.skipIf(!isLinux).each([
   expect(result).toEqual({ stdout: "seldom\n", stderr: "", exitCode: 0 });
 });
 
+// Each keeps a carrier. With that many for one core, an idle carrier does not look for work.
+const manyDormantThreads = `
+  const dormant = { count: 0 };
+  for (let i = 0; i < 8; i++) new Thread(async () => { Atomics.add(dormant, "count", 1); await new Promise(() => {}); });
+  while (Atomics.load(dormant, "count") < 8) await Bun.sleep(1);`;
+
 // Its next look is over 30 ms away.
 test.each([
-  ["Bun.sleepSync()", "Bun.sleepSync(2);"],
-  ["a timer", "await Bun.sleep(2);"],
-  ["Atomics.wait()", `Atomics.wait(state, "value", 0, 2);`],
-  ["a new Thread", `new Thread(() => Atomics.store(state, "value", 1)); while (!Atomics.exchange(state, "value", 0));`],
-])("%s does not wait for the next look of a monitor that dozes", async (_, step) => {
-  const script = `
+  ["Bun.sleepSync()", "Bun.sleepSync(2);", ""],
+  ["a timer", "await Bun.sleep(2);", ""],
+  ["a timer among many carriers", "await Bun.sleep(2);", manyDormantThreads],
+  ["Atomics.wait()", `Atomics.wait(state, "value", 0, 2);`, ""],
+  [
+    "a new Thread",
+    `new Thread(() => Atomics.store(state, "value", 1)); while (!Atomics.exchange(state, "value", 0));`,
+    "",
+  ],
+])("%s does not wait for the next look of a monitor that dozes", async (_, step, before) => {
+  const script = `${before}
     console.log(await new Thread(async () => {
       const state = { value: 0 }, times = [];
       for (let i = 0; i < 9; i++) {
@@ -1496,17 +1508,48 @@ test.each([
   expect(Number(result.stdout), dependsOnLoad).toBeLessThan(22);
 });
 
-test("a Thread with only an unref'd timer left does not keep the process until the next look of the monitor", async () => {
+// The limit is too tight for the timers of other systems, and for sweeping a single block in a slow build.
+test.skipIf(!isLinux || isDebug || isASAN)("a sleep ends during a sweep without waiting for the monitor", async () => {
   const script = `
+    import { fullGC } from "bun:jsc";
+    const state = { objects: null, isCollected: 0 };
+    const thread = new Thread(() => {
+      state.objects = Array.from({ length: 400_000 }, (_, i) => new Response("a" + i));
+      Atomics.wait(state, "isCollected", 0);
+      // This wakes the monitor, so that the sweep begins 50 ms from now.
+      new Thread(() => {}).join();
+      const end = performance.now() + 58;
+      Bun.sleepSync(58);
+      return Math.max(0, Math.round(performance.now() - end));
+    });
+    while (!state.objects) await Bun.sleep(1);
+    state.objects.fill(null);
+    fullGC();
+    Atomics.store(state, "isCollected", 1);
+    Atomics.notify(state, "isCollected");
+    console.log(await thread.asyncJoin());`;
+  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script]);
+  expect(result).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
+  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(10);
+});
+
+test.each([
+  ["with only an unref'd timer left", "", "setTimeout(() => {}, 1e6).unref();"],
+  ["with nothing left", "", ""],
+  ["that is the last of many", manyDormantThreads, ""],
+])("a Thread %s does not keep the process until the next look of the monitor", async (_, before, first) => {
+  const script = `${before}
     const state = { end: 0 };
     process.on("exit", () => console.log(Math.round(performance.now() - state.end)));
     new Thread(() => {
-      setTimeout(() => {}, 1e6).unref();
+      ${first}
       for (const end = performance.now() + 125; performance.now() < end;);
       state.end = performance.now();
       return new Promise(() => {});
     });`;
-  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script]);
+  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script], {
+    WTF_numberOfProcessorCores: "1",
+  });
   expect(result).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
   expect(Number(result.stdout), dependsOnLoad).toBeLessThan(60);
 });
@@ -1524,7 +1567,8 @@ test.skipIf(!isLinux)("the monitor wakes for a joiner that becomes ready after a
   // Another carrier can take the Thread before it is joined, and the monitor can be left without a core.
   for (let tries = 0; tries < 8 && !preempted.test(result?.stderr ?? ""); tries++)
     result = await run(cmd, { BUN_JSC_logJSThreadScheduler: "1" });
-  expect(result).toEqual({ stdout: "", stderr: expect.stringMatching(preempted), exitCode: 0 });
+  expect(result).toEqual({ stdout: "", stderr: expect.stringMatching(/ \d+ preempted/), exitCode: 0 });
+  expect(result!.stderr, dependsOnLoad).toMatch(preempted);
 });
 
 describe("ptr() of bun:ffi keeps its buffer", () => {

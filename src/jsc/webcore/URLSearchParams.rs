@@ -121,8 +121,8 @@ impl Init {
         webidl::convert_sequence_of_pairs(cx, object, method, StringType::Usv, |pair| {
             match pair {
                 _ if refusal.is_some() => {}
-                Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
-                    pairs.push(pair);
+                Some((name, value)) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
+                    pairs.push((name.into_name(), value));
                 }
                 _ => {
                     pairs = Converted::new();
@@ -265,7 +265,7 @@ impl URLSearchParams {
         value: WTFString,
     ) -> core::result::Result<(), AllocError> {
         let mut pairs = self.pairs.borrow_mut();
-        let result = try_push(&mut pairs, (name, value));
+        let result = try_push(&mut pairs, (name.into_name(), value));
         self.reported_size.set_list(size_of_list(&pairs));
         drop(pairs);
         result.map_err(|_| AllocError)?;

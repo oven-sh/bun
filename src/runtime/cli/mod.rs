@@ -814,7 +814,8 @@ pub(crate) mod command {
         let (argv, env_argc) = (bun::argv(), bun::bun_options_argc());
         let command_line = argv.iter().skip(1 + env_argc).take_while(|word| {
             name_ahead = name_ahead.filter(|name| !core::ptr::eq(**name, *word));
-            positionals += usize::from(name_ahead.is_none() && !word.starts_with(b"-"));
+            positionals +=
+                usize::from(name_ahead.is_none() && !word.trim_ascii_start().starts_with(b"-"));
             let is_own = match tag {
                 // They pass no arguments on.
                 Tag::BuildCommand
@@ -837,9 +838,11 @@ pub(crate) mod command {
             .filter(|_| tag != Tag::BunxCommand)
             .and_then(|text| super::node_options::split_environment_variable(text).ok())
             .unwrap_or_default();
-        (argv.iter().skip(1).take(env_argc))
-            .chain(command_line)
-            .for_each(refuse_if_permission_flag);
+        let mut option: &[u8] = b"";
+        for word in (argv.iter().skip(1).take(env_argc)).chain(command_line) {
+            refuse_if_permission_flag(word);
+            refuse_restrictions_for_node(core::mem::replace(&mut option, word), word);
+        }
         for word in &node_options {
             refuse_if_permission_flag(word);
         }
@@ -858,27 +861,20 @@ pub(crate) mod command {
 
     /// npm and pnpm hand the values of these options to Node.js. Bun skips them.
     pub(crate) fn refuse_restrictions_for_node(option: &[u8], value: &[u8]) {
-        use super::node_options::{
-            REMOVED_RESTRICTIONS, normalize, split_environment_variable, without_value,
-        };
-        if !matches!(
-            option,
-            b"--node-arg" | b"--node-options" | b"--config.node-options" | b"--config.nodeOptions"
-        ) {
+        use super::node_options::{REMOVED_RESTRICTIONS, normalize, without_value};
+        let is_setting = option.strip_prefix(b"--config.").is_some_and(|name| {
+            let letters = name.iter().filter(|it| !matches!(it, b'-' | b'_'));
+            letters.map(u8::to_ascii_lowercase).eq(*b"nodeoptions")
+        });
+        if !is_setting && !matches!(option, b"--node-arg" | b"--node-options") {
             return;
         }
-        let words = split_environment_variable(value);
-        for name in REMOVED_RESTRICTIONS
-            .into_iter()
-            .chain([b"permission".as_slice()])
-        {
-            let is_given = match &words {
-                Ok(words) => words
-                    .iter()
-                    .any(|it| normalize(without_value(it)).strip_prefix(b"--") == Some(name)),
-                Err(_) => strings::contains(value, name),
-            };
-            if is_given {
+        // A value from `BUN_OPTIONS` still has its quotes.
+        for word in strings::tokenize_any(value, b" \"'") {
+            let flag = normalize(without_value(word));
+            if let Some(name) = flag.strip_prefix(b"--")
+                && (name == b"permission" || REMOVED_RESTRICTIONS.contains(&name))
+            {
                 Output::err_generic(
                     "--{} can't be used with this command",
                     (bstr::BStr::new(name),),

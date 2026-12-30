@@ -154,6 +154,8 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       run(String(dir), ["exec", "--cwd", ".", "--permission", "cat secret.txt"]),
       run(String(dir), ["exec", "cat secret.txt", "--permission"]),
       run(String(dir), ["--permission", "x", "--no-install", "tool"]),
+      run(String(dir), ["install", "--node-options", " --permission"]),
+      run(String(dir), ["create", "--node-options", " --permission"]),
       ...["install", "add", "remove", "update"].map(command =>
         run(String(dir), [command, "./none", "--node-options=--permission"]),
       ),
@@ -164,7 +166,16 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       ),
     ]);
     const refused = { stdout: "", stderr: "error: --permission can't be used with this command", exitCode: 1 };
-    expect(results).toEqual(Array(19).fill(refused));
+    expect(results).toEqual(Array(21).fill(refused));
+  });
+
+  test("other values of --node-options are not refused", async () => {
+    using dir = tempDir("permission", { "package.json": "{}" });
+    const results = await Promise.all([
+      run(String(dir), ["install", "--node-options", " --no-warnings"]),
+      run(String(dir), ["exec", "--config.node-options=", "echo a --permission"]),
+    ]);
+    expect(results).toMatchObject([{ exitCode: 0 }, { stdout: "a --permission", exitCode: 0 }]);
   });
 
   // The tool is a shell script.
@@ -187,6 +198,13 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       ],
       ["--node-arg '--permission --allow-net' tool", {}, refused],
       ["--config.nodeOptions=--permission tool", {}, refused],
+      ["--config.NODE_OPTIONS=--permission tool", {}, refused],
+      ["tool", { BUN_OPTIONS: "--node-options='--permission --allow-net'" }, refused],
+      [
+        "--config.NODE_OPTIONS=--no-warnings --config.other=--permission tool a",
+        {},
+        { stdout: "a", stderr: "", exitCode: 0 },
+      ],
       ["--config.node-options=--permission tool", {}, refused],
       ["tool", { BUN_OPTIONS: "--node-options=--permission" }, refused],
       [

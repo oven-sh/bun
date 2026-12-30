@@ -4216,7 +4216,7 @@ fn transpile_file<const DATA_ONLY: bool>(
 
     let _specifier = specifier.to_utf8();
     let referrer_slice = referrer.to_utf8();
-    let type_attribute_str: Option<&[u8]> = type_attribute.and_then(|s| s.as_utf8());
+    let type_attribute = type_attribute.map(bun_core::String::to_utf8);
 
     let mut virtual_source_to_use: Option<bun_ast::Source> = None;
     let mut source_blob: Option<crate::webcore::Blob> = None;
@@ -4225,7 +4225,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         jsc_vm,
         &mut virtual_source_to_use,
         &mut source_blob,
-        type_attribute_str,
+        type_attribute.as_deref(),
     ) {
         Ok(lr) => lr,
         Err(_) => {

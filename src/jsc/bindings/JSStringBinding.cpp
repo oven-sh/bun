@@ -67,13 +67,6 @@ extern "C" JSString* JSC__JSValue__toUSVString(EncodedJSValue value, JSGlobalObj
 
 extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string) { return ownsItsCharacters(string); }
 
-extern "C" StringImpl* JSC__Identifier__latin1AtomFor(JSGlobalObject* globalObject, StringImpl& string)
-{
-    if (string.is8Bit() || string.isAtom() || !WTF::charactersAreAllLatin1(string.span16()))
-        return nullptr;
-    return Identifier::fromString(globalObject->vm(), String(string)).releaseImpl().leakRef();
-}
-
 static NEVER_INLINE EncodedJSValue createAnyString(JSGlobalObject* globalObject, const uint8_t* characters, size_t byteLength, bool is8Bit)
 {
     RefPtr impl = tryCopyCharacters({ characters, byteLength }, is8Bit);

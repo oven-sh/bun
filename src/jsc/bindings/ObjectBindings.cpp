@@ -602,8 +602,6 @@ extern "C" void JSC__ErrorInstance__putUnderAtom(EncodedJSValue error, JSGlobalO
 extern "C" bool JSC__JSObject__putDirectNamedBy(JSObject* object, JSGlobalObject* globalObject, JSString* name, EncodedJSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    auto* impl = name->tryGetValueImpl();
-    RefPtr latin1IfPossible = impl && !impl->is8Bit() && !impl->isAtom() ? AtomStringImpl::add(impl->span16()) : nullptr;
     // toIdentifier() lets go of the last string that it was asked about, which can run the finalizer of an addon.
     auto atom = name->toAtomString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);

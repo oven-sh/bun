@@ -399,10 +399,6 @@ unsafe extern "C" {
         value: JsLocal<'_>,
         global: &JSGlobalObject,
     ) -> Option<WTFString>;
-    safe fn JSC__Identifier__latin1AtomFor(
-        heap: &JsHeap<'_>,
-        string: &WTFStringImplStruct,
-    ) -> Option<WTFString>;
 }
 
 impl<'a> JsLocal<'a, JSString> {
@@ -676,11 +672,6 @@ impl<'a> JsHeap<'a> {
             }
             _ => WTFString::try_copy(text).map(PreparedString::ToCreate),
         }
-    }
-
-    /// The atom for a 16-bit string that could be an 8-bit one.
-    pub fn latin1_atom_for(&self, string: &WTFStringImplStruct) -> Option<WTFString> {
-        JSC__Identifier__latin1AtomFor(self, string)
     }
 }
 

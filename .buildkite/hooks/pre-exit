@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Fallback Buildkite annotation for infra failures.
 #
-# `scripts/runner.node.ts` (test steps) and `scripts/build/ci.ts` (build steps)
-# post their own failure annotations, then set build meta-data key
-# `reported-$BUILDKITE_JOB_ID` via markBuildkiteStepReported() just before
-# exiting. Anything that kills the step before that marker is written (agent
-# command-hook failures such as a tart guest that never boots, artifact
-# download failures, `node` missing, the runner/build script itself crashing)
-# leaves the job red with nothing in the build's annotation list, so the
-# failure is only discoverable by opening the raw log. This repository pre-exit
-# hook posts a generic annotation for any such job so it shows up alongside
-# test/build failures.
+# `scripts/runner.node.ts` (test steps), `scripts/build/ci.ts` (build steps)
+# and `scripts/rust-test.ts` (cargo-test steps) post their own failure
+# annotations, then set build meta-data key `reported-$BUILDKITE_JOB_ID` via
+# markBuildkiteStepReported() just before exiting. Anything that kills the
+# step before that marker is written (agent command-hook failures such as a
+# tart guest that never boots, artifact download failures, `node` missing, the
+# runner/build script itself crashing) leaves the job red with nothing in the
+# build's annotation list, so the failure is only discoverable by opening the
+# raw log. This repository pre-exit hook posts a generic annotation for any
+# such job so it shows up alongside test/build failures.
 #
 # The marker is build meta-data, which is server-side and so remains visible
 # here even when the reporter ran inside an ephemeral VM (the darwin tart

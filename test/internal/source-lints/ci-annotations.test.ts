@@ -6,7 +6,12 @@
  */
 import { describe, expect, test } from "bun:test";
 
-import { parseAnnotation, parseAnnotations, type Annotation } from "../../../scripts/build/annotations.ts";
+import {
+  formatAnnotationToHtml,
+  parseAnnotation,
+  parseAnnotations,
+  type Annotation,
+} from "../../../scripts/build/annotations.ts";
 
 // rustc's human-readable format (`cargo build` output): a header line, the
 // `-->` location, the rendered span with `|` gutters, optional `=` notes, and
@@ -151,11 +156,87 @@ describe("rustc diagnostics", () => {
   test("cargo's per-crate warning summaries are not diagnostics", () => {
     const output = [
       "warning: `bun_http` (lib) generated 2 warnings",
+      "warning: `bun_http` (lib test) generated 2 warnings (1 duplicate)",
       "warning: 2 warnings emitted",
       "error: could not compile `bun_http` (lib) due to 1 previous error; 2 warnings emitted",
       "",
     ].join("\n");
     expect(parseAnnotations(output).annotations).toEqual([]);
+  });
+
+  test("a diagnostic whose message has a word of those summaries is one", () => {
+    // rustc of nightly-2026-11-14, for a name that a deny(warnings) and a missing module make an error of.
+    const unusedVariable = [
+      "error: unused variable: `generated`",
+      " --> src/http/tests/headers.rs:4:9",
+      "  |",
+      "4 |     let generated = 1;",
+      "  |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_generated`",
+    ];
+    const unresolvedImport = [
+      "error[E0425]: cannot find function `emitted` in this scope",
+      " --> src/http/tests/headers.rs:9:5",
+      "  |",
+      "9 |     emitted();",
+      "  |     ^^^^^^^ not found in this scope",
+    ];
+    const output = [...unusedVariable, "", ...unresolvedImport, "", ""].join("\n");
+    expect(parseAnnotations(output).annotations.map(({ title, line, column }) => ({ title, line, column }))).toEqual([
+      { title: "unused variable: `generated`", line: 4, column: 9 },
+      { title: "[E0425] cannot find function `emitted` in this scope", line: 9, column: 5 },
+    ]);
+  });
+
+  test("the location is read behind a message of more than one line", () => {
+    // rustc of nightly-2026-11-14, for `compile_error!("this target needs the iocp feature\nenable it with ..")`.
+    const twoLines = [
+      "error: this target needs the iocp feature",
+      "       enable it with --features iocp",
+      " --> src/iocp/tests/port.rs:1:1",
+      "  |",
+      '1 | compile_error!("this target needs the iocp feature\\nenable it with --features iocp");',
+      "  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+    ];
+    // The location of a note is not that of a diagnostic that has none.
+    const noLocation = [
+      "error: linking with `cc` failed: exit status: 1",
+      "  |",
+      "  = note: rust-lld: error: undefined symbol: Bun__missing",
+      "note: the symbol is declared here",
+      " --> src/http/lib.rs:3:1",
+    ];
+    expect(parseAnnotations([...twoLines, "", ...noLocation, ""].join("\n")).annotations).toEqual([
+      {
+        source: "rustc",
+        level: "error",
+        title: "this target needs the iocp feature",
+        filename: "src/iocp/tests/port.rs",
+        line: 1,
+        column: 1,
+        content: twoLines.join("\n"),
+        metadata: {},
+      },
+      {
+        source: "rustc",
+        level: "error",
+        title: "linking with `cc` failed: exit status: 1",
+        filename: undefined,
+        line: undefined,
+        column: undefined,
+        content: noLocation.join("\n"),
+        metadata: {},
+      },
+    ]);
+  });
+});
+
+describe("formatAnnotationToHtml", () => {
+  test("the title is text: a type of rustc's message keeps its arguments in the summary", () => {
+    // Build 99615 showed this title as "... `Cow<'_, str>: AsRef` is not satisfied".
+    const title = "[E0277] the trait bound `Cow<'_, str>: AsRef<OsStr>` is not satisfied";
+    expect(formatAnnotationToHtml({ title, content: "" })).toStartWith(
+      "<details><summary>[E0277] the trait bound &#96;Cow&lt;&#039;_, str&gt;: AsRef&lt;OsStr&gt;&#96; is not satisfied",
+    );
   });
 });
 

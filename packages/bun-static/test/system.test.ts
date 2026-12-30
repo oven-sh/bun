@@ -100,14 +100,17 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     expect(share).toBeLessThan(0.4);
   });
 
-  test.skipIf(isASAN).each([0, 1])("needs no engine to reject what has no room, with a size: %d", async hasSize => {
-    const source = `const frame = zlib.zstdCompressSync(Buffer.alloc(2e6, "ab"), { params: { [zlib.constants.ZSTD_c_contentSizeFlag]: ${hasSize} } });
-      const all = await Promise.allSettled(Array.from({ length: 900 }, () => Bun.zstdDecompress(frame)));
-      console.log(JSON.stringify([...new Set(all.map(x => x.reason?.name ?? x.value.latin1Slice(2e6 - 2)))].sort()));`;
-    // Under some limits, the results leave no room for the program's small objects.
-    const script = `ulimit -c 0; for n in 120 125 130 135 140 145; do
-      (ulimit -d $((n * 10000)) && BUN_STATIC_STATS=requests exec "$0") 2>>log && break
-    done; ! grep "starting the engine" log >&2`;
+  test.skipIf(isASAN).each([
+    [5e5, 1],
+    [2e6, 0],
+    [2e6, 1],
+    [3e7, 0],
+    [3e7, 1],
+  ])("needs no engine to reject what has no room: %d bytes, with a size: %d", async (size, hasSize) => {
+    const source = `const frame = zlib.zstdCompressSync(Buffer.alloc(${size}, "ab"), { params: { [zlib.constants.ZSTD_c_contentSizeFlag]: ${hasSize} } });
+      const all = await Promise.allSettled(Array.from({ length: ${9e8 / size} }, () => Bun.zstdDecompress(frame)));
+      console.log(JSON.stringify([...new Set(all.map(x => x.reason?.name ?? x.value.latin1Slice(${size - 2})))].sort()));`;
+    const script = `ulimit -c 0 && ulimit -d 700000 && BUN_STATIC_STATS=requests "$0" 2>"$0.log" && ! grep "starting the engine" "$0.log" >&2`;
     expect(await runBurst(source, undefined, ["sh", "-c", script])).toEqual(["RangeError", "ab"]);
   });
 

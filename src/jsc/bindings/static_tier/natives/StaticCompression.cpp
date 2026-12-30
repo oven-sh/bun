@@ -96,6 +96,8 @@ static Value codecChange(uint64_t id, int level, int strategy)
 }
 extern "C" void mi_collect(bool) noexcept;
 static void releaseMemory() { mi_collect(true); }
+static bool isMemoryLimited() { return Memory::isLimited; }
+static double roomUnderLimit() { return Memory::runtime->stillAllowed(); }
 static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* owner)
 {
     // A short one may have far more room than it needs.
@@ -211,7 +213,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(codecOpen), STATIC_NATIVE(codecClose), STATIC_NATIVE(codecStep), STATIC_NATIVE(codecReset),
         STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum),
-        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd), STATIC_NATIVE(codecPlainJob) };
+        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd), STATIC_NATIVE(codecPlainJob), STATIC_NATIVE(isMemoryLimited), STATIC_NATIVE(roomUnderLimit) };
     return natives;
 }
 

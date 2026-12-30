@@ -1995,6 +1995,7 @@ const SYSTEM = {
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
+  hasRoom: bytes => $c_has_room(bytes >>> 0),
   /** Before a client of a server is read or accepted. It may collect. */
   beforeInput: () => void $c_sys_before_input(),
   shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),

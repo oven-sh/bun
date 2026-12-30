@@ -691,6 +691,111 @@ impl<'a> Printer<'a, '_> {
             || is_liquid_without_blank_line)
     }
 
+    /// True if the children of `parent` are printed with nothing before them on their lines: the top of the file, and a
+    /// `:::` directive there.
+    fn has_lines_without_prefix(&self, mut parent: NodeId) -> bool {
+        loop {
+            match self.node(parent) {
+                Some(node) if node.kind == Kind::Directive => parent = node.parent,
+                Some(node) => return node.kind == Kind::Root,
+                None => return false,
+            }
+        }
+    }
+
+    /// True if what oxfmt's printer does after a line that is no columns wide applies to the paragraph `node`: a
+    /// paragraph of a file of Markdown with nothing before it on its lines, whose last line has only characters without
+    /// a width, like U+200B. The printer takes such a line for one that hasn't started, and prints no line break after
+    /// it. Where the lines are wrapped, only a paragraph that is nothing else is known to end with such a line.
+    fn ends_with_zero_width_line(&self, node: &Node) -> bool {
+        if node.kind != Kind::Paragraph
+            || !self.options.flavor.is_oxfmt()
+            || !self.has_lines_without_prefix(node.parent)
+            || self.parser != Parser::Markdown
+            || self.is_in_template
+            || self.options.is_in_markdown
+        {
+            return false;
+        }
+        let text = self.source(node).trim_ascii();
+        let width = |text: &[u8]| crate::ir::width::string_width_as(text, self.options.flavor);
+        // The last character says no for every line that ends with a letter, before the line is measured.
+        let Some((_, len)) = last_char(text).filter(|(last, _)| !last.is_ascii()) else {
+            return false;
+        };
+        if width(&text[text.len() - len..]) != 0 {
+            return false;
+        }
+        let line = match bun_core::strings::last_index_of_char(text, b'\n') {
+            None => text,
+            Some(at) if self.options.prose_wrap == ProseWrap::Preserve => {
+                text[at + 1..].trim_ascii_start()
+            }
+            Some(_) => return false,
+        };
+        width(line) == 0
+    }
+
+    /// After a line that is no columns wide, the empty line before the next block is one line break in oxfmt. That is
+    /// followed before a block that ends a paragraph wherever it starts, so the blocks stay what they are.
+    #[inline]
+    fn zero_width_line_takes_the_empty_line(&self, id: NodeId, node: &Node) -> bool {
+        self.options.flavor.is_oxfmt() && self.ends_paragraph_with_zero_width_line(id, node)
+    }
+
+    /// True if `node` is such a block and the paragraph before it ends with such a line.
+    fn ends_paragraph_with_zero_width_line(&self, id: NodeId, node: &Node) -> bool {
+        let ends_paragraph = match node.kind {
+            Kind::Heading => !self.is_setext_heading(node),
+            // Only a list that starts with 1 ends a paragraph, and none whose first item is empty.
+            Kind::List => {
+                let first = node.first_child;
+                (self.node(first)).is_some_and(|item| item.first_child != NONE)
+                    && (!node.ordered || ordered_item_info(self.original, self.tree, first).0 == 1)
+            }
+            Kind::Code => !is_indented_code(self.original, self.tree, id),
+            Kind::Blockquote
+            | Kind::Table
+            | Kind::Math
+            | Kind::Directive
+            | Kind::FootnoteDefinition => true,
+            // The paragraph would go on with the first line of these, or `---` would make a heading of it. Before
+            // HTML, oxfmt prints no line break at all the next time, which makes text of the tag.
+            Kind::Paragraph
+            | Kind::ThematicBreak
+            | Kind::Definition
+            | Kind::LiquidNode
+            | Kind::Html => false,
+            // What doesn't come after a paragraph of a file of Markdown.
+            Kind::Root
+            | Kind::FrontMatter
+            | Kind::ListItem
+            | Kind::TableRow
+            | Kind::TableCell
+            | Kind::Text
+            | Kind::Emphasis
+            | Kind::Strong
+            | Kind::Delete
+            | Kind::InlineCode
+            | Kind::Break
+            | Kind::Link
+            | Kind::Image
+            | Kind::LinkReference
+            | Kind::ImageReference
+            | Kind::FootnoteReference
+            | Kind::InlineMath
+            | Kind::WikiLink
+            | Kind::Import
+            | Kind::Export
+            | Kind::Jsx
+            | Kind::EsComment
+            | Kind::Sentence => false,
+        };
+        ends_paragraph
+            && (self.node(node.previous))
+                .is_some_and(|previous| self.ends_with_zero_width_line(previous))
+    }
+
     /// oxfmt's `front_matter_risk`: the document's first paragraph starts with `---` or `+++`, and what follows would
     /// close front matter when the output is parsed again.
     fn would_be_front_matter(&self, paragraph: &Node) -> bool {
@@ -767,7 +872,9 @@ impl<'a> Printer<'a, '_> {
                     parts.push(Doc::Dedent(Box::new(hardline())));
                 } else if !parts.is_empty() && self.should_pre_print_hardline(node) {
                     parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]);
-                    if self.should_pre_print_double_hardline(node) {
+                    if self.should_pre_print_double_hardline(node)
+                        && !self.zero_width_line_takes_the_empty_line(child, node)
+                    {
                         parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]);
                     }
                 }
@@ -1609,6 +1716,12 @@ impl<'a> Printer<'a, '_> {
         match node.kind {
             Kind::Root => match node.first_child {
                 NONE => Doc::EMPTY,
+                // In oxfmt the line break at the end of the file is one that isn't printed after such a line.
+                _ if (self.node(node.last_child))
+                    .is_some_and(|last| self.ends_with_zero_width_line(last)) =>
+                {
+                    self.print_root(id)
+                }
                 _ => docs![self.print_root(id), hardline()],
             },
             Kind::FrontMatter => self.print_front_matter(node),

@@ -460,7 +460,11 @@ impl Emitter<'_, '_> {
                 adds_parens && expand_last_arg && self.flavor == Flavor::Oxfmt
             }
             K::Body | K::Seq | K::Array | K::Object | K::Jsx | K::Arrow => true,
-            K::Template | K::Tagged => self.is_multiline_template_starting_on_same_line(body),
+            // In oxfmt a template that a chain ends with starts on the next line.
+            K::Template | K::Tagged => {
+                !(is_chain && self.flavor == Flavor::Oxfmt)
+                    && self.is_multiline_template_starting_on_same_line(body)
+            }
             _ => {
                 adds_parens
                     && (!should_break_chain || (expand_last_arg && self.flavor == Flavor::Oxfmt))

@@ -1,0 +1,129 @@
+------------------
+{ printWidth: 80 }
+------------------
+Some paragraph.
+
+​
+## Heading
+
+text
+​
+### Heading
+
+​
+> quote
+
+‌
+- item
+- item
+
+⁠
+1. item
+2. item
+
+­
+```js
+code;
+```
+
+- in an item
+
+  ​
+
+  ## Heading
+
+> in a quote
+>
+> ​
+>
+> ## Heading
+
+text ​
+
+## Heading
+
+ 
+
+## Heading
+
+​
+| a   | b   |
+| --- | --- |
+| 1   | 2   |
+
+​
+$$
+x
+$$
+
+​
+[^1]: note
+
+the end
+
+​
+-------------------
+{ printWidth: 100 }
+-------------------
+Some paragraph.
+
+​
+## Heading
+
+text
+​
+### Heading
+
+​
+> quote
+
+‌
+- item
+- item
+
+⁠
+1. item
+2. item
+
+­
+```js
+code;
+```
+
+- in an item
+
+  ​
+
+  ## Heading
+
+> in a quote
+>
+> ​
+>
+> ## Heading
+
+text ​
+
+## Heading
+
+ 
+
+## Heading
+
+​
+| a   | b   |
+| --- | --- |
+| 1   | 2   |
+
+​
+$$
+x
+$$
+
+​
+[^1]: note
+
+the end
+
+​
+===================== End =====================

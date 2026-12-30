@@ -2,6 +2,7 @@
 
 use super::Parser as Syntax;
 use super::misc::{ends_with_hex_escape, ends_with_unescaped_backslash};
+use super::parse::CssNode;
 use super::postcss::Kind;
 use super::printer::{Printer, Statement};
 use super::sink::Separator;
@@ -877,6 +878,24 @@ impl<'a> Printer<'a, '_> {
         .ends_with(b",")
     }
 
+    /// oxfmt prints a map in the arguments of `@include` or of a function as it prints one in a declaration: the
+    /// comments above a pair are on lines of their own, and the pair is laid out as if they weren't there. `value` is
+    /// what is after the `:` of the pair. Above any other value, and anywhere else in the params of an at-rule, a
+    /// comment stays on the line of the pair if it can. The parameters of `@mixin` and `@function` are no arguments.
+    fn is_map_in_arguments(
+        &self,
+        statement: Statement<'_, 'a>,
+        at_rule: &CssNode<'a>,
+        value: Option<ValueRef<'_>>,
+    ) -> bool {
+        value.is_some_and(|it| it.kind() == ValueKind::ParenGroup)
+            && match at_rule.name {
+                b"include" => true,
+                b"mixin" | b"function" => false,
+                _ => self.value_function(statement.values).is_some(),
+            }
+    }
+
     /// Prints the comments before the key of `item`, a key-value pair in `list`, the way oxfmt does: as siblings of the
     /// pair rather than part of it, each on its own line if the pair takes more than one line. Returns true if it
     /// opened a group for that, which the caller must close after the pair.
@@ -889,12 +908,16 @@ impl<'a> Printer<'a, '_> {
         if self.flavor == Flavor::Prettier
             || item.kind() != ValueKind::CommaGroup
             || !item.group(0).is_some_and(is_comment)
-            || self.enclosing_at_rule(statement).is_some()
         {
             return false;
         }
         let count = item.groups().take_while(|it| is_comment(*it)).count();
         if count == 0 || !item.group(count + 1).is_some_and(is_colon) {
+            return false;
+        }
+        if (self.enclosing_at_rule(statement)).is_some_and(|at_rule| {
+            !self.is_map_in_arguments(statement, at_rule, item.group(count + 2))
+        }) {
             return false;
         }
         self.sink.start_group(false);

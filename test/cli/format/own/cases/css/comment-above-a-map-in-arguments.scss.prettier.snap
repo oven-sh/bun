@@ -1,0 +1,113 @@
+------------------
+{ printWidth: 80 }
+------------------
+@include some-mixin(
+  (
+    // comment
+    light: (color: red)
+  )
+);
+
+@include m(
+  (
+    dark: (
+      color: blue,
+    ),
+    // c
+    light: (
+        color: red,
+      ),
+    /* d */
+      other: (
+        a: (
+          color: red,
+        ),
+      ),
+  )
+);
+
+@include m(
+  // c
+  $k: (color: red)
+);
+
+@include m(
+  /* b */ // c
+  $k: 1
+);
+
+@function f() {
+  @return g(
+    (
+      // c
+      k: (a: 1)
+    )
+  );
+}
+
+a {
+  width: fn(
+    (
+      // c
+      light: (color: red)
+    )
+  );
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+@include some-mixin(
+  (
+    // comment
+    light: (color: red)
+  )
+);
+
+@include m(
+  (
+    dark: (
+      color: blue,
+    ),
+    // c
+    light: (
+        color: red,
+      ),
+    /* d */
+      other: (
+        a: (
+          color: red,
+        ),
+      ),
+  )
+);
+
+@include m(
+  // c
+  $k: (color: red)
+);
+
+@include m(
+  /* b */ // c
+  $k: 1
+);
+
+@function f() {
+  @return g(
+    (
+      // c
+      k: (a: 1)
+    )
+  );
+}
+
+a {
+  width: fn(
+    (
+      // c
+      light: (color: red)
+    )
+  );
+}
+
+===================== End =====================

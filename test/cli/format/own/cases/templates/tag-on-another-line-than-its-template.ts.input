@@ -1,0 +1,51 @@
+const f = (x) => styled(x)<{
+  d: number;
+}>``;
+
+const g = (x) => styled.div<{
+  d: number;
+}>`
+  color: ${(props) => props.d};
+`;
+
+const h = () => gql<{
+  a: 1;
+}>`
+  query {
+    a
+  }
+`;
+
+foo(styled(x)<{
+  d: number;
+}>`color: red;`);
+
+const onOneLine = (x) => styled(x)<{ d: number }>`
+  color: red;
+`;
+
+const noLanguage = (x) => foo(x)<{
+  d: number;
+}>``;
+
+const declared = styled(x)<{
+  d: number;
+}>``;
+
+const chain = (a) => (b) => css`
+  color: red;
+`;
+
+const chainOfText = (a) => (b) => `
+  text
+`;
+
+const chainOnOneLine = (a) => (b) => css``;
+
+foo((a) => (b) => css`
+  color: red;
+`);
+
+const chainOfIndentedText = (a) => (b) => `
+  text
+  `;

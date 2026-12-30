@@ -20,7 +20,7 @@ mod tokenizer;
 mod verify;
 
 use crate::css::doc::{self, Elements};
-use crate::options::HtmlWhitespaceSensitivity;
+use crate::options::{Flavor, HtmlWhitespaceSensitivity};
 use crate::range::{Offsets, normalized_len};
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejected, Rejection};
@@ -150,6 +150,19 @@ pub fn format(
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FormatError> {
+    // oxfmt has its Prettier format Handlebars, with the style sheets and the front matter in it. Only the classes are
+    // sorted as oxfmt sorts them.
+    let for_prettier;
+    let options = match options.flavor.is_oxfmt() {
+        true => {
+            for_prettier = FormatOptions {
+                flavor: Flavor::Prettier,
+                ..options.clone()
+            };
+            &for_prettier
+        }
+        false => options,
+    };
     let original = text;
     let first = if text.starts_with(BOM) { BOM.len() } else { 0 };
     let Offsets { start, end, .. } = Offsets::new(original, first, options);

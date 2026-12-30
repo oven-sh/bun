@@ -57,12 +57,13 @@ struct Block {
     enum Kind : size_t {
         Foreign,
         Room,
-        ASCII,
+        Latin1,
+        UTF16,
         UTF8,
     };
     std::shared_ptr<uint8_t> start;
-    size_t size : 62;
-    Kind kind : 2 = Foreign;
+    size_t size : 61;
+    Kind kind : 3 = Foreign;
 };
 
 // An array of many small items in one block, for programs in parts. Each is its kind, a number, and that many bytes if it has any.

@@ -29,15 +29,25 @@ INLINE const Natives::Block* room_in(const Natives::Value& value) {
   return block && block->kind ? block : nullptr;
 }
 // Of a large cell of bytes, which has the characters behind room for the start of a string.
-static P as_text(P cell, u64 length) { return set_sequence(cell, STRING_TAG, length, P_R(cell + 16), 0), PAGE_OF(cell)->is_string = true, PAGE_OF(cell)->is_bytes = false, cell; }
+static P as_text(P cell, u64 length, u32 wide = 0) { return set_sequence(cell, STRING_TAG, length, P_R(cell + 16), wide), PAGE_OF(cell)->is_string = true, PAGE_OF(cell)->is_bytes = false, cell; }
+// Its life begins now. Otherwise it would take a full collection to free it.
+static void make_young(P cell) {
+  if (!is_outside(cell) && unmark(P_R(cell)) && IS_BULK(*PAGE_OF(cell))) marked_bulk -= size_of_cell(P_R(cell)), young_bulk += size_of_cell(P_R(cell));
+}
+// Such as the one that a text has been decoded from.
+static void free_unused_rooms(void) {
+  lent_rooms->removeAllMatching([](LentRoom& room) {
+    if (!room.user.expired() || is_outside(room.cell)) return false;
+    return std::atomic_thread_fence(std::memory_order_acquire), make_young(room.cell), dealloc(room.cell), true;
+  });
+}
 // The storage of a typed array, or a string.
 OUTLINE P take_room(const Natives::Block& block) {
   B is_text = block.kind != Natives::Block::Room;
   P cell = (P)block.start.get() - 16 * is_text;
-  if (is_text) note_length(block.size), as_text(cell, block.size);
+  if (u32 wide = block.kind == Natives::Block::UTF16 ? WIDE : 0; is_text) note_length(block.size >> wide), as_text(cell, block.size >> wide, wide);
   RELEASE_ASSERT(lent_rooms->removeFirstMatching([&](LentRoom& room) { return room.cell == cell; }));
+  if (is_text) free_unused_rooms();
   has_lent_rooms = !lent_rooms->isEmpty();
-  // Its life begins now. Otherwise it would take a full collection to free it.
-  if (!is_outside(cell) && unmark(P_R(cell)) && IS_BULK(*PAGE_OF(cell))) marked_bulk -= size_of_cell(P_R(cell)), young_bulk += size_of_cell(P_R(cell));
-  return cell;
+  return make_young(cell), cell;
 }

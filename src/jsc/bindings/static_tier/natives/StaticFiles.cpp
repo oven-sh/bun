@@ -174,6 +174,37 @@ static String textOf(Bytes bytes, StringView encoding)
     return std::get<String>(std::get<List>(fileJob("decode", { 0, encoding, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0].held);
 }
 
+// If such files keep coming, the allocator has their memory at hand, and only a long copy takes more time than a room.
+static bool paysToAskForRoom(size_t size)
+{
+    static std::atomic<uint64_t> lastTime, count;
+    if (size <= 1 << 20 || size > maxLength / 8)
+        return false;
+    if (uint64_t now = MonotonicTime::now().secondsSinceEpoch().milliseconds(); now > lastTime.exchange(now) + 1000)
+        count = 0;
+    return size > 16 << 20 || count++ < 2;
+}
+// As textOf for valid UTF-8, right into a room. Or nothing.
+static std::optional<Block> textInRoom(std::span<const char> bytes)
+{
+    if (!paysToAskForRoom(bytes.size()) || !simdutf::validate_utf8(bytes.data(), bytes.size()))
+        return {};
+    uint8_t highest = 0;
+    for (size_t at = 0, step = 4096; at < bytes.size() && highest <= 0xc3; at += step)
+        for (uint8_t byte : bytes.subspan(at, std::min(step, bytes.size() - at)))
+            highest = std::max(highest, byte);
+    bool isWide = highest > 0xc3;
+    size_t size = simdutf::utf16_length_from_utf8(bytes.data(), bytes.size()) << isWide;
+    auto room = Loop::askForRoom(size, true);
+    if (!room)
+        return {};
+    if (isWide)
+        (void)simdutf::convert_valid_utf8_to_utf16(bytes.data(), bytes.size(), reinterpret_cast<char16_t*>(room.get()));
+    else
+        (void)simdutf::convert_valid_utf8_to_latin1(bytes.data(), bytes.size(), byteCast<char>(room.get()));
+    return Block { std::move(room), size, isWide ? Block::UTF16 : Block::Latin1 };
+}
+
 // Of the last that was read. To fetch a larger one from another core takes the loop as long as to read it.
 static std::atomic<bool> wasFileSmall;
 static void noteSize(size_t size)
@@ -220,13 +251,15 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     if (isLarge && isForText)
         wasASCII = takesASCII;
     if (lent && (takesASCII || leavesUTF8))
-        reply->emplace_back(Block { std::move(lent), size, takesASCII ? Block::ASCII : Block::UTF8 });
+        reply->emplace_back(Block { std::move(lent), size, takesASCII ? Block::Latin1 : Block::UTF8 });
     else if (lent && !takesUTF8)
         reply->emplace_back(Block { std::move(lent), size, isForText ? Block::Foreign : Block::Room });
     else if (takesASCII)
         reply->emplace_back(String(StringImpl::createSubstringSharingImpl(*storage, 0, size)));
     else if (!takesUTF8)
         reply->emplace_back(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
+    else if (auto room = textInRoom(byteCast<char>(bytes)))
+        reply->emplace_back(std::move(*room));
     else if (String text = textOf(bytes, "utf8"_s); !text.isEmpty())
         reply->emplace_back(std::move(text));
     else

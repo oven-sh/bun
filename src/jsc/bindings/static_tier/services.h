@@ -58,8 +58,8 @@ static void native_take_room(P to) {
 }
 static P native_take_content(void) {
   auto* room = native_result<Natives::Block>(0);
-  if (!room || room->kind < Natives::Block::ASCII) return native_take_text(0);
-  P s = room->kind == Natives::Block::ASCII ? take_room(*room) : sys_filled_text(take_room(*room), true);
+  if (!room || room->kind < Natives::Block::Latin1) return native_take_text(0);
+  P s = room->kind != Natives::Block::UTF8 ? take_room(*room) : sys_filled_text(take_room(*room), true);
   return native_state().results[0] = -1, s;
 }
 // For sys_status_field.

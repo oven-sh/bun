@@ -2363,8 +2363,9 @@ impl PackageManifest {
         string_builder.count(expected_name);
 
         if let Some(name_q) = json.as_property(b"modified") {
-            let field = name_q.expr.as_utf8_string_literal()?;
-            string_builder.count(field);
+            if let Some(field) = name_q.expr.as_utf8_string_literal() {
+                string_builder.count(field);
+            }
         }
 
         let mut release_versions_len: usize = 0;
@@ -3218,8 +3219,9 @@ impl PackageManifest {
         }
 
         if let Some(name_q) = json.as_property(b"modified") {
-            let field = name_q.expr.as_utf8_string_literal()?;
-            result.pkg.modified = string_builder.append::<SemverString>(field);
+            if let Some(field) = name_q.expr.as_utf8_string_literal() {
+                result.pkg.modified = string_builder.append::<SemverString>(field);
+            }
         }
 
         result.pkg.releases.keys = VersionSlice::init(

@@ -132,6 +132,51 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     expect(events.slice(0, 400)).toEqual([...Array(400).keys()]);
     expect(events.slice(400).sort()).toEqual(["ERR_BUFFER_TOO_LARGE", "Z_DATA_ERROR"]);
   });
+
+  describe.each(["parts", "closed,parts", "inference,system"])("without %s", without => {
+    test("lets the loop go on", async () => {
+      const source = `const text = Array.from({ length: 2e5 + process.argv.length }, (_, n) => n ** 3 % 99991).join();
+        const [medium, long] = [text.length, 20 * text.length].map(size => Buffer.alloc(size, text));
+        const results = [];
+        async function check(count, expected, start) {
+          let [left, turns, areRight] = [count, 0, true];
+          const take = (error, bytes) => void (left--, (areRight &&= !error && expected.equals(bytes)));
+          for (let n = 0; n < count; n++) start(take);
+          for (; left; turns++) await new Promise(resolve => setImmediate(resolve));
+          results.push([turns > 3, areRight]);
+        }
+        const [few, many, raw] = [zlib.gzipSync(medium), zlib.gzipSync(long), zlib.deflateRawSync(long, { windowBits: 12 })];
+        await check(3, many, take => zlib.gzip(long, take));
+        await check(3, zlib.brotliCompressSync(text), take => zlib.brotliCompress(text, take));
+        await check(40, zlib.gzipSync(text + "é"), take => zlib.gzip(text + "é", take));
+        await check(100, medium, take => zlib.gunzip(few, take));
+        await check(9, long, take => zlib.gunzip(many, take));
+        await check(9, long, take => zlib.inflateRaw(raw, { windowBits: 12 }, take));
+        for (const [input, maxOutputLength] of [[many.subarray(0, -9), 1e9], [many, long.length - 1]])
+          results.push(await new Promise(resolve => zlib.gunzip(input, { maxOutputLength }, error => resolve(error.code))));
+        console.log(JSON.stringify(results));`;
+      expect(await runBurst(source, ["--without", without])).toEqual([
+        ...Array(6).fill([true, true]),
+        "Z_BUF_ERROR",
+        "ERR_BUFFER_TOO_LARGE",
+      ]);
+    });
+
+    if (without !== "parts")
+      test("keeps the context and the input of each call", async () => {
+        const source = `import { AsyncLocalStorage } from "node:async_hooks";
+          const storage = new AsyncLocalStorage();
+          const inputs = [3e6, 9e6].map(size => zlib.gzipSync(Buffer.alloc(size, "ab"), { level: 1 }));
+          const start = n => new Promise(resolve => {
+            const input = new Uint8Array(inputs[+(n % 7 === 6)]);
+            zlib.gunzip(input, (error, bytes) => (resolve([storage.getStore() ?? -1, bytes.at(-1)]), storage.enterWith(-2)));
+            new Uint8Array(input.buffer.transfer()).fill(0);
+          });
+          console.log(JSON.stringify(await Promise.all(Array.from({ length: 200 }, (_, n) => n < 150 ? start(n) : storage.run(n, start, n)))));`;
+        const expected = Array.from({ length: 200 }, (_, n) => [n < 150 ? -1 : n, 98]);
+        expect(await runBurst(source, ["--without", without])).toEqual(expected);
+      });
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {

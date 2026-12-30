@@ -870,7 +870,7 @@ struct Overflow {
         auto& job = jobs.front();
         changes += job.isChange;
         // One that has begun must not start over.
-        if (!job.suspended && job.size() >= firstNumber && job.size() <= firstNumber + maxNumbers && (job.isPlain || isFileJob(job)))
+        if (!job.suspended && job.size() >= firstNumber && job.size() <= firstNumber + maxNumbers && (!job.copies[0].isNull() || isFileJob(job)))
             pack(job), jobs.pop_front();
         else
             calls.push_back({}), others.splice(others.end(), jobs, jobs.begin());
@@ -1171,7 +1171,8 @@ static bool isComputation(Arguments job)
     enum class Area { STATIC_NATIVE_AREAS(X) };
 #undef X
     auto area = static_cast<Area>(job[1].as<unsigned>() / 256);
-    return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto;
+    return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto
+        || (area == Area::Compression && nameOf(job[1].as<unsigned>()) == "codecPlainJob");
 }
 
 // Returns false once the time is over.
@@ -2156,6 +2157,12 @@ static Value startPlainJob(Arguments given)
         job[2 + n].text = job.copies[n] = job[2 + n].text.toString();
     return awaitOrAdd(std::move(added), given[0].as<int>());
 }
+// As startJob, for such a program. The function has to return a list.
+static Value startPlainComputation(Arguments given)
+{
+    auto added = newJob(given);
+    return added.front().isPlain = true, addJob(std::move(added));
+}
 static void noteCopy(const Finished&);
 // The list that a job has returned, and then its id. Or nothing, after at most so many milliseconds. With fewer than none, it has to have finished before the last other call.
 static Value takePlainJob(double timeout)
@@ -2423,7 +2430,8 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory),
+        STATIC_NATIVE(startPlainComputation) };
     return natives;
 }
 

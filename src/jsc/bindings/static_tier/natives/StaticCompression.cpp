@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include <sys/mman.h>
 #include <wtf/ApproximateTime.h>
 
 namespace Bun::StaticTier::Natives::Compression {
@@ -157,6 +158,47 @@ static Value codecDrain(uint64_t id, Bytes input, uint32_t flush, size_t chunk, 
         return {};
     });
 }
+// Or else the loop would have to copy the results of all threads.
+static void moveToRoom(Value& output)
+{
+    if (auto* block = std::get_if<Block>(&output.held); block && block->kind == Block::Room)
+        return;
+    auto bytes = *output.bytes();
+    auto room = Loop::roomForResult(bytes.size());
+    if (!room)
+        return;
+    // A huge one is not in memory twice.
+    constexpr size_t piece = 2 << 20;
+    for (size_t at = 0, count; at < bytes.size(); at += count) {
+        count = std::min(bytes.size() - at, piece - reinterpret_cast<uintptr_t>(&bytes[at]) % piece);
+        memcpy(room.get() + at, &bytes[at], count);
+        if (count == piece && bytes.size() > 32 * piece)
+            madvise(const_cast<uint8_t*>(&bytes[at]), piece, MADV_DONTNEED);
+    }
+    output = Block { std::move(room), bytes.size(), Block::Room };
+}
+// As "converted" in runtime/spelled/zlib.js. The list begins with the output, or is empty. A text has to be in ASCII.
+static Value codecPlainJob(const Argument& input, uint8_t mode, int windowBits, int level, int memLevel, int strategy, size_t chunk, size_t most)
+{
+    constexpr uint8_t firstOfBrotli = 8;
+    bool isZlib = mode < firstOfBrotli;
+    int parameters[] = { windowBits, level, memLevel, strategy };
+    uint64_t id = codecOpen(mode, { reinterpret_cast<uint8_t*>(parameters), isZlib ? sizeof parameters : 0 }, -1, {});
+    Value result = codecWhole(id, input, most, false);
+    if (!result.held.index()) {
+        codecReset(id);
+        Value output = codecDrain(id, input.text.length() ? spanConstCast<uint8_t>(asBytes(input.text.span8())) : input.bytes, isZlib ? 4 : 2, chunk, most);
+        List reply;
+        if (output.held.index())
+            reply.push_back(std::move(output));
+        result = std::move(reply);
+    }
+    codecClose(id);
+    auto* reply = std::get_if<List>(&result.held);
+    if (!reply || reply->empty())
+        return List();
+    return moveToRoom(reply->front()), std::move(result);
+}
 static Value codecOneShot(bool isGzip, Bytes input, int level)
 {
     Value result;
@@ -169,7 +211,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(codecOpen), STATIC_NATIVE(codecClose), STATIC_NATIVE(codecStep), STATIC_NATIVE(codecReset),
         STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum),
-        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd) };
+        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd), STATIC_NATIVE(codecPlainJob) };
     return natives;
 }
 

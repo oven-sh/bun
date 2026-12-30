@@ -47,6 +47,10 @@ function nativeBytes(...call) {
 }
 /** For a codec, which reads its input where that is. Undefined also if the output finds no room. */
 function takeOutput(count) {
+  if (count && $c_native_has_room()) {
+    const bytes = $typed("Buffer", 0);
+    return ($c_native_take_room(bytes), bytes);
+  }
   const size = count ? $c_native_take_number(0) : Infinity;
   const fits = size <= HUGE || (size <= mostOutput(size) && $c_has_room_for_bytes(size >>> 0));
   const bytes = $typed("Buffer", fits ? size >>> 0 : 0);

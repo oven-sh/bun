@@ -35,6 +35,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/SourceOrigin.h>
+#include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/SymbolTableInlines.h>
@@ -4917,6 +4918,49 @@ static String callerPath(JSC::VM& vm, JSC::CallFrame* callframe)
     JSC::SourceOrigin sourceOrigin = callframe->callerSourceOrigin(vm);
     const URL& url = sourceOrigin.url();
     return !sourceOrigin.isNull() && url.isValid() && url.protocolIsFile() ? url.fileSystemPath() : String("."_s);
+}
+
+extern "C" BunString Bun__afterEachRegistrationModule(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    if (vm.hasCompiledCode())
+        return {};
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    const auto& plugins = globalObject->onLoadPlugins;
+    String module;
+    JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) {
+        // Find the module body that ran the registration, even through a helper function.
+        auto* code = visitor->codeBlock();
+        if (!code)
+            return WTF::IterationStatus::Continue;
+        const URL& url = code->source().provider()->sourceOrigin().url();
+        if (!url.protocolIsFile())
+            return WTF::IterationStatus::Continue;
+        String path = url.fileSystemPath();
+        bool evaluating = code->codeType() == JSC::ModuleCode || Bun::isRunningAsCommonJS(globalObject, loader, JSC::Identifier::fromString(vm, path));
+        if (scope.exception())
+            return WTF::IterationStatus::Done;
+        if (!evaluating)
+            return WTF::IterationStatus::Continue;
+        if (plugins.testFileOfModule.get(path) == plugins.testFile)
+            module = WTF::move(path);
+        return WTF::IterationStatus::Done;
+    });
+    RETURN_IF_EXCEPTION(scope, BunString {});
+    return Bun::toStringRef(module).leak();
+}
+
+extern "C" void Bun__evictTestHookModules(Zig::GlobalObject* globalObject, const BunString* paths, size_t count)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Vector<String> modules;
+    for (size_t i = 0; i < count; ++i)
+        modules.append(paths[i].toWTFString());
+    // The runner rebuilds each file's hook list on a rerun. Evict its hook registrars
+    // and their importers so the next evaluation can register the hooks again.
+    RELEASE_AND_RETURN(scope, evictModulesAndTheirImporters(globalObject, WTF::move(modules)));
 }
 
 #if ENABLE(AOT)

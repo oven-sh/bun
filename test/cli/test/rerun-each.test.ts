@@ -60,6 +60,44 @@ test("--rerun-each should run tests exactly N times", async () => {
   expect(combined2).toMatch(/1 pass/);
 });
 
+test.concurrent("--rerun-each runs afterEach registered by an imported module", async () => {
+  using dir = tempDir("test-rerun-each-imported-after-each", {
+    "cleanup.ts": `
+      import { afterEach } from "bun:test";
+
+      let count = 0;
+      export const increment = () => ++count;
+      afterEach(() => {
+        count = 0;
+        console.log("cleanup");
+      });
+    `,
+    "counter.test.ts": `
+      import { expect, test } from "bun:test";
+      import { increment } from "./cleanup";
+
+      test("starts with clean state", () => {
+        expect(increment()).toBe(1);
+      });
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "counter.test.ts", "--rerun-each=3"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ cleanup: stdout.match(/^cleanup$/gm), summary: stderr.match(/\d+ pass/)?.[0], exitCode }).toEqual({
+    cleanup: ["cleanup", "cleanup", "cleanup"],
+    summary: "3 pass",
+    exitCode: 0,
+  });
+});
+
 test("--rerun-each should report correct file count", async () => {
   using dir = tempDir("test-rerun-each-file-count", {
     "test1.test.ts": `

@@ -1107,7 +1107,11 @@ INLINE B is_protocol_key(Key key) { return key == REALM->constructor_key || key 
 static B put_element(P a, Key key, V value, u32 flags) {
   Body* b = body_of(a);
   if (is_typed_index(a, key)) return (typed_index(a, key) < LEN(a) && V_is_number(value) ? typed_set(a, typed_index(a, key), V_f64(value)) : void()), true;
-  if (key == REALM->length_key && TAG(a) == ARRAY_TAG) return set_length(a, V_i64(value)), add_shape_flags(b, flags & READ_ONLY ? FIXED_LENGTH : 0), true;
+  if (key == REALM->length_key && TAG(a) == ARRAY_TAG) {
+    set_length(a, V_i64(value));
+    if (flags & READ_ONLY) forget_key(SHAPE(b), key);
+    return add_shape_flags(b, flags & READ_ONLY ? FIXED_LENGTH : 0), true;
+  }
   if (key == REALM->length_key && is_list(a)) return spill(a), false;
   u64 index = is_list(a) ? key_position(key) : UINT32_MAX;
   B is_regular = index < UINT32_MAX ? flags == (SHAPE(b)->flags & (READ_ONLY | PERMANENT)) : !is_protocol_key(key);
@@ -1288,6 +1292,8 @@ static void dyn_close(P o, u32 flags) {
   if (SHAPE(b)->flags & BUILTIN) dyn_changes_builtin();
   flags &= READ_ONLY | PERMANENT;
   if (flags) reconfigure(b, 0, SHAPE(b)->count, [&](Property p) { return p.flags | (is_hidden(p.key) ? 0 : p.flags & ACCESSOR ? flags & PERMANENT : flags); });
+  // The length of a list is not among the keys of its shape.
+  if (UNLIKELY(SHAPE(b)->flags & WATCHED) && flags & READ_ONLY && is_list(o)) forget_key(SHAPE(b), REALM->length_key);
   add_shape_flags(b, CLOSED | flags | (flags & READ_ONLY ? FIXED_LENGTH : 0));
 }
 static void dyn_watch(P o) {

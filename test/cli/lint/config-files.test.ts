@@ -5529,10 +5529,12 @@ describe.concurrent("which tool's config files are used", () => {
       JSON.stringify({ devDependencies: Object.fromEntries(names.map(it => [it, "*"])) });
     // By default `no-debugger` is a warning for oxlint and an error for ESLint.
     const oxlint = await lint({ ...files, "package.json": dependsOn("oxlint") });
+    expect(oxlint.problems).toEqual(["a.js:1:1 no-debugger", "sub/b.js:1:1 no-debugger"]);
     expect(oxlint.exitCode).toBe(0);
     const below = await lint({ ...files, "package.json": dependsOn("oxlint"), "sub/package.json": "{}" }, ["."], {
       cwd: "sub",
     });
+    expect(below.problems).toEqual(["sub/b.js:1:1 no-debugger"]);
     expect(below.exitCode).toBe(0);
     const eslint = await lint({ ...files, "package.json": dependsOn("eslint") });
     expect(eslint.exitCode).toBe(1);
@@ -5545,6 +5547,33 @@ describe.concurrent("which tool's config files are used", () => {
     expect(chosen.stderr).not.toContain("No config file found");
     expect(chosen.exitCode).toBe(1);
     expect((await lint(files)).exitCode).toBe(1);
+    // oxlint comes with Vite+.
+    const vitePlus = await lint({ ...files, "package.json": dependsOn("vite-plus") });
+    expect(vitePlus.problems).toEqual(oxlint.problems);
+    expect(vitePlus.exitCode).toBe(0);
+  });
+
+  test("without a config file, oxlint's defaults leave out the React rules of Bun's defaults", async () => {
+    // `jsx-key` is in oxlint's `correctness` category, so it would run if the `react` plugin were on.
+    const component = `import { useState } from "react";
+export function App({ show, items }) {
+  if (show) useState(0);
+  return <ul>{items.map(it => <li>{it}</li>)}</ul>;
+}
+`;
+    const found = await Promise.all(
+      [{}, { oxlint: "*" }, { "vite-plus": "*" }].map(devDependencies =>
+        lint({
+          "App.jsx": component,
+          "package.json": JSON.stringify({ dependencies: { react: "*" }, devDependencies }),
+        }),
+      ),
+    );
+    expect(found.map(it => ({ problems: it.problems, exitCode: it.exitCode }))).toEqual([
+      { problems: ["App.jsx:3:13 react-hooks/rules-of-hooks", "App.jsx:4:31 react/jsx-key"], exitCode: 1 },
+      { problems: [], exitCode: 0 },
+      { problems: [], exitCode: 0 },
+    ]);
   });
 
   test("with an .eslintrc.json, --config with an oxlint config replaces it, and with an ESLint 8 config adds to it", async () => {

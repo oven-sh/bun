@@ -34,7 +34,6 @@
 
 #include "BunClientData.h"
 #include "StructureProperties.h"
-#include "GCDefferalContext.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "JavaScriptCore/AggregateError.h"

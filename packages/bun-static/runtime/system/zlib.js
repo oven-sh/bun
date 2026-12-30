@@ -1,6 +1,6 @@
 // The native half of node:zlib, as node_zlib_binding.rs. Some packages use a stream's handle directly.
 
-const { tokenFor, convertNow, isShortResult, answerSoon } = require("./compression");
+const { tokenFor, convertNow, convertLater, isShortResult, answerSoon } = require("./compression");
 const { holdViews, releaseViews } = require("./attached");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
 const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_DECODE, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 8, 9, 10];
@@ -117,7 +117,7 @@ class Handle {
   #callBack(result) {
     if (this.#record(result)) this.#callback?.(this.#uncountedIn(result));
   }
-  /** "result" is what "native" returned, unless the job is long. The two views stay attached meanwhile. */
+  /** "result" is what "native" returned, unless the job is long. Without a native, the job is all of the input. The two views stay attached meanwhile. */
   #answer(use, input, out, kind, result, native, ...args) {
     const call = holdViews({ views: [originals?.get(input) ?? input, out], place: 0 });
     use = $unlessDisposed(use);
@@ -129,8 +129,9 @@ class Handle {
       if (!this.#isBusy) this.#isClosing = false;
     };
     this.#isBusy = true;
-    if (kind === LONG) require("./loop").inThread(finish, native, this.#id, ...args);
-    else answerSoon(finish, result, kind === SHORT);
+    if (kind !== LONG) answerSoon(finish, result, kind === SHORT);
+    else if (native) require("./loop").inThread(finish, native, this.#id, ...args);
+    else convertLater(finish, this.#quickLength === 65536, this.#id, ...args);
   }
   #checkIdle() {
     if (!this.#isBusy && !this.#isClosed) return;
@@ -259,7 +260,7 @@ class Handle {
     // A short input may turn out to have a long result, which is for a thread too.
     const result = bytes.length <= this.#quickLength && convertNow(this.#id, bytes, Math.min(limit, 2 ** 20), isShort);
     const kind = !result ? LONG : isShort && isShortResult(result) ? SHORT : QUICK;
-    this.#answer(use, bytes, bytes, kind, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28), true);
+    this.#answer(use, bytes, bytes, kind, result, undefined, bytes, Math.min(limit, 2 ** 28));
     return (this.#hasBegun = true);
   }
   reset() {

@@ -101,6 +101,38 @@ function answerSoon(answer, result, isShort) {
   else (require("./mail").post(() => (mailed--, answer(result))), mailed++);
 }
 
+// Threads expand short inputs faster than the loop copies the results, which Bun need not do. So all those of a burst would pile up.
+
+const MOST_EXPANDING = 32;
+/** In bytes per millisecond. More jobs than that keep up this rate, for a loop that is busy with something else. */
+const LEAST_RATE = 1e6;
+/** Behind a result of up to this size, the next job is likely not worth a thread. */
+const QUICK_OUTPUT = 2 ** 18;
+const waitingJobs = [];
+let [expanding, nextIsDue] = [0, 0];
+function startWaitingJobs(size) {
+  const now = $prelude.clock(1);
+  while (waitingJobs.length && (expanding < MOST_EXPANDING || nextIsDue < now))
+    ((nextIsDue = Math.min(nextIsDue + size / LEAST_RATE, now + 100)), waitingJobs.shift()(size <= QUICK_OUTPUT));
+}
+/** The answer may come in any context. */
+function convertLater(answer, isDecoder, id, input, most) {
+  const { inThread } = require("./loop");
+  if (!isDecoder || input.length > 65536) return inThread(answer, $sys.codecWhole, id, input, most, true);
+  const finish = result => {
+    expanding--;
+    if (waitingJobs.length) startWaitingJobs(typeof result === "object" ? result[0].length : input.length);
+    answer(result);
+  };
+  const start = mayBeQuick => {
+    const result = mayBeQuick && convertNow(id, input, Math.min(most, QUICK_OUTPUT), false);
+    result ? $prelude.soon(finish, result) : inThread(finish, $sys.codecWhole, id, input, most, true);
+    expanding++;
+  };
+  if (expanding < MOST_EXPANDING) start(false);
+  else if (waitingJobs.push(start) === 1) nextIsDue = $prelude.clock(1);
+}
+
 // The engine gets unusual options and bad data.
 
 const isBetween = (x, least, most) => x === undefined || (Number.isInteger(x) && x >= least && x <= most);
@@ -155,13 +187,12 @@ function atOnce(name, mode) {
       const answer = result => (releaseViews(call), resolve(result));
       if (early) answerSoon(answer, early, isShort);
       else
-        require("./loop").inThread(
+        convertLater(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
-          $sys.codecWhole,
+          mode === ZSTD_DECODE,
           id,
           input,
           2 ** 28,
-          true,
         );
     }).then(finish);
   };
@@ -176,4 +207,4 @@ $provideLazily("Bun.zstdCompress", () => atOnce("zstdCompress", ZSTD_ENCODE));
 $provideLazily("Bun.zstdDecompressSync", () => atOnce("zstdDecompressSync", ZSTD_DECODE));
 $provideLazily("Bun.zstdDecompress", () => atOnce("zstdDecompress", ZSTD_DECODE));
 
-module.exports = { Decompressor, tokenFor, convertNow, isShortResult, answerSoon };
+module.exports = { Decompressor, tokenFor, convertNow, convertLater, isShortResult, answerSoon };

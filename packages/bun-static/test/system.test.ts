@@ -72,6 +72,22 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
       console.log([sizes.shift(), ...new Set(sizes), zlib.createGzip()._outBuffer.length]);`);
     expect(sizes).toEqual([0, 16384, 16384]);
   });
+
+  test("does not keep all results at once", async () => {
+    const [sizes, most] = await runBurst(`import { readFileSync } from "node:fs";
+      const frames = [2e6, 1e5].map(size => Bun.zstdCompressSync(Buffer.alloc(size)));
+      const resident = () => +/VmRSS:(.*)kB/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+      let [count, most, sizes] = [0, 0, []];
+      for (const expand of [Bun.zstdDecompress, promisify(zlib.zstdDecompress)]) {
+        const before = resident(), all = burst(600, () => expand(frames[count++ % 2]));
+        Bun.sleepSync(500);
+        most = Math.max(most, resident() - before);
+        sizes.push(...(await all));
+      }
+      console.log(JSON.stringify([sizes, most]));`);
+    expect(sizes).toEqual(Array(600).fill([2e6, 1e5]).flat());
+    if (!isASAN) expect(most).toBeLessThan(300);
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {

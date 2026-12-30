@@ -108,6 +108,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJITTierOf, (JSGlobalObject * globalObject, Ca
     auto& vm = JSC::getVM(globalObject);
     FunctionExecutable* executable = getExecutableForFunction(callframe->argument(0));
     CodeBlock* codeBlock = executable ? executable->codeBlockForCall() : nullptr;
+    if (codeBlock && threadsUseJIT())
+        codeBlock = codeBlock->versionFor(vm);
     if (!codeBlock)
         return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNontrivialString(vm, JITCode::typeName(codeBlock->jitType())));

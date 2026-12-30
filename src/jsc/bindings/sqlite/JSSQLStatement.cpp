@@ -260,6 +260,8 @@ int Bun::pollDuringSqliteQuery(void*)
     return state && vm->entryScope && vm->groupMember()->isTerminated.load();
 }
 
+static void removeBusyHandlers(JSC::VM&);
+
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
 // is SQLITE_MISUSE after init). extern "C" for the cross-TU forward-declare.
@@ -280,9 +282,14 @@ extern "C" void Bun__initializeSQLite()
             sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
             static auto* sleep = vfs->xSleep;
             vfs->xSleep = [](sqlite3_vfs* vfs, int microseconds) {
-                // Such a Thread cannot park, and would sleep through the whole timeout.
-                if (JSC::VM* vm = JSC::VMGroup::currentVM(); vm && vm->isThreadVM() && vm->group()->endsScriptAfterCalls() && vm->hasPendingTerminationException())
-                    return microseconds;
+                if (JSC::VM* vm = JSC::VMGroup::currentVM(); vm && vm->isThreadVM()) {
+                    // Skipping the sleep is not enough: the handler of Apple's library reads a clock.
+                    if (vm->groupMember()->isTerminated.load())
+                        removeBusyHandlers(*vm);
+                    // With the exception it cannot park. SQLite also sleeps outside of the handler, between attempts to read the WAL.
+                    if (vm->group()->endsScriptAfterCalls() && vm->hasPendingTerminationException())
+                        return microseconds;
+                }
                 if (tryLetOtherThreadsOfVMRun(Seconds::fromMicroseconds(microseconds)))
                     return microseconds;
                 JSC::BlockingScope blocking;
@@ -367,6 +374,11 @@ public:
     {
         Locker locker { lock };
         return m_keeper == thread;
+    }
+    bool isInCallOf(ThreadID thread)
+    {
+        Locker locker { lock };
+        return m_caller == thread;
     }
 
     // Between enter() and leave(). False with an exception pending.
@@ -544,6 +556,8 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
 
 VersionSqlite3::~VersionSqlite3()
 {
+    // This can commit, so removeBusyHandlers() still has to find the connection.
+    orphans.clear();
     if (vm)
         leaveVM();
 }
@@ -3247,6 +3261,25 @@ static void watchForTransactions(Bun::ThreadState& state)
     };
 }
 
+static thread_local VersionSqlite3* connectionInCleanup;
+
+// SQLite looks for the handler again before each further attempt. Nothing puts it back: Threads are only terminated with their realm.
+static void removeBusyHandlers(JSC::VM& vm)
+{
+    Bun::removeBusyHandlersOfNodeSqlite(vm);
+    auto removeFrom = [](VersionSqlite3* record) {
+        if (record && record->db)
+            sqlite3_busy_timeout(record->db.get(), 0);
+    };
+    removeFrom(connectionInCleanup);
+    for (auto* record : WebCore::clientData(vm)->sqliteDatabases())
+        removeFrom(record);
+    for (auto& use : usesOfSharedConnections(*Bun::threadState(vm))) {
+        if (use.connection->shared->isInCallOf(use.thread))
+            removeFrom(use.connection.ptr());
+    }
+}
+
 // Threads are terminated one after the other. A later one must not catch the errors that the cleanup of an earlier one causes.
 static bool throwIfBeingTerminated(JSC::VM& vm)
 {
@@ -3413,6 +3446,7 @@ void SharedConnection::cleanUp()
     lock.unlock();
 
     WTF::SetForScope forbidScript { Bun::sqliteScriptIsForbidden, true };
+    WTF::SetForScope inCleanup { connectionInCleanup, &m_connection };
     auto endRun = [&](sqlite3_stmt* stmt) {
         const bool commits = Bun::sqliteCommitsWhenFinalized(stmt);
         m_hasLostTransaction |= sqlite3_reset(stmt) != SQLITE_OK && commits;

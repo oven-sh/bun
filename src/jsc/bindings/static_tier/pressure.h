@@ -15,7 +15,6 @@ INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(level.dist
 static void plan_credit(MemoryLevel level, i64 coming) {
   i64 room = level.left - pressure_bar, credit = i64_max((room - coming) / 4, 256 << 10);
   fresh_bytes = FIRST_CHECK - !feigns_pressure * credit, Natives::Memory::granted = level.own + room, Natives::Memory::mi_grant_credit(STRESSING || program.inspects ? 0 : credit);
-  Natives::Memory::isGrantMeasured = level.reserve;
 }
 // Neither this heap nor malloc can use what the other has freed. The runtime itself may call malloc amid a change of the pages.
 static MemoryLevel give_back(i64 coming, B has_collected = false) {
@@ -75,7 +74,7 @@ RARE void check_memory(i64 coming) {
   least_own = i64_min(least_own, level.own), Natives::Memory::noteComing(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
-  has_little_memory = level.reserve && level.left < 256 << 20;
+  Natives::Memory::isLittleLeft = has_little_memory = level.reserve && level.left < 256 << 20;
   if (level.reserve) fit_outside_to(level.own + level.left);
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   if (level.reserve) review_growth(level);

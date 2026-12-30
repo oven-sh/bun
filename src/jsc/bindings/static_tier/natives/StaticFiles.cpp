@@ -259,12 +259,20 @@ public:
             usleep(time.microsecondsAs<unsigned>());
     }
     // These are for the loop.
-    void beginCopy(size_t size) { m_bytes -= size, m_copyStart = isFar() ? MonotonicTime::now() : MonotonicTime(); }
+    void beginCopy(size_t size) { m_bytes -= size, m_hasCopied = true, m_copyStart = isFar() ? MonotonicTime::now() : MonotonicTime(); }
     void endCopy()
     {
         if (auto start = std::exchange(m_copyStart, {}))
             noteDelay(start);
     }
+    // Only the first after a copy counts. Any further ones are for the program's own garbage.
+    void noteCollection(MonotonicTime start)
+    {
+        if (std::exchange(m_hasCopied, false))
+            noteDelay(start);
+    }
+
+private:
     // A collection may be part of a copy.
     void noteDelay(MonotonicTime start)
     {
@@ -273,16 +281,15 @@ public:
         auto now = MonotonicTime::now();
         m_patience.earn(2 * (now - std::max(start, std::exchange(m_countedUntil, now))));
     }
-
-private:
     bool isFar() const { return m_bytes > 8 << 20; }
     Loop::Patience m_patience { 500_us, 10_ms };
     // Of the files that the loop has yet to copy.
     std::atomic<size_t> m_bytes;
     MonotonicTime m_copyStart, m_countedUntil;
+    bool m_hasCopied = false;
 };
 static constinit Lead lead;
-void noteCollection(MonotonicTime start) { lead.noteDelay(start); }
+void noteCollection(MonotonicTime start) { lead.noteCollection(start); }
 static Contents contentsOf(std::string path, const String& encoding)
 {
     struct stat s;
@@ -338,7 +345,7 @@ static List fileTakeRead(uint64_t id)
         lead.endCopy();
     else if (auto& contents = found.mapped(); contents.value.held.index()) {
         size_t size = contents.size();
-        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), lead.beginCopy(size);
+        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), Loop::noteCopyOfResult(size), lead.beginCopy(size);
     } else if (contents.error == -ENOENT)
         reply.emplace_back(contents.error);
     return reply;

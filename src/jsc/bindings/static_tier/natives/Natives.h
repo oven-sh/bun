@@ -273,8 +273,9 @@ inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
 // Other threads may let the process grow to this many bytes without asking.
 inline std::atomic<int64_t> granted;
-// Whether that goes by a limit. At first, none has been looked for.
-inline std::atomic<bool> isGrantMeasured;
+// For those threads: has_little_memory, and whether a collection is under way that is the first since a job of the engine has begun or ended.
+inline std::atomic<bool> isLittleLeft, isCollectingAfterJobs;
+inline bool hadJobsSinceCollection;
 void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
@@ -335,6 +336,7 @@ public:
         for (Seconds left = m_left; !m_left.compare_exchange_weak(left, std::min(left + time, m_most));) {
         }
     }
+    void reset(Seconds time) { m_left.store(time, std::memory_order_relaxed); }
     // The rest of the pause, which this may begin. It is 0 if too little is left for one.
     Seconds spend()
     {
@@ -353,6 +355,11 @@ private:
     std::atomic<Seconds> m_left;
     std::atomic<MonotonicTime> m_end;
 };
+// While little memory is left: when the program may have started jobs of the engine, and when it gets so many bytes that may be the result of one. See awaitEarlierResults.
+void noteNewJobs();
+void noteResultOfEngine(size_t);
+// For those that it takes in another way.
+void noteCopyOfResult(size_t);
 // Before a file that is not small is read.
 void noteRead(size_t);
 // For a job that is about to read a large file. Null unless the loop answers soon.

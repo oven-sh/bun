@@ -1724,6 +1724,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
+  Natives::Memory::isCollectingAfterJobs.store(std::exchange(Natives::Memory::hadJobsSinceCollection, false), std::memory_order_relaxed);
   is_collecting = true, collections++, end_runs(), close_spans(), age_view_index();
   std::ranges::fill(dropped_boxes, 0), forget_traces(), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
@@ -1796,6 +1797,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (served_until) Natives::Files::noteCollection(served_until);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
+  Natives::Memory::isCollectingAfterJobs.store(false, std::memory_order_relaxed);
   is_collecting = false, full_collections += was_full = !m.is_young(), collected_at = start, loop_turns = 0;
   if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();

@@ -1348,7 +1348,10 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   }
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);
   if (STRESSING && stress.drops && !(flags & IS_QUESTION) && !BRIDGE.start) drop_wrappers();
-  if (BRIDGE.turns % 16 == 0) watch_memory(), watch_paging();
+  if (BRIDGE.turns % 16 == 0) {
+    watch_memory(), watch_paging();
+    if (UNLIKELY(has_little_memory)) Natives::Loop::noteNewJobs();
+  }
   if (BRIDGE.held.is_collection_near()) forestall_engine();
   if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
   if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
@@ -1862,6 +1865,11 @@ static JSValue await_reply(void* (*start)()) {
   if (UNLIKELY(word == Word::Refuse)) return throw_refusal();
   return PART(Inherited)->putDirectIndex(realm, 0, values.at(1)), PART(Inherited);
 }
+OUTLINE void note_result(JSValue x) {
+  auto* view = dynamicDowncast<JSC::JSArrayBufferView>(x);
+  auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(x);
+  Natives::Loop::noteResultOfEngine(x.isString() ? (u64)JSC::asString(x)->length() << !JSC::asString(x)->is8Bit() : view ? view->byteLength() : buffer ? buffer->impl()->byteLength() : 0);
+}
 
 // What engine.js calls
 
@@ -1974,6 +1982,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   // An error would give a script the main realm.
   if (UNLIKELY(late_since) && !is_stopping()) late_since = 0;
   if (UNLIKELY(room) && !program_has_room(room)) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s).releaseImpl())) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
+  if (UNLIKELY(has_little_memory) && !BRIDGE.depth && count && (op == CALL_OP || op == SETTLED_OP)) note_result(value_at(count - 1));
   start_message();
   JSValue id = count && value_at(0).isObject() ? static_id(JSC::asObject(value_at(0))) : JSC::jsUndefined();
   B is_shown = id.isNumber() && id.asNumber() < 0;
@@ -1988,6 +1997,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   scope.release();
   JSValue reply = await_reply([] { return programStack; });
   if (UNLIKELY(BRIDGE.copied_bytes) && id.isNumber()) weigh_copy(id.asNumber());
+  if (UNLIKELY(has_little_memory)) Natives::Loop::noteNewJobs();
   return reply;
 }
 BINDING(request) {

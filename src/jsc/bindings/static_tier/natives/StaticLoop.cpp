@@ -555,8 +555,32 @@ static struct {
     // It has let a thread wait in vain, and not come round since.
     std::atomic<bool> isLoopAway;
 } overdraft;
+// A generous guess at how much longer than in Bun this turn has taken to start jobs and to pass their results on, less the pauses so far.
+static constinit Patience delayOfTurn { 1_ms, 20_ms };
+constexpr Seconds delayPerJob = 100_us, delayPerByte = 4_ns;
+static void noteDelay(Seconds time) { delayOfTurn.earn(time), Memory::hadJobsSinceCollection = true; }
+// Each pending job of the main thread counts as a poll of its loop.
+static int pollsOfEngine() { return loopOfEngine ? loopOfEngine->num_polls : 0; }
+static int notedPolls;
+void noteNewJobs()
+{
+    if (int count = pollsOfEngine() - notedPolls; count > 0)
+        notedPolls += count, noteDelay(delayPerJob * count);
+}
+void noteResultOfEngine(size_t bytes)
+{
+    if (pollsOfEngine() < notedPolls)
+        notedPolls = pollsOfEngine(), noteDelay(delayPerJob + delayPerByte * bytes);
+}
+void noteCopyOfResult(size_t bytes)
+{
+    if (Memory::isLittleLeft)
+        noteDelay(delayPerByte * bytes);
+}
 static void answerThreads()
 {
+    // The loop may need a thread's processor to get to the first result.
+    delayOfTurn.reset(2_ms), notedPolls = pollsOfEngine();
     if (!overdraft.bytes.load(std::memory_order_relaxed) || overdraft.round & 1) [[likely]]
         return;
     overdraft.round++, overdraft.isLoopAway = false;
@@ -1714,40 +1738,28 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
 // As resume, by the thread that runs the job. Returns false if that is the loop, which has to go on with it.
 extern "C" bool Bun__StaticLoop__requeue(Job* job) { return isInPool && (Bun__StaticLoop__resume(job), true); }
 
-static Seconds timeOf(clockid_t clock)
+static Seconds timeOfThread()
 {
     timespec time {};
-    return clock_gettime(clock, &time), Seconds(time.tv_sec + time.tv_nsec / 1e9);
-}
-// Whether it has been running lately, or only waits for a processor or the disk.
-NEVER_INLINE static bool isLoopAtWork()
-{
-    static std::atomic<Seconds> seen;
-    static std::atomic<uint64_t> until;
-    auto isAwake = [](char state) { return state == 'R' || state == 'D'; };
-    // The clock of the first thread, as pthread_getcpuclockid() gives it.
-    Seconds used = timeOf(~getpid() << 3 | 6);
-    uint64_t now = coarseTime();
-    if (used != seen.load() || (now > until && isAwake(*Memory::Report("/proc/self/status").after("\nState:\t"))))
-        until = now + 20, seen = used;
-    return now <= until;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time), Seconds(time.tv_sec + time.tv_nsec / 1e9);
 }
 // A result takes several times as long to reach static code as a script in Bun, so the engine's threads may make them faster than the loop takes them.
-// Once they have no memory for more, they wait for the loop to get through those and come round. A slow program is no reason to put a job off for long,
-// since a read would see later changes. So they wait at most eight times as long as they have worked, and not for a loop that sleeps: it may need their lock.
+// Once they have no memory for more, they pause until it comes round. But only for the time that it has lost so, or spends on collecting after them.
+// They do not wait for the program's own code: a read would see its later changes, and the job may be a Worker's, or one that it is waiting for.
 static void awaitEarlierResults(uint32_t end)
 {
-    static constinit Patience patience { 2_ms, 500_ms };
+    // Whatever the loop does, they pause at most eight times as long as they have worked.
+    static constinit Patience patience { 1_ms, 500_ms };
     static thread_local Seconds counted;
-    patience.earn(8 * (timeOf(CLOCK_THREAD_CPUTIME_ID) - counted));
-    for (uint32_t round; static_cast<int32_t>(end - (round = overdraft.round)) > 0 && isLoopAtWork();) {
+    patience.earn(8 * (timeOfThread() - counted));
+    for (uint32_t round; static_cast<int32_t>(end - (round = overdraft.round)) > 0 && (round & 1 || Memory::isCollectingAfterJobs || delayOfTurn.spend());) {
         Seconds pause = patience.spend();
         if (!pause)
             break;
         waitWhile(overdraft.round, round, pause);
     }
     // Or the waking of many threads would pay for the next wait.
-    counted = timeOf(CLOCK_THREAD_CPUTIME_ID);
+    counted = timeOfThread();
 }
 
 }
@@ -1763,10 +1775,12 @@ void Memory::renewCreditOfThread(int64_t coming)
     int64_t all = recent += coming;
     // To make one for it would call malloc.
     auto* thread = loopOfEngine ? Thread::currentMayBeNull() : nullptr;
-    bool makesResults = loopOfEngine && isGrantMeasured && Bun__StaticTier__isInPoolOfEngine();
+    bool makesResults = loopOfEngine && isLittleLeft && Bun__StaticTier__isInPoolOfEngine();
     int64_t room = (hasServed || makesResults) && !(thread && thread->gcThreadType() != GCThreadType::None) ? granted - ownBytes() - all : 0;
+    bool awaitsCollection = hasServed && room < 0;
     // The loop needs room to copy them, and the threads only notice a few megabytes late.
-    room -= makesResults * granted / 8;
+    if (makesResults)
+        room -= std::min<int64_t>(granted / 8, (16 << 20) + 2 * coming);
     if (room < 0) {
         uint32_t end = (overdraft.round + 3) & ~1;
         if (!overdraft.bytes.exchange(all + 1) || !overdraft.isLoopAway) {
@@ -1777,7 +1791,7 @@ void Memory::renewCreditOfThread(int64_t coming)
         }
         if (makesResults)
             awaitEarlierResults(end);
-        for (uint32_t round; !overdraft.isLoopAway && static_cast<int32_t>(end - (round = overdraft.round)) > 0;) {
+        for (uint32_t round; awaitsCollection && !overdraft.isLoopAway && static_cast<int32_t>(end - (round = overdraft.round)) > 0;) {
             if (!waitWhile(overdraft.round, round, round & 1 ? 500_ms : std::min(20_ms + Seconds(coming / 1e9), 500_ms)) && overdraft.round == round)
                 overdraft.isLoopAway = true;
         }

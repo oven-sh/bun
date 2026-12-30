@@ -11,7 +11,8 @@ const cheap = { algorithm: "argon2id", memoryCost: 8, timeCost: 1 };
 const argon2 = { message: text, secret: text, nonce: "12345678", parallelism: 1, tagLength: 16, memory: 8, passes: 1 };
 const ecdh = () => crypto.createECDH("secp521r1").setPrivateKey(hex, "hex");
 async function withBytes(f) {
-  const bytes = new Uint8Array(codes.length);
+  // As long as the text. The test depends on that length.
+  const bytes = new Uint8Array(codes.length + 1);
   codes.forEach((code, n) => (bytes[n] = code));
   await f(bytes);
   if (codes.some((code, n) => bytes[n] !== code)) throw new Error("The program's own bytes have changed");

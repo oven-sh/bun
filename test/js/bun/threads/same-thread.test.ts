@@ -250,6 +250,46 @@ describe("a deadlock of a Thread's join()", () => {
   });
 });
 
+// The Thread blocks while its function is compiled. Code that is ready, but that it cannot install, refers to the target of the registry.
+// How long the function runs decides whether the Thread gets to install the code before it blocks.
+test.concurrent.each([10_000, 20_000, 40_000])(
+  "a FinalizationRegistry that optimized code of a blocked Thread holds up is no deadlock, after %d turns",
+  async turns => {
+    const source = `
+      const { promise, resolve } = Promise.withResolvers();
+      globalThis.registry = new FinalizationRegistry(resolve);
+      function work() {
+        const list = Array.from({ length: ${turns} }, () => ({ n: 0 }));
+        const add = () => { for (let i = 0; i < list.length; i++) list[i].n++; };
+        add();
+        registry.register(list);
+      }
+      const waits = () => new Thread(async () => (await promise, "ok")).join();
+      const thread = new Thread(() => (work(), waits()));
+      console.log(await thread.asyncJoin());`;
+    expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+  },
+);
+
+// The collection that cancels such code still keeps what it inlines, and with that the target of the registry.
+test.concurrent("a FinalizationRegistry that an inlined function holds up is no deadlock", async () => {
+  const source = `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    const letCompilerWork = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    function work() {
+      const strings = new Function("return (s => s)\`a\`");
+      const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
+      registry.register(strings());
+      for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+      for (let i = 0; i < 5; i++) add(400);
+    }
+    const waits = () => new Thread(async () => (await promise, "ok")).join();
+    const thread = new Thread(() => (work(), waits()));
+    console.log(await thread.asyncJoin());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+});
+
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(
   "the failure that has led to a deadlock is printed first, after %s",
   async main => {

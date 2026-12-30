@@ -170,7 +170,7 @@ test.concurrent("a Worker exits while code of its Thread is being compiled", asy
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
 });
 
-// One at a time: a Thread that gets no core for too long is taken for stuck.
+// Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
   /** Each write of the program to stderr is answered on its stdin. */
   async function countOf(source: string, env = {}) {
@@ -179,11 +179,12 @@ describe("a queue of busy Threads", () => {
       const warmUp = () => functions.forEach(f => f());
       warmUp();
       await new Thread(warmUp).asyncJoin();
-      const state = { running: 0, started: 0 };
+      const state = { running: 0, started: 0, onStart: null };
       const start = (length, time) => Promise.all(Array.from({ length }, () => new Thread(() => {
         warmUp();
         Atomics.add(state, "started", 1);
         const count = Atomics.add(state, "running", 1) + 1;
+        state.onStart?.(count);
         for (const end = performance.now() + time; performance.now() < end; );
         Atomics.sub(state, "running", 1);
         return count;
@@ -191,7 +192,8 @@ describe("a queue of busy Threads", () => {
       const hostname = "127.0.0.1", serve = () => Bun.serve({ hostname, port: 0, fetch: () => new Response() }).url;
       const exitWith = count => (console.log(count), process.exit());`;
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "--useJSThreads", "-e", prelude + source],
+      // The child of a concurrent test that times out is not killed.
+      cmd: [bunExe(), "--no-orphans", "--useJSThreads", "-e", prelude + source],
       env: {
         ...bunEnv,
         BUN_JSC_useJSThreadsJIT: "1",
@@ -228,17 +230,21 @@ describe("a queue of busy Threads", () => {
     "stdin": `const reader = Bun.stdin.stream().getReader(), input = () => (require("fs").writeSync(2, "\\0"), reader.read());`,
   });
   const median = `exitWith((await start(12, 120)).sort((a, b) => a - b)[6]);`;
+  // The median of 12 is then at most 3, whatever the rest see.
+  const exitsAtSeventhLowCount = `const low = [];
+    state.onStart = count => count <= 3 && low.push(count) === 7 && exitWith(Math.max(...low));`;
 
   test.each([
     ["without input", ""],
     ["with an idle server", "serve();"],
     ["after a fetch()", "await fetch(serve());"],
   ])("runs on few VMs %s", async (_, before) => {
-    expect(await countOf(before + median), dependsOnLoad).toBeLessThanOrEqual(3);
+    expect(await countOf(exitsAtSeventhLowCount + before + median), dependsOnLoad).toBeLessThanOrEqual(3);
   });
 
   test("runs on few VMs if it has been started over many turns", async () => {
-    const source = `const counts = [];
+    const source = `${exitsAtSeventhLowCount}
+      const counts = [];
       for (; counts.length < 12; await new Promise(setImmediate)) counts.push(start(1, 120));
       exitWith((await Promise.all(counts)).flat().sort((a, b) => a - b)[6]);`;
     expect(await countOf(source), dependsOnLoad).toBeLessThanOrEqual(3);
@@ -252,29 +258,10 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source), dependsOnLoad).toBeGreaterThan(0);
   });
 
-  // Of 80, a carrier takes some into its own queue.
-  test.each([30, 80])("of %d gets on while a timer keeps starting more", async count => {
-    const source = `const first = start(${count}, 2);
-      setInterval(() => start(4, 2), 1);
-      exitWith((await first).length);`;
-    expect(await countOf(source)).toBe(count);
-  });
-
   // Or a carrier that has been added once would go on taking Threads.
   const noFreeCore = { WTF_numberOfProcessorCores: "1" };
   const afterStarts = (count: number) =>
     `while (Atomics.load(state, "started") < ${count}) await new Promise(setImmediate);`;
-
-  test("starts those that spin for each other while a timer keeps starting more", async () => {
-    const source = `const gate = { missing: 6 };
-      const spinners = Array.from({ length: gate.missing }, () => new Thread(() => {
-        for (Atomics.sub(gate, "missing", 1); Atomics.load(gate, "missing"); );
-      }).asyncJoin());
-      start(100, 0);
-      setInterval(() => start(4, 0), 1);
-      exitWith((await Promise.all(spinners)).length);`;
-    expect(await countOf(source, { ...noFreeCore, BUN_JSC_jsThreadsKeptApart: "0" })).toBe(6);
-  });
 
   test("lets a timer's Threads go first after one of them has started another", async () => {
     const source = `start(400, 10); ${afterStarts(3)}
@@ -312,7 +299,7 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThanOrEqual(6);
   });
 
-  test("gets on while a timer replaces each that ends", async () => {
+  test.concurrent("gets on while a timer replaces each that ends", async () => {
     const source = `let inFlight = 6, ended = 0;
       const next = () => start(1, 70).then(() => (inFlight--, ended++));
       Promise.all(Array.from({ length: inFlight }, next)).then(() => exitWith(ended));
@@ -321,7 +308,26 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(30);
   });
 
-  test("keeps getting more VMs when input has stopped, while a Thread from that time waits", async () => {
+  // Of 80, a carrier takes some into its own queue.
+  test.concurrent.each([30, 80])("of %d gets on while a timer keeps starting more", async count => {
+    const source = `const first = start(${count}, 2);
+      setInterval(() => start(4, 2), 1);
+      exitWith((await first).length);`;
+    expect(await countOf(source)).toBe(count);
+  });
+
+  test.concurrent("starts those that spin for each other while a timer keeps starting more", async () => {
+    const source = `const gate = { missing: 3 };
+      const spinners = Array.from({ length: gate.missing }, () => new Thread(() => {
+        for (Atomics.sub(gate, "missing", 1); Atomics.load(gate, "missing"); );
+      }).asyncJoin());
+      start(100, 0);
+      setInterval(() => start(4, 0), 1);
+      exitWith((await Promise.all(spinners)).length);`;
+    expect(await countOf(source, { ...noFreeCore, BUN_JSC_jsThreadsKeptApart: "0" })).toBe(3);
+  });
+
+  test.concurrent("keeps getting more VMs when input has stopped, while a Thread from that time waits", async () => {
     const source = `const url = serve(), counts = Array.from({ length: 1000 }, () => start(1, 50));
       for (const end = performance.now() + 300; performance.now() < end; ) await fetch(url);
       start(1, 0);

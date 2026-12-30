@@ -113,8 +113,9 @@ describe.concurrent.skipIf(!hasTier)("buffers and texts that are replaced again 
           const exe = directory.file("exe" + n);
           await build(source, exe, flags);
           const peaks: number[] = [];
-          while (peaks.length < 5) peaks.push(parseFloat((await run([exe], {}, 600)).out));
-          return peaks.sort((a, b) => a - b)[2];
+          // Each peak varies by several megabytes from run to run.
+          while (peaks.length < 41) peaks.push(parseFloat((await run([exe], {}, 600)).out));
+          return peaks.sort((a, b) => a - b)[20];
         }),
       );
       expect(peak).toBeLessThan(otherwise - 2);

@@ -3,6 +3,7 @@
 
 use bun_alloc::AllocError;
 use bun_collections::smallvec::SmallVec;
+use bun_core::string::wtf::append_mapped;
 use bun_core::strings::{self, ByteSet, CodeUnits};
 use bun_core::vec::BorrowedCursor;
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
@@ -10,28 +11,40 @@ use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 use crate::uri_component::{PercentEncoding, take_escaped_byte};
 
 /// Calls `each` with the name and the value. `input` is Latin-1, or UTF-16 without unpaired surrogates.
-pub fn parse(
-    input: EncodedSlice<'_>,
+pub fn parse<'i>(
+    input: EncodedSlice<'i>,
     mut each: impl FnMut(WTFString, WTFString) -> Result<(), AllocError>,
 ) -> Result<(), AllocError> {
     let max_utf8_length = String::max_length() / size_of::<u16>();
     let may_be_too_long = input.len * 3 > max_utf8_length;
-    let decode = |part: EncodedSlice<'_>| {
+    let checked = |part: EncodedSlice<'i>| {
         if may_be_too_long
             && (!part.is_ascii() || part.contains_ascii(b'%'))
             && part.utf8_byte_length() > max_utf8_length
         {
             return Err(AllocError);
         }
-        decode(part)
+        Ok(part)
     };
     input.non_empty_parts(b'&').try_for_each(|pair| {
         let (name, value) = (pair.split_once_ascii(b'=')).unwrap_or((pair, EncodedSlice::EMPTY));
-        each(decode(name)?, decode(value)?)
+        each(decode_name(checked(name)?)?, decode(checked(value)?)?)
     })
 }
 
 static DECODES_TO_ITSELF: ByteSet = ByteSet::new(&[0..=b'$', b'&'..=b'*', b','..=0xff]);
+
+/// It is 8-bit if it can be, for the reason of [`WTFString::into_name`].
+#[inline]
+fn decode_name(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
+    if let CodeUnits::U16(utf16) = part.code_units()
+        && utf16.iter().all(|&it| it <= 0xff && it != u16::from(b'%'))
+    {
+        let literal = |it: u16| if it as u8 == b'+' { b' ' } else { it as u8 };
+        return WTFString::try_latin1_with(utf16.len(), |to| append_mapped(to, utf16, literal));
+    }
+    decode(part)
+}
 
 fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
     if let CodeUnits::U8(latin1) = part.code_units()

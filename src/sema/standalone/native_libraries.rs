@@ -321,7 +321,7 @@ extern "C" fn BunString__fromUTF16ToLatin1(_units: *const u16, _len: usize) -> b
 
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
-extern "C" fn Bun__WTFStringImpl__destroy(_this: *const WTFStringImplStruct) {
+extern "C" fn Bun__WTFStringImpl__derefSlowCase(_this: *const WTFStringImplStruct) {
     panic!("this program has no WTF strings")
 }
 

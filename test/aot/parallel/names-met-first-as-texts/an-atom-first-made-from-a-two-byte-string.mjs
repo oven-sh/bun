@@ -1,5 +1,5 @@
 // Two names of the program are first made atoms from strings of two-byte characters, before the program uses them. The fields are then found by name, by key, under the literal and in the list of own names.
-// Reflect.defineProperty() makes the atoms: an executable calls the engine's own function for it, and that makes the string of a key the atom as it is. So both calls stand in front of everything that names the fields.
+// Reflect.defineProperty() makes the atoms: an executable calls the engine's own function for it, and that makes the atom from the string of a key, as an 8-bit copy. So both calls stand in front of everything that names the fields.
 // Env: K1=late
 // Env: K2=aNameOfMoreThanSixteenCharacters
 const k = Buffer.from(process.env.K1, "utf16le").toString("utf16le");

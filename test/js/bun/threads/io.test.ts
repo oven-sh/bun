@@ -163,6 +163,24 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       expect(await run("development mode", options)).toEqual(success([it, it]));
     });
 
+    test.each(["the body", "an S3 download"])("between the lines of the REPL, the chunks of %s go on", async what => {
+      using home = tempDir("threads-io-repl", {});
+      const scenario = "download() for the REPL";
+      const lines = [
+        `process.argv[2] = "${scenario}"; await import(${JSON.stringify(fixture)}); 0`,
+        `download("a handler of ${what}")`,
+        ...Array(5).fill("0"),
+        `console.log("got", ids.join()); process.exit(0)`,
+      ];
+      const options = {
+        cmd: [bunExe(), "--useJSThreads", "repl"],
+        env: { ...env, ...withoutLeakCheck, HOME: String(home), USERPROFILE: String(home) },
+        stdin: Buffer.from(lines.join("\n") + "\n"),
+      };
+      const { stdout, ...rest } = await run(scenario, options);
+      expect({ ids: stdout.match(/got ([\d,]+)/)?.[1], ...rest }).toEqual({ ids: "0,1,2", stderr: "", exitCode: 0 });
+    });
+
     test("under --hot downloads go on after an uncaught error", async () => {
       const scenario = "downloads after an uncaught error";
       const options = { cmd: [bunExe(), "--hot", ...command.slice(1), scenario], cwd: import.meta.dir };

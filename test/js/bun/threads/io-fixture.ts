@@ -954,5 +954,11 @@ scenarios["downloads after an uncaught error"] = () =>
     process.exit(0);
   });
 
+scenarios["download() for the REPL"] = () => {
+  const download = (place: string) =>
+    void transfer(place, it => (Object.assign(globalThis, { ids: it.ids }), it.tell("chunk", "chunk")));
+  Object.assign(globalThis, { download });
+};
+
 const result = await scenarios[process.argv[2]]();
 if (result !== undefined) console.log(JSON.stringify(result));

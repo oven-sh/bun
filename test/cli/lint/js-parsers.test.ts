@@ -21,8 +21,8 @@ import { cases as scopeCases, differences as scopeDifferences } from "./oracle/s
 import scopeWitnesses from "./oracle/svelte-scopes.witnesses.json";
 import typesOrderExpected from "./oracle/types-order.expected.json";
 import {
-  linted as typesOrderLinted,
   projectFiles as typesOrderFiles,
+  linted as typesOrderLinted,
   shown as typesOrderShown,
 } from "./oracle/types-order.mjs";
 
@@ -3306,6 +3306,46 @@ describe.concurrent("bun lint with svelte-eslint-parser", () => {
       const result = await lint(component(text, { "prefer-const": "error" }), ["--fix"], ["a.svelte"]);
       expect(result.files["a.svelte"]).toBe("<p>{a}</p>\n<script>\n  const a = 1;\n</script>\n");
       expect(result.exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  test.each([
+    ["an end tag", "<b>{a}</b>", "<b>{a}</i>"],
+    ["a mustache", "<b>{a}</b>", "<b>{a</b>"],
+    ["the end of a script", "let a = 1;", "let a = 1 +"],
+  ])(
+    "rolls back a fix that breaks %s",
+    async (_, valid, broken) => {
+      const text = "<script module>\n  let a = 1;\n</script>\n<script>\n  a;\n</script>\n<b>{a}</b>\n";
+      const files = {
+        ...svelteParser,
+        "eslint.config.mjs": `
+          import parser from "svelte-eslint-parser";
+          const breaks = {
+            meta: { fixable: "code" },
+            create: context => ({
+              Program(node) {
+                const start = context.sourceCode.text.indexOf(${JSON.stringify(valid)});
+                const range = [start, start + ${valid.length}];
+                context.report({ node, message: "bad", fix: fixer => fixer.replaceTextRange(range, ${JSON.stringify(broken)}) });
+              },
+            }),
+          };
+          export default [{
+            files: ["**/*.svelte"],
+            languageOptions: { parser },
+            plugins: { mine: { rules: { breaks } } },
+            rules: { "mine/breaks": "error" },
+          }];`,
+        "a.svelte": text,
+      };
+      const result = await lint(files, ["--fix"], ["a.svelte"]);
+      expect(result.files["a.svelte"]).toBe(text);
+      expect(result.stderr).toContain(
+        "Fixes from mine/breaks were not applied to a.svelte because they would cause a syntax error",
+      );
+      expect(result.exitCode).toBe(1);
     },
     timeout,
   );

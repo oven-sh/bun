@@ -3,6 +3,12 @@ import { expectType } from "./utilities";
 
 const socket = await Bun.udpSocket({
   port: 0,
+  socket: {
+    error(error) {
+      expectType(this).is<Bun.udp.Socket<"buffer">>();
+      expectType(error).is<Error>();
+    },
+  },
 });
 
 expectType(socket.hostname).is<string>();
@@ -41,6 +47,12 @@ const connectedSocket = await Bun.udpSocket({
   connect: {
     hostname: "127.0.0.1",
     port: 41234,
+  },
+  socket: {
+    error(error) {
+      expectType(this).is<Bun.udp.ConnectedSocket<"buffer">>();
+      expectType(error).is<Error>();
+    },
   },
 });
 

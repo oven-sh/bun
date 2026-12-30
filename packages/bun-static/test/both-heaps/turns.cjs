@@ -62,10 +62,22 @@ function side() {
 // The comment leaves the text to the engine.
 const [program, engine] = [side(), require("node:vm").runInThisContext("/* bun:jsc */ (" + side + ")()")];
 
-function timeOf(count, step) {
-  const start = process.cpuUsage();
-  for (let n = 0; n < count; n++) step(n);
-  return process.cpuUsage(start).user;
+// Only the sum is exact.
+function cpuTime() {
+  const { user, system } = process.cpuUsage();
+  return user + system;
+}
+
+function timeOf(count, step, noteTimeOfStep) {
+  const start = cpuTime();
+  let now = start;
+  for (let n = 0; n < count; n++) {
+    const before = now;
+    step(n);
+    now = cpuTime();
+    noteTimeOfStep?.(now - before);
+  }
+  return now - start;
 }
 
 function overfill(kind, rounds = 2) {
@@ -130,14 +142,17 @@ const cases = {
     for (let n = 0; n < 3; n++) program.keep(engine.at(0));
     return [peak() - before < 60_000];
   },
-  // These take about as long as ten full collections.
+  // The time of them all says little. They need hundreds or thousands of young collections, depending on the room that is left.
   youngTexts(dropped) {
     for (let n = 0; n < 5000; n++) program.keep(Array.from({ length: 1000 }, (_, n) => ({ n, program })));
     const bytes = Buffer.alloc(2e6, "-");
     fillHeap(bytes, dropped);
     const full = timeOf(3, () => Bun.gc(true)) / 3;
-    const texts = timeOf(10_000, () => engine.read(bytes.latin1Slice(0, 100_000)));
-    return [texts < 100 * full];
+    let count = 0;
+    // In a function of its own, or the stack would still have each text while the next is made.
+    const step = () => void engine.read(bytes.latin1Slice(0, 100_000));
+    timeOf(10_000, step, time => (count += time > full / 4));
+    return [count < 100 || `${count} full collections`];
   },
   youngTextsWithRoom: () => cases.youngTexts(2),
   engineAfterError: () => (fillHeap(Buffer.alloc(2e6, "-")), [engine.fill(18, 1)]),
@@ -152,7 +167,7 @@ const cases = {
         errors++;
       }
     });
-    return [errors, refusals < 50 * full];
+    return [errors, refusals < 50 * full || `the time of ${Math.round(refusals / full)} full collections`];
   },
   sumFitsOnce: () => [program.read(engine.sum(600))],
   tooManySums() {

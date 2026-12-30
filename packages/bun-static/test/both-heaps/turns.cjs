@@ -203,6 +203,13 @@ const cases = {
   tooManyTexts: () => overfill("json"),
   // Not so many that they just fill the engine's first addresses for cells, which cannot grow later on.
   textsBesideCells: () => (engine.keepChain(7e5), overfill("json", 6)),
+  programBesideCells() {
+    engine.keepChain(2e6);
+    try {
+      for (;;) engine.keep(engine.bytes());
+    } catch {}
+    return [engine.drop(), program.fill(3, 20)];
+  },
   textsBesideWide() {
     const results = [];
     engine.keepWide(process.argv[3], 1.2e6);

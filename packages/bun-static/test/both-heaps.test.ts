@@ -86,6 +86,7 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
     check("and again, beside many cells that stay", "textsBesideCells", Array(6).fill(["RangeError", true]), 700);
+    check("also if only the program goes on", "programBesideCells", [0, 3], 500);
     for (const kind of ["list", "map", "weak"])
       check(`and beside too many to mark, ${kind}`, `textsBesideWide ${kind}`, ["RangeError", "RangeError", 1], 500);
     // Under the other limit, malloc runs out at the same time.

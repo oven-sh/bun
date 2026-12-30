@@ -106,7 +106,9 @@ impl<'p> Checker<'p, '_> {
             // `!IsEntityNameExpression(expr)`, whose type is the error type.
             if let TypeNodeKind::Heritage { expr, .. } = hir[node].kind {
                 let end = self.end_of_expr(file, expr);
+                let from = self.reported.len();
                 self.error_at((file, hir[node].pos, end), 2500, &[]);
+                self.keep_reported_by_check_of(from, file, class.start);
             }
             // `checkTypeReferenceNode`. `checkSourceElement` doesn't visit the element, so `c.currentNode` stays the
             // class until the type arguments are visited.
@@ -260,7 +262,9 @@ impl<'p> Checker<'p, '_> {
                     TypeNodeKind::Heritage { expr, .. } => self.end_of_expr(file, expr),
                     _ => hir[node].end,
                 };
+                let from = self.reported.len();
                 self.error_at((file, hir[node].pos, end), 2499, &[]);
+                self.keep_reported_by_check_of(from, file, hir[hir[i].stmt].start);
             }
         }
     }

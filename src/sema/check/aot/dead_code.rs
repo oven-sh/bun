@@ -94,6 +94,19 @@ impl Checker<'_, '_> {
         is_in_outermost(&self.dead_code.sorted_ranges, position)
     }
 
+    /// True if a build leaves out the code at `position` of `file`, which doesn't have to be the file that the task
+    /// checks.
+    pub(in crate::check) fn is_left_out_of_build(&self, file: FileId, position: u32) -> bool {
+        if !self.is_in_compile_build(file) {
+            return false;
+        }
+        let mut ranges = Vec::new();
+        self.collect_dead_code_ranges(file, &mut ranges);
+        self.push_replaced_functions(file, &mut ranges);
+        self.push_left_out_functions_of(file, &mut ranges);
+        is_in_ranges(&ranges, position)
+    }
+
     /// `check_source_element` skips dead code, so nothing has resolved the types and the private members named there.
     /// tsc checks that code, which marks them as used.
     pub(in crate::check) fn resolve_names_in_dead_code(&mut self, file: FileId) {

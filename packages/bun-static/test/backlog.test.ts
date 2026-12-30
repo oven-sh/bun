@@ -60,6 +60,16 @@ describe.skipIf(!canMeasure)("a burst of reads in a closed server", () => {
     await burst("sleep", 2000, 100_000, TWO_THREADS);
   });
 
+  test("and while it parses the earlier files", async () => {
+    const output = await build("parsed.mjs");
+    await expectBelow(1, async () => parseInt((await run([output], TWO_THREADS)).stdout));
+  });
+
+  test.each(["text", "bytes"])("leaves little behind if the files fill the memory: %s", async kind => {
+    const [output, variables] = [await build("kept.mjs"), { BUN_STATIC_MEMORY_MB: "36", ...TWO_THREADS }];
+    await expectBelow(2.6e6, async () => parseInt((await run([output, kind], variables)).stdout));
+  });
+
   test("takes little memory for each that is pending", async () => {
     await expectBelow(800, async () => (await burst("text", 100_000, 10)).growth / 100_000);
   });
@@ -74,7 +84,8 @@ describe.skipIf(!canMeasure)("with little memory, the engine's threads", () => {
   let built: Promise<string> | undefined;
   async function jobs(kind: string, delay: string) {
     const output = await (built ??= build("jobs.mjs"));
-    const variables = delay === "sleep" || delay === "spin" ? { ...LITTLE, ...TWO_THREADS } : LITTLE;
+    // On a busy machine, many would keep the loop from its processor for longer than they pause.
+    const variables = { ...LITTLE, UV_THREADPOOL_SIZE: delay === "sleep" || delay === "spin" ? "2" : "4" };
     const { stdout, ...rest } = await run(["timeout", "-sKILL", "120", output, kind, delay], variables);
     const [right, growth, timePerWork] = stdout.split(",").map(Number);
     expect({ right, ...rest }).toEqual({ right: 4000, stderr: "", exitCode: 0 });
@@ -86,7 +97,7 @@ describe.skipIf(!canMeasure)("with little memory, the engine's threads", () => {
     ["file", "slow"],
     ["zstd", "mixed"],
   ])("wait for the program to take their results: %s, %s", async (kind, delay) => {
-    await expectBelow(300e6, async () => (await jobs(kind, delay)).growth);
+    await expectBelow(200e6, async () => (await jobs(kind, delay)).growth);
   });
 
   test("do not wait while it sleeps", async () => {
@@ -95,6 +106,16 @@ describe.skipIf(!canMeasure)("with little memory, the engine's threads", () => {
 
   test("go on while it polls for a later job", async () => {
     await jobs("zstd", "spin");
+  });
+
+  test("read while it is busy with something else", async () => {
+    const output = await build("busy.mjs");
+    await expectBelow(1, async () => parseInt((await run([output], { BUN_STATIC_MEMORY_MB: "400" })).stdout));
+  });
+
+  test("read while it collects garbage of its own", async () => {
+    const output = await build("awaits.mjs");
+    await expectBelow(1, async () => parseInt((await run([output], { BUN_STATIC_MEMORY_MB: "1000" })).stdout));
   });
 
   test("do not put off the reads of a slow program until a much later change", async () => {

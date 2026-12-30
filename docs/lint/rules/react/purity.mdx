@@ -71,3 +71,23 @@ function Field({ label }) {
   return <input id={id} aria-label={label} />;
 }
 ```
+
+A handler that's created in a callback that runs during render, like the callback of `map`, doesn't run during render itself:
+
+{/* good */}
+```jsx
+function Picker({ days, onPick }) {
+  const pick = day => onPick(day, Date.now());
+  return (
+    <ul>
+      {days.map(day => (
+        <li key={day} onClick={() => pick(day)}>{day}</li>
+      ))}
+    </ul>
+  );
+}
+```
+
+With an ESLint config, `Date.now()` in `pick` is reported, like it is in `eslint-plugin-react-hooks`.
+
+With an oxlint config or `bunfig.toml` alone, the rule follows a function into such a callback only if the callback calls it by name. `days.map(day => pick(day))` is reported. `days.map(day => pick.call(null, day))` and a call of `pick` in a callback inside the callback aren't. A handler that's created in a function that you pass to a component, like `renderItem={day => <li onClick={() => pick(day)} />}`, is still reported.

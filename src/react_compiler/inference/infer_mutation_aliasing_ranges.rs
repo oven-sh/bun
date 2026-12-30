@@ -14,7 +14,7 @@
 //!   vars, aliasing between params/context-vars/return-value)
 //! - The legacy `Effect` to store on each Place
 
-use crate::collections::{FxHashSet as HashSet, IdBitSet, IdMap};
+use crate::collections::{FxHashMap as HashMap, FxHashSet as HashSet, IdBitSet, IdMap};
 
 use crate::diagnostics::{CompilerDiagnostic, cold_invariant};
 use crate::hir::environment::Environment;
@@ -24,9 +24,9 @@ use crate::hir::visitors::{
     for_each_terminal_operand_mut,
 };
 use crate::hir::{
-    AliasingEffect, BlockId, Effect, EvaluationOrder, FunctionId, HirFunction, Identifier,
-    IdentifierId, InstructionValue, MutationReason, Place, SourceLocation, is_jsx_type,
-    is_primitive_type,
+    AliasingEffect, BlockId, DeclarationId, Effect, EvaluationOrder, FunctionId, HirFunction,
+    Identifier, IdentifierId, InstructionValue, MutationReason, Place, SourceLocation, Type,
+    is_jsx_type, is_primitive_type,
 };
 
 // =============================================================================
@@ -185,8 +185,12 @@ struct Node {
     local: Option<MutationInfo>,
     last_mutated: u32,
     mutation_reason: Option<MutationReason>,
+    /// Whether a mutation has come here by a way on which the value, if it is a function, is
+    /// called. Every way is one without `EnvironmentConfig::capturing_a_function_is_not_calling_it`.
+    is_called: bool,
     value: NodeValue,
-    /// The last walk that came here and the kind that it came with: see [`AliasingState::arrival`].
+    /// The last walk that came here, the kind that it came with and whether it came by a way on
+    /// which the value is called: see [`AliasingState::arrival`].
     arrival: u32,
 }
 
@@ -202,6 +206,7 @@ struct QueueEntry {
     transitive: bool,
     direction: Direction,
     kind: MutationKind,
+    may_call: bool,
 }
 
 struct AliasingState {
@@ -214,6 +219,12 @@ struct AliasingState {
     serials: u32,
     walks: u32,
     queue: Vec<QueueEntry>,
+    /// With `EnvironmentConfig::capturing_a_function_is_not_calling_it`: whether there is a function
+    /// whose errors a mutation that calls it appends. If there is none, no walk has to know what
+    /// it calls.
+    tracks_calls: bool,
+    /// What [`directly_called_declarations`] is for the functions that were asked about.
+    called_declarations: HashMap<FunctionId, HashSet<DeclarationId>>,
     /// Whether a transitive walk that no index holds back goes along every edge both ways,
     /// however it came to the node: there is no phi, and each edge is still in the lists of both
     /// its ends.
@@ -230,6 +241,8 @@ impl AliasingState {
             serials: 0,
             walks: 0,
             queue: Vec::new(),
+            tracks_calls: false,
+            called_declarations: HashMap::default(),
             is_symmetric: true,
         }
     }
@@ -251,6 +264,7 @@ impl AliasingState {
             local: None,
             last_mutated: 0,
             mutation_reason: None,
+            is_called: false,
             value,
             arrival: 0,
         };
@@ -353,10 +367,10 @@ impl AliasingState {
     }
 
     /// What `Node::arrival` is not less than if the walk at hand has come to the node with this kind
-    /// or a stronger one.
+    /// or a stronger one. The lowest bit of `Node::arrival` is [`CAME_CALLING`].
     #[inline]
     fn arrival(&self, kind: MutationKind) -> u32 {
-        self.walks << 2 | kind as u32
+        self.walks << 3 | (kind as u32) << 1
     }
 
     fn render(&mut self, index: u32, start: IdentifierId, env: &mut Environment) {
@@ -372,7 +386,7 @@ impl AliasingState {
                 continue;
             }
             node.arrival = arrival;
-            if node.transitive.is_some() || node.local.is_some() {
+            if node.is_called {
                 continue;
             }
             match node.value {
@@ -407,22 +421,33 @@ impl AliasingState {
             return;
         };
         self.walks += 1;
+        let walk_start = self.walks << 3;
+        let tracks_calls = self.tracks_calls && should_record_errors;
         let mut queue = std::mem::take(&mut self.queue);
         queue.push(QueueEntry {
             place: start,
             transitive,
             direction: Direction::Backwards,
             kind: start_kind,
+            may_call: true,
         });
 
         while let Some(entry) = queue.pop() {
             let arrival = self.arrival(entry.kind);
             let conditional_arrival = self.arrival(MutationKind::Conditional);
             let node = &mut self.nodes[entry.place as usize];
-            if node.arrival >= arrival || matches!(node.value, NodeValue::Missing) {
+            if has_arrived(node.arrival, arrival, entry.may_call)
+                || matches!(node.value, NodeValue::Missing)
+            {
                 continue;
             }
-            node.arrival = arrival;
+            let earlier = if node.arrival >= walk_start {
+                node.arrival
+            } else {
+                0
+            };
+            node.arrival =
+                earlier.max(arrival) | (earlier & CAME_CALLING) | u32::from(entry.may_call);
 
             if node.mutation_reason.is_none() {
                 node.mutation_reason = reason.clone();
@@ -434,12 +459,18 @@ impl AliasingState {
                 ident.mutable_range.end = EvaluationOrder(ident.mutable_range.end.0.max(end_val.0));
             }
 
-            if let NodeValue::Function { function_id } = &node.value {
-                if node.transitive.is_none() && node.local.is_none() {
-                    if should_record_errors {
-                        append_function_errors(env, *function_id);
-                    }
+            let capturing_function = match node.value {
+                NodeValue::Function { function_id } => Some(function_id),
+                _ => None,
+            };
+            if entry.may_call {
+                if let Some(function_id) = capturing_function
+                    && !node.is_called
+                    && should_record_errors
+                {
+                    append_function_errors(env, function_id);
                 }
+                node.is_called = true;
             }
 
             let info = if entry.transitive {
@@ -469,7 +500,7 @@ impl AliasingState {
             // A node that the walk has come to with the kind is passed over when its turn comes.
             let nodes = &self.nodes;
             let mut push = |entry: QueueEntry, arrival: u32| {
-                if nodes[entry.place as usize].arrival < arrival {
+                if !has_arrived(nodes[entry.place as usize].arrival, arrival, entry.may_call) {
                     queue.push(entry);
                 }
             };
@@ -491,6 +522,7 @@ impl AliasingState {
                         transitive: entry.transitive,
                         direction: Direction::Forwards,
                         kind,
+                        may_call: entry.may_call,
                     },
                     arrival,
                 );
@@ -506,6 +538,7 @@ impl AliasingState {
                         transitive: true,
                         direction: Direction::Backwards,
                         kind: entry.kind,
+                        may_call: entry.may_call,
                     },
                     arrival,
                 );
@@ -523,6 +556,7 @@ impl AliasingState {
                             transitive: entry.transitive,
                             direction: Direction::Backwards,
                             kind: entry.kind,
+                            may_call: entry.may_call,
                         },
                         arrival,
                     );
@@ -538,6 +572,7 @@ impl AliasingState {
                             transitive: entry.transitive,
                             direction: Direction::Backwards,
                             kind: MutationKind::Conditional,
+                            may_call: entry.may_call,
                         },
                         conditional_arrival,
                     );
@@ -550,12 +585,33 @@ impl AliasingState {
                     if capture.index >= index {
                         continue;
                     }
+                    // The function that captured a function calls it only if it calls it itself:
+                    // a `map` callback that makes `() => save(item)` for `onClick` does not.
+                    let may_call = entry.may_call
+                        && (!tracks_calls || {
+                            let captured = nodes[capture.node as usize].id;
+                            let captured = &env.identifiers[captured.0 as usize];
+                            let is_function = matches!(
+                                env.types[captured.type_.0 as usize],
+                                Type::Function { .. }
+                            );
+                            !is_function
+                                || capturing_function.is_some_and(|function_id| {
+                                    self.called_declarations
+                                        .entry(function_id)
+                                        .or_insert_with(|| {
+                                            directly_called_declarations(env, function_id)
+                                        })
+                                        .contains(&captured.declaration_id)
+                                })
+                        });
                     push(
                         QueueEntry {
                             place: capture.node,
                             transitive: entry.transitive,
                             direction: Direction::Backwards,
                             kind: entry.kind,
+                            may_call,
                         },
                         arrival,
                     );
@@ -604,6 +660,54 @@ fn start_range_at(ident: &mut Identifier, eval_order: EvaluationOrder) {
         ident.mutable_range.end =
             EvaluationOrder((eval_order.0 + 1).max(ident.mutable_range.end.0));
     }
+}
+
+/// In `Node::arrival`: the walk came by a way on which the value is called.
+const CAME_CALLING: u32 = 1;
+
+/// Whether the walk at hand has come to the node that has `of_node` with the kind of `arrival` or
+/// a stronger one, and, for a walk that calls, by a way on which the value is called.
+#[inline]
+fn has_arrived(of_node: u32, arrival: u32, may_call: bool) -> bool {
+    of_node >= arrival && (!may_call || of_node & CAME_CALLING != 0)
+}
+
+/// Whether a mutation that calls the function appends an error: see [`append_function_errors`].
+fn has_function_errors(env: &Environment, function_id: FunctionId) -> bool {
+    let effects = &env.functions[function_id.0 as usize].aliasing_effects;
+    effects.iter().flatten().any(|effect| {
+        matches!(
+            effect,
+            AliasingEffect::Impure { .. }
+                | AliasingEffect::MutateFrozen { .. }
+                | AliasingEffect::MutateGlobal { .. }
+        )
+    })
+}
+
+/// The declarations that the function calls itself, not in a function in it. A callee is the
+/// temporary that a load of the variable makes.
+fn directly_called_declarations(
+    env: &Environment,
+    function_id: FunctionId,
+) -> HashSet<DeclarationId> {
+    let instructions = &env.functions[function_id.0 as usize].instructions;
+    let mut loaded: HashMap<IdentifierId, IdentifierId> = HashMap::default();
+    for instr in instructions {
+        if let InstructionValue::LoadLocal { place, .. }
+        | InstructionValue::LoadContext { place, .. } = &instr.value
+        {
+            loaded.insert(instr.lvalue.identifier, place.identifier);
+        }
+    }
+    let mut called = HashSet::default();
+    for instr in instructions {
+        if let InstructionValue::CallExpression { callee, .. } = &instr.value {
+            let callee = loaded.get(&callee.identifier).unwrap_or(&callee.identifier);
+            called.insert(env.identifiers[callee.0 as usize].declaration_id);
+        }
+    }
+    called
 }
 
 // =============================================================================
@@ -680,6 +784,8 @@ pub(crate) fn infer_mutation_aliasing_ranges(
     let mut index: u32 = 0;
 
     let should_record_errors = !is_function_expression && env.enable_validations();
+    let tracks_calls_of_functions_with_errors =
+        should_record_errors && env.config.capturing_a_function_is_not_calling_it;
 
     // Create nodes for params, context vars, and return
     for param in &func.params {
@@ -730,6 +836,9 @@ pub(crate) fn infer_mutation_aliasing_ranges(
                     AliasingEffect::CreateFunction {
                         into, function_id, ..
                     } => {
+                        if tracks_calls_of_functions_with_errors && !state.tracks_calls {
+                            state.tracks_calls = has_function_errors(env, *function_id);
+                        }
                         state.create(
                             into.identifier,
                             NodeValue::Function {

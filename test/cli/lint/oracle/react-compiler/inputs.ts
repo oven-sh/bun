@@ -675,6 +675,807 @@ function Component(props) {
   },
 };
 
+/**
+ * A function isn't called during render when a function that runs during render only holds it, like an `onClick`
+ * handler that's created in the callback of `map`. oxlint 1.87 reports what such a function does as done during render,
+ * and so does the plugin. oxlint stopped in 1.91 (oxc-project/oxc#27315), and `bun lint` follows it. Nothing here
+ * depends on another change that oxlint made between 1.87 and the version that `later` is recorded with.
+ */
+const capturedFunctions: Files = {
+  // From #51177.
+  "picker.tsx": `import { useState } from 'react';
+
+type Preset = 'today' | 'week' | 'custom';
+
+const PRESETS: Preset[] = ['today', 'week', 'custom'];
+
+declare function rangeOf(preset: Preset, now: Date): [Date, Date];
+
+// Reported: the handler is referenced from an onClick created inside \`.map()\`.
+export function PickerWithMap({ onChange }: { onChange?: (range: [Date, Date]) => void }) {
+  const [preset, setPreset] = useState<Preset>('week');
+
+  const pick = (next: Preset) => {
+    setPreset(next);
+    if (next !== 'custom') {
+      const now = new Date();
+      onChange?.(rangeOf(next, now));
+    }
+  };
+
+  return (
+    <div>
+      {PRESETS.map((p) => (
+        <button key={p} type="button" onClick={() => pick(p)}>
+          {p === preset ? \`[\${p}]\` : p}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// Not reported: same handler, onClick created directly in the returned JSX.
+export function PickerWithoutMap({ onChange }: { onChange?: (range: [Date, Date]) => void }) {
+  const [preset, setPreset] = useState<Preset>('week');
+
+  const pick = (next: Preset) => {
+    setPreset(next);
+    if (next !== 'custom') {
+      const now = new Date();
+      onChange?.(rangeOf(next, now));
+    }
+  };
+
+  return (
+    <button type="button" onClick={() => pick('today')}>
+      {preset}
+    </button>
+  );
+}
+`,
+  // The callback of `map` runs during render. It only creates the handlers.
+  "handlers-in-a-map.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function HelperCalledFromAHandler({ onPick }) {
+  function handlePick(item) {
+    onPick(item.id, Date.now());
+  }
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function InlineHandler() {
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => Date.now()} />
+      ))}
+    </div>
+  );
+}
+
+export function HandlerPassedByName() {
+  function handlePick() {
+    Math.random();
+  }
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={handlePick} />
+      ))}
+    </div>
+  );
+}
+
+export function OutsideTheMap({ onPick }) {
+  function handlePick(item) {
+    onPick(item.id, Date.now());
+  }
+  return (
+    <div>
+      <button onClick={() => handlePick(ITEMS[0])} />
+    </div>
+  );
+}
+
+export function ArrowHelper({ onPick }) {
+  const stamp = item => onPick(item.id, performance.now());
+  return (
+    <ul>
+      {ITEMS.filter(item => item.id).map(item => (
+        <li key={item.id} onClick={() => stamp(item)} onKeyDown={event => stamp(event.target)} />
+      ))}
+    </ul>
+  );
+}
+
+export function TwoLevels({ groups, onPick }) {
+  function handlePick(item) {
+    onPick(item.id, Math.random());
+  }
+  return (
+    <div>
+      {groups.map(group => (
+        <ul key={group.id}>
+          {group.items.map(item => (
+            <li key={item.id} onClick={() => handlePick(item)} />
+          ))}
+        </ul>
+      ))}
+    </div>
+  );
+}
+
+export function HandlerThatCallsAHelper({ onPick }) {
+  const stamp = () => Math.random();
+  const handlePick = item => onPick(item.id, stamp());
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+`,
+  // Other things that run during render and only hold the handler.
+  "without-a-map.jsx": `import { useMemo } from "react";
+
+const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function Loop({ onPick }) {
+  const handlePick = item => onPick(item.id, Date.now());
+  const rows = [];
+  for (const item of ITEMS) {
+    rows.push(<button key={item.id} onClick={() => handlePick(item)} />);
+  }
+  return <div>{rows}</div>;
+}
+
+export function RenderHelper({ onPick }) {
+  const handlePick = item => onPick(item.id, Date.now());
+  const row = item => <button key={item.id} onClick={() => handlePick(item)} />;
+  return <div>{row(ITEMS[0])}</div>;
+}
+
+export function Option({ onPick }) {
+  const handlePick = item => onPick(item.id, Math.random());
+  const table = makeTable({ onRowClick: item => handlePick(item) });
+  return <div>{table}</div>;
+}
+
+export function ObjectOfHandlers({ onPick }) {
+  const handlers = {
+    pick: item => onPick(item.id, Math.random()),
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlers.pick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function InAMemo({ onPick }) {
+  const handlePick = item => onPick(item.id, Date.now());
+  const rows = useMemo(
+    () => ITEMS.map(item => <button key={item.id} onClick={() => handlePick(item)} />),
+    [handlePick],
+  );
+  return <div>{rows}</div>;
+}
+
+export function OneOfTwo({ onPick, fast }) {
+  const quick = item => onPick(item.id, Date.now());
+  const slow = item => onPick(item.id, Math.random());
+  const handlePick = fast ? quick : slow;
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function HandlerThatReturnsAHandler({ onPick }) {
+  const handlePick = item => () => onPick(item.id, Date.now());
+  return <div>{wrap(() => () => handlePick(ITEMS[0]))}</div>;
+}
+`,
+  // However the handler is made. `OrNothing` and `InARef` are still reported: what the callback captured isn't a
+  // function to the compiler.
+  "kinds-of-handlers.jsx": `import { useCallback, useRef } from "react";
+
+const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function Memoized({ onPick }) {
+  const handlePick = useCallback(item => onPick(item.id, Date.now()), [onPick]);
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function DeclaredAfterTheJsx({ onPick }) {
+  const rows = ITEMS.map(item => <button key={item.id} onClick={() => handlePick(item)} />);
+  function handlePick(item) {
+    onPick(item.id, Date.now());
+  }
+  return <div>{rows}</div>;
+}
+
+export function AssignedLater({ onPick, fast }) {
+  let handlePick = item => onPick(item.id, Date.now());
+  if (fast) {
+    handlePick = item => onPick(item.id, Math.random());
+  }
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function FromAnObject({ onPick }) {
+  const { handlePick } = { handlePick: item => onPick(item.id, Date.now()) };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function Async({ onPick }) {
+  const handlePick = async item => {
+    await onPick(item.id, Date.now());
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function Bound({ onPick }) {
+  const handlePick = item => onPick(item.id, Date.now());
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={handlePick.bind(null, item)} />
+      ))}
+    </div>
+  );
+}
+
+export function OrNothing({ onPick, disabled }) {
+  const pick = item => onPick(item.id, Date.now());
+  const handlePick = disabled ? undefined : pick;
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function InARef({ onPick }) {
+  const handlePick = useRef(item => onPick(item.id, Date.now()));
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick.current(item)} />
+      ))}
+    </div>
+  );
+}
+`,
+  // Calls that do run during render are still reported.
+  "called-during-render.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function InTheMapCallback() {
+  return <div>{ITEMS.map(item => Date.now())}</div>;
+}
+
+export function HelperCalledFromTheMapCallback() {
+  function getTime() {
+    return Date.now();
+  }
+  return <div>{ITEMS.map(item => getTime())}</div>;
+}
+
+export function HandlerAndCall({ onPick }) {
+  function stamp(item) {
+    return onPick(item.id, Date.now());
+  }
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => stamp(item)}>
+          {stamp(item)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function HelperOfAHelper() {
+  const stamp = item => item.id + Math.random();
+  const row = item => <li key={item.id}>{stamp(item)}</li>;
+  return <ul>{ITEMS.map(item => row(item))}</ul>;
+}
+
+export function PassedToAFunction() {
+  const stamp = () => Math.random();
+  const value = compute(() => stamp());
+  return <div>{value}</div>;
+}
+
+export function PassedByName() {
+  const stamp = () => Math.random();
+  const value = compute(stamp);
+  return <div>{value}</div>;
+}
+
+export function CalledInTheBody() {
+  const stamp = () => Math.random();
+  const rows = ITEMS.map(item => (
+    <button key={item.id} onClick={() => stamp()} />
+  ));
+  return <div data-stamp={stamp()}>{rows}</div>;
+}
+
+export function RenderProp({ List }) {
+  const stamp = item => item.id + Math.random();
+  return <List>{item => <li key={item.id}>{stamp(item)}</li>}</List>;
+}
+`,
+  "use-memo.jsx": `import { useMemo } from "react";
+
+export function useDuringRender() {
+  function later(n) {
+    return n;
+  }
+  return useMemo(() => later(performance.now()), [later]);
+}
+`,
+  // The callback both holds the function and calls it, or calls something that does. The order doesn't matter.
+  "two-ways-in-one-walk.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function RowThenHandler() {
+  const stamp = item => item.id + Math.random();
+  const row = item => stamp(item);
+  return (
+    <div>
+      {ITEMS.map(item => {
+        row(item);
+        return <b key={item.id} onClick={() => stamp(item)} />;
+      })}
+    </div>
+  );
+}
+
+export function HandlerThenRow() {
+  const stamp = item => item.id + Math.random();
+  const row = item => stamp(item);
+  return (
+    <div>
+      {ITEMS.map(item => {
+        const b = <b key={item.id} onClick={() => stamp(item)} />;
+        row(item);
+        return b;
+      })}
+    </div>
+  );
+}
+
+export function AliasThenHandler() {
+  const stamp = item => item.id + Math.random();
+  const again = stamp;
+  return (
+    <div>
+      {ITEMS.map(item => {
+        again(item);
+        return <b key={item.id} onClick={() => stamp(item)} />;
+      })}
+    </div>
+  );
+}
+
+export function HandlerThenAlias() {
+  const stamp = item => item.id + Math.random();
+  const again = stamp;
+  return (
+    <div>
+      {ITEMS.map(item => {
+        const b = <b key={item.id} onClick={() => stamp(item)} />;
+        again(item);
+        return b;
+      })}
+    </div>
+  );
+}
+
+export function RowJsx() {
+  const stamp = item => item.id + Math.random();
+  const row = item => <i>{stamp(item)}</i>;
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <b key={item.id} onClick={() => stamp(item)}>
+          {row(item)}
+        </b>
+      ))}
+    </div>
+  );
+}
+
+export function JsxRow() {
+  const stamp = item => item.id + Math.random();
+  const row = item => <i>{stamp(item)}</i>;
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <b key={item.id} title={row(item)} onClick={() => stamp(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function TwoHelpers() {
+  const stamp = item => item.id + Math.random();
+  const hold = item => () => stamp(item);
+  const call = item => stamp(item);
+  return <div>{ITEMS.map(item => [hold(item), call(item)])}</div>;
+}
+
+export function TwoHelpersMirrored() {
+  const stamp = item => item.id + Math.random();
+  const hold = item => () => stamp(item);
+  const call = item => stamp(item);
+  return <div>{ITEMS.map(item => [call(item), hold(item)])}</div>;
+}
+`,
+  // One callback holds the function, and another one or the component calls it.
+  "order-of-walks.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
+
+export function CapturedThenCalled() {
+  const stamp = item => item.id + Math.random();
+  const rows = ITEMS.map(item => <button key={item.id} onClick={() => stamp(item)} />);
+  const labels = ITEMS.map(item => stamp(item));
+  return <div data-labels={labels}>{rows}</div>;
+}
+
+export function CalledThenCaptured() {
+  const stamp = item => item.id + Math.random();
+  const labels = ITEMS.map(item => stamp(item));
+  const rows = ITEMS.map(item => <button key={item.id} onClick={() => stamp(item)} />);
+  return <div data-labels={labels}>{rows}</div>;
+}
+
+export function CapturedThenPassed() {
+  const stamp = item => item.id + Math.random();
+  const rows = ITEMS.map(item => <button key={item.id} onClick={() => stamp(item)} />);
+  compute(stamp);
+  return <div>{rows}</div>;
+}
+
+export function CapturedThenRendered({ List }) {
+  const stamp = item => item.id + Math.random();
+  const rows = ITEMS.map(item => <button key={item.id} onClick={() => stamp(item)} />);
+  return <List rows={rows}>{item => stamp(item)}</List>;
+}
+`,
+  // These do run during render. Only `OptionalCall` is reported: the callback has to call the function by its name.
+  "not-called-by-name.jsx": `const ITEMS = [{ id: "a", items: [{ id: "b" }] }];
+
+export function NestedMap() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(group => (
+        <li key={group.id}>{group.items.map(item => stamp(item))}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function Alias() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => {
+        const again = stamp;
+        return <li key={item.id}>{again(item)}</li>;
+      })}
+    </ul>
+  );
+}
+
+export function DotCall() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{stamp.call(null, item)}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function New() {
+  function Stamp(item) {
+    return { value: item.id + Math.random() };
+  }
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{new Stamp(item).value}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function PassedByNameInside() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(group => (
+        <li key={group.id}>{group.items.map(stamp)}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function PassedToAFunctionInside() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{compute(stamp)}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function ClosureCalledInside() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => {
+        const label = () => stamp(item);
+        return <li key={item.id}>{label()}</li>;
+      })}
+    </ul>
+  );
+}
+
+export function CalledWhereItIsCreated() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{(() => stamp(item))()}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function MethodInTheCallback() {
+  const stamp = item => item.id + Math.random();
+  const api = { stamp };
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{api.stamp(item)}</li>
+      ))}
+    </ul>
+  );
+}
+
+export function MethodInTheBody() {
+  const clock = { now: () => Date.now() };
+  return <time>{clock.now()}</time>;
+}
+
+export function OptionalCall() {
+  const stamp = item => item.id + Math.random();
+  return (
+    <ul>
+      {ITEMS.map(item => (
+        <li key={item.id}>{stamp?.(item)}</li>
+      ))}
+    </ul>
+  );
+}
+`,
+  // A handler that's created in a function that is passed to a component is still reported.
+  "render-prop.jsx": `export function RenderProp({ rows, onPick }) {
+  const handlePick = row => onPick(row.id, Date.now());
+  return <List rows={rows} renderRow={row => <Row key={row.id} onClick={() => handlePick(row)} />} />;
+}
+
+export function FunctionAsChildren({ rows, onPick }) {
+  const handlePick = row => onPick(row.id, Math.random());
+  return <List rows={rows}>{row => <Row key={row.id} onClick={() => handlePick(row)} />}</List>;
+}
+
+export function MutatedAfterTheRenderProp({ rows, dense, onPick }) {
+  const options = {};
+  const handlePick = row => onPick(row.id, Date.now());
+  const renderRow = row => <Row key={row.id} {...rowProps(row, options)} onClick={() => handlePick(row)} />;
+  options.dense = dense;
+  return <List rows={rows} renderRow={renderRow} />;
+}
+`,
+  // A handler that captured a variable that's declared after it is still reported. oxlint stopped in 1.97.
+  "later-declaration.jsx": `import { useState } from "react";
+
+export function ReadsALaterState({ onPick, timed }) {
+  const pickNow = () => {
+    if (!timed) {
+      onPick(day);
+      return;
+    }
+    onPick(Date.now());
+  };
+  const [day] = useState("2026-12-07");
+  return <button onClick={pickNow}>Today</button>;
+}
+
+export function ReadsAnEarlierState({ onPick, timed }) {
+  const [day] = useState("2026-12-07");
+  const pickNow = () => {
+    if (!timed) {
+      onPick(day);
+      return;
+    }
+    onPick(Date.now());
+  };
+  return <button onClick={pickNow}>Today</button>;
+}
+
+export function ReadsALaterObject({ onPick }) {
+  const pickNow = () => onPick(options.day, Math.random());
+  const options = { day: "monday" };
+  options.week = 1;
+  return <button onClick={pickNow}>Today</button>;
+}
+
+export function CalledAfterTheDeclaration() {
+  const stamp = () => day + Math.random();
+  const [day] = useState("2026-12-07");
+  return <div>{stamp()}</div>;
+}
+`,
+  // The function is one of two. In `OneOfTwoFirst`, `slow` is called during render and isn't reported: the walk came to
+  // `stamp` from `quick` before it came to it from `call`, and doesn't go on from there twice.
+  "one-of-two-functions.jsx": `const ITEMS = [{ id: "a" }];
+
+export function OtherFunctionFirst({ fast }) {
+  const quick = item => item.id + Math.random();
+  const slow = item => item.id + Date.now();
+  const stamp = fast ? quick : slow;
+  const hold = item => () => stamp(item);
+  const call = item => [quick(item), stamp(item)];
+  return <div>{ITEMS.map(item => [call(item), hold(item)])}</div>;
+}
+
+export function OneOfTwoFirst({ fast }) {
+  const quick = item => item.id + Math.random();
+  const slow = item => item.id + Date.now();
+  const stamp = fast ? quick : slow;
+  const hold = item => () => stamp(item);
+  const call = item => [stamp(item), quick(item)];
+  return <div>{ITEMS.map(item => [call(item), hold(item)])}</div>;
+}
+`,
+  // A call that is never reached still counts as a call by name, so both handlers are reported.
+  "dead-code.jsx": `const ITEMS = [{ id: "a" }];
+
+export function CallAfterReturn({ onPick }) {
+  const pick = item => onPick(item.id, Date.now());
+  return (
+    <div>
+      {ITEMS.map(item => {
+        return <button key={item.id} onClick={() => pick(item)} />;
+        pick(item);
+      })}
+    </div>
+  );
+}
+
+export function CallInDeadBranch({ onPick }) {
+  const pick = item => onPick(item.id, Date.now());
+  return (
+    <div>
+      {ITEMS.map(item => {
+        if (false) {
+          pick(item);
+        }
+        return <button key={item.id} onClick={() => pick(item)} />;
+      })}
+    </div>
+  );
+}
+`,
+  // `react/globals` and `react/immutability` report through the same path.
+  "other-rules.jsx": `const ITEMS = [{ id: "a" }, { id: "b" }];
+let picked = null;
+
+export function WritesAGlobalInAHandler() {
+  const handlePick = item => {
+    picked = item;
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => handlePick(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function WritesAGlobalDuringRender() {
+  const remember = item => {
+    picked = item;
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <span key={item.id}>{remember(item)}</span>
+      ))}
+    </div>
+  );
+}
+
+export function MutatesAGlobalInAHandler() {
+  const open = item => {
+    window.location.href = "/" + item.id;
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <button key={item.id} onClick={() => open(item)} />
+      ))}
+    </div>
+  );
+}
+
+export function MutatesAGlobalDuringRender() {
+  const open = item => {
+    window.location.href = "/" + item.id;
+  };
+  return (
+    <div>
+      {ITEMS.map(item => (
+        <span key={item.id}>{open(item)}</span>
+      ))}
+    </div>
+  );
+}
+`,
+};
+
+/** The inputs for which `bun lint` follows a later oxlint than the one that reports `small`, without a config. */
+export const later: Record<string, Files> = { "captured functions": capturedFunctions };
+
 type RawDiagnostic = { filename?: string; url?: string; [key: string]: unknown };
 
 /** Returns the same value with every object's keys sorted. */

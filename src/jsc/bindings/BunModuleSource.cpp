@@ -71,8 +71,11 @@ static JSObject* loadModuleSourceSynchronously(JSGlobalObject* globalObject, con
     auto type = parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript;
 
     VM::SynchronousModuleQueueScope queue(vm);
-    SetForScope sourcePhase(WebCore::clientData(vm)->isLoadingModuleSource, true);
-    JSPromise* promise = loader->loadModule(globalObject, key, WTF::move(parameters), nullptr, { ModuleLoadFlag::Dynamic }, -1, referrer.string(), nullptr, ModulePhase::Source);
+    JSPromise* promise = [&] {
+        const WebCore::JSVMClientData::ModuleSourceFetch request { loader, key };
+        SetForScope pendingFetch(WebCore::clientData(vm)->pendingModuleSourceFetch, &request);
+        return loader->loadModule(globalObject, key, WTF::move(parameters), nullptr, { ModuleLoadFlag::Dynamic }, -1, referrer.string(), nullptr, ModulePhase::Source);
+    }();
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSModuleLoader::drainSynchronousModuleQueue(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);

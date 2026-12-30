@@ -146,6 +146,8 @@ namespace JSC {
 struct HashTableValue;
 class AbstractModuleRecord;
 class DecoderStringTable;
+class Identifier;
+class JSModuleLoader;
 class ModuleRegistryEntry;
 class PrelinkedModuleGraph;
 }
@@ -317,7 +319,12 @@ public:
         JSC::Weak<JSC::AbstractModuleRecord> record;
     };
     WTF::HashMap<JSC::ModuleRegistryEntry*, DiskJSONModule> diskJSONModules;
-    bool isLoadingModuleSource { false };
+
+    struct ModuleSourceFetch {
+        JSC::JSModuleLoader* loader;
+        const JSC::Identifier& key;
+    };
+    const ModuleSourceFetch* pendingModuleSourceFetch { nullptr };
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
 

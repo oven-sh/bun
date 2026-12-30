@@ -1701,10 +1701,10 @@ JSValue fetchESMSourceCodeSync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    bool sourcePhase)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute,
-        false, nullptr, WebCore::clientData(globalObject->vm())->isLoadingModuleSource);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, false, nullptr, sourcePhase);
 }
 
 JSValue fetchESMSourceCodeAsync(
@@ -1714,10 +1714,10 @@ JSValue fetchESMSourceCodeAsync(
     ErrorableResolvedSource* res,
     BunString* specifier,
     BunString* referrer,
-    BunString* typeAttribute)
+    BunString* typeAttribute,
+    bool sourcePhase)
 {
-    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute,
-        false, nullptr, WebCore::clientData(globalObject->vm())->isLoadingModuleSource);
+    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, false, nullptr, sourcePhase);
 }
 
 // Returns the JSSourceCode or a promise for it. Empty without an exception means it's waiting on the next onLoad callback's promise.

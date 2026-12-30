@@ -602,6 +602,59 @@ test.concurrent("a synchronous ESM load shares attributed JSON with a pending im
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,true]\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each([
+  [
+    "a successful source import",
+    'import.source("./trigger.wasm").then(source => source instanceof WebAssembly.Module)',
+    true,
+  ],
+  [
+    "a failed source import",
+    'import.source("./trigger.json").catch(error => error.code)',
+    "ERR_SOURCE_PHASE_NOT_DEFINED",
+  ],
+  ["an evaluation import", 'import("./trigger.wasm").then(ns => Object.keys(ns).length)', 2],
+])("a hook for %s can synchronously evaluate attributed JSON", async (_, load, expected) => {
+  using dir = tempDir("import-attributes-source-hook", {
+    "entry.cjs": `
+      let nested;
+      let calls = 0;
+      Bun.plugin({
+        name: "json-from-hook",
+        setup(build) {
+          build.onLoad({ filter: /trigger\\.(wasm|json)$/ }, () => {
+            ++calls;
+            nested = require("./nested.mjs");
+          });
+        },
+      });
+      (${load}).then(async result => {
+        const plain = (await import("./state.json")).default;
+        console.log(JSON.stringify([nested.same, nested.count, plain === nested.state, plain.count, calls, result]));
+      });
+    `,
+    "nested.mjs": `
+      import state from "./state.json" with { type: "json" };
+      export { default as fromExport } from "./state.json" with { type: "json" };
+      import { fromExport } from "./nested.mjs";
+      state.count++;
+      export const same = state === fromExport;
+      export const count = fromExport.count;
+      export { state };
+    `,
+    "state.json": '{"count":0}',
+    "trigger.json": "{}",
+    "trigger.wasm": Buffer.from("0061736d01000000", "hex"),
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: JSON.stringify([true, 1, true, 1, 1, expected]) + "\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 describe.concurrent("a type that is stored as UTF-16", () => {
   test.each([
     ["import()", `(await import("./config.txt", { with: { type } })).default`],

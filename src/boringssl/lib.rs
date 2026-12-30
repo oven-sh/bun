@@ -141,6 +141,8 @@ pub(crate) unsafe extern "C" fn OPENSSL_memory_free(ptr: *mut c_void) {
     unsafe {
         let len = bun_alloc::default_alloc::usable_size(ptr);
         ptr::write_bytes(ptr.cast::<u8>(), 0, len);
+        // Or the write is optimized out before libc's `free`, which an ASAN build calls.
+        core::hint::black_box(ptr);
         bun_alloc::default_alloc::free(ptr);
     }
 }

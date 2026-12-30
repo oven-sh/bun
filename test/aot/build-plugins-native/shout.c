@@ -1,5 +1,5 @@
 // A native plugin for onBeforeParse. `shout` writes LOUD! over every "quiet" in the text of a file, `count` also counts the files it
-// has seen in the number that `external` points at, and `refuse` logs an error.
+// has seen in the number that `external` points at, `peek` only reads the file, and `refuse` logs an error.
 #include <node_api.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +30,10 @@ EXPORTED void shout(const OnBeforeParseArguments *args, OnBeforeParseResult *res
 EXPORTED void count(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
   if (args->external) __atomic_add_fetch((int32_t *)args->external, 1, __ATOMIC_SEQ_CST);
   shout(args, result);
+}
+
+EXPORTED void peek(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
+  result->fetchSourceCode(args, result);
 }
 
 EXPORTED void refuse(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {

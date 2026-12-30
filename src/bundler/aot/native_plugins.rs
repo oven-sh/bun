@@ -48,7 +48,7 @@ pub(crate) fn run_before_parse(
     let mut plugin_log = Log::init();
     let changed = with_ast_scope(|arena| {
         let mut task = create_task(context, module, contents, loader);
-        run_plugins(&mut task, loader, arena, &mut plugin_log)
+        run_plugins(&mut task, contents, loader, arena, &mut plugin_log)
     });
     plugin_log.append_to(log);
     Ok(changed?.unwrap_or(loaded))
@@ -82,10 +82,12 @@ fn create_task(
 
 fn run_plugins(
     task: &mut ParseTask<'static>,
-    mut loader: Loader,
+    contents: &[u8],
+    default_loader: Loader,
     arena: &Arena,
     log: &mut Log,
 ) -> Result<Option<Loaded>, Failed> {
+    let mut loader = default_loader;
     let mut file_path = task.path;
     let mut from_plugin = false;
     let entry = get_code_for_parse_task(
@@ -98,6 +100,8 @@ fn run_plugins(
     );
 
     match entry {
+        // The plugin only read the file, so the import's `type` still decides.
+        Ok(entry) if loader == default_loader && *entry.contents == *contents => Ok(None),
         Ok(entry) if from_plugin => Ok(Some(Loaded::Source {
             contents: Cow::Owned(entry.contents.to_vec()),
             loader,

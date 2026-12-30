@@ -43,29 +43,21 @@ pub(crate) fn generate(
         Global::crash();
     };
 
-    let has_tailwind_in_dependencies = result.dependencies.contains(b"tailwindcss")
-        || result.dependencies.contains(b"bun-plugin-tailwind");
-    let needs_to_inject_tailwind = !has_tailwind_in_dependencies
-        && has_any_tailwind_classes_in_source_files(result.bundle_v2, result.reachable_files);
-
     let shadcn = get_shadcn_components(result.bundle_v2, result.reachable_files);
-    let needs_to_inject_shadcn_ui = !shadcn.keys().is_empty();
+    let template = if !shadcn.keys().is_empty() {
+        Template::ReactShadcnSpa { components: shadcn }
+    } else if result.dependencies.contains(b"tailwindcss")
+        || result.dependencies.contains(b"bun-plugin-tailwind")
+        || has_any_tailwind_classes_in_source_files(result.bundle_v2, result.reachable_files)
+    {
+        Template::ReactTailwindSpa
+    } else {
+        Template::ReactSpa
+    };
 
-    if needs_to_inject_tailwind {
-        result.dependencies.insert(b"tailwindcss");
-        result.dependencies.insert(b"bun-plugin-tailwind");
+    for dependency in template.tag().dependencies() {
+        result.dependencies.insert(dependency);
     }
-
-    if needs_to_inject_shadcn_ui {
-        // https://ui.shadcn.com/docs/installation/manual
-        result.dependencies.insert(b"tw-animate-css");
-        result.dependencies.insert(b"class-variance-authority");
-        result.dependencies.insert(b"clsx");
-        result.dependencies.insert(b"tailwind-merge");
-        result.dependencies.insert(b"lucide-react");
-    }
-
-    let uses_tailwind = has_tailwind_in_dependencies || needs_to_inject_tailwind;
 
     // JSX-only for now. The versions of react & react-dom need to match up.
     let _ = result.dependencies.swap_remove(b"react");
@@ -74,14 +66,6 @@ pub(crate) fn generate(
     result.dependencies.insert(b"react@19");
 
     let dev_dependencies: &[&[u8]] = &[b"@types/bun", b"@types/react@19", b"@types/react-dom@19"];
-
-    let template = if needs_to_inject_shadcn_ui {
-        Template::ReactShadcnSpa { components: shadcn }
-    } else if uses_tailwind {
-        Template::ReactTailwindSpa
-    } else {
-        Template::ReactSpa
-    };
 
     generate_files(
         entry_point,
@@ -655,11 +639,6 @@ pub(crate) mod react_spa {
     use super::*;
 
     pub(crate) const FILES: &[TemplateFile] = &[
-        TemplateFile::regenerate(
-            b"REPLACE_ME_WITH_YOUR_APP_FILE_NAME.build.ts",
-            SHARED_BUILD_TS,
-            Reason::Build,
-        ),
         TemplateFile::keep(
             b"REPLACE_ME_WITH_YOUR_APP_FILE_NAME.css",
             REACT_CSS,
@@ -768,6 +747,24 @@ impl Tag {
             Tag::ReactTailwindSpa => react_tailwind_spa::FILES,
             Tag::ReactSpa => react_spa::FILES,
             Tag::ReactShadcnSpa => react_shadcn_spa::FILES,
+        }
+    }
+
+    /// What this template installs on top of what the scan found. `generate()` adds react, react-dom and the dev dependencies for every template.
+    pub(crate) fn dependencies(self) -> &'static [&'static [u8]] {
+        match self {
+            Tag::ReactSpa => &[],
+            Tag::ReactTailwindSpa => &[b"tailwindcss", b"bun-plugin-tailwind"],
+            Tag::ReactShadcnSpa => &[
+                b"tailwindcss",
+                b"bun-plugin-tailwind",
+                // https://ui.shadcn.com/docs/installation/manual
+                b"tw-animate-css",
+                b"class-variance-authority",
+                b"clsx",
+                b"tailwind-merge",
+                b"lucide-react",
+            ],
         }
     }
 }

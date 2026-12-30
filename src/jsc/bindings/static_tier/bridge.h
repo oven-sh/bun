@@ -1164,9 +1164,11 @@ struct Message {
       B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && (is_much(LEN(s) << IS_WIDE(s)) || fits_only_once((u64)LEN(s) << IS_WIDE(s))));
       SetForScope borrows(BRIDGE.may_borrow_room, true);
-      forget_long(*found);
       B is_in_common = may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared);
-      String text = earlier_text(s, is_in_common || is_shared, place);
+      String text;
+      if (!is_in_common && !is_shared)
+        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), *(found = &entry) = {};
+      if (text.isNull()) forget_long(*found), text = earlier_text(s, is_in_common || is_shared, place);
       if (text.isNull()) text = is_in_common ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s);
       // The crossing counts all the same.
       else if (is_in_common) count_common_text(s, LEN(s));
@@ -1177,6 +1179,32 @@ struct Message {
     auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
     if (place) *place = JSC::Weak(cell);
     return cell;
+  }
+  // An equal string may come from a new address each time, like the copies of one of the engine's. Then it takes over the entry.
+  INLINE B has_equal_copy(auto& entry, P s) {
+    // Where strings of the same length have lately differed.
+    NO_ROOT u64 differences[4];
+    auto* text = entry.text.impl();
+    if (!text || text->length() != LEN(s) || IS_WIDE(s) == text->is8Bit() || text->isExternal()) return false;
+    P own = (P)DATA(s), other = text->is8Bit() ? (P)text->span8().data() : (P)text->span16().data();
+    u64 bytes = (u64)LEN(s) << IS_WIDE(s);
+    typedef u64 __attribute__((aligned(1), may_alias)) Eight;
+    auto differs_at = [&](u64 at) ALWAYS_INLINE_LAMBDA { return at = std::min(at, bytes - 8), *(Eight*)(own + at) != *(Eight*)(other + at); };
+    if (differs_at(0)) return false;
+    for (u64 at : differences) if (differs_at(at)) return false;
+    NO_ROOT u16 debts[61];
+    NO_ROOT u64 displaced[4];
+    // After a collection, another string may have the same address.
+    auto identity = [](P s) { return ~((u64)s + ((u64)collections << 40)); };
+    auto remember = [](auto& latest, u64 x) { std::shift_right(latest, std::end(latest), 1), latest[0] = x; };
+    // In the long run, at most one comparison in 64 is in vain. A string that comes again itself needs an entry of its own.
+    if (u16& debt = debts[LEN(s) % std::size(debts)]; (debt -= !!debt) > 512 || std::ranges::count(displaced, identity(s))) return false;
+    else if (memcmp(own, other, bytes)) {
+      u64 at = 0;
+      while (at < bytes && !differs_at(at)) at += 8;
+      return debt += 64, remember(differences, at), false;
+    }
+    return remember(displaced, identity(entry.string)), true;
   }
   // To use it as a key, the engine compares it with a copy, which then takes its place in that cell.
   // After many such uses it gets the same cell again. That shares nothing, so each time that the count has doubled, it has to use a new one as a key.

@@ -48,6 +48,9 @@ describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again"
     test("is kept only a few times, although many others cross", () => compare("kept-often.cjs", flags, [], variables));
     test("takes no more memory each time that it goes back", () =>
       compare("sent-back.cjs", flags, ["5", "20000", "0"], variables));
+    test.each(["30000", "50000"])("nor a few alike of %s characters", length =>
+      compare("alike.cjs", flags, [length, "40000"], variables),
+    );
   });
 });
 

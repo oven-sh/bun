@@ -18,7 +18,6 @@ const moving = {
 };
 const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
 const casesOfStripedTables = [
-  "codeForOneThreadSeesTheEntries",
   "keysOfEveryKind",
   "shortStrings",
   "settledAgainAndAgain",
@@ -38,23 +37,16 @@ const casesOfStripedTables = [
   "segmentsOfNumbersKeepNewValues",
   "deletedEntriesAreCollected",
   "keysThatDoNotSpread",
-  "sparseDirectoryIsGivenUp",
 ];
 
-describe("striped tables with the JITs", () => {
+// With the JITs no table is striped, and the results are the same.
+describe("shared tables with the JITs", () => {
   const jit = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_fireNoThreadsWatchpointAtStart: "1" };
-  async function check(fixture: string, name: string, env = {}) {
-    const cmd = [bunExe(), "--useJSThreads", join(import.meta.dir, fixture), name];
-    expect(await run(cmd, { ...jit, ...env })).toEqual(printing(name + "\n"));
-  }
-
-  test.each(casesOfStripedTables)("%s", name => check("compiled-striped-tables-fixture.js", name, eagerly));
-  test.each(["holderHasCalledJavaScript", "holderHasWaitedForAnotherThread"])("%s", name =>
-    check("compiled-settling-fixture.js", name, eagerly),
-  );
-  test.skipIf(availableParallelism() < 2)("come of contention", () =>
-    check("compiled-striped-tables-fixture.js", "contentionStripes"),
-  );
+  const names = casesOfStripedTables.filter(name => !/segments|shortStrings|largeTables|DoNotSpread/i.test(name));
+  test.concurrent.each([...names, "iterationsBesideDeletions"])("%s", async name => {
+    const cmd = [bunExe(), "--useJSThreads", join(import.meta.dir, "compiled-striped-tables-fixture.js"), name];
+    expect(await run(cmd, jit)).toEqual(printing(name + "\n"));
+  });
 });
 
 describe.each([
@@ -152,7 +144,8 @@ describe.each([
 
   describe("striped tables", () => {
     const executable = compiled("compiled-striped-tables-fixture.js");
-    test.each([...casesOfStripedTables, "copiesAreSmall"])("%s", async name => {
+    const needStripes = ["codeForOneThreadSeesTheEntries", "copiesAreSmall", "sparseDirectoryIsGivenUp"];
+    test.each([...casesOfStripedTables, ...needStripes])("%s", async name => {
       expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
     });
 

@@ -577,8 +577,7 @@ impl Checker<'_, '_> {
         let Some(&base) = self.base_types(sym).first() else {
             return false;
         };
-        let base = self.apparent_type(base);
-        matches!(self.prop_ref(base, name), Some((property, _)) if Self::value_declaration(property).is_some())
+        matches!(self.get_property_of_type(base, name), Some((property, _)) if Self::value_declaration(property).is_some())
     }
 
     /// `GetImmediatelyInvokedFunctionExpression(f) != nil`

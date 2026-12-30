@@ -232,7 +232,7 @@ struct Bridge {
     B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
   };
   HashMap<JSC::JSString*, CrossedText> crossed_texts;
-  u32 text_crossings { 0 };
+  u32 text_crossings { 0 }, most_crossed_texts { 256 };
   // No more of them stay through a collection than there are keys.
   B is_recent(const CrossedText& text) const { return text_crossings - text.crossing < std::size(long_keys); }
   // The second is about what the latest literal takes.
@@ -1616,10 +1616,18 @@ static P shared_copy(P s) {
   if (LEN(s) <= MAX_COPIED || !shares_long_texts(0)) return s;
   return shared_long_text(IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)), nullptr, s);
 }
+// The other tables do not see the crossings that this one answers. So a copy that the program keeps must not be forgotten while it can cross again.
+RARE void forget_dead_texts(void) {
+  auto& all = BRIDGE.crossed_texts;
+  all.removeIf([](auto& entry) { return !entry.value.cell || !entry.value.string; });
+  // Each collection reads all entries. A copy has pages of its own, but any number of equal cells may share it.
+  if (all.size() > 256 + i64_min(state.used_pages, 4096)) all.clear();
+  BRIDGE.most_crossed_texts = 2 * all.size() + 256;
+}
 // To compare or copy the characters again would make each crossing take as long as the first.
 static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) {
   auto& all = BRIDGE.crossed_texts;
-  if (all.size() >= 256 && !all.contains(cell)) all.clear();
+  if (all.size() >= BRIDGE.most_crossed_texts) forget_dead_texts();
   auto& known = all.add(cell, Bridge::CrossedText {}).iterator->value;
   // A dead one may have had the same address.
   B is_new = !known.cell;

@@ -51,7 +51,11 @@ describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again"
   describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
     const variables = { MOST_MEGABYTES: "600" };
     test("is kept only a few times, although many others cross", () => compare("kept-often.cjs", flags, [], variables));
+    test("also if many of them are long", () => compare("kept-often.cjs", flags, ["16e6", "24"], variables));
+    test("or hundreds", () => compare("kept-often.cjs", flags, ["2e6", "300"], variables));
     test("as is a slice of it", () => compare("kept-slice.cjs", flags, [], variables));
+    test("leaves nothing behind for each of its cells, however large the heap was", () =>
+      compare("left-over.cjs", flags, ["equal"], { MOST_MEGABYTES: "2" }));
     test("takes no more memory each time that it goes back", () =>
       compare("sent-back.cjs", flags, ["5", "20000", "0"], variables));
     test.each(["30000", "50000"])("nor a few alike of %s characters", length =>

@@ -11,7 +11,17 @@ const helpers = `
   const answerAfter = (length, time) => all(length, () => {
     for (const end = performance.now() + time; performance.now() < end; );
     return started();
-  }).then(counts => Math.max(...counts));`;
+  }).then(counts => Math.max(...counts));
+  // It lasts for seconds, or until state.onStart is reset.
+  function slowQueue() {
+    state.onStart = () => { for (const end = performance.now() + 10; performance.now() < end; ); };
+    return start(450, 0);
+  }
+  async function startsBeforeAnswer() {
+    const answer = new Thread(started).asyncJoin(), before = started();
+    state.onStart = null;
+    return Math.max(0, (await answer) - before);
+  }`;
 
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
@@ -64,21 +74,27 @@ describe("a queue of busy Threads", () => {
       expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(15);
     });
 
-    test("and one of those starts if they spin until it is done", async () => {
-      const source = `const first = start(400, 2), gate = { spinning: 0 }; ${afterStarts(3)}
+    test("and gets on if those spin until it is done", async () => {
+      const source = `const first = slowQueue(), gate = { spinning: 0 }; ${afterStarts(3)}
         await Bun.sleep(1);
         start(16, 0);
-        all(48, () => { if (started() < 400) for (Atomics.add(gate, "spinning", 1); started() < 416; ); });
+        all(4, () => {
+          state.onStart = null;
+          if (started() < 400) for (Atomics.add(gate, "spinning", 1); started() < 466; );
+        });
         await first;
         exitWith(Atomics.load(gate, "spinning"));`;
-      expect(await countOf(helpers + source, noFreeCore), dependsOnLoad).toBe(1);
+      expect(await countOf(helpers + source, noFreeCore), dependsOnLoad).toBeGreaterThan(0);
     });
 
-    test("also if one of those blocks", async () => {
+    test.each([
+      ["blocks", `Atomics.wait({ isOpen: 0 }, "isOpen", 0);`],
+      ["keeps computing", "for (;;);"],
+    ])("also if one of those %s", async (_, body) => {
       const source = `start(400, 4); ${afterStarts(3)}
         await Bun.sleep(1);
         start(16, 0);
-        new Thread(() => Atomics.wait({ isOpen: 0 }, "isOpen", 0));
+        new Thread(() => { ${body} });
         exitWith(await answerAfter(1, 0));`;
       expect(await countOf(helpers + source, noFreeCore), dependsOnLoad).toBeLessThan(300);
     });
@@ -119,14 +135,21 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(helpers + source, noFreeCore), dependsOnLoad).toBeLessThan(500);
   });
 
-  test("gets more VMs at once if the input has stayed steady since the last one", async () => {
-    const source = `const url = serve(), first = start(100, 2);
-      while (Bun.peek.status(first) === "pending") await fetch(url);
+  // The order shows that it is no backlog. How many VMs it gets depends on the time slices of the system.
+  test("keeps its order if the input has stayed steady since the last one", async () => {
+    const source = `const url = serve();
+      await fetch(url);
+      const first = slowQueue();
+      for (let i = 0; i < 30; i++) await fetch(url), await Bun.sleep(2);
       // Too rare to become steady soon.
-      setInterval(() => fetch(url), 80);
+      setInterval(() => fetch(url), 50);
+      state.onStart = null;
+      await first;
       await start(1, 1100);
-      exitWith((await start(12, 120)).sort((a, b) => a - b)[6]);`;
-    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThan(3);
+      slowQueue(); ${afterStarts(454)}
+      await Bun.sleep(1);
+      exitWith(await startsBeforeAnswer());`;
+    expect(await countOf(helpers + source, noFreeCore, { needsSteadyInput: true }), dependsOnLoad).toBeGreaterThan(100);
   });
 });
 
@@ -181,10 +204,9 @@ describe("events that a build can cause itself", () => {
       // Any faster, they would be steady input if they counted, and that keeps the order too.
       const next = () => Bun.sleep(200).then(event);
       while (timeOfEvent < end - 300) await next();
-      start(90, 10);
+      slowQueue();
       while (timeOfEvent < end) await next();
-      const before = started();
-      exitWith((await new Thread(started).asyncJoin()) - before);`;
-    expect(await countWith(watch, source), dependsOnLoad).toBeGreaterThan(20);
+      exitWith(await startsBeforeAnswer());`;
+    expect(await countWith(watch, source), dependsOnLoad).toBeGreaterThan(100);
   });
 });

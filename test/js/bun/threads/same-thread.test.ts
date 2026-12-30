@@ -271,18 +271,37 @@ test.concurrent.each([10_000, 20_000, 40_000])(
   },
 );
 
-// The collection that cancels such code still keeps what it inlines, and with that the target of the registry.
-test.concurrent("a FinalizationRegistry that an inlined function holds up is no deadlock", async () => {
+// Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
+test.concurrent.each([
+  [
+    "an inlined function",
+    `const strings = new Function("return (s => s)\`a\`");
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
+     registry.register(strings());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "an inlined closure",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum; };
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "a function with new Baseline code",
+    `const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
+     registry.register(strings());`,
+  ],
+])("a FinalizationRegistry that %s holds up is no deadlock", async (_, work) => {
   const source = `
     const { promise, resolve } = Promise.withResolvers();
     globalThis.registry = new FinalizationRegistry(resolve);
+    globalThis.tag = strings => strings;
     const letCompilerWork = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
     function work() {
-      const strings = new Function("return (s => s)\`a\`");
-      const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
-      registry.register(strings());
-      for (let i = 0; i < 3; i++) add(200), letCompilerWork();
-      for (let i = 0; i < 5; i++) add(400);
+      ${work}
     }
     const waits = () => new Thread(async () => (await promise, "ok")).join();
     const thread = new Thread(() => (work(), waits()));

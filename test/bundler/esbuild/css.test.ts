@@ -3643,6 +3643,34 @@ describe("bundler", () => {
           );
       },
     });
+
+    itBundled(`css/${backend}/CSSTargetColorInCustomProperty`, {
+      backend,
+      cssTarget: "chrome88,firefox78,safari14",
+      files: {
+        "/entry.css": /* css */ `
+          .b { --mix: color-mix(in lab, lab(40% 20 30), lab(60% 20 30)) }
+          .c { --scheme: light-dark(oklch(50% 0.2 30), red) }
+          .d { --shadow: 0 0 2px var(--accent, light-dark(oklch(50% 0.2 30), red)) oklch(60% 0.2 250) }
+          @container style(--scheme: light-dark(oklch(50% 0.2 30), red)) { .e { top: 0 } }
+        `,
+      },
+      outfile: "/out.css",
+      minifyWhitespace: true,
+      onAfterBundle(api) {
+        api.expectFile("/out.css").toBe(
+          ".b{--mix:#a16945}" +
+            "@supports (color:color(display-p3 0 0 0)){.b{--mix:color(display-p3 .598686 .422118 .293048)}}" +
+            "@supports (color:lab(0% 0 0)){.b{--mix:lab(50% 20 30)}}" +
+            // Each browser that has light-dark() has oklch(), so its colors stay as written.
+            ".c{--scheme:light-dark(oklch(50% .2 30),red)}" +
+            ".d{--shadow:0 0 2px var(--accent,light-dark(oklch(50% .2 30),red))#0081f1}" +
+            "@supports (color:color(display-p3 0 0 0)){.d{--shadow:0 0 2px var(--accent,light-dark(oklch(50% .2 30),red))color(display-p3 .128517 .49701 .913159)}}" +
+            "@supports (color:lab(0% 0 0)){.d{--shadow:0 0 2px var(--accent,light-dark(oklch(50% .2 30),red))lab(52.2927% .26691 -66.6828)}}" +
+            "@container style(--scheme:light-dark(oklch(50% .2 30),red)){.e{top:0}}\n",
+        );
+      },
+    });
   }
 
   test.concurrent.each([

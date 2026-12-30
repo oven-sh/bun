@@ -1575,7 +1575,7 @@ function bridge(roots, units, open) {
     followedBuiltins.add(o);
     // The library's classes of streams cross as these. Nothing else would lead to followModule.
     if (root === "node:stream" && staticModules !== undefined) getBuiltinModule(root);
-    if (o === Object.prototype || LANGUAGE.test(root)) ofLanguage.add(o);
+    if (o === Object.prototype || (LANGUAGE.test(root) && o !== ofAsyncGenerators())) ofLanguage.add(o);
     // A preload may have got to it first. Some members of modules are frozen from the start.
     const isLate = isClosed(o) && (ofLanguage.has(o) || Object.hasOwn(globalThis, nameOfHolder(o).split(".")[0]));
     if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o, isLate);
@@ -2099,6 +2099,7 @@ function bridge(roots, units, open) {
     binding.shareTimers();
     binding.followObject(globalThis);
     shared.forEach(followBuiltin);
+    followIterators();
     for (const o of [...twins, ...mirrors.keys()]) binding.followObject(o);
     for (const key of ["features", "hrtime", "memoryUsage", "release", "versions"])
       followPlace(firstAt(process, key), "node:process", key, process);
@@ -2325,14 +2326,14 @@ function bridge(roots, units, open) {
     const d = ofLanguage.has(o) && !Object.isFrozen(o) && Reflect.getOwnPropertyDescriptor(o, key);
     if (d) request(Op.FREEZE_BUILTIN, o, !d.configurable, d.writable === false, key);
   }
-  let followsIterators = false;
-  /** No path leads to their prototypes, which are often frozen along with the others. That calls for a warning. */
+  /** Static code has one of its own, which is not the one that this stands for. See replaceGenerators. */
+  const ofAsyncGenerators = () => Reflect.getPrototypeOf(async function* () {}).prototype;
+  /** No path leads to their prototypes, so freezing one only leads to a warning. */
   function followIterators() {
     const samples = [[], "", new Map(), new Set(), "".matchAll(/a/g), [].keys().take(0)].map(o => o[Symbol.iterator]());
-    samples.push(Reflect.getPrototypeOf(async function* () {}.prototype));
+    samples.push(async function* () {}.prototype, ofAsyncGenerators());
     for (const o of samples.map(Reflect.getPrototypeOf))
       (followedBuiltins.add(o), binding.followObject(o, isClosed(o)));
-    followsIterators = true;
   }
   function passClosing(o) {
     if (!isClosed(o)) return;
@@ -2340,7 +2341,6 @@ function bridge(roots, units, open) {
     // Nothing would tell if the same had been done to Object.prototype.
     if (Object.hasOwn(o, "constructor") && !Object.isSealed(o) && !isClosed(Object.prototype))
       warnOfFreezing(Object.prototype);
-    if (!followsIterators) followIterators();
   }
   /** An object has got another prototype, or without a key, can no longer be extended or has been sealed or frozen. */
   function passState(o, key) {

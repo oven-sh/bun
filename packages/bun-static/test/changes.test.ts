@@ -308,6 +308,9 @@ describe.concurrent.skipIf(!hasTier)("changes", () => {
         "try { delete Object.prototype.__proto__ } catch {}",
         "Reflect.defineProperty(Object.prototype, '__proto__', { set: undefined })",
         "Object.freeze(Array.prototype), Object.freeze([].keys().__proto__)",
+        "Object.freeze([].keys().__proto__)",
+        "Object.seal(new Map().keys().__proto__)",
+        "Object.freeze(async function* () {}.prototype.__proto__)",
         "Object.freeze(URL.prototype)",
       ]) {
         const result = await run(`${cwd}`, "env", "NODE_NO_WARNINGS=1", "./main", "script", text);

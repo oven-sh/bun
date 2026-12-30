@@ -558,6 +558,34 @@ test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that
   });
 });
 
+// The heap grows by 2 MB, so what the longest one leaves depends on the limit. The short URLs need more pages of malloc.
+test.skipIf(!hasTier || isASAN)("a URL that is a sum and just fits leaves room for the parser", async () => {
+  using cwd = await build(
+    `const piece = Buffer.alloc(2 ** 20, "a").toString("latin1");
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 24));
+    } catch {}
+    let n = 100;
+    for (; n; n--)
+      try {
+        let text = "?";
+        for (let k = 0; k < n; k++) text += piece;
+        URL.canParse(text), held.push(text);
+        break;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    const areValid = [40, 80, 160, 320, 640, 1280].every(length => URL.canParse("A:" + piece.slice(0, length)));
+    console.log(String([areValid, n > 8, n < 100, held.length > 1]));`,
+    "--without=inference",
+  );
+  for (let limit = 500_000; limit < 502_048; limit += 32)
+    expectOutcome(await run(cwd, "sh", "-c", `ulimit -d ${limit} && exec ./main`)).toEqual(
+      prints("true,true,true,true"),
+    );
+});
+
 test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that it was cut from", async () => {
   using cwd = await build(
     `function pageWith(start) {

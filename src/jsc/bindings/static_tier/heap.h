@@ -167,7 +167,7 @@ RARE void close_gap(void) {
 INLINE u64 mapped_end(void) { return upper_size ? UPPER + upper_size : state.heap_end; }
 // Of the free pages, so much has to be mapped again before it is used.
 NO_ROOT u64 vacant_bytes;
-RARE B map_pages(u64 from, u64 to), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
+RARE B map_pages(u64 from, u64 to, u64 margin = 0), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
 RARE void look_at_limits(void), vacate_surplus(void);
 INLINE B may_be_unmapped(u64 end) { return UNLIKELY(end > mapped_end() - PAGE || vacant_bytes); }
 // Of free pages. The one behind them has to be there too.
@@ -568,14 +568,16 @@ RARE B makes_room(u64 bytes) {
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
 // The same for any cell that has pages of its own.
 OUTLINE B has_pages_for(u64 bytes) { return bytes >= 1 << 20 ? has_room(bytes) : bytes <= MAX_SMALL || !(is_short_of(2 << 20) || lacks_pages_for(bytes)) || makes_room(bytes); }
-// Once those have said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+// Whether a cell would not even leave "margin" bytes, from which the tables also have to grow. It maps nothing.
+RARE B is_beyond_limit(u64 bytes, u64 margin);
+// Once "has_pages_for" has said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+// Some of that has to remain, for the small blocks of malloc, which cannot fail. The tables keep what they take, so they do not grow for a hopeless size.
 RARE B maps_pages_if_needed(u64 count) {
+  constexpr u64 MARGIN = 2 << 20;
   u64 start = find_pages(count);
-  return map_pages(start, start + count + 1);
+  return !is_beyond_limit(count * PAGE, MARGIN) && map_pages(start, start + count + 1, MARGIN);
 }
 INLINE B fits_if_needed(u64 bytes) { return maps_pages_if_needed((bytes + ROOM_FOR_ERROR) / PAGE); }
-// Whether that would not even leave "margin" bytes, for the tables to grow. It maps nothing.
-RARE B is_beyond_limit(u64 bytes, u64 margin);
 RARE B makes_room_beside_heap(u64 bytes);
 RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);

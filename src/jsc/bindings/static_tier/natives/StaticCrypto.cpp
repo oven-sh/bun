@@ -10,6 +10,35 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+namespace Bun::StaticTier::Natives {
+
+Password::Password(const Argument& given)
+    : span(given.bytes)
+{
+    auto text = given.text;
+    span& bytes = *this;
+    if (text.isEmpty())
+        return;
+    size_t size = text.is8Bit() ? Bun__encoding__byteLengthLatin1AsUTF8(text.span8().data(), text.length()) : Bun__encoding__byteLengthUTF16AsUTF8(text.span16().data(), text.length());
+    if (text.is8Bit() && size == text.length()) {
+        bytes = byteCast<uint8_t>(text.span8());
+        return;
+    }
+    m_copy = std::make_unique_for_overwrite<uint8_t[]>(size);
+    bytes = { m_copy.get(), size };
+    constexpr auto utf8 = static_cast<uint8_t>(WebCore::BufferEncodingType::utf8);
+    size_t written = text.is8Bit() ? Bun__encoding__writeLatin1(text.span8().data(), text.length(), m_copy.get(), size, utf8) : Bun__encoding__writeUTF16(text.span16().data(), text.length(), m_copy.get(), size, utf8);
+    RELEASE_ASSERT(written == size);
+}
+
+Password::~Password()
+{
+    if (m_copy)
+        OPENSSL_cleanse(m_copy.get(), size());
+}
+
+} // namespace Bun::StaticTier::Natives
+
 namespace Bun::StaticTier::Natives::Crypto {
 
 Value cryptoFailure(uint32_t error, const char* message)
@@ -320,7 +349,7 @@ static Value derived(size_t size, auto fill)
     return key.tryGrow(size) && fill(key.begin()) ? Value(WTF::move(key)) : Value();
 }
 
-static Value deriveWithPBKDF2(Bytes password, Bytes salt, uint32_t iterations, size_t size, unsigned kind)
+static Value deriveWithPBKDF2(Password password, Password salt, uint32_t iterations, size_t size, unsigned kind)
 {
     return derived(size, [&](uint8_t* key) {
         return PKCS5_PBKDF2_HMAC(byteCast<char>(password.data()), password.size(), salt.data(), salt.size(), iterations, digestAt(kind), size, key);
@@ -340,7 +369,7 @@ static bool scryptAllows(uint64_t cost, uint64_t blockSize, uint64_t paralleliza
     return EVP_PBE_validate_scrypt_params(nullptr, 0, nullptr, 0, cost, blockSize, parallelization, maxMemory, nullptr, 0);
 }
 
-static Value deriveWithScrypt(Bytes password, Bytes salt, size_t size, uint64_t cost, uint64_t blockSize, uint64_t parallelization, size_t maxMemory)
+static Value deriveWithScrypt(Password password, Password salt, size_t size, uint64_t cost, uint64_t blockSize, uint64_t parallelization, size_t maxMemory)
 {
     return derived(size, [&](uint8_t* key) {
         return EVP_PBE_scrypt(byteCast<char>(password.data()), password.size(), salt.data(), salt.size(), cost, blockSize, parallelization, maxMemory, key, size);
@@ -402,14 +431,14 @@ static String hasherNamed(std::string name)
     return decode({ byteCast<char>(answer.begin()), answer.size() });
 }
 
-static Value deriveWithArgon2(uint8_t variant, Bytes message, Bytes nonce, Bytes secret, Bytes associated, uint32_t parallelism, uint32_t tagLength, uint32_t memory, uint32_t passes)
+static Value deriveWithArgon2(uint8_t variant, Password message, Bytes nonce, Password secret, Password associated, uint32_t parallelism, uint32_t tagLength, uint32_t memory, uint32_t passes)
 {
     return answerOf(Bun__StaticTier__argon2, variant, Lent(message), Lent(nonce), Lent(secret), Lent(associated), Argon2Costs { parallelism, tagLength, memory, passes });
 }
 
 // A failure of these two is a list with the name of the error.
 
-static Value passwordHash(uint8_t algorithm, Bytes password, uint32_t cost, uint32_t memoryCost)
+static Value passwordHash(uint8_t algorithm, Password password, uint32_t cost, uint32_t memoryCost)
 {
     Buffer answer;
     bool succeeded = Bun__StaticTier__passwordHash(algorithm, Lent(password), cost, memoryCost, { &answer });
@@ -417,10 +446,10 @@ static Value passwordHash(uint8_t algorithm, Bytes password, uint32_t cost, uint
     return succeeded ? Value(WTF::move(text)) : Value(List { WTF::move(text) });
 }
 
-static Value passwordVerify(uint8_t algorithm, Bytes password, std::string hash)
+static Value passwordVerify(uint8_t algorithm, Password password, Password hash)
 {
     Buffer error;
-    auto verdict = Bun__StaticTier__passwordVerify(algorithm, Lent(password), hash, { &error });
+    auto verdict = Bun__StaticTier__passwordVerify(algorithm, Lent(password), Lent(hash), { &error });
     return verdict == Verdict::Failure ? Value(List { String::fromUTF8(error.span()) }) : Value(verdict == Verdict::Yes);
 }
 

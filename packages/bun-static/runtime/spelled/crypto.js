@@ -3,6 +3,17 @@
 
 const isInput = x => typeof x === "string" || ($is(x, "typed") && x.length * x.$$size <= MAX_BYTES);
 const textOrBytes = x => (typeof x === "string" ? x : bytesOf(hostOnly(x)));
+/** The native reads the password where that is. */
+function stretchedKey(name, password, salt, rounds, size) {
+  const isText = typeof password === "string" && password.length <= HUGE;
+  const bytes = isText ? salt : bytesOf(password);
+  if (isTooLongForNatives(bytes) || isTooLongForNatives(salt)) throwTooLong();
+  ($c_native_text(0, textOnly(name)), $c_native_number(3, numberOnly(rounds)), $c_native_number(4, numberOnly(size)));
+  const count = isText
+    ? ($c_native_bytes(2, salt), $c_native_call_on_text(Native.stretchKey | 0, 5, 1, textOnly(password)))
+    : $c_native_call_on(Native.stretchKey | 0, 5, 1, bytes, 2, salt);
+  return count ? takeOutput(count) : undefined;
+}
 provide("node:crypto", {
   hash: function hash(name, data, encoding = "hex") {
     const size = ($runtimeOnly(), digestSize(name));
@@ -36,7 +47,7 @@ provide("node:crypto", {
       size &&
       sizeOfDigest(name);
     return (
-      (isOurs && nativeBytes(Native.stretchKey, name, bytesOf(password), bytesOf(salt), rounds, size)) ||
+      (isOurs && stretchedKey(name, password, bytesOf(salt), rounds, size)) ||
       bytesOf(hostOnly(onBytes(pbkdf2Sync, undefined, password, salt, rounds, size, name)))
     );
   },

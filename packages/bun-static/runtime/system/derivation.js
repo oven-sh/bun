@@ -2,24 +2,24 @@
 // Spelled: pbkdf2|scrypt|hkdf|\bargon2(Sync)?\b
 
 // prettier-ignore
-const { DONE, MAX_INT32, cryptoFunction, inBackground, inputOf, isBetween, isRecord, wipeIfDecoded } = require("./cryptocommon");
+const { DONE, MAX_INT32, cryptoFunction, inputOf, isBetween, isRecord, passwordOf, startWithPasswords, wipeIfDecoded } = require("./cryptocommon");
 const { kindOf } = require("./digests");
 
 /** The engine has longer keys, for which memory may run out. */
 const isLength = x => isBetween(x, 1, 2 ** 26);
-const isInput = bytes => bytes?.byteLength <= MAX_INT32;
+const isInput = x => typeof x === "string" || x?.byteLength <= MAX_INT32;
 const areInputs = (...list) => list.every(isInput);
 
 /** "plan" has the arguments of the native. If it fails, the engine tries again and reports that. */
 function deriveLater(name, args, native, plan, callback) {
   if (!plan) return;
   const deliver = key => (key ? callback(null, key) : $leaveToEngine(`node:crypto.${name}`, ...args));
-  inBackground(deliver, native, ...plan);
+  startWithPasswords(deliver, native, plan);
   return DONE;
 }
 
 function planPBKDF2(givenPassword, givenSalt, iterations, length, digest) {
-  const [password, salt, kind] = [inputOf(givenPassword), inputOf(givenSalt), kindOf(digest)];
+  const [password, salt, kind] = [passwordOf(givenPassword), passwordOf(givenSalt), kindOf(digest)];
   if (isInput(password) && isInput(salt) && isBetween(iterations, 1, MAX_INT32) && isLength(length) && kind >= 0)
     return [password, salt, iterations, length, kind];
 }
@@ -35,7 +35,7 @@ $provide("node:crypto.pbkdf2Sync", cryptoFunction(pbkdf2Sync, 5));
 $provide("node:crypto.pbkdf2", cryptoFunction(pbkdf2, 6));
 
 function planScrypt(password, salt, length, options = {}) {
-  const inputs = [inputOf(password), inputOf(salt)];
+  const inputs = [passwordOf(password), passwordOf(salt)];
   if (!areInputs(...inputs) || !isLength(length) || !isRecord(options)) return;
   const { N, cost, r, blockSize, p, parallelization, maxmem = 2 ** 25 } = $optionsIn(options);
   /** Each has two names, and having both is an error. */
@@ -79,7 +79,7 @@ function planArgon2(algorithm, parameters) {
   // Only the engine reads this limit.
   if (variant < 0 || !isRecord(parameters) || process.env.BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT) return;
   const { parallelism, tagLength, memory, passes, message, nonce, secret = "", associatedData = "" } = parameters;
-  const inputs = [message, nonce, secret, associatedData].map(x => inputOf(x));
+  const inputs = [passwordOf(message), inputOf(nonce), passwordOf(secret), passwordOf(associatedData)];
   if (!areInputs(...inputs) || inputs[1].byteLength < 8 || !isLength(tagLength) || tagLength < 4) return;
   if (!isBetween(parallelism, 1, 2 ** 24 - 1) || !isBetween(memory, 8 * parallelism, MAX_INT32)) return;
   if (isBetween(passes, 1, MAX_INT32)) return [variant, ...inputs, parallelism, tagLength, memory, passes];

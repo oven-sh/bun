@@ -107,6 +107,20 @@ function startJob(callback, native, args) {
   require("./loop").inThread($unlessDisposed(finish), native, ...$prelude.elementsOf(args));
 }
 
+/** As "inputOf", for a native that takes a Password. That encodes a string itself. */
+const passwordOf = x => (typeof x !== "string" ? bytesOf(x) : isHugeText(x) ? undefined : x);
+/** As "inBackground", and wipes the copies. The list becomes the job's. */
+function startWithPasswords(callback, native, args) {
+  // A getter among the options may have detached one.
+  for (let n = 0; n < args.length; n++)
+    if ($isObject(args[n])) args[n] = $prelude.sizeOfView(args[n]) ? $prelude.copyOfKey(args[n]) : "";
+  function finish(result) {
+    for (let n = 0; n < args.length; n++) if ($isObject(args[n])) $sys.secretWipe(args[n]);
+    callback(result);
+  }
+  startJob(finish, native, args);
+}
+
 let binding;
 /** The native classes behind the engine's node:crypto. */
 const engineBinding = () => (binding ??= $engineNative("node_crypto_binding.cpp:createNodeCryptoBinding"));
@@ -151,4 +165,4 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
 }
 
 // prettier-ignore
-module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, keyInputOf, nativeClass, nativeFunction, ofView, startJob, usualName, viewOrText, wipeIfDecoded, withCopies, writableBytesOf };
+module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, keyInputOf, nativeClass, nativeFunction, ofView, passwordOf, startJob, startWithPasswords, usualName, viewOrText, wipeIfDecoded, withCopies, writableBytesOf };

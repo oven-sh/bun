@@ -343,7 +343,7 @@ Object.assign(SYSTEM, {
     const code = encodingOf(textOnly(encoding));
     if (code < 5 || text.length > HUGE) return bytesOf(text, encoding);
     const room = $typed("Buffer", text.length);
-    const bytes = $typed("Buffer", $c_bytes_encode(room, 0, room.length, text, code) >>> 0);
+    const bytes = $typed("Buffer", $c_bytes_encode_key(room, text, code) >>> 0);
     $c_bytes_move(bytes, 0, room, 0, bytes.length);
     for (let n = 0; n < bytes.length; n++) room[n] = 0;
     return bytes;

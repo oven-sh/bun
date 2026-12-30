@@ -21,6 +21,8 @@ namespace Bun::StaticTier::Natives {
 using Bytes = std::span<uint8_t>;
 using Buffer = Vector<uint8_t>;
 
+class Password;
+
 // Each kind converts to every parameter type, so that a wrong one is 0 or empty and never a wild pointer.
 struct Argument {
     double number { 0 };
@@ -29,7 +31,7 @@ struct Argument {
 
     template<typename T> T as() const
     {
-        if constexpr (std::is_same_v<std::decay_t<T>, Argument>)
+        if constexpr (std::is_same_v<std::decay_t<T>, Argument> || std::is_same_v<T, Password>)
             return *this;
         else if constexpr (std::is_same_v<T, StringView>)
             return text;
@@ -44,6 +46,17 @@ struct Argument {
     }
     // Of a string or of bytes. It may have a NUL.
     std::string utf8() const;
+};
+// Bytes, or a string as UTF-8. If that takes a copy, it is wiped.
+class Password : public std::span<const uint8_t> {
+    WTF_MAKE_NONCOPYABLE(Password);
+
+public:
+    Password(const Argument&);
+    ~Password();
+
+private:
+    std::unique_ptr<uint8_t[]> m_copy;
 };
 using Arguments = std::span<const Argument>;
 // Whether one of them begins among those bytes.

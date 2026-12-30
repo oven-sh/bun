@@ -30,6 +30,12 @@ const CURVES = $data.curveNames.split(" ");
 /** As a point_conversion_form_t. */
 const formOf = format => (!format || format === "uncompressed" ? 4 : format === "compressed" ? 2 : undefined);
 
+function encodedSecret(bytes, encoding) {
+  const result = encoded(bytes, encoding);
+  if (result !== bytes) $sys.secretWipe(bytes);
+  return result;
+}
+
 let isOurs;
 class Exchange {
   #curve;
@@ -45,12 +51,9 @@ class Exchange {
   }
   #makeReal() {
     const real = $leaveToEngine(KEY, this.#curve);
-    if (this.#key) real.setPrivateKey(this.#privateNumber());
+    const number = this.#key && $sys.ecdhNumber(this.#key);
+    if (number) (real.setPrivateKey(number), $sys.secretWipe(number));
     return (this.#real = withOwnProperties(real, this));
-  }
-  #privateNumber() {
-    const padded = $sys.keyNumbers(this.#key, true).at(-1);
-    return $sys.bytesCopy(padded.subarray(padded.findIndex(byte => byte)));
   }
   #point(encoding, format) {
     if (this.#key && formOf(format) && isOutputEncoding(encoding))
@@ -60,7 +63,7 @@ class Exchange {
     return this.#point(encoding, format);
   }
   getPrivateKey(encoding) {
-    if (this.#key && isOutputEncoding(encoding)) return encoded(this.#privateNumber(), encoding);
+    if (this.#key && isOutputEncoding(encoding)) return encodedSecret($sys.ecdhNumber(this.#key), encoding);
   }
   /** It is deprecated. */
   setPublicKey(key, encoding) {}
@@ -83,7 +86,7 @@ class Exchange {
     const secret = $sys.ecdhSecret(this.#key, point);
     if (secret === false)
       fail(Error, "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY", "Public key is not valid for specified curve");
-    return secret && encoded(secret, encoding);
+    return secret && encodedSecret(secret, encoding);
   }
 }
 nativeClass(Exchange, isOurs, () => $inEngine(KEY).prototype, true);

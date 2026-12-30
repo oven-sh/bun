@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createECDH } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
@@ -84,6 +85,29 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     }
     expect(found).toEqual(["a Buffer"]);
   });
+  test.skipIf(isASAN).each(["inference", "closed,parts"])(
+    "wipes its copies of a password without %s",
+    async without => {
+      using directory = tempDir("bun-static-crypto", {});
+      const output = directory + "/main";
+      const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), sourceOf("passwords.js"), "-o", output];
+      expect(await run([...cmd, "--without", without])).toMatchObject({ exitCode: 0 });
+      const password = Buffer.from(crypto.getRandomValues(Buffer.alloc(48)).toString("base64"));
+      const ecdh = createECDH("secp521r1");
+      ecdh.setPrivateKey(password);
+      const uses: string[] = JSON.parse((await run([output, "", "[]"])).stdout);
+      const found = [];
+      // In an open program, the others are the engine's.
+      for (const use of uses.filter(use => without === "inference" || /Buffer|pbkdf2Sync/.test(use))) {
+        await using proc = Bun.spawn([output, use, JSON.stringify([...password])], { env: bunEnv, stdin: "pipe" });
+        expect((await proc.stdout.getReader().read()).done).toBe(false);
+        const secret = use === "computeSecret" ? ecdh.computeSecret(ecdh.getPublicKey()) : password;
+        if (await hasInMemory(proc.pid, secret.subarray(-32))) found.push(use);
+      }
+      expect(found).toEqual(["a Buffer"]);
+    },
+  );
+  test("reads a password after its options", () => compare("options.js", [], [{}]));
   test("uses keys that are no longer parsed", () => compare("evicted.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
   test.skipIf(isASAN)("takes data and keys of 512 MB", () => compare("huge.js", [], [{}]));

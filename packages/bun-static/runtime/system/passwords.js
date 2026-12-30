@@ -1,11 +1,12 @@
 // Bun.password, as in PasswordObject.rs.
 // Spelled: ^(?=[^]*?\b[Bb]un\b)[^]*?\bpassword\b
 
-const { inBackground, inputOf, isBetween, isRecord, nativeFunction } = require("./cryptocommon");
+const { isBetween, isRecord, nativeFunction, passwordOf, startWithPasswords } = require("./cryptocommon");
 
 /** In the order of static_tier_crypto.rs. */
 const ALGORITHMS = [undefined, "argon2id", "argon2i", "argon2d", "bcrypt"];
 const MAX_UINT32 = 2 ** 32 - 1;
+const isEmpty = x => !(typeof x === "string" ? x : x?.byteLength);
 
 function checked(result, verb) {
   if (!Array.isArray(result)) return result;
@@ -22,21 +23,21 @@ function later(native, plan, verb) {
       reject(error);
     }
   }
-  inBackground(settle, native, ...plan);
+  startWithPasswords(settle, native, plan);
   return promise;
 }
 
 /** The arguments of "passwordHash". */
 function planHash(given, options) {
-  const password = inputOf(given);
-  if (!password?.byteLength) return;
+  const password = passwordOf(given);
+  if (isEmpty(password)) return;
   if (ALGORITHMS.includes(options ?? undefined)) return [ALGORITHMS.indexOf(options ?? undefined), password];
   if (!isRecord(options)) return;
   const { algorithm, cost, timeCost, memoryCost } = $optionsIn(options);
   const number = ALGORITHMS.indexOf(algorithm);
   const isCost = (x, least, most) => x == null || isBetween(x, least, most);
   // A getter may have detached the password.
-  if (number < 1 || !password.byteLength) return;
+  if (number < 1 || isEmpty(password)) return;
   if (algorithm === "bcrypt") return isCost(cost, 4, 31) ? [number, password, cost ?? 0] : undefined;
   if (isCost(timeCost, 1, MAX_UINT32) && isCost(memoryCost, 8, MAX_UINT32))
     return [number, password, timeCost ?? 0, memoryCost ?? 0];
@@ -46,16 +47,15 @@ function hashSync(password, options) {
   return plan && checked($sys.passwordHash(...plan), "hashing");
 }
 function hash(password, options) {
-  const bytes = inputOf(password);
-  const plan = bytes && planHash($sys.bytesCopy(bytes), options);
+  const plan = planHash(password, options);
   return plan && later($sys.passwordHash, plan, "hashing");
 }
 
 /** The arguments of "passwordVerify", or false if there is nothing to compare. */
 function planVerify(password, hashed, algorithm) {
-  const [number, inputs] = [ALGORITHMS.indexOf(algorithm ?? undefined), [inputOf(password), inputOf(hashed)]];
+  const [number, inputs] = [ALGORITHMS.indexOf(algorithm ?? undefined), [passwordOf(password), passwordOf(hashed)]];
   if (number < 0 || inputs.includes(undefined)) return;
-  return inputs.every(bytes => bytes.byteLength) && [number, ...inputs];
+  return !inputs.some(isEmpty) && [number, ...inputs];
 }
 function verifySync(...args) {
   const plan = planVerify(...args);

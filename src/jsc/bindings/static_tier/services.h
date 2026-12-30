@@ -84,6 +84,16 @@ static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {
   encoding -= encoding == 4;
   return flatten(s), IS_WIDE(s) ? Bun__encoding__writeUTF16((const char16_t*)DATA(s), LEN(s), to, most, encoding & 7) : Bun__encoding__writeLatin1((const Latin1Character*)DATA(s), LEN(s), to, most, encoding & 7);
 }
+// The same from the start, as decodeKeyString() does it.
+static i64 bytes_encode_key(P bytes, P s, u64 encoding) {
+  if (flatten(s); !IS_WIDE(s) || !LEN(s) || !LEN(bytes) || (encoding != 5 && encoding != 6)) return bytes_encode(bytes, 0, LEN(bytes), s, encoding);
+  Natives::Buffer narrowed(LEN(s));
+  std::copy_n((const u16*)DATA(s), LEN(s), narrowed.begin());
+  i64 size = Bun__encoding__writeLatin1((const Latin1Character*)narrowed.begin(), narrowed.size(), (u8*)BYTES_OF(bytes), LEN(bytes), encoding);
+  memset(narrowed.begin(), 0, narrowed.size());
+  asm volatile("" : : "r"(narrowed.begin()) : "memory");
+  return size;
+}
 static f64 num_fused(f64 a, f64 b, f64 c) { return purify(fma(a, b, c)); }
 static f64 num_half(f64 x) { return purify(static_cast<f64>(Float16 { x })); }
 

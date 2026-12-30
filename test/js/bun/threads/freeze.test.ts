@@ -45,6 +45,10 @@ describe("another thread acts at a given step", () => {
     ["a native value changes while its getter runs", "store", "delete"],
     ["a native value changes while its getter runs", "store", "accessor"],
     ["a native value changes while its getter runs", "store", "readOnly"],
+    ["a native value changes while a store reads it", "direct", "delete"],
+    ["a native value changes while a store reads it", "direct", "accessor"],
+    ["a native value changes while a store reads it", "direct", "readOnly"],
+    ["a native value changes while a store reads it", "proxy", "delete"],
     ["a later property changes while the getter of a native value runs", "seal", "delete"],
     ["a context leaves out no key of an overlay", "freeze", "delete"],
     ["a context leaves out no key of an overlay", "seal", "delete"],
@@ -133,5 +137,19 @@ describe("a compiled object behind a Proxy", () => {
         120_000,
       );
     }
+  }
+});
+
+describe("a store to a field of a compiled object", () => {
+  const command = compiled("store-compiled-fixture.ts");
+
+  for (const way of ["a Proxy", "a receiver"]) {
+    test.concurrent.each(["delete", "readOnly", "accessor"])(
+      `through ${way}: %s`,
+      async change => {
+        expect(await run([...command(), way, change])).toEqual(done);
+      },
+      120_000,
+    );
   }
 });

@@ -107,6 +107,17 @@ const cases = {
   "a native value changes while its getter runs": () => changeConsole("_stdout"),
   "a later property changes while the getter of a native value runs": () => changeConsole("_stderr"),
 
+  // A mocked module describes the receiver's property before it stores to it.
+  async "a native value changes while a store reads it"() {
+    const namespace = await namespaceOf({});
+    let isAccepted;
+    inGetterOfStdout(() => (isAccepted = started(() => makeChange(console, "_stdout")).join()));
+    const isStored = Reflect.set(namespace, "_stdout", "other", action === "proxy" ? new Proxy(console, {}) : console);
+    // The store comes second.
+    const expected = change === "delete" ? [true, "writable other"] : [false, changedState];
+    same([isAccepted, isStored, stateOf(console, "_stdout")], [true, ...expected]);
+  },
+
   "a property of a contextified object changes": () => changeBehind(globalOf),
   "an export of a mocked module changes": () => changeBehind(namespaceOf),
 

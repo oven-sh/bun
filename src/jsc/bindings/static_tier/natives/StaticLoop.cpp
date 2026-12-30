@@ -1074,6 +1074,7 @@ struct Pool {
     // Once the queue has been long.
     std::optional<Overflow> overflow;
     bool overflows() const { return overflow && !overflow->calls.empty(); }
+    size_t lengthOfQueue() const { return waiting.size() + (overflow ? overflow->calls.size() : 0); }
     void enqueue(std::list<Job>& jobs)
     {
         if (!overflows() && waiting.size() + jobs.size() <= maxWholeJobs)
@@ -1118,7 +1119,7 @@ struct Pool {
     {
         if (!isFarAhead() || bytesAhead <= memoryLeft / 2)
             return false;
-        size_t jobs = running.size() + waiting.size() + (overflow ? overflow->calls.size() : 0);
+        size_t jobs = running.size() + lengthOfQueue();
         size_t each = recentBytes / recentJobs, rest = jobs * each;
         // Later calls may have much smaller results, so this does not look far. But a server needs the room for its clients.
         if (!waiting.empty() && waiting.front().isPaced)
@@ -1427,6 +1428,13 @@ static bool findsUrgentJob(bool alsoOfServers)
         queue.splice(queue.begin(), queue, next);
     return true;
 }
+// Then it goes ahead of them, as in Bun, even if they are too slow to be held back.
+// But not if Bun might be through with them, since they might see it through a link. So most have to be left, and small files, which get fewer threads here, do not count.
+static bool mayChangeFollowLargeReads()
+{
+    return pool().bytesAhead > Pace::lead && pool().recentBytes > pool().recentJobs * (256 << 10) && pool().lengthOfQueue() > 3 * pool().recentJobs
+        && lastChange.load() > pool().waiting.front().askedAt;
+}
 void finishReadsBefore(Arguments call)
 {
     if (!isChange(call))
@@ -1601,6 +1609,8 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             bool isAhead = pool().bytesAhead > Pace::lead
                 && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount()
                     || (now < pool().waitsSince + 1_s && pool().fillsMemory()));
+            if (mayChangeFollowLargeReads())
+                findsUrgentJob(false);
             bool isHeld = (isAhead || awaitsTurnToRead()) && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;

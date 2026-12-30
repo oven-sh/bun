@@ -58,6 +58,19 @@ async function main(name) {
     (spin(1000), writeFileSync("a", "new"), await written);
     return (await reads) + " " + startOf("a");
   }
+  if (name === "one-thread") {
+    // Of 16 threads, one gets free. It reads too slowly to be held back, as they all do on a busy machine.
+    const others = [crowd(), times(16, n => writeFile(n ? "pipe" : "gate", "a"))];
+    let count = 0;
+    writeFileSync("large", Buffer.alloc(1.5e6, "abcdefg\u3042"));
+    const reads = times(40, () => codeOf(readFile("large", "utf8")).then(() => void count++));
+    const before = writeFile("a", "a").then(() => count);
+    (spin(100), openSync("gate", "r+"));
+    while (startOf("a") !== "a");
+    const isEarly = (await before) < 20;
+    (openSync("pipe", "r+"), await Promise.all(others), await reads);
+    return isEarly + " " + count;
+  }
   if (name === "unlinked" || name === "removed" || name === "renamed") {
     const reads = readMany();
     spin(500);

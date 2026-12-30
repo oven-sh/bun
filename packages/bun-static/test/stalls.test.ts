@@ -129,6 +129,11 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([await later(), name])).toEqual(printed(line));
   });
 
+  test("a write does not wait for large reads that are slow", async () => {
+    const cmd = ["sh", "-c", 'mkfifo pipe gate && exec timeout 60 "$0" one-thread', await later()];
+    expect(await run(cmd, { UV_THREADPOOL_SIZE: "16" })).toEqual(printed("true 40"));
+  });
+
   let builtSlow: Promise<string> | undefined;
   test.serial.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET).each([
     ["a new child", "child"],

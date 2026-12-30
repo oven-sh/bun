@@ -10,6 +10,7 @@ use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_core::text_for_json_parse::is_taken_by_json_parse;
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -97,7 +98,6 @@ use crate::load::sources::{
 };
 use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
-use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};
@@ -2175,7 +2175,9 @@ impl CodeHost for LoadHost<'_> {
                 && !is_from_plugin
                 && is_all_whitespace(text);
             let is_refused_by_json_parse = is_blank_json_of_executable
-                || load.runs_tests() && loader == Loader::Json && !is_taken_by_json_parse(text);
+                || load.runs_tests()
+                    && loader == Loader::Json
+                    && !bun_core::handle_oom(is_taken_by_json_parse(text));
             let is_empty_markdown_of_executable = loader == Loader::Md
                 && !load.runs_tests()
                 && !self.input.options.aot.runs_in_place

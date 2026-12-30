@@ -1,5 +1,6 @@
 // A string used as a property key adopts the storage of an equal existing key, which may be 8-bit or 16-bit. Substrings
 // cut from it earlier, and ropes that contain it, are used afterwards and must read the right characters.
+// The storage of a Latin-1 key is always 8-bit now, so a string that is set up to become 16-bit keeps its width.
 import type { Random } from "./random";
 import { dimensions as shared, programOf, type More, type Point } from "./rope-strings";
 

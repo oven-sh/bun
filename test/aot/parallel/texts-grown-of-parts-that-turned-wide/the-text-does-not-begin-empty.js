@@ -5,7 +5,7 @@ for (let i = 0; i < count; i++) written.push(textOf(i));
 // One wide character makes the JSON text 16-bit, and every value longer than 16 characters a flat 16-bit string.
 const wide = JSON.parse('["' + written.join('","') + '","Ā"]');
 const seen = Object.create(null);
-for (const name of wide) seen[name] = 0;                 // the names of these properties are 16-bit atoms now
+for (const name of wide) seen[name] = 0;                 // these names were 16-bit atoms. The atom of a Latin-1 text is 8-bit now, so no part turns wide in the programs of this folder
 const narrow = [];
 for (let i = 0; i < count; i++) narrow.push(textOf(i));  // the same texts, 8-bit
 const state = JSON.parse('{"out":"names:"}');

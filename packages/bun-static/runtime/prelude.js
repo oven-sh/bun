@@ -309,7 +309,11 @@ function throwTypeError(message) {
   "use shared";
   throw new TypeError(message);
 }
-const newStackOverflow = isText => new RangeError(isText ? "Out of memory" : "Maximum call stack size exceeded.");
+/** A recursion's check of the stack may also be that for a timeout of node:vm, which passTimeout has to recognize. */
+const newStackOverflow = isText =>
+  __open && __mentions.limitsFromDisk && $c_host_may_stop()
+    ? "Script execution was terminated"
+    : new RangeError(isText ? "Out of memory" : "Maximum call stack size exceeded.");
 function throwTooLong() {
   "use shared";
   "use rare";

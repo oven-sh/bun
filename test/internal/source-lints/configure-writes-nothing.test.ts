@@ -23,6 +23,7 @@ const allowed: Record<string, string> = {
   "build/macos-sdk.ts": "ensureMacosSdk(), for provision()",
   "build/rust/plan.ts": "its command line",
   "build/winsysroot.ts": "ensureWindowsSysroot(), for provision()",
+  "buildkite.ts": "getReleaseBaseCommits(), a scratch clone in tmpdir() for the pipeline of a release branch",
 };
 
 test("a write is seen however it is reached", () => {

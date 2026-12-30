@@ -361,6 +361,12 @@ impl FileRoute {
             return Serve::Done;
         }
 
+        if !matches!(range, RangeRequest::Result::None)
+            && self.headers.get(b"accept-ranges").is_none()
+        {
+            resp.write_header(b"accept-ranges", b"bytes");
+        }
+
         let body = match range {
             RangeRequest::Result::Satisfiable { start, end } => {
                 write_content_range(resp, range, size);
@@ -467,12 +473,11 @@ pub(crate) fn status_for_preconditions(
     }
 }
 
-/// Write a 206/416 `Content-Range` header plus `Accept-Ranges: bytes`.
+/// Write a 206/416 `Content-Range` header.
 pub(crate) fn write_content_range(resp: AnyResponse, range: RangeRequest::Result, size: u64) {
     let mut crbuf = [0u8; RangeRequest::CONTENT_RANGE_BUF];
     resp.write_header(
         b"content-range",
         RangeRequest::format_content_range(&mut crbuf, range, Some(size)),
     );
-    resp.write_header(b"accept-ranges", b"bytes");
 }

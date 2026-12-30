@@ -79,6 +79,8 @@ pub(super) mod ask {
     /// A notification, not a request. Takes the type of a node and that of its parent, in decimal with a space between:
     /// a rule wants the type of such a node, and the answer to [`TYPES`] doesn't include those.
     pub(crate) const WANTED_TYPE: u32 = 22;
+    /// Takes the name of a part of the program that isn't in [`program`](super::super::program). Returns its text.
+    pub(crate) const LAZY_PART: u32 = 23;
 }
 
 /// Appends `list` to `lists`, prefixed with its length, and returns its offset. The empty list is at offset 0, so

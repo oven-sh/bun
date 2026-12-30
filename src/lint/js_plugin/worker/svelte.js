@@ -31,8 +31,8 @@
 // style sheets in other languages and its scripts transformed by what the project has installed, and the warnings
 // mapped back. The other side has read the component and passes all positions in UTF-16 code units of the text without
 // a byte order mark. It decides which comment a warning belongs to.
-
-const COMPILE_SVELTE = 31;
+//
+// The program only loads this part for a component: `lazyPart` in `main.js`.
 
 // The answer's `kind`.
 const COMPILE_WARNED = "warn";
@@ -584,7 +584,7 @@ function styleContextPath(parser) {
 // that is being linted, and a rule can keep a service and call it during a later file. A literal's value is its text as written,
 // as svelte-eslint-parser has it in a start tag of a style sheet: the host's is decoded. The lines are svelte-eslint-parser's,
 // which only CR and LF end: the host's also end at U+2028 and U+2029.
-function styleElementForSvelte() {
+function styleElementForSvelte(text) {
   const element = program().body.find(it => it.type === "SvelteStyleElement");
   if (element === undefined) return undefined;
   const { startTag, endTag } = element;
@@ -622,8 +622,8 @@ const styleHelpers = ["parseStyleContext", "parseSelector", "styleNodeLoc", "sty
 // The style services of the component that is being linted, as `parseAsSvelte` makes them, or `null`. The module is loaded when a
 // service is first called. If it can't be, or it lacks a helper, the service throws as one that the component does not have here.
 // What a helper throws, the rule gets: it has the same inputs as in ESLint.
-function styleServicesForSvelte() {
-  const path = styleContextPath(fileSettings.parser);
+function styleServicesForSvelte(parser, text, filename) {
+  const path = styleContextPath(parser);
   if (path === null) return null;
   const delegate = (service, call) => {
     let module = styleContextModules.get(path);
@@ -635,13 +635,13 @@ function styleServicesForSvelte() {
       } catch {
         module = null;
       }
-      loadingTime += performance.now() - started;
+      countLoadingSince(started);
       styleContextModules.set(path, module);
     }
     if (module === null) throw missingStyleService(service);
     return call(module);
   };
-  const styleElement = styleElementForSvelte();
+  const styleElement = styleElementForSvelte(text);
   // ESLint's `filePath` among the parser options is the file name that rules see.
   const ctx = { code: text, parserOptions: { filePath: filename } };
   let styleContext = null;
@@ -664,3 +664,5 @@ function styleServicesForSvelte() {
     styleSelectorNodeLoc: node => delegate("styleSelectorNodeLoc", it => it.styleSelectorNodeLoc(node)),
   };
 }
+
+return { handleForSvelte, styleServicesForSvelte };

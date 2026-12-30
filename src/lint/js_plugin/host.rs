@@ -318,6 +318,7 @@ impl<'e> Host<'e> {
                 schema::write_start(&self.cwd, self.measures, out);
             }
             ask::LAYOUTS => layouts::write(out),
+            ask::LAZY_PART => out.extend_from_slice(schema::lazy_part(details)),
             ask::PRINTED => {
                 let mut state = self.state.lock();
                 if state.has_extra_realm && !state.printed.insert(details.into()) {

@@ -29,13 +29,22 @@ pub fn program() -> impl Iterator<Item = &'static [u8]> {
             "\0",
             include_str!("worker/prettier.js"),
             "\0",
-            include_str!("worker/svelte.js"),
-            "\0",
             include_str!("worker/main.js"),
         )
         .as_bytes()
     );
     core::iter::once(eslint_patch()).chain(strings::split(rest, b"\0"))
+}
+
+/// The part of the program called `name`, which a realm requests when it first needs it: `lazyPart` in `worker/main.js`.
+pub(super) fn lazy_part(name: &[u8]) -> &'static [u8] {
+    match name {
+        b"svelte" => bun_zstd::embed_compressed!(
+            "src/lint/js_plugin/worker/svelte.js",
+            include_bytes!("worker/svelte.js")
+        ),
+        _ => b"",
+    }
 }
 
 /// Writes `{ cwd, measures }`. `measures` tells the program to report what it loads.

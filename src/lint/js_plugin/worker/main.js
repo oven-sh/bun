@@ -102,6 +102,7 @@ const PRINTED = 19;
 const TYPES = 20;
 const TYPE_NAMES = 21;
 const WANTED_TYPE = 22;
+const LAZY_PART = 23;
 
 // What `evaluate-eslint.js` has written for a `RegExp`, and `write_option` for `NaN`.
 const revive = (_, value) =>
@@ -525,7 +526,10 @@ const SourceCode = native.sourceCode(native.TokenStore, [
   scopeManager,
   () => fileSettings.languageOptions.parserOptions,
   typedServices,
-  styleServicesForSvelte,
+  () => {
+    const { parser } = fileSettings;
+    return lazyPart("svelte").styleServicesForSvelte(parser, text, filename);
+  },
   oxlintScopeManager,
 ]);
 let sourceCode = new SourceCode();
@@ -1443,6 +1447,10 @@ let hasStarted = false;
 let measuresLoading = false;
 // The time that it took to load plugins and processors and that the other side has not been told.
 let loadingTime = 0;
+function countLoadingSince(started) {
+  loadingTime += performance.now() - started;
+}
+
 // The files that the other side has been told of.
 const countedModules = new Set();
 
@@ -1512,6 +1520,39 @@ function describeLoadError(error) {
 const lacksSomething =
   / is not (?:a |an |defined|iterable)|Cannot (?:access|destructure|find|read|set) |Can't find variable/;
 
+const COMPILE_SVELTE = 31;
+
+// By name: what the parts of the program return that few projects need. To parse one costs millions of instructions, so a realm does
+// it when it first needs the part.
+const lazyParts = new Map();
+// The global `eval`, which doesn't see the program's variables. A plugin can replace it.
+const evaluate = eval;
+
+function lazyPart(name) {
+  let part = lazyParts.get(name);
+  if (part === undefined) {
+    // What the parts use of the program. `cwd` doesn't change anymore.
+    const shared = {
+      DONE,
+      FAILED,
+      NOT_INSTALLED,
+      countLoadingSince,
+      createRequire,
+      cwd,
+      messageOf,
+      messageText,
+      messageWords,
+      nodePath,
+      program,
+      require,
+    };
+    const source = `(function (${Object.keys(shared)}) {"use strict";${native.askText(LAZY_PART, name)}\n})\n//# sourceURL=bun-lint-plugins.js`;
+    part = evaluate(source)(...Object.values(shared));
+    lazyParts.set(name, part);
+  }
+  return part;
+}
+
 // What the other side calls, with what the message is. Returns the result, or a promise of it.
 function handle(kind) {
   if (!hasStarted) start();
@@ -1525,7 +1566,7 @@ function handle(kind) {
 }
 
 function respond(kind) {
-  if (kind >= COMPILE_SVELTE) return handleForSvelte();
+  if (kind >= COMPILE_SVELTE) return lazyPart("svelte").handleForSvelte();
   if (kind >= FORMAT_WITH_PRETTIER) return handleForPrettier();
   if (kind >= LINT_WITH_ESLINT) return handleForEslint(kind);
   if (kind >= PREPROCESS) return handleForProcessor(kind);

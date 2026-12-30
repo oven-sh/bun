@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, libcPathForDlopen, tempDir, tls } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
 import { pgCommandComplete, pgMockServer, pgReadyForQuery, pgRowDescription } from "../../sql/wire-frames";
@@ -160,20 +161,18 @@ async function compile(dir: string, name: string) {
   return executable;
 }
 
+/** `Offsets.byte_count` of the embedded program. The size of the file also depends on how much of Bun is cut out. */
 async function sizeOfProgram(source: string) {
   using dir = tempDir("threads-lazy-size", { "main.js": source });
-  return Bun.file(await compile(String(dir), "main")).size;
+  const file = readFileSync(await compile(String(dir), "main"));
+  return Number(file.readBigUInt64LE(file.lastIndexOf("\n---- Bun! ----\n") - 32));
 }
 
 const withThread = (source: string) => `${source} new Thread(() => {}).join();`;
-const sizesOf = (source: string) => Promise.all([source, withThread(source)].map(sizeOfProgram));
-let sizesOfEmptyProgram: Promise<number[]> | undefined;
 
-/** `added` is without the runtime of threads, which a release build leaves out of a program that has none. */
 async function sizeWithThreads(source: string) {
-  sizesOfEmptyProgram ??= sizesOf("console.log(1);");
-  const [[emptyPlain, emptyThreads], [plain, threads]] = await Promise.all([sizesOfEmptyProgram, sizesOf(source)]);
-  return { total: threads, added: threads - plain - (emptyThreads - emptyPlain) };
+  const [plain, threads] = await Promise.all([source, withThread(source)].map(sizeOfProgram));
+  return { total: threads, added: threads - plain };
 }
 
 // The fixture hands the modules to code that the compiler does not follow. In these it knows every use.

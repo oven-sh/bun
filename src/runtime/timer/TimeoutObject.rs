@@ -202,6 +202,8 @@ impl TimeoutObject {
     }
 
     pub(super) fn cancel_by_id(vm: &VirtualMachine, id: u64) {
+        // Other threads take the lock too, so this comes first.
+        let caller = js_threads::enabled().then(|| vm.context_of_caller());
         let mut timers = TimerIds::of(vm).timers.lock();
         let Some(index) = timers.get_index(&id) else {
             return;
@@ -209,7 +211,8 @@ impl TimeoutObject {
         let NamedTimer { timer, owner } = &timers.values()[index];
         // SAFETY: `drop` removes the entry. Only the owner uses it once the lock is released.
         let timer = unsafe { &**timer };
-        if !vm.context_may_name(vm.context_of_caller(), timer.event_loop_timer.context()) {
+        let caller = caller.unwrap_or_else(|| vm.context_of_caller());
+        if !vm.context_may_name(caller, timer.event_loop_timer.context()) {
             return;
         }
         if let Some(owner) = owner.clone().filter(|owner| !owner.is_current_thread(vm)) {
@@ -396,9 +399,9 @@ impl TimeoutObject {
         if self.id_was_read.load(Ordering::Acquire) {
             return self.id;
         }
+        let owner = js_threads::enabled().then(|| js_threads::Owner::of(this));
         let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
         if !self.id_was_read.load(Ordering::Relaxed) {
-            let owner = js_threads::enabled().then(|| js_threads::Owner::of(this));
             timers.put_no_clobber(self.id, NamedTimer { timer: self, owner });
             self.id_was_read.store(true, Ordering::Release);
         }

@@ -16520,6 +16520,37 @@ describe.concurrent("registry manifest with an unexpected shape", () => {
     });
   });
 
+  // https://github.com/oven-sh/bun/issues/50774
+  // npm installs each `modified` row and the `name: null` row. For a `name` of another type npm fails with
+  // EINVALIDPACKAGENAME. Bun resolves by the requested name, and --verbose must not change the result.
+  it.each<[string, string, object]>([
+    ["install", "modified that is null", { modified: null }],
+    ["add bar", "modified that is null", { modified: null }],
+    ["install", "modified that is a number", { modified: 1 }],
+    ["install", "modified that is a boolean", { modified: true }],
+    ["install", "modified that is an object", { modified: {} }],
+    ["install", "modified that is an array", { modified: [] }],
+    ["install --verbose", "name that is null", { name: null }],
+    ["install --verbose", "name that is a number", { name: 1 }],
+    ["install", "name that is a number", { name: 1 }],
+  ])("bun %s accepts a manifest with a top-level %s", async (command, _name, fields) => {
+    await withContext(defaultOpts, async ctx => {
+      const manifest = { ...manifestOf(ctx, "bar", "0.0.2"), ...fields };
+      const { err, exitCode, urls, installed } = await installFrom(ctx, { bar: manifest }, command.split(" "));
+      expect({
+        logged: err.split(/\r?\n/).filter(line => /^(error|warn): /.test(line)),
+        urls,
+        installed,
+        exitCode,
+      }).toEqual({
+        logged: [],
+        urls: [`${ctx.registry_url}bar`, `${ctx.registry_url}bar-0.0.2.tgz`],
+        installed: ["bar"],
+        exitCode: 0,
+      });
+    });
+  });
+
   it("installs from a manifest with two keys for one version", async () => {
     await withContext(defaultOpts, async ctx => {
       const manifest = manifestOf(ctx, "bar", "0.0.2");

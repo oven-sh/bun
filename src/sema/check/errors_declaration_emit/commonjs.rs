@@ -229,7 +229,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     kind: StatementKind::Other,
                     comments: Vec::new(),
                     modifiers: vec![Flags::EXPORT, Flags::AMBIENT],
-                    text: [b"var ", &name.text[..], &ensured.text()[..], b";"].concat(),
+                    text: text![b"var ", name.text, ensured.text(), b";"],
                 }]);
             }
         }
@@ -248,7 +248,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             kind: StatementKind::Other,
             comments,
             modifiers: vec![Flags::AMBIENT],
-            text: [b"const ", &new_id[..], &ensured.text()[..], b";"].concat(),
+            text: text![b"const ", new_id, ensured.text(), b";"],
         };
         let export = if is_default {
             let text = [b"export default ", &new_id[..], b";"].concat();
@@ -386,7 +386,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             // `const {x, y: z} = require("something")` -> `import {x, y as z} from "something"`
             PatKind::Object(props) => {
                 let imports_all_bindings = can_transform_cjs_require_to_import(hir, d);
-                let mut specifiers: Vec<Vec<u8>> = Vec::new();
+                let mut specifiers: Vec<Text> = Vec::new();
                 for p in props.iter() {
                     let value = &hir[hir[p].value];
                     let PatKind::Ident(name) = value.kind else {
@@ -403,17 +403,17 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         local
                     } else {
                         let property = self.import_specifier_property_name(p, property_name);
-                        [&property[..], b" as ", &local[..]].concat()
+                        text![property, b" as ", local]
                     });
                 }
                 if !imports_all_bindings && specifiers.is_empty() {
                     return None;
                 }
-                let list = match specifiers.is_empty() {
-                    true => b"{}".to_vec(),
-                    false => [b"{ ", &specifiers.join(&b", "[..])[..], b" }"].concat(),
+                let list: Text = match specifiers.is_empty() {
+                    true => b"{}".to_vec().into(),
+                    false => text![b"{ ", Text::join(&specifiers, b", "), b" }"],
                 };
-                let text = [b"import ", &list[..], b" from ", specifier, b";"].concat();
+                let text: Text = text![b"import ", list, b" from ", specifier, b";"];
                 Some(Statement::new(StatementKind::Import, text))
             }
             _ => None,
@@ -422,14 +422,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
 
     /// `text` with the comments of a node of the file that a new node contains. The node starts at `start` and ends at
     /// `end`.
-    fn with_comments_of_reused(&self, (start, end): (u32, u32), text: &[u8]) -> Vec<u8> {
+    fn with_comments_of_reused(&self, (start, end): (u32, u32), text: &[u8]) -> Text {
         let pos = self.c.end_of_token_before(self.file(), start);
         self.with_comments((Some(pos), end), text)
     }
 
     /// The property name of the import specifier that `transformCjsRequireVariableDeclaration` makes from the binding
     /// element `p`, whose `PropertyName()` is `name`.
-    fn import_specifier_property_name(&mut self, p: PatPropId, name: hir::Node) -> Vec<u8> {
+    fn import_specifier_property_name(&mut self, p: PatPropId, name: hir::Node) -> Text {
         let file = self.file();
         let hir = self.c.hir(file);
         if matches!(hir.kind(name), Kind::Identifier | Kind::StringLiteral) {
@@ -446,15 +446,15 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             text = crate::atom::number_to_string(super::super::relate::number_from_string(&text));
         }
         if is_identifier_text(&text) {
-            text
+            text.into()
         } else {
-            super::super::print::quoted(&text, b'"', true)
+            super::super::print::quoted(&text, b'"', true).into()
         }
     }
 
     /// `collectThisPropertyAssignments`, `visitThisPropertyAssignments`: a property declaration for each name that's
     /// only assigned to.
-    pub(super) fn collect_this_property_assignments(&mut self, c: ClassId) -> Vec<Vec<u8>> {
+    pub(super) fn collect_this_property_assignments(&mut self, c: ClassId) -> Vec<Text> {
         let file = self.file();
         let (hir, bound, files) = (self.c.hir(file), self.c.bound(file), self.c.files());
         if !hir.is_js() {
@@ -533,16 +533,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             // `ensureModifierFlags`
             let mut flags = hir.jsdoc_modifiers_of(e) - (Flags::PUBLIC | Flags::OVERRIDE);
             flags.set(Flags::STATIC, side == ClassSide::Static);
-            collected.push(
-                [
-                    &comments[..],
-                    &modifiers_from_flags(flags)[..],
-                    &name_text[..],
-                    &ensured.text()[..],
-                    b";",
-                ]
-                .concat(),
-            );
+            collected.push(text![
+                comments,
+                modifiers_from_flags(flags),
+                name_text,
+                ensured.text(),
+                b";",
+            ]);
         }
         collected
     }

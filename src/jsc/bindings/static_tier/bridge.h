@@ -2701,10 +2701,11 @@ static B has_preloads(void) {
   return false;
 }
 static B host_expect_preloads(void) { return has_preloads() && (heldEntry.stage = HeldEntry::Expected, true); }
-// Inference takes built-ins for constants, so such a program cannot wait for preloads. Nor can one that takes no code from the disk.
+// Inference takes built-ins for constants, and has run some of the program during the build. So even a preload that comes first may be missed.
 static void host_warn_of_preloads(i64 reads_disk) {
   if (!has_preloads()) return;
-  fprintf(stderr, "warn: a preload may run late or not at all, and this program may miss its changes. Build with \"%s--without system,inference\" to make it apply\n", reads_disk ? "" : "--allow-code-from-disk ");
+  const char* what = heldEntry.stage == HeldEntry::Expected ? "this program may miss what a preload does to globals and built-ins" : "a preload may run late or not at all, and this program may miss its changes";
+  fprintf(stderr, "warn: %s. Build with \"%s--without system,inference\" to make it apply\n", what, reads_disk ? "" : "--allow-code-from-disk ");
 }
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }

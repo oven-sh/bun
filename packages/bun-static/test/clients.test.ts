@@ -2841,10 +2841,86 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
     for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
       expect(await outputWith(option + "./preload.cjs")).toBe(
-        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without system,inference" to make it apply\nmain\n',
+        'warn: this program may miss what a preload does to globals and built-ins. Build with "--without system,inference" to make it apply\nmain\n',
       );
     for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
       expect(await outputWith(options)).toBe("main\n");
+  });
+
+  /** Returns the output for the last of them, with its warnings. */
+  async function compareWithPreloads(mode: string, source: string, preloads: string[], flags: string[] = []) {
+    using directory = tempDir("bun-static-clients", { "main.mjs": source });
+    const [cwd, cli] = [String(directory), join(import.meta.dir, "../cli.ts")];
+    const build = await run(cwd, [bunExe(), cli, "main.mjs", "-o", "main", "--allow-code-from-disk", ...flags]);
+    expect(build).toMatchObject({ exitCode: 0 });
+    expect(build.stdout.includes("in parts") ? "parts" : build.stdout.includes("are dynamic") ? "open" : "closed").toBe(
+      mode,
+    );
+    const variables = { REMOVED: "1", BUN_OPTIONS: "--preload ./preload.mjs" };
+    for (const text of preloads) {
+      await Bun.write(join(cwd, "preload.mjs"), text);
+      const { stdout, exitCode } = await run(cwd, [bunExe(), "main.mjs"], variables);
+      expect(await run(cwd, ["./main"], variables), text).toMatchObject({ stdout, exitCode });
+    }
+    return await withWarnings({ cwd }, [], variables);
+  }
+
+  test.each([
+    ["closed", "--check"],
+    ["open", "--check --without=closed"],
+    ["open", "--without=closed,snapshot"],
+  ])("preloads come first in a program that is %s, with %s", async (mode, flags) => {
+    // The build runs the first three statements, and leaves a job and a rejection.
+    const source = `const steps = [];
+      Promise.resolve().then(() => steps.push("job"));
+      const rejected = Promise.reject(new Error("handled"));
+      console.log(process.env.REMOVED, process.env.ADDED);
+      steps.push("main");
+      rejected.catch(error => console.log(error.message));
+      process.nextTick(() => console.log("tick"));
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(steps.join());`;
+    const preloads = [
+      "",
+      `delete process.env.REMOVED; process.env.ADDED = "1";`,
+      `await new Promise(setImmediate); delete process.env.REMOVED; console.log("preload");`,
+      `process.on("exit", () => console.log("exit"));`,
+      "process.exit(3);",
+      "throw new Error();",
+    ];
+    await compareWithPreloads(mode, source, preloads, flags.split(" "));
+  });
+
+  test("a preload does not change the order of ticks behind a standard stream", async () => {
+    const source = `console.log(process.stdin.fd, typeof process._eventsCount);
+      await 0;
+      queueMicrotask(() => console.log("job"));
+      process.nextTick(() => console.log("tick"));`;
+    await compareWithPreloads("closed", source, ["", 'console.log("preload");']);
+  });
+
+  test("an open program sees what a preload has changed", async () => {
+    const source = `import { Readable } from "node:stream";
+      import fs from "node:fs";
+      console.log(process.argv.length, globalThis.added, Date.now() === 1, fs.existsSync("/"));
+      console.log(Object.isFrozen(Object.prototype));
+      for await (const item of Readable.from(["a"])) console.log(item);`;
+    const preloads = [
+      `process.argv.push(""); globalThis.added = 1; Date.now = require("node:fs").existsSync = () => 1;`,
+      `const { log } = console; console.log = (...values) => log("hook", ...values);`,
+      `require("node:stream"); Object.freeze(Object.prototype);`,
+    ];
+    await compareWithPreloads("open", source, preloads, ["--without=parts"]);
+  });
+
+  test.each([
+    ["process.env.ADDED = process.argv[1];", []],
+    ["", ["--strict"]],
+  ])("a program that can only be closed without the engine stays closed: %s %j", async (start, flags) => {
+    const source = start + "console.log(typeof process.env.ADDED);";
+    expect(await compareWithPreloads("closed", source, [""], [...flags])).toStartWith(
+      "warn: a preload may run late or not at all",
+    );
   });
 
   test.each([

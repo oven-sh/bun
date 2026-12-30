@@ -132,6 +132,8 @@ export interface CompileOptions extends PartOptions {
   origins?: Origins;
   /** See withTypedBodies. */
   typesBodies?: boolean;
+  /** See withPreloads. */
+  awaitsPreloads?: boolean;
   /** What the entry is called at run time. */
   script?: string;
   /** As in `FlattenOptions`. */
@@ -193,6 +195,7 @@ function planClosed(
     sharesHashes,
     leavesBytes,
     typesBodies: !!options.typesBodies,
+    awaitsPreloads: !!options.awaitsPreloads,
     makesReaders: learned.makesReaders,
     avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
@@ -224,6 +227,7 @@ const openOptions = (flat: string, options: CompileOptions) => ({
   inlinesFiles: !!options.inlinesFiles,
   origins: options.origins,
   sharesHashes: SHARES_HASHES.test(flat),
+  awaitsPreloads: !!options.allowCodeFromDisk,
   script: EMBEDDED + options.script,
 });
 const refusesSystem = ({ without = [] }: CompileOptions) => without.includes("system") || without.includes("modules");
@@ -342,9 +346,24 @@ function planOpen(
  */
 function withTypedBodies(first: Plan, flat: string, signatures: string, options: CompileOptions) {
   if (first.errors.length || !first.inference.snapshot.hasBodies || options.without?.includes("bodies")) return first;
+  return planAgainWith("typesBodies", flat, signatures, options);
+}
+/** Preloads take the engine, which not every closed program can have. They are no reason to open it, or to break a rule. */
+function withPreloads(first: Plan, flat: string, signatures: string, options: CompileOptions) {
+  const hasRules = options.strict || options.noCollector || signatures || USES_NO_HEAP.test(flat);
+  if (!options.allowCodeFromDisk || first.errors.length || hasRules) return first;
+  return planAgainWith("awaitsPreloads", flat, signatures, options);
+}
+/** The option stays set if the program can be closed with it. */
+function planAgainWith(
+  name: "typesBodies" | "awaitsPreloads",
+  flat: string,
+  signatures: string,
+  options: CompileOptions,
+) {
   try {
-    const plan = planClosed(flat, signatures, { ...options, typesBodies: true });
-    if (!plan.errors.length) return ((options.typesBodies = true), plan);
+    const plan = planClosed(flat, signatures, { ...options, [name]: true });
+    if (!plan.errors.length) return ((options[name] = true), plan);
   } catch (error) {
     if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
   }
@@ -495,6 +514,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       if (!forSystem) {
         let caveat: string | undefined;
         plan = withTypedBodies(plan, bundle.source, signatures, options);
+        plan = withPreloads(plan, bundle.source, signatures, options);
         ({ plan, caveat } = withFoundMethods(plan, bundle.source, signatures, options));
         const result = await compileImage(bundle, plan, options);
         if (caveat) result.caveats.push(caveat);

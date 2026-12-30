@@ -138,6 +138,8 @@ export interface SnapshotOptions {
   leavesBytes?: boolean;
   /** Whether the bodies of requests and responses are kept apart from the values of the engine. See bodies.ts. */
   typesBodies?: boolean;
+  /** Whether preloads run ahead of what is left of the top level. */
+  awaitsPreloads?: boolean;
   /** As in the options of the build. A program in parts has that in its header. */
   inlinesFiles?: boolean;
   /** Whether there are dynamic objects. */
@@ -784,6 +786,7 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  awaitsPreloads = false;
   typesBodies = false;
   /** Whether `typesBodies` makes a difference. */
   hasBodies = false;

@@ -33,13 +33,21 @@ let expectsPreloads = false;
 function awaitPreloads() {
   if (!__mentions.preloads) return warnOfPreloads();
   expectsPreloads = $c_host_expect_preloads();
+  if (!__inParts) warnOfPreloads();
   if (!lacksModules) endModules();
 }
 function endModules() {
   lacksModules = false;
-  // The reply comes once they have all run.
-  if (expectsPreloads && engine("isInPreload")) engine("return", false);
+  if (!expectsPreloads) return;
   expectsPreloads = false;
+  // What the build has left in these belongs behind the rest of the top level.
+  const [heldJobs, heldRejections] = [[], []];
+  while (jobs.length) $push(heldJobs, $shift(jobs));
+  while (rejections.length) $push(heldRejections, $shift(rejections));
+  // The reply comes once they have all run.
+  if (engine("isInPreload")) engine("return", false);
+  while (heldJobs.length) $push(jobs, $shift(heldJobs));
+  while (heldRejections.length) $push(rejections, $shift(heldRejections));
 }
 const warnOfPreloads = () => $c_host_warn_of_preloads(__mentions.preloads ? 1 : 0);
 const hasFirstTick = () => !hasTicked && ticks.length > 0;

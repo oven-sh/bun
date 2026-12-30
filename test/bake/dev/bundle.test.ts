@@ -1230,6 +1230,181 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     },
   });
 }
+// A request for a page whose build failed builds the files of the page again. A module with the same
+// output stays out of the hot update.
+// https://github.com/oven-sh/bun/issues/51235
+{
+  const page = (n: number) => `
+    console.log("page ${n}");
+    import.meta.hot.accept();
+  `;
+  const files = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    // Records each load of a.ts in a file outside the watched directory.
+    "plugin.ts": `
+      import { appendFileSync } from "node:fs";
+      export default {
+        name: "record-loads",
+        setup(build) {
+          build.onLoad({ filter: /[\\\\/]a[.]ts$/ }, () => {
+            appendFileSync(import.meta.dir + ".loads", "a");
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["entry.ts"] }),
+    "entry.ts": `
+      import "./a";
+      import "./b";
+      import "./page";
+      import.meta.hot.accept();
+    `,
+    "a.ts": `console.log("a");`,
+    "b.ts": `console.log("b");`,
+    "page.ts": page(1),
+  };
+  const loadsOfA = (dev: Dev) => fs.readFileSync(dev.rootDir + ".loads", "utf8").length;
+  const modulesOf = (update: string) => Array.from(update.matchAll(/^  "(.+?)"(?:: \[|\()/gm), match => match[1]);
+  /** Subscribes to the hot updates, as an open page does. Each build sends one. */
+  async function hotUpdateSocket(dev: Dev) {
+    const socket = new WebSocket(dev.baseUrl + "/_bun/hmr");
+    socket.binaryType = "arraybuffer";
+    const subscribed = Promise.withResolvers<void>();
+    const updates: string[] = [];
+    let closed: Error | undefined;
+    let onUpdate = () => {};
+    socket.onmessage = ({ data }) => {
+      const text = new TextDecoder().decode(data);
+      if (text[0] === "V") {
+        socket.send("she");
+        subscribed.resolve();
+      }
+      if (text[0] !== "u") return;
+      updates.push(text);
+      onUpdate();
+    };
+    socket.onclose = socket.onerror = event => {
+      closed ??= new Error(`The HMR socket got "${event.type}"`);
+      subscribed.reject(closed);
+      onUpdate();
+    };
+    await subscribed.promise;
+    return {
+      async next() {
+        while (updates.length === 0) {
+          if (closed) throw closed;
+          await new Promise<void>(resolve => (onUpdate = resolve));
+        }
+        return updates.shift()!;
+      },
+      /** The modules of each update, up to the first update that has `marker` in its code. */
+      async modulesUntil(marker: string) {
+        const modules: string[][] = [];
+        while (true) {
+          const update = await this.next();
+          modules.push(modulesOf(update));
+          if (update.includes(marker)) return modules;
+        }
+      },
+      [Symbol.dispose]: () => socket.close(),
+    };
+  }
+
+  for (const [name, broken, error] of [
+    ["a syntax error", `export const version = ;`, "page.ts:1:24: error: Unexpected ;"],
+    ["a failed import", `import "./missing";`, `page.ts:1:8: error: Could not resolve: "./missing"`],
+  ]) {
+    devTest(`a request for a page whose build failed sends no unchanged module to the open pages (${name})`, {
+      files,
+      async test(dev) {
+        fs.rmSync(dev.rootDir + ".loads", { force: true });
+        await using c = await dev.client("/", { storeHotChunks: true });
+        await c.expectMessage("a", "b", "page 1");
+        const updates: string[][] = [];
+        c.on("hmr-chunk", (chunk: string) => updates.push(modulesOf(chunk)));
+        await dev.write("page.ts", broken, { errors: [error] });
+        expect(loadsOfA(dev)).toBe(1);
+
+        // Each request builds the page again.
+        for (let requests = 1; requests <= 3; requests++) {
+          expect((await dev.fetch("/")).status).toBe(500);
+          expect(loadsOfA(dev)).toBe(1 + requests);
+        }
+
+        // The open page handles its messages in order: an update for a request would run "a" and "b" before "page 2".
+        await dev.write("page.ts", page(2));
+        await c.expectMessage("page 2");
+        expect(updates).toEqual([["page.ts"]]);
+
+        await dev.write("page.ts", page(3));
+        await c.expectMessage("page 3");
+        expect(updates).toEqual([["page.ts"], ["page.ts"]]);
+
+        // The requests left a.ts built: a build of its importer takes it from the cache.
+        await dev.writeNoChanges("entry.ts");
+        expect(loadsOfA(dev)).toBe(4);
+      },
+    });
+  }
+
+  // The update has the page itself, and the client of the harness exits when a page loads again.
+  devTest("a saved module is in the update of the build that a request for a failed page starts", {
+    files,
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(200);
+      await dev.write("page.ts", `export const version = ;`, { errors: null });
+      using socket = await hotUpdateSocket(dev);
+
+      // The batch holds the build for the watcher back, so the request builds a.ts.
+      await using _batch = await dev.batchChanges({ errors: null });
+      const reported = Promise.withResolvers<void>();
+      dev.on("watch_synchronization", function onReport(kind: number) {
+        if (kind !== 1) return; // the watcher has reported files
+        dev.off("watch_synchronization", onReport);
+        reported.resolve();
+      });
+      await dev.writeNoChanges("a.ts");
+      await reported.promise;
+      expect((await dev.fetch("/")).status).toBe(500);
+      // entry.ts and index.html have the same output. They stay in, because they import a module of the update.
+      const update = modulesOf(await socket.next());
+      expect(update.sort()).toEqual(["a.ts", "entry.ts", "index.html"]);
+    },
+  });
+
+  // A request for a failed route of a framework does not build its client components: they wait for the next build.
+  const comp = (value: string) => `"use client"; import "./unchanged"; export const value = "${value}";`;
+  const route = `import "../Comp"; export default () => new Response("ok");`;
+  devTest("a request for a failed route leaves the unchanged client components out of the builds that follow", {
+    framework: minimalFramework,
+    files: {
+      "routes/index.ts": route,
+      "Comp.ts": comp("first"),
+      "unchanged.ts": `export {};`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("ok");
+      using socket = await hotUpdateSocket(dev);
+      await dev.write("routes/index.ts", `export default ;`, { errors: null });
+
+      // A file that the watcher reports after the request goes to the pages. Its import does not.
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.writeNoChanges("Comp.ts");
+
+      // The build of the fixed route has nothing for the pages.
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("routes/index.ts", route);
+      await dev.fetch("/").equals("ok");
+
+      await dev.write("Comp.ts", comp("last"));
+      const updates = await socket.modulesUntil(`"last"`);
+      expect(updates.filter(modules => modules.length > 0)).toEqual([["Comp.ts"], ["Comp.ts"]]);
+    },
+  });
+}
 // An edit to a server file bundles its stylesheets again, for the server graph.
 {
   const framework = {

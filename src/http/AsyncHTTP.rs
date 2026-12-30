@@ -129,6 +129,7 @@ fn make_client<'a>(
         owner: no_owner(),
         async_http_id: crate::ASYNC_HTTP_ID_MONOTONIC.fetch_add(1, Ordering::Relaxed),
         holds_slot: false,
+        cert_check_id: 0,
         method,
         header_entries,
         header_buf,

@@ -137,3 +137,52 @@ test.concurrent.each([
   },
   60_000,
 );
+
+describe.each(["terminate", "exit"])("%s() of a Worker does not wait for the busy handler of a Thread", ending => {
+  const insert = `db.exec("select started(); insert into t values (1)")`;
+  test.concurrent.each([
+    ["in node:sqlite", "new DatabaseSync(file)", insert],
+    ["in a connection that is closing", "new DatabaseSync(file)", `onStart = () => db.close(); ${insert}`],
+    ["in its own Database", "new Database(file)", insert],
+    ["in a shared Database", "shared", insert],
+    [
+      "that leaves a write unfinished in a shared Database",
+      "shared",
+      `(state.rows = db.prepare("insert into t values (started()) returning n").iterate()).next();
+       Atomics.wait(state, "step", 1)`,
+    ],
+  ])(
+    "%s",
+    async (_, database, body) => {
+      using dir = tempDir("threads-sqlite-busy", {
+        "main.js": `
+          import { Database } from "bun:sqlite";
+          import { Worker } from "node:worker_threads";
+          const file = import.meta.dir + "/busy.db", reader = new Database(file);
+          reader.run("create table t (n); begin; select * from t");
+          const worker = new Worker(new URL("./worker.js", import.meta.url), { workerData: file });
+          worker.on("message", () => worker.terminate());
+          worker.on("exit", () => {
+            reader.run("commit");
+            console.log(reader.query("select * from t").get() ?? "ok");
+            reader.close();
+          });`,
+        "worker.js": `
+          import { Database } from "bun:sqlite";
+          import { DatabaseSync } from "node:sqlite";
+          import { parentPort, workerData as file } from "node:worker_threads";
+          const shared = new Database(file), state = { step: 0 };
+          new Thread(() => {
+            let db = ${database}, onStart;
+            db.function("started", () => (onStart?.(), (state.step = 1)));
+            db.exec("pragma busy_timeout = 2000000000");
+            ${body};
+          });
+          while (!state.step) Bun.sleepSync(1);
+          ${ending === "terminate" ? "parentPort.postMessage(0)" : "process.exit()"};`,
+      });
+      expect(await run([bunExe(), "--useJSThreads", join(String(dir), "main.js")])).toEqual(passed);
+    },
+    60_000,
+  );
+});

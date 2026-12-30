@@ -808,8 +808,8 @@ OUTLINE JSC::JSString* find_or_copy(P s) {
   auto& all = *(BRIDGE.sent_copies = BRIDGE.sent_copies ?: new Bridge::SentCopies);
   u64 bytes = (u64)LEN(s) << IS_WIDE(s);
   auto is_kept = all.are_kept[hash_of_samples(DATA(s), bytes) % all.are_kept.size()];
-  // Some order of texts would defeat any count.
-  if (BRIDGE.until_pick < 0) BRIDGE.until_pick = STRESSING || program.inspects ? 0 : vm.random().getUint32() % (128 * PICKED_BYTES);
+  // Some order of texts would defeat any count. With little memory, there is no time to wait for chance.
+  if (BRIDGE.until_pick < 0) BRIDGE.until_pick = STRESSING || program.inspects || is_known_not_to_fit(2 * engine_size()) ? 0 : vm.random().getUint32() % (128 * PICKED_BYTES);
   else if (!is_kept && !all.misses_left) return nullptr;
   // Under stress, different texts often have the same.
   u64 hash = highway_xxhash3_64((u8*)DATA(s), bytes, all.seed) ^ all.salt, key = 1 + (STRESSING ? hash % 64 : hash / 2 + IS_WIDE(s));

@@ -84,8 +84,12 @@ describe.concurrent.skipIf(!hasTier)("a string that the engine keeps each time, 
     );
     test("or if they were made to have the same hash", () =>
       compare("same-hash.cjs", flags, [], { MOST_MEGABYTES: "700" }));
+    test("or, near a limit, if each only comes for a moment", () =>
+      compare("kept-in-bursts.cjs", flags, [], { BUN_STATIC_MEMORY_MB: "250", MOST_MEGABYTES: "350" }));
     test("does not make anything stay for each of the others", () =>
       compare("left-over.cjs", flags, ["repeated"], { MOST_MEGABYTES: "2.5" }));
+    test("nor does a near limit", () =>
+      compare("left-over.cjs", flags, ["once"], { BUN_STATIC_MEMORY_MB: "250", MOST_MEGABYTES: "2.5" }));
   });
 });
 

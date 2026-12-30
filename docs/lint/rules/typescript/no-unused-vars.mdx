@@ -171,3 +171,5 @@ With an oxlint config, the rule follows oxlint where the two differ:
 - Without an options object, variables and parameters that start with `_` are ignored.
 - A value that's only used through `typeof` in a type counts as used, unless `reportVarsOnlyUsedAsTypes` is `true`.
 - `fix` replaces `enableAutofixRemoval`. It's `{ "imports": ..., "variables": ... }`, and each is `"off"`, `"suggestion"` (default), `"fix"`, or `"safe-fix"`.
+
+Without an oxlint config, `bunfig.toml` rejects `reportVarsOnlyUsedAsTypes` and `fix`, and a value that's only used through `typeof` in a type counts as unused.

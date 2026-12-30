@@ -1807,6 +1807,117 @@ files = "scripts/*"
   );
 });
 
+// Without a config file, a rule's options are checked against ESLint's schema, which doesn't have these.
+describe.concurrent("a rule option that only an oxlint config has", () => {
+  const source = { "a.js": "export {};\n" };
+  const unusedVars = `"args", "argsIgnorePattern", "caughtErrors", "caughtErrorsIgnorePattern", "destructuredArrayIgnorePattern", "enableAutofixRemoval", "ignoreClassWithStaticInitBlock", "ignoreRestSiblings", "ignoreUsingDeclarations", "reportUsedIgnorePattern", "vars", or "varsIgnorePattern"`;
+  const idLength = `"min", "max", "exceptions", "exceptionPatterns", or "properties"`;
+  /** The whole error for `option`, without the code frame. `keys` are the options that the rule does accept. */
+  const said = (rule: string, option: string, keys: string) =>
+    `error: Unknown option "${option}" for ${rule}\n  "${option}" is an oxlint option\n  This run uses Bun's defaults.\n  Expected ${keys}`;
+
+  // A line in `[lint.rules]`, the column the caret points at, the option, and the options in the "Expected" line.
+  const cases: [line: string, column: number, option: string, keys: string][] = [
+    // Every name of the rule.
+    ...[
+      "no-unused-vars",
+      "eslint/no-unused-vars",
+      "typescript/no-unused-vars",
+      "@typescript-eslint/no-unused-vars",
+    ].map((rule): [string, number, string, string] => [
+      `"${rule}" = ["error", { reportVarsOnlyUsedAsTypes = true }]`,
+      rule.length + 18,
+      "reportVarsOnlyUsedAsTypes",
+      unusedVars,
+    ]),
+    [
+      `"no-unused-vars" = ["error", { reportVarsOnlyUsedAsTypes = false }]`,
+      32,
+      "reportVarsOnlyUsedAsTypes",
+      unusedVars,
+    ],
+    [`"no-unused-vars" = ["error", { fix = { imports = "off" } }]`, 32, "fix", unusedVars],
+    [
+      `"import/no-cycle" = ["error", { ignoreTypes = true }]`,
+      33,
+      "ignoreTypes",
+      `"commonjs", "amd", "esmodule", "ignore", "maxDepth", "ignoreExternal", "allowUnsafeDynamicCyclicDependency", or "disableScc"`,
+    ],
+    [`"id-length" = ["error", { checkGeneric = false }]`, 27, "checkGeneric", idLength],
+    [
+      `"no-inner-declarations" = ["error", "functions", { namespaces = "allow" }]`,
+      52,
+      "namespaces",
+      `"blockScopedFunctions"`,
+    ],
+    [
+      `"no-underscore-dangle" = ["error", { allowInUsingDeclarations = true }]`,
+      38,
+      "allowInUsingDeclarations",
+      `"allow", "allowAfterThis", "allowAfterSuper", "allowAfterThisConstructor", "enforceInMethodNames", "allowFunctionParams", "enforceInClassFields", "allowInArrayDestructuring", or "allowInObjectDestructuring"`,
+    ],
+    [
+      `"react/jsx-no-literals" = ["error", { restrictedAttributes = ["alt"] }]`,
+      39,
+      "restrictedAttributes",
+      `"elementOverrides", "noStrings", "allowedStrings", "ignoreProps", or "noAttributeStrings"`,
+    ],
+  ];
+
+  test.each(cases)("%s is rejected as an oxlint option", async (line, column, option, keys) => {
+    const rule = line.slice(1, line.indexOf('"', 1));
+    const { stdout, stderr, exitCode } = await lint({ ...source, "bunfig.toml": `[lint.rules]\n${line}\n` }, []);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: `2 | ${line}\n${" ".repeat(column + 3)}^\n${said(rule, option, keys)}\n    at bunfig.toml:2:${column}`,
+      exitCode: 2,
+    });
+  });
+
+  test("--rule and [[lint.overrides]] say the same", async () => {
+    const error = said("id-length", "checkGeneric", idLength);
+    const override = `rules = { "id-length" = ["error", { checkGeneric = false }] }`;
+    const [flag, overrides] = await Promise.all([
+      lint(source, ["--rule", `id-length: [error, { checkGeneric: false }]`]),
+      lint({ ...source, "bunfig.toml": `[[lint.overrides]]\nfiles = ["*.ts"]\n${override}\n` }, []),
+    ]);
+    expect(flag).toMatchObject({ stdout: "", stderr: error, exitCode: 2 });
+    expect(overrides).toMatchObject({
+      stdout: "",
+      stderr: `3 | ${override}\n${" ".repeat(40)}^\n${error}\n    at bunfig.toml:3:37`,
+      exitCode: 2,
+    });
+  });
+
+  // The same name somewhere else in the options or for another rule, and a misspelled option.
+  test.each([
+    [`"no-unused-vars" = ["error", { enableAutofixRemoval = { fix = true } }]`, `"fix"`, `Expected "imports"`],
+    [`"id-length" = ["error", { ignoreTypes = true }]`, `"ignoreTypes"`, `Expected ${idLength}`],
+    [`"import/no-duplicates" = ["error", { preferInline = true }]`, `"preferInline"`, `Did you mean "prefer-inline"?`],
+  ])("%s isn't called an oxlint option", async (line, option, hint) => {
+    const rule = line.slice(1, line.indexOf('"', 1));
+    const { stderr, exitCode } = await lint({ ...source, "bunfig.toml": `[lint.rules]\n${line}\n` }, []);
+    expect(stderr).toContain(`^\nerror: Unknown option ${option} for ${rule}\n  ${hint}\n    at bunfig.toml:2:`);
+    expect(exitCode).toBe(2);
+  });
+
+  test("with an oxlint config, the option is accepted and the rule uses it", async () => {
+    const files = {
+      "a.ts": "const shape = { value: 1 };\nexport type Shape = typeof shape;\n",
+      ".oxlintrc.json": "{}",
+    };
+    const run = async (value: boolean) => {
+      const rules = `[lint.rules]\n"@typescript-eslint/no-unused-vars" = ["error", { reportVarsOnlyUsedAsTypes = ${value} }]\n`;
+      const { stdout, stderr, exitCode } = await lint({ ...files, "bunfig.toml": rules }, []);
+      return { reports: stdout.includes("Variable is declared but only used as a type."), stderr, exitCode };
+    };
+    expect(await Promise.all([run(true), run(false)])).toEqual([
+      { reports: true, stderr: expect.not.stringContaining("error:"), exitCode: 1 },
+      { reports: false, stderr: expect.not.stringContaining("error:"), exitCode: 0 },
+    ]);
+  });
+});
+
 // Which rules are on and whether type information is available are decided separately.
 describe.concurrent("type information without a config file", () => {
   const files = {

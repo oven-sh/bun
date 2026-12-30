@@ -12,6 +12,7 @@ export const structuredClone = b.fn({
 const external = { ...js, feature: "ExternalSerializedValues" } as const;
 export const serialize = b.fn({ args: { value: b.any, options: b.any }, ...external });
 export const deserialize = b.fn({ args: { bytes: b.any }, ...external, capability: "heap" });
+export const findUint8Arrays = b.fn({ args: { value: b.any }, ...js, returns: b.jsArray.nullable });
 
 export const CloneContext = b.enumeration({
   Default: "default",

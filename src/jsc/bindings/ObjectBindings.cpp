@@ -344,6 +344,15 @@ extern "C" EncodedJSValue JSC__JSObject__getOwnPropertyByImpl(JSObject* object, 
     return getOwnProperty(object, globalObject, Identifier::fromString(globalObject->vm(), String(name)));
 }
 
+extern "C" EncodedJSValue JSC__JSObject__getOwnDataByImpl(JSObject* object, JSGlobalObject* globalObject, StringImpl& name)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    PropertyDescriptor descriptor;
+    bool found = object->getOwnPropertyDescriptor(globalObject, Identifier::fromString(globalObject->vm(), String(name)), descriptor);
+    RETURN_IF_EXCEPTION(scope, {});
+    return found && descriptor.isDataDescriptor() ? JSValue::encode(descriptor.value()) : encodedJSValue();
+}
+
 static EncodedJSValue getProperty(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

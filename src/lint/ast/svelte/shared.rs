@@ -9,6 +9,7 @@
 use crate::ast::File;
 use crate::linter::LintMessage;
 use crate::regex::{Regex, offset_of_utf16_index, utf16_index};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -304,7 +305,7 @@ impl CommentDirectives {
         if self.report_unused {
             // An enable directive is used if a disable directive before it is in effect.
             let mut all: Vec<&Block> = self.blocks.iter().flat_map(|it| &it.1).collect();
-            all.sort_by(|a, b| compare(b.loc, a.loc));
+            all.shared_sort_by(|a, b| compare(b.loc, a.loc));
             let mut enables: Vec<&Block> = Vec::new();
             for block in all {
                 match (block.kind, block.rules.target()) {
@@ -333,7 +334,7 @@ impl CommentDirectives {
         let blocks: Vec<Vec<&Block>> = (self.blocks.iter())
             .map(|(_, list)| {
                 let mut list: Vec<&Block> = list.iter().collect();
-                list.sort_by(|a, b| compare(b.loc, a.loc));
+                list.shared_sort_by(|a, b| compare(b.loc, a.loc));
                 list
             })
             .collect();

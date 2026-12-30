@@ -12,6 +12,7 @@ use crate::language::Parser;
 use crate::span::Span;
 use crate::tokens::{TokenKind, Tokens};
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -119,7 +120,7 @@ fn write_component<'a>(
     let mut names: Vec<u32> = (file.svelte_nodes_of(SvelteTag::MemberExpressionName))
         .filter_map(|it| Some(it.child(Role::Property)?.span().start))
         .collect();
-    names.sort_unstable();
+    names.sort_numbers();
     // The starts of directive names: `on:click|once`, `style:color`. The nodes are in text order.
     let directives: Vec<u32> = (file.svelte_nodes_of(SvelteTag::DirectiveKey))
         .map(|it| it.span().start)
@@ -148,7 +149,7 @@ fn write_component<'a>(
         })
         .map(|(_, span, _)| span)
         .collect();
-    copied.sort_unstable_by_key(|it| it.start);
+    copied.sort_by_number(|it| it.start);
     // One piece of code can contain another.
     copied.dedup_by(|next, it| {
         let is_in = next.start < it.end;

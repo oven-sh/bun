@@ -1645,7 +1645,7 @@ impl References {
                 | Adjustment::MarkUsed { .. } => None,
             })
             .collect();
-        hidden.sort_unstable();
+        hidden.sort_numbers();
         if !hidden.is_empty() {
             hide(
                 &all,

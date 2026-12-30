@@ -39,6 +39,7 @@ use crate::semantic::{
 use crate::span::Span;
 use bun_sema::atom::Atom;
 use bun_sema::bind::ScopeId;
+use bun_sort::{SharedSort, SortByNumber};
 use rustc_hash::FxHashMap;
 
 const NONE: u32 = u32::MAX;
@@ -454,7 +455,7 @@ impl ComponentVariables {
                 _ => None,
             })
             .collect();
-        hidden.sort_unstable();
+        hidden.sort_numbers();
         it.program_reference = vec![NONE; file.references().len()];
         let mut class_variables: Vec<(Packed, u32)> = Vec::new();
         for (variable, at) in it.variables.iter().zip(0..) {
@@ -565,7 +566,7 @@ impl ComponentVariables {
             ));
         }
         // Sorted by each assignment's start, and an assignment's variables by where they're first assigned.
-        it.computed.sort_by_key(|it| it.0);
+        it.computed.sort_by_number(|it| it.0);
 
         // Each reference's position in svelte-eslint-parser's script: in the scripts, the order in which the scope
         // manager creates the program's references.
@@ -599,7 +600,7 @@ impl ComponentVariables {
             }
         }
         let place_of = |id: u32| places.get(id as usize).copied().unwrap_or_default();
-        listed.sort_by_key(|&id| place_of(id));
+        listed.shared_sort_by_key(|&id| place_of(id));
         for id in listed {
             let variable = it
                 .references
@@ -614,7 +615,7 @@ impl ComponentVariables {
             let references = &it.references;
             variable
                 .references
-                .sort_by_key(|&id| references.get(id as usize).map_or(0, |it| it.key));
+                .sort_by_number(|&id| references.get(id as usize).map_or(0, |it| it.key));
         }
 
         // `analyzeStoreScope`: the references of `$x` and, where `x` is only written through them, a read of `x`.
@@ -623,7 +624,7 @@ impl ComponentVariables {
             .map(|(data, id)| (data.variable, id))
             .collect();
         // Sorted by where each `$x` leaves `through`: svelte-eslint-parser's script order.
-        stores.sort_by_key(|&(variable, id)| (variable, place_of(id)));
+        stores.shared_sort_by_key(|&(variable, id)| (variable, place_of(id)));
         for group in stores.chunk_by(|a, b| a.0 == b.0) {
             let variable = group.first().map_or(NONE, |it| it.0) as usize;
             let ids: Vec<u32> = group.iter().map(|it| it.1).collect();
@@ -1232,7 +1233,7 @@ impl<'a> File<'a> {
             .filter(|it| it.1 == packed)
             .map(|it| it.2)
             .collect();
-        found.sort_unstable();
+        found.sort_numbers();
         found.into_iter().map(move |id| SvelteVariable {
             file: self,
             of: Of::Local(id),

@@ -21,6 +21,7 @@ use crate::ast::svelte::{
 use crate::ast::{File, Node, StmtKind};
 use crate::span::{Domain, Span};
 use bun_core::strings;
+use bun_sort::SortByNumber;
 
 /// A component node's `type`.
 pub(super) fn svelte_type(tag: SvelteTag) -> NodeType {
@@ -412,7 +413,7 @@ fn left_out_texts<'a>(file: &'a File<'a>, component: &Component) -> Vec<u32> {
             }
         }
     }
-    out.sort_unstable();
+    out.sort_numbers();
     out
 }
 

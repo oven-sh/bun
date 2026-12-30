@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::bind::{Decl, MemberOwner};
+use bun_sort::SortByNumber;
 
 /// A step in [`Checker::names_in_insertion_order`]'s walk.
 enum Step {
@@ -34,7 +35,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(crate) fn insertion_order_of_props(&mut self, ty: TypeId, props: &[Prop]) -> Vec<usize> {
         let rank = rank_of(&self.names_in_insertion_order(ty));
         let mut order: Vec<usize> = (0..props.len()).collect();
-        order.sort_by_key(|&i| rank.get(&props[i].name).copied().unwrap_or(usize::MAX));
+        order.sort_by_number(|&i| rank.get(&props[i].name).copied().unwrap_or(usize::MAX));
         order
     }
 
@@ -187,7 +188,7 @@ impl<'p, 's> Checker<'p, 's> {
         let order: Vec<Atom> = order.collect();
         let rank = rank_of(&order);
         let mut names = self.names_as_resolved(ty);
-        names.sort_by_key(|name| rank.get(name).copied().unwrap_or(usize::MAX));
+        names.sort_by_number(|name| rank.get(name).copied().unwrap_or(usize::MAX));
         names
     }
 
@@ -219,7 +220,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => {}
             }
         }
-        own.sort_by_key(|it| it.0);
+        own.sort_by_number(|it| it.0);
         own.into_iter().map(|it| it.1).collect()
     }
 
@@ -281,7 +282,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             keyed.push((at.unwrap_or(usize::MAX), prop.name));
         }
-        keyed.sort_by_key(|it| it.0);
+        keyed.sort_by_number(|it| it.0);
         keyed.into_iter().map(|it| it.1).collect()
     }
 }

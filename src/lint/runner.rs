@@ -14,7 +14,7 @@ use crate::span::{Domain, Span, Spanned};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, kind_counts};
 use bun_sema::hir;
-use bun_sort::SortByNumber;
+use bun_sort::{SharedSort, SortByNumber};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell};
@@ -1715,7 +1715,7 @@ pub(crate) fn sorted<'a>(
             }
             Some((Order::of(visit, u64::from(it.rule)), packed_index as u32))
         }));
-        same_start.sort();
+        same_start.shared_sort();
         for (packed_index, sorted) in tied.iter_mut().zip(&same_start) {
             *packed_index = u64::from(sorted.1);
         }

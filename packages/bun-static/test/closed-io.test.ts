@@ -49,6 +49,15 @@ describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does
     });
   });
 
+  test.each(["parts", "closed,parts", "inference"])("a detached view is not just empty, without %s", async without => {
+    using directory = tempDir("bun-static-closed-io", {});
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(String(directory), "main")];
+    const built = await run([bunExe(), cli, source("detached.js"), "-o", output, "--without", without]);
+    if (without === "parts") expect(built.stdout + built.stderr).not.toContain("objects are dynamic");
+    expect(built).toMatchObject({ exitCode: 0 });
+    await compare("detached.js", output);
+  });
+
   test("a handle stays while its id is under way", async () => {
     using directory = tempDir("bun-static-closed-io", {});
     const output = join(String(directory), "main");

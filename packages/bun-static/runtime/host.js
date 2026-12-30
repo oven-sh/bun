@@ -417,7 +417,7 @@ function readBody(request, reader, convert) {
 /** An array of its own class, since the engine may have changed any other gift. */
 function takeBody(x) {
   // The bytes have stayed in the engine if there is no room for them twice.
-  const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, 1) >>> 0 : 0;
+  const size = $is(x, "host") ? $c_host_view_size(idOf(x) | 0, 0) >>> 0 : 0;
   if (size > HUGE) needRoomForBytes(size);
   const bytes = $typed("Uint8Array", size);
   if ($is(x, "host")) $c_host_view_move(idOf(x) | 0, bytes);

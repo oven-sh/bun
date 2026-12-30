@@ -44,6 +44,7 @@ use bun_resolve_builtins::Module as HardcodedModule;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
+use bun_standalone_graph::{NativeLibrarySet, native_libs};
 
 use crate::api::SSLContextCache::SSLContextCache;
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
@@ -4456,6 +4457,10 @@ pub(crate) fn resolve_embedded_file(
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
         return Ok(Some(bun_paths::Path::from(&path)));
     }
+    // An executable that records its libraries (`NativeLibrarySet`) has them written together, where they find each other.
+    if let Some(path) = write_native_library_set(input_path) {
+        return Ok(Some(bun_paths::Path::from(&path)));
+    }
     let graph = bun_standalone_graph::Graph::get_ref();
     let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
         return Ok(None);
@@ -4781,20 +4786,9 @@ fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
     bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
-/// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
-fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
-    let graph = bun_standalone_graph::Graph::get_ref()?;
-    let addon = graph.find_library(addon_path)?;
-    let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
-    if files.is_empty() {
-        return None;
-    }
-    let mut hash = bun_wyhash::hash(addon.contents());
-    for (path, contents) in &files {
-        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
-    }
-    files.push((addon.name, addon.contents()));
-
+/// Writes `files` (`(path, contents)`) under a private folder of the temporary folder, named by `hash`, and returns the folder.
+/// A file that is already there whole is left alone. A path is written under the folder as it is, without a drive letter.
+fn write_files_in_private_folder(hash: u64, files: &[(&[u8], &[u8])]) -> Option<Vec<u8>> {
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
     let tmpdir = Fs::RealFS::tmpdir_path();
@@ -4811,16 +4805,8 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
         .into_iter()
         .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
-    let written_path = |path: &[u8]| {
-        let mut written = bun_paths::Path::from(&folder);
-        match cfg!(windows) {
-            true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
-            false => written.push(path),
-        }
-        written
-    };
     for (path, contents) in files {
-        let to = written_path(path);
+        let to = path_in_folder(&folder, path);
         let is_written = || {
             bun_sys::lstat(&to).is_ok_and(|it| {
                 bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == contents.len()
@@ -4847,7 +4833,68 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(written_path(addon.name).to_vec())
+    Some(folder)
+}
+
+fn path_in_folder(folder: &[u8], path: &[u8]) -> bun_paths::Path {
+    let mut written = bun_paths::Path::from(folder);
+    match cfg!(windows) {
+        true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
+        false => written.push(path),
+    }
+    written
+}
+
+/// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
+fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    let addon = graph.find_library(addon_path)?;
+    let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
+    if files.is_empty() {
+        return None;
+    }
+    let mut hash = bun_wyhash::hash(addon.contents());
+    for (path, contents) in &files {
+        hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
+    }
+    files.push((addon.name, addon.contents()));
+    let folder = write_files_in_private_folder(hash, &files)?;
+    Some(path_in_folder(&folder, addon.name).to_vec())
+}
+
+/// An executable that does not keep the paths of its sources has its shared libraries flattened or hoisted, so an addon would
+/// not find a library beside it. The build records them (`NativeLibrarySet`): all of them are written once to one folder in the
+/// layout they were found in, and the path of `addon_path` in it is returned. `None` when `addon_path` is not one of them.
+fn write_native_library_set(addon_path: &[u8]) -> Option<Vec<u8>> {
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    let set = &graph.native_library_set;
+    let files = graph.files.values();
+    let target = set.member(graph.find_index(graph.find_library(addon_path)?.name)?)?;
+    // The bundler hoists a required `.node` to `[name]-[hash].node`: the copy in the layout is the one to load.
+    let target = &files[match target.alias_index {
+        NativeLibrarySet::NO_ALIAS => target.file_index,
+        alias => alias,
+    } as usize];
+
+    let relative = |file: &bun_standalone_graph::File, buf: &mut [u8]| {
+        native_libs::mirror_relative_path(file.name, buf).map(<[u8]>::to_vec)
+    };
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let paths: Vec<Vec<u8>> = set
+        .members
+        .iter()
+        .filter(|member| member.alias_index == NativeLibrarySet::NO_ALIAS)
+        .map(|member| relative(&files[member.file_index as usize], &mut buf[..]))
+        .collect::<Option<_>>()?;
+    let in_set: Vec<(&[u8], &[u8])> = set
+        .members
+        .iter()
+        .filter(|member| member.alias_index == NativeLibrarySet::NO_ALIAS)
+        .zip(&paths)
+        .map(|(member, path)| (&path[..], files[member.file_index as usize].contents()))
+        .collect();
+    let folder = write_files_in_private_folder(set.set_hash, &in_set)?;
+    Some(path_in_folder(&folder, &relative(target, &mut buf[..])?).to_vec())
 }
 
 /// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.

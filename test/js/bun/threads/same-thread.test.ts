@@ -250,6 +250,27 @@ describe("a deadlock of a Thread's join()", () => {
   });
 });
 
+// The Thread blocks while its function is compiled. Code that is ready, but that it cannot install, refers to the target of the registry.
+// How long the function runs decides whether the Thread gets to install the code before it blocks.
+test.concurrent.each([10_000, 20_000, 40_000])(
+  "a FinalizationRegistry that optimized code of a blocked Thread holds up is no deadlock, after %d turns",
+  async turns => {
+    const source = `
+      const { promise, resolve } = Promise.withResolvers();
+      globalThis.registry = new FinalizationRegistry(resolve);
+      function work() {
+        const list = Array.from({ length: ${turns} }, () => ({ n: 0 }));
+        const add = () => { for (let i = 0; i < list.length; i++) list[i].n++; };
+        add();
+        registry.register(list);
+      }
+      const waits = () => new Thread(async () => (await promise, "ok")).join();
+      const thread = new Thread(() => (work(), waits()));
+      console.log(await thread.asyncJoin());`;
+    expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+  },
+);
+
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(
   "the failure that has led to a deadlock is printed first, after %s",
   async main => {

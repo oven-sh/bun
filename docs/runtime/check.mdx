@@ -642,7 +642,16 @@ note: Stopped before type checking 2 files. Fix the errors above to see the rest
 Found 1 error in 1 file, checked 0 files [14.00ms]
 ```
 
-A syntax error, an invalid compiler option, or a missing global type stops `bun check` before it checks any types, like `tsc`. The errors it prints are not all of the errors in your project. Fix them and run `bun check` again.
+These errors stop `bun check` before it checks any types, like `tsc`:
+
+- a syntax error in a source file
+- a missing global type, or a package in `types` that is not installed
+- a compiler option that TypeScript removed, such as `baseUrl`
+- compiler options that do not work together, such as `isolatedDeclarations` without `declaration`
+
+The errors it prints are not all of the errors in your project. Fix them and run `bun check` again.
+
+An unknown compiler option, or a value that an option does not accept, does not stop `bun check`. It reports that error (TS5023, TS5024, or TS6046) together with the type errors, like `tsc`.
 
 With [project references](#monorepos), each project stops on its own, and the other projects are still checked.
 
@@ -795,7 +804,7 @@ These differences are intentional:
 - **A project on a network share is checked.** `tsc` reports TS5116 for every network path, so it refuses each file of a project in `\\server\share`. `bun check` checks that project. It may only name paths on `\\server`, and a path on any other server is still TS5116.
 - **The `lib.*.d.ts` files are built in.** An error or a declaration in one of them has a path such as `bundled:///libs/lib.dom.d.ts`, which is not a file on your disk.
 - **A note tells you when dependencies are missing.** If an import fails because a package in `package.json` is not installed, `bun check` adds a line that names the `package.json` and says how to run `bun install` for it.
-- **A note tells you when type checking did not run.** If a syntax error or an invalid option stops the check, `bun check` adds a line that says [how many files it did not check](#stopped-before-type-checking). It also says so if `noCheck` is on.
+- **A note tells you when type checking did not run.** If an error stops the check before it checks any types, `bun check` adds a line that says [how many files it did not check](#stopped-before-type-checking). It also says so if `noCheck` is on.
 - **Language service plugins do not load.** `bun check` ignores the `plugins` compiler option.
 - **Some informational options have no effect.** `listFiles`, `listFilesOnly`, `explainFiles`, and `traceResolution` work. Others, such as `diagnostics`, do nothing.
 

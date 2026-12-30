@@ -38,7 +38,7 @@ import { setTimeout as setTimeoutPromise } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { heldTooMuchTogether } from "../test/aot/harness/killed-for-memory.ts";
-import { ownTemporaryFolder } from "../test/aot/harness/temporary-folders.ts";
+import { ownTemporaryFolder, removeOwnFolders } from "../test/aot/harness/temporary-folders.ts";
 import { startsToolsOfTheEngine } from "../test/aot/harness/tests-that-start-tools-of-the-engine.ts";
 import { prestartMap as dockerPrestartMap } from "../test/docker/prestart-map.mjs";
 import {
@@ -97,7 +97,7 @@ async function unzip(
   output?: string,
   members: { only?: string[]; without?: string[] } = {},
 ): Promise<string> {
-  const destination = output || mkdtempSync(join(tmpdir(), "unzip-"));
+  const destination = output || ownTemporaryFolder(mkdtempSync(join(tmpdir(), "unzip-")));
   const { only = [], without = [] } = members;
   if (isWindows) {
     // The tar of Windows reads a zip, several times as fast as Expand-Archive.
@@ -371,6 +371,7 @@ const aotTestsThatAskTheSystem = [
   "aot/the-folder-of-a-program-has-a-short-name",
   "aot/diagnostics-end-in-lf",
   "aot/absolute-path-missing-at-build",
+  "aot/harness/temporary-folders",
   // Native code: addons, sockets, the engine's own tests.
   "aot/native-addons",
   "aot/napi-addon",
@@ -4037,6 +4038,15 @@ function onExit(signal: NodeJS.Signals): void {
   });
 }
 
+/** A job that is canceled ends in onExit(), with the folders of the files under way still there. */
+function removeTemporaryFoldersAtExit(): void {
+  const { removed, left } = removeOwnFolders();
+  if (removed.length) {
+    console.log(`Removed ${removed.length} temporary folder${removed.length === 1 ? "" : "s"}: ${removed.join(" ")}`);
+  }
+  for (const [folder, error] of left) console.warn(`Could not remove the temporary folder ${folder}:`, error);
+}
+
 let getBuildkiteAnalyticsToken = () => {
   let token = getSecret("TEST_REPORTING_API", { required: true });
   getBuildkiteAnalyticsToken = () => token;
@@ -4348,6 +4358,7 @@ async function main(): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => onExit(signal));
   }
+  process.on("exit", removeTemporaryFoldersAtExit);
 
   let doRunTests = true;
   if (isCI) {

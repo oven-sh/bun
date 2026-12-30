@@ -28,6 +28,7 @@ export const capabilities = [
   "canary build",
   "bun test runs files in name order",
   "non-root user",
+  "Node.js 24.2 or newer",
 ] as const;
 export type Capability = (typeof capabilities)[number];
 
@@ -82,6 +83,20 @@ declare("python3", () => (Bun.which("python3") ? undefined : "python3 is not in 
 declare("non-root user", () =>
   process.getuid?.() === 0 ? "the tests run as root, which can open any file, so permission errors can't be tested" : undefined,
 );
+// scripts/agent.ts asks as much of the Node.js that runs it, and scripts/runner.node.ts imports it. Where PATH has no `node`, `bun run`
+// puts one there that is Bun: it reads BUN_OPTIONS, which a test means for the Bun that its Node.js starts.
+declare("Node.js 24.2 or newer", () => {
+  const node = Bun.which("node");
+  if (!node) return "node is not in PATH";
+  const whatItIs = "process.versions.bun ? 'Bun' : process.versions.node";
+  let answer: string;
+  try {
+    answer = Bun.spawnSync([node, "-p", whatItIs], { stderr: "ignore" }).stdout.toString().trim();
+  } catch (error) {
+    return `${node} does not start: ${error}`;
+  }
+  return Bun.semver.satisfies(answer, ">=24.2.0") ? undefined : `${node} says that it is "${answer}"`;
+});
 declare("canary build", () =>
   Bun.spawnSync([bunExe(), "--revision"]).stdout.toString().includes("-canary")
     ? undefined

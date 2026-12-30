@@ -68,6 +68,9 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
 }));
 
 const loadedModulesByPath: Readonly<Record<b.BuiltinPath, readonly b.ModuleLoadSpec[]>> = {
+  // The library makes it, which the sharing analysis only tells from a load (Flow::isMadeByLibrary).
+  // This module is a stand-in that is never loaded for it: it is small, and to evaluate it has no effect.
+  "Bun.$": evaluates("internal/validate_function"),
   "node:fs/promises": evaluates("internal/fifo"),
   "node:repl": standardStreamModules,
   "node:worker_threads": evaluates("internal/worker/stdio"),

@@ -279,17 +279,30 @@ const EXPRESSION: u32 = 2;
 const TYPE_ANNOTATION: u32 = 3;
 const NAME_AND_ARGUMENTS: u32 = 4;
 
+/// Each type's name and number.
+fn numbered_types() -> impl Iterator<Item = (&'static [u8], u32)> {
+    (0..)
+        .zip(NodeType::ALL)
+        .map(|(i, it)| (it.name().as_bytes(), i))
+}
+
+fn is_svelte(number: u32) -> bool {
+    NodeType::ALL
+        .get(number as usize)
+        .is_some_and(|it| crate::estree::is_svelte_type(*it))
+}
+
 /// The types in the order of `sourceCode.visitorKeys`, each with its number. eslint-visitor-keys sorts its types by
 /// name. typescript-eslint appends its own, sorted by name case-insensitively. Both still have two types that no parser
 /// produces anymore.
 ///
-/// With `with_svelte`, svelte-eslint-parser's types are included, which it adds after ESLint's, in its own order.
-fn visitor_key_order(layout: Layout, with_svelte: bool) -> Vec<(&'static [u8], u32)> {
-    let all = (NodeType::ALL.iter().enumerate()).map(|(i, it)| (it.name().as_bytes(), i as u32));
-    let (svelte, all): (Vec<_>, Vec<_>) =
-        all.partition(|(_, i)| crate::estree::is_svelte_type(NodeType::ALL[*i as usize]));
+/// svelte-eslint-parser's types aren't included. It adds them after ESLint's, which are as many as the second result says.
+fn visitor_key_order(layout: Layout) -> (Vec<(&'static [u8], u32)>, usize) {
+    let all = numbered_types().filter(|(_, it)| !is_svelte(*it)).collect();
     if layout == Layout::Oxlint {
-        return oxlint_visitor_key_order(all);
+        let order = oxlint_visitor_key_order(all);
+        let count = order.len();
+        return (order, count);
     }
     let (mut typescript, mut espree): (Vec<_>, Vec<_>) = all.into_iter().partition(|(name, _)| {
         name.starts_with(b"TS") || *name == b"AccessorProperty" || *name == b"Decorator"
@@ -297,14 +310,12 @@ fn visitor_key_order(layout: Layout, with_svelte: bool) -> Vec<(&'static [u8], u
     espree.push((b"ExperimentalRestProperty", u32::MAX - ARGUMENT));
     espree.push((b"ExperimentalSpreadProperty", u32::MAX - ARGUMENT));
     espree.shared_sort();
-    if with_svelte {
-        espree.extend(svelte);
-    }
+    let count = espree.len();
     if layout == Layout::TypeScript {
         sort::sort_by_cached_key(&mut typescript, |(name, _)| name.to_ascii_lowercase());
         espree.append(&mut typescript);
     }
-    espree
+    (espree, count)
 }
 
 /// oxlint puts the types without keys first, then the JavaScript, JSX and TypeScript types, each sorted by name. It
@@ -380,7 +391,13 @@ pub(super) fn write(out: &mut Vec<u8>) {
         .collect();
     for &node_type in NodeType::ALL {
         words.push(names.add(node_type.name().as_bytes()));
-        for (layout, exceptions) in Layout::ALL.into_iter().zip(&exceptions) {
+        let svelte = svelte_properties.get(node_type.name().as_bytes()).copied();
+        let distinct = match svelte {
+            Some(_) => 1,
+            None => Layout::ALL.len(),
+        };
+        let before = words.len();
+        for (layout, exceptions) in Layout::ALL.into_iter().zip(&exceptions).take(distinct) {
             let dialect = layout.dialect();
             let is_short = layout == Layout::OxlintJavaScript && ast::is_short(node_type);
             let (mut fields, mut hidden, mut shown) = (Vec::new(), Vec::new(), Vec::new());
@@ -405,7 +422,10 @@ pub(super) fn write(out: &mut Vec<u8>) {
                 hidden.push(Field::Computed.name().as_bytes());
             }
             let listed = exceptions.get(node_type.name().as_bytes()).copied();
-            let middle = fields_in_order(layout, listed, &fields, &hidden, &shown);
+            let middle = match svelte {
+                Some(_) => Vec::new(),
+                None => fields_in_order(layout, listed, &fields, &hidden, &shown),
+            };
             let outer_properties: (&[Property], &[Property]) = match layout {
                 Layout::Espree => (
                     &[
@@ -441,7 +461,6 @@ pub(super) fn write(out: &mut Vec<u8>) {
                     ],
                 ),
             };
-            let svelte = svelte_properties.get(node_type.name().as_bytes()).copied();
             let properties: Vec<Property> = match svelte {
                 Some(order) => strings::split(order, b",")
                     .map(|name| match name {
@@ -500,23 +519,32 @@ pub(super) fn write(out: &mut Vec<u8>) {
                 words.extend_from_slice(&[names.add(name), what]);
             }
         }
+        let written = before..words.len();
+        for _ in distinct..Layout::ALL.len() {
+            words.extend_from_within(written.clone());
+        }
     }
     words.extend(STRINGS.iter().map(|it| names.add(it.as_bytes())));
     let before = words.len();
-    let orders = [
-        (Layout::TypeScript, false),
-        (Layout::Espree, false),
-        (Layout::Oxlint, false),
-        (Layout::TypeScript, true),
-        (Layout::Espree, true),
-    ];
-    for (layout, with_svelte) in orders {
-        let order = visitor_key_order(layout, with_svelte);
+    let svelte: Vec<u32> = numbered_types()
+        .filter(|(_, it)| is_svelte(*it))
+        .flat_map(|(name, it)| [names.add(name), it])
+        .collect();
+    let mut with_svelte = Vec::new();
+    for layout in [Layout::TypeScript, Layout::Espree, Layout::Oxlint] {
+        let (order, count) = visitor_key_order(layout);
         words.push(order.len() as u32);
+        let start = words.len();
         for (name, node_type) in order {
             words.extend_from_slice(&[names.add(name), node_type]);
         }
+        if layout != Layout::Oxlint {
+            let (eslint, others) = words[start..].split_at(count * 2);
+            with_svelte.push(((words.len() - start + svelte.len()) / 2) as u32);
+            with_svelte.extend([eslint, &svelte, others].into_iter().flatten());
+        }
     }
+    words.append(&mut with_svelte);
     words[4] = (words.len() - before) as u32;
     words[2] = words.len() as u32;
     wire::words(out, &words);

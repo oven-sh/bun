@@ -35,7 +35,7 @@ export const badSchedules: Record<string, Schedule> = {
 export const hasLongTimeSlices = isWindows;
 
 // Windows Server gives 187 ms, except to the idle class. A thread that wakes up waits that long for each busy one on its core.
-function shortenTimeSlices(pid: number) {
+export function shortenTimeSlices(pid: number) {
   try {
     setPriority(pid, constants.priority.PRIORITY_LOW);
   } catch {

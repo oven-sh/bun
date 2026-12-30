@@ -4,7 +4,7 @@ use bun_jsc::{JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSV
 
 use super::expect_deferred::{Asked, Pass, Question};
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
-use super::{Expect, show};
+use super::{Expect, show, throw_shown};
 
 fn any_item(
     global: &JSGlobalObject,
@@ -71,7 +71,7 @@ fn throw_not_a_list(global: &JSGlobalObject) -> JsError {
 
 #[cold]
 fn throw_no_length(global: &JSGlobalObject, received: JSValue) -> JsError {
-    global.throw(format_args!("Received value does not have a length property: {}", show(global, received)))
+    throw_shown(global, format_args!("Received value does not have a length property: {}", show(global, received)))
 }
 
 #[cold]

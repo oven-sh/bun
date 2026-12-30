@@ -3,7 +3,7 @@
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSValue, JsResult};
 
-use super::Expect;
+use super::{Expect, throw_shown};
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
 
 macro_rules! predicates {
@@ -137,7 +137,7 @@ impl Expect {
         let m = this.begin(cx, "toBeInstanceOf", EXPECTED).count();
         let expected = expected.to_js();
         if !expected.is_constructor() {
-            return Err(m.global.throw(format_args!("Expected value must be a function: {}", m.show(expected))));
+            return Err(throw_shown(m.global, format_args!("Expected value must be a function: {}", m.show(expected))));
         }
         let received = m.received()?;
         if m.passes(received.is_instance_of(m.global, expected)?) {

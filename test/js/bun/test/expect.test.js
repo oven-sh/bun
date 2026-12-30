@@ -5736,6 +5736,114 @@ describe("expect()", () => {
     });
   });
 
+  describe("a value that throws while a matcher prints it", () => {
+    const thrown = new Error("thrown while printing");
+    let calls = 0;
+    const hostile = (/** @type {object} */ target = { a: 1 }) =>
+      Object.assign(target, {
+        [Symbol.for("nodejs.util.inspect.custom")]() {
+          calls++;
+          throw thrown;
+        },
+      });
+    // Jest 30.5.2 and Bun read the entries of a Map to print it. Vitest 5.1.0 calls neither method.
+    const mapWhoseEntriesThrow = () =>
+      new (class extends Map {
+        entries() {
+          throw thrown;
+        }
+        [Symbol.iterator]() {
+          throw thrown;
+        }
+      })([[1, 2]]);
+    const caught = async (/** @type {() => unknown} */ run) => {
+      try {
+        await run();
+      } catch (error) {
+        return error;
+      }
+      return "did not throw";
+    };
+
+    // Vitest 5.1.0 throws the method's error for these too. Jest 30.5.2 keeps its own message: its printer never calls the method.
+    test_skipIf(isJest).each([
+      ["toBeNull()", v => expect(v).toBeNull()],
+      ["toBe(1)", v => expect(v).toBe(1)],
+      ["toBe(value) on 1", v => expect(1).toBe(v)],
+      ["not.toBe(value)", v => expect(v).not.toBe(v)],
+      ["toBeNull() with a label", v => expect(v, "label").toBeNull()],
+      ["toContain(1) on [value]", v => expect([v]).toContain(1)],
+      ["toBeNull() on { k: value }", v => expect({ k: v }).toBeNull()],
+      ["resolves.toBeNull()", v => expect(Promise.resolve(v)).resolves.toBeNull()],
+      ["rejects.toBeNull()", v => expect(Promise.reject(v)).rejects.toBeNull()],
+    ])("a failing %s throws the error of an inspect method", async (_, run) => {
+      expect(await caught(() => run(hostile()))).toBe(thrown);
+    });
+
+    expect.extend({ _toReturnItsArgument: (_received, argument) => argument });
+
+    // The checks a matcher makes before it compares.
+    const checks = /** @type {[string, (v: any) => unknown][]} */ ([
+      ["toHaveLength(value) on [1]", v => expect([1]).toHaveLength(v)],
+      ["toMatch(/a/)", v => expect(v).toMatch(/a/)],
+      ["toMatch(value) on a string", v => expect("a").toMatch(v)],
+      ["toBeInstanceOf(value) on 1", v => expect(1).toBeInstanceOf(v)],
+      ["toHaveBeenCalled()", v => expect(v).toHaveBeenCalled()],
+      ["toHaveReturned()", v => expect(v).toHaveReturned()],
+      ["resolves.toBe(1)", v => expect(v).resolves.toBe(1)],
+      ["rejects.toBe(1)", v => expect(v).rejects.toBe(1)],
+      ["a custom matcher that returns the value", v => ANY(expect(1))._toReturnItsArgument(v)],
+    ]);
+
+    // Jest 30.5.2 throws the error of the Map at each of these.
+    test_skipIf(isVitest).each(checks)("%s throws the error of a Map whose entries() throws", async (_, run) => {
+      expect(await caught(() => run(mapWhoseEntriesThrow()))).toBe(thrown);
+    });
+
+    // Each prints the value once.
+    test_skipIf(!isBun).each([
+      ...checks,
+      ["toHaveLength(1)", v => expect(v).toHaveLength(1)],
+      ["not.toHaveLength(1) with a label", v => expect(v, "label").not.toHaveLength(1)],
+      ["rejects.toBe(1) on a promise that resolved", () => expect(hostile(Promise.resolve(1))).rejects.toBe(1)],
+      ["resolves.toBe(1) on a promise that rejected", () => expect(hostile(Promise.reject(1))).resolves.toBe(1)],
+      ["expect.assertions(value)", v => expect.assertions(v)],
+      [
+        "an asymmetric custom matcher that returns the value",
+        v => expect(1).toEqual(ANY(expect)._toReturnItsArgument(v)),
+      ],
+      [
+        "toHaveReturned() on a mock whose results hold the value",
+        v => {
+          const fn = mock(() => 1);
+          fn();
+          fn.mock.results.push(v);
+          expect(fn).toHaveReturned();
+        },
+      ],
+    ])("%s throws the error of an inspect method", async (_, run) => {
+      calls = 0;
+      expect(await caught(() => run(hostile()))).toBe(thrown);
+      expect(calls).toBe(1);
+    });
+
+    // Bun calls the inspect method of a class on its prototype object too, and Buffer's rejects that object.
+    test_skipIf(!isBun)("toMatch(/a/) on Buffer.prototype throws what toBeNull() throws there", async () => {
+      const codeOf = async (/** @type {() => unknown} */ run) => ANY(await caught(run)).code;
+      expect([
+        await codeOf(() => expect(Buffer.prototype).toBeNull()),
+        await codeOf(() => expect(Buffer.prototype).toMatch(/a/)),
+      ]).toEqual(["ERR_INVALID_THIS", "ERR_INVALID_THIS"]);
+    });
+
+    test("a matcher that passes does not print the value", () => {
+      calls = 0;
+      expect(hostile()).not.toBeNull();
+      expect(hostile()).toBeDefined();
+      expect(calls).toBe(0);
+    });
+  });
+
   test("expect.hasAssertions doesn't throw when valid", () => {
     expect.hasAssertions();
     expect("a").toEqual("a");

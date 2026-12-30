@@ -3,7 +3,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{BuiltinName, JSGlobalObject, JSValue, JsResult};
 
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
-use super::{Expect, ExpectAny, JSValueTestExt as _, Promise, Received};
+use super::{Expect, ExpectAny, JSValueTestExt as _, Promise, Received, throw_shown};
 use crate::generated_bindgen::expect::js_ExpectAny;
 
 /// What a message is compared with.
@@ -72,7 +72,7 @@ fn expected_argument(m: &Matcher<'_>, value: JSValue) -> JsResult<Option<JSValue
     } else if value.is_undefined() {
         Ok(None)
     } else {
-        Err(m.global.throw(format_args!("Expected value must be string or Error: {}", m.show(value))))
+        Err(throw_shown(m.global, format_args!("Expected value must be string or Error: {}", m.show(value))))
     }
 }
 

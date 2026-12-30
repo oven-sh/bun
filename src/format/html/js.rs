@@ -9,7 +9,7 @@ use crate::js::ast_nodes::node_as_ast_nodes;
 use crate::js::comments::{self, NO_COMMENTS};
 use crate::js::context::JsFormatContext;
 use crate::js::print::program::{FormatStatements, write_hashbang};
-use crate::js::sort_imports::{SortImports, sorted_text};
+use crate::js::sort_imports::{SortImports, Sorted, sorted_text};
 use crate::js::utils::tailwindcss::{Collapse, Texts, collapse_among, ends_in_template};
 use crate::options::{Code, Flavor, HtmlRoot, InHtml, JavaScriptParser, ParseJavaScript, Then};
 use crate::prelude::*;
@@ -108,6 +108,7 @@ pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> Forma
         mdx: None,
         sort_imports: None,
         jsdoc: None,
+        header_end: None,
         ..options.clone()
     }
 }
@@ -167,7 +168,7 @@ enum Attempt {
     /// It doesn't parse that way.
     ParseFailed,
     /// Nothing has been written. Parse this text instead.
-    Sorted(Vec<u8>),
+    Sorted(Sorted),
     /// The return value of `write`.
     Written(bool),
 }
@@ -226,7 +227,7 @@ pub(crate) fn with_file(
     };
     for path in paths {
         for &kind in kinds {
-            let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>| {
+            let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>, header_end| {
                 let mut result = Attempt::ParseFailed;
                 parse.call(path, code, kind, &mut |file| {
                     if file.has_parse_errors()
@@ -250,7 +251,11 @@ pub(crate) fn with_file(
                         result = Attempt::Sorted(sorted);
                         return;
                     }
-                    let context = JsFormatContext::new(file, options.clone(), comments);
+                    let options = FormatOptions {
+                        header_end,
+                        ..options.clone()
+                    };
+                    let context = JsFormatContext::new(file, options, comments);
                     let is_written = match file.comment_count() {
                         0 => f.write_embedded(context, file.text(), |f| write(file, f)),
                         // Prettier's `ensureAllCommentsPrinted`. It throws, so the code is left as written:
@@ -263,8 +268,8 @@ pub(crate) fn with_file(
                 });
                 result
             };
-            let result = match attempt(code, sorts_text.as_deref()) {
-                Attempt::Sorted(sorted) => attempt(&sorted, None),
+            let result = match attempt(code, sorts_text.as_deref(), None) {
+                Attempt::Sorted(sorted) => attempt(&sorted.text, None, sorted.header_end),
                 result => result,
             };
             if let Attempt::Written(is_written) = result {
@@ -282,7 +287,7 @@ pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) ->
         let mut sorted = None;
         parse.module(path, code, &mut |file| {
             if !file.has_parse_errors() {
-                sorted = Some(sorted_text(file, how));
+                sorted = Some(sorted_text(file, how).map(|it| it.text));
             }
         });
         if let Some(sorted) = sorted {

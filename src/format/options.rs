@@ -99,6 +99,11 @@ pub struct FormatOptions {
     pub debug_comments: DebugComments,
     /// The text is from [`crate::settled::Scratch::reduced`].
     pub is_reduced: bool,
+    /// Where the file's header ends in the text that's formatted: the comments that stay above the sorted imports
+    /// because of where they are. `None` if the comments above the text's first import say so, which they don't if
+    /// [`crate::sort_imports::sorted_text`] has removed the first import of the text it was given, or in a range of a
+    /// text. Embedded code is a text of its own and has `None`.
+    pub header_end: Option<u32>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

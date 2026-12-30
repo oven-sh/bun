@@ -1,16 +1,13 @@
 //! Sorts a run of imports while it's formatted.
 
 use super::super::compare::natord;
+use super::super::header::{end_about_the_file, end_of_header};
 use super::super::sort::stable_sort_by;
 use super::super::{How, SortImports};
 use super::options::{Modifier, Options, Selector, SortOrder};
 use crate::ir::element::{Interned, LineMode};
-use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
-use bun_core::strings;
-use bun_lint::fix::{is_file_level_comment, starts_license, starts_next_line_directive};
-use bun_lint::linter::is_flow_file;
 use std::sync::Arc;
 
 impl SortImports {
@@ -63,10 +60,16 @@ pub(crate) struct PrintedImport<'a> {
 }
 
 impl<'a> PrintedImport<'a> {
-    fn new(statement: Stmt<'a>, import: Import<'a>, f: &Formatter<'a>) -> Self {
+    /// `comments_from` returns the comments that start in a span.
+    fn new<C: Iterator<Item = Comment<'a>>>(
+        statement: Stmt<'a>,
+        import: Import<'a>,
+        file: &'a File<'a>,
+        comments_from: impl Fn(Span) -> C,
+    ) -> Self {
         let source = import.spec_span().unwrap_or_default();
         let mut printed = PrintedImport {
-            source: f.file().slice(source),
+            source: file.slice(source),
             is_side_effect: import.is_side_effect(),
             is_type_only: import.is_type_only(),
             has_default: import.default().is_some(),
@@ -74,7 +77,7 @@ impl<'a> PrintedImport<'a> {
             has_named: !import.named().is_empty(),
         };
         let before_source = Span::new(statement.span().start, source.start);
-        if f.comments().has_comment_in_span(before_source) {
+        if comments_from(before_source).next().is_some() {
             let keyword_end = statement.span().start + "import".len() as u32;
             // Without a `from`, everything counts as after it.
             let mut is_after_from = import.is_side_effect();
@@ -83,20 +86,16 @@ impl<'a> PrintedImport<'a> {
             } else {
                 import.clause_span().end
             };
-            let comment = f
-                .comments()
-                .comments_in_span(Span::before(position, source))
-                .iter()
-                .find(|comment| {
-                    is_after_from |= bun_core::strings::contains(
-                        f.file().slice(Span::before(position, comment.span())),
-                        b"from",
-                    );
-                    position = comment.span().end;
-                    is_after_from
-                });
+            let comment = comments_from(Span::before(position, source)).find(|comment| {
+                is_after_from |= bun_core::strings::contains(
+                    file.slice(Span::before(position, comment.span())),
+                    b"from",
+                );
+                position = comment.span().end;
+                is_after_from
+            });
             if let Some(comment) = comment {
-                let text = f.file().slice(comment.span());
+                let text = file.slice(comment.span());
                 printed.source = bun_core::strings::index_of_char_usize(text, b'\n')
                     .map_or(text, |end| text[..end].trim_ascii_end());
             }
@@ -104,9 +103,9 @@ impl<'a> PrintedImport<'a> {
                 .namespace_span()
                 .filter(|_| import.default().is_none());
             printed.has_default |= star.is_some_and(|star| {
-                !f.comments()
-                    .comments_in_span(Span::before(keyword_end, star))
-                    .is_empty()
+                comments_from(Span::before(keyword_end, star))
+                    .next()
+                    .is_some()
             });
         }
         printed
@@ -456,6 +455,75 @@ fn transform<'a>(
     out.pop();
 }
 
+/// True if sorting leaves the import at `first` in `file`'s body first among the imports that can move past it. Goes
+/// by the imports as they're written. `is_ignored` says whether the statement at an index is left as it's written.
+pub(in crate::js::sort_imports) fn stays_first<'a>(
+    file: &'a File<'a>,
+    first: usize,
+    options: &Options,
+    is_ignored: impl Fn(usize) -> bool,
+) -> bool {
+    let comments_from = |span: Span| {
+        let count = file.comment_count() as u32;
+        let (mut from, mut until) = (0, count);
+        while from < until {
+            let middle = from + (until - from) / 2;
+            match file.comment(middle).span().start < span.start {
+                true => from = middle + 1,
+                false => until = middle,
+            }
+        }
+        (from..count)
+            .map(|id| file.comment(id))
+            .take_while(move |it| it.span().start < span.end)
+    };
+    let line_of = |offset: u32| file.line_of(offset);
+    // `is_boundary` in `transform`, for what's between two imports.
+    let is_partitioned = |previous: Span, next: Span| {
+        let mut line = line_of(previous.end);
+        for comment in comments_from(previous.between(next)) {
+            let comment = comment.span();
+            let is_on_own_lines = line_of(comment.start) > line_of(previous.end)
+                && line_of(comment.end) < line_of(next.start);
+            if (options.partition_by_comment && is_on_own_lines)
+                || (options.partition_by_newline && line_of(comment.start) > line + 1)
+            {
+                return true;
+            }
+            line = line_of(comment.end);
+        }
+        options.partition_by_newline && line_of(next.start) > line + 1
+    };
+    let mut units: Vec<Unit<'a>> = Vec::new();
+    let mut previous: Option<Span> = None;
+    for (index, statement) in file.body().iter().enumerate().skip(first) {
+        let StmtKind::Import(import) = statement.kind() else {
+            break;
+        };
+        let printed = PrintedImport::new(statement, import, file, comments_from);
+        let partitions = options.partition_by_newline || options.partition_by_comment;
+        if is_ignored(index)
+            || (options.stops_at_side_effects && printed.is_side_effect)
+            || (partitions && previous.is_some_and(|it| is_partitioned(it, statement.span())))
+        {
+            break;
+        }
+        let source = source_path(printed.source);
+        let (group, kind) = classify(printed, source, options);
+        units.push(Unit {
+            leading: 0..0,
+            line: Line::Empty,
+            group,
+            source,
+            kind,
+        });
+        previous = Some(statement.span());
+    }
+    sorted_order(&units, options)
+        .first()
+        .is_none_or(|it| *it == 0)
+}
+
 /// A run of imports that are printed as they are. What's before the first one doesn't matter if that stays first.
 #[derive(Default)]
 pub(crate) struct UnchangedImports<'a> {
@@ -505,36 +573,6 @@ impl<'a> UnchangedImports<'a> {
         self.imports.clear();
         is_sorted
     }
-}
-
-/// Wraps [`is_file_level_comment`]. `// eslint-disable-next-line`, `// @ts-ignore` and `// @ts-expect-error` apply
-/// to the next statement, so they don't count.
-fn is_about_the_file(comment: Comment<'_>) -> bool {
-    let text = comment.text();
-    is_file_level_comment(text, comment.content())
-        // These pragmas decide how Prettier parses the file. It matches them loosely: `// @flow.` counts too.
-        || (strings::contains_char(text, b'@')
-            && (is_flow_file(text, b"") || has_pragma(text) || has_ignore_pragma(text)))
-}
-
-/// Returns how many of `comments`, those before the file's first import, stay above the imports: up to the last one that's
-/// about the file. A license that's written as `//` lines goes on up to the last of them.
-fn count_about_the_file<'a>(comments: CommentList<'a>, f: &Formatter<'a>) -> usize {
-    let mut count = 0;
-    let mut license_end = None;
-    for (index, comment) in comments.iter().enumerate() {
-        let line_of = |offset: u32| f.file().line_of(offset);
-        let continues_license = license_end
-            .is_some_and(|end| line_of(end) + 1 == line_of(comment.span().start))
-            && !starts_next_line_directive(comment.text());
-        let is_in_license =
-            comment.is_line() && (continues_license || starts_license(comment.content()));
-        license_end = is_in_license.then(|| comment.span().end);
-        if is_in_license || is_about_the_file(comment) {
-            count = index + 1;
-        }
-    }
-    count
 }
 
 /// Sorts the runs of imports in a list of statements. The caller that prints the list announces each thing it's about
@@ -653,12 +691,29 @@ impl<'a> ImportRun<'a> {
             return;
         }
         // In `// @ts-nocheck⏎import b from "b";⏎import a from "a";` oxfmt moves the comment along with `b`, and
-        // TypeScript no longer reads it there. Here it stays at the top, along with every comment above it. They're
-        // printed before the run starts.
+        // TypeScript no longer reads it there. Here it stays at the top, along with every comment above it. With
+        // `sortImports` from bunfig.toml so does the rest of the file's header. They're printed before the run starts.
         let mut comments = f.comments().of_node(statement.as_ast_nodes()).leading;
         if is_first_of_file {
-            let (about_the_file, others) = comments.split_at(count_about_the_file(comments, f));
-            write!(f, FormatLeadingComments::Comments(about_the_file));
+            let about_the_file = |from: u32| {
+                let comments = comments.iter().skip_while(|it| it.span().start < from);
+                end_about_the_file(comments, f.file(), &self.how)
+            };
+            let end = match self.how.keeps_comments_above_first_import() {
+                true => match f.options().header_end {
+                    // What's above this import isn't the file's header beyond there, so its text counts. It's another
+                    // import's, so a license in the header doesn't go on in it.
+                    Some(end) => end.max(about_the_file(end)),
+                    None => end_of_header(f.file()),
+                },
+                false => about_the_file(0),
+            };
+            let count = comments
+                .iter()
+                .take_while(|it| it.span().end <= end)
+                .count();
+            let (header, others) = comments.split_at(count);
+            write!(f, FormatLeadingComments::Comments(header));
             comments = others;
         }
         let slot = match runs.capture {
@@ -670,7 +725,13 @@ impl<'a> ImportRun<'a> {
                 slot
             }
         };
-        runs.imports.push(PrintedImport::new(statement, import, f));
+        let comments_from = |span: Span| f.comments().comments_in_span(span).iter();
+        runs.imports.push(PrintedImport::new(
+            statement,
+            import,
+            f.file(),
+            comments_from,
+        ));
         let mut line_start = f.elements().len();
 
         // One line at a time. What's left for the statement to print is its own line.

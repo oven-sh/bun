@@ -148,7 +148,7 @@ import { a, b, c } from "./util";
 - Each group is sorted by path, and the names in `{ }` are sorted too.
 - Two imports from the same module become one.
 - Side-effect imports like `import "./setup"` never move, and nothing moves past one.
-- A comment directly above an import moves with it. Above the first import, comments about the whole file stay at the top: `// @ts-nocheck`, `/// <reference ... />`, `/* eslint-disable */`, `// @flow`, `/** @jsxImportSource ... */`, a license.
+- A comment directly above an import moves with it. The comments above the first import are the file's header and stay at the top. Only a directive for the next line, like `// @ts-ignore` or `// eslint-disable-next-line`, moves with the first import.
 
 To pick your own groups, use a table. See [`format.sortImports`](/runtime/bunfig#format-sortimports).
 

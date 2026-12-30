@@ -8,6 +8,7 @@
 mod babel;
 mod compare;
 mod generator;
+mod header;
 mod ianvs;
 mod layout;
 mod native;
@@ -51,6 +52,12 @@ impl SortImports {
         matches!(self.how, How::Oxfmt(_))
     }
 
+    /// True if every comment above the file's first import stays there when that import moves, unless it's a directive
+    /// for the next line. oxfmt only knows a few comments that stay, by their text.
+    pub(crate) fn keeps_comments_above_first_import(&self) -> bool {
+        matches!(self.how, How::Native(_))
+    }
+
     /// True if nothing after the last import and the comments that follow it matters.
     pub(crate) fn only_looks_at_imports(&self) -> bool {
         !matches!(self.how, How::Organize(_))
@@ -75,14 +82,31 @@ impl SortImports {
     }
 }
 
+/// What [`sorted_text`] returns.
+pub struct Sorted {
+    pub text: Vec<u8>,
+    /// For [`FormatOptions::header_end`](crate::options::FormatOptions::header_end), if the comments above the first
+    /// import of `text` don't say where the header ends.
+    pub header_end: Option<u32>,
+}
+
+impl From<Vec<u8>> for Sorted {
+    fn from(text: Vec<u8>) -> Self {
+        Sorted {
+            text,
+            header_end: None,
+        }
+    }
+}
+
 /// `file`'s text with its imports sorted. It has to be parsed and formatted in place of `file`. Returns `None` if
 /// formatting `file` gives the same result.
-pub fn sorted_text<'a>(file: &'a File<'a>, how: &SortImports) -> Option<Vec<u8>> {
+pub fn sorted_text<'a>(file: &'a File<'a>, how: &SortImports) -> Option<Sorted> {
     if file.has_parse_errors() || matches!(how.how, How::Oxfmt(_)) {
         return None;
     }
-    if matches!(how.how, How::Native(_)) {
-        return native::preprocess(file);
+    if let How::Native(options) = &how.how {
+        return native::preprocess(file, options);
     }
     // Prettier's `guessEndOfLine`
     let text = file.text();
@@ -91,12 +115,13 @@ pub fn sorted_text<'a>(file: &'a File<'a>, how: &SortImports) -> Option<Vec<u8>>
         _ => b"\n",
     };
     if let How::Organize(options) = &how.how {
-        return organize::preprocess(file, options, end_of_line);
+        return organize::preprocess(file, options, end_of_line).map(Sorted::from);
     }
     let mut model = babel::Model::new(file)?;
-    match &how.how {
+    let text = match &how.how {
         How::Trivago(options) => trivago::preprocess(&mut model, options, end_of_line),
         How::Ianvs(options) => ianvs::preprocess(&mut model, options, end_of_line),
         How::Oxfmt(_) | How::Native(_) | How::Organize(_) => None,
-    }
+    };
+    text.map(Sorted::from)
 }

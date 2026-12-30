@@ -153,6 +153,8 @@ Bun then puts every package that workspace needs, directly, transitively or thro
 
 The lockfile doesn't record the setting. Bun reads it from `package.json` on every install, `--frozen-lockfile` included. It has no effect with the isolated linker, where every package already gets a folder of its own dependencies.
 
+The workspace packages that a self-contained workspace depends on stay symlinks. To copy the workspace and those packages into a container image, see [Deploy one workspace from a monorepo](/guides/ecosystem/docker#deploy-one-workspace-from-a-monorepo).
+
 ## Share versions with Catalogs
 
 When many packages need the same dependency versions, define those versions once

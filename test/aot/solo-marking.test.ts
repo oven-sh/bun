@@ -100,6 +100,31 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
     });
   }
 
+  // The first marker donates after 32 KB, but has then visited all arrays that it found at once, unless it puts them off.
+  test("puts off large arrays until it has donated (threads)", async () => {
+    const length = 50_000;
+    using dir = tempDir("aot-solo-marking-donations", {
+      "main.js": `
+        const item = {};
+        globalThis.kept = Array.from({ length: 40 }, () => Array(${length}).fill(item));
+        Bun.gc(true);
+        console.log(kept.length);`,
+    });
+    const command = [bunExe(), "compile", "--aot-testing=Threads", "main.js", "--outfile", executable("donations")];
+    expect(await run(command, String(dir))).toMatchObject({ exitCode: 0 });
+    const { stdout, stderr, exitCode } = await run([executable("donations")], String(dir), {
+      ...bunEnv,
+      BUN_JSC_logGC: "1",
+      BUN_JSC_verifySoloMarking: "1",
+      BUN_JSC_numberOfGCMarkers: "2",
+      BUN_JSC_useConcurrentGC: "0",
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "40\n", exitCode: 0 });
+    const bytes = Array.from(stderr.matchAll(/ solo=(\d+)/g), match => Number(match[1]));
+    // One of them visits an array, and none visits two.
+    expect(Math.max(...bytes)).toBeWithin(8 * length, 2 * 8 * length);
+  });
+
   // This is without threads. With them, markers also work between two pauses, so the counts below say nothing about one pause.
   // Its 17 million objects take too long in those builds.
   test.skipIf(isASAN || isDebug)("does not visit many large arrays in one pause", async () => {

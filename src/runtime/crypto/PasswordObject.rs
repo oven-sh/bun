@@ -1,13 +1,15 @@
 use core::fmt;
 use core::fmt::Write as _;
 
+use bun_boringssl::Secret;
 use bun_core::EncodedSlice;
 use bun_jsc::EncodedSliceJsc as _;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_jsc::{JSPromise, JSPromiseStrong};
 
 use crate::generated_bindgen::password_object::{PasswordHashAlgorithm, PasswordHashOptions};
+use crate::node::crypto::{Password, copy_for_job};
 
 // The argon2/bcrypt API-surface shim lives at `crypto::pwhash` (this dir);
 // the implementation is wired there, not here.
@@ -369,28 +371,6 @@ impl fmt::Display for PascalToUpperUnderscoreCaseFormatter<'_> {
 // both into one `PasswordJob<Op>` / `PasswordResult<Op>` parameterised on a
 // `PasswordOp` carrying exactly those three axes.
 
-/// A copy of a password or a hash, zeroed before it is freed.
-struct Sensitive(Box<[u8]>);
-
-impl From<Vec<u8>> for Sensitive {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into_boxed_slice())
-    }
-}
-
-impl core::ops::Deref for Sensitive {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for Sensitive {
-    fn drop(&mut self) {
-        bun_alloc::free_sensitive(core::mem::take(&mut self.0));
-    }
-}
-
 pub(crate) trait PasswordOp: Send + 'static {
     /// Success payload (`Box<[u8]>` for hash, `bool` for verify).
     type Value: Send;
@@ -420,7 +400,7 @@ impl PasswordOp for HashOp {
 }
 
 pub(crate) struct VerifyOp {
-    prev_hash: Sensitive,
+    prev_hash: Secret,
     algorithm: Option<Algorithm>,
 }
 impl PasswordOp for VerifyOp {
@@ -465,7 +445,7 @@ fn password_error<'a>(heap: &JsHeap<'a>, err: &HashError, verb: &str) -> bindgen
 /// owned copies; the promise is the JS side.
 struct PasswordJob<Op: PasswordOp> {
     op: Op,
-    password: Sensitive,
+    password: Secret,
     value: Option<Result<Op::Value, HashError>>,
 }
 
@@ -499,7 +479,7 @@ impl<Op: PasswordOp> bun_jsc::JobContext for PasswordJob<Op> {
 // ─── hash / verify entry points ───────────────────────────────────────────
 
 /// Boxes a `PasswordJob<Op>`, refs the loop, and schedules it.
-fn schedule<Op: PasswordOp>(cx: &bun_jsc::JsThread<'_>, password: Sensitive, op: Op) -> JSValue {
+fn schedule<Op: PasswordOp>(cx: &bun_jsc::JsThread<'_>, password: Secret, op: Op) -> JSValue {
     debug_assert!(!password.is_empty()); // caller must check
 
     let promise = JSPromiseStrong::init(cx.global());
@@ -520,10 +500,10 @@ const EMPTY_PASSWORD: &str = "password must not be empty";
 
 pub(crate) fn hash<'a>(
     cx: &mut JsScope<'a>,
-    password: Vec<u8>,
+    password: StringOrJsBytes<'a>,
     algorithm: PasswordHashAlgorithm<'a>,
 ) -> bindgen::Result<'a, JSValue> {
-    let password = Sensitive::from(password);
+    let password = copy_for_job(cx, password)?;
     let algorithm = AlgorithmValue::from_argument(&cx.heap, algorithm)?;
     if password.is_empty() {
         return Err(cx.heap.invalid_arguments(format_args!("{EMPTY_PASSWORD}")));
@@ -534,10 +514,11 @@ pub(crate) fn hash<'a>(
 
 pub(crate) fn hash_sync<'a>(
     heap: &JsHeap<'a>,
-    password: &[u8],
+    password: StringOrJsBytes<'a>,
     algorithm: PasswordHashAlgorithm<'a>,
 ) -> bindgen::Result<'a, Box<[u8]>> {
     let algorithm = AlgorithmValue::from_argument(heap, algorithm)?;
+    let password = &Password::new(heap, password)?;
     if password.is_empty() {
         return Err(heap.invalid_arguments(format_args!("{EMPTY_PASSWORD}")));
     }
@@ -556,12 +537,12 @@ fn verify_algorithm<'a>(
 
 pub(crate) fn verify<'a>(
     cx: &mut JsScope<'a>,
-    password: Vec<u8>,
+    password: StringOrJsBytes<'a>,
     prev_hash: Vec<u8>,
     algorithm: Option<&'a [u8]>,
 ) -> bindgen::Result<'a, JSValue> {
-    let password = Sensitive::from(password);
-    let prev_hash = Sensitive::from(prev_hash);
+    let prev_hash = Secret::from(prev_hash);
+    let password = copy_for_job(cx, password)?;
     let algorithm = verify_algorithm(&cx.heap, algorithm)?;
     if prev_hash.is_empty() || password.is_empty() {
         return Ok(JSPromise::resolved_promise_value(
@@ -582,11 +563,12 @@ pub(crate) fn verify<'a>(
 
 pub(crate) fn verify_sync<'a>(
     heap: &JsHeap<'a>,
-    password: &[u8],
+    password: StringOrJsBytes<'a>,
     hash: bindgen::JsBytes<'a>,
     algorithm: Option<&'a [u8]>,
 ) -> bindgen::Result<'a, bool> {
     let algorithm = verify_algorithm(heap, algorithm)?;
+    let password = &Password::new(heap, password)?;
     let hash = hash.get_or_copy_if_buffer(heap)?;
     if hash.is_empty() || password.is_empty() {
         return Ok(false);

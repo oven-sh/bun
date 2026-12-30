@@ -43,6 +43,7 @@ pub(super) enum Dialect {
 #[derive(Default)]
 pub(super) struct Scratch {
     allocation: Allocation,
+    allocation_for_key: Allocation,
     strings: Strings,
     graph: Graph,
     lists: Lists,
@@ -554,6 +555,7 @@ impl<'a> World<'_, 'a> {
 
 struct Output<'s, 'a> {
     writer: Writer,
+    allocation_for_key: &'s mut Allocation,
     dialect: Dialect,
     strings: &'s mut Strings,
     /// What keeps the addresses in `strings.recent` from being reused.
@@ -619,6 +621,7 @@ pub(super) fn serialize<'a>(
         let mut serializer = Serializer {
             out: Output {
                 writer,
+                allocation_for_key: &mut scratch.allocation_for_key,
                 dialect,
                 strings: &mut scratch.strings,
                 recent: rooted.recent,
@@ -1124,6 +1127,25 @@ impl<'a> Output<'_, 'a> {
     fn attach(&mut self, tag: u8, attachment: Attachment) {
         self.writer.tagged_u32(tag, self.attachments.len() as u32);
         self.attachments.push(attachment);
+    }
+
+    /// A message has a secret apart from its bytes, or all of those would have to be zeroed.
+    fn key(&mut self, kind: KeyType, write: impl FnOnce(&mut Writer)) {
+        let is_secret = kind != KeyType::Public;
+        if !is_secret || self.dialect == Dialect::Wire {
+            self.writer.holds_secret |= is_secret;
+            return write(&mut self.writer);
+        }
+        let mut record = Writer::new(self.allocation_for_key);
+        record.holds_secret = true;
+        write(&mut record);
+        self.writer.has_failed |= record.has_failed || !self.writer.can_take(record.len() as u64);
+        if !self.writer.has_failed {
+            self.writer.count_attached(record.len());
+            let key = Box::new(record.take().into());
+            self.attach(tag::ATTACHMENT, Attachment::Key(key));
+        }
+        record.finish(self.allocation_for_key);
     }
 
     fn empty_object(&mut self) {
@@ -2187,9 +2209,10 @@ impl<'a> Serializer<'_, 'a> {
                 }
                 if self.record(object) {
                     let stored = key.key().to_stored().ok_or(Failure::DataClone)?;
-                    self.out.writer.holds_secret = true;
-                    self.out.writer.u8(tag::CRYPTO_KEY);
-                    crypto_key::write(&mut self.out.writer, attributes, &stored);
+                    self.out.key(key.key().kind(), |writer| {
+                        writer.u8(tag::CRYPTO_KEY);
+                        crypto_key::write(writer, attributes, &stored);
+                    });
                 }
             }
             Class::WasmModule(module) => {
@@ -2226,15 +2249,15 @@ impl<'a> Serializer<'_, 'a> {
                 if self.record(object) {
                     let (kind, exported) =
                         (key.key_type(), key.export().ok_or(Failure::DataClone)?);
-                    let writer = &mut self.out.writer;
-                    writer.holds_secret = true;
-                    writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
-                    if kind == KeyType::Secret {
-                        writer.counted(exported.bytes());
-                    } else {
-                        writer.u64(exported.bytes().len() as u64);
-                        writer.slice(exported.bytes());
-                    }
+                    self.out.key(kind, |writer| {
+                        writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
+                        if kind == KeyType::Secret {
+                            writer.counted(exported.bytes());
+                        } else {
+                            writer.u64(exported.bytes().len() as u64);
+                            writer.slice(exported.bytes());
+                        }
+                    });
                 }
             }
             Class::Other => return self.native_or_plain_object(object),

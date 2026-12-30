@@ -126,6 +126,8 @@ describe.concurrent("another thread's change stays in a race", () => {
   );
 });
 
+test.each(["a property is defined while its native setter is reached through a Proxy"])("%s", runCase);
+
 describe("a compiled object behind a Proxy", () => {
   const command = compiled("freeze-compiled-fixture.js");
 

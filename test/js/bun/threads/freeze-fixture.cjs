@@ -1,5 +1,6 @@
 const { vi } = require("bun:test");
 const { deepStrictEqual: same } = require("node:assert");
+const { statSync } = require("node:fs");
 const vm = require("node:vm");
 
 const [name, action, change] = process.argv.slice(2);
@@ -131,6 +132,37 @@ const cases = {
     const namespace = await namespaceOf({});
     const receiver = action === "proxy" ? new Proxy(console, {}) : console;
     storeToConsole((key, value) => Reflect.set(namespace, key, value, receiver));
+  },
+
+  // The setter locks the Proxy after its target. A third thread locks the two in the other order.
+  "a property is defined while its native setter is reached through a Proxy"() {
+    const target = statSync(__filename);
+    const proxy = new Proxy(target, {});
+    const setAtime = target.__lookupSetter__("atime");
+    const state = { isOver: false, stores: 0 };
+    const threads = [
+      () => (Reflect.set(proxy, "mtime", "other"), Atomics.add(state, "stores", 1)),
+      () => setAtime.call(proxy, 1),
+    ].map(fn =>
+      started(() => {
+        while (!Atomics.load(state, "isOver")) fn();
+      }),
+    );
+    try {
+      for (let round = 0, end = performance.now() + 1000; round < 20_000 && performance.now() < end; round++) {
+        delete target.mtime;
+        for (let i = round % 64; i--;) Atomics.load(state, "isOver");
+        Object.defineProperty(target, "mtime", { value: "new", writable: false, configurable: true });
+        for (
+          const stores = Atomics.load(state, "stores");
+          Atomics.load(state, "stores") === stores && performance.now() < end;
+        );
+        same(stateOf(target, "mtime"), "read-only new");
+      }
+    } finally {
+      Atomics.store(state, "isOver", true);
+      threads.forEach(thread => thread.join());
+    }
   },
 
   "a property of a contextified object changes": () => changeBehind(globalOf),

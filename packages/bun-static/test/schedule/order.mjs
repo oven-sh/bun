@@ -1,10 +1,11 @@
 // Each case prints the order of some events, which has to be that of Bun.
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { writeFileSync, writeSync } from "node:fs";
+import { existsSync, writeFileSync, writeSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
+import { Readable } from "node:stream";
 
 const [name, bun] = process.argv.slice(2);
 const hostname = "127.0.0.1";
@@ -26,6 +27,27 @@ async function connected() {
   return [client, socket];
 }
 const startEngine = () => new Function("/* bun:jsc */")();
+async function sizeOf(chunks) {
+  let size = 0;
+  for await (const chunk of chunks) size += chunk.length;
+  return size;
+}
+/** An immediate shows if one of them takes a turn. */
+async function streamInEachWay(file) {
+  for (const prepare of [() => {}, startEngine])
+    for (const read of [
+      stream => sizeOf(stream),
+      stream => sizeOf(stream.pipeThrough(new TransformStream())),
+      stream => sizeOf(Readable.fromWeb(stream)),
+      stream => Promise.all(stream.tee().map(sizeOf)),
+      stream => stream.pipeTo(new WritableStream()),
+      stream => Bun.write("copy", stream),
+    ]) {
+      prepare();
+      const immediate = setImmediate(note, "immediate");
+      (note(await read(file().stream())), clearImmediate(immediate), flush());
+    }
+}
 
 const CASES = {
   async requests() {
@@ -151,10 +173,41 @@ const CASES = {
       await new Promise(setImmediate);
       for await (const _ of Bun.file("file").stream()) note(n);
     }
-    // After a slow read, the next ones go to threads for a while.
-    for (let n = 0; n < 20 && log.length !== 2; n++)
-      ((log.length = 0), await Bun.sleep(100 * n), await Promise.all([1, 2].map(read)));
+    (await Promise.all([1, 2].map(read)), flush());
+  },
+  kernel: () => streamInEachWay(() => Bun.file("/proc/version")),
+  device: () => streamInEachWay(() => Bun.file("/dev/zero").slice(0, 1e6)),
+  async endless() {
+    sizeOf(Bun.file("/dev/zero").stream().pipeThrough(new CompressionStream("gzip")));
+    (await Bun.sleep(1), console.log("timeout"));
+  },
+  async stopped() {
+    writeFileSync("file", Buffer.alloc(1e6));
+    const end = "end" + process.pid;
+    // As a quota of processor time does. Most of these stops come during a read.
+    const source = `for (let n = 0; n < 40; n++) {
+      process.kill(${process.pid}, "SIGSTOP"), Bun.sleepSync(20);
+      process.kill(${process.pid}, "SIGCONT"), Bun.sleepSync(2);
+    }
+    await Bun.write("${end}", "");`;
+    Bun.spawn([bun, "-e", source]);
+    setImmediate(note, "immediate");
+    while (!existsSync(end)) note(await sizeOf(Bun.file("file").stream()));
     flush();
+  },
+  async streamers() {
+    let [open, most] = [0, 0];
+    async function stream() {
+      most = Math.max(most, ++open);
+      (await sizeOf(Bun.file("/proc/version").stream()), open--);
+    }
+    const server = http.createServer((_, response) => stream().then(() => response.end()));
+    const port = await portOf(server);
+    const clients = Array.from({ length: 20 }, () => net.connect(port, hostname));
+    await Promise.all(clients.map(client => once(client, "connect")));
+    for (const client of clients) writeSync(client._handle.fd, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    await Promise.all(clients.map(client => once(client, "data")));
+    console.log(most);
   },
   async departure() {
     const server = http.createServer();

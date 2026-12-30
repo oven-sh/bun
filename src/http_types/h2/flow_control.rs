@@ -61,6 +61,12 @@ impl RecvWindow {
         self.size
     }
 
+    /// What the peer may still send. A smaller INITIAL_WINDOW_SIZE or an overrun can put `size` under `consumed`.
+    #[inline]
+    pub fn remaining(&self) -> i64 {
+        (self.size - self.consumed).max(0)
+    }
+
     #[inline]
     pub fn on_data(&mut self, octets: usize) {
         self.consumed += octets as i64;
@@ -123,6 +129,21 @@ mod tests {
         assert!(window.needs_update());
         assert_eq!(window.take_update(), 60);
         assert_eq!(window.take_update(), 0);
+    }
+
+    #[test]
+    fn recv_window_remaining_counts_what_the_peer_used() {
+        let mut window = RecvWindow::new(100);
+        assert_eq!(window.remaining(), 100);
+        window.on_data(40);
+        assert_eq!(window.remaining(), 60);
+        assert_eq!(window.take_update(), 40);
+        assert_eq!(window.remaining(), 100);
+        window.on_data(40);
+        window.grow(-80);
+        assert_eq!(window.remaining(), 0);
+        window.grow(50);
+        assert_eq!(window.remaining(), 30);
     }
 
     #[test]

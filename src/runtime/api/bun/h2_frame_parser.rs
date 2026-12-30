@@ -2909,15 +2909,18 @@ impl H2FrameParser {
     pub(crate) fn get_current_state(&self, cx: &mut JsScope<'_>) -> JSValue {
         let global_object = cx.global();
         let result = JSValue::create_empty_object(global_object, 9);
+        let effective = self.window_size.get() as i64;
+        let remaining = self.engine.recv_window.get().remaining();
         result.put(
             global_object,
             b"effectiveLocalWindowSize",
-            JSValue::js_number(self.window_size.get() as f64),
+            JSValue::js_number(effective as f64),
         );
+        // nghttp2 takes a smaller setLocalWindowSize() out of what the peer used: https://github.com/nodejs/node/blob/v26.3.0/deps/nghttp2/lib/nghttp2_helper.c#L204-L211
         result.put(
             global_object,
             b"effectiveRecvDataLength",
-            JSValue::js_number(self.window_size.get() as f64),
+            JSValue::js_number((effective - remaining).max(0) as f64),
         );
         result.put(
             global_object,
@@ -2941,7 +2944,7 @@ impl H2FrameParser {
         result.put(
             global_object,
             b"localWindowSize",
-            JSValue::js_number(self.engine.recv_window.get().size() as f64),
+            JSValue::js_number(remaining as f64),
         );
         result.put(
             global_object,
@@ -3092,7 +3095,7 @@ impl H2FrameParser {
         state.put(
             global_object,
             b"localWindowSize",
-            JSValue::js_number(stream.recv_window.get().size() as f64),
+            JSValue::js_number(stream.recv_window.get().remaining() as f64),
         );
         state.put(
             global_object,

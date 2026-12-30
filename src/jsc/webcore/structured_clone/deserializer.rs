@@ -25,6 +25,21 @@ use crate::{
     MarkedList, MarkedValues,
 };
 
+/// What follows `CRYPTO_KEY` or `KEY_OBJECT`.
+fn read_key<'a>(heap: &JsHeap<'a>, tag: u8, input: &mut Reader<'_>) -> Result<JsLocal<'a>> {
+    if tag == tag::CRYPTO_KEY {
+        return crypto_key::read(heap, input.counted()?);
+    }
+    let (kind, length) = match input.u8()? {
+        0 => (KeyType::Public, input.u64()?),
+        1 => (KeyType::Private, input.u64()?),
+        2 => (KeyType::Secret, input.u32()?.into()),
+        _ => return Err(Failure::Invalid),
+    };
+    let key = heap.try_import_key_object(kind, input.take(length)?)?;
+    key.map(JsLocal::as_value).ok_or(Failure::Invalid)
+}
+
 /// What comes with the bytes of a `Message`.
 pub(super) struct Envelope<'m, 'a> {
     pub(super) attached: Attached<'m>,
@@ -1708,8 +1723,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let port = self.envelope()?.ports.and_then(|port_at| port_at(index));
                 port.ok_or(Failure::Invalid)?
             }
-            tag::CRYPTO_KEY => {
-                let key = crypto_key::read(heap, self.input.counted()?)?;
+            tag::CRYPTO_KEY | tag::KEY_OBJECT => {
+                let key = read_key(heap, tag, &mut self.input)?;
                 self.pooled_since_14(key)
             }
             tag::BLOB if self.has_blobs => {
@@ -1725,23 +1740,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let decimal = heap.try_create_cloned_decimal(self.input.counted()?);
                 self.pooled(decimal.ok_or(Failure::Invalid)?)
             }
-            tag::KEY_OBJECT => {
-                let (kind, key) = match self.input.u8()? {
-                    0 => (KeyType::Public, self.long_counted()?),
-                    1 => (KeyType::Private, self.long_counted()?),
-                    2 => (KeyType::Secret, self.input.counted()?),
-                    _ => return Err(Failure::Invalid),
-                };
-                let key = heap.try_import_key_object(kind, key)?;
-                self.pooled_since_14(key.ok_or(Failure::Invalid)?)
-            }
             _ => return Err(Failure::Invalid),
         })
-    }
-
-    fn long_counted(&mut self) -> Result<RacyBytes<'i>> {
-        let length = self.input.u64()?;
-        self.input.take(length)
     }
 
     #[inline(never)]
@@ -1801,6 +1801,12 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 return memory.map(JsLocal::as_value).ok_or(Failure::Invalid);
             }
             Some(Attachment::Native(shared)) => shared.to_js(heap.default_realm()),
+            Some(Attachment::Key(record)) => {
+                let input = &mut Reader {
+                    rest: record[..].into(),
+                };
+                read_key(heap, input.u8()?, input)?
+            }
             _ => return Err(Failure::Invalid),
         };
         Ok(self.pooled(pooled))

@@ -276,6 +276,7 @@ static long long us_internal_next_wakeup_ns(struct us_loop_t *loop, const struct
     long long deadline = data->connect_next_tick_ns;
     if (data->scratch_trim_ns) deadline = us_internal_sooner(deadline, data->scratch_trim_ns);
     if (UNLIKELY(data->accept_retry_ns)) deadline = us_internal_sooner(deadline, data->accept_retry_ns);
+    if (UNLIKELY(data->tick_handler_wake_ns)) deadline = us_internal_sooner(deadline, data->tick_handler_wake_ns);
     if (deadline < 0 && !data->sweep_timer_count) {
         return wait;
     }
@@ -313,6 +314,11 @@ static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweep
         return;
     }
     us_internal_timer_sweep(loop);
+}
+
+void us_internal_loop_wake_tick_handler_by(struct us_loop_t *loop, long long ns) {
+    long long cur = loop->data.tick_handler_wake_ns;
+    if (!cur || ns < cur) loop->data.tick_handler_wake_ns = ns;
 }
 
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns) {
@@ -687,6 +693,7 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 #endif
     us_internal_close_unresumable_sockets(loop);
     us_internal_free_closed_sockets(loop);
+    if (UNLIKELY(loop->data.tick_handler_wake_ns)) loop->data.tick_handler_wake_ns = 0;
     loop->data.post_cb(loop);
 }
 

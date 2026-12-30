@@ -70,6 +70,7 @@ pub struct InternalLoopData {
     accept_retry_ns: Cell<i64>,
     num_lingering: Cell<usize>,
     connect_next_tick_ns: Cell<i64>,
+    tick_handler_wake_ns: Cell<i64>,
 }
 
 impl InternalLoopData {

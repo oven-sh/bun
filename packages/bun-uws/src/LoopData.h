@@ -197,6 +197,8 @@ public:
 
     char date[32];
     bool dateExpired = true;
+    /* Set by Loop::flushPendingWrites(): a tick handler that waits for a later iteration finishes now. */
+    bool noMoreTicks = false;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

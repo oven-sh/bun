@@ -230,6 +230,8 @@ void us_internal_restart_sweep_timer(struct us_loop_t *loop);
 uint64_t us_internal_monotonic_ns(void);
 /* Wake the loop no later than `ns` to start a staggered connect attempt. */
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns);
+/* Wake the loop no later than `ns` for a tick handler. See tick_handler_wake_ns. */
+void us_internal_loop_wake_tick_handler_by(struct us_loop_t *loop, long long ns);
 /* Start every staggered attempt that is due and re-arm for the next one. */
 void us_internal_connect_sweep(struct us_loop_t *loop);
 void us_internal_free_closed_sockets(us_loop_r loop);

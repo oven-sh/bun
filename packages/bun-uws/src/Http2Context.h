@@ -110,6 +110,10 @@ static constexpr size_t SOCKET_BACKPRESSURE_HIGH_WATER = 256 * 1024;
  * WINDOW_UPDATE for its frames) that it hasn't read; our own responses don't
  * count — those are bounded by SOCKET_BACKPRESSURE_HIGH_WATER per drain. */
 static constexpr size_t MAX_QUEUED_CONTROL = 1u << 20;
+/* How long a graceful stop waits for the ACK of its PING before it sends the second GOAWAY. New streams and
+ * the peer's own frames don't extend it. */
+static constexpr long long STOP_NOTICE_NS = 1000 * 1000000LL;
+static constexpr char STOP_NOTICE_PING[8] = {'b', 'u', 'n', ' ', 's', 't', 'o', 'p'};
 /* RST_STREAM token bucket (CVE-2023-44487 class): burst, refill per second. */
 static constexpr double RESET_BURST = 1000;
 static constexpr double RESET_REFILL_PER_SEC = 33;
@@ -316,7 +320,10 @@ struct Http2Connection {
      * to a handler (what GOAWAY reports as possibly acted upon, §6.8). */
     uint32_t lastStreamId = 0;
     uint32_t lastProcessedStreamId = 0;
-    bool goawaySent = false;
+    /* A graceful stop goes through Notice, where the peer knows to open no more streams and those it had already
+     * sent are still served (§6.8). Final: lastProcessedStreamId went out, and later streams are ignored. */
+    enum class Goaway : uint8_t { None, Notice, Final };
+    Goaway goaway = Goaway::None;
     bool goawayReceived = false;
     double resetTokens = http2::RESET_BURST;
     std::chrono::steady_clock::time_point resetRefilledAt = std::chrono::steady_clock::now();
@@ -419,13 +426,10 @@ public:
         controlEnd = out->length();
     }
 
-    void writeGoaway(http2::ErrorCode code) {
-        char payload[8];
-        http2::writeU32BE(payload, lastProcessedStreamId);
-        http2::writeU32BE(payload + 4, code);
-        writeFrame(http2::GOAWAY, 0, 0, payload, 8);
-        goawaySent = true;
-    }
+    /* The GOAWAY that says where we stopped. At most one goes out. */
+    NEVER_INLINE void writeGoaway(http2::ErrorCode code);
+    /* The first GOAWAY of a graceful stop. The ACK of its PING tells us the peer has seen it. */
+    NEVER_INLINE void writeGoawayNotice();
 
     inline uint32_t maxHeaderListSize();
     inline void writeHeaderBlock(Http2Response *stream, bool endStream);
@@ -527,7 +531,7 @@ public:
     inline void scheduleFlush();
 
     bool drainedAfterGoaway() {
-        return !closed && !us_socket_is_shut_down(s) && streams.isEmpty() && (goawaySent || goawayReceived) && out->length() == 0;
+        return !closed && !us_socket_is_shut_down(s) && streams.isEmpty() && (goaway == Goaway::Final || goawayReceived) && out->length() == 0;
     }
 
     /* The graceful close, once drainedAfterGoaway() holds. The kernel may still hold the end of a response, and
@@ -598,6 +602,11 @@ struct Http2Context {
     /* A graceful stop ran. A connection adopted after it (its TLS handshake or
      * cleartext preface was pending) sends GOAWAY with its first stream. */
     bool stopping = false;
+    /* Connections in Goaway::Notice, and the monotonic ns at which those that haven't answered the PING leave it. */
+    unsigned noticePending = 0;
+    long long noticeDeadlineNs = 0;
+    /* The loop iteration that first saw the deadline passed, or 0. */
+    size_t noticeDueIteration = 0;
 
     /* Output buffer lent to whichever connection is inside a socket event;
      * see Http2Connection::out. */
@@ -624,6 +633,7 @@ struct Http2Context {
     }
 
     ~Http2Context() {
+        if (noticeDeadlineNs) ((Loop *) group.loop)->removeTickHandler(this);
         closeAll(0);
         if (parent && detachFromParent) detachFromParent(parent, this);
         us_socket_group_deinit(&group);
@@ -728,7 +738,7 @@ struct Http2Context {
      * onAborted, as TemplatedApp::close() does for HTTP/1 sockets. */
     void closeAll(int thread_ends) {
         forEachConnection([thread_ends](Http2Connection *conn) {
-            if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
+            conn->writeGoaway(http2::ERR_NO_ERROR);
             conn->flush();
             thread_ends ? us_socket_close(conn->s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr) : us_socket_close_now(conn->s);
         });
@@ -740,18 +750,22 @@ struct Http2Context {
         }
     }
 
-    /* Close connections with nothing in flight (after a GOAWAY). With
-     * `closeWhenIdle`, busy connections also get GOAWAY so no new streams
-     * start and they close once their last stream retires (graceful stop);
-     * without it they are left alone. A connection with unsent bytes closes
-     * from the epilogue of the writable event that drains them. */
+    /* Close connections with nothing in flight (after a GOAWAY). Without
+     * `closeWhenIdle`, busy connections are left alone. With it (graceful stop),
+     * every connection gets the GOAWAY notice, idle or not: a request can be on
+     * its way to any of them. The second GOAWAY follows the peer's PING ACK, or
+     * the deadline, and the connection closes once its last stream retires.
+     * A connection with unsent bytes closes from the epilogue of the writable
+     * event that drains them. */
     size_t closeIdle(bool closeWhenIdle) {
         if (closeWhenIdle) stopping = true;
         size_t closedNow = 0;
         forEachConnection([&](Http2Connection *conn) {
             if (!conn->streams.isEmpty() && !closeWhenIdle) return;
             if (!us_socket_is_shut_down(conn->s)) {
-                if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
+                /* A peer that is going away itself opens no more streams. */
+                if (closeWhenIdle && !conn->goawayReceived) conn->writeGoawayNotice();
+                else conn->writeGoaway(http2::ERR_NO_ERROR);
                 conn->flush();
                 if (!conn->drainedAfterGoaway()) return;
                 conn->finish();
@@ -760,7 +774,42 @@ struct Http2Context {
             /* Only the graceful stop waits for the peer's answer. */
             if (!closeWhenIdle) reportGone(conn);
         });
+        if (closeWhenIdle && noticePending) {
+            noticeDeadlineNs = (long long) us_internal_monotonic_ns() + http2::STOP_NOTICE_NS;
+            noticeDueIteration = 0;
+            ((Loop *) group.loop)->addTickHandler(this, [](const void *ctx) { ((Http2Context *) ctx)->onLoopTick(); });
+        }
         return closedNow;
+    }
+
+    /* Before and after every loop iteration while a connection is in Goaway::Notice. */
+    void onLoopTick() {
+        us_loop_t *usLoop = group.loop;
+        if (!noticePending) {
+            ((Loop *) usLoop)->removeTickHandler(this);
+            return;
+        }
+        /* A process that exits now still says where each connection stopped. */
+        if (!Loop::data(usLoop)->noMoreTicks) {
+            long long now = (long long) us_internal_monotonic_ns();
+            if (now < noticeDeadlineNs) {
+                us_internal_loop_wake_tick_handler_by(usLoop, noticeDeadlineNs);
+                return;
+            }
+            /* A thread that was busy until after the deadline hasn't read what the peer sent before it: a whole
+             * poll and its dispatch go first. This handler runs before and after each poll, so that takes two iterations. */
+            if (!noticeDueIteration) noticeDueIteration = usLoop->data.iteration_nr;
+            if (usLoop->data.iteration_nr < noticeDueIteration + 2) {
+                us_internal_loop_wake_tick_handler_by(usLoop, now);
+                return;
+            }
+        }
+        forEachConnection([](Http2Connection *conn) {
+            if (conn->goaway != Http2Connection::Goaway::Notice) return;
+            conn->writeGoaway(http2::ERR_NO_ERROR);
+            conn->flush();
+            if (conn->drainedAfterGoaway()) conn->finish();
+        });
     }
 
     /* Installed by the embedder: arrange for sweep() to run soon, outside the
@@ -856,6 +905,7 @@ private:
         Http2Connection::Pin conn(connection(s));
         Http2Context *ctx = conn->ctx;
         conn->closed = true;
+        if (std::exchange(conn->goaway, Http2Connection::Goaway::Final) == Http2Connection::Goaway::Notice) ctx->noticePending--;
         if (ctx->sharedOutHolder == conn.get()) { ctx->sharedOut.clear(); ctx->sharedOutHolder = nullptr; conn->out = &conn->ownOut; }
         for (auto &stream : conn->streams) {
             stream->dead = true;
@@ -888,7 +938,7 @@ private:
             if (!stream->dead && stream->data.onTimeout) stream->data.onTimeout(stream, stream->data.userData);
         }
         if (conn->closed) return s;
-        if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
+        conn->writeGoaway(http2::ERR_NO_ERROR);
         conn->flush();
         /* With no stream to abort, a TLS close can wait for the peer's close_notify, so a request that crosses the GOAWAY isn't reset. */
         if (conn->streams.isEmpty()) return us_socket_close(s, 0, nullptr);
@@ -947,6 +997,27 @@ inline void Http2Connection::writeSettings() {
     put(http2::SETTINGS_MAX_HEADER_LIST_SIZE, maxHeaderListSize());
     writeFrame(http2::SETTINGS, 0, 0, payload, (uint32_t)(p - payload));
     writeWindowUpdate(0, http2::LOCAL_CONNECTION_WINDOW_SIZE - http2::DEFAULT_WINDOW_SIZE);
+}
+
+inline void Http2Connection::writeGoaway(http2::ErrorCode code) {
+    if (goaway == Goaway::Final) return;
+    if (goaway == Goaway::Notice) ctx->noticePending--;
+    goaway = Goaway::Final;
+    char payload[8];
+    http2::writeU32BE(payload, lastProcessedStreamId);
+    http2::writeU32BE(payload + 4, code);
+    writeFrame(http2::GOAWAY, 0, 0, payload, 8);
+}
+
+inline void Http2Connection::writeGoawayNotice() {
+    if (goaway != Goaway::None) return;
+    goaway = Goaway::Notice;
+    ctx->noticePending++;
+    char payload[8];
+    http2::writeU32BE(payload, 0x7fffffff);
+    http2::writeU32BE(payload + 4, http2::ERR_NO_ERROR);
+    writeFrame(http2::GOAWAY, 0, 0, payload, 8);
+    writeFrame(http2::PING, 0, 0, http2::STOP_NOTICE_PING, sizeof(http2::STOP_NOTICE_PING));
 }
 
 inline void Http2Connection::touch() {
@@ -1112,7 +1183,7 @@ inline void Http2Connection::streamMaybeClosed(Http2Response *stream) {
 }
 
 inline bool Http2Connection::connectionError(http2::ErrorCode code) {
-    if (!goawaySent) writeGoaway(code);
+    writeGoaway(code);
     flush();
     us_socket_shutdown(s);
     us_socket_close(s, 0, nullptr);
@@ -1339,12 +1410,16 @@ inline bool Http2Connection::handleFrame(uint8_t type, uint8_t flags, uint32_t s
         if (streamId != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);
         if (length != 8) return connectionError(http2::ERR_FRAME_SIZE_ERROR);
         if (!(flags & http2::ACK)) writeControlFrame(http2::PING, http2::ACK, 0, (const char *) payload, 8);
+        /* The peer has seen the notice, so every stream it opened before that has arrived. */
+        else if (goaway == Goaway::Notice && !memcmp(payload, http2::STOP_NOTICE_PING, 8)) writeGoaway(http2::ERR_NO_ERROR);
         return true;
 
     case http2::GOAWAY:
         if (streamId != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);
         if (length < 8) return connectionError(http2::ERR_FRAME_SIZE_ERROR);
         goawayReceived = true;
+        /* It opens no more streams, so there is no ACK to wait for. */
+        if (goaway == Goaway::Notice) writeGoaway(http2::ERR_NO_ERROR);
         return true;
 
     case http2::WINDOW_UPDATE: {
@@ -1463,7 +1538,7 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
     }
     lastStreamId = streamId;
 
-    if (goawaySent) {
+    if (goaway == Goaway::Final) {
         /* We told the peer where we stopped; later streams and their DATA
          * are ignored as if we had refused them. */
         noteResetByUs(streamId);
@@ -1473,7 +1548,10 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         return streamError(streamId, nullptr, http2::ERR_REFUSED_STREAM);
     }
     lastProcessedStreamId = streamId;
-    if (ctx->stopping) writeGoaway(http2::ERR_NO_ERROR);
+    if (ctx->stopping) [[unlikely]] {
+        /* Adopted after the stop: this is its one stream. A connection in Notice keeps taking streams. */
+        if (goaway == Goaway::None) writeGoaway(http2::ERR_NO_ERROR);
+    }
     if (tooLarge) {
         Http2Response *stream = openStream(streamId);
         stream->remoteClosed = endStream;

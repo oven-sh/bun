@@ -220,6 +220,14 @@ export function hpackLiteral(headers: [string, string][]) {
 }
 
 export type RawFrame = { type: number; flags: number; streamId: number; payload: Buffer };
+export type RawH2Options = { sendPreface?: boolean; settings?: Buffer; ackPings?: boolean };
+
+/** The last stream of the first GOAWAY of a graceful stop (RFC 9113 §6.8): no stream is refused yet. */
+export const GOAWAY_NOTICE = 0x7fffffff;
+const decodeGoaway = (f: RawFrame) => ({
+  lastStreamId: f.payload.readUInt32BE(0) & 0x7fffffff,
+  code: f.payload.readUInt32BE(4),
+});
 
 export class RawH2 {
   socket!: net.Socket | tls.TLSSocket;
@@ -227,8 +235,10 @@ export class RawH2 {
   private buf = Buffer.alloc(0);
   private waiters: (() => void)[] = [];
   closed = false;
+  /** Answers each PING, as a client does. A graceful stop takes the ACK as the end of the requests still on their way. */
+  ackPings = true;
 
-  static async connect(port: number, secure: boolean, opts: { sendPreface?: boolean; settings?: Buffer } = {}) {
+  static async connect(port: number, secure: boolean, opts: RawH2Options = {}) {
     let socket!: net.Socket | tls.TLSSocket;
     await new Promise<void>((resolve, reject) => {
       const onErr = (e: Error) => reject(e);
@@ -245,9 +255,10 @@ export class RawH2 {
   }
 
   /** Speaks HTTP/2 over a socket that's already connected (and, for TLS, past its handshake). */
-  static over(socket: net.Socket | tls.TLSSocket, opts: { sendPreface?: boolean; settings?: Buffer } = {}) {
+  static over(socket: net.Socket | tls.TLSSocket, opts: RawH2Options = {}) {
     const c = new RawH2();
     c.socket = socket;
+    c.ackPings = opts.ackPings ?? true;
     c.socket.on("data", (d: Buffer) => c.onData(d));
     c.socket.on("close", () => {
       c.closed = true;
@@ -266,13 +277,17 @@ export class RawH2 {
     while (this.buf.length >= 9) {
       const len = this.buf.readUIntBE(0, 3);
       if (this.buf.length < 9 + len) break;
-      this.frames.push({
+      const received: RawFrame = {
         type: this.buf[3],
         flags: this.buf[4],
         streamId: this.buf.readUInt32BE(5) & 0x7fffffff,
         payload: this.buf.subarray(9, 9 + len),
-      });
+      };
+      this.frames.push(received);
       this.buf = this.buf.subarray(9 + len);
+      if (this.ackPings && received.type === T.PING && !(received.flags & F.ACK) && this.socket.writable) {
+        this.write(frame(T.PING, F.ACK, 0, received.payload));
+      }
     }
     this.wake();
   }
@@ -307,11 +322,19 @@ export class RawH2 {
     );
   }
 
+  /** The first GOAWAY. A graceful stop sends two: this one is then its notice, with `GOAWAY_NOTICE` as the last stream. */
   goaway() {
-    return this.waitFor(f => f.type === T.GOAWAY).then(f => ({
-      lastStreamId: f.payload.readUInt32BE(0) & 0x7fffffff,
-      code: f.payload.readUInt32BE(4),
-    }));
+    return this.waitFor(f => f.type === T.GOAWAY).then(decodeGoaway);
+  }
+
+  /** The GOAWAY that says where the server stopped. */
+  finalGoaway() {
+    return this.waitFor(f => f.type === T.GOAWAY && decodeGoaway(f).lastStreamId !== GOAWAY_NOTICE).then(decodeGoaway);
+  }
+
+  /** Every GOAWAY so far, in order. */
+  goaways() {
+    return this.frames.filter(f => f.type === T.GOAWAY).map(decodeGoaway);
   }
 
   /** All DATA payload for `streamId` once END_STREAM has arrived. */

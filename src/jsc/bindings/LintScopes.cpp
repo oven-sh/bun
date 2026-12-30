@@ -1369,6 +1369,7 @@ void fillGlobalSet(JSGlobalObject* globalObject, LintHost* host)
         }
         setInMap(globalObject, set, name, variable);
     });
+    RETURN_IF_EXCEPTION(scope, void());
 }
 
 JSC_DEFINE_CUSTOM_GETTER(lintLazyVariablesOfGlobalScope, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName name))

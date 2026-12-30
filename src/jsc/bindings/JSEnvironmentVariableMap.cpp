@@ -1055,6 +1055,75 @@ extern "C" void Bun__SharedEnvStore__join(SharedEnvStore* store, JSGlobalObject*
 
 extern "C" JSObject* Bun__ProcessEnv__ifCreated(JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject)->m_processEnvObject.get(); }
 
+// What a test has stored in place of `process.env`: `process.env = { ...process.env }`. Null if it is a Proxy, whose traps are the test's own.
+static JSObject* objectInPlaceOf(Zig::GlobalObject* globalObject, JSObject* processEnv)
+{
+    if (!globalObject->hasProcessObject())
+        return nullptr;
+    VM& vm = globalObject->vm();
+    unsigned attributes = 0;
+    JSValue env = globalObject->processObject()->getDirect(vm, Identifier::fromString(vm, "env"_s), attributes);
+    // Still the lazy property, or an accessor.
+    if (!env || (attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue))
+        return nullptr;
+    JSObject* object = env.getObject();
+    if (!object || object == processEnv || object->type() == ProxyObjectType)
+        return nullptr;
+    return object;
+}
+
+// `process.env[name] = value` for the test runner, or `delete process.env[name]` for a dead `value`. With `onlyIf`, only while the variable has
+// that value. `previous` gets what the variable was, dead if the object did not have it. False: nothing was stored, or script threw.
+// `inItsPlace`: not the object that this global made for `process.env`, but the one that a test has put in its place.
+// The object's own methods read and store, so each kind of it keeps what it holds beside its properties. They can run script: the traps of
+// windowsEnv() are script, and so is a setter that the program has put on `Object.prototype`.
+extern "C" bool Bun__ProcessEnv__exchange(JSGlobalObject* lexicalGlobalObject, bool inItsPlace, const BunString* name, const BunString* onlyIf, const BunString* value, BunString* previous)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* env = globalObject->m_processEnvObject.get();
+    if (inItsPlace)
+        env = objectInPlaceOf(globalObject, env);
+    if (!env)
+        return false;
+    // Script that a store runs can put another object in the place of this one.
+    JSC::EnsureStillAliveScope keepEnv(env);
+    auto propertyName = Identifier::fromString(vm, name->toWTFString());
+
+    String current;
+    PropertySlot slot(env, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool hasProperty = env->methodTable()->getOwnPropertySlot(env, globalObject, propertyName, slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (hasProperty) {
+        JSValue currentValue = slot.getValue(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        // No variable of an environment: a value of the test's own, in the object that it put in the place of `process.env`.
+        if (!currentValue.isString())
+            return false;
+        current = asString(currentValue)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+    if (onlyIf && current != onlyIf->toWTFString(BunString::NonNull))
+        return false;
+    *previous = current.isNull() ? BunString { .tag = BunStringTag::Dead } : Bun::toStringRef(current).leak();
+
+    // An object that takes no store, because the program froze it or made the variable read-only, keeps what it has: not strict, so that is no error.
+    bool isStored;
+    if (value->tag == BunStringTag::Dead) {
+        isStored = JSCell::deleteProperty(env, globalObject, propertyName);
+    } else {
+        PutPropertySlot putSlot(env, false);
+        isStored = env->methodTable()->put(env, globalObject, propertyName, jsString(vm, value->toWTFString(BunString::NonNull)), putSlot);
+    }
+    RETURN_IF_EXCEPTION(scope, false);
+    // Each delete and each store after one adds to the object's chain of structures. Past the limit of that chain the object is a dictionary that
+    // no inline cache reads, and JSC flattens one only once.
+    if (env->structure()->isUncacheableDictionary())
+        env->flattenDictionaryObject(vm);
+    return isStored;
+}
+
 extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject, FfiSlice<std::array<StringImpl*, 2>> variables)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);

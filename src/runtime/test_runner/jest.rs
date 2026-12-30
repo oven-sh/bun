@@ -142,6 +142,8 @@ pub(crate) struct TestRunner {
     /// Without `--isolate`: the last file's DOM is still on `globalThis`. See `left` in environment.ts.
     pub(crate) environment_is_left: Cell<bool>,
 
+    pub(crate) env_of_vitest: super::vitest_scope::Env,
+
     pub(crate) bun_test_root: bun_test::BunTestRoot,
 }
 
@@ -491,13 +493,10 @@ pub(crate) fn compiled_entry_point_imports_vitest(path: &[u8]) -> bool {
         })
 }
 
-/// `VirtualMachine::has_globals_of_vitest` for a compiled file that loads now.
-fn is_loading_under_vitest(vm: &VirtualMachine) -> bool {
+/// Whether the test file of the run imports "vitest", if it is compiled. Reads the file once.
+pub(crate) fn compiled_test_file_imports_vitest(vm: &VirtualMachine) -> bool {
     thread_local! {
         static LAST_TEST_FILE: core::cell::RefCell<(Vec<u8>, bool)> = const { core::cell::RefCell::new((Vec::new(), false)) };
-    }
-    if vm.has_globals_of_vitest() || vm.is_in_preload.get() {
-        return vm.has_globals_of_vitest();
     }
     let Some(main) = vm.main() else {
         return false;
@@ -509,6 +508,14 @@ fn is_loading_under_vitest(vm: &VirtualMachine) -> bool {
         }
         *imports_vitest
     })
+}
+
+/// `VirtualMachine::has_globals_of_vitest` for a compiled file that loads now.
+fn is_loading_under_vitest(vm: &VirtualMachine) -> bool {
+    if vm.has_globals_of_vitest() || vm.is_in_preload.get() {
+        return vm.has_globals_of_vitest();
+    }
+    compiled_test_file_imports_vitest(vm)
 }
 
 #[unsafe(no_mangle)]

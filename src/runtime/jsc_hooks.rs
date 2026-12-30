@@ -576,7 +576,8 @@ fn continue_load<'a>(
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
             (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
-                crate::test_runner::jest::Jest::own_globals(global)
+                crate::test_runner::vitest_scope::will_load_test_file(vm)
+                    .and_then(|()| crate::test_runner::jest::Jest::own_globals(global))
             })
             .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
@@ -706,6 +707,12 @@ fn import_preload<'a>(
             crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
         // SAFETY: nothing up the stack borrows the options.
         unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        // Before the preload runs: `--isolate` loads it again for each test file, and not every load transpiles it.
+        // SAFETY: as above.
+        if unsafe { (*transpiler).options.rewrite_jest_for_tests } {
+            removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(vm) })
+                .map_err(|_| bun_jsc::CrateError::JSError)?;
+        }
         bun_core::StringView::from_bytes(path_text)
     };
     // Report a preload that fails to resolve the same way as one that fails to load.
@@ -1219,6 +1226,7 @@ mod without_on_load_plugins {
             })),
             module_type: Cell::new(module_type),
             contents: lr.contents,
+            decides_globals_of_vitest: Cell::new(false),
         };
         let args = TranspileArgs {
             specifier: lr.specifier,
@@ -1772,6 +1780,8 @@ struct TranspileExtra<'a> {
     loader: Cell<Loader>,
     module_type: Cell<ModuleType>,
     contents: Contents,
+    /// Set by the transpile of the test file or of a preload of `bun test`, which stores `test_file_imports_vitest`.
+    decides_globals_of_vitest: Cell<bool>,
 }
 
 /// What the contents of a module are, for the path that its key names.
@@ -1793,6 +1803,11 @@ fn transpile_source_code<const DATA_ONLY: bool>(
     args: &TranspileArgs<'_>,
 ) -> crate::Result<ResolvedSource> {
     let mut resolved_source = transpile_source_code_of_any_provenance::<DATA_ONLY>(jsc_vm, args)?;
+    if args.extra.decides_globals_of_vitest.get() {
+        // Not where the option is stored: there the syntax tree is alive, and this can run script.
+        removable_body_behind_value!(Test, { crate::test_runner::vitest_scope::sync(jsc_vm) })
+            .map_err(|_| crate::Error::JSError)?;
+    }
     resolved_source.is_static |= is_input_static(jsc_vm, args);
     Ok(resolved_source)
 }
@@ -2139,6 +2154,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         loader: Cell::new(L::Wasm),
                         module_type: Cell::new(ModuleType::Unknown),
                         contents: extra.contents,
+                        decides_globals_of_vitest: Cell::new(false),
                     };
                     // Re-enter with `&parse_result.source` as `virtual_source`.
                     return transpile_source_code::<DATA_ONLY>(
@@ -2187,6 +2203,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             .any(|record| record.path.text == b"vitest");
                     // SAFETY: a field write on the JS thread.
                     unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+                    extra.decides_globals_of_vitest.set(true);
                 }
 
                 let source = &parse_result.source;
@@ -4071,6 +4088,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         loader: Cell::new(synchronous_loader),
         module_type: Cell::new(module_type),
         contents: lr.contents,
+        decides_globals_of_vitest: Cell::new(false),
     };
     let args = TranspileArgs {
         specifier: lr.specifier,
@@ -4146,6 +4164,7 @@ pub(crate) fn transpile_as_loaded(
         loader: Cell::new(loader),
         module_type: Cell::new(ModuleType::Unknown),
         contents: Contents::Other,
+        decides_globals_of_vitest: Cell::new(false),
     };
     let specifier = bun_core::StringView::from_bytes(path);
     let args = TranspileArgs {
@@ -4406,6 +4425,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
         loader: Cell::new(loader),
         module_type: Cell::new(module_type),
         contents: Contents::Other,
+        decides_globals_of_vitest: Cell::new(false),
     };
     let args = TranspileArgs {
         specifier,

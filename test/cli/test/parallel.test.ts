@@ -146,6 +146,48 @@ test.each([[[]], [["--isolate"]]])(
   },
 );
 
+// Unlike the ids, VITEST says which runner this is, and libraries read it to detect Vitest. So it follows the globals of "vitest",
+// as "process.env.VITEST" in test/js/bun/test/vitest-flavor.test.ts holds for each file.
+test.each([[[]], [["--parallel=2"]]])(
+  "VITEST is set in no worker for bun:test files, and in every worker with --globals=vitest: %j",
+  async flags => {
+    const fixture = (module: string) =>
+      `import { test } from "${module}"; test("t", () => console.log("VITEST=" + JSON.stringify([process.env.VITEST, import.meta.env.VITEST])));`;
+    using dir = tempDir("parallel-vitest-env", {
+      "a.test.js": fixture("bun:test"),
+      "b.test.js": fixture("@jest/globals"),
+      "c.test.js": fixture("bun:test"),
+    });
+    const run = async (...more: string[]) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...flags, ...more],
+        env: { ...bunEnv, VITEST: undefined },
+        cwd: String(dir),
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { seen: [...(stdout + stderr).matchAll(/VITEST=(.*)/g)].map(match => JSON.parse(match[1])), exitCode };
+    };
+    expect(await run()).toEqual({
+      seen: [
+        [null, null],
+        [null, null],
+        [null, null],
+      ],
+      exitCode: 0,
+    });
+    expect(await run("--globals=vitest")).toEqual({
+      seen: [
+        ["true", "true"],
+        ["true", "true"],
+        ["true", "true"],
+      ],
+      exitCode: 0,
+    });
+  },
+);
+
 test("--parallel runs files across workers and aggregates totals", async () => {
   using dir = tempDir("parallel-basic", {
     "a.test.js": `import {test,expect} from "bun:test"; test("a1",()=>expect(1).toBe(1)); test("a2",()=>expect(1).toBe(1));`,

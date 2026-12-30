@@ -828,6 +828,12 @@ const nativeCalls = [
       },
       // vi.stubEnv stores into the object. Whoever sees it has read one of the names above.
       { file: inBindings("ViUtils.cpp"), caller: "processEnv", onBehalfOf: ["process.env"] },
+      // So does the test runner, for `VITEST`. It makes no object.
+      {
+        file: inBindings("JSEnvironmentVariableMap.cpp"),
+        caller: "Bun__ProcessEnv__exchange",
+        onBehalfOf: ["process.env"],
+      },
     ],
   }),
 ];

@@ -36,6 +36,7 @@ cfg_jsc! {
     #[path = "test_context_parameter.rs"] mod test_context_parameter;
     #[path = "vi_utils.rs"]       pub(crate) mod vi_utils;
     #[path = "vi_wait.rs"]        pub(crate) mod vi_wait;
+    pub(crate) mod vitest_scope;
 }
 
 cfg_jsc! {

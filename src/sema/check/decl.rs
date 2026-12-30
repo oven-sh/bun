@@ -3581,7 +3581,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `globalReadonlyArrayType`, which is `globalArrayType` if there's no `ReadonlyArray`, or
     /// `globalArrayType`. Returns `None` for `emptyGenericType`.
-    fn global_array_type(&self, readonly: bool) -> Option<Sym> {
+    pub(super) fn global_array_type(&self, readonly: bool) -> Option<Sym> {
         let name = if readonly {
             known::ReadonlyArray
         } else {

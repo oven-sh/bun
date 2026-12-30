@@ -11,12 +11,14 @@
 use super::call::{Arg, CallLike, CallState};
 use super::decl::MissingTypeArgument;
 use super::decorators::head_message_for_decorator_resolution;
+use super::errors_small::SymbolAtLocation;
 use super::explain::{Line, NOWHERE};
 use super::relate::Relation;
 use super::sink::{held, number_text};
 use super::*;
-use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::bind::{ClassOwner, Decl, FnOwner, Parent, PatParent};
 use crate::check::services::SignatureKind;
+use smallvec::{SmallVec, smallvec};
 
 /// The argument counts that a call's candidates accept.
 pub(super) struct ArgumentCounts {
@@ -690,7 +692,7 @@ impl Checker<'_, '_> {
         sigs: &[SigId],
         mask: Flags,
     ) -> Option<(Flags, Sym)> {
-        let mut enclosing: Option<Vec<Sym>> = None;
+        let mut enclosing: Option<Vec<(ClassId, Sym)>> = None;
         for &sig in sigs {
             let Some((declaring, of, func)) = self.constructor_declaration(sig) else {
                 continue;
@@ -701,15 +703,17 @@ impl Checker<'_, '_> {
             }
             let enclosing = enclosing.get_or_insert_with(|| {
                 (self.enclosing_classes(file, e))
-                    .map(|c| self.class_sym(file, c))
+                    .map(|c| (c, self.class_sym(file, c)))
                     .collect()
             });
-            if enclosing.contains(&declaring) {
+            if enclosing.iter().any(|&(_, class)| class == declaring) {
                 continue;
             }
             if modifiers.contains(Flags::PROTECTED)
-                && let Some(&containing) = enclosing.first()
-                && self.has_protected_accessible_base(declaring, containing, 0)
+                && let Some(&(containing, class)) = enclosing.first()
+                && self.is_declared_type_of_class_node(file, containing, class)
+                && let Some(target) = self.class_symbol_of_constructor(of, func)
+                && self.has_protected_accessible_base(target, class)
             {
                 continue;
             }
@@ -718,10 +722,18 @@ impl Checker<'_, '_> {
         None
     }
 
+    /// `declaration.Parent.Symbol()` of the constructor `func`: the symbol the binder gave its class, not
+    /// `getMergedSymbol` of it. No type has it once `mergeSymbol` has merged the class with another file's declaration.
+    fn class_symbol_of_constructor(&self, file: FileId, func: FnId) -> Option<Sym> {
+        let class = self.class_of_member_fn(file, func)?;
+        let id = self.bound(file).class_symbol[class.idx()];
+        Some(Sym { file, id })
+    }
+
     /// Returns the class, the file and the constructor that `sig` is declared by, if it's declared by a constructor.
     fn constructor_declaration(&self, mut sig: SigId) -> Option<(Sym, FileId, FnId)> {
         // A cloned signature has its original's declaration.
-        for _ in 0..64 {
+        loop {
             match *self.types().sig(self.types().sig_origin(sig)) {
                 SigData::Construct {
                     class, file, func, ..
@@ -732,35 +744,73 @@ impl Checker<'_, '_> {
                 _ => return None,
             }
         }
-        None
     }
 
-    /// `typeHasProtectedAccessibleBase`: true if `class` derives from `target` through first base types. (Members that
-    /// `findMixins` would drop from an intersection are kept: it looks for constructor types, and these are instance
-    /// types.)
-    fn has_protected_accessible_base(&mut self, target: Sym, class: Sym, depth: u32) -> bool {
-        let Some(&first) = self.base_types(class).first() else {
-            return false;
-        };
-        if depth > 64 {
+    /// True if `getTypeOfNode` of the class `c` of `file` is the declared type of `class`, its symbol. In a `with`
+    /// statement it's the error type. For a class expression it's the constructor type, which `getBaseTypes` has
+    /// nothing for: `checkClassExpression` requests the base types of the class and returns that type.
+    fn is_declared_type_of_class_node(&mut self, file: FileId, c: ClassId, class: Sym) -> bool {
+        if self.hir(file).is_in_with(self.hir(file)[c].text_start) {
             return false;
         }
-        match self.data(first) {
-            // For an intersection, its member classes and interfaces that aren't instantiations of generic ones.
-            TypeData::Intersection(parts) => parts.iter().any(|&part| match self.data(part) {
-                TypeData::Ref {
-                    target: base,
-                    args: TypeArguments::Given(args),
-                } if args.is_empty() => {
-                    *base == target || self.has_protected_accessible_base(target, *base, depth + 1)
-                }
-                _ => false,
-            }),
-            TypeData::Ref { target: base, .. } => {
-                *base == target || self.has_protected_accessible_base(target, *base, depth + 1)
+        match self.bound(file).class_owner[c.idx()] {
+            ClassOwner::Stmt(_) => true,
+            ClassOwner::Expr(_) => {
+                self.base_types(class);
+                false
             }
-            _ => false,
         }
+    }
+
+    /// `typeHasProtectedAccessibleBase` for the declared type of `class`. `target` is `declaration.Parent.Symbol()`.
+    #[cold]
+    #[inline(never)]
+    fn has_protected_accessible_base(&mut self, target: Sym, class: Sym) -> bool {
+        // FOR SPEED: a class whose base types are resolved is walked once. tsc walks it again for every path of base
+        // types that leads to it.
+        let mut seen: SmallVec<[Sym; 16]> = SmallVec::new();
+        // The classes and interfaces to compare with `target` and then walk, the last one first.
+        let mut todo: SmallVec<[Sym; 4]> = smallvec![class];
+        while let Some(class) = todo.pop() {
+            if class == target {
+                return true;
+            }
+            if seen.contains(&class) {
+                continue;
+            }
+            let bases = self.base_types(class);
+            if matches!(bases, List::Permanent(_)) {
+                seen.push(class);
+            }
+            let Some(&first) = bases.first() else {
+                continue;
+            };
+            match *self.data(first) {
+                TypeData::Intersection(ref parts) => {
+                    let (_, is_mixin) = self.find_mixins(parts);
+                    let members = todo.len();
+                    for (&part, is_mixin) in parts.iter().zip(is_mixin) {
+                        // `ObjectFlagsClass|ObjectFlagsInterface`: the declared type of a class or an interface.
+                        if !is_mixin
+                            && let TypeData::Ref { target: base, .. } = *self.data(part)
+                            && self.declared_type(base) == part
+                        {
+                            todo.push(base);
+                        }
+                    }
+                    todo[members..].reverse();
+                }
+                TypeData::Ref { target: base, .. } => todo.push(base),
+                // A tuple type has no symbol, and `getBaseTypes` of its target is `getTupleBaseType`: an array type.
+                TypeData::Tuple { readonly, .. } => todo.extend(self.global_array_type(readonly)),
+                // `getBaseTypes` has nothing for any other type.
+                _ if self.symbol_of_type(first) == Some(SymbolAtLocation::Symbol(target)) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// `hasCorrectTypeArgumentArity`

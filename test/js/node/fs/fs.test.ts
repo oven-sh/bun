@@ -18,6 +18,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -5554,6 +5555,34 @@ it("fstat on a large file", () => {
   }
 }, 30_000);
 
+it("fs.constants has the open flags that only Windows acts on", async () => {
+  const expected = {
+    UV_FS_O_FILEMAP: isWindows ? 0x2000_0000 : 0,
+    UV_FS_O_TEMPORARY: isWindows ? 0x40 : 0,
+    UV_FS_O_SHORT_LIVED: isWindows ? 0x1000 : 0,
+    UV_FS_O_SEQUENTIAL: isWindows ? 0x20 : 0,
+    UV_FS_O_RANDOM: isWindows ? 0x10 : 0,
+  };
+  const names = Object.keys(expected);
+  const pick = (object: Record<string, unknown>) => Object.fromEntries(names.map(name => [name, object[name]]));
+  expect({
+    "fs.constants": pick(fs.constants),
+    "fs.promises.constants": pick(fs.promises.constants),
+    "process.binding": pick(process.binding("constants").fs),
+    "require('constants')": pick(require("node:constants")),
+    "import('constants')": pick(await import("node:constants")),
+  }).toEqual({
+    "fs.constants": expected,
+    "fs.promises.constants": expected,
+    "process.binding": expected,
+    "require('constants')": expected,
+    "import('constants')": expected,
+  });
+  // The order of Node.js.
+  const keys = Object.keys(fs.constants);
+  expect(keys.slice(keys.indexOf("O_EXCL") + 1, keys.indexOf("O_EXCL") + 6)).toEqual(names);
+});
+
 it("fs.constants", () => {
   if (isWindows) {
     expect(constants).toEqual({
@@ -5579,6 +5608,10 @@ it("fs.constants", () => {
       O_CREAT: 256,
       O_EXCL: 1024,
       UV_FS_O_FILEMAP: 536870912,
+      UV_FS_O_TEMPORARY: 64,
+      UV_FS_O_SHORT_LIVED: 4096,
+      UV_FS_O_SEQUENTIAL: 32,
+      UV_FS_O_RANDOM: 16,
       O_TRUNC: 512,
       O_APPEND: 8,
       S_IRUSR: 256,
@@ -8904,6 +8937,130 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "EMFILE EMFILE 8191 ok\n", stderr: "", exitCode: 0 });
     });
+  });
+
+  describe("UV_FS_O_TEMPORARY and the cache hints", () => {
+    const { UV_FS_O_TEMPORARY, UV_FS_O_SHORT_LIVED, UV_FS_O_SEQUENTIAL, UV_FS_O_RANDOM } = fs.constants as any;
+    defineTests([
+      [
+        "a new file exists until its descriptor closes",
+        tmpPath => {
+          const fd = fs.openSync(tmpPath("n"), O_RDWR | O_CREAT | UV_FS_O_TEMPORARY);
+          fs.writeSync(fd, "x");
+          const existedWhileOpen = fs.existsSync(tmpPath("n"));
+          fs.closeSync(fd);
+          return [existedWhileOpen, fs.existsSync(tmpPath("n"))];
+        },
+        [true, false],
+      ],
+      [
+        "O_RDONLY deletes an existing file",
+        tmpPath => [
+          withFd(tmpPath("f"), O_RDONLY | UV_FS_O_TEMPORARY, fd => fs.readFileSync(fd, "utf8")),
+          fs.existsSync(tmpPath("f")),
+        ],
+        ["abc", false],
+      ],
+      [
+        "another descriptor reads the file after the temporary one closes",
+        tmpPath => [
+          withFd(tmpPath("f"), "r", fd => {
+            fs.closeSync(fs.openSync(tmpPath("f"), O_RDONLY | UV_FS_O_TEMPORARY));
+            return fs.readFileSync(fd, "utf8");
+          }),
+          fs.existsSync(tmpPath("f")),
+        ],
+        ["abc", false],
+      ],
+      [
+        "FileHandle.close deletes the file",
+        async tmpPath => {
+          const handle = await fs.promises.open(tmpPath("n"), O_RDWR | O_CREAT | UV_FS_O_TEMPORARY);
+          const existedWhileOpen = fs.existsSync(tmpPath("n"));
+          await handle.close();
+          return [existedWhileOpen, fs.existsSync(tmpPath("n"))];
+        },
+        [true, false],
+      ],
+      [
+        "a write stream deletes the file when it closes",
+        async tmpPath => {
+          const stream = fs.createWriteStream(tmpPath("n"), { flags: (O_WRONLY | O_CREAT | UV_FS_O_TEMPORARY) as any });
+          // `once` rejects if the stream emits "error".
+          await once(stream, "open");
+          const existedWhileOpen = fs.existsSync(tmpPath("n"));
+          stream.end("x");
+          await once(stream, "close");
+          return [existedWhileOpen, fs.existsSync(tmpPath("n"))];
+        },
+        [true, false],
+      ],
+      [
+        "readFile, appendFile and writeFile leave no file",
+        async tmpPath => {
+          const flag = O_RDWR | O_CREAT | UV_FS_O_TEMPORARY;
+          const calls: [string, (path: string) => unknown][] = [
+            ["readFileSync", path => fs.readFileSync(path, { flag })],
+            ["appendFileSync", path => fs.appendFileSync(path, "x", { flag })],
+            ["writeFileSync", path => fs.writeFileSync(path, "x", { flag })],
+            ["promises.readFile", path => fs.promises.readFile(path, { flag })],
+            ["promises.appendFile", path => fs.promises.appendFile(path, "x", { flag })],
+            ["promises.writeFile", path => fs.promises.writeFile(path, "x", { flag })],
+          ];
+          const leftFiles = [];
+          for (const [name, call] of calls) {
+            await call(tmpPath(name));
+            if (fs.existsSync(tmpPath(name))) leftFiles.push(name);
+          }
+          return leftFiles;
+        },
+        [],
+      ],
+      [
+        "writeFileSync accepts each cache hint, O_DSYNC and O_SYNC",
+        tmpPath =>
+          [UV_FS_O_SHORT_LIVED, UV_FS_O_SEQUENTIAL, UV_FS_O_RANDOM, UV_FS_O.DSYNC, UV_FS_O.SYNC].map((hint, i) => {
+            fs.writeFileSync(tmpPath(`n${i}`), "x", { flag: O_WRONLY | O_CREAT | hint });
+            return fs.readFileSync(tmpPath(`n${i}`), "utf8");
+          }),
+        ["x", "x", "x", "x", "x"],
+      ],
+      [
+        "writeFileSync opens with UV_FS_O_DIRECT as openSync does",
+        tmpPath => {
+          const flags = O_WRONLY | O_CREAT | 0x0200_0000;
+          return [
+            attempt(() => withFd(tmpPath("n"), flags, fd => fs.writeSync(fd, "x"))),
+            attempt(() => fs.writeFileSync(tmpPath("m"), "x", { flag: flags })),
+          ];
+        },
+        ["EINVAL -4071 write", "EINVAL -4071 write"],
+      ],
+      [
+        "writeFileSync with O_APPEND | O_TRUNC and a hint fails with EINVAL, as openSync does",
+        tmpPath => {
+          const flags = O_WRONLY | O_APPEND | O_TRUNC | UV_FS_O_SEQUENTIAL;
+          return [
+            attempt(() => fs.closeSync(fs.openSync(tmpPath("f"), flags))),
+            attempt(() => fs.writeFileSync(tmpPath("f"), "x", { flag: flags })),
+            fs.readFileSync(tmpPath("f"), "utf8"),
+          ];
+        },
+        ["EINVAL -4071 open", "EINVAL -4071 open", "abc"],
+      ],
+      [
+        "UV_FS_O_SEQUENTIAL | UV_FS_O_RANDOM fails with EINVAL",
+        tmpPath => {
+          const flags = O_RDWR | O_CREAT | UV_FS_O_SEQUENTIAL | UV_FS_O_RANDOM;
+          return [
+            attempt(() => fs.closeSync(fs.openSync(tmpPath("n"), flags))),
+            attempt(() => fs.writeFileSync(tmpPath("n"), "x", { flag: flags })),
+            fs.existsSync(tmpPath("n")),
+          ];
+        },
+        ["EINVAL -4071 open", "EINVAL -4071 open", false],
+      ],
+    ]);
   });
 
   describe("file descriptors", () => {

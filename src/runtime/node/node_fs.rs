@@ -251,8 +251,30 @@ fn forget_renamed_file(old: &[u8], new: &[u8]) {
     note_written_file(new);
 }
 
-const FLAGS_OF_WRITES: i32 =
-    sys::O::WRONLY | sys::O::RDWR | sys::O::CREAT | sys::O::TRUNC | sys::O::APPEND;
+/// The file is deleted when its last handle closes, whatever the access mode.
+#[cfg(windows)]
+const DELETE_ON_CLOSE: i32 = sys::windows_format::open_flags::TEMPORARY;
+#[cfg(not(windows))]
+const DELETE_ON_CLOSE: i32 = 0;
+
+const FLAGS_OF_WRITES: i32 = sys::O::WRONLY
+    | sys::O::RDWR
+    | sys::O::CREAT
+    | sys::O::TRUNC
+    | sys::O::APPEND
+    | DELETE_ON_CLOSE;
+
+#[cfg(windows)]
+#[inline]
+fn deletes_on_close(flags: i32) -> bool {
+    flags & DELETE_ON_CLOSE != 0
+}
+/// Only Windows has a flag for it.
+#[cfg(not(windows))]
+#[inline]
+fn deletes_on_close(_flags: i32) -> bool {
+    false
+}
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
@@ -365,6 +387,15 @@ pub(crate) fn note_opened_for_write(path: &[u8], is_whole: bool) {
     }
     #[cfg(windows)]
     let _ = is_whole;
+}
+
+/// `note_opened_for_write` for an open with `flags`. A file that is deleted on close is as good as removed.
+fn note_opened_with_flags(path: &[u8], flags: i32, is_whole: bool) {
+    if deletes_on_close(flags) {
+        forget_in_executable(path);
+    } else {
+        note_opened_for_write(path, is_whole);
+    }
 }
 
 /// As `note_opened_for_write`, for a file or a folder that was copied. macOS clones a folder whole.
@@ -850,7 +881,8 @@ fn open_embedded_path(flags: i32, path: &[u8]) -> Option<Maybe<FD>> {
 
 /// An embedded file has no descriptor, so its bytes are copied into an unnamed file.
 fn open_embedded_file(contents: &[u8], flags: i32, path: &[u8]) -> Maybe<FD> {
-    if flags & (sys::O::WRONLY | sys::O::RDWR | sys::O::TRUNC | sys::O::APPEND) != 0 {
+    let changes = sys::O::WRONLY | sys::O::RDWR | sys::O::TRUNC | sys::O::APPEND | DELETE_ON_CLOSE;
+    if flags & changes != 0 {
         return Err(sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path));
     }
     #[cfg(not(windows))]
@@ -4596,8 +4628,9 @@ impl NodeFS {
                     return Err(error);
                 }
                 let opened = path.slice_z(&mut self.sync_error_buf);
-                let file = sys::File::from_fd(sys::open(opened, args.flag.as_int(), args.mode)?);
-                note_opened_for_write(path.slice(), args.flag.as_int() & sys::O::TRUNC != 0);
+                let flags = args.flag.as_int();
+                let file = sys::File::from_fd(sys::open(opened, flags, args.mode)?);
+                note_opened_with_flags(path.slice(), flags, flags & sys::O::TRUNC != 0);
                 while !data.is_empty() {
                     let written = sys::write(file.fd(), data)?;
                     data = &data[written..];
@@ -5616,7 +5649,7 @@ impl NodeFS {
             Ok(fd) => {
                 if is_write {
                     let is_whole = args.flags.as_int() & sys::O::TRUNC != 0;
-                    note_opened_for_write(named.slice(), is_whole);
+                    note_opened_with_flags(named.slice(), args.flags.as_int(), is_whole);
                 }
                 Ok(fd)
             }
@@ -6364,8 +6397,22 @@ impl NodeFS {
                     read_file_in_graph(graph, path.as_bytes(), args.encoding, string_type)
                 };
 
+                // The read deletes the file, so it is an open for write: the graph answers nothing, and what only it holds is read-only.
+                let deletes = deletes_on_close(args.flag.as_int());
+                if deletes {
+                    if let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int()) {
+                        return Err(error);
+                    }
+                    if is_embedded_source_file(path.as_bytes()) && !sys::exists(path.as_bytes()) {
+                        let error = sys::Error::from_code(E::EROFS, sys::Tag::open);
+                        return Err(error.with_path(p.slice()));
+                    }
+                }
+
                 // A flag that creates the file would put on the disk what only the graph has.
-                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                let graph_in_front = if deletes {
+                    None
+                } else if (args.flag.as_int() & sys::O::CREAT) != 0 {
                     standalone_module_graph()
                 } else {
                     graph_before_disk(path.as_bytes())
@@ -6380,13 +6427,17 @@ impl NodeFS {
                     DEFAULT_PERMISSION,
                 ) {
                     Err(err) => {
-                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
+                        let graph = graph_after_disk(path.as_bytes()).filter(|_| !deletes);
+                        if let Some(result) = graph.and_then(read_in) {
                             return result;
                         }
                         return Err(err.with_path(p.slice()));
                     }
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);
+                        if deletes {
+                            forget_in_executable(path.as_bytes());
+                        }
                         &opened
                     }
                 }
@@ -6636,11 +6687,22 @@ impl NodeFS {
                 if (flags & sys::O::APPEND) == 0 {
                     flags &= !sys::O::TRUNC;
                 }
-                match sys::openat(args.dirfd, path, flags, args.mode) {
+                // On Windows `openat` drops the flags that only `open` translates.
+                #[cfg(windows)]
+                let needs_open = flags & sys::windows_format::open_flags::ONLY_TRANSLATED != 0
+                    && args.dirfd == FD::cwd();
+                #[cfg(not(windows))]
+                let needs_open = false;
+                let result = if needs_open {
+                    sys::open(path, flags, args.mode)
+                } else {
+                    sys::openat(args.dirfd, path, flags, args.mode)
+                };
+                match result {
                     Err(err) => return Err(err.with_path(p.slice())),
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);
-                        note_opened_for_write(p.slice(), flags & sys::O::APPEND == 0);
+                        note_opened_with_flags(p.slice(), flags, flags & sys::O::APPEND == 0);
                         &opened
                     }
                 }

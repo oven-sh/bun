@@ -1069,6 +1069,8 @@ A `Thread` can't use SQLite's shared cache. Opening or attaching a database with
 
 The main thread can still use a shared cache. Close each connection to it: a callback hangs if one is garbage collected while the callback runs.
 
+When the process or a `Worker` ends, its threads stop waiting for a locked database, and the writes that they were waiting to commit are rolled back without an error. That includes an `INSERT ... RETURNING` whose `iterate()` you haven't finished.
+
 On macOS, once a thread has used `ATTACH` or `VACUUM INTO`, or loaded an extension, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`. Those words also count in a string, a comment or a name in the SQL text, but not in a bound parameter.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.

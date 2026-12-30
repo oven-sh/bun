@@ -84,25 +84,25 @@ const {
   argon2Sync: _argon2Sync,
 }: Record<string, any> & {
   argon2(
-    message: BufferSource,
+    message: string | BufferSource,
     nonce: BufferSource,
     parallelism: number,
     tagLength: number,
     memory: number,
     passes: number,
-    secret: BufferSource,
+    secret: string | BufferSource,
     associatedData: BufferSource,
     type: number,
     callback: (error: Error | undefined, result: Buffer) => void,
   ): void;
   argon2Sync(
-    message: BufferSource,
+    message: string | BufferSource,
     nonce: BufferSource,
     parallelism: number,
     tagLength: number,
     memory: number,
     passes: number,
-    secret: BufferSource,
+    secret: string | BufferSource,
     associatedData: BufferSource,
     type: number,
   ): Buffer;
@@ -490,6 +490,15 @@ function getArgon2BufferSource(buffer: string | BufferSource, name: string): Buf
   return buffer;
 }
 
+const BufferByteLength = Buffer.byteLength;
+
+// A string is left for native code to encode, which zeroes its copy.
+function validateArgon2Password(value: string | BufferSource, name: string) {
+  const byteLength =
+    typeof value === "string" ? BufferByteLength(value) : getArgon2BufferSource(value, name).byteLength;
+  validateInteger(byteLength, `${name}.byteLength`, 0, 2 ** 32 - 1);
+}
+
 // Mirrors `check()` in node's lib/internal/crypto/argon2.js, except a
 // wrong-typed secret/associatedData names the property (node passes no name
 // there and trips ERR_INTERNAL_ASSERTION on it).
@@ -506,13 +515,13 @@ interface Argon2Parameters {
 }
 
 interface CheckedArgon2Parameters {
-  message: BufferSource;
+  message: string | BufferSource;
   nonce: BufferSource;
   parallelism: number;
   tagLength: number;
   memory: number;
   passes: number;
-  secret: BufferSource;
+  secret: string | BufferSource;
   associatedData: BufferSource;
   type: number;
 }
@@ -530,8 +539,8 @@ function checkArgon2(
   const { parallelism, tagLength, memory, passes } = parameters;
   const MAX_POSITIVE_UINT_32 = 2 ** 32 - 1;
 
-  const message = getArgon2BufferSource(parameters.message, "parameters.message");
-  validateInteger(message.byteLength, "parameters.message.byteLength", 0, MAX_POSITIVE_UINT_32);
+  const message = parameters.message;
+  validateArgon2Password(message, "parameters.message");
 
   const nonce = getArgon2BufferSource(parameters.nonce, "parameters.nonce");
   validateInteger(nonce.byteLength, "parameters.nonce.byteLength", 8, MAX_POSITIVE_UINT_32);
@@ -545,8 +554,7 @@ function checkArgon2(
   if (secret === undefined) {
     secret = new Uint8Array(0);
   } else {
-    secret = getArgon2BufferSource(secret, "parameters.secret");
-    validateInteger(secret.byteLength, "parameters.secret.byteLength", 0, MAX_POSITIVE_UINT_32);
+    validateArgon2Password(secret, "parameters.secret");
   }
 
   let associatedData = parameters.associatedData;
